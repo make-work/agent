@@ -22,14 +22,13 @@ import SwiftUI
 extension AgentModeViewModel {
     // MARK: - Managed cross-session steer
 
-    var runtimeInputEnvironmentSource: @MainActor () -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment {
-        runtimeHost.w25RuntimeInputEnvironmentSource(hadWorkspaceOwner: workspaceManager != nil) { [weak manager = workspaceManager] in
-            manager.map { ($0.activeWorkspaceID, true) } ?? (nil, false)
+    func managedInputEnvironment() async -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment {
+        let hadWorkspaceOwner = workspaceManager != nil
+        let activeWorkspaceID = workspaceManager?.activeWorkspaceID
+        let source = await runtimeHost.w25RuntimeInputEnvironmentSource(hadWorkspaceOwner: hadWorkspaceOwner) {
+            (activeWorkspaceID, hadWorkspaceOwner)
         }
-    }
-
-    func managedInputEnvironment() -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment {
-        runtimeInputEnvironmentSource()
+        return source()
     }
 
     /// The provider route a managed cross-session steer would take right now, following
@@ -38,8 +37,8 @@ extension AgentModeViewModel {
     /// It lives beside submission because classification happens before the attributed row exists.
     /// An idle target uses the durable send transaction. ACP's serialized queue carries managed
     /// context through flush and follow-up, and only local draft text can return to the composer.
-    func agentSessionLinkManagedSteerRoute(for session: TabSession) -> AgentSessionLinkManagedSteerRoute? {
-        runtimeHost.w25ManagedSteerRoute(for: session)
+    func agentSessionLinkManagedSteerRoute(for session: TabSession) async -> AgentSessionLinkManagedSteerRoute? {
+        await runtimeHost.w25ManagedSteerRoute(for: session)
     }
 
     /// Appends one attributed managed-steer row and hands its framed text to the provider route,
@@ -55,8 +54,8 @@ extension AgentModeViewModel {
         displayText: String,
         turn: AgentSessionLinkManagedTurn,
         route: AgentSessionLinkManagedSteerRoute
-    ) -> Bool {
-        submitNoncomposerSteer(
+    ) async -> Bool {
+        await submitNoncomposerSteer(
             tabID: tabID, session: session, displayText: displayText,
             turn: AgentNoncomposerTurn(managed: turn), route: route
         )
@@ -96,11 +95,15 @@ extension AgentModeViewModel {
         route: AgentSessionLinkManagedSteerRoute,
         workflow: AgentWorkflowDefinition? = nil,
         originatingCommand: AgentSessionRuntimeStore.Command? = nil,
-        routeIsCurrent: (@MainActor () -> Bool)? = nil
-    ) -> Bool {
-        runtimeHost.w25SubmitNoncomposerSteer(
+        routeIsCurrent: (@AgentSessionActor () -> Bool)? = nil
+    ) async -> Bool {
+        let baseEnvironment = await managedInputEnvironment()
+        let environment = await AgentSessionActor.run {
+            routeIsCurrent.map { baseEnvironment.requiring($0) } ?? baseEnvironment
+        }
+        return await runtimeHost.w25SubmitNoncomposerSteer(
             tabID: tabID, session: session, displayText: displayText, turn: turn, route: route, workflow: workflow,
-            environment: routeIsCurrent.map { managedInputEnvironment().requiring($0) } ?? managedInputEnvironment(),
+            environment: environment,
             originatingCommand: originatingCommand
         )
     }
@@ -115,8 +118,8 @@ extension AgentModeViewModel {
     func composeOrdinaryUserTurnText(
         _ text: String, computerUseArmed: Bool, includesInterview: Bool, workflow: AgentWorkflowDefinition?,
         includeBuiltInCleanupGuidance: Bool
-    ) -> String {
-        runtimeHost.w25ComposeOrdinaryUserTurnText(
+    ) async -> String {
+        await runtimeHost.w25ComposeOrdinaryUserTurnText(
             text, computerUseArmed: computerUseArmed, includesInterview: includesInterview, workflow: workflow,
             includeBuiltInCleanupGuidance: includeBuiltInCleanupGuidance
         )
@@ -124,7 +127,11 @@ extension AgentModeViewModel {
 
     var w25PreparedTurnBridge: AgentSessionRuntimeHost.W25PreparedTurnBridge {
         let host = runtimeHost
-        _ = persistenceRuntime
+        let initialWorkspaceID = workspaceManager?.activeWorkspaceID
+        let initialInterviewFirst = interviewFirst
+        let skillCatalog = skillCatalog
+        let perfRecorder = perfRecorder
+        let store = runtimeSessionStore
         let beforeAdmission: (@Sendable (TabSession) async -> Void)?
         let afterTaggedPreparation: (@Sendable (TabSession) async -> Void)?
         let afterAttachmentRestartStop: (@Sendable () async -> Void)?
@@ -143,29 +150,57 @@ extension AgentModeViewModel {
         return .init(
             includeCleanupGuidance: GlobalSettingsStore.sharedSessionSettings().showBuiltInWorkflowCleanupGuidance,
             staleMessage: Self.staleComposerSubmitTargetMessage,
-            workspaceID: { [weak self] in self?.workspaceManager?.activeWorkspaceID },
+            workspaceID: { [weak host] in host?.workspaceActivation?.key.owner.workspaceID ?? initialWorkspaceID },
             presenterIsCurrent: { [weak self] in await self?.w25PresenterIsCurrent(host) == true },
             liveWorkspaceID: { [weak self] in await self?.w25LiveWorkspaceID() },
             publishWorkflowAsync: { [weak self] tabID, workflow in
                 await self?.w25PublishWorkflowIfCurrent(tabID: tabID, workflow: workflow, host: host)
             },
-            interviewFirst: { [weak self] in self?.interviewFirst == true },
-            clearInterviewFirst: { [weak self] in self?.interviewFirst = false },
-            publishWorkflow: { [weak self] tabID, workflow in
-                self?.w25PublishWorkflowIfCurrent(tabID: tabID, workflow: workflow, host: host)
+            interviewFirst: { initialInterviewFirst },
+            clearInterviewFirst: { [weak self] in
+                Task { @MainActor [weak self] in self?.interviewFirst = false }
             },
-            autoSelect: { [weak self] in self?.autoSelectTaggedFilesForTurn(tabID: $0, text: $1, taggedFileAttachments: $2) },
-            makeTarget: { [weak self] in self?.makeComposerSubmitTarget(tabID: $0, session: $1) },
-            claim: { [self] in claimComposerSubmitAttempt($0, requireActiveTabOwnership: false) },
-            recordResult: { [weak self] in self?.recordManualComposerResult($0, claim: $1) },
-            providerInput: { [self] in providerInputRuntime },
+            publishWorkflow: { [weak self] tabID, workflow in
+                Task { @MainActor [weak self] in
+                    self?.w25PublishWorkflowIfCurrent(tabID: tabID, workflow: workflow, host: host)
+                }
+            },
+            autoSelect: { [weak self] tabID, text, tags in
+                Task { @MainActor [weak self] in
+                    self?.autoSelectTaggedFilesForTurn(tabID: tabID, text: text, taggedFileAttachments: tags)
+                }
+            },
+            makeTarget: { [weak host] tabID, session in
+                host?.scope.linkExecution?.makeComposerSubmitTarget(tabID: tabID, session: session)
+            },
+            claim: { [weak host] attempt in
+                guard let host else { return .rejected(.targetRejected(reason: "host_deallocated")) }
+                return host.scope.submissions.claim(attempt)
+            },
+            recordResult: { [weak self] result, claim in
+                Task { @MainActor [weak self] in
+                    self?.recordManualComposerResult(result, claim: claim)
+                }
+            },
+            providerInput: {
+                host.w25ProviderInputRuntime {
+                    store.providerInput(skillCatalog: skillCatalog, perfRecorder: perfRecorder)
+                }
+            },
             workspacePaths: { [weak self] in await self?.currentWorkspacePaths() ?? [] },
             workspaceSource: { [weak self] in await self?.providerWorkspaceSource(tabID: $0, session: $1) },
             hasMCPServer: { [weak self] in await self?.w25HasMCPServer() == true },
-            wakeControlledWaiters: { [weak self] in
-                self?.wakeCurrentMCPWaitersForSteeringRequestFireAndForget(
-                    for: $0, steeringMessage: $1, source: "manual-active-submit-controlled-session", scope: $2
-                )
+            wakeControlledWaiters: { [weak host] session, steeringMessage, scope in
+                guard let host else { return }
+                Task { @AgentSessionActor [weak host, weak session] in
+                    guard let host, let session else { return }
+                    await host.w25_wakeCurrentMCPWaitersForSteeringRequest(
+                        for: session,
+                        steeringMessage: steeringMessage,
+                        source: "manual-active-submit-controlled-session",
+                        targetScope: scope
+                    )
+                }
             },
             legacyEndpoint: { [weak self] tabID, sessionID in
                 await self?.w25LegacyEndpoint(tabID: tabID, sessionID: sessionID)
@@ -179,10 +214,8 @@ extension AgentModeViewModel {
             cancelForRestart: { [weak self] in await self?.cancelAgentRun(tabID: $0, origin: .internalLifecycle) },
             beforeAdmission: beforeAdmission, afterTaggedPreparation: afterTaggedPreparation,
             afterAttachmentRestartStop: afterAttachmentRestartStop, attachmentRestartFinished: attachmentRestartFinished,
-            initializeLegacyRunService: { [weak self] in
-                #if DEBUG
-                    if let self, canonicalWorkspaceHostPreparation == nil, runtimeHost.workspaceActivation == nil { _ = runService }
-                #endif
+            initializeLegacyRunService: { [weak host] in
+                _ = host?.scope.execution
             },
             codexLog: { Self.logCodexDebug($0) }, steeringLog: { Self.steeringDebugLog($0) }
         )
@@ -247,8 +280,8 @@ extension AgentModeViewModel {
         mayStillSend: (@MainActor () -> Bool)? = nil,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil,
         waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil
-    ) -> UserTurnSubmissionResult {
-        runtimeHost.w25SubmitPreparedUserTurn(
+    ) async -> UserTurnSubmissionResult {
+        await runtimeHost.w25SubmitPreparedUserTurn(
             tabID: tabID, session: session, trimmedText: trimmedText,
             attachmentsToSend: attachmentsToSend, taggedFilesToSend: taggedFilesToSend, activeWorkflow: activeWorkflow,
             nativePreparedTurn: nativePreparedTurn, codexAttemptID: codexAttemptID, rawDraftText: rawDraftText,
@@ -265,8 +298,8 @@ extension AgentModeViewModel {
     func activeProviderSteeringRoute(
         for session: TabSession,
         attachments: [AgentFileAttachment] = []
-    ) -> ActiveProviderSteeringRoute? {
-        runtimeHost.w25ActiveProviderSteeringRoute(for: session, attachments: attachments)
+    ) async -> ActiveProviderSteeringRoute? {
+        await runtimeHost.w25ActiveProviderSteeringRoute(for: session, attachments: attachments)
     }
 
     typealias NativeControlProgressRestoreState = AgentSessionComposerSubmitRuntime.NativeControlProgressRestoreState
@@ -274,14 +307,14 @@ extension AgentModeViewModel {
     func appendOptimisticGoalObjectiveUserBubbleIfNeeded(
         action: CodexAgentModeCoordinator.GoalSlashAction?, session: TabSession, workflow: AgentWorkflowDefinition?,
         composerOrigin: AgentUserInputOrigin? = nil
-    ) {
-        runtimeHost.w25AppendOptimisticGoalObjectiveUserBubbleIfNeeded(action: action, session: session, workflow: workflow, composerOrigin: composerOrigin)
+    ) async {
+        await runtimeHost.w25AppendOptimisticGoalObjectiveUserBubbleIfNeeded(action: action, session: session, workflow: workflow, composerOrigin: composerOrigin)
     }
 
     func beginNativeSlashControlProgressIfNeeded(
         command: CodexAgentModeCoordinator.NativeSlashCommand, action: CodexAgentModeCoordinator.GoalSlashAction?, session: TabSession
-    ) -> NativeControlProgressRestoreState? {
-        runtimeHost.w25BeginNativeSlashControlProgressIfNeeded(command: command, action: action, session: session, bridge: w25UserTurnBridge)
+    ) async -> NativeControlProgressRestoreState? {
+        await runtimeHost.w25BeginNativeSlashControlProgressIfNeeded(command: command, action: action, session: session, bridge: w25UserTurnBridge)
     }
 
     func submitNativeSlashCommandAfterHydration(
@@ -306,24 +339,24 @@ extension AgentModeViewModel {
 
     func resolvedNativeSlashCommand(
         in text: String, session: TabSession, destination: AgentProviderKind? = nil
-    ) -> ResolvedNativeSlashCommand? {
-        runtimeHost.w25ResolvedNativeSlashCommand(in: text, session: session, destination: destination)
+    ) async -> ResolvedNativeSlashCommand? {
+        await runtimeHost.w25ResolvedNativeSlashCommand(in: text, session: session, destination: destination)
     }
 
-    func composeProviderSwitchPreviewDraft(_ composition: ProviderSwitchComposition, destination: AgentProviderKind, session: TabSession) -> String {
-        runtimeHost.w25ComposeProviderSwitchPreviewDraft(composition, destination: destination, session: session)
+    func composeProviderSwitchPreviewDraft(_ composition: ProviderSwitchComposition, destination: AgentProviderKind, session: TabSession) async -> String {
+        await runtimeHost.w25ComposeProviderSwitchPreviewDraft(composition, destination: destination, session: session)
     }
 
-    func prepareNativeSlashPreparedUserTurn(_ invocation: ResolvedNativeSlashCommand) -> NativeSlashPreparedUserTurn {
-        runtimeHost.w25PrepareNativeSlashPreparedUserTurn(invocation)
+    func prepareNativeSlashPreparedUserTurn(_ invocation: ResolvedNativeSlashCommand) async -> NativeSlashPreparedUserTurn {
+        await runtimeHost.w25PrepareNativeSlashPreparedUserTurn(invocation)
     }
 
     func validateNativeSlashCommandUsage(
         _ invocation: ResolvedNativeSlashCommand, session: TabSession, attachments: [AgentFileAttachment],
         taggedFiles: [AgentTaggedFileAttachment], activeWorkflow: AgentWorkflowDefinition?,
         deferComputerUseRuntimeCheckUntilArming: Bool = false
-    ) -> UserTurnSubmissionResult? {
-        runtimeHost.w25ValidateNativeSlashCommandUsage(
+    ) async -> UserTurnSubmissionResult? {
+        await runtimeHost.w25ValidateNativeSlashCommandUsage(
             invocation, session: session, attachments: attachments, taggedFiles: taggedFiles, activeWorkflow: activeWorkflow,
             deferComputerUseRuntimeCheckUntilArming: deferComputerUseRuntimeCheckUntilArming
         )
@@ -331,8 +364,9 @@ extension AgentModeViewModel {
 
     func validateSlashSkillUsage(
         in text: String, activeWorkflow: AgentWorkflowDefinition?, agentKind: AgentProviderKind
-    ) -> UserTurnSubmissionResult? {
-        runtimeHost.w25SlashSkillUsageFailure(in: text, activeWorkflow: activeWorkflow, agentKind: agentKind, input: providerInputRuntime)
+    ) async -> UserTurnSubmissionResult? {
+        let input = await providerInputRuntimeAsync()
+        return await runtimeHost.w25SlashSkillUsageFailure(in: text, activeWorkflow: activeWorkflow, agentKind: agentKind, input: input)
             .map { .blocked(message: $0) }
     }
 
@@ -395,7 +429,7 @@ extension AgentModeViewModel {
         }
 
         let store = promptManager.workspaceFileContextStore
-        let lookupContext = await agentWorkspaceLookupContext(tabID: tabID, session: session(for: tabID, createIfNeeded: false))
+        let lookupContext = await agentWorkspaceLookupContext(tabID: tabID, session: await session(for: tabID, createIfNeeded: false))
         let resolvedPaths = await resolvedWorkspaceTaggedSelectionPaths(
             rawPaths: rawPaths,
             store: store,
@@ -535,15 +569,20 @@ extension AgentModeViewModel {
 
     private func w25EvalPredicate(_ predicate: () -> Bool) -> Bool { predicate() }
 
-    var providerInputRuntime: AgentSessionProviderInputRuntime {
-        runtimeHost.w25ProviderInputRuntime {
-            runtimeSessionStore.providerInput(skillCatalog: skillCatalog, perfRecorder: perfRecorder)
+    func providerInputRuntimeAsync() async -> AgentSessionProviderInputRuntime {
+        let host = runtimeHost
+        let store = runtimeSessionStore
+        let catalog = skillCatalog
+        let perf = perfRecorder
+        return await AgentSessionActor.run {
+            host.w25ProviderInputRuntime {
+                store.providerInput(skillCatalog: catalog, perfRecorder: perf)
+            }
         }
     }
 
-    var handoffRuntime: AgentSessionHandoffRuntime {
-        _ = persistenceRuntime
-        return runtimeHost.w25HandoffRuntime()
+    func handoffRuntimeAsync() async -> AgentSessionHandoffRuntime {
+        await runtimeHost.w25HandoffRuntime()
     }
 
     /// The host supplies workspace context; exact-incarnation staging and consumption belong
@@ -552,8 +591,9 @@ extension AgentModeViewModel {
         let host = runtimeHost
         let tabID = await host.w25ComposerSourceTabIDCommand(session)
         guard runtimeHost === host else { return .refused }
+        let environment = await managedInputEnvironment()
         return await host.w25PrepareResumeRecoveryHandoff(
-            for: session, environment: managedInputEnvironment(), command: command,
+            for: session, environment: environment, command: command,
             sourceTitle: normalizedSessionTitle(workspaceManager?.composeTabName(with: tabID))
         )
     }

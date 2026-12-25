@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -11,20 +12,20 @@ import RepoPromptShared
 // loads a session or opens a window.
 
 /// Holds no state. The runtime it wraps still owns admission, the transcript row and dispatch.
-@MainActor
+@AgentSessionActor
 struct AgentSessionResidentInput {
     let runtime: AgentSessionLinkExecutionRuntime
 
-    typealias TargetCheck = @MainActor () -> Bool
+    typealias TargetCheck = @AgentSessionActor () -> Bool
 
     /// What the caller's surface owns. Everything else about a send is the same with or without a
     /// window. Closures may be kept by the session's follow-up queue, so they must not retain it.
     struct Context {
-        let environment: @MainActor () -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment?
-        let claimIdleTurn: @MainActor () -> AgentSessionComposerSubmitClaim?
+        let environment: @AgentSessionActor () async -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment?
+        let claimIdleTurn: @AgentSessionActor () async -> AgentSessionComposerSubmitClaim?
         /// Re-reads ownership that the synchronous target check cannot see. Nil when that check
         /// is already complete.
-        var revalidate: (@MainActor () async -> Bool)?
+        var revalidate: (@AgentSessionActor () async -> Bool)?
     }
 
     /// Named command for one Direct-Send submission carrying request identity and delivery timing.
@@ -396,7 +397,7 @@ struct AgentSessionResidentInput {
                 return .active(.acpQueued, .delivered(.queuedFollowUp), itemID: nil)
             }
         }
-        guard let environment = context.environment() else { return busy }
+        guard let environment = await context.environment() else { return busy }
         switch admission {
         case let .blocked(failure):
             switch failure {
@@ -425,7 +426,7 @@ struct AgentSessionResidentInput {
             )
             return .active(route, outcome, itemID: sink.appendedItemID)
         case .idleTurn:
-            guard let claim = context.claimIdleTurn() else { return busy }
+            guard let claim = await context.claimIdleTurn() else { return busy }
             let stopFence = AgentRunStartStopFence(session: session)
             let housekeeping = await W25WorkflowAvailability.housekeeping(
                 routeToolSupport: runtime.scope?.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted,

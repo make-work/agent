@@ -11,14 +11,14 @@ extension AgentSessionRuntimeHost {
     struct W25UserTurnBridge {
         let prepared: W25PreparedTurnBridge
         let availability: AgentModelCatalog.AvailabilityContext
-        let materialize: (UUID) -> AgentTabSession
-        let unavailableMessage: (AgentProviderKind) -> String
-        let retireTimedOutStop: (AgentTabSession) -> Bool
-        let refreshSkills: () -> Void
-        let codexFenceMessage: () -> String?
+        let materialize: @Sendable (UUID) async -> AgentTabSession
+        let unavailableMessage: @Sendable (AgentProviderKind) -> String
+        let retireTimedOutStop: @AgentSessionActor (AgentTabSession) -> Bool
+        let refreshSkills: @Sendable () -> Void
+        let codexFenceMessage: @Sendable () -> String?
         let hydrate: @Sendable (UUID, AgentTabSession) async -> Void
-        let isMarkedActive: (UUID) -> Bool
-        let setMarkedActive: (UUID, Bool) -> Void
+        let isMarkedActive: @Sendable (UUID) async -> Bool
+        let setMarkedActive: @Sendable (UUID, Bool) async -> Void
         let publishRunStart: @Sendable (UUID, ObjectIdentifier) async -> Void
         let clearMarkedActive: @Sendable (UUID) async -> Void
         let initializeRunService: @Sendable () async -> Void
@@ -41,7 +41,7 @@ extension AgentSessionRuntimeHost {
         command: CodexAgentModeCoordinator.NativeSlashCommand,
         action: CodexAgentModeCoordinator.GoalSlashAction?,
         session: AgentTabSession, bridge: W25UserTurnBridge
-    ) -> AgentSessionComposerSubmitRuntime.NativeControlProgressRestoreState? {
+    ) async -> AgentSessionComposerSubmitRuntime.NativeControlProgressRestoreState? {
         guard command == .goal else { return nil }
         let progressText = switch action ?? .show {
         case .setObjective:
@@ -56,9 +56,9 @@ extension AgentSessionRuntimeHost {
             "Clearing Codex goal…"
         }
         let restoreState = AgentSessionComposerSubmitRuntime.beginNativeControlProgress(
-            progressText, for: session, wasMarkedActive: bridge.isMarkedActive(session.tabID)
+            progressText, for: session, wasMarkedActive: await bridge.isMarkedActive(session.tabID)
         )
-        bridge.setMarkedActive(session.tabID, true)
+        await bridge.setMarkedActive(session.tabID, true)
         scope.presentation.requestUIRefresh(for: session, urgent: true)
         return restoreState
     }
@@ -139,7 +139,7 @@ extension AgentSessionRuntimeHost {
         waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil,
         stopFence: AgentRunStartStopFence? = nil,
         bridge: W25UserTurnBridge
-    ) -> W25TurnSubmissionResult {
+    ) async -> W25TurnSubmissionResult {
         let originatingHost = providerSwitchClaim?.canonicalHost
         let session: AgentTabSession
         let availability: AgentModelCatalog.AvailabilityContext
@@ -150,7 +150,7 @@ extension AgentSessionRuntimeHost {
             session = target
             availability = originatingAvailability
         } else {
-            session = bridge.materialize(tabID)
+            session = await bridge.materialize(tabID)
             availability = bridge.availability
         }
         guard stopFence?.permitsStart(of: session) != false else {
@@ -236,7 +236,7 @@ extension AgentSessionRuntimeHost {
                 let goalAction: CodexAgentModeCoordinator.GoalSlashAction? = nativeSlashCommand.command == .goal
                     ? CodexGoalSlashPolicy.goalSlashAction(from: nativeSlashCommand.argumentsText)
                     : nil
-                let progressRestoreState = w25BeginNativeSlashControlProgressIfNeeded(
+                let progressRestoreState = await w25BeginNativeSlashControlProgressIfNeeded(
                     command: nativeSlashCommand.command,
                     action: goalAction,
                     session: session, bridge: bridge
@@ -501,7 +501,7 @@ extension AgentSessionRuntimeHost {
             return .blocked(message: bridge.prepared.staleMessage)
         }
         var pending: Task<W25TurnSubmissionResult, Never>?
-        let immediate = w25SubmitUserTurn(
+        let immediate = await w25SubmitUserTurn(
             text: text, tabID: tabID, rawDraftText: rawDraftText, composerOrigin: composerOrigin,
             providerSwitchClaim: claim, scheduledProviderSwitchSubmission: { pending = $0 }, stopFence: stopFence, bridge: bridge
         )
@@ -572,7 +572,7 @@ extension AgentSessionRuntimeHost {
     struct W25LocalComposerBridge {
         let projectBinding: @Sendable (UUID, UUID, UUID) async -> Void
         let movePending: @Sendable (UUID, UUID) async -> Void
-        let armComputerUse: (AgentTabSession, @escaping @MainActor () -> Bool) async -> String?
+        let armComputerUse: @Sendable (AgentTabSession, @escaping @Sendable () async -> Bool) async -> String?
     }
 
     func w25SendFromForegroundDraft(
@@ -634,7 +634,7 @@ extension AgentSessionRuntimeHost {
            invocation.command == .computerUse,
            !CodexComputerUseWorkflow.isOffCommand(argumentsText: invocation.argumentsText)
         {
-            if let message = await local.armComputerUse(session, inputIsCurrent) {
+            if let message = await local.armComputerUse(session, { await AgentSessionActor.run { inputIsCurrent() } }) {
                 return .blocked(message: message)
             }
             guard await bridge.prepared.presenterIsCurrent(), inputIsCurrent() else {

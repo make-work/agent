@@ -16,7 +16,7 @@ extension AgentManageMCPToolService {
         }
         let agentModeVM = targetWindow.agentModeViewModel
         let sourceTabID = await resolveSpawnSourceTabID(metadata)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
+        try await agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
         let spawnParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
         if sourceTabID != nil, spawnParentSessionID == nil {
             throw MCPError.invalidParams(
@@ -73,7 +73,7 @@ extension AgentManageMCPToolService {
             // binding falls back.
             let createParameterWorkspacePath: String?
             do {
-                createParameterWorkspacePath = try agentModeVM.session(for: target.tabID, createIfNeeded: false)
+                createParameterWorkspacePath = try await agentModeVM.session(for: target.tabID, createIfNeeded: false)
                     .flatMap { try agentModeVM.effectiveWorkspacePath(for: $0) }
                     ?? workspace.repoPaths.first
             } catch is CancellationError {
@@ -99,7 +99,7 @@ extension AgentManageMCPToolService {
                 inherited: selection.modelParameterSelections,
                 explicit: explicitModelParameterSelections
             )
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id
             )
@@ -115,17 +115,17 @@ extension AgentManageMCPToolService {
                 ),
                 creationHandle: target.creationHandle
             )
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id
             )
-            try agentModeVM.mcpApplyModelParameterSelections(
+            try await agentModeVM.mcpApplyModelParameterSelections(
                 tabID: target.tabID,
                 selections: modelParameterSelections,
                 creationHandle: target.creationHandle
             )
             try await bindCurrentRequestToTab(target.tabID, metadata)
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id
             )
@@ -140,7 +140,7 @@ extension AgentManageMCPToolService {
                 startPending: false,
                 creationHandle: target.creationHandle
             )
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id
             )
@@ -157,7 +157,7 @@ extension AgentManageMCPToolService {
             await agentModeVM.mcpDiscardSessionTarget(target)
             throw error
         }
-        guard let session = agentModeVM.session(for: target.tabID, createIfNeeded: false) else {
+        guard let session = await agentModeVM.session(for: target.tabID, createIfNeeded: false) else {
             await agentModeVM.mcpDiscardSessionTarget(target)
             throw MCPError.internalError("Failed to create agent session state.")
         }
@@ -175,7 +175,7 @@ extension AgentManageMCPToolService {
         let sessionReference = try requireNonEmptyString(args["session_id"], name: "session_id")
         let agentModeVM = targetWindow.agentModeViewModel
         let sourceTabID = await resolveSpawnSourceTabID(metadata)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
+        try await agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
         let spawnParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
         if sourceTabID != nil, spawnParentSessionID == nil {
             throw MCPError.invalidParams(
@@ -210,7 +210,7 @@ extension AgentManageMCPToolService {
             expectedWorkspaceID: workspace.id
         )
         let precheck = await AgentSessionMCPBridge.sessionResumePrecheck(
-            agentModeVM.session(for: target.tabID, createIfNeeded: false),
+            await agentModeVM.session(for: target.tabID, createIfNeeded: false),
             sessionID: sessionID
         )
         let hadMatchingMCPControl = precheck.hadMatchingMCPControl
@@ -220,7 +220,7 @@ extension AgentManageMCPToolService {
             #if DEBUG
                 await testAfterTargetResolution?(target)
             #endif
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id,
                 allowMatchingControlledSession: hadMatchingMCPControl
@@ -284,7 +284,7 @@ extension AgentManageMCPToolService {
                     markSessionAsMCPOriginated: false,
                     requireInactiveRunState: hasExplicitConfigurationChange
                 )
-                try agentModeVM.requireCurrentMCPWorkspaceTarget(
+                try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                     target,
                     expectedWorkspaceID: workspace.id
                 )
@@ -306,13 +306,13 @@ extension AgentManageMCPToolService {
                     allowMatchingControlledSession: hadMatchingMCPControl
                 )
             )
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id,
                 allowMatchingControlledSession: hadMatchingMCPControl
             )
             try await bindCurrentRequestToTab(target.tabID, metadata)
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id,
                 allowMatchingControlledSession: hadMatchingMCPControl
@@ -321,7 +321,7 @@ extension AgentManageMCPToolService {
             // A run admitted during awaited setup owns its live context and tab.
             // Settle this request's captured target without tearing down that newer owner.
             let catchState = await AgentSessionMCPBridge.sessionResumeCatchState(
-                agentModeVM.session(for: target.tabID, createIfNeeded: false),
+                await agentModeVM.session(for: target.tabID, createIfNeeded: false),
                 expectedToken: expectedConfigurationTarget
             )
             if catchState.isActiveOrChanged {
@@ -352,7 +352,7 @@ extension AgentManageMCPToolService {
             await agentModeVM.mcpDiscardSessionTarget(target)
             throw error
         }
-        guard let session = agentModeVM.session(for: target.tabID, createIfNeeded: false) else {
+        guard let session = await agentModeVM.session(for: target.tabID, createIfNeeded: false) else {
             await agentModeVM.mcpDiscardSessionTarget(target)
             throw MCPError.internalError("Failed to hydrate resumed session.")
         }
@@ -400,7 +400,7 @@ extension AgentManageMCPToolService {
             workspace: workspace
         )
 
-        guard let session = try agentModeVM.mcpSettledLiveSessionForStop(sessionID: sessionID) else {
+        guard let session = try await agentModeVM.mcpSettledLiveSessionForStop(sessionID: sessionID) else {
             throw Self.notLive(sessionReference)
         }
         let stopState = await AgentSessionMCPBridge.sessionStopState(session)

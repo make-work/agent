@@ -1,12 +1,24 @@
 import Foundation
+import os
 
-@MainActor
-final class AgentRunStartExpiry {
+final class AgentRunStartExpiry: @unchecked Sendable {
+    private struct State: Sendable {
+        var activatedSessionID: UUID?
+        var expiredBeforeActivation = false
+    }
+
     let toolName: String
     let budgetSeconds: TimeInterval
     let deadline: ContinuousClock.Instant
-    private(set) var activatedSessionID: UUID?
-    private(set) var expiredBeforeActivation = false
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var activatedSessionID: UUID? {
+        state.withLock(\.activatedSessionID)
+    }
+
+    var expiredBeforeActivation: Bool {
+        state.withLock(\.expiredBeforeActivation)
+    }
 
     init(toolName: String, budgetSeconds: TimeInterval) {
         self.toolName = toolName
@@ -23,14 +35,18 @@ final class AgentRunStartExpiry {
     }
 
     func recordActivation(sessionID: UUID, tabID _: UUID) throws {
-        if expiredBeforeActivation {
+        let expired = state.withLock { s -> Bool in
+            if s.expiredBeforeActivation { return true }
+            s.activatedSessionID = sessionID
+            return false
+        }
+        if expired {
             throw timeoutError
         }
-        activatedSessionID = sessionID
     }
 
     func beginNextChild() throws {
-        activatedSessionID = nil
+        state.withLock { $0.activatedSessionID = nil }
         try throwIfExpired()
     }
 
@@ -41,8 +57,10 @@ final class AgentRunStartExpiry {
     }
 
     func classifyExpiry() {
-        if activatedSessionID == nil {
-            expiredBeforeActivation = true
+        state.withLock { s in
+            if s.activatedSessionID == nil {
+                s.expiredBeforeActivation = true
+            }
         }
     }
 }
@@ -119,11 +137,10 @@ enum AgentRunStartBudget {
         }
     }
 
-    @MainActor
     static func run<Output: Sendable>(
         expiry: AgentRunStartExpiry,
-        operation: @escaping @MainActor () async throws -> Output,
-        onExpiry: @MainActor () throws -> Output
+        operation: @escaping @Sendable () async throws -> Output,
+        onExpiry: @Sendable () throws -> Output
     ) async throws -> Output {
         try Task.checkCancellation()
         if expiry.hasExpired {
@@ -136,11 +153,11 @@ enum AgentRunStartBudget {
         let outcome = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 box.install(continuation)
-                let work = Task { @MainActor in
+                let work = Task {
                     do { try await box.offer(.result(.success(operation()))) }
                     catch { box.offer(.result(.failure(error))) }
                 }
-                let alarm = Task { @MainActor in
+                let alarm = Task {
                     do { try await Task.sleep(until: expiry.deadline, clock: .continuous) }
                     catch { return }
                     expiry.classifyExpiry()

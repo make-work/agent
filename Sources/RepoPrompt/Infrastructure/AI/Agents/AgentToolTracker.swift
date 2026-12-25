@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
@@ -269,13 +270,13 @@ final class AgentToolTrackingController {
     /// - If run and optional attempt scope match, this is a no-op.
     /// - If a different run is tracked, prior teardown is serialized before registration.
     /// - Stale callbacks (where `trackedRunID` has changed) are silently dropped.
-    @MainActor func startTracking(
+    @AgentSessionActor func startTracking(
         runID: UUID,
         attemptID: UUID? = nil,
         clientNameHint: String?,
-        onCalled: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?) -> Void,
-        onCompleted: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?, _ resultJSON: String, _ isError: Bool) -> Void,
-        onRawHostRequest: (@MainActor @Sendable () -> Void)? = nil
+        onCalled: @escaping @AgentSessionActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?) -> Void,
+        onCompleted: @escaping @AgentSessionActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?, _ resultJSON: String, _ isError: Bool) -> Void,
+        onRawHostRequest: (@AgentSessionActor @Sendable () -> Void)? = nil
     ) async {
         if trackedRunID == runID, trackingAttemptID == attemptID {
             if registrationRunID == runID, let registrationTask {
@@ -318,7 +319,7 @@ final class AgentToolTrackingController {
                     )
                     eventDeliveryMailbox.enqueue { [weak self] in
                         #if DEBUG
-                            let deliver: @MainActor @Sendable () -> Int = { [weak self] in
+                            let deliver: @AgentSessionActor @Sendable () -> Int = { [weak self] in
                                 let enteredAt = DispatchTime.now().uptimeNanoseconds
                                 EditFlowPerf.lifecycleEvent(
                                     EditFlowPerf.Lifecycle.MCPToolCall.mainActorEntered,
@@ -346,7 +347,7 @@ final class AgentToolTrackingController {
                                 )
                             )
                         #else
-                            let deliver: @MainActor @Sendable () -> Void = { [weak self] in
+                            let deliver: @AgentSessionActor @Sendable () -> Void = { [weak self] in
                                 _ = self?.deliverToolCall(
                                     runID: runID, invocationContext: invocationContext,
                                     invocationID: invocationID, toolName: toolName, args: args, onCalled: onCalled
@@ -371,7 +372,7 @@ final class AgentToolTrackingController {
                     )
                     eventDeliveryMailbox.enqueue { [weak self] in
                         #if DEBUG
-                            let deliver: @MainActor @Sendable () -> Int = { [weak self] in
+                            let deliver: @AgentSessionActor @Sendable () -> Int = { [weak self] in
                                 let enteredAt = DispatchTime.now().uptimeNanoseconds
                                 EditFlowPerf.lifecycleEvent(
                                     EditFlowPerf.Lifecycle.MCPToolCall.mainActorEntered,
@@ -401,7 +402,7 @@ final class AgentToolTrackingController {
                                 )
                             )
                         #else
-                            let deliver: @MainActor @Sendable () -> Void = { [weak self] in
+                            let deliver: @AgentSessionActor @Sendable () -> Void = { [weak self] in
                                 _ = self?.deliverToolCompletion(
                                     runID: runID, invocationContext: invocationContext,
                                     invocationID: invocationID, toolName: toolName, args: args,
@@ -413,7 +414,7 @@ final class AgentToolTrackingController {
                     }
                 },
                 onRawHostRequest: onRawHostRequest.map { callback in
-                    let deliver: @MainActor @Sendable () -> Void = { [weak self] in
+                    let deliver: @AgentSessionActor @Sendable () -> Void = { [weak self] in
                         guard let self, trackedRunID == runID, trackingGeneration == generation else { return }
                         callback()
                     }
@@ -442,18 +443,18 @@ final class AgentToolTrackingController {
         }
     }
 
-    @MainActor private func isCurrentRegistration(runID: UUID, generation: UInt64) -> Bool {
+    @AgentSessionActor private func isCurrentRegistration(runID: UUID, generation: UInt64) -> Bool {
         trackedRunID == runID && trackingGeneration == generation
     }
 
     @discardableResult
-    @MainActor private func deliverToolCall(
+    @AgentSessionActor private func deliverToolCall(
         runID: UUID,
         invocationContext: ToolInvocationContext?,
         invocationID: UUID,
         toolName: String,
         args: [String: Value]?,
-        onCalled: @MainActor (UUID, String, [String: Value]?) -> Void
+        onCalled: @AgentSessionActor (UUID, String, [String: Value]?) -> Void
     ) -> Bool {
         guard shouldDeliverCallback(for: runID) else { return false }
         MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
@@ -463,7 +464,7 @@ final class AgentToolTrackingController {
     }
 
     @discardableResult
-    @MainActor private func deliverToolCompletion(
+    @AgentSessionActor private func deliverToolCompletion(
         runID: UUID,
         invocationContext: ToolInvocationContext?,
         invocationID: UUID,
@@ -471,7 +472,7 @@ final class AgentToolTrackingController {
         args: [String: Value]?,
         resultJSON: String,
         isError: Bool,
-        onCompleted: @MainActor (UUID, String, [String: Value]?, String, Bool) -> Void
+        onCompleted: @AgentSessionActor (UUID, String, [String: Value]?, String, Bool) -> Void
     ) -> Bool {
         guard shouldDeliverCallback(for: runID) else { return false }
         MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
@@ -480,7 +481,7 @@ final class AgentToolTrackingController {
         return true
     }
 
-    @MainActor private func shouldDeliverCallback(for runID: UUID) -> Bool {
+    @AgentSessionActor private func shouldDeliverCallback(for runID: UUID) -> Bool {
         // `ServerNetworkManager` fires observer callbacks synchronously, but the
         // controller hops them to the main actor for UI mutation. A fast tool can
         // complete and the run can stop tracking before that hop executes. Deliver
@@ -536,7 +537,7 @@ final class AgentToolTrackingController {
 
     // MARK: - Lifecycle
 
-    @MainActor func stopTracking() async {
+    @AgentSessionActor func stopTracking() async {
         trackingGeneration &+= 1
         let stopGeneration = trackingGeneration
         let stoppedRunID = registrationRunID ?? trackedRunID
@@ -564,7 +565,7 @@ final class AgentToolTrackingController {
         registrationTask = nil
     }
 
-    @MainActor func isTracking(runID: UUID, attemptID: UUID) -> Bool {
+    @AgentSessionActor func isTracking(runID: UUID, attemptID: UUID) -> Bool {
         trackedRunID == runID && trackingAttemptID == attemptID && registrationTask == nil
     }
 

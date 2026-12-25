@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -93,6 +94,84 @@ extension AgentSessionRuntimeHost {
     func w25SetAutoEditEnabled(_ enabled: Bool, tabID: UUID) async {
         guard let session = scope.sessions[tabID] else { return }
         _ = scope.installedInteractions?.setAutoEditEnabled(enabled, for: session)
+    }
+
+    @AgentSessionActor
+    private final class W25PresentedAgentNotificationTarget: AgentNotificationActionTarget {
+        private let host: AgentSessionRuntimeHost
+        private let approvalStore: ApplyEditsApprovalStore
+        private let submitInstruction: @AgentSessionActor (UUID, String) -> Bool
+
+        init(
+            host: AgentSessionRuntimeHost,
+            approvalStore: ApplyEditsApprovalStore,
+            submitInstruction: @escaping @AgentSessionActor (UUID, String) -> Bool
+        ) {
+            self.host = host
+            self.approvalStore = approvalStore
+            self.submitInstruction = submitInstruction
+        }
+
+        func notificationSession(tabID: UUID) -> AgentTabSession? {
+            host.w25NotificationSessionSync(tabID: tabID)
+        }
+
+        func notificationSessionIsMCPControlled(tabID: UUID) -> Bool {
+            host.w25NotificationSessionIsMCPControlledSync(tabID: tabID)
+        }
+
+        func notificationSubmitApproval(tabID: UUID, requestID: UUID, decision: AgentApprovalDecision) -> Bool {
+            host.w25NotificationSubmitApprovalSync(tabID: tabID, requestID: requestID, decision: decision, approvalStore: approvalStore)
+        }
+
+        func notificationDeclinePermissions(tabID: UUID, requestID: UUID) -> Bool {
+            host.w25NotificationDeclinePermissionsSync(tabID: tabID, requestID: requestID, approvalStore: approvalStore)
+        }
+
+        func notificationSubmitAskUser(
+            tabID: UUID,
+            interactionID: UUID,
+            draftsByQuestionID: [String: AgentAskUserDraft]
+        ) throws -> Bool {
+            try host.w25NotificationSubmitAskUserSync(
+                tabID: tabID,
+                interactionID: interactionID,
+                draftsByQuestionID: draftsByQuestionID,
+                approvalStore: approvalStore
+            )
+        }
+
+        func notificationSkipAskUser(tabID: UUID, interactionID: UUID) -> Bool {
+            host.w25NotificationSkipAskUserSync(tabID: tabID, interactionID: interactionID, approvalStore: approvalStore)
+        }
+
+        func notificationSubmitUserInput(tabID: UUID, requestID: UUID, answers: [String: [String]]) -> Bool {
+            host.w25NotificationSubmitUserInputSync(tabID: tabID, requestID: requestID, answers: answers, approvalStore: approvalStore)
+        }
+
+        func notificationSubmitInstruction(tabID: UUID, text: String) -> Bool {
+            submitInstruction(tabID, text)
+        }
+    }
+
+    func w25DispatchPresentedNotificationAction(
+        _ request: AgentNotificationActionRequest,
+        preferences: NotificationPreferences,
+        approvalStore: ApplyEditsApprovalStore,
+        submitInstruction: @escaping @MainActor @Sendable (UUID, String) async -> Void
+    ) async -> AgentNotificationActionOutcome {
+        if let session = scope.sessions[request.tabID] {
+            scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+        }
+        let target = W25PresentedAgentNotificationTarget(
+            host: self,
+            approvalStore: approvalStore,
+            submitInstruction: { tabID, text in
+                Task { @MainActor in await submitInstruction(tabID, text) }
+                return true
+            }
+        )
+        return AgentNotificationActionResolver.resolve(request, target: target, preferences: preferences)
     }
 
     func w25DispatchPresentedNotificationAction(

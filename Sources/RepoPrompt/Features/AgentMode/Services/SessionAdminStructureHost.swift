@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -64,14 +65,14 @@ enum SessionAdminModelEffect: Equatable {
 
 /// Keeps a prepared runtime alive through the final authorization region and durable receipt.
 /// It is a lifetime hold only, never permission to mutate the session.
-@MainActor
+@AgentSessionActor
 struct SessionAdminPlacementPreparation {
     /// When the host prepared a runtime, carry its exact admitted command into the commit.
-    var commit: (@MainActor (_ parentID: UUID, _ scopeID: UUID?) throws -> DelegationPlacementCommit?)?
-    let release: @MainActor () -> Void
+    var commit: (@AgentSessionActor (_ parentID: UUID, _ scopeID: UUID?) throws -> DelegationPlacementCommit?)?
+    let release: @AgentSessionActor () -> Void
 }
 
-@MainActor
+@AgentSessionActor
 protocol SessionAdminStructureHost: AnyObject {
     func prepareOrganizationalPlacement(
         sessionID: UUID, isStillAuthorized: @escaping AgentDispatchCondition
@@ -188,7 +189,7 @@ struct SessionAdminWorktreeInfo: Equatable {
     }
 }
 
-@MainActor
+@AgentSessionActor
 protocol SessionAdminWorktreeHost: AnyObject {
     /// Creates an app-managed worktree for the repository `repoRoot` in the **target** session's
     /// workspace. Admission is fenced to that workspace's roots plus the app-managed container.
@@ -212,8 +213,8 @@ protocol SessionAdminWorktreeHost: AnyObject {
         worktree: String,
         repoRoot: String?,
         isStillAuthorized: @escaping AgentDispatchCondition,
-        admitBindings: @escaping @MainActor (Set<String>) throws -> Void,
-        bindingsCommitted: @escaping @MainActor (Set<String>) -> Void
+        admitBindings: @escaping @AgentSessionActor (Set<String>) throws -> Void,
+        bindingsCommitted: @escaping @AgentSessionActor (Set<String>) -> Void
     ) async throws -> SessionAdminWorktreeInfo
     /// Removes the binding for `worktreeID`, or every binding when `nil`. Returns removed IDs.
     /// `bindingsRemoved` runs synchronously at actual publication with the removed IDs, before any
@@ -223,7 +224,7 @@ protocol SessionAdminWorktreeHost: AnyObject {
         sessionID: UUID,
         worktreeID: String?,
         isStillAuthorized: @escaping AgentDispatchCondition,
-        bindingsRemoved: @escaping @MainActor (Set<String>) -> Void
+        bindingsRemoved: @escaping @AgentSessionActor (Set<String>) -> Void
     ) async throws -> [String]
     func boundWorktrees(sessionID: UUID) -> [AgentSessionWorktreeBindingSummary]
     /// Every worktree bound by any session in any loaded workspace, with its binding sessions.

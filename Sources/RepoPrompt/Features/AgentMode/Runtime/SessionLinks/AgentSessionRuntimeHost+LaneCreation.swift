@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -10,7 +11,7 @@ extension AgentSessionRuntimeHost {
         workspaceID: UUID, creatorSessionID: UUID, sessionName: String?,
         selection: AgentSessionLanePolicy.RoleSelection,
         workflow: AgentWorkflowDefinition? = nil,
-        authorizesPublication: @escaping @MainActor () async -> Bool
+        authorizesPublication: @escaping @AgentSessionActor () async -> Bool
     ) async throws -> AgentSessionLaneHostCreationOutcome {
         guard let activation = workspaceActivation, let workspace = activation.workspaceLease?.snapshot,
               activation.retainedCarrierSessionID == nil, workspace.document.workspaceID == workspaceID,

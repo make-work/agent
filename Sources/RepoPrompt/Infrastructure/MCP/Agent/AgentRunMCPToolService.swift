@@ -169,14 +169,14 @@ struct AgentRunMCPToolService {
         case start, poll, wait, cancel, steer, respond
     }
 
-    func resolveOperation(_ args: [String: Value]) throws -> Operation {
-        let raw = normalizedString(args["op"])?.lowercased() ?? "wait"
+    nonisolated func resolveOperation(_ args: [String: Value]) throws -> Operation {
+        let raw = AgentMCPToolHelpers.normalizedString(args["op"])?.lowercased() ?? "wait"
         #if DEBUG
             if raw != "start", args["_worktree_startup_benchmark_token"] != nil {
                 throw MCPError.invalidParams("The worktree startup benchmark token is only supported with agent_run op=start.")
             }
         #endif
-        if raw != "start", startWorktreeCoordinator.containsArguments(args) {
+        if raw != "start", AgentMCPStartWorktreeCoordinator.containsArguments(args) {
             throw MCPError.invalidParams("agent_run worktree arguments are only supported with op=start.")
         }
         guard let operation = Operation(rawValue: raw) else {
@@ -248,15 +248,15 @@ struct AgentRunMCPToolService {
         let timeoutSeconds: TimeInterval
     }
 
-    func parseStartRequest(_ args: [String: Value]) throws -> StartRequest {
+    nonisolated func parseStartRequest(_ args: [String: Value]) throws -> StartRequest {
         let message = try resolveMessage(args["message"], name: "message")
         let workflow = try resolveWorkflow(args: args)
-        let worktreeStartRequest = try startWorktreeCoordinator.parseRequest(args: args)
+        let worktreeStartRequest = try AgentMCPStartWorktreeCoordinator.parseRequest(args: args, operationName: "agent_run.start")
         // start always creates a new session — reject explicit session_id
-        if normalizedString(args["session_id"]) != nil {
+        if AgentMCPToolHelpers.normalizedString(args["session_id"]) != nil {
             throw MCPError.invalidParams("agent_run.start always creates a new session. Use agent_run op=steer with session_id to continue an existing session.")
         }
-        let detach = parseBool(args["detach"]) ?? false
+        let detach = AgentMCPToolHelpers.parseBool(args["detach"]) ?? false
         let capturedDefaultWaitSeconds = Self.capturedDefaultWaitTimeoutSeconds()
         let timeoutSeconds = try Self.resolvedStartTimeoutSeconds(
             args["timeout"],
@@ -272,7 +272,7 @@ struct AgentRunMCPToolService {
         let request = try parseStartRequest(args)
         let targetWindow = try requireTargetWindow()
         let agentModeVM = targetWindow.agentModeViewModel
-        return try await executeResolvedStart(request, operation: { expiry in
+        return try await executeResolvedStart(request, operation: { @MainActor expiry in
             try await performStart(
                 args: args, message: request.message, workflow: request.workflow,
                 worktreeStartRequest: request.worktree, targetWindow: targetWindow, expiry: expiry
@@ -290,7 +290,7 @@ struct AgentRunMCPToolService {
 
     func executeResolvedStart(
         _ request: StartRequest,
-        operation: @escaping @MainActor (AgentRunStartExpiry) async throws -> StartResult,
+        operation: @escaping @Sendable (AgentRunStartExpiry) async throws -> StartResult,
         expiredResult: (UUID) async throws -> StartResult,
         awaitStartedRun: (StartResult) async throws -> Value
     ) async throws -> Value {
@@ -347,25 +347,10 @@ struct AgentRunMCPToolService {
         )
     }
 
-    // W4 test-migration shim (only callers: AgentRunMCPToolServiceSteerResumeTests, BindContextFileAuthorityTests).
-    static func startExpiryValue(sessionID: UUID, agentModeVM: AgentModeViewModel) -> Value {
-        startExpiryValue(startExpirySnapshot(sessionID: sessionID, agentModeVM: agentModeVM))
-    }
-
     nonisolated static func startExpiryValue(_ snapshot: AgentRunMCPSnapshot) -> Value {
         var object = snapshot.asObject()
         object["_meta"] = .object(["wait_result": .string(snapshot.isStartupPendingForMCPWait ? "startup_pending" : "timed_out")])
         return .object(object)
-    }
-
-    // W4 test-migration shim (only callers: AgentRunMCPToolServiceSteerResumeTests, BindContextFileAuthorityTests).
-    static func startExpirySnapshot(sessionID: UUID, agentModeVM: AgentModeViewModel) -> AgentRunMCPSnapshot {
-        let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
-        return startExpirySnapshot(
-            sessionID: sessionID,
-            live: runtime.mcpSnapshot(sessionID: sessionID),
-            ownerSession: runtime.controlledWriter(sessionID: sessionID)?.session
-        )
     }
 
     func performStart(
@@ -405,7 +390,7 @@ struct AgentRunMCPToolService {
             ])
         #endif
         try await validateSpawnRouting(metadata, parentSourceTabID)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: parentSourceTabID)
+        try await agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: parentSourceTabID)
         let spawnParentSessionID: UUID? = if let parentSourceTabID,
                                              let resolveSpawnParentSessionIDFromSourceTabID
         {
@@ -415,7 +400,7 @@ struct AgentRunMCPToolService {
         }
         let resolvedTabID = try resolveRequestedTabID(args)
         let existingSessionIDs: (activeSessionID: UUID?, parentSessionID: UUID?) =
-            if let resolvedTabID, let existingSession = agentModeVM.session(for: resolvedTabID, createIfNeeded: false) {
+            if let resolvedTabID, let existingSession = await agentModeVM.session(for: resolvedTabID, createIfNeeded: false) {
                 await AgentSessionMCPBridge.sessionActiveAndParentIDs(existingSession)
             } else {
                 (nil, nil)
@@ -511,7 +496,7 @@ struct AgentRunMCPToolService {
         let usesRoutedParentSource = parentSourceTabID != nil
         // Main's resident activation fence is decided before any delegated spawn admission.
         if let residentActivationTarget {
-            try agentModeVM.mcpRequireResidentActivationFence(residentActivationTarget)
+            try await agentModeVM.mcpRequireResidentActivationFence(residentActivationTarget)
         }
         // Scope-only: when this start adds a member to a delegation scope (a new tab, an empty tab, or
         // a `tab_id` whose session has no tree placement and will take this spawn parent), the scope's
@@ -605,7 +590,7 @@ struct AgentRunMCPToolService {
             #if DEBUG
                 await testAfterTargetResolution?(target)
             #endif
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id
             )
@@ -613,7 +598,7 @@ struct AgentRunMCPToolService {
                let parentSourceTabID,
                let spawnParentSessionID
             {
-                expectedRoutedWorktreeBindings = try agentModeVM.mcpReconcileRoutedSpawnWorktreeBindings(
+                expectedRoutedWorktreeBindings = try await agentModeVM.mcpReconcileRoutedSpawnWorktreeBindings(
                     sourceTabID: parentSourceTabID,
                     expectedParentSessionID: spawnParentSessionID,
                     target: target
@@ -637,7 +622,7 @@ struct AgentRunMCPToolService {
                     )
                 }
                 let capturedBindings = capturedSource.sourceWorktreeBindings
-                try agentModeVM.mcpReconcileExplicitTabSpawnWorktreeBindings(
+                try await agentModeVM.mcpReconcileExplicitTabSpawnWorktreeBindings(
                     sourceTabID: oracleLaunchSource.snapshot.tabID,
                     expectedSourceSessionID: sourceAgentSessionID,
                     expectedBindings: capturedBindings,
@@ -686,7 +671,7 @@ struct AgentRunMCPToolService {
             if let expectedRoutedWorktreeBindings,
                let spawnParentSessionID
             {
-                try agentModeVM.mcpRequireRoutedSpawnWorktreeBindings(
+                try await agentModeVM.mcpRequireRoutedSpawnWorktreeBindings(
                     expectedRoutedWorktreeBindings,
                     expectedParentSessionID: spawnParentSessionID,
                     target: target
@@ -698,7 +683,7 @@ struct AgentRunMCPToolService {
                 }
             #endif
             if let expectedExplicitTabWorktreeSource {
-                try agentModeVM.mcpRequireExplicitTabSpawnWorktreeBindings(
+                try await agentModeVM.mcpRequireExplicitTabSpawnWorktreeBindings(
                     sourceTabID: expectedExplicitTabWorktreeSource.tabID,
                     expectedSourceSessionID: expectedExplicitTabWorktreeSource.sessionID,
                     expectedBindings: expectedExplicitTabWorktreeSource.bindings,
@@ -767,7 +752,7 @@ struct AgentRunMCPToolService {
         let runParameterWorkspacePath: String?
         let modelParameterSelections: [ACPModelParameterSelection]
         do {
-            runParameterWorkspacePath = try agentModeVM.session(for: target.tabID, createIfNeeded: false)
+            runParameterWorkspacePath = try await agentModeVM.session(for: target.tabID, createIfNeeded: false)
                 .flatMap { try agentModeVM.effectiveWorkspacePath(for: $0) }
                 ?? workspace.repoPaths.first
             modelParameterSelections = try await selection.resolveParameters(
@@ -787,7 +772,7 @@ struct AgentRunMCPToolService {
                 targetWindow.workspaceManager.domainAuthorityAdmissionIssue(for: workspace.id)
             )
             lifecycleAdmissionAttempted = true
-            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                 target,
                 expectedWorkspaceID: workspace.id
             )
@@ -799,7 +784,7 @@ struct AgentRunMCPToolService {
             )
             #if DEBUG
                 await testBeforeProviderDispatch?()
-                try agentModeVM.requireCurrentMCPWorkspaceTarget(
+                try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                     target,
                     expectedWorkspaceID: workspace.id
                 )
@@ -813,10 +798,10 @@ struct AgentRunMCPToolService {
             if let residentActivationTarget,
                spawnParentSessionID == nil || spawnParentSessionID == residentActivationTarget.endpoint.sessionID
             {
-                try agentModeVM.mcpRequireResidentActivationFence(residentActivationTarget)
+                try await agentModeVM.mcpRequireResidentActivationFence(residentActivationTarget)
             }
             providerDispatchAttempted = true
-            modelParameterStagingRollback = try agentModeVM.mcpStageModelParameterSelections(
+            modelParameterStagingRollback = try await agentModeVM.mcpStageModelParameterSelections(
                 tabID: target.tabID,
                 agentRaw: selection.agentRaw,
                 modelRaw: selection.modelRaw,
@@ -877,7 +862,7 @@ struct AgentRunMCPToolService {
             if let modelParameterStagingRollback {
                 switch target.origin {
                 case .existingSession, .existingTab:
-                    agentModeVM.mcpRollbackStagedModelParameterSelections(modelParameterStagingRollback)
+                    await agentModeVM.mcpRollbackStagedModelParameterSelections(modelParameterStagingRollback)
                 case .createdForSessionResume, .createdNewTab:
                     break
                 }

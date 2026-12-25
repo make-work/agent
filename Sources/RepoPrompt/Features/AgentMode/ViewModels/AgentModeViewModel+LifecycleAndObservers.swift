@@ -38,32 +38,38 @@ extension AgentModeViewModel {
 
     /// Transitional app composition for the scope-owned link executor.
     func installBootstrapPlaceholderLinkExecution() {
-        w25_bootstrapRuntimeHostCompositionSync(useBootstrapPlaceholderLinks: true)
+        Task { [weak self] in
+            await self?.w25_bootstrapRuntimeHostComposition(useBootstrapPlaceholderLinks: true)
+        }
     }
 
     #if DEBUG
         /// Legacy test-only fallback for fixtures constructed without `MCPDomainRuntime` / canonical
         /// workspace host preparation.
         func installLegacyLinkExecution() {
-            w25_bootstrapRuntimeHostCompositionSync(useBootstrapPlaceholderLinks: false, usesSharedSkillCatalog: false)
+            Task { [weak self] in
+                await self?.w25_bootstrapRuntimeHostComposition(useBootstrapPlaceholderLinks: false, usesSharedSkillCatalog: false)
+            }
         }
     #endif
 
-    // W4-REMOVE: legacy sync test/cross-slice compat accessors
-    var interactionRuntime: AgentSessionInteractionRuntime {
-        runtimeSessionStore.interactions(routeID: runtimeHost.route.identity.routeID, approvalStore: applyEditsApprovalStore)
-    }
-
-    var usageRuntime: AgentSessionUsageRuntime {
-        runtimeSessionStore.usage
-    }
-
-    var streamRuntime: AgentSessionStreamRuntime {
-        runtimeSessionStore.stream
-    }
-
-    var mcpRuntime: AgentSessionMCPRuntime {
-        runtimeSessionStore.mcp
+    @discardableResult
+    func w25_ensureRunService() async -> AgentModeRunService {
+        let host = runtimeHost
+        if let existing = await AgentSessionActor.run(body: { host.scope.execution }) {
+            return existing
+        }
+        let hasActivation = await AgentSessionActor.run { host.workspaceActivation != nil }
+        let hasCanonical = canonicalWorkspaceHostPreparation != nil || hasActivation
+        precondition(!hasCanonical, "Compose canonical execution before attaching presentation.")
+        let execution = await makeRunServiceAsync()
+        return await AgentSessionActor.run {
+            if let existing = host.scope.execution {
+                return existing
+            }
+            host.scope.installExecution(execution)
+            return execution
+        }
     }
 
     /// Composition installs concrete execution services independently of the optional UI attachment.
@@ -81,55 +87,76 @@ extension AgentModeViewModel {
         }
     }
 
-    func makeRunService(
+    func makeRunServiceAsync(
         mcpServerEnabler: MCPServerEnabler? = nil,
         connectionPolicyInstaller: ConnectionPolicyInstaller? = nil,
         expectedPIDPolicyArmer: ((MCPBootstrapLeaseSpec) async -> Bool)? = nil
-    ) -> AgentModeRunService {
-        let publication = mcpRuntime
-        let dependencies = AgentModeRunService.Dependencies(
-            windowID: runtimeHost.route.identity.routeID,
-            connectionPolicyInstaller: connectionPolicyInstaller ?? self.connectionPolicyInstaller,
-            expectedPIDPolicyArmer: expectedPIDPolicyArmer ?? { spec in
-                guard spec.requiresExpectedAgentPID, let clientName = spec.clientName else {
-                    return !spec.requiresExpectedAgentPID
+    ) async -> AgentModeRunService {
+        let host = runtimeHost
+        let resolvedEnabler = mcpServerEnabler ?? self.mcpServerEnabler
+        let resolvedInstaller = connectionPolicyInstaller ?? self.connectionPolicyInstaller
+        let resolvedArmer: @Sendable (MCPBootstrapLeaseSpec) async -> Bool = expectedPIDPolicyArmer ?? { spec in
+            guard spec.requiresExpectedAgentPID, let clientName = spec.clientName else {
+                return !spec.requiresExpectedAgentPID
+            }
+            return await ServerNetworkManager.shared.requireExpectedAgentPIDForPendingPolicy(
+                for: clientName,
+                runID: spec.runID,
+                windowID: spec.windowID
+            )
+        }
+        let shouldManageCodex = shouldManageCodexTooling
+        let toolCanceller = mcpRunToolCanceller
+        let perf = perfRecorder
+        let windowState = w25_presentationWindowState
+        return await AgentSessionActor.run {
+            let publication = host.scope.mcp
+            let dependencies = AgentModeRunService.Dependencies(
+                windowID: host.route.identity.routeID,
+                connectionPolicyInstaller: resolvedInstaller,
+                expectedPIDPolicyArmer: resolvedArmer,
+                mcpServerEnabler: resolvedEnabler,
+                codexCoordinator: host.codexCoordinator,
+                claudeCoordinator: host.claudeCoordinator,
+                shouldManageCodexTooling: shouldManageCodex,
+                providerRuntimePermissionResolver: { [providerBindingService = host.providerBindingService] agent, profile in
+                    providerBindingService.runtimePermission(for: agent, profile: profile)
+                },
+                bindPendingOracleReviewContext: { tabID, runID in
+                    publication.mcpBindPendingAgentRunOracleReviewContext(tabID: tabID, runID: runID)
+                },
+                cancelMCPToolsForRun: { runID, reason in
+                    _ = toolCanceller(runID, reason)
+                },
+                awaitNoActiveMCPTools: { [tools = host.route.toolExecutionRuntime] runID in
+                    try await tools.awaitNoActiveToolExecutions(runID: runID)
+                },
+                activeAgentRunWaitQuery: { [tools = host.route.toolExecutionRuntime] runID in
+                    tools.hasActiveChildAgentRunWaits(runID: runID)
+                },
+                childAgentRunWaitDrainTimeoutSeconds: AgentSessionRuntimeHost.childAgentRunWaitDrainTimeoutSeconds
+            )
+            let inputEnvSource = host.w25RuntimeInputEnvironmentSource(
+                hadWorkspaceOwner: host.workspaceActivation != nil,
+                workspace: { [weak host] in
+                    let active = host?.w25Aux.workspaceInputs.activeWorkspace
+                    return (active?.id, active != nil)
                 }
-                return await ServerNetworkManager.shared.requireExpectedAgentPIDForPendingPolicy(
-                    for: clientName,
-                    runID: spec.runID,
-                    windowID: spec.windowID
-                )
-            },
-            mcpServerEnabler: mcpServerEnabler ?? self.mcpServerEnabler,
-            codexCoordinator: codexCoordinator,
-            claudeCoordinator: claudeCoordinator,
-            shouldManageCodexTooling: shouldManageCodexTooling,
-            providerRuntimePermissionResolver: { [providerBindingService] agent, profile in
-                providerBindingService.runtimePermission(for: agent, profile: profile)
-            },
-            bindPendingOracleReviewContext: { tabID, runID in
-                publication.mcpBindPendingAgentRunOracleReviewContext(tabID: tabID, runID: runID)
-            },
-            cancelMCPToolsForRun: { [mcpRunToolCanceller] runID, reason in
-                _ = mcpRunToolCanceller(runID, reason)
-            },
-            awaitNoActiveMCPTools: { [tools = runtimeHost.route.toolExecutionRuntime] runID in
-                try await tools.awaitNoActiveToolExecutions(runID: runID)
-            },
-            activeAgentRunWaitQuery: { [tools = runtimeHost.route.toolExecutionRuntime] runID in
-                tools.hasActiveChildAgentRunWaits(runID: runID)
-            },
-            childAgentRunWaitDrainTimeoutSeconds: AgentSessionRuntimeHost.childAgentRunWaitDrainTimeoutSeconds
-        )
-        return runtimeHost.makeExecution(
-            dependencies: dependencies,
-            inputEnvironmentForSession: { [source = runtimeInputEnvironmentSource] _ in source() },
-            sessionTitle: { [weak manager = workspaceManager] session in
-                AgentSessionRestoreSupport.normalizedSessionTitle(manager?.composeTabName(with: session.tabID))
-            },
-            prepareLaunch: { nil },
-            perfRecorder: perfRecorder
-        )
+            )
+            return host.makeExecution(
+                dependencies: dependencies,
+                inputEnvironmentForSession: { _ in
+                    inputEnvSource()
+                },
+                sessionTitle: { session in
+                    AgentSessionRestoreSupport.normalizedSessionTitle(
+                        windowState.withLock { $0.tabDisplayNamesByID[session.tabID] }
+                    )
+                },
+                prepareLaunch: { nil },
+                perfRecorder: perf
+            )
+        }
     }
 
     func startFollowUpRun(for session: TabSession, instruction: TabSession.PendingInstruction) async {
@@ -186,7 +213,7 @@ extension AgentModeViewModel {
     /// No activation is published until consent and asynchronous eligibility both succeed.
     func armComputerUseForLocalUser(
         session: TabSession,
-        inputIsCurrent: @escaping @MainActor () -> Bool = { true },
+        inputIsCurrent: @escaping @Sendable () async -> Bool = { true },
         confirmOptIn: (() async -> Bool)? = nil
     ) async -> String? {
         guard let tabID = w25_tabID(for: session) else {
@@ -203,10 +230,10 @@ extension AgentModeViewModel {
     func armComputerUseForLocalUser(
         tabID: UUID,
         expectedSessionIdentity: ObjectIdentifier,
-        inputIsCurrent: @escaping @MainActor () -> Bool = { true },
+        inputIsCurrent: @escaping @Sendable () async -> Bool = { true },
         confirmOptIn: (() async -> Bool)? = nil
     ) async -> String? {
-        guard inputIsCurrent(),
+        guard await inputIsCurrent(),
               currentTabID == tabID,
               let session = sessions[tabID],
               ObjectIdentifier(session) == expectedSessionIdentity,
@@ -249,9 +276,9 @@ extension AgentModeViewModel {
                 await self?.requestUIRefresh(tabID: tabID, urgent: true)
             }
         }
-        func presenterIsCurrent() -> Bool {
-            inputIsCurrent()
-                && !Task.isCancelled
+        func presenterIsCurrent() async -> Bool {
+            guard await inputIsCurrent() else { return false }
+            return !Task.isCancelled
                 && runtimeHost === host
                 && currentTabID == tabID
                 && sessions[tabID].map(ObjectIdentifier.init) == expectedSessionIdentity
@@ -259,7 +286,7 @@ extension AgentModeViewModel {
                 && sessions[tabID].map { computerUseComposerProps(session: $0).isVisible } == true
         }
         func verifyStillCurrent() async -> (Bool, String?) {
-            guard presenterIsCurrent() else { return (false, nil) }
+            guard await presenterIsCurrent() else { return (false, nil) }
             let check = await host.w25_verifyComputerUseArmingOrigin(
                 tabID: tabID,
                 expectedSessionIdentity: expectedSessionIdentity,
@@ -269,7 +296,8 @@ extension AgentModeViewModel {
                 expectedGeneration: generation,
                 isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption
             )
-            return (check.isCurrent && presenterIsCurrent(), check.operationAdmissionFailureMessage)
+            let isStillCurrent = await presenterIsCurrent()
+            return (check.isCurrent && isStillCurrent, check.operationAdmissionFailureMessage)
         }
         let (initialOK, _) = await verifyStillCurrent()
         guard initialOK else { return CodexComputerUseWorkflow.ineligibleMessage }
@@ -387,7 +415,8 @@ extension AgentModeViewModel {
         // Required persistence is the only vetoable removal phase.
         listeners.addToken(
             promptManager.setComposeTabsRemovalPreflight(prepareExactStash: { [weak self] bindings, workspaceID in
-                self?.prepareExactStashRuntimeCleanup(bindings: bindings, workspaceID: workspaceID) ?? { [] }
+                guard let self else { return { [] } }
+                return await self.prepareExactStashRuntimeCleanup(bindings: bindings, workspaceID: workspaceID)
             }) { [weak self] tabIDs, reason, workspaceID in
                 guard let self else { return .proceed }
                 return await preflightComposeTabsRemoval(tabIDs, reason: reason, workspaceID: workspaceID)
@@ -928,7 +957,10 @@ extension AgentModeViewModel {
                     && snapshot?.isInterrupted == false
                     && snapshot?.terminalFailure == nil
             } ?? false
-            if recoveryClaim.state == .accepted, let handle = target.creationHandle,
+            let claimState = runtimeHost.w25SnapshotCache.withLock {
+                $0.provisionalClaimStateByRecoveryID[recoveryClaim.identity.recoveryID]
+            } ?? .provisional
+            if claimState == .accepted, let handle = target.creationHandle,
                freshSessionCreationIsCurrent(handle),
                snapshotIsAuthoritativeForHandle
             {
@@ -936,7 +968,7 @@ extension AgentModeViewModel {
                 return
             }
             guard outstandingProvisionalMCPSessionTargetMatches(target),
-                  recoveryClaim.state == .provisional,
+                  claimState == .provisional,
                   mcpSessionTargetDiscardAuthorityIsCurrent(target),
                   pendingMCPSessionTargetDiscards[recoveryClaim.identity.recoveryID] == nil,
                   retiringMCPSessionTargetDiscardSessionIDByRecoveryID[
@@ -1374,6 +1406,7 @@ extension AgentModeViewModel {
         }
         ui.sharedSession.closeForWindow()
         windowCloseState.hasDetachedPresentation = true
+        w25_syncPresentationWindowState()
         withdrawUnpublishedComposerSubmissionsForPresentationLoss()
         detachRunPresentation()
         cleanUpClosingPresentation()
@@ -1418,6 +1451,7 @@ extension AgentModeViewModel {
         }
         guard !hasPreparedForWindowClose else { return }
         windowCloseState.hasPrepared = true
+        w25_syncPresentationWindowState()
         w25_hostIsRetiring = true
         ui.sharedSession.closeForWindow()
         workspaceAdoption?.refuse()

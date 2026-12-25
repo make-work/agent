@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 import RepoPromptVCS
@@ -73,8 +74,13 @@ struct AgentExploreMCPToolService {
         }
     }
 
-    @MainActor private final class StartProgress {
-        var sessionIDs: [UUID] = []
+    private final class StartProgress: Sendable {
+        private let lock = OSAllocatedUnfairLock<[UUID]>(initialState: [])
+
+        var sessionIDs: [UUID] {
+            get { lock.withLock { $0 } }
+            set { lock.withLock { $0 = newValue } }
+        }
     }
 
     #if DEBUG
@@ -131,7 +137,7 @@ struct AgentExploreMCPToolService {
                 if id == raceOutcome.expiredActivatedSessionID {
                     await snapshots.append(AgentRunMCPToolService.startExpirySnapshotAsync(sessionID: id, agentModeVM: agentModeVM))
                 } else {
-                    snapshots.append(agentModeVM.mcpSnapshot(sessionID: id) ?? .expired(sessionID: id))
+                    snapshots.append(await agentModeVM.mcpSnapshot(sessionID: id) ?? .expired(sessionID: id))
                 }
             }
             var object = batchStartValue(sessionIDs: ids, result: "poll", snapshots: snapshots).objectValue ?? [:]
@@ -284,7 +290,7 @@ struct AgentExploreMCPToolService {
 
         let agentModeVM = targetWindow.agentModeViewModel
         let caller = try await resolveExploreCaller(metadata: metadata, agentModeVM: agentModeVM)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: caller.sourceTabID, isExploreOnly: true)
+        try await agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: caller.sourceTabID, isExploreOnly: true)
 
         let selection = try AgentMCPSelectionResolver.resolve(
             modelID: nil,
@@ -332,7 +338,7 @@ struct AgentExploreMCPToolService {
         }
     }
 
-    @MainActor private struct ExploreSetup {
+    private struct ExploreSetup {
         let started: [StartedExploreRun]
         let expiredIDs: [UUID]?
         let expiredActivatedSessionID: UUID?
@@ -358,7 +364,7 @@ struct AgentExploreMCPToolService {
                 #if DEBUG
                     await testBeforeChildWorktreePreparation?(index, target)
                 #endif
-                try context.agentModeVM.requireCurrentMCPWorkspaceTarget(
+                try await context.agentModeVM.requireCurrentMCPWorkspaceTarget(
                     target,
                     expectedWorkspaceID: context.expectedWorkspaceID
                 )
@@ -408,7 +414,7 @@ struct AgentExploreMCPToolService {
                 for: context.expectedWorkspaceID
             )
         )
-        try context.agentModeVM.requireCurrentMCPWorkspaceTarget(
+        try await context.agentModeVM.requireCurrentMCPWorkspaceTarget(
             target,
             expectedWorkspaceID: context.expectedWorkspaceID
         )
@@ -419,7 +425,7 @@ struct AgentExploreMCPToolService {
         // a failed explore start discards its target rather than restoring it. A role without a
         // pin resolves to an empty array, which stages nothing.
         try expiry.throwIfExpired()
-        _ = try context.agentModeVM.mcpStageModelParameterSelections(
+        _ = try await context.agentModeVM.mcpStageModelParameterSelections(
             tabID: target.tabID,
             agentRaw: selection.agentRaw,
             modelRaw: selection.modelRaw,
@@ -473,7 +479,7 @@ struct AgentExploreMCPToolService {
         agentModeVM: AgentModeViewModel
     ) async throws -> (sourceTabID: UUID, sourceSessionID: UUID) {
         guard let sourceTabID = await resolveSpawnSourceTabID(metadata),
-              let sourceSession = agentModeVM.session(for: sourceTabID, createIfNeeded: false),
+              let sourceSession = await agentModeVM.session(for: sourceTabID, createIfNeeded: false),
               let controlContext = await AgentSessionMCPBridge.exploreCallerControlContext(session: sourceSession)
         else {
             throw MCPError.invalidParams("agent_explore is only available from MCP-started Agent Mode sessions with a non-explore role.")

@@ -9,8 +9,8 @@ extension AgentModeViewModel {
     func refreshOracleBackgroundCancelTarget(owner: OracleBackgroundInvocationRegistry.Owner) {
         let host = runtimeHost
         let registry = oracleBackgroundRegistry
-        let epoch = !registry.admissionIsClosed(for: owner) && registry.hasLiveOwner(owner)
-            ? registry.awarenessVersion(for: owner).epoch : nil
+        let epoch = !registry.admissionIsClosedSnapshot(for: owner) && registry.hasLiveOwnerSnapshot(owner)
+            ? registry.awarenessVersionSnapshot(for: owner).epoch : nil
         guard oracleBackgroundLiveEpochs[owner] != epoch else { return }
         // Publish the registry epoch immediately; the actor hop only gates the UI refresh.
         oracleBackgroundLiveEpochs[owner] = epoch
@@ -26,14 +26,28 @@ extension AgentModeViewModel {
     }
 
     func composerOracleBackgroundCancelTarget(tabID: UUID?) -> OracleBackgroundCancelTarget? {
-        runtimeHost.w25ComposerOracleBackgroundCancelTarget(
-            tabID: tabID, workspaceID: workspaceManager?.activeWorkspaceID, liveEpochs: oracleBackgroundLiveEpochs,
-            isEpochCurrent: isOracleBackgroundEpochCurrent
+        guard let tabID,
+              let snapshot = runtimeHost.w25_cachedTabSnapshot(for: tabID),
+              !snapshot.runState.isActive,
+              snapshot.activeRunAttemptID == nil,
+              !snapshot.bindingTransitionInProgress,
+              let owner = snapshot.oracleBackgroundOwner,
+              snapshot.persistentBinding == owner.binding,
+              workspaceManager?.activeWorkspaceID == owner.workspaceID,
+              let epoch = oracleBackgroundLiveEpochs[owner],
+              isOracleBackgroundEpochCurrent(owner: owner, epoch: epoch)
+        else { return nil }
+        return .init(
+            owner: owner,
+            epoch: epoch,
+            session: sessions[tabID],
+            parentTerminalCommitID: snapshot.lastTerminalCommitID
         )
     }
 
     private func isOracleBackgroundEpochCurrent(owner: OracleBackgroundInvocationRegistry.Owner, epoch: UUID) -> Bool {
-        !oracleBackgroundRegistry.admissionIsClosed(for: owner) && oracleBackgroundRegistry.awarenessVersion(for: owner).epoch == epoch
+        !oracleBackgroundRegistry.admissionIsClosedSnapshot(for: owner)
+            && oracleBackgroundRegistry.awarenessVersionSnapshot(for: owner).epoch == epoch
     }
 
     @discardableResult
@@ -59,11 +73,12 @@ extension AgentModeViewModel {
 
     /// The guarded target behind the composer Stop button; `nil` when there is nothing to stop.
     func composerRunCancelTarget(tabID: UUID?) -> AgentRunCancelTarget? {
-        runtimeHost.w25ComposerRunCancelTarget(tabID: tabID)
+        tabID.flatMap { runtimeHost.w25_cachedTabSnapshot(for: $0)?.runCancelTarget }
     }
 
     func composerSessionSnapshot(for tabID: UUID, session explicitSession: TabSession? = nil) -> AgentComposerSessionSnapshot? {
-        runtimeHost.w25ComposerSessionSnapshot(tabID: tabID, session: explicitSession)
+        let resolvedTabID = explicitSession?.tabID ?? tabID
+        return runtimeHost.w25_cachedTabSnapshot(for: resolvedTabID)?.composerSessionSnapshot
     }
 
     func makeComposerProps(tabID: UUID? = nil) -> AgentComposerProps {
@@ -72,7 +87,7 @@ extension AgentModeViewModel {
 
     /// Pure presentation: no companion lookup, configuration IO, or permission probing.
     func computerUseComposerProps(session: AgentTabSession?) -> AgentComputerUseComposerProps {
-        runtimeHost.w25ComputerUseComposerProps(session: session)
+        computerUseComposerProps(snapshot: session.flatMap { composerSessionSnapshot(for: $0.tabID) })
     }
 
     func computerUseComposerProps(snapshot: AgentComposerSessionSnapshot?) -> AgentComputerUseComposerProps {
@@ -85,20 +100,88 @@ extension AgentModeViewModel {
     }
 
     func acpModelParameterControls(session: TabSession?, agent: AgentProviderKind? = nil, model: String? = nil) -> [AgentComposerModelParameterControlProps] {
-        runtimeHost.w25ACPModelParameterControls(
-            session: session, selectedAgent: agent ?? selectedAgent, selectedModelRaw: model ?? selectedModelRaw,
-            openCodeModelParameterObservation: openCodeModelParameterObservation, fallbackWorkspacePath: workspacePathProvider()
+        let snapshot = session.flatMap { runtimeHost.w25_cachedTabSnapshot(for: $0.tabID) }
+        return AgentSessionRuntimeHost.w25ACPModelParameterControls(
+            worktreeBindings: snapshot?.worktreeBindings,
+            persistedSelections: snapshot?.acpModelParameterSelections ?? [],
+            selectedAgent: agent ?? selectedAgent,
+            selectedModelRaw: model ?? selectedModelRaw,
+            openCodeModelParameterObservation: openCodeModelParameterObservation,
+            fallbackWorkspacePath: workspacePathProvider()
         )
     }
 
+    func makeComposerSubmitTargetAsync(tabID: UUID?, session: TabSession?) async -> AgentComposerSubmitTarget? {
+        let activationAllowsSubmission = refusedWorkspaceActivationOwner == nil
+            && (canonicalWorkspaceHostPreparation == nil || !isAwaitingWorkspaceAdoption)
+        guard let tabID, activationAllowsSubmission else { return nil }
+        let carrierSessionID = explicitActiveSessionID(for: tabID)
+        if runtimeHost.w25_cachedTabSnapshot(for: session?.tabID ?? tabID) == nil,
+           session == nil,
+           isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
+           carrierSessionID == nil
+        {
+            _ = await self.session(for: tabID)
+        }
+        return makeComposerSubmitTarget(tabID: tabID, session: session)
+    }
+
     func makeComposerSubmitTarget(tabID: UUID?, session: TabSession?) -> AgentComposerSubmitTarget? {
-        runtimeHost.w25MakeComposerSubmitTarget(
-            tabID: tabID, session: session, activationAllowsSubmission: refusedWorkspaceActivationOwner == nil
-                && (canonicalWorkspaceHostPreparation == nil || !isAwaitingWorkspaceAdoption),
-            workspaceSwitchInFlight: workspaceSwitchInFlight,
-            allowsMaterialization: isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
-            initialStartLocation: { initialStartLocationProps(tabID: $0)?.selection },
-            carrierSessionID: explicitActiveSessionID(for:), materialize: { self.session(for: $0) }
+        let activationAllowsSubmission = refusedWorkspaceActivationOwner == nil
+            && (canonicalWorkspaceHostPreparation == nil || !isAwaitingWorkspaceAdoption)
+        guard let tabID, activationAllowsSubmission else { return nil }
+        let expectedInitialStartLocation = initialStartLocationProps(tabID: tabID)?.selection
+        guard !workspaceSwitchInFlight || (expectedInitialStartLocation ?? .local) != .local else { return nil }
+        let carrierSessionID = explicitActiveSessionID(for: tabID)
+        let snapshot = runtimeHost.w25_cachedTabSnapshot(for: session?.tabID ?? tabID)
+        if snapshot == nil, session == nil,
+           isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
+           carrierSessionID == nil
+        {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.session(for: tabID)
+                self.syncComposerUIState(tabID: tabID)
+            }
+        }
+        guard let snapshot,
+              snapshot.operationAdmissionFailureMessage == nil,
+              !snapshot.isComposerSubmissionInFlight,
+              !snapshot.isPreparingInitialWorktree,
+              !snapshot.isChangingExecutionLocation
+        else { return nil }
+        let expectedSourceAgentSessionID = snapshot.activeAgentSessionID ?? carrierSessionID
+        let route: AgentComposerSubmitTarget.Route
+        let writerIdentity: AgentSessionRuntimeStore.WriterIdentity?
+        if carrierSessionID != nil {
+            guard expectedSourceAgentSessionID != nil,
+                  let admitted = snapshot.admittedRestoredWriterIdentity
+            else { return nil }
+            writerIdentity = admitted
+            route = .existingAgentSession
+        } else {
+            guard expectedSourceAgentSessionID == nil,
+                  !snapshot.runState.isActive,
+                  snapshot.activeRunID == nil,
+                  snapshot.activeRunAttemptID == nil
+            else { return nil }
+            writerIdentity = nil
+            route = .createAgentSessionFromSourceTab
+        }
+        guard !snapshot.runState.isActive || snapshot.activeRunID != nil else { return nil }
+        return AgentComposerSubmitTarget(
+            tabID: tabID,
+            route: route,
+            expectedSourceTabSessionIdentity: snapshot.sessionObjectID,
+            expectedSourceAgentSessionID: expectedSourceAgentSessionID,
+            expectedPersistentBindingIdentity: snapshot.persistentBinding,
+            expectedBindingTransitionGeneration: snapshot.bindingTransitionGeneration,
+            expectedRunState: snapshot.runState,
+            expectedRunID: snapshot.activeRunID,
+            expectedRunAttemptID: snapshot.activeRunAttemptID,
+            expectedSubmissionToken: snapshot.composerSubmissionToken,
+            expectedInitialStartLocation: expectedInitialStartLocation,
+            expectedWriterIdentity: writerIdentity
         )
     }
 

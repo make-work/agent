@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 
@@ -294,7 +295,11 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         case replaced
     }
 
-    weak var delegate: AgentWorkspaceSessionIndexStoreDelegate?
+    weak var delegate: AgentWorkspaceSessionIndexStoreDelegate? {
+        didSet {
+            syncOffMainSnapshot()
+        }
+    }
     var onSessionIndexMembershipChange: (@MainActor (SessionIndexMembershipChange) -> Void)?
 
     private var suppressDelegateNotifications = false
@@ -309,6 +314,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
 
     @Published private(set) var sessionIndex: [UUID: AgentSessionIndexEntry] = [:] {
         didSet {
+            DelegationDisplayNames.recordSessionTitles(sessionIndex)
             if !isApplyingSessionIndexDelta {
                 sessionIDsByTabID.removeAll(keepingCapacity: true)
                 for entry in sessionIndex.values {
@@ -318,6 +324,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
                     onSessionIndexMembershipChange?(.replaced)
                 }
             }
+            syncOffMainSnapshot()
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionIndex)
         }
@@ -332,6 +339,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
 
     @Published private(set) var sessionListCacheReady: Bool = false {
         didSet {
+            syncOffMainSnapshot()
             guard sessionListCacheReady != oldValue else { return }
             if !suppressMembershipNotification {
                 onSessionIndexMembershipChange?(.replaced)
@@ -343,11 +351,62 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
 
     // MARK: - Owner / epoch state
 
+    struct W25SessionIndexSnapshot: Sendable {
+        var latestOwner: SessionIndexOwner?
+        var owner: SessionIndexOwner?
+        var readyOwner: SessionIndexOwner?
+        var sessionListCacheReady: Bool = false
+        var ownerValidatedSessionListCacheReady: Bool = false
+        var ownerValidatedSessionIndex: [UUID: AgentSessionIndexEntry] = [:]
+        var isOwnerCurrent: Bool = false
+    }
+
+    private nonisolated let ownerSnapshotLock = OSAllocatedUnfairLock<W25SessionIndexSnapshot>(initialState: W25SessionIndexSnapshot())
+
+    nonisolated func w25_snapshot() -> W25SessionIndexSnapshot {
+        ownerSnapshotLock.withLock { $0 }
+    }
+
+    nonisolated var latestSessionIndexOwnerSnapshot: SessionIndexOwner? {
+        ownerSnapshotLock.withLock { $0.latestOwner }
+    }
+
+    nonisolated var sessionIndexOwnerSnapshot: SessionIndexOwner? {
+        ownerSnapshotLock.withLock { $0.owner }
+    }
+
+    private func syncOffMainSnapshot() {
+        let current = sessionIndexOwner
+        let isCurrent = current.map { isOwnerCurrent($0) } ?? false
+        let snapshot = W25SessionIndexSnapshot(
+            latestOwner: latestSessionIndexOwner,
+            owner: current,
+            readyOwner: sessionListCacheReadyOwner,
+            sessionListCacheReady: sessionListCacheReady,
+            ownerValidatedSessionListCacheReady: ownerValidatedSessionListCacheReady,
+            ownerValidatedSessionIndex: isCurrent ? sessionIndex : [:],
+            isOwnerCurrent: isCurrent
+        )
+        ownerSnapshotLock.withLock { $0 = snapshot }
+    }
+
     private(set) var sessionIndexActivationEpoch: UInt64 = 0
-    private(set) var latestSessionIndexOwner: SessionIndexOwner?
-    private(set) var sessionIndexOwner: SessionIndexOwner?
+    private(set) var latestSessionIndexOwner: SessionIndexOwner? {
+        didSet {
+            syncOffMainSnapshot()
+        }
+    }
+    private(set) var sessionIndexOwner: SessionIndexOwner? {
+        didSet {
+            syncOffMainSnapshot()
+        }
+    }
     private(set) var sessionListSortDatesOwner: SessionIndexOwner?
-    private(set) var sessionListCacheReadyOwner: SessionIndexOwner?
+    private(set) var sessionListCacheReadyOwner: SessionIndexOwner? {
+        didSet {
+            syncOffMainSnapshot()
+        }
+    }
 
     // MARK: - Local overlay (optimistic upserts/removals before refresh completes)
 

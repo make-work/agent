@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import MCP
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
@@ -91,7 +92,7 @@ enum DelegationScopeRequestError: Error, Equatable {
 /// never replaces them: nothing here touches link grants, passive notices, claims, or wake policy.
 ///
 /// Held by `AgentSessionLinkRuntimeBridge.shared.delegationScopes`; it is not itself a singleton.
-@MainActor
+@AgentSessionActor
 final class DelegationScopeRuntime {
     enum PersistenceMode: Equatable {
         case requiresStore
@@ -107,7 +108,7 @@ final class DelegationScopeRuntime {
     }
 
     /// Main-actor UI state holder pushed plain snapshots from this runtime and `confirmations`.
-    let presentation = AgentSessionLinkPresentation()
+    let presentation: AgentSessionLinkPresentation
 
     private(set) var availability: Availability {
         willSet { if (availability == .terminating) != (newValue == .terminating) { ServerNetworkManager.catalogAdvertisementDidChange() } }
@@ -143,9 +144,9 @@ final class DelegationScopeRuntime {
 
     static let maxPendingRequestsPerSession = 4
     static let maxReasonUTF8Bytes = 500
-    static let minimumExpirySeconds = 60
+    nonisolated static let minimumExpirySeconds = 60
     /// Agent-proposed lifetimes are capped at 30 days.
-    static let maximumExpirySeconds = 30 * 24 * 60 * 60
+    nonisolated static let maximumExpirySeconds = 30 * 24 * 60 * 60
     /// Bounded retention of decided requests so `scope_status` can still report them.
     static let maxRetainedRequests = 256
 
@@ -173,25 +174,12 @@ final class DelegationScopeRuntime {
     /// When on, delegation requests are approved without a card. An agent cannot enable it via `app_settings`.
     static let autoApproveAllRequestsKey = OverseerGlobalAutoApprove.defaultsKey
     static var autoApproveAllRequestsDefault: Bool {
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated { OverseerGlobalAutoApprove.userChoice }
-        }
-        if Bundle.main.bundleURL.pathExtension == "xctest" || NSClassFromString("XCTestCase") != nil {
-            return false
-        }
-        #if DEBUG
-            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return false }
-        #endif
-        let identity = MCPFilesystemIdentity.current
-        return identity.authorityChoice("agentMode.delegation.autoApproveAllRequests", in: .standard, default: identity.grantsOverseerFullAccessByDefault)
+        OverseerGlobalAutoApprove.userChoice
     }
 
     /// Raw setting input, injectable per runtime for tests. Only `authorization` (the engine) reads it.
-    var isGlobalAutoApproveEnabled: @MainActor () -> Bool = {
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated { OverseerGlobalAutoApprove.isEnabled() }
-        }
-        return DelegationScopeRuntime.autoApproveAllRequestsDefault
+    var isGlobalAutoApproveEnabled: @AgentSessionActor () -> Bool = {
+        OverseerGlobalAutoApprove.isEnabled()
     }
 
     /// This runtime's single authorization engine: full access versus restricted delegation.
@@ -232,16 +220,16 @@ final class DelegationScopeRuntime {
     // Request-specific continuation outcomes intentionally do not use this set.
     private var announcedGrantDecisions: Set<UUID> = []
     let linkConsent = DomainDelegationScopeLinkConsent()
-    var liveScopesDidChange: (@MainActor () -> Void)?
-    var scopesDidInvalidate: (@MainActor (Set<UUID>) -> Void)?
-    private var overseeContinuations: [UUID: @MainActor (DomainDelegationScopeRecord) async -> Void] = [:]
+    var liveScopesDidChange: (@AgentSessionActor () -> Void)?
+    var scopesDidInvalidate: (@AgentSessionActor (Set<UUID>) -> Void)?
+    private var overseeContinuations: [UUID: @AgentSessionActor (DomainDelegationScopeRecord) async -> Void] = [:]
     // Initial link/delivery receipts are task facts, not authority. Keep them with the bounded
     // request ledger so an unchanged client key can inspect a partial result without redelivery.
     private var overseeInitialRequests: Set<UUID> = []
     private var overseeInitialOutcomes: [UUID: Value] = [:]
     // A resumed waiter can still be cancelled or fail its caller check. Only
     // the original invocation can acknowledge or release this fallback.
-    private var pendingOverseeConfirmations: [UUID: @MainActor () -> Void] = [:]
+    private var pendingOverseeConfirmations: [UUID: @AgentSessionActor () -> Void] = [:]
     private var overseeInitialWaiters: [UUID: [UUID: CheckedContinuation<Value, Never>]] = [:]
 
     // Retain only process-local task identity, never consent. A short completed-task window
@@ -253,8 +241,8 @@ final class DelegationScopeRuntime {
             overseeInitialWaiters[id]?[id] != nil
         }
 
-        var test_scopeDecision: (@MainActor (UUID, String) -> Void)?
-        var test_decisionDeliveryAttempted: (@MainActor (DelegationDecisionDeliveryOutcome) -> Void)?
+        var test_scopeDecision: (@AgentSessionActor (UUID, String) -> Void)?
+        var test_decisionDeliveryAttempted: (@AgentSessionActor (DelegationDecisionDeliveryOutcome) -> Void)?
         var test_decisionStartRetryDelay: Duration?
         var test_pendingDecisionCount: Int {
             decisions.count
@@ -393,33 +381,34 @@ final class DelegationScopeRuntime {
     }
 
     private var deletedSessionIDs: Set<UUID> = []
-    private let windows: @MainActor () -> [WindowState]
-    private let now: @MainActor () -> Date
-    private let sleepForExpiry: @MainActor (TimeInterval) async throws -> Void
+    private let windows: @AgentSessionActor () -> [WindowState]
+    private let now: @AgentSessionActor () -> Date
+    private let sleepForExpiry: @AgentSessionActor (TimeInterval) async throws -> Void
     private var expiryTask: Task<Void, Never>?
     private var expiryDeadline: Date?
     private var expiryGeneration: UUID?
-    private let makeUUID: @MainActor () -> UUID
-    private let notifyCatalogChanged: @MainActor (UUID) -> Void
+    private let makeUUID: @AgentSessionActor () -> UUID
+    private let notifyCatalogChanged: @AgentSessionActor (UUID) -> Void
 
     init(
         persistenceMode: PersistenceMode,
-        now: @escaping @MainActor () -> Date = Date.init,
-        sleepForExpiry: @escaping @MainActor (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
-        makeUUID: @escaping @MainActor () -> UUID = UUID.init,
+        now: @escaping @AgentSessionActor () -> Date = Date.init,
+        sleepForExpiry: @escaping @AgentSessionActor (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+        makeUUID: @escaping @AgentSessionActor () -> UUID = UUID.init,
         confirmations: BatchConfirmationCoordinator? = nil,
-        windows: (@MainActor () -> [WindowState])? = nil,
-        notifyCatalogChanged: @escaping @MainActor (UUID) -> Void = { sessionID in
+        presentation: AgentSessionLinkPresentation = AgentSessionLinkPresentation(),
+        windows: (@AgentSessionActor () -> [WindowState])? = nil,
+        notifyCatalogChanged: @escaping @AgentSessionActor (UUID) -> Void = { sessionID in
             // Forced: a scope change alters `session_admin` eligibility without changing any link
             // fact, so the link-only change detection would otherwise skip the relist.
             Task { await ServerNetworkManager.shared.notifyToolListChangedForAgentSession(sessionID, forceRelist: true) }
         }
     ) {
+        self.presentation = presentation
         self.persistenceMode = persistenceMode
         availability = persistenceMode == .ephemeral ? .ephemeral : .awaitingStore
         self.windows = windows ?? {
-            guard Thread.isMainThread else { return [] }
-            return MainActor.assumeIsolated { WindowStatesManager.shared.allWindows }
+            WindowStatesManager.liveWindowsSnapshot()
         }
         self.now = now
         self.sleepForExpiry = sleepForExpiry
@@ -961,7 +950,7 @@ final class DelegationScopeRuntime {
 
     /// A retry joining after card approval cannot consume the original caller's notice.
     func completeOverseeInitialOutcome(
-        requestID: UUID, value: Value, ifNotReturned notify: (@MainActor () -> Void)? = nil
+        requestID: UUID, value: Value, ifNotReturned notify: (@AgentSessionActor () -> Void)? = nil
     ) {
         guard overseeInitialOutcomes[requestID] == nil else { return }
         overseeInitialOutcomes[requestID] = value
@@ -1002,7 +991,7 @@ final class DelegationScopeRuntime {
                 else { overseeInitialWaiters[requestID, default: [:]][waiterID] = continuation }
             }
         } onCancel: {
-            Task { @MainActor [weak self] in
+            Task { @AgentSessionActor [weak self] in
                 guard let self, let waiter = overseeInitialWaiters[requestID]?.removeValue(forKey: waiterID) else { return }
                 waiter.resume(returning: overseeWaitInterrupted(requestID: requestID))
             }
@@ -1022,7 +1011,7 @@ final class DelegationScopeRuntime {
     /// Registers the already-requested exact-target task, not approval. Only the user's real
     /// approval transition below may start it. Repeating a tool call cannot replace its payload.
     func installOverseeContinuation(
-        requestID: UUID, continuation: @escaping @MainActor (DomainDelegationScopeRecord) async -> Void
+        requestID: UUID, continuation: @escaping @AgentSessionActor (DomainDelegationScopeRecord) async -> Void
     ) -> Bool {
         guard requests[requestID]?.state == .pending, overseeContinuations[requestID] == nil else { return false }
         overseeContinuations[requestID] = continuation
@@ -1063,7 +1052,7 @@ final class DelegationScopeRuntime {
 
     private func startOverseeContinuation(
         request: DelegationScopeRequest, record: DomainDelegationScopeRecord,
-        continuation: @escaping @MainActor (DomainDelegationScopeRecord) async -> Void
+        continuation: @escaping @AgentSessionActor (DomainDelegationScopeRecord) async -> Void
     ) {
         #if DEBUG
             test_activeOverseeContinuationCount += 1
@@ -1208,14 +1197,10 @@ final class DelegationScopeRuntime {
     /// The physical, loaded presentation shared by scope and batch approval. Catalog copies in
     /// inactive workspaces are knowledge, not presenters. Actual loaded duplicates fail closed.
     static func loadedPresentation(forTab tabID: UUID, in windows: [WindowState]) -> (window: WindowState, sessionID: UUID)? {
-        guard Thread.isMainThread else { return nil }
-        let pairs: [(WindowState, AgentTabSession)] = MainActor.assumeIsolated {
-            windows.compactMap { window in
-                window.agentModeViewModel.sessions[tabID].map { (window, $0) }
-            }
-        }
-        let bound = pairs.compactMap { window, session -> (window: WindowState, sessionID: UUID)? in
-            guard let sessionID = session.activeAgentSessionID else { return nil }
+        let bound = windows.compactMap { window -> (window: WindowState, sessionID: UUID)? in
+            guard let session = window.agentModeViewModel.w25_currentRuntimeScope.sessions[tabID],
+                  let sessionID = session.activeAgentSessionID
+            else { return nil }
             return (window, sessionID)
         }
         return bound.count == 1 ? bound[0] : nil
@@ -1512,27 +1497,18 @@ final class DelegationScopeRuntime {
             test_scopeDecision?(sessionID, text)
             if test_suppressDecisionDelivery { return }
         #endif
-        if !Thread.isMainThread {
-            Task { [weak self] in
-                await self?.enqueueDecisionOffMain(
-                    sessionID: sessionID, tabID: tabID, text: text,
-                    outcome: outcome ?? result, targetSessionID: targetSessionID
-                )
-            }
-            return
-        }
         let currentWindows = windows()
-        let openSessions: [AgentTabSession] = MainActor.assumeIsolated {
-            currentWindows.filter { !$0.isClosing }.flatMap { Array($0.agentModeViewModel.sessions.values) }
-        }
+        let openSessions = currentWindows
+            .filter { !$0.isClosingSnapshot }
+            .flatMap { Array($0.agentModeViewModel.w25_currentRuntimeScope.sessions.values) }
         let candidates = openSessions.filter { $0.activeAgentSessionID == sessionID }.map(\.tabID)
-        guard let tabID = tabID ?? (candidates.count == 1 ? candidates[0] : nil),
-              let presentation = Self.loadedPresentation(forTab: tabID, in: currentWindows),
+        guard let resolvedTabID = tabID ?? (candidates.count == 1 ? candidates[0] : nil),
+              let presentation = Self.loadedPresentation(forTab: resolvedTabID, in: currentWindows),
               presentation.sessionID == sessionID,
-              let session = MainActor.assumeIsolated({ presentation.window.agentModeViewModel.sessions[tabID] })
+              let session = presentation.window.agentModeViewModel.w25_currentRuntimeScope.sessions[resolvedTabID]
         else { return }
         installAndAppendDecision(
-            sessionID: sessionID, tabID: tabID, session: session,
+            sessionID: sessionID, tabID: resolvedTabID, session: session,
             outcome: outcome ?? result, targetSessionID: targetSessionID, text: text
         )
     }
@@ -1569,7 +1545,7 @@ final class DelegationScopeRuntime {
             let observation = session.stateChangeSignal
                 .merge(with: session.monitorReadinessChangePublisher)
                 .sink { [weak self, weak session] _ in
-                    Task { @MainActor [weak self, weak session] in
+                    Task { @AgentSessionActor [weak self, weak session] in
                         guard let self else { return }
                         guard session?.activeAgentSessionID == sessionID else {
                             self.decisions.removeValue(forKey: sessionID)
@@ -1596,19 +1572,12 @@ final class DelegationScopeRuntime {
             decisions.removeValue(forKey: sessionID)
             return
         }
-        if !Thread.isMainThread {
-            Task { [weak self] in
-                await self?.drainDecisionsAsync(sessionID: sessionID)
-            }
-            return
-        }
         guard let presentation = Self.loadedPresentation(forTab: pending.tabID, in: windows()) else {
             decisions.removeValue(forKey: sessionID)
             return
         }
-        let (isClosing, session) = MainActor.assumeIsolated {
-            (presentation.window.isClosing, presentation.window.agentModeViewModel.sessions[pending.tabID])
-        }
+        let isClosing = presentation.window.isClosingSnapshot
+        let session = presentation.window.agentModeViewModel.w25_currentRuntimeScope.sessions[pending.tabID]
         guard !isClosing,
               presentation.sessionID == sessionID,
               let session,

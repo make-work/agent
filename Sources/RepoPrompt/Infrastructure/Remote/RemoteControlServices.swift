@@ -666,7 +666,7 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                     transcriptRevision = nil
                 }
                 let selectionCapabilities: AgentSessionSelectionCapabilities? = if let liveSnapshot {
-                    context.agentMode.mcpSessionSelectionCapabilities(
+                    await context.agentMode.mcpSessionSelectionCapabilitiesAsync(
                         tabID: liveSnapshot.tabID,
                         sessionID: entry.id,
                         discoveryAgents: discoveryAgents,
@@ -730,11 +730,11 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
             )
             let runState = Self.mapRunState(liveSnapshot.runState)
             let availability = detached.modelAvailability
-            let discoveryAgents = AgentModeViewModel.remoteDiscoveryAgents(
+            let discoveryAgents = await AgentModeViewModel.remoteDiscoveryAgents(
                 availability: availability,
                 codexCoordinator: detached.host.codexCoordinator
             )
-            let selectionCapabilities = AgentModeViewModel.remoteSessionSelectionCapabilities(
+            let selectionCapabilities = await AgentModeViewModel.remoteSessionSelectionCapabilities(
                 for: detached.session,
                 availability: availability,
                 discoveryAgents: discoveryAgents
@@ -983,10 +983,16 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
                 preferredDefault,
                 agents: agents
             )
-            let toolState = source.remoteCodexToolBinding()
+            let toolState = await source.remoteCodexToolBindingAsync()
             let hasRetainedCodexRun = await AgentSessionRuntimeStore.shared.w25HasActiveRetainedCodexRun()
-            let toolsAreMutable = agentModes.allSatisfy { $0.remoteCodexToolBinding().isMutable }
-                && !hasRetainedCodexRun
+            var allMutable = true
+            for mode in agentModes {
+                if !(await mode.remoteCodexToolBindingAsync().isMutable) {
+                    allMutable = false
+                    break
+                }
+            }
+            let toolsAreMutable = allMutable && !hasRetainedCodexRun
             let toolCatalog = Self.toolCatalog(
                 binding: toolState.binding,
                 isMutable: toolsAreMutable
@@ -1007,7 +1013,7 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
         }
         let detachedHost = detached.host
         let availability = detached.modelAvailability
-        let persistedDefault = AgentModeViewModel.remoteDefaultSelection(
+        let persistedDefault = await AgentModeViewModel.remoteDefaultSelection(
             availability: availability,
             codexCoordinator: detachedHost.codexCoordinator
         )
@@ -1016,15 +1022,13 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
             modelID: persistedDefault.modelRaw,
             reasoningEffort: persistedDefault.reasoningEffortRaw
         )
+        let discoveryAgents = await AgentModeViewModel.remoteDiscoveryAgents(
+            availability: availability,
+            codexCoordinator: detachedHost.codexCoordinator
+        )
         let agents = Self.buildAgentDescriptors(
             availableAgents: AgentModelCatalog.selectableAgents(availability: availability),
-            discoveryForAgent: {
-                AgentModeViewModel.remoteSelectableDiscoveryAgent(
-                    for: $0,
-                    availability: availability,
-                    codexCoordinator: detachedHost.codexCoordinator
-                )
-            }
+            discoveryForAgent: { discoveryAgents[$0] }
         )
         let resolvedDefault = Self.resolvedDefaultSelection(preferredDefault, agents: agents)
         let toolBinding = await detachedHost.w25TopLevelCodexSettingsControlsBinding()

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -22,7 +23,7 @@ import RepoPromptInstrumentation
 /// A protocol rather than closures so the whole pass algorithm can be exercised without an authority,
 /// a store, or a window — and so the coordinator can never reach past these five operations into
 /// authority state it has no business touching.
-@MainActor
+@AgentSessionActor
 package protocol AgentSessionOversightLaunchCoordinatorDelegate: AnyObject {
     var launchCoordinatorHost: (any AgentSessionOversightLaunchHost)? { get }
     /// Termination freeze. A frozen process makes no new missing classification and performs no
@@ -114,7 +115,7 @@ package extension AgentSessionOversightLaunchCoordinatorDelegate {
 ///
 /// Each automatic entry may reserve once, with one fresh allowance per exact captured window close.
 /// Other lifecycle revocation ends the entry permanently; no-reference waiting pairs are not rearmed.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionOversightLaunchCoordinator {
     private var restorePerfRecorder: any WorkspaceRestorePerfRecording
 
@@ -196,7 +197,7 @@ package final class AgentSessionOversightLaunchCoordinator {
     // MARK: State
 
     private weak var delegate: (any AgentSessionOversightLaunchCoordinatorDelegate)?
-    private let deletionStatus: @MainActor (UUID) -> AgentSessionDeletionStatus
+    private let deletionStatus: @AgentSessionActor (UUID) -> AgentSessionDeletionStatus
     /// Stable, serial pair order; extended only by exact close capture.
     private var launchPairOrder: [AgentSessionOversightIntent] = []
     private var entries: [AgentSessionOversightIntent: Entry] = [:]
@@ -216,7 +217,7 @@ package final class AgentSessionOversightLaunchCoordinator {
 
     package init(
         delegate: (any AgentSessionOversightLaunchCoordinatorDelegate)? = nil,
-        deletionStatus: @escaping @MainActor (UUID) -> AgentSessionDeletionStatus,
+        deletionStatus: @escaping @AgentSessionActor (UUID) -> AgentSessionDeletionStatus,
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
     ) {
         self.delegate = delegate
@@ -292,7 +293,7 @@ package final class AgentSessionOversightLaunchCoordinator {
         guard !isFrozen else { return }
         isDirty = true
         guard drainTask == nil else { return }
-        drainTask = Task { @MainActor [weak self] in
+        drainTask = Task { @AgentSessionActor [weak self] in
             var work = DiscoveryWork()
             while let self, isDirty, !isFrozen {
                 isDirty = false
@@ -1467,7 +1468,7 @@ package final class AgentSessionOversightLaunchCoordinator {
               settled.state == entry.state, settled.closedReferences == entry.closedReferences,
               settled.parkedReference == nil
         else { return }
-        @MainActor func recordTerminalSettlement() {
+        @AgentSessionActor func recordTerminalSettlement() {
             settled.state = .terminal(reason)
             settled.token = nil
             settled.reference = nil

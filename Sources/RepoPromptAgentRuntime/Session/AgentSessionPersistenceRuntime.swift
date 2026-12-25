@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -35,13 +36,13 @@ package enum AgentSessionSaveCoreResult {
 /// Owns the save transaction and scheduling independently of optional presentation.
 /// Composition supplies existing carrier/catalog admission, never a callback that saves via a VM.
 /// The prepared-host cutover replaces its UI catalog adapter with the domain catalog adapter.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionPersistenceRuntime {
     package typealias TabSession = AgentTabSession
     package typealias SessionSaveCommitToken = AgentSessionSaveCommitToken
     package typealias RequiredSavePhase = AgentSessionRequiredSavePhase
     package typealias Saver = AgentSessionPayloadWriter.Saver
-    package typealias Debounce = @MainActor () async throws -> Void
+    package typealias Debounce = @AgentSessionActor () async throws -> Void
 
     /// Existing owner saves resolve their writer normally. A command's required write can only
     /// narrow that authority to the claim captured before any queue or preparation suspension.
@@ -83,15 +84,15 @@ package final class AgentSessionPersistenceRuntime {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     package struct Composition {
-        package typealias WorkspaceLookup = @MainActor () -> (any AgentSessionWorkspaceTarget)?
-        package typealias WorkspaceByIDLookup = @MainActor (UUID) -> (any AgentSessionWorkspaceTarget)?
-        package typealias DisplayNameLookup = @MainActor (UUID) -> String
-        package typealias Flag = @MainActor () -> Bool
-        package typealias SaveAdmissionCheck = @MainActor (AgentTabSession) -> String?
-        package typealias CreationCurrencyCheck = @MainActor (AgentSessionCreationHandle) -> Bool
-        package typealias BindingAdmitter = @MainActor (AgentTabSession) -> Admission?
+        package typealias WorkspaceLookup = @AgentSessionActor () -> (any AgentSessionWorkspaceTarget)?
+        package typealias WorkspaceByIDLookup = @AgentSessionActor (UUID) -> (any AgentSessionWorkspaceTarget)?
+        package typealias DisplayNameLookup = @AgentSessionActor (UUID) -> String
+        package typealias Flag = @AgentSessionActor () -> Bool
+        package typealias SaveAdmissionCheck = @AgentSessionActor (AgentTabSession) -> String?
+        package typealias CreationCurrencyCheck = @AgentSessionActor (AgentSessionCreationHandle) -> Bool
+        package typealias BindingAdmitter = @AgentSessionActor (AgentTabSession) -> Admission?
         package typealias CanonicalDisplayNameLookup = @Sendable (any AgentSessionWorkspaceTarget, UUID) -> String?
 
         package let workspace: WorkspaceLookup
@@ -188,10 +189,10 @@ package final class AgentSessionPersistenceRuntime {
     }
 
     package struct Presentation {
-        package typealias TabIDLookup = @MainActor () -> UUID?
-        package typealias SessionPredicate = @MainActor (AgentTabSession) -> Bool
-        package typealias SessionAction = @MainActor (AgentTabSession) -> Void
-        package typealias CommitHandler = @MainActor (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void
+        package typealias TabIDLookup = @AgentSessionActor () -> UUID?
+        package typealias SessionPredicate = @AgentSessionActor (AgentTabSession) -> Bool
+        package typealias SessionAction = @AgentSessionActor (AgentTabSession) -> Void
+        package typealias CommitHandler = @AgentSessionActor (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void
 
         package let currentTabID: TabIDLookup
         package let isActivelyPresenting: SessionPredicate
@@ -219,7 +220,7 @@ package final class AgentSessionPersistenceRuntime {
     package var composition: Composition?
     package var presentation: Presentation?
     package var observeRetainedVisibleDrainStorage: Any?
-    package var retainDetachedFinalSaveFailure: (@MainActor (_ message: String, _ writer: AgentSessionRuntimeStore.Writer) -> Void)?
+    package var retainDetachedFinalSaveFailure: (@AgentSessionActor (_ message: String, _ writer: AgentSessionRuntimeStore.Writer) -> Void)?
     private struct DetachedFinalSaveFailure {
         package let writer: AgentSessionRuntimeStore.WriterIdentity
         package let terminal: AgentRunTerminalCommitRevision
@@ -246,7 +247,7 @@ package final class AgentSessionPersistenceRuntime {
     }
 
     #if DEBUG
-        package var test_afterConfiguredCreationAcknowledgement: (@MainActor (AgentSessionCreationHandle) async -> Void)?
+        package var test_afterConfiguredCreationAcknowledgement: (@AgentSessionActor (AgentSessionCreationHandle) async -> Void)?
     #endif
 
     package var debounce: Debounce = { try await Task.sleep(nanoseconds: 1_000_000_000) }
@@ -950,7 +951,7 @@ package final class AgentSessionPersistenceRuntime {
     /// ordinary save, never invent a retry on behalf of a stale exact operation.
     private func withPreservedOwnerDebounce<Value>(
         for session: TabSession, writer: AgentSessionRuntimeStore.Writer,
-        operation: @MainActor () async -> Value
+        operation: @AgentSessionActor () async -> Value
     ) async -> Value {
         let binding = session.persistentSessionBindingIdentity
         let hadPendingDebounce = session.saveDebounceRequestID != nil

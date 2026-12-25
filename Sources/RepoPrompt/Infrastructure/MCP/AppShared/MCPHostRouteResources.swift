@@ -2,12 +2,13 @@ import Foundation
 import Logging
 import MCP
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptWorkspaceContext
 
-@MainActor
+@AgentSessionActor
 protocol MCPDiscoveryRegistration: AnyObject {
     var policyID: UUID? { get }
     var toolSupport: MCPRouteToolSupport { get }
@@ -22,7 +23,7 @@ protocol MCPDiscoveryRegistration: AnyObject {
 /// Concrete route resources, independent of a server/presentation VM. DomainRoutingCoordinator
 /// and the domain tool registry remain the authorities; this owner retains their exact receipts.
 /// Closing admission never cancels tools or claims that a run has drained.
-@MainActor
+@AgentSessionActor
 final class MCPHostRouteResources {
     enum RegistrationFailure: Error { case closing, wrongRoute, differentCatalog }
 
@@ -37,12 +38,12 @@ final class MCPHostRouteResources {
 
     struct ProviderContext {
         let snapshot: MCPTabContextSnapshot
-        let isCurrent: @MainActor @Sendable () -> Bool
-        let validateCarrier: @MainActor @Sendable () async -> Bool
+        let isCurrent: @AgentSessionActor @Sendable () -> Bool
+        let validateCarrier: @AgentSessionActor @Sendable () async -> Bool
     }
 
-    typealias ProviderContextResolver = @MainActor @Sendable () async -> ProviderContext?
-    typealias ProviderContextSource = @MainActor @Sendable (_ runID: UUID, _ tabID: UUID?) -> ProviderContextResolver?
+    typealias ProviderContextResolver = @AgentSessionActor @Sendable () async -> ProviderContext?
+    typealias ProviderContextSource = @AgentSessionActor @Sendable (_ runID: UUID, _ tabID: UUID?) -> ProviderContextResolver?
 
     enum ProviderContextAdmission {
         case compatibility
@@ -77,13 +78,13 @@ final class MCPHostRouteResources {
         let hostTransport: MCPService?
     }
 
-    typealias ModelEndpointResolver = @MainActor (UUID) -> ModelEndpoint?
+    typealias ModelEndpointResolver = @AgentSessionActor (UUID) -> ModelEndpoint?
     #if DEBUG
-        typealias TestCleanupReceiptHook = @MainActor (MCPRunRoutingCleanupReceipt) async -> Void
-        typealias TestDeferredCleanupJoinHook = @MainActor () -> Void
-        typealias TestProcessConnectionTransferHook = @MainActor @Sendable (MCPRunRoutingCleanupReceipt) async -> Void
-        typealias TestBootstrapProcessHook = @MainActor @Sendable (MCPBootstrapLeaseSpec) async -> MCPRunRoutingProcessRegistration?
-        typealias TestExpectedPIDPolicyHook = @MainActor @Sendable (MCPBootstrapLeaseSpec, MCPRunRoutingCleanupReceipt) async -> Bool
+        typealias TestCleanupReceiptHook = @AgentSessionActor (MCPRunRoutingCleanupReceipt) async -> Void
+        typealias TestDeferredCleanupJoinHook = @AgentSessionActor () -> Void
+        typealias TestProcessConnectionTransferHook = @AgentSessionActor @Sendable (MCPRunRoutingCleanupReceipt) async -> Void
+        typealias TestBootstrapProcessHook = @AgentSessionActor @Sendable (MCPBootstrapLeaseSpec) async -> MCPRunRoutingProcessRegistration?
+        typealias TestExpectedPIDPolicyHook = @AgentSessionActor @Sendable (MCPBootstrapLeaseSpec, MCPRunRoutingCleanupReceipt) async -> Bool
     #endif
 
     /// Route-owned tables guarded by one lock so `ServerNetworkManager`, tool dispatch, and
@@ -1252,18 +1253,18 @@ final class MCPHostRouteResources {
     }
 
     /// Physical route lifetime, separate from workspace epochs and from run admission.
-    @MainActor
+    @AgentSessionActor
     final class LeaseOwner {
         enum Role { case presentation, execution }
 
-        @MainActor
+        @AgentSessionActor
         final class Lease {
             private let owner: LeaseOwner
             private let id: UUID
             let role: Role
             private var claimedByExecutionHost = false
 
-            func transferToExecutionHost(on route: MCPHostRouteResources) -> (@MainActor () async -> Void)? {
+            func transferToExecutionHost(on route: MCPHostRouteResources) -> (@AgentSessionActor () async -> Void)? {
                 guard role == .execution, owner.route === route, !owner.disposalRequested,
                       owner.leases.contains(id), !claimedByExecutionHost else { return nil }
                 claimedByExecutionHost = true

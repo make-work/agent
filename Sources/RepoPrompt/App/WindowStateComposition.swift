@@ -334,7 +334,7 @@ enum WindowStateCompositionFactory {
                 MCPRoutingInventory.shared.snapshot.window(withID: windowID)?.activeWorkspace?.repoPaths.first
             }
             let runtimeHost = AgentSessionRuntimeHost(
-                route: routeResources,
+                bootstrapRoute: routeResources,
                 workspacePath: paths.sessionWorkspacePath,
                 runtimeWorkspacePaths: paths.codexRuntimeWorkspacePaths,
                 connectionPolicyInstaller: AgentSessionRuntimeHost.defaultConnectionPolicyInstaller,

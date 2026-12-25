@@ -190,30 +190,6 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         }
     }
 
-    // W4-REMOVE: Legacy test-compatibility initializer preserved until W4 updates `Tests/` to `writerIdentity:`.
-    convenience init(
-        writer: AgentSessionRuntimeStore.Writer,
-        title: String,
-        screenUpdates: AgentWindowScreenUpdates? = nil,
-        carrierChanges: AnyPublisher<Void, Never>? = nil,
-        selectionIsCurrent: SelectionCheck? = nil
-    ) {
-        let seeded = AgentSessionRuntimeStore.w25InitialRunningSessionSnapshot(
-            writer,
-            requiresAuthority: selectionIsCurrent != nil
-        )
-        self.init(
-            writerIdentity: writer.identity,
-            title: title,
-            initialIsDetached: writer.hasDetachedCanonicalHost,
-            initialIsLoading: seeded.isLoading,
-            initialSnapshot: seeded.snapshot,
-            screenUpdates: screenUpdates,
-            carrierChanges: carrierChanges,
-            selectionIsCurrent: selectionIsCurrent
-        )
-    }
-
     private func invalidate() {
         guard !isInvalidated else { return }
         isInvalidated = true

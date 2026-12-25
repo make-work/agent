@@ -22,8 +22,9 @@ extension AgentModeViewModel {
             missingImagePolicy: .strict,
             isStillAuthorized: { [weak self] in
                 guard let self else { return false }
-                return isAuthorized()
-                    && workspaceManager?.activeWorkspaceID == snapshot.workspaceID
+                let stillAuth = await isAuthorized()
+                let sameWorkspace = await MainActor.run { self.w25IsActiveWorkspace(snapshot.workspaceID) }
+                return stillAuth && sameWorkspace
             },
             onConfiguredDestination: { receipt = .init(identity: $0) }
         )

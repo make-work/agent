@@ -1,8 +1,9 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionLinkRuntimeBridge {
     /// Only for lifecycle sweeps. A neutral endpoint never enters either observation set.
     var knownRelationshipEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> {
@@ -89,7 +90,7 @@ extension AgentSessionLinkRuntimeBridge {
         senderEndpoint: DomainAgentSessionLinkEndpointIdentity,
         destinationSessionID: UUID,
         message: String,
-        originIsCurrent: @MainActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
+        originIsCurrent: @AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
     ) async -> PeerMessageDisposition {
         await AgentSessionLinkPeerCommunication.sendPeerMessage(
             bridge: self, senderEndpoint: senderEndpoint,

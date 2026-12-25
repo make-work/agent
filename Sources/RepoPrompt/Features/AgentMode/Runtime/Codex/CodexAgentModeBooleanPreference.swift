@@ -85,8 +85,8 @@ enum CodexAgentModeBooleanPreference {
     }
 
     private func setEnabledInGlobalSettingsStore(_ enabled: Bool) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
+        Task {
+            await MainActor.run {
                 switch self {
                 case .goalSupport:
                     GlobalSettingsStore.shared.setCodexGoalSupportEnabled(enabled)
@@ -104,29 +104,6 @@ enum CodexAgentModeBooleanPreference {
                     GlobalSettingsStore.shared.setCodexMCPElicitationEnabled(enabled)
                 case .toolSuggestions:
                     GlobalSettingsStore.shared.setCodexToolSuggestionsEnabled(enabled)
-                }
-            }
-        } else {
-            Task {
-                await MainActor.run {
-                    switch self {
-                    case .goalSupport:
-                        GlobalSettingsStore.shared.setCodexGoalSupportEnabled(enabled)
-                    case .computerUse:
-                        GlobalSettingsStore.shared.setCodexComputerUseEnabled(enabled)
-                    case .reasoningSummaries:
-                        GlobalSettingsStore.shared.setCodexReasoningSummariesEnabled(enabled)
-                    case .memories:
-                        GlobalSettingsStore.shared.setCodexMemoriesEnabled(enabled)
-                    case .apps:
-                        GlobalSettingsStore.shared.setCodexAppsEnabled(enabled)
-                    case .plugins:
-                        GlobalSettingsStore.shared.setCodexPluginsEnabled(enabled)
-                    case .mcpElicitation:
-                        GlobalSettingsStore.shared.setCodexMCPElicitationEnabled(enabled)
-                    case .toolSuggestions:
-                        GlobalSettingsStore.shared.setCodexToolSuggestionsEnabled(enabled)
-                    }
                 }
             }
         }

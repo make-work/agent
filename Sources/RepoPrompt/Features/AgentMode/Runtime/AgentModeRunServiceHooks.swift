@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -18,17 +19,17 @@ extension AgentModeRunService {
         /// Promotes an immutable launch review snapshot to the exact process run before its MCP
         /// bootstrap lease can expose nested tools.
         let bindPendingOracleReviewContext: (_ tabID: UUID, _ runID: UUID) -> Void
-        let cancelMCPToolsForRun: @MainActor (_ runID: UUID, _ reason: String) -> Void
+        let cancelMCPToolsForRun: @AgentSessionActor (_ runID: UUID, _ reason: String) -> Void
         /// Waits until the given runID has zero active MCP tool executions.
         /// Throws `CancellationError` if the calling Task is cancelled.
-        let awaitNoActiveMCPTools: @MainActor (_ runID: UUID) async throws -> Void
+        let awaitNoActiveMCPTools: @AgentSessionActor (_ runID: UUID) async throws -> Void
         /// Returns whether the parent run is currently blocked in child `agent_run.wait` scopes.
-        let activeAgentRunWaitQuery: @MainActor (_ runID: UUID) -> Bool
+        let activeAgentRunWaitQuery: @AgentSessionActor (_ runID: UUID) -> Bool
         /// Bounded wait for child `agent_run.wait` scopes to drain before Claude native interrupt.
         let childAgentRunWaitDrainTimeoutSeconds: TimeInterval
         /// Pinned by executable-host composition, never resolved from the selected window.
         var routingOwner: MCPHostRouteResources?
-        var originatingContextSource: (@MainActor () -> MCPHostRouteResources.ProviderContextSource?)?
+        var originatingContextSource: (@AgentSessionActor () -> MCPHostRouteResources.ProviderContextSource?)?
     }
 
     /// Neutral command/cancellation contracts shared with the direct/headless
@@ -58,8 +59,8 @@ extension AgentModeRunService {
 }
 
 struct OracleToolSettlementCallbacks {
-    let prepared: @MainActor @Sendable (_ groupID: OracleGroupID, _ turnID: OracleTurnID) async -> Void
-    let settled: @MainActor @Sendable (_ result: OracleGroupResult, _ turnID: OracleTurnID, _ reconciliationGuidance: String?) -> Void
+    let prepared: @AgentSessionActor @Sendable (_ groupID: OracleGroupID, _ turnID: OracleTurnID) async -> Void
+    let settled: @AgentSessionActor @Sendable (_ result: OracleGroupResult, _ turnID: OracleTurnID, _ reconciliationGuidance: String?) -> Void
 }
 
 // MARK: - Authority-classified run execution hooks
@@ -81,60 +82,60 @@ extension AgentModeRunService {
     ///
     /// Authority: provider capability inputs.
     struct ProviderInputAssemblyHooks {
-        let buildHeadlessAgentMessage: @MainActor (AgentTabSession, String, UUID, [AgentFileAttachment]) -> AgentMessage
+        let buildHeadlessAgentMessage: @AgentSessionActor (AgentTabSession, String, UUID, [AgentFileAttachment]) -> AgentMessage
         /// Augment queued steering text with skill context, tagged files, and attachment rendering before submit.
-        let augmentUserMessageForProviderSend: @MainActor (
+        let augmentUserMessageForProviderSend: @AgentSessionActor (
             _ text: String,
             _ attachments: [AgentFileAttachment],
             _ taggedFileAttachments: [AgentTaggedFileAttachment],
             _ session: AgentTabSession?,
             _ skipsSlashExpansion: Bool,
-            _ isCurrent: @escaping @MainActor () -> Bool
+            _ isCurrent: @escaping @AgentSessionActor () -> Bool
         ) async -> AgentSessionProviderInputRuntime.ProviderMessage
-        var recordTaggedFileFailures: @MainActor ([AgentSessionProviderInputRuntime.ExplicitFileFailure], AgentTabSession) -> Void = { _, _ in }
+        var recordTaggedFileFailures: @AgentSessionActor ([AgentSessionProviderInputRuntime.ExplicitFileFailure], AgentTabSession) -> Void = { _, _ in }
         /// False refuses a fresh-session fallback whose recovery context was superseded or unavailable.
-        let stageResumeRecoveryHandoffIfNeeded: @MainActor (_ session: AgentTabSession) async -> Bool
+        let stageResumeRecoveryHandoffIfNeeded: @AgentSessionActor (_ session: AgentTabSession) async -> Bool
         /// Prepends a staged handoff payload to provider-facing text.
-        let prependPendingHandoffIfNeeded: @MainActor (_ text: String, _ session: AgentTabSession) -> String
+        let prependPendingHandoffIfNeeded: @AgentSessionActor (_ text: String, _ session: AgentTabSession) -> String
         /// Records whether a staged handoff payload was accepted by the provider send attempt.
-        let recordPendingHandoffSendOutcome: @MainActor (_ session: AgentTabSession, _ didSend: Bool) -> Void
+        let recordPendingHandoffSendOutcome: @AgentSessionActor (_ session: AgentTabSession, _ didSend: Bool) -> Void
         /// Reserves the cross-window oversight supplement owed to one logical outbound dispatch.
-        let claimAgentSessionLinkPrompt: @MainActor (
+        let claimAgentSessionLinkPrompt: @AgentSessionActor (
             AgentTabSession,
             AgentSessionLinkPromptDispatchID
         ) -> AgentSessionLinkPromptClaimOutcome
         /// Acquires the physical provider boundary. Returns false when a prepared auto-wake lost
         /// ownership before the transport call; ordinary dispatches always pass through.
-        let acquireAgentSessionLinkPhysicalDispatch: @MainActor (
+        let acquireAgentSessionLinkPhysicalDispatch: @AgentSessionActor (
             AgentTabSession,
             AgentSessionLinkPromptDispatchID
         ) -> Bool
         /// Settles a prepared auto-wake after a definite final exit before the transport call.
-        let recordAgentSessionLinkPhysicalDispatchNotAttempted: @MainActor (
+        let recordAgentSessionLinkPhysicalDispatchNotAttempted: @AgentSessionActor (
             AgentTabSession,
             AgentSessionLinkPromptDispatchID
         ) -> Void
         /// Records a transport failure after the physical boundary but before acceptance.
-        let recordAgentSessionLinkPhysicalDispatchFailure: @MainActor (
+        let recordAgentSessionLinkPhysicalDispatchFailure: @AgentSessionActor (
             AgentTabSession,
             AgentSessionLinkPromptDispatchID
         ) -> Void
         /// Acknowledges whichever opaque membership/passive components the provider accepted; their
         /// respective owners settle them behind this one runner-neutral call.
-        let acceptAgentSessionLinkPrompt: @MainActor (AgentTabSession, AgentSessionLinkDispatchContext?, AgentSessionLinkOutboundPromptClaim?) -> Void
+        let acceptAgentSessionLinkPrompt: @AgentSessionActor (AgentTabSession, AgentSessionLinkDispatchContext?, AgentSessionLinkOutboundPromptClaim?) -> Void
 
-        var recoverUnwrittenProviderSwitch: @MainActor (AgentTabSession, AgentSessionLinkPromptDispatchID) async -> Void = { _, _ in }
+        var recoverUnwrittenProviderSwitch: @AgentSessionActor (AgentTabSession, AgentSessionLinkPromptDispatchID) async -> Void = { _, _ in }
 
-        var proveAgentSessionLinkProviderInput: @MainActor (AgentTabSession, AgentSessionLinkOutboundPromptClaim?) async -> AgentSessionLinkProviderInputRelease.Proof = { _, claim in
+        var proveAgentSessionLinkProviderInput: @AgentSessionActor (AgentTabSession, AgentSessionLinkOutboundPromptClaim?) async -> AgentSessionLinkProviderInputRelease.Proof = { _, claim in
             await AgentSessionLinkProviderInputRelease.prove(claim) { _ in false }
         }
 
-        var handoffAgentSessionLinkProviderInput: @MainActor (AgentTabSession, AgentSessionLinkPromptDispatchID, AgentSessionLinkOutboundPromptClaim?, AgentSessionLinkProviderInputRelease.Proof) -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext = { _, _, claim, proof in
+        var handoffAgentSessionLinkProviderInput: @AgentSessionActor (AgentTabSession, AgentSessionLinkPromptDispatchID, AgentSessionLinkOutboundPromptClaim?, AgentSessionLinkProviderInputRelease.Proof) -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext = { _, _, claim, proof in
             AgentSessionLinkProviderInputRelease.handoff(original: claim, proof: proof, current: { claim.map(AgentSessionLinkPromptClaimOutcome.claimed) ?? .nothingOwed }, isPending: { _ in false }, consume: { _ in false })
         }
 
         /// Attaches the cross-window oversight supplement to an already-built provider message.
-        @MainActor
+        @AgentSessionActor
         func decoratedAgentMessage(
             _ message: AgentMessage,
             session: AgentTabSession,
@@ -167,10 +168,10 @@ extension AgentModeRunService {
         let continuation: RunContinuationHooks
         /// Host-owned synchronous deferred-work cleanup, before the terminal shortcut.
         /// Returns the exact withdrawn provider cleanup for teardown-completed cancellation.
-        var prepareForCancellation: @MainActor (
+        var prepareForCancellation: @AgentSessionActor (
             AgentTabSession, DomainAgentRunCancellationIntent, AgentModeRunService.CancellationOrigin
-        ) -> (@MainActor () async -> Void)? = { _, _, _ in nil }
-        var oracleCancellationDrain: @MainActor (AgentTabSession) -> Task<Void, Never>? = { _ in nil }
+        ) -> (@AgentSessionActor () async -> Void)? = { _, _, _ in nil }
+        var oracleCancellationDrain: @AgentSessionActor (AgentTabSession) -> Task<Void, Never>? = { _ in nil }
 
         var core: AgentRunCoreHooks {
             AgentRunCoreHooks(
@@ -192,7 +193,7 @@ extension AgentModeRunService {
 // MARK: - Exact session partial application for terminal settlement
 
 extension AgentModeRunService.Hooks {
-    @MainActor
+    @AgentSessionActor
     func prepareNonCodexTurnInputs(
         session: AgentTabSession,
         attachments turnAttachments: [AgentFileAttachment],
@@ -209,7 +210,7 @@ extension AgentModeRunService.Hooks {
         )
     }
 
-    @MainActor
+    @AgentSessionActor
     func commitAcquireFailure(
         session: AgentTabSession,
         outcome: MCPBootstrapLeaseAcquireFailureOutcome,
@@ -220,8 +221,8 @@ extension AgentModeRunService.Hooks {
         supportsFollowUp: Bool,
         barrier: AgentRunTerminalCommitBarrier,
         opening: AgentRunOpeningInput?,
-        returnWaiting: @MainActor () -> Void = {},
-        prepareProviderState: @escaping @MainActor () -> (@MainActor () async -> Void)? = { nil }
+        returnWaiting: @AgentSessionActor () -> Void = {},
+        prepareProviderState: @escaping @AgentSessionActor () -> (@AgentSessionActor () async -> Void)? = { nil }
     ) async {
         await core.commitAcquireFailure(
             session: session,
@@ -238,7 +239,7 @@ extension AgentModeRunService.Hooks {
         )
     }
 
-    @MainActor
+    @AgentSessionActor
     func bindTerminalSession(
         _ session: AgentTabSession
     ) -> AgentRunTerminalSessionBinding {

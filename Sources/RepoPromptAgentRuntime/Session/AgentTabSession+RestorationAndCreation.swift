@@ -1,8 +1,9 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
-@MainActor
+@AgentSessionActor
 package extension AgentTabSession {
     var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity? {
         bindingRestoration.persistentSessionBindingIdentity
@@ -400,7 +401,7 @@ package struct AgentSessionCreationHandle: Equatable {
 }
 
 /// A single-use proof from the owner that actually allocates the new session and creation owner IDs.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionCreationClaim {
     package nonisolated let workspaceID: UUID
     package nonisolated let sessionID = UUID()

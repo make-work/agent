@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -86,42 +87,45 @@ extension AgentSessionRuntimeHost {
             requireCurrent: origin.requireCurrent,
             requireRetained: { _ = try await origin.requireRetainedWorkspace() }
         )
-        let tool = MCPAgentOracleTool(
-            capture: { [self] request in
-                try await settings.awaitInitialCLIAvailability()
-                try await origin.requireCurrent()
-                var context = try await captureHostOracleContext(origin: origin, workspace: workspace, runID: runID, mode: request.mode, requests: request.attachments, invocation: request.invocation)
-                context.historyTicket = ticket
-                let destination = try request.exportResponse ? GeneratedOracleExportFileWriter.makeOracleExportDestination(
-                    workspaceID: workspace.id, repoPaths: origin.lease.snapshot.document.metadata.canonicalLoadableRepoPaths, windowID: routeID, tabID: origin.tab.id, lookupContext: origin.lookup
-                ) : nil
-                return (context, destination)
-            },
-            sendChat: { try await executionAdapter.send($0, context: $1) },
-            unsupportedBackground: { OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: $0) },
-            backgroundCaller: { _, _, _ in caller }, admitsStart: { $0.admitsStart() },
-            backgroundControl: { args, _, cancel in
-                try await control.executeBackgroundOracleControl(args: args, caller: caller, cancel: cancel)
-            },
-            startBackground: { args, context, caller, id, publicationHandoff in
-                try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, prepare: {
-                    try await executionAdapter.prepareBackground(args, context: context)
-                })
-            },
-            busyContinuation: control.backgroundBusyContinuation,
-            busyAfterClaim: control.backgroundBusyAfterClaim,
-            sendStageProgress: { connection, tool, stage, message in
-                guard let connection else { return }
-                await ServerNetworkManager.shared.sendProgress(for: connection, tool: tool, kind: .stage, stage: stage, message: message)
-            },
-            withHeartbeat: { connection, tool, stage, message, operation in
-                try await MCPToolHeartbeat.runProgress(connectionID: connection, tool: tool, stage: stage, message: message, invocation: invocation, operation: operation)
-            },
-            export: { request in
-                try await origin.requireCurrent()
-                return try await GeneratedOracleExportFileWriter(store: origin.lease.resources.files, requireCreateAuthority: origin.requireCurrent).exportOracleResponse(request)
-            }
-        )
+        let routeID = self.routeID
+        let tool = await MainActor.run {
+            MCPAgentOracleTool(
+                capture: { [self] request in
+                    try await settings.awaitInitialCLIAvailability()
+                    try await origin.requireCurrent()
+                    var context = try await captureHostOracleContext(origin: origin, workspace: workspace, runID: runID, mode: request.mode, requests: request.attachments, invocation: request.invocation)
+                    context.historyTicket = ticket
+                    let destination = try request.exportResponse ? GeneratedOracleExportFileWriter.makeOracleExportDestination(
+                        workspaceID: workspace.id, repoPaths: origin.lease.snapshot.document.metadata.canonicalLoadableRepoPaths, windowID: routeID, tabID: origin.tab.id, lookupContext: origin.lookup
+                    ) : nil
+                    return (context, destination)
+                },
+                sendChat: { try await executionAdapter.send($0, context: $1) },
+                unsupportedBackground: { OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: $0) },
+                backgroundCaller: { _, _, _ in caller }, admitsStart: { await $0.admitsStart() },
+                backgroundControl: { args, _, cancel in
+                    try await control.executeBackgroundOracleControl(args: args, caller: caller, cancel: cancel)
+                },
+                startBackground: { args, context, caller, id, publicationHandoff in
+                    try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, prepare: {
+                        try await executionAdapter.prepareBackground(args, context: context)
+                    })
+                },
+                busyContinuation: control.backgroundBusyContinuation,
+                busyAfterClaim: control.backgroundBusyAfterClaim,
+                sendStageProgress: { connection, tool, stage, message in
+                    guard let connection else { return }
+                    await ServerNetworkManager.shared.sendProgress(for: connection, tool: tool, kind: .stage, stage: stage, message: message)
+                },
+                withHeartbeat: { connection, tool, stage, message, operation in
+                    try await MCPToolHeartbeat.runProgress(connectionID: connection, tool: tool, stage: stage, message: message, invocation: invocation, operation: operation)
+                },
+                export: { request in
+                    try await origin.requireCurrent()
+                    return try await GeneratedOracleExportFileWriter(store: origin.lease.resources.files, requireCreateAuthority: origin.requireCurrent).exportOracleResponse(request)
+                }
+            )
+        }
         let result = try await tool.executeAskOracle(args: args, invocationContext: invocation)
         try await origin.requireCurrent()
         return result
@@ -250,6 +254,7 @@ extension AgentSessionRuntimeHost.HostFileInvocation {
     }
 }
 
+@AgentSessionActor
 extension OracleBackgroundCaller {
     init(
         session: AgentTabSession,
@@ -257,11 +262,11 @@ extension OracleBackgroundCaller {
         runID: UUID,
         bindingTransitionGeneration: UInt64,
         stopFence: AgentRunStartStopFence,
-        settled: @escaping @MainActor @Sendable () -> Void = {},
-        validate: @escaping @MainActor () -> Bool
+        settled: @escaping @AgentSessionActor @Sendable () -> Void = {},
+        validate: @escaping @AgentSessionActor @Sendable () -> Bool
     ) {
         let attempt = session.activeRunAttemptID
-        let current: @MainActor () -> Bool = {
+        let current: @AgentSessionActor @Sendable () -> Bool = {
             validate() && session.runID == runID && session.activeRunAttemptID == attempt && stopFence.permitsStart(of: session)
         }
         self.init(owner: owner, runID: runID, validate: current, bindingIsCurrent: validate, admitsStart: {

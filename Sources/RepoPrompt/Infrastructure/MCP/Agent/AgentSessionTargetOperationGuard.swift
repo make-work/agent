@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -13,7 +14,7 @@ import RepoPromptDomainRuntime
 ///
 /// Every denial reuses the same scope-unavailable wording so an unauthorized UUID is
 /// indistinguishable from a nonexistent one.
-@MainActor
+@AgentSessionActor
 enum AgentSessionTargetOperationGuard {
     typealias RequestMetadata = MCPRequestMetadata
     typealias SpawnParentSessionResolver = (MCPRequestMetadata, WindowState) async -> UUID?
@@ -24,12 +25,12 @@ enum AgentSessionTargetOperationGuard {
     typealias TargetProvenanceResolver = (UUID) async -> DomainAgentSessionTargetProvenance
     /// Retains the exact authority chosen at entry, rather than reacquiring a replacement link.
     struct WorktreeBindingAuthority {
-        let revalidate: @MainActor () async throws -> Void
-        let commit: @MainActor (@MainActor () throws -> Void) throws -> Void
+        let revalidate: @AgentSessionActor () async throws -> Void
+        let commit: @AgentSessionActor (@AgentSessionActor () throws -> Void) throws -> Void
 
         init(
-            revalidate: @escaping @MainActor () async throws -> Void,
-            commit: @escaping @MainActor (@MainActor () throws -> Void) throws -> Void = { try $0() }
+            revalidate: @escaping @AgentSessionActor () async throws -> Void,
+            commit: @escaping @AgentSessionActor (@AgentSessionActor () throws -> Void) throws -> Void = { try $0() }
         ) {
             self.revalidate = revalidate
             self.commit = commit
@@ -298,7 +299,7 @@ enum AgentSessionTargetOperationGuard {
         } else {
             nil
         }
-        let independentlyAuthorized: @MainActor () -> Bool = {
+        let independentlyAuthorized: @AgentSessionActor () -> Bool = {
             engine.authorizesWorktreeBindingWithoutLink(
                 caller: caller, targetSessionID: targetSessionID, spawnParentSessionID: parentSessionID
             )

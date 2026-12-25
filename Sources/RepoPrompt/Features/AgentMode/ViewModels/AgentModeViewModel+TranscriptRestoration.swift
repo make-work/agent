@@ -166,7 +166,7 @@ extension AgentModeViewModel {
     @discardableResult
     func retrySessionInitialSave(tabID: UUID) async -> Bool {
         guard let session = sessions[tabID],
-              let handle = captureSessionCreationRetry(for: session)
+              let handle = await captureSessionCreationRetry(for: session)
         else { return false }
         return await retrySessionInitialSave(handle)
     }
@@ -712,9 +712,6 @@ extension AgentModeViewModel {
                 ui.statusPills.setPersistedLoadActive(false, for: tabID)
             }
         }
-        // Install the existing app composition before entering the runtime transaction.
-        _ = attachmentRuntime
-        _ = persistenceRuntime
         let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot
         let resolvedDisplayName = tabID.map { resolvedSessionDisplayName(for: $0) } ?? normalizedSessionTitle(nil)
         let unavailableDocumentURL = workspace.flatMap { workspaceManager?.qualifiedUnavailableTabDocument(for: $0) }
@@ -775,11 +772,6 @@ extension AgentModeViewModel {
             w25ApplyUpdateBindingsSnapshot(snapshot, rebuildsTranscript: true)
         }
         requestUIRefresh(tabID: outcome.tabID, urgent: true)
-    }
-
-    // W4-REMOVE: Synchronous shim preserved until W4 updates `W25-8` (`AgentModeViewModel+SessionBindings`).
-    func unadmittedSession(tabID: UUID) -> TabSession {
-        AgentSessionRuntimeHost.w25MakeUnadmittedSessionSync(tabID: tabID)
     }
 
     private func w25ResumeQueuedEnsureSessionReady(
@@ -843,7 +835,7 @@ extension AgentModeViewModel {
             else { return false }
             return await host.w25PreparedVisitIsCurrent(sessionID: visibleSessionID, intent: intent, owners: owners)
         }
-        guard await visitIsCurrent() else { return session(for: tabID) }
+        guard await visitIsCurrent() else { return await session(for: tabID) }
         if let visibleSessionID {
             let visitOutcome = await host.w25PreparedVisitClaimAndRelease(
                 sessionID: visibleSessionID,
@@ -864,13 +856,13 @@ extension AgentModeViewModel {
             case .noPreparedRuntime, .released:
                 break
             case .claimRejected, .queuedForRetry:
-                return session(for: tabID)
+                return await session(for: tabID)
             }
         }
         guard activationIsCurrent(), await visitIsCurrent() else {
             return await host.w25MakeUnadmittedSession(tabID: tabID)
         }
-        let session = session(for: tabID)
+        let session = await session(for: tabID)
 
         // Load persisted session if we haven't already.
         let preLoadState = await host.w25EnsureSessionPostLoadState(
@@ -1123,7 +1115,7 @@ extension AgentModeViewModel {
             break
         }
 
-        let session = session(for: tabID)
+        let session = await session(for: tabID)
         let beginResult = await routeHost.w25BeginRouteBindingTransition(
             session: session,
             tabID: tabID,
@@ -1260,8 +1252,6 @@ extension AgentModeViewModel {
 
             guard routeActivationIsCurrent(), await visitIsCurrent() else { return .blockedByActiveDifferentSession }
             ui.transcript.clearDisclosureChoices(for: tabID)
-            _ = attachmentRuntime
-            _ = persistenceRuntime
             let commitResult = await routeHost.w25CompleteRouteActivationHydration(
                 session: session,
                 payload: payload,

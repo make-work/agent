@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Maps Codex's dispatch-specific result vocabulary onto the shared transient
@@ -8,7 +9,7 @@ import RepoPromptDomainRuntime
 /// the dispatch operation. The report must never be published as a terminal
 /// Agent run result; Codex events and `AgentRunTerminalCommitBarrier` remain the
 /// sole terminal settlement path.
-@MainActor
+@AgentSessionActor
 enum CodexIntegratedRunExecutionAdapter {
     struct Result {
         let nativeOutcome: CodexAgentModeCoordinator.NativeSendOutcome

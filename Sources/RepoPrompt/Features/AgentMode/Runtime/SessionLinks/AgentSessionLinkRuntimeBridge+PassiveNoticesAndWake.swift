@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -8,10 +9,10 @@ import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionLinkRuntimeBridge {
     /// Explicit UI-only opt-in, exact-incarnation scoped and intentionally not persisted.
-    @MainActor
+    @AgentSessionActor
     final class ReadOnlyApprovalState {
         var tokens: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
         fileprivate var tasks: Set<DomainAgentSessionLinkEndpointIdentity> = []
@@ -353,7 +354,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// No suspension is permitted between live endpoint validation and the authority-fenced body.
     func withManagementCommitAuthorization(
         _ authorization: DomainAgentSessionLinkCommitAuthorization,
-        commit: @MainActor () throws -> Void
+        commit: @AgentSessionActor () throws -> Void
     ) throws {
         // Reconcile the owner before reading its live elevation/consent inputs in the fence.
         // Endpoint eligibility can itself consult the owner, so it also precedes that read.
@@ -394,7 +395,7 @@ extension AgentSessionLinkRuntimeBridge {
               host?.agentSessionLinkCandidate(for: observer, includeLocation: false) != nil else { return false }
         if enabled {
             if readOnlyApprovalState.tokens[observer] == nil { readOnlyApprovalState.tokens[observer] = UUID() }
-            Task { @MainActor [weak self] in
+            Task { @AgentSessionActor [weak self] in
                 guard let self else { return }
                 let links = await authority.links(forObserver: observer.sessionID)
                 scheduleReadOnlyApprovals(observer: observer, targetIDs: links.items.map(\.targetSessionID))
@@ -409,7 +410,7 @@ extension AgentSessionLinkRuntimeBridge {
     func scheduleReadOnlyApprovals(observer: DomainAgentSessionLinkEndpointIdentity, targetIDs: [UUID]) {
         guard let token = readOnlyApprovalState.tokens[observer], !readOnlyApprovalState.tasks.contains(observer) else { return }
         readOnlyApprovalState.tasks.insert(observer)
-        Task { @MainActor [weak self] in
+        Task { @AgentSessionActor [weak self] in
             guard let self else { return }
             defer { readOnlyApprovalState.tasks.remove(observer) }
             for targetID in targetIDs {

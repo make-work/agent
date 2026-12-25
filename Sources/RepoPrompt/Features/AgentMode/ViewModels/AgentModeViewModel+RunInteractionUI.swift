@@ -12,7 +12,13 @@ struct AgentRunInteractionSessionSnapshot: Equatable, Sendable {
 @MainActor
 extension AgentModeViewModel {
     func runInteractionSessionSnapshot(for tabID: UUID?) -> AgentRunInteractionSessionSnapshot? {
-        runtimeHost.w25RunInteractionSessionSnapshot(tabID: tabID)
+        guard let snapshot = tabID.flatMap({ w25_tabSessionSnapshotsByTabID[$0] }) else { return nil }
+        return AgentRunInteractionSessionSnapshot(
+            activeRunID: snapshot.activeRunID,
+            activeAgentSessionID: snapshot.activeAgentSessionID,
+            activeRunAttemptID: snapshot.activeRunAttemptID,
+            latestUserSequenceIndex: snapshot.latestUserSequenceIndex
+        )
     }
 
     func makeRunInteractionUISnapshot() -> AgentRunInteractionUISnapshot {

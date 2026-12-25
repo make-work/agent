@@ -14,7 +14,7 @@ extension AgentModeRunService {
         let terminalID: UUID?
         let stopFence: AgentRunStartStopFence
 
-        @MainActor
+        @AgentSessionActor
         init?(_ command: AgentSessionRuntimeStore.Command) {
             let session = command.writer.session
             guard command.isCurrent, session.provider == nil else { return nil }

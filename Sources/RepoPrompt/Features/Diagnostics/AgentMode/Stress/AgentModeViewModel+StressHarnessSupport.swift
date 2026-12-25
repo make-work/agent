@@ -75,16 +75,17 @@ import RepoPromptAgentRuntime
             text: String,
             urgentUIRefresh: Bool = true
         ) {
-            // W4-REMOVE: sync compat for AgentWindowScreenUpdatesTests & replay scenarios.
-            _ = session(for: tabID)
-            runtimeHost.w25_stressAppendMockTranscriptMessageSync(
-                tabID: tabID,
-                role: role,
-                text: text,
-                defaultModelRaw: defaultModelRaw(for: .codexExec),
-                perfRecorder: perfRecorder
-            )
-            requestUIRefresh(tabID: tabID, urgent: urgentUIRefresh)
+            w25_enqueueStressAction { vm in
+                _ = await vm.session(for: tabID)
+                await vm.runtimeHost.w25_stressAppendMockTranscriptMessage(
+                    tabID: tabID,
+                    role: role,
+                    text: text,
+                    defaultModelRaw: vm.defaultModelRaw(for: .codexExec),
+                    perfRecorder: vm.perfRecorder
+                )
+                vm.requestUIRefresh(tabID: tabID, urgent: urgentUIRefresh)
+            }
         }
 
         func w25_testAppendStreamingAssistantDelta(
@@ -93,7 +94,7 @@ import RepoPromptAgentRuntime
             urgentUIRefresh: Bool = true
         ) async {
             await w25_stressSerialTask?.value
-            let session = session(for: tabID)
+            let session = await session(for: tabID)
             let fullBindingSyncCount = test_updateBindingsCallCount
             guard let metrics = await runtimeHost.w25_stressAppendStreamingAssistantDelta(
                 tabID: tabID,
@@ -117,23 +118,24 @@ import RepoPromptAgentRuntime
             delta: String,
             urgentUIRefresh: Bool = true
         ) {
-            // W4-REMOVE: sync compat for AgentWindowScreenUpdatesTests & replay scenarios.
-            let session = session(for: tabID)
-            let fullBindingSyncCount = test_updateBindingsCallCount
-            guard let metrics = runtimeHost.w25_stressAppendStreamingAssistantDeltaSync(
-                tabID: tabID,
-                delta: delta,
-                defaultModelRaw: defaultModelRaw(for: .codexExec),
-                perfRecorder: perfRecorder
-            ) else { return }
-            requestAssistantPresentationRefresh(
-                session: session,
-                sourceItemsRevision: metrics.sourceItemsRevision,
-                flushGeneration: metrics.flushGeneration
-            )
-            if urgentUIRefresh {
-                test_flushPendingUIRefresh()
-                assert(test_updateBindingsCallCount == fullBindingSyncCount)
+            w25_enqueueStressAction { vm in
+                let session = await vm.session(for: tabID)
+                let fullBindingSyncCount = vm.test_updateBindingsCallCount
+                guard let metrics = await vm.runtimeHost.w25_stressAppendStreamingAssistantDelta(
+                    tabID: tabID,
+                    delta: delta,
+                    defaultModelRaw: vm.defaultModelRaw(for: .codexExec),
+                    perfRecorder: vm.perfRecorder
+                ) else { return }
+                vm.requestAssistantPresentationRefresh(
+                    session: session,
+                    sourceItemsRevision: metrics.sourceItemsRevision,
+                    flushGeneration: metrics.flushGeneration
+                )
+                if urgentUIRefresh {
+                    vm.test_flushPendingUIRefresh()
+                    assert(vm.test_updateBindingsCallCount == fullBindingSyncCount)
+                }
             }
         }
 
@@ -142,7 +144,7 @@ import RepoPromptAgentRuntime
             urgentUIRefresh: Bool = true
         ) async {
             await w25_stressSerialTask?.value
-            let session = session(for: tabID)
+            let session = await session(for: tabID)
             let fullBindingSyncCount = test_updateBindingsCallCount
             guard let metrics = await runtimeHost.w25_stressFinalizeStreamingAssistant(tabID: tabID) else { return }
             requestAssistantPresentationRefresh(
@@ -161,7 +163,7 @@ import RepoPromptAgentRuntime
             urgentUIRefresh: Bool = true
         ) {
             w25_enqueueStressAction { vm in
-                let session = vm.session(for: tabID)
+                let session = await vm.session(for: tabID)
                 let fullBindingSyncCount = vm.test_updateBindingsCallCount
                 guard let metrics = await vm.runtimeHost.w25_stressFinalizeStreamingAssistant(tabID: tabID) else { return }
                 vm.requestAssistantPresentationRefresh(
@@ -466,7 +468,7 @@ import RepoPromptAgentRuntime
                 )
 
                 await w25_stressSerialTask?.value
-                let liveSession = session(for: tabID)
+                let liveSession = await session(for: tabID)
                 _ = await w25_installPersistentSessionBindingUpdatingInferredWorkspace(
                     sessionID: agentSession.id,
                     tabID: tabID,

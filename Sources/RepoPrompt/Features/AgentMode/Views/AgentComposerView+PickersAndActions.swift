@@ -838,8 +838,38 @@ extension AgentComposerView {
         }
         setLocalInputText(rawDraftSnapshot)
         actions.storeDraft(submitTarget.tabID, rawDraftSnapshot, acknowledgedDraftRestorationSequenceByTab[submitTarget.tabID] ?? 0)
-        if manual, submitTarget.route == .existingAgentSession,
-           queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, delivery: .steerWhenReady) { return }
+        if manual, submitTarget.route == .existingAgentSession, props.returnMustWait {
+            Task { @MainActor in
+                if await queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, delivery: .steerWhenReady) {
+                    return
+                }
+                guard currentTabID == submitTarget.tabID, renderedSubmitTarget == submitTarget else { return }
+                dispatchValidatedSubmission(
+                    submitTarget: submitTarget,
+                    rawDraftSnapshot: rawDraftSnapshot,
+                    trimmed: trimmed,
+                    manual: manual,
+                    restoreFocus: restoreFocus
+                )
+            }
+            return
+        }
+        dispatchValidatedSubmission(
+            submitTarget: submitTarget,
+            rawDraftSnapshot: rawDraftSnapshot,
+            trimmed: trimmed,
+            manual: manual,
+            restoreFocus: restoreFocus
+        )
+    }
+
+    private func dispatchValidatedSubmission(
+        submitTarget: AgentComposerSubmitTarget,
+        rawDraftSnapshot: String,
+        trimmed: String,
+        manual: Bool,
+        restoreFocus: Bool
+    ) {
         guard let attempt = submissionLatch.begin(
             target: submitTarget,
             rawDraftSnapshot: rawDraftSnapshot

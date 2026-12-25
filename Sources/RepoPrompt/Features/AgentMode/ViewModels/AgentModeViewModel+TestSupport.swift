@@ -109,21 +109,19 @@ extension AgentModeViewModel {
             pendingMCPSessionTargetDiscards.count
         }
 
-        // W4-REMOVE: sync compat for AgentAdmissionRecoveryTests until MCPTargetAdmission decouples.
         var test_outstandingProvisionalMCPSessionTargetCount: Int {
-            mcpRuntime.outstandingProvisionalTargets.count
+            runtimeHost.w25SnapshotCache.withLock { $0.provisionalTargetsByRecoveryID.count }
         }
 
         var test_provisionalRuntimeTargetIdentityCount: Int {
             provisionalRuntimeTargetIdentityByRecoveryID.count
         }
 
-        // W4-REMOVE: sync compat for AgentAdmissionRecoveryTests until MCPTargetAdmission decouples.
         func test_outstandingProvisionalMCPSessionTarget(
             sessionID: UUID
         ) -> MCPSessionTarget? {
-            mcpRuntime.outstandingProvisionalTargets.values.first {
-                $0.sessionID == sessionID
+            runtimeHost.w25SnapshotCache.withLock { cache in
+                cache.provisionalTargetsByRecoveryID.values.first { $0.sessionID == sessionID }
             }
         }
 
@@ -148,26 +146,37 @@ extension AgentModeViewModel {
             mcpServerEnabler: MCPServerEnabler? = nil,
             connectionPolicyInstaller: ConnectionPolicyInstaller? = nil,
             expectedPIDPolicyArmer: ((MCPBootstrapLeaseSpec) async -> Bool)? = nil
-        ) -> AgentModeRunService {
+        ) async -> AgentModeRunService {
             if mcpServerEnabler == nil, connectionPolicyInstaller == nil, expectedPIDPolicyArmer == nil {
-                _ = runService
-            } else {
-                precondition(w25_tabSessionSnapshotsByTabID.values.allSatisfy { !$0.hasActiveRunOwnership })
-                // W4-REMOVE: sync test compat for direct runService replacement.
-                runtimeSessionStore.test_replaceExecution(makeRunService(mcpServerEnabler: mcpServerEnabler, connectionPolicyInstaller: connectionPolicyInstaller, expectedPIDPolicyArmer: expectedPIDPolicyArmer))
+                return await w25_ensureRunService()
             }
-            return runService
+            precondition(w25_tabSessionSnapshotsByTabID.values.allSatisfy { !$0.hasActiveRunOwnership })
+            let execution = await makeRunServiceAsync(
+                mcpServerEnabler: mcpServerEnabler,
+                connectionPolicyInstaller: connectionPolicyInstaller,
+                expectedPIDPolicyArmer: expectedPIDPolicyArmer
+            )
+            let store = runtimeSessionStore
+            await AgentSessionActor.run {
+                store.test_replaceExecution(execution)
+            }
+            return execution
         }
 
-        func test_composeRunService(_ execution: AgentModeRunService) -> AgentModeRunComposition {
-            AgentModeRunComposition(execution: execution, resources: runtimeHost.providerResources, workspace: .init(fallbackWorkspacePath: workspacePathProvider()))
+        func test_composeRunService(_ execution: AgentModeRunService) async -> AgentModeRunComposition {
+            let resources = runtimeHost.providerResources
+            let fallbackPath = workspacePathProvider()
+            return await AgentSessionActor.run {
+                AgentModeRunComposition(execution: execution, resources: resources, workspace: .init(fallbackWorkspacePath: fallbackPath))
+            }
         }
 
         func test_consumeClaudeTerminalEvents(
             _ events: AsyncStream<NativeAgentRuntimeEvent>, session: TabSession,
             runID: UUID, owner: AgentRunOwnership
         ) async -> AgentRunTerminalCommitRevision? {
-            await runService.test_consumeClaudeTerminalEvents(events, session: session, runID: runID, owner: owner)
+            let execution = await w25_ensureRunService()
+            return await execution.test_consumeClaudeTerminalEvents(events, session: session, runID: runID, owner: owner)
         }
 
         func test_startFollowUpRun(
@@ -259,22 +268,22 @@ extension AgentModeViewModel {
             successorKind: AgentRunEpochTransitionKind?,
             for session: TabSession
         ) async -> AgentRunTerminalPublicationResult {
-            await mcpRuntime.publishTerminalCommit(revision, successorKind: successorKind, for: session)
+            await runtimeHost.w25_testPublishTerminalCommit(revision, successorKind: successorKind, for: session)
         }
 
         var test_pendingAssistantPresentationCount: Int {
             pendingAssistantPresentationByTabID.count
         }
 
-        func test_installLiveSession(_ session: TabSession) {
-            installRuntimeSession(session)
+        func test_installLiveSession(_ session: TabSession) async {
+            await installRuntimeSessionAsync(session)
         }
 
         func test_installPersistentSessionBinding(
             sessionID: UUID?,
             on session: TabSession
-        ) -> AgentPersistentSessionBindingIdentity? {
-            installPersistentSessionBinding(
+        ) async -> AgentPersistentSessionBindingIdentity? {
+            await installPersistentSessionBinding(
                 sessionID: sessionID,
                 on: session,
                 mutationTarget: .runtimeOnly,
@@ -286,8 +295,8 @@ extension AgentModeViewModel {
             sessionID: UUID?,
             on session: TabSession,
             compareAndSetInWorkspaceID workspaceID: UUID
-        ) -> AgentPersistentSessionBindingIdentity? {
-            installPersistentSessionBinding(
+        ) async -> AgentPersistentSessionBindingIdentity? {
+            await installPersistentSessionBinding(
                 sessionID: sessionID,
                 on: session,
                 mutationTarget: .compareAndSet(workspaceID: workspaceID),
@@ -299,15 +308,15 @@ extension AgentModeViewModel {
             sessionID: UUID?,
             on session: TabSession,
             updateWorkspaceMetadata: Bool
-        ) -> AgentPersistentSessionBindingIdentity? {
+        ) async -> AgentPersistentSessionBindingIdentity? {
             if updateWorkspaceMetadata {
-                installPersistentSessionBindingUpdatingInferredWorkspace(
+                await installPersistentSessionBindingUpdatingInferredWorkspace(
                     sessionID: sessionID,
                     on: session,
                     invalidateAsyncWork: true
                 )
             } else {
-                installPersistentSessionBinding(
+                await installPersistentSessionBinding(
                     sessionID: sessionID,
                     on: session,
                     mutationTarget: .runtimeOnly,
@@ -316,8 +325,8 @@ extension AgentModeViewModel {
             }
         }
 
-        func test_ensureSessionBoundToTab(_ session: TabSession) -> UUID? {
-            ensureSessionBoundToTab(session)
+        func test_ensureSessionBoundToTab(_ session: TabSession) async -> UUID? {
+            await ensureSessionBoundToTab(session)
         }
 
         /// Removes one live tab session through the same `sessions` mutation every real teardown path
@@ -346,8 +355,8 @@ extension AgentModeViewModel {
         func test_commitWorktreeBindings(
             _ bindings: [AgentSessionWorktreeBinding],
             to session: TabSession
-        ) -> [AgentSessionWorktreeBinding] {
-            commitWorktreeBindings(bindings, to: session)
+        ) async -> [AgentSessionWorktreeBinding] {
+            await commitWorktreeBindings(bindings, to: session)
         }
 
         func test_resetPersistentBindingResolutionSnapshotBuildCount() {
@@ -382,14 +391,13 @@ extension AgentModeViewModel {
             try await rebindPersistentSession(sessionID, to: session, visitIntent: visitIntent)
         }
 
-        // W4-REMOVE: sync test compat (async alternative: w25_testSaveCommitToken / w25_testIsSaveCommitTokenCurrent).
-        func test_saveCommitToken(for session: TabSession, workspaceID: UUID) -> SessionSaveCommitToken? {
-            guard let workspace = workspaceManager?.workspace(withID: workspaceID) else { return nil }
-            return persistenceRuntime.makeSaveCommitToken(for: session, workspace: workspace)
+        func test_saveCommitToken(for session: TabSession, workspaceID: UUID) async -> SessionSaveCommitToken? {
+            let tabID = w25_tabID(for: session) ?? session.tabID
+            return await w25_testSaveCommitToken(tabID: tabID, workspaceID: workspaceID)
         }
 
-        func test_isSaveCommitTokenCurrent(_ token: SessionSaveCommitToken) -> Bool {
-            persistenceRuntime.isSaveCommitTokenCurrent(token, requireWorkspaceMatch: false)
+        func test_isSaveCommitTokenCurrent(_ token: SessionSaveCommitToken) async -> Bool {
+            await w25_testIsSaveCommitTokenCurrent(token)
         }
 
         func w25_testSaveCommitToken(tabID: UUID, workspaceID: UUID) async -> SessionSaveCommitToken? {

@@ -1,12 +1,13 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptInstrumentation
 
 /// Owns follow-up producers and recovery, not a second run lifecycle. Each admitted producer
 /// retains its request's startup composition until settlement; presentation is not its task owner.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionRunContinuationRuntime {
     package struct Launch {
-        package typealias Start = @MainActor (AgentTabSession, AgentTabSession.PendingInstruction, AgentRunStartOutcomeRecorder) async -> Void
+        package typealias Start = @AgentSessionActor (AgentTabSession, AgentTabSession.PendingInstruction, AgentRunStartOutcomeRecorder) async -> Void
         package let start: Start
 
         package init(start: @escaping Start) {
@@ -25,20 +26,20 @@ package final class AgentSessionRunContinuationRuntime {
     }
 
     #if DEBUG
-        package var test_beforeScheduledACPFollowUpStart: (@MainActor () async -> Void)?
-        package var test_didFinishScheduledACPFollowUpStart: (@MainActor () -> Void)?
+        package var test_beforeScheduledACPFollowUpStart: (@AgentSessionActor () async -> Void)?
+        package var test_didFinishScheduledACPFollowUpStart: (@AgentSessionActor () -> Void)?
     #endif
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
     }
 
-    package func makeRunHooks(prepareLaunch: @escaping @MainActor () -> Launch?) -> AgentRunContinuationHooks {
+    package func makeRunHooks(prepareLaunch: @escaping @AgentSessionActor () -> Launch?) -> AgentRunContinuationHooks {
         makeRunHooks(prepareSessionLaunch: { _ in prepareLaunch() })
     }
 
     /// Capture the originating command before enqueueing a producer, not after its suspension.
-    package func makeRunHooks(prepareSessionLaunch: @escaping @MainActor (AgentTabSession) -> Launch?) -> AgentRunContinuationHooks {
+    package func makeRunHooks(prepareSessionLaunch: @escaping @AgentSessionActor (AgentTabSession) -> Launch?) -> AgentRunContinuationHooks {
         .init(
             startFollowUpRun: { [self] session, instruction in
                 if instruction.queuedTurn == nil, session.selectedAgent.acpProviderID != nil {
@@ -82,7 +83,7 @@ package final class AgentSessionRunContinuationRuntime {
     @discardableResult
     private func enqueue(
         owner: AgentSessionRuntimeStore.Scope, session: AgentTabSession,
-        queued: AgentRunPendingInstruction? = nil, operation: @escaping @MainActor () async -> Void
+        queued: AgentRunPendingInstruction? = nil, operation: @escaping @AgentSessionActor () async -> Void
     ) -> Task<Void, Never> {
         if let queued { session.composerState.dispatching.append(queued) }
         let identity = ObjectIdentifier(session)
@@ -144,8 +145,8 @@ package final class AgentSessionRunContinuationRuntime {
                 retireDisownedSchedule(session)
                 return
             }
-            var postStartInputChecks: [@MainActor () -> Bool] = []
-            let postStartIsCurrent: @MainActor () -> Bool = {
+            var postStartInputChecks: [@AgentSessionActor () -> Bool] = []
+            let postStartIsCurrent: @AgentSessionActor () -> Bool = {
                 !owner.isRetiring && !owner.hasReleasedWriterClaims
                     && membership != nil && owner.membership(of: session)?.identity == membership
                     && stopFence.permitsStart(of: session)
@@ -510,7 +511,7 @@ package final class AgentSessionRunContinuationRuntime {
         let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
         session.appendItem(row)
         let candidate = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
-        let postStartIsCurrent: @MainActor () -> Bool = {
+        let postStartIsCurrent: @AgentSessionActor () -> Bool = {
             !owner.isRetiring && isCurrent() && fence.permitsStart(of: session)
         }
         let outcome = AgentRunStartOutcomeRecorder(

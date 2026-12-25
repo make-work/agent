@@ -53,13 +53,6 @@ extension AgentModeViewModel {
         }
     }
 
-    func attentionSessionSnapshot(
-        for session: TabSession,
-        includeInteraction: Bool
-    ) -> AgentAttentionSessionSnapshot {
-        AgentSessionRuntimeHost.w25AttentionSessionSnapshot(for: session, includeInteraction: includeInteraction)
-    }
-
     func publishAttentionNotificationStates() {
         let host = runtimeHost
         Task { [weak self] in
@@ -73,11 +66,6 @@ extension AgentModeViewModel {
         notificationAttention.publishScheduled = false
         let states = snapshots.compactMap { attentionNotificationState(for: $0) }
         NotificationService.shared.agentNotifications.update(windowID: windowID, states: states)
-    }
-
-    /// Attention snapshot for a live session in this window's active workspace.
-    func attentionNotificationState(for session: TabSession, includeInteraction: Bool) -> AgentAttentionState? {
-        attentionNotificationState(for: attentionSessionSnapshot(for: session, includeInteraction: includeInteraction))
     }
 
     func attentionNotificationState(tabID: UUID, includeInteraction: Bool) async -> AgentAttentionState? {

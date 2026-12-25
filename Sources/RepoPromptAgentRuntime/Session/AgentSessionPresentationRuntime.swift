@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// In-memory projection scope; no persisted or reflected type identity is changed.
@@ -23,6 +24,7 @@ package extension AgentSessionRuntimeStore {
         fileprivate let liveState = PassthroughSubject<Void, Never>()
         fileprivate var pending: Set<UUID> = []
         fileprivate var changeContinuations: [UUID: AsyncStream<Set<UUID>>.Continuation] = [:]
+        fileprivate var liveStateContinuations: [UUID: AsyncStream<Void>.Continuation] = [:]
         fileprivate var indexCommitTokens: [UUID: AnyCancellable] = [:]
     }
 
@@ -38,6 +40,26 @@ package extension AgentSessionRuntimeStore {
 
     func notifyWriterLiveStateChanged() {
         writerChanges.liveState.send(())
+        for continuation in writerChanges.liveStateContinuations.values {
+            continuation.yield(())
+        }
+    }
+
+    /// Observe writer live-state changes as an `AsyncStream` across actors.
+    func observeWriterLiveStateChanges() -> AsyncStream<Void> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        writerChanges.liveStateContinuations[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { [weak self] in
+                await self?.removeWriterLiveStateObserver(id)
+            }
+        }
+        return stream
+    }
+
+    private func removeWriterLiveStateObserver(_ id: UUID) {
+        writerChanges.liveStateContinuations.removeValue(forKey: id)
     }
 
     /// Sent during the change itself, so a reader may only withdraw what it cached about the writer.
@@ -85,27 +107,27 @@ package extension AgentSessionRuntimeStore {
 /// Optional exact-object presentation attachment. This is not a writer registration or a run
 /// lifecycle owner: detach only stops projections. Runtime activity is updated even when no
 /// presenter exists, and a late detach token cannot disconnect a newer presenter.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionPresentationRuntime {
-    package init() {}
+    package nonisolated init() {}
 
     // W4-REMOVE: Legacy `AgentTabSession`-callback `Sink` preserved (Option B) until W4 switches `W25-9B` & `Tests/` to `EventSink`.
     package struct Sink {
-        package typealias SessionAction = @MainActor (AgentTabSession) -> Void
-        package typealias SessionBoolAction = @MainActor (AgentTabSession, Bool) -> Void
-        package typealias SessionRefreshAction = @MainActor (AgentTabSession, Bool, AgentSessionPresentationRefreshScope) -> Void
-        package typealias SessionOptionalStringAction = @MainActor (AgentTabSession, String?) -> Void
-        package typealias SessionAssistantDeltaAction = @MainActor (AgentTabSession, Int, UInt64) -> Void
-        package typealias SessionUUIDAction = @MainActor (AgentTabSession, UUID) -> Void
-        package typealias UUIDAction = @MainActor (UUID) -> Void
-        package typealias SessionStringAction = @MainActor (AgentTabSession, String) -> Void
-        package typealias SessionDraftRestoredAction = @MainActor (AgentTabSession, AgentComposerDraftRestorationEvent) -> Void
-        package typealias SessionModelConfigAction = @MainActor (AgentTabSession, AgentModelCatalogSelection) -> Void
-        package typealias SessionHydrationAction = @MainActor (AgentTabSession, AgentSessionHydrationProjection) -> Void
-        package typealias SessionSaveCommittedAction = @MainActor (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void
-        package typealias Predicate = @MainActor () -> Bool
-        package typealias SessionPredicate = @MainActor (AgentTabSession) -> Bool
-        package typealias SessionDisplayNameProvider = @MainActor (AgentTabSession) -> String?
+        package typealias SessionAction = @AgentSessionActor (AgentTabSession) -> Void
+        package typealias SessionBoolAction = @AgentSessionActor (AgentTabSession, Bool) -> Void
+        package typealias SessionRefreshAction = @AgentSessionActor (AgentTabSession, Bool, AgentSessionPresentationRefreshScope) -> Void
+        package typealias SessionOptionalStringAction = @AgentSessionActor (AgentTabSession, String?) -> Void
+        package typealias SessionAssistantDeltaAction = @AgentSessionActor (AgentTabSession, Int, UInt64) -> Void
+        package typealias SessionUUIDAction = @AgentSessionActor (AgentTabSession, UUID) -> Void
+        package typealias UUIDAction = @AgentSessionActor (UUID) -> Void
+        package typealias SessionStringAction = @AgentSessionActor (AgentTabSession, String) -> Void
+        package typealias SessionDraftRestoredAction = @AgentSessionActor (AgentTabSession, AgentComposerDraftRestorationEvent) -> Void
+        package typealias SessionModelConfigAction = @AgentSessionActor (AgentTabSession, AgentModelCatalogSelection) -> Void
+        package typealias SessionHydrationAction = @AgentSessionActor (AgentTabSession, AgentSessionHydrationProjection) -> Void
+        package typealias SessionSaveCommittedAction = @AgentSessionActor (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void
+        package typealias Predicate = @AgentSessionActor () -> Bool
+        package typealias SessionPredicate = @AgentSessionActor (AgentTabSession) -> Bool
+        package typealias SessionDisplayNameProvider = @AgentSessionActor (AgentTabSession) -> String?
 
         package let activityChanged: SessionBoolAction
         package let refresh: SessionRefreshAction
@@ -215,7 +237,7 @@ package final class AgentSessionPresentationRuntime {
     // W4-REMOVE: Legacy `DetachedSink` preserved (Option B) until W4 switches callers to `DetachedEventSink`.
     /// App-only projection. This sink cannot mutate a view model or supply runtime commands.
     package struct DetachedSink {
-        package typealias VoidAction = @MainActor () -> Void
+        package typealias VoidAction = @AgentSessionActor () -> Void
 
         package let turnComplete: Sink.SessionAction
         package let turnFailed: Sink.SessionOptionalStringAction
@@ -1004,7 +1026,7 @@ package extension AgentSessionRuntimeStore {
         )))
     }
 
-    func observeIndexCommits(_ receive: @escaping @MainActor (WriterIdentity, AgentSessionIndexEntry) -> Void) -> AnyCancellable {
+    func observeIndexCommits(_ receive: @escaping @AgentSessionActor (WriterIdentity, AgentSessionIndexEntry) -> Void) -> AnyCancellable {
         indexCommits.sink { [weak self] identity, entry in
             // A previous subscriber can synchronously replace the binding.
             guard self?.indexedRetainedChild(workspaceID: identity.workspaceID, sessionID: entry.id)?.identity == identity else { return }

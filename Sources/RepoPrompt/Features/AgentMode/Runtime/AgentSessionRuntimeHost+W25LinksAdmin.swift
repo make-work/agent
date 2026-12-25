@@ -227,10 +227,15 @@ extension AgentSessionRuntimeHost {
 
     func w25StageCreationDelegationPlacementIfUnplacedSync(
         creationHandle: AgentSessionCreationHandle, sessionID: UUID, creatorSessionID: UUID, delegationScopeID: UUID,
-        requireAdmission: (AgentTabSession, AgentSessionCreationHandle) throws -> Void
+        isCurrentCreation: Bool
     ) throws -> Bool {
         let session = creationHandle.session
-        try requireAdmission(session, creationHandle)
+        try w25RequireSessionConfigurationAdmissionSync(
+            session,
+            creationHandle: creationHandle,
+            requireCurrentCreation: { try w25RequireCurrentCreationPreparationSync($0, isCurrentCreation: isCurrentCreation) },
+            admitCommand: { try w25RuntimeCommandSync(sessionID: $0, requirement: $1) }
+        )
         guard session.activeAgentSessionID == sessionID else {
             throw DelegationPlacementPersistenceError.ownerChanged
         }
@@ -564,7 +569,7 @@ extension AgentSessionRuntimeHost {
         session: AgentTabSession, action: ProviderConversationCleanupAction, registry: ProviderConversationCleanupRegistry,
         approvalStore: ApplyEditsApprovalStore,
         localOnlyWhileCurrent: AgentSessionAdministrationRuntime.LocalCleanupCurrencyCheck? = nil,
-        cancelPersistedLoad: AgentTabSession.SessionCallback,
+        cancelPersistedLoad: AgentTabSession.SessionCallback? = nil,
         teardownApplyEditsSync: AgentSessionMCPRuntime.SessionAsyncHandler,
         teardownMCPControl: W25TeardownMCPControlHandler
     ) async -> ProviderConversationCleanupOutcome? {
@@ -572,7 +577,11 @@ extension AgentSessionRuntimeHost {
             session, action: action, registry: registry,
             interactionRuntime: scope.interactions(routeID: routeID, approvalStore: approvalStore),
             codexCoordinator: codexCoordinator, claudeCoordinator: claudeCoordinator,
-            localOnlyWhileCurrent: localOnlyWhileCurrent, cancelPersistedLoad: cancelPersistedLoad,
+            localOnlyWhileCurrent: localOnlyWhileCurrent,
+            cancelPersistedLoad: cancelPersistedLoad ?? { session in
+                session.persistedLoadTask?.cancel()
+                session.persistedLoadTask = nil
+            },
             teardownApplyEditsSync: teardownApplyEditsSync, teardownMCPControl: teardownMCPControl
         )
     }
@@ -597,7 +606,7 @@ extension AgentSessionRuntimeHost {
         binding: W25OwnedSubagentDeletionBinding, action: ProviderConversationCleanupAction,
         registry: ProviderConversationCleanupRegistry, approvalStore: ApplyEditsApprovalStore,
         retirementOverride: AgentSessionMCPRuntime.SessionAsyncHandler?,
-        cancelPersistedLoad: AgentTabSession.SessionCallback,
+        cancelPersistedLoad: AgentTabSession.SessionCallback? = nil,
         teardownApplyEditsSync: AgentSessionMCPRuntime.SessionAsyncHandler,
         teardownMCPControl: W25TeardownMCPControlHandler
     ) async -> AgentSessionMCPRuntime.AsyncHook? {
@@ -632,7 +641,7 @@ extension AgentSessionRuntimeHost {
     func w25CleanUpDeletedSessionTabIfMatching(
         tabID: UUID, expectedSessionID: UUID, action: ProviderConversationCleanupAction,
         registry: ProviderConversationCleanupRegistry, approvalStore: ApplyEditsApprovalStore,
-        cancelPersistedLoad: AgentTabSession.SessionCallback,
+        cancelPersistedLoad: AgentTabSession.SessionCallback? = nil,
         teardownApplyEditsSync: AgentSessionMCPRuntime.SessionAsyncHandler,
         teardownMCPControl: W25TeardownMCPControlHandler,
         cleanupLegacyRouting: (UUID, AgentTabSession) async -> Void
@@ -676,10 +685,15 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25BeginSessionRestorationRetry(
-        tabID: UUID, expectedSession: AgentTabSession?, cancelPersistedLoad: AgentTabSession.SessionCallback
+        tabID: UUID, expectedSession: AgentTabSession?, cancelPersistedLoad: AgentTabSession.SessionCallback? = nil
     ) async -> (session: AgentTabSession, token: AgentSessionRestorationBindingToken?)? {
         scope.administration.beginSessionRestorationRetry(
-            tabID: tabID, expectedSession: expectedSession, cancelPersistedLoad: cancelPersistedLoad
+            tabID: tabID,
+            expectedSession: expectedSession,
+            cancelPersistedLoad: cancelPersistedLoad ?? { session in
+                session.persistedLoadTask?.cancel()
+                session.persistedLoadTask = nil
+            }
         )
     }
 
@@ -716,6 +730,7 @@ extension AgentSessionRuntimeHost {
         if tabActiveAgentSessionID == nil {
             session.unpublishedCarrier = .init(ownerID: handle.ownerID, displayName: tabName)
         }
+        w25_refreshSnapshotCache(for: session)
         return handle
     }
 
@@ -786,6 +801,49 @@ extension AgentSessionRuntimeHost {
         )
     }
 
+    func w25RequireSessionConfigurationAdmission(
+        _ session: AgentTabSession,
+        creationHandle: AgentSessionCreationHandle?,
+        isCurrentCreation: Bool
+    ) async throws {
+        try scope.administration.requireSessionConfigurationAdmission(
+            session,
+            creationHandle: creationHandle,
+            requireCurrentCreation: { handle in
+                try self.w25RequireCurrentCreationPreparationSync(handle, isCurrentCreation: isCurrentCreation)
+            },
+            admitCommand: { sessionID, requirement in
+                try self.w25RuntimeCommandSync(sessionID: sessionID, requirement: requirement)
+            }
+        )
+    }
+
+    func w25FailSessionCreation(
+        _ handle: AgentSessionCreationHandle?,
+        message: String,
+        isCurrentCreation: Bool
+    ) async {
+        scope.administration.failSessionCreation(
+            handle,
+            message: message,
+            isCurrentCreation: { _ in isCurrentCreation }
+        )
+    }
+
+    func w25CaptureSessionCreationRetry(
+        for session: AgentTabSession,
+        isCurrentCreation: @escaping @MainActor @Sendable (AgentSessionCreationHandle) -> Bool
+    ) async -> AgentSessionCreationHandle? {
+        guard scope.sessions[session.tabID] === session,
+              let handle = session.captureCreationRetryHandle()
+        else { return nil }
+        guard await isCurrentCreation(handle),
+              scope.sessions[session.tabID] === session,
+              session.creationHandleIsCurrent(handle)
+        else { return nil }
+        return handle
+    }
+
     func w25FailSessionCreationSync(
         _ handle: AgentSessionCreationHandle?, message: String, isCurrentCreation: W25CreationCheck
     ) {
@@ -849,7 +907,7 @@ extension AgentSessionRuntimeHost {
 
     func w25PreflightResidentActivation(
         resolved: MCPResidentTarget, admittedWindow: WindowState?,
-        requireFence: (MCPResidentTarget, Bool) throws -> Void
+        requireFence: @escaping @Sendable (MCPResidentTarget, Bool) async throws -> Void
     ) async throws -> MCPResidentTarget? {
         guard !resolved.session.isAwaitingWorkspaceAdoption else {
             throw MCPError.invalidParams(AgentTabSession.loadingAdmissionFailureMessage)
@@ -857,7 +915,7 @@ extension AgentSessionRuntimeHost {
         guard resolved.session.permitsBoundOperationAndSave else { return nil }
         let target = MCPResidentTarget(session: resolved.session, endpoint: resolved.endpoint, window: admittedWindow)
         let hasLinks = await w25LinkExecution.agentSessionLinkHasActiveOutboundLink(target.endpoint)
-        try requireFence(target, hasLinks)
+        try await requireFence(target, hasLinks)
         return target
     }
 
@@ -873,11 +931,11 @@ extension AgentSessionRuntimeHost {
     func w25RequireActivationOwnerFenceSync(
         _ target: MCPResidentTarget?, session: AgentTabSession,
         ownership: AgentSessionMCPRuntime.ControlActivationOwnership,
-        requireFence: (MCPResidentTarget) throws -> Void
-    ) throws {
+        requireFence: @escaping @Sendable (MCPResidentTarget) async throws -> Void
+    ) async throws {
         if let target {
             guard target.session === session else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError) }
-            try requireFence(target)
+            try await requireFence(target)
         } else if case .installed = ownership {
             guard ownership.matches(session) else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError) }
         } else if Self.w25IsMCPResidentAppOwned(session) {
@@ -996,19 +1054,28 @@ extension AgentSessionRuntimeHost {
         workflow: AgentWorkflowDefinition?, attachments: [AgentFileAttachment], externalInputMetadata: AgentExternalInputMetadata?,
         environmentProvider: @escaping W25ManagedInputEnvironmentProvider,
         claimIdleTurn: @escaping W25ResidentIdleTurnClaimer,
-        targetIsCurrent: @escaping AgentSessionResidentInput.TargetCheck
+        revalidateTarget: (@AgentSessionActor () async -> Bool)? = nil
     ) async throws -> AgentMCPInstructionDispatch {
         try Task.checkCancellation()
         guard let session = scope.sessions[tabID], session.activeAgentSessionID == endpoint.sessionID else {
             throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError)
         }
+        if let revalidateTarget, await !revalidateTarget() {
+            throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError)
+        }
         let context = AgentSessionResidentInput.Context(
-            environment: environmentProvider, claimIdleTurn: { claimIdleTurn(tabID, endpoint.sessionID) }
+            environment: { await environmentProvider() },
+            claimIdleTurn: { await claimIdleTurn(tabID, endpoint.sessionID) },
+            revalidate: revalidateTarget
         )
         let result = await AgentSessionResidentInput(runtime: w25LinkExecution).submit(
             session: session, endpoint: endpoint, displayText: displayText, frame: frame,
             workflow: workflow, attachments: attachments, externalInputMetadata: externalInputMetadata,
-            originatingCommand: nil, context: context, targetIsCurrent: targetIsCurrent
+            originatingCommand: nil, context: context,
+            targetIsCurrent: { [weak self, weak session] in
+                guard let self, let session else { return false }
+                return w25LinkExecution.admit(endpoint: endpoint)?.writer.session === session
+            }
         )
         switch result {
         case let .refused(_, _, message):
@@ -1046,7 +1113,7 @@ extension AgentSessionRuntimeHost {
         claimIdleTurn: @escaping W25ResidentIdleTurnClaimer,
         validateDispatch: @escaping W25ThrowingMainCheck
     ) async throws -> AgentMCPInstructionDispatch {
-        try validateDispatch()
+        try await validateDispatch()
         guard let session = scope.sessions[tabID],
               let endpoint = w25LinkExecution.agentSessionLinkObserverEndpoint(tabID: tabID),
               endpoint.sessionID == sessionID, endpoint.workspaceID == workspaceID
@@ -1056,9 +1123,9 @@ extension AgentSessionRuntimeHost {
             tabID: tabID, endpoint: endpoint, displayText: frame, frame: frame, workflow: nil,
             attachments: attachments, externalInputMetadata: nil,
             environmentProvider: environmentProvider, claimIdleTurn: claimIdleTurn,
-            targetIsCurrent: { [weak self, weak session] in
+            revalidateTarget: { [weak self, weak session] in
                 guard let self, let session else { return false }
-                return (try? validateDispatch()) != nil
+                return (try? await validateDispatch()) != nil
                     && w25LinkExecution.admit(endpoint: endpoint)?.writer.session === session
             }
         )
@@ -1070,7 +1137,7 @@ extension AgentSessionRuntimeHost {
         writer: AgentSessionRuntimeStore.Command, externalInputMetadata: AgentExternalInputMetadata,
         environmentProvider: @escaping W25ManagedInputEnvironmentProvider,
         claimIdleTurn: @escaping W25ResidentIdleTurnClaimer,
-        windowIsCurrent: @escaping AgentSessionResidentInput.TargetCheck
+        windowIsCurrent: @escaping @MainActor () -> Bool
     ) async -> AgentsMapDirectSend.Response {
         guard let session = scope.sessions[tabID] else {
             return .receipt(
@@ -1078,13 +1145,25 @@ extension AgentSessionRuntimeHost {
                 transcriptItemID: nil, target: nil, reason: .init(.targetChanged)
             )
         }
+        guard await windowIsCurrent() else {
+            return .receipt(
+                id: requestID, status: .closedOrMissing, accepted: false, persisted: false, dispatched: false,
+                transcriptItemID: nil, target: nil, reason: .init(.targetChanged)
+            )
+        }
         let context = AgentSessionResidentInput.Context(
-            environment: environmentProvider, claimIdleTurn: { claimIdleTurn(tabID, endpoint.sessionID) }
+            environment: { await environmentProvider() },
+            claimIdleTurn: { await claimIdleTurn(tabID, endpoint.sessionID) },
+            revalidate: { await windowIsCurrent() }
         )
         return await AgentSessionResidentInput(runtime: w25LinkExecution).submitDirectSend(
             session: session, endpoint: endpoint, incarnation: incarnation, requestID: requestID,
             text: text, when: when, writer: writer, externalInputMetadata: externalInputMetadata,
-            context: context, targetIsCurrent: windowIsCurrent
+            context: context,
+            targetIsCurrent: { [weak self, weak session] in
+                guard let self, let session else { return false }
+                return w25LinkExecution.admit(endpoint: endpoint)?.writer.session === session
+            }
         )
     }
 
@@ -1332,24 +1411,26 @@ extension AgentSessionRuntimeHost {
     func w25RebuildSubagentCensusSync(
         activeWorkspaceID: UUID, persistedMeta: [AgentSessionMeta],
         ownerValidatedSessionIndex: [UUID: AgentSessionIndexEntry], tabs: AgentSessionLinkSubagentCensus.TabMembership,
-        reconcileLiveObservers: Bool, hasNoCarriersForTab: (UUID) -> Bool, onRunStateChanged: @escaping @Sendable () -> Void
-    ) -> (updated: AgentSessionLinkSubagentCensus, subscriptions: [UUID: AnyCancellable]?)? {
+        reconcileLiveObservers: Bool, carrierTabIDs: Set<UUID>, onRunStateChanged: @escaping @Sendable () -> Void
+    ) -> AgentSessionLinkSubagentCensus? {
         guard !isCanonicalIndependentHost else { return nil }
         let live = scope.store.censusSessions(workspaceID: activeWorkspaceID) { session in
-            scope.sessions[session.tabID] === session && hasNoCarriersForTab(session.tabID)
+            scope.sessions[session.tabID] === session && !carrierTabIDs.contains(session.tabID)
         }
-        var subscriptions: [UUID: AnyCancellable]?
         if reconcileLiveObservers {
             var next: [UUID: AnyCancellable] = [:]
             for session in live {
                 next[session.tabID] = session.runStateDidChangeSignal.sink { _ in onRunStateChanged() }
             }
-            subscriptions = next
+            w25Aux.childRunSubscriptions = next
         }
-        let updated = AgentSessionLinkSubagentCensus(
+        return AgentSessionLinkSubagentCensus(
             metadata: persistedMeta, entries: ownerValidatedSessionIndex, sessions: live, tabs: tabs
         )
-        return (updated, subscriptions)
+    }
+
+    func w25ClearSubagentCensusSubscriptions() {
+        w25Aux.childRunSubscriptions.removeAll()
     }
 
     func w25AutoWakeOnUpdatesEnabledSync(tabID: UUID, sessionID: UUID) -> Bool {

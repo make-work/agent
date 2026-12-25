@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -45,15 +46,16 @@ extension AgentSessionLinkSubagentCensus {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     init(
         metadata: [AgentSessionMeta],
         entries: [UUID: AgentSessionIndexEntry],
         sessions: [AgentTabSession],
         tabs: TabMembership,
         titles: [UUID: String] = [:],
-        deletion: AgentSessionDeletionRegistry = .shared
+        deletion: AgentSessionDeletionRegistry? = nil
     ) {
+        let deletion = deletion ?? .shared
         var parents: [UUID: UUID] = [:]
         let persisted = metadata.compactMap { row -> Record? in
             guard !deletion.isPermanentlyDeleted(sessionID: row.id) else { return nil }
@@ -92,7 +94,7 @@ extension AgentSessionLinkSubagentCensus {
 }
 
 /// One partition per observed workspace, retained by its independent activations. No presenter required.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkCensusStore {
     private let workspaceID: UUID
     private weak var runtime: AgentSessionRuntimeStore?
@@ -181,52 +183,30 @@ final class AgentSessionLinkCensusStore {
             let index = activation.activations
             let indexID = ObjectIdentifier(index)
             activeIndexIDs.insert(indexID)
-            if Thread.isMainThread {
-                let snapshot = MainActor.assumeIsolated {
+            let needsObserve = reconcile
+            let workspaceID = workspaceID
+            let task = Task { [weak self, weak index] in
+                guard let index else { return }
+                let snapshot = await MainActor.run { () -> IndexSnapshot in
                     let isReady = index.sessionListCacheReadyOwner?.workspaceID == workspaceID && index.ownerValidatedSessionListCacheReady
                     let indexEntries = index.sessionIndexOwner?.workspaceID == workspaceID ? index.ownerValidatedSessionIndex : [:]
                     return IndexSnapshot(ready: isReady, entries: indexEntries)
                 }
-                cachedIndexSnapshots[indexID] = snapshot
-                if reconcile {
-                    let subs: [AnyCancellable] = MainActor.assumeIsolated {
-                        [
-                            index.$sessionIndex.dropFirst().sink { [weak self] _ in
-                                Task { @MainActor [weak self] in self?.rebuild() }
-                            },
-                            index.$sessionListCacheReady.removeDuplicates().dropFirst().sink { [weak self] _ in
-                                Task { @MainActor [weak self] in self?.rebuild() }
-                            }
-                        ]
-                    }
-                    subs.forEach { $0.store(in: &subscriptions) }
-                }
-            } else {
-                let needsObserve = reconcile
-                let workspaceID = workspaceID
-                let task = Task { [weak self, weak index] in
-                    guard let index else { return }
-                    let snapshot = await MainActor.run { () -> IndexSnapshot in
-                        let isReady = index.sessionListCacheReadyOwner?.workspaceID == workspaceID && index.ownerValidatedSessionListCacheReady
-                        let indexEntries = index.sessionIndexOwner?.workspaceID == workspaceID ? index.ownerValidatedSessionIndex : [:]
-                        return IndexSnapshot(ready: isReady, entries: indexEntries)
-                    }
-                    self?.applyCachedIndexSnapshot(snapshot, for: indexID)
-                    if needsObserve {
-                        let tokenIDs = await MainActor.run { () -> [UUID] in
-                            let first = index.$sessionIndex.dropFirst().sink { [weak self] _ in
-                                Task { @MainActor [weak self] in self?.rebuild() }
-                            }
-                            let second = index.$sessionListCacheReady.removeDuplicates().dropFirst().sink { [weak self] _ in
-                                Task { @MainActor [weak self] in self?.rebuild() }
-                            }
-                            return [W25MainActorCancellables.retain(first), W25MainActorCancellables.retain(second)]
+                self?.applyCachedIndexSnapshot(snapshot, for: indexID)
+                if needsObserve, let store = self {
+                    let tokenIDs = await MainActor.run { [weak store] () -> [UUID] in
+                        let first = index.$sessionIndex.dropFirst().sink { [weak store] _ in
+                            Task { @AgentSessionActor [weak store] in store?.rebuild() }
                         }
-                        self?.storeMainIndexSubscriptionTokens(tokenIDs)
+                        let second = index.$sessionListCacheReady.removeDuplicates().dropFirst().sink { [weak store] _ in
+                            Task { @AgentSessionActor [weak store] in store?.rebuild() }
+                        }
+                        return [W25MainActorCancellables.retain(first), W25MainActorCancellables.retain(second)]
                     }
+                    store.storeMainIndexSubscriptionTokens(tokenIDs)
                 }
-                indexObservationTasks.append(task)
             }
+            indexObservationTasks.append(task)
             if let snapshot = cachedIndexSnapshots[indexID] {
                 if snapshot.ready { ready = true }
                 entries.merge(snapshot.entries) { $0.savedAt > $1.savedAt ? $0 : $1 }

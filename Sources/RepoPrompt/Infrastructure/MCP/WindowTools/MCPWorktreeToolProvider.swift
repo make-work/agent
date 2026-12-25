@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -9,7 +10,7 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-@MainActor
+@AgentSessionActor
 final class MCPWorktreeToolProvider: MCPAppToolProviding {
     let group: MCPAppToolGroup = .git
 
@@ -21,7 +22,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     )
 
     private let physical: Dependencies?
-    let canonicalCommand: (@MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?)?
+    let canonicalCommand: (@AgentSessionActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?)?
     /// Set while serving one call of an outside app that is bound to a tab.
     let tabClient: (tab: MCPBoundTab, resources: MCPTabClientResources)?
 
@@ -43,12 +44,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         selection: MCPAppPhysicalCapabilityAdapters.Selection,
         resolveSpawnParentSessionID: @escaping AgentSessionTargetOperationGuard.SpawnParentSessionResolver,
         resolveObserverEndpoint: @escaping AgentSessionTargetOperationGuard.ObserverEndpointResolver,
-        hasManageGrant: @escaping AgentSessionTargetOperationGuard.ManageGrantResolver = { observerEndpoint, targetSessionID in
-            await MCPWorktreeToolProvider.sessionLinkManageGrant(
-                observerEndpoint: observerEndpoint,
-                targetSessionID: targetSessionID
-            )
-        },
+        hasManageGrant: AgentSessionTargetOperationGuard.ManageGrantResolver? = nil,
         vcsService: VCSService = .shared,
         resolver: GitRepoTargetResolver = GitRepoTargetResolver()
     ) {
@@ -58,12 +54,17 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         tabClient = nil
         self.resolveSpawnParentSessionID = resolveSpawnParentSessionID
         self.resolveObserverEndpoint = resolveObserverEndpoint
-        self.hasManageGrant = hasManageGrant
+        self.hasManageGrant = hasManageGrant ?? { observerEndpoint, targetSessionID in
+            await MCPWorktreeToolProvider.sessionLinkManageGrant(
+                observerEndpoint: observerEndpoint,
+                targetSessionID: targetSessionID
+            )
+        }
         self.vcsService = vcsService
         self.resolver = resolver
     }
 
-    nonisolated convenience init(canonicalCommand: @escaping @MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?) {
+    nonisolated convenience init(canonicalCommand: @escaping @AgentSessionActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?) {
         self.init(canonicalCommand: canonicalCommand, tabClient: nil)
     }
 
@@ -72,7 +73,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     }
 
     private nonisolated init(
-        canonicalCommand: (@MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?)?,
+        canonicalCommand: (@AgentSessionActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?)?,
         tabClient: (tab: MCPBoundTab, resources: MCPTabClientResources)?
     ) {
         runtime = nil
@@ -560,7 +561,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
 
     /// Freeze the writer and binding baseline before caller authorization can suspend. Legacy
     /// windows also freeze their resource admission here; canonical writers never borrow it.
-    @MainActor
+    @AgentSessionActor
     struct ExecutionAdmission {
         private enum Source {
             case legacy(Result<AgentSessionWorktreeRuntime.Admission, Error>)
@@ -727,9 +728,9 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     }
 
     static func commitAfterBindingAuthorization(
-        validatePlacement: (@MainActor () async throws -> Void)?,
-        revalidateAuthority: @MainActor () async throws -> Void,
-        commit: @MainActor () throws -> Void
+        validatePlacement: (@AgentSessionActor () async throws -> Void)?,
+        revalidateAuthority: @AgentSessionActor () async throws -> Void,
+        commit: @AgentSessionActor () throws -> Void
     ) async throws {
         do {
             try await revalidateAuthority()
@@ -755,7 +756,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     private func transitionOrScheduleBindings(
         _ desiredBindings: [WorkspaceSessionWorktreeBinding],
         request: BindingRequest,
-        beforeCommit: @escaping @MainActor () async throws -> Void
+        beforeCommit: @escaping @AgentSessionActor () async throws -> Void
     ) async throws -> AgentSelfWorktreeRelocation? {
         try request.admission.requireCurrent()
         if let origin = selfRunOrigin(for: request.sessionID),
@@ -991,7 +992,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
 
     private func resolveHostBindingRequest(
         explicitSessionID: UUID?, invocationContext: ToolInvocationContext,
-        canonicalCommand: @escaping @MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?
+        canonicalCommand: @escaping @AgentSessionActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?
     ) async throws -> BindingRequest {
         guard let origin = canonicalCommand(invocationContext) else { throw MCPFileToolAuthorityFailure.unavailable }
         let originID = origin.identity.sessionID
@@ -1030,7 +1031,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             try requireOrigin()
             throw error
         }
-        let current: @MainActor () throws -> Void = {
+        let current: @AgentSessionActor () throws -> Void = {
             try requireOrigin()
             try admission.requireCurrent()
         }
@@ -1112,7 +1113,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let visibleRoots: [WorkspaceRootRef]
         let lookupContext: WorkspaceLookupContext
         let mutationRootMappings: [DomainMutationPhysicalRootMapping]
-        var validate: (@MainActor () async throws -> Void)?
+        var validate: (@AgentSessionActor () async throws -> Void)?
     }
 
     /// A real selected repository and the logical root its binding mutations are attributed to.
@@ -1139,7 +1140,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             let source = AgentWorkspaceLookupContextSource(activeAgentSessionID: command.identity.sessionID, worktreeBindings: admission.bindings)
             let lookup = try await admission.resources.lookup(for: source)
             let repos = await discoverGitRepos(in: lookup.roots)
-            let validate: @MainActor () async throws -> Void = {
+            let validate: @AgentSessionActor () async throws -> Void = {
                 try await admission.resources.validatePlacement?()
                 guard canonicalCommand(invocationContext)?.identity == command.identity, !Task.isCancelled else {
                     throw MCPFileToolAuthorityFailure.superseded

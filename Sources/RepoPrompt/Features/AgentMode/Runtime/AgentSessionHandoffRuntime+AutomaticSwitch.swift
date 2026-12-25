@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -10,8 +11,8 @@ extension AgentSessionHandoffRuntime {
     func switchProviderAutomatically(
         to selection: AgentModelCatalogRuntime.Selection,
         command: AgentSessionRuntimeStore.Command,
-        recheck: @escaping @MainActor () -> AgentSessionLinkModelOutcome?,
-        reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        recheck: @escaping @AgentSessionActor () -> AgentSessionLinkModelOutcome?,
+        reauthorize: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkModelOutcome {
         let session = command.writer.session
         let owner = command.writer.scope
@@ -201,7 +202,7 @@ extension AgentSessionHandoffRuntime {
         let controlGeneration: UInt64
         let controlActivationID: UUID?
 
-        @MainActor
+        @AgentSessionActor
         init(_ session: AgentTabSession) {
             agent = session.selectedAgent
             model = session.selectedModelRaw

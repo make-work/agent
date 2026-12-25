@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -214,7 +215,7 @@ extension MCPHostRouteResources {
     /// Shows the question in the chat of `command`, and waits for the answer.
     func askUser(
         _ args: [String: Value], invocation: ToolInvocationContext, defaultTimeout: TimeInterval, comesFromItsRun: Bool = true,
-        in command: @escaping @MainActor () async -> AgentSessionRuntimeStore.Command?
+        in command: @escaping @AgentSessionActor () async -> AgentSessionRuntimeStore.Command?
     ) async throws -> Value {
         guard let asked = await command(), let interactions = asked.writer.scope.installedInteractions else {
             throw MCPError.invalidParams("The originating Agent question owner is unavailable")
@@ -274,7 +275,7 @@ extension AgentSessionRuntimeHost {
             guard args["roles_only"] == nil else { throw MCPError.invalidParams("roles_only applies to list_agents.") }
             let disabledTools = await ToolAvailability.disabledTools()
             return AgentManageMCPToolService.listWorkflows(
-                AgentWorkflowStore.shared.allWorkflows, routeToolSupport: effectiveWorkflowRouteToolSupport,
+                AgentWorkflowStore.sharedAllWorkflowsSnapshot(), routeToolSupport: effectiveWorkflowRouteToolSupport,
                 sessionPolicy: command.writer.session.workflowSessionPolicy,
                 disabledToolNames: disabledTools
             )
@@ -382,7 +383,7 @@ extension AgentSessionRuntimeHost {
             nil
         }
         let tabID = session.tabID
-        let validatesOrigin: @MainActor @Sendable () async -> Bool = { [weak self] in
+        let validatesOrigin: @AgentSessionActor @Sendable () async -> Bool = { [weak self] in
             guard let self,
                   await ServerNetworkManager.shared.validateToolInvocationContext(
                       invocation, expectedWindowID: routeID, expectedServerViewModelIdentity: ObjectIdentifier(route)

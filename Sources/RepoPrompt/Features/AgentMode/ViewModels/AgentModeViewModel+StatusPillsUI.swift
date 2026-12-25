@@ -252,9 +252,9 @@ extension AgentModeViewModel {
                 return
             }
         }
-        _ = session(for: tabID)
         let host = runtimeHost
         Task { [weak self] in
+            _ = await self?.session(for: tabID)
             let (changed, updatedSnapshot) = await host.w25SelectInitialStartLocation(selection, tabID: tabID)
             guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
             if let updatedSnapshot {

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -163,8 +164,8 @@ extension AgentSessionLinkExecutionRuntime {
         candidate: AgentSessionLinkEndpointCandidate,
         command: AgentSessionRuntimeStore.Command,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        availability: @escaping @MainActor () -> AgentModelCatalog.AvailabilityContext?,
-        reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        availability: @escaping @AgentSessionActor () -> AgentModelCatalog.AvailabilityContext?,
+        reauthorize: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkModelOutcome {
         let session = command.writer.session
         switch agentSessionLinkModelReadiness(session) {
@@ -229,7 +230,7 @@ extension AgentSessionLinkExecutionRuntime {
     func delegationSetReasoningEffort(
         command: AgentSessionRuntimeStore.Command,
         effort: String,
-        isStillAuthorized: @MainActor () -> Bool
+        isStillAuthorized: @AgentSessionActor () -> Bool
     ) -> SessionAdminLifecycleOutcome {
         guard command.writer.scope === scope, command.isCurrent else {
             return .blocked("The target session has no current runtime writer.")

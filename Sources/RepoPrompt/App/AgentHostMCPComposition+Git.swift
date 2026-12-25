@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -56,7 +57,7 @@ extension AgentSessionRuntimeHost {
                     target: target, selection: originSelection, workspaceID: workspace.id, tabID: originTabID,
                     selectionRevision: originRevision, store: files, requireCurrent: requireCurrent
                 )
-            }, ensureGitDataRoot: { @MainActor in
+            }, ensureGitDataRoot: { @AgentSessionActor in
                 try await requireCurrent()
                 guard !workspace.isSystemWorkspace else { throw MCPFileToolAuthorityFailure.unavailable }
                 let path = directory.appendingPathComponent("_git_data", isDirectory: true).path
@@ -66,7 +67,7 @@ extension AgentSessionRuntimeHost {
                 gitRootRetentions.append(retained)
                 try await requireCurrent()
                 return retained.root
-            }, commitArtifacts: { @MainActor candidates in
+            }, commitArtifacts: { @AgentSessionActor candidates in
                 let current = try await origin.currentWorkspace()
                 let merge = WorkspaceGitDiffArtifactSelectionService().mergePrimaryArtifacts(existing: origin.tab.selection, candidates: candidates)
                 let committed = try await self.commitToolSelection(
@@ -80,7 +81,7 @@ extension AgentSessionRuntimeHost {
                 origin.selectionCommit.selection = merge.selection
                 let revision = (committed ?? current).revisions.workingRevision
                 return .init(aliases: merge.newlyAddedArtifacts.compactMap(\.clientAlias), selectionRevision: revision)
-            }, advertiseArtifacts: { @MainActor artifacts, expectedRevision in
+            }, advertiseArtifacts: { @AgentSessionActor artifacts, expectedRevision in
                 try await requireCurrent()
                 guard !artifacts.isEmpty else {
                     advertisements.invalidate(identity: identity)

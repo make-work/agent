@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
@@ -27,11 +28,11 @@ extension AgentSessionWorktreeRuntime {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class MergeCommand {
         let admission: Admission
         let controller: DomainMutationCommitController?
-        let revalidateAuthority: (@MainActor () async throws -> Void)?
+        let revalidateAuthority: (@AgentSessionActor () async throws -> Void)?
         var expectedOperation: AgentSessionWorktreeMergeOperation?
         var recorded = false
         var saved = false
@@ -41,7 +42,7 @@ extension AgentSessionWorktreeRuntime {
         var applyResult: GitWorktreeMergeApplyResult?
         var abortResult: GitWorktreeMergeAbortResult?
 
-        init(_ admission: Admission, revalidateAuthority: (@MainActor () async throws -> Void)?) {
+        init(_ admission: Admission, revalidateAuthority: (@AgentSessionActor () async throws -> Void)?) {
             self.admission = admission
             controller = MCPDomainMutationCommitContext.controller
             self.revalidateAuthority = revalidateAuthority
@@ -171,7 +172,7 @@ extension AgentSessionWorktreeRuntime {
         admission: Admission, repoRoot: String? = nil, target: String? = "@main",
         workspaceDirectory: URL? = nil, contextLines: Int = 3, detectRenames: Bool = false,
         publishArtifacts: Bool = true, graphLimit: Int = 24,
-        revalidateAuthority: (@MainActor () async throws -> Void)? = nil
+        revalidateAuthority: (@AgentSessionActor () async throws -> Void)? = nil
     ) async throws -> GitWorktreeMergePreview {
         let token = try acquireMerge(admission)
         beginPendingOperation()
@@ -215,7 +216,7 @@ extension AgentSessionWorktreeRuntime {
     func applyMerge(
         admission: Admission, operationID: String, review: Bool,
         timeoutSeconds: TimeInterval = MCPTimeoutPolicy.worktreeMergeApprovalTimeoutSeconds,
-        commitMessage: String? = nil, revalidateAuthority: (@MainActor () async throws -> Void)? = nil
+        commitMessage: String? = nil, revalidateAuthority: (@AgentSessionActor () async throws -> Void)? = nil
     ) async throws -> GitWorktreeMergeApplyResult {
         let token = try acquireMerge(admission)
         defer { releaseMerge(admission, token: token) }
@@ -268,7 +269,7 @@ extension AgentSessionWorktreeRuntime {
 
     func continueMerge(
         admission: Admission, operationID: String, commitMessage: String? = nil,
-        revalidateAuthority: (@MainActor () async throws -> Void)? = nil
+        revalidateAuthority: (@AgentSessionActor () async throws -> Void)? = nil
     ) async throws -> GitWorktreeMergeApplyResult {
         try await continueOrAbortMerge(
             admission: admission, operationID: operationID, aborting: false,
@@ -278,7 +279,7 @@ extension AgentSessionWorktreeRuntime {
 
     func abortMerge(
         admission: Admission, operationID: String,
-        revalidateAuthority: (@MainActor () async throws -> Void)? = nil
+        revalidateAuthority: (@AgentSessionActor () async throws -> Void)? = nil
     ) async throws -> GitWorktreeMergeAbortResult {
         switch try await continueOrAbortMerge(
             admission: admission, operationID: operationID, aborting: true,
@@ -291,7 +292,7 @@ extension AgentSessionWorktreeRuntime {
 
     private func continueOrAbortMerge(
         admission: Admission, operationID: String, aborting: Bool, commitMessage: String?,
-        revalidateAuthority: (@MainActor () async throws -> Void)?
+        revalidateAuthority: (@AgentSessionActor () async throws -> Void)?
     ) async throws -> MergeResult {
         let token = try acquireMerge(admission)
         beginPendingOperation()

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -134,6 +135,11 @@ final class AgentSessionLinkPresentation: ObservableObject {
     @Published private(set) var linkSnapshot: LinkSnapshot
     private(set) var sidebarOversightSnapshot: SidebarOversightSnapshot
     private var sidebarObserverIndex: SidebarObserverIndex?
+    private nonisolated let sidebarOversightSnapshotLock: OSAllocatedUnfairLock<SidebarOversightSnapshot>
+
+    nonisolated var latestSidebarOversightSnapshot: SidebarOversightSnapshot {
+        sidebarOversightSnapshotLock.withLock { $0 }
+    }
 
     nonisolated init(
         scopeSnapshot: ScopeSnapshot = ScopeSnapshot(),
@@ -145,38 +151,24 @@ final class AgentSessionLinkPresentation: ObservableObject {
         _confirmationSnapshot = Published(initialValue: confirmationSnapshot)
         _linkSnapshot = Published(initialValue: linkSnapshot)
         self.sidebarOversightSnapshot = sidebarOversightSnapshot
+        sidebarOversightSnapshotLock = OSAllocatedUnfairLock(initialState: sidebarOversightSnapshot)
     }
 
     nonisolated func apply(scopeSnapshot: ScopeSnapshot) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { update(scopeSnapshot: scopeSnapshot) }
-        } else {
-            Task { await MainActor.run { self.update(scopeSnapshot: scopeSnapshot) } }
-        }
+        Task { @MainActor in self.update(scopeSnapshot: scopeSnapshot) }
     }
 
     nonisolated func apply(confirmationSnapshot: ConfirmationSnapshot) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { update(confirmationSnapshot: confirmationSnapshot) }
-        } else {
-            Task { await MainActor.run { self.update(confirmationSnapshot: confirmationSnapshot) } }
-        }
+        Task { @MainActor in self.update(confirmationSnapshot: confirmationSnapshot) }
     }
 
     nonisolated func apply(linkSnapshot: LinkSnapshot) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { update(linkSnapshot: linkSnapshot) }
-        } else {
-            Task { await MainActor.run { self.update(linkSnapshot: linkSnapshot) } }
-        }
+        Task { @MainActor in self.update(linkSnapshot: linkSnapshot) }
     }
 
     nonisolated func apply(sidebarOversightSnapshot: SidebarOversightSnapshot) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { update(sidebarOversightSnapshot: sidebarOversightSnapshot) }
-        } else {
-            Task { await MainActor.run { self.update(sidebarOversightSnapshot: sidebarOversightSnapshot) } }
-        }
+        sidebarOversightSnapshotLock.withLock { $0 = sidebarOversightSnapshot }
+        Task { @MainActor in self.update(sidebarOversightSnapshot: sidebarOversightSnapshot) }
     }
 
     func update(scopeSnapshot: ScopeSnapshot) {
@@ -195,6 +187,7 @@ final class AgentSessionLinkPresentation: ObservableObject {
     }
 
     func update(sidebarOversightSnapshot: SidebarOversightSnapshot) {
+        sidebarOversightSnapshotLock.withLock { $0 = sidebarOversightSnapshot }
         self.sidebarOversightSnapshot = sidebarOversightSnapshot
         sidebarObserverIndex = nil
     }
@@ -404,7 +397,7 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     func syncSidebarOversightMetadataToPresentation() {
-        var snapshot = presentation.sidebarOversightSnapshot
+        var snapshot = presentation.latestSidebarOversightSnapshot
         snapshot.menuCatalog = menuCatalog
         snapshot.creatorNames = creatorNames.snapshot
         snapshot.cachedMessagesPeersByEndpoint = cachedMessagesPeersByEndpoint
@@ -428,7 +421,7 @@ extension AgentSessionLinkRuntimeBridge {
         mergingCandidates merged: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] = [:],
         removingEndpoints removed: Set<DomainAgentSessionLinkEndpointIdentity> = []
     ) {
-        var snapshot = presentation.sidebarOversightSnapshot
+        var snapshot = presentation.latestSidebarOversightSnapshot
         let previousCandidates = snapshot.candidatesByEndpoint
         if let candidates {
             var next: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] = [:]

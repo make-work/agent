@@ -85,14 +85,14 @@ final class MCPAgentSessionControlToolProvider: MCPAppToolProviding {
         let target = try await dependencies.resolveAgentModeTabID(args, connectionID, .setStatus)
 
         // Invariant: background status updates are tab-scoped and must not steal tab focus.
-        let appliedName: String? = try await MainActor.run {
-            guard let sessionNameToApply else { return nil }
-            let didRename = try targetWindow.agentModeViewModel.renameSession(
+        let appliedName: String? = if let sessionNameToApply {
+            try await targetWindow.agentModeViewModel.renameSession(
                 target: target,
                 to: sessionNameToApply,
                 onlyIfDefaultName: true
-            )
-            return didRename ? sessionNameToApply : nil
+            ) ? sessionNameToApply : nil
+        } else {
+            nil
         }
 
         var result: [String: Value] = [

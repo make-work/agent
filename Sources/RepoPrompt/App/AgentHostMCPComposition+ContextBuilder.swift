@@ -214,7 +214,8 @@ extension AgentSessionRuntimeHost {
         case MCPWindowToolName.askUser:
             return try await executeHostAskUser(args, invocation: invocation)
         default:
-            guard let binding = makeHostFileReadResources(lease).binding(named: name, route: route) else {
+            let resources = await makeHostFileReadResources(lease)
+            guard let binding = await MainActor.run(body: { resources.binding(named: name, route: route) }) else {
                 throw MCPFileToolAuthorityFailure.unavailable
             }
             return try await binding(args)
@@ -424,11 +425,8 @@ final class AppHostContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistr
 
     func accepts(_ connection: MCPHostRouteResources.FileReadConnection) -> Bool {
         let id = runID
-        let directory = AgentSessionRuntimeStore.shared.directory
-        directory.flushPendingBatch()
-        guard let entry = directory.snapshot.entry(
-            scopeID: originCommandIdentity.scopeID,
-            tabID: originConnection.tab.tabID
+        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+            sessionID: originCommandIdentity.sessionID
         ) else { return false }
         return !Task.isCancelled
             && originRoute.contextBuilderRuns[id] === self
@@ -436,8 +434,9 @@ final class AppHostContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistr
             && originRoute.runRouteBindings.connectionIDByRunID[id] == connection.connectionID
             && originLease.rootsAreCurrent
             && originRoute.fileReadConnectionIsCurrent(originConnection)
-            && !entry.isRetiring
-            && entry.writerIdentity == originCommandIdentity
+            && !writer.scope.isRetiring
+            && writer.session.tabID == originConnection.tab.tabID
+            && writer.identity == originCommandIdentity
             && connection.writerAtBinding == originCommandIdentity
     }
 

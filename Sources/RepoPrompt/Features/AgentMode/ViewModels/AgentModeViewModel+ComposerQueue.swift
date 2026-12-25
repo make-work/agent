@@ -1,18 +1,40 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 extension AgentModeViewModel {
     typealias QueueComposerMessageResult = AgentSessionRuntimeHost.W25QueueResult
 
-    private var w25QueueAdmission: AgentSessionRuntimeHost.W25QueueAdmission {
-        _ = persistenceRuntime
+    private func w25MakeQueueAdmission(for tabID: UUID) -> AgentSessionRuntimeHost.W25QueueAdmission {
+        let host = runtimeHost
+        let uiDisabledReason = composerSubmitDisabledReason(tabID: tabID, snapshot: composerSessionSnapshot(for: tabID))
+        let skillCatalog = skillCatalog
+        let perfRecorder = perfRecorder
+        let store = runtimeSessionStore
+        let prepared = w25PreparedTurnBridge
         return .init(
-            input: { [self] in providerInputRuntime },
-            disabledReason: { [self] in composerSubmitDisabledReason(tabID: $0, session: $1) },
-            publishWorkflow: { [weak self] in self?.publishQueueWorkflow(tabID: $0, workflow: $1) },
-            makeTarget: { [self] in makeComposerSubmitTarget(tabID: $0, session: $1) },
-            claim: { [self] in claimComposerSubmitAttempt($0, requireActiveTabOwnership: false) },
-            prepared: w25PreparedTurnBridge,
+            input: {
+                host.w25ProviderInputRuntime {
+                    store.providerInput(skillCatalog: skillCatalog, perfRecorder: perfRecorder)
+                }
+            },
+            disabledReason: { _, session in
+                if session.composerStartCancellation != nil { return nil }
+                return uiDisabledReason ?? session.operationAdmissionFailureMessage
+            },
+            publishWorkflow: { [weak self] tabID, workflow in
+                Task { @MainActor [weak self] in
+                    self?.publishQueueWorkflow(tabID: tabID, workflow: workflow)
+                }
+            },
+            makeTarget: { [weak host] tabID, session in
+                host?.scope.linkExecution?.makeComposerSubmitTarget(tabID: tabID, session: session)
+            },
+            claim: { [weak host] attempt in
+                guard let host else { return .rejected(.targetRejected(reason: "host_deallocated")) }
+                return host.scope.submissions.claim(attempt)
+            },
+            prepared: prepared,
             staleMessage: Self.staleComposerSubmitTargetMessage
         )
     }
@@ -21,39 +43,45 @@ extension AgentModeViewModel {
         if currentTabID == tabID { selectedWorkflow = workflow }
     }
 
-    func canQueueComposerMessage(for session: TabSession) -> Bool {
-        runtimeHost.w25CanQueueComposerMessage(for: session)
-    }
-
-    func returnMustWait(for session: TabSession) -> Bool {
-        runtimeHost.w25ReturnMustWait(for: session)
-    }
-
-    func canPromoteQueuedComposerMessage(_ turn: AgentQueuedComposerTurn, for session: TabSession) -> Bool {
-        runtimeHost.w25CanPromoteQueuedComposerMessage(turn, for: session)
-    }
-
     @discardableResult
     func enqueueComposerMessage(
         tabID: UUID, rawDraftSnapshot: String? = nil, delivery: AgentQueuedComposerTurn.Delivery = .afterTurn
-    ) -> QueueComposerMessageResult {
-        runtimeHost.w25EnqueueComposerMessage(tabID: tabID, rawDraftSnapshot: rawDraftSnapshot, delivery: delivery, admission: w25QueueAdmission)
+    ) async -> QueueComposerMessageResult {
+        let host = runtimeHost
+        let admission = w25MakeQueueAdmission(for: tabID)
+        return await host.w25EnqueueComposerMessage(
+            tabID: tabID,
+            rawDraftSnapshot: rawDraftSnapshot,
+            delivery: delivery,
+            admission: admission
+        )
     }
 
-    func sendReadyMessages(in session: TabSession, mayInterrupt: Bool) {
-        runtimeHost.w25SendReadyMessages(in: session, mayInterrupt: mayInterrupt, admission: w25QueueAdmission)
+    func sendReadyMessages(tabID: UUID, mayInterrupt: Bool) {
+        let host = runtimeHost
+        let admission = w25MakeQueueAdmission(for: tabID)
+        Task { @AgentSessionActor in
+            host.w25SendReadyMessages(tabID: tabID, mayInterrupt: mayInterrupt, admission: admission)
+        }
     }
 
     @discardableResult
-    func cancelQueuedComposerMessage(tabID: UUID, id: UUID) -> Bool {
-        runtimeHost.w25CancelQueuedComposerMessage(tabID: tabID, id: id, publishWorkflow: publishQueueWorkflow)
+    func cancelQueuedComposerMessage(tabID: UUID, id: UUID) async -> Bool {
+        let host = runtimeHost
+        return await host.w25CancelQueuedComposerMessage(tabID: tabID, id: id) { [weak self] tabID, workflow in
+            Task { @MainActor [weak self] in
+                self?.publishQueueWorkflow(tabID: tabID, workflow: workflow)
+            }
+        }
     }
 
     func promoteQueuedComposerMessageToSteer(
-        tabID: UUID, id: UUID, mayInterrupt: Bool = true, onAccepted: (() -> Void)? = nil
-    ) -> UserTurnSubmissionResult {
-        runtimeHost.w25PromoteQueuedComposerMessageToSteer(
-            tabID: tabID, id: id, mayInterrupt: mayInterrupt, admission: w25QueueAdmission, onAccepted: onAccepted
+        tabID: UUID, id: UUID, mayInterrupt: Bool = true, onAccepted: (@AgentSessionActor () -> Void)? = nil
+    ) async -> UserTurnSubmissionResult {
+        let host = runtimeHost
+        let admission = w25MakeQueueAdmission(for: tabID)
+        return await host.w25PromoteQueuedComposerMessageToSteer(
+            tabID: tabID, id: id, mayInterrupt: mayInterrupt, admission: admission, onAccepted: onAccepted
         )
     }
 }

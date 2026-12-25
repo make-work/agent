@@ -1,5 +1,7 @@
 import Combine
 import Foundation
+import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 import RepoPromptPersistence
@@ -16,11 +18,23 @@ import RepoPromptShared
 /// A committed tombstone is retained for the whole process lifetime. Deletion is irreversible, so
 /// "this UUID was deleted" can never stop being true, and forgetting it would let a stale saved
 /// intent reauthorize against a resurrected binding that reused the identifier.
-@MainActor
+@AgentSessionActor
 final class AgentSessionDeletionRegistry {
+    private nonisolated static let sharedStatesLock = OSAllocatedUnfairLock<[UUID: State]>(initialState: [:])
+
+    nonisolated static func isDeletionInProgressSnapshot(sessionID: UUID) -> Bool {
+        if case .inProgress = sharedStatesLock.withLock({ $0[sessionID] }) { return true }
+        return false
+    }
+
+    nonisolated static func isPermanentlyDeletedSnapshot(sessionID: UUID) -> Bool {
+        sharedStatesLock.withLock { $0[sessionID] == .committed }
+    }
+
     static let shared: AgentSessionDeletionRegistry = {
         let registry = AgentSessionDeletionRegistry(
-            scopePersistenceMode: AppLaunchConfiguration.isUnitTestProcess ? .ephemeral : .requiresStore
+            scopePersistenceMode: AppLaunchConfiguration.isUnitTestProcess ? .ephemeral : .requiresStore,
+            mirrorsSharedState: true
         )
         OracleBackgroundInvocationRegistry.defaultDeletionFence = .init(
             isDeletionInProgress: { [weak registry] sessionID in
@@ -67,10 +81,18 @@ final class AgentSessionDeletionRegistry {
         var origin: AgentSessionDeletionOrigin = .unknown
     }
 
-    private var statesBySession: [UUID: State] = [:]
+    private let mirrorsSharedState: Bool
+    private var statesBySession: [UUID: State] = [:] {
+        didSet {
+            if mirrorsSharedState {
+                let snapshot = statesBySession
+                Self.sharedStatesLock.withLock { $0 = snapshot }
+            }
+        }
+    }
     private let committed = PassthroughSubject<UUID, Never>()
 
-    func observeDeletion(of sessionID: UUID, action: @escaping @MainActor () -> Void) -> AnyCancellable {
+    func observeDeletion(of sessionID: UUID, action: @escaping @AgentSessionActor () -> Void) -> AnyCancellable {
         committed.filter { $0 == sessionID }.sink { _ in action() }
     }
 
@@ -81,7 +103,7 @@ final class AgentSessionDeletionRegistry {
     /// The first termination proof is permanent: settling later cannot make an uncertain freeze clean.
     private var terminationFreezeAllowsRestoration: Bool?
     private let scopePersistenceMode: DelegationScopeRuntime.PersistenceMode
-    private var scopePersistenceAdmission: (@MainActor () -> String?)?
+    private var scopePersistenceAdmission: (@AgentSessionActor () -> String?)?
     /// Establishments that were already admitted before deletion began wait here for its reversible
     /// phase to settle. Fresh Add/restore never waits: admission refuses `.inProgress` immediately.
     private var settlementWaitersBySession: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
@@ -93,12 +115,16 @@ final class AgentSessionDeletionRegistry {
     /// deleting caller return — and go on to metadata cleanup, the next batch file, or view-model
     /// teardown — while the runtime authority for that UUID was still live and its saved intent
     /// still on disk.
-    var commitObserver: (@MainActor (UUID, AgentSessionDeletionOrigin, Bool?) async -> Void)?
+    var commitObserver: (@AgentSessionActor (UUID, AgentSessionDeletionOrigin, Bool?) async -> Void)?
     /// Fired on every transition so candidate eligibility and launch reconciliation can re-read.
-    var changeObserver: (@MainActor () -> Void)?
+    var changeObserver: (@AgentSessionActor () -> Void)?
 
-    private init(scopePersistenceMode: DelegationScopeRuntime.PersistenceMode) {
+    private init(
+        scopePersistenceMode: DelegationScopeRuntime.PersistenceMode,
+        mirrorsSharedState: Bool = false
+    ) {
         self.scopePersistenceMode = scopePersistenceMode
+        self.mirrorsSharedState = mirrorsSharedState
         AgentSessionDataServiceAppIntegration.installHooks()
     }
 
@@ -222,7 +248,7 @@ final class AgentSessionDeletionRegistry {
         let changeObserver = changeObserver
         let drain = self === Self.shared ? AgentSessionRuntimeHost.beginCommittedDetachedSessionDeletion(token.sessionID) : nil
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        let task = Task { @MainActor in
+        let task = Task { @AgentSessionActor in
             await observer?(token.sessionID, token.origin, fileRemoved)
             if let drain { _ = await drain.wait(until: deadline) }
             changeObserver?()
@@ -351,7 +377,7 @@ final class AgentSessionDeletionRegistry {
 enum AgentSessionDurableDeletionReporter {
     static func beginDurableDeletion(
         sessionID: UUID, origin: AgentSessionDeletionOrigin = .current,
-        admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)? = nil
+        admissionIsCurrent: (@AgentSessionActor @Sendable () throws -> Bool)? = nil
     ) async throws -> AgentSessionDeletionRegistry.AttemptToken {
         try await beginOnRegistryActor(sessionID: sessionID, origin: origin, admissionIsCurrent: admissionIsCurrent)
     }
@@ -364,17 +390,17 @@ enum AgentSessionDurableDeletionReporter {
         await AgentSessionDeletionRegistry.shared.didCommitDurableDeletion(token, fileRemoved: fileRemoved)
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func beginOnRegistryActor(
         sessionID: UUID,
         origin: AgentSessionDeletionOrigin,
-        admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)?
+        admissionIsCurrent: (@AgentSessionActor @Sendable () throws -> Bool)?
     ) throws -> AgentSessionDeletionRegistry.AttemptToken {
         guard try admissionIsCurrent?() != false else { throw AgentSessionDestructiveCommitRefused() }
         return try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: sessionID, origin: origin)
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func failOnRegistryActor(_ token: AgentSessionDeletionRegistry.AttemptToken) {
         AgentSessionDeletionRegistry.shared.didFailDurableDeletion(token)
     }

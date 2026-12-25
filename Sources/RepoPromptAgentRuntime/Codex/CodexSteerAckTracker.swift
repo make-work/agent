@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 
 /// Correlates MCP-initiated Codex dispatch attempts with their explicit submit path.
 ///
 /// Attempts are independent: dispatch authorization, delivery resolution, timeout, and
 /// cancellation are all keyed by attempt ID. Terminal attempts remain tombstoned so a late
 /// provider result cannot be buffered for, or accidentally resolve, a newer attempt.
-@MainActor
+@AgentSessionActor
 package final class CodexSteerAckTracker {
     package nonisolated static let defaultTimeoutSeconds: TimeInterval = 2.5
     private var terminalStateTimeoutSeconds = CodexSteerAckTracker.defaultTimeoutSeconds
@@ -153,7 +154,7 @@ package final class CodexSteerAckTracker {
             }
         } onCancel: {
             cancellationFlag.cancel()
-            Task { @MainActor [weak self] in
+            Task { @AgentSessionActor [weak self] in
                 self?.cancel(attemptID: attemptID)
             }
         }
@@ -215,7 +216,7 @@ package final class CodexSteerAckTracker {
                 }
                 record.terminalContinuation = continuation
                 let timeout = max(0.1, timeoutSeconds ?? terminalStateTimeoutSeconds)
-                record.timeoutTask = Task { @MainActor [weak self] in
+                record.timeoutTask = Task { @AgentSessionActor [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                     self?.resolve(attemptID: attemptID, state: .timedOut)
                 }
@@ -223,7 +224,7 @@ package final class CodexSteerAckTracker {
             }
         } onCancel: {
             cancellationFlag.cancel()
-            Task { @MainActor [weak self] in
+            Task { @AgentSessionActor [weak self] in
                 self?.cancel(attemptID: attemptID)
             }
         }

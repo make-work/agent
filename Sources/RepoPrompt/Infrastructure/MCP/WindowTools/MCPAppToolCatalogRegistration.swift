@@ -1,5 +1,6 @@
 import Foundation
 import Logging
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 @MainActor
@@ -38,7 +39,7 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
     let windowID: Int
     let runRouting: MCPHostRouteResources.RunRouting?
     let hostTransport: MCPService?
-    let hostModelEndpoint: (@MainActor (MCPRequestMetadata) -> MCPHostRouteResources.ModelEndpoint?)?
+    let hostModelEndpoint: (@AgentSessionActor (MCPRequestMetadata) -> MCPHostRouteResources.ModelEndpoint?)?
 
     private let providers: [any MCPAppToolProviding]
     private let sharedBindings: [MCPDomainToolBinding]
@@ -59,7 +60,7 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
         runRouting: MCPHostRouteResources.RunRouting? = nil,
         hostInteractionAdapter: DomainLongRunningInteractionAdapter? = nil,
         hostTransport: MCPService? = nil,
-        hostModelEndpoint: (@MainActor (MCPRequestMetadata) -> MCPHostRouteResources.ModelEndpoint?)? = nil
+        hostModelEndpoint: (@AgentSessionActor (MCPRequestMetadata) -> MCPHostRouteResources.ModelEndpoint?)? = nil
     ) {
         #if DEBUG || EDIT_FLOW_PERF
             let constructionState = EditFlowPerf.begin(EditFlowPerf.Stage.MCPWindowToolCatalog.construction)

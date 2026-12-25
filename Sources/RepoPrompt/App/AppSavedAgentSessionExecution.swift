@@ -1,5 +1,6 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -10,12 +11,12 @@ import RepoPromptWorkspaceCore
 
 /// App composition for a saved Agent carrier. Dependencies describe app authority, not an
 /// active presenter. Runtime publication still happens only through the canonical store.
-@MainActor
+@AgentSessionActor
 enum AppSavedAgentSessionExecution {
     private static let workspaceActivationLog = Logger(subsystem: "com.repoprompt.agents", category: "WorkspaceActivation")
 
     typealias Target = AgentSavedSessionTargetLoader.Target
-    typealias InstallRoute = @MainActor (AgentSessionRuntimeHost) async throws -> Void
+    typealias InstallRoute = @AgentSessionActor (AgentSessionRuntimeHost) async throws -> Void
 
     static func liveProviderResources() async -> AgentRunProviderComposition {
         .live()
@@ -119,7 +120,7 @@ enum AppSavedAgentSessionExecution {
 
     static func resolve(
         _ sessionID: UUID, domain: MCPDomainRuntime, workspaceID: UUID? = nil,
-        isStillAuthorized: @MainActor () -> Bool
+        isStillAuthorized: @AgentSessionActor () -> Bool
     ) async throws -> Lookup {
         try await resolve(sessionID, store: domain.workspaceStore, workspaceID: workspaceID, isStillAuthorized: isStillAuthorized)
     }
@@ -128,7 +129,7 @@ enum AppSavedAgentSessionExecution {
     /// lookup still requires a complete catalog before it can rule out duplicate targets.
     static func resolve(
         _ sessionID: UUID, store: DomainWorkspaceStore, workspaceID: UUID? = nil,
-        isStillAuthorized: @MainActor () -> Bool
+        isStillAuthorized: @AgentSessionActor () -> Bool
     ) async throws -> Lookup {
         let snapshots: [DomainWorkspaceSnapshot]
         let catalogRevision: UInt64?
@@ -163,7 +164,7 @@ enum AppSavedAgentSessionExecution {
             isAvailable: { !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID) },
             isCurrent: { _ in isStillAuthorized() }
         ).get()
-        let validate: @MainActor (Target) async -> Bool = { candidate in
+        let validate: @AgentSessionActor (Target) async -> Bool = { candidate in
             let current: DomainWorkspaceSnapshot?
             if let catalogRevision {
                 // A temporary folder can return without a catalog revision change. Re-prove
@@ -198,7 +199,7 @@ enum AppSavedAgentSessionExecution {
 
     static func hydrateOriginal(
         _ writer: AgentSessionRuntimeStore.Writer, lookup: Lookup,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping @AgentSessionActor () -> Bool
     ) async throws -> AgentSavedSessionTargetLoader.RuntimeLoad {
         guard let host = writer.scope.executableHost, !host.route.isClosing,
               writer.identity.workspaceID == lookup.target.workspace.id else { throw AgentSavedSessionTargetLoader.Failure.changed }
@@ -228,7 +229,7 @@ enum AppSavedAgentSessionExecution {
     static func compose(
         target: Target, catalog: AgentSavedSessionTargetLoader.Catalog,
         domain: MCPDomainRuntime, installRoute: InstallRoute, providerEnvironment: ProviderEnvironment?,
-        rootProbeCheckpoint: WorkspaceRootDirectoryProbe.Checkpoint?, isStillAuthorized: @escaping @MainActor () -> Bool
+        rootProbeCheckpoint: WorkspaceRootDirectoryProbe.Checkpoint?, isStillAuthorized: @escaping @AgentSessionActor () -> Bool
     ) async throws -> AgentSavedSessionTargetLoader.RuntimeLoad {
         try Task.checkCancellation()
         guard isStillAuthorized(), !AppLaunchConfiguration.current.suppressesAgentSessionPersistence else {
@@ -542,7 +543,7 @@ extension AgentSessionRuntimeHost {
     /// Shared execution composition for app-resident canonical hosts. Installation needs no
     /// session, window, or presenter; each request supplies its original host resources.
     func installHostRunExecution(
-        sessionTitle: @escaping @MainActor (AgentTabSession) -> String, settings: GlobalSettingsStore,
+        sessionTitle: @escaping @AgentSessionActor (AgentTabSession) -> String, settings: GlobalSettingsStore,
         perf: any AgentModePerfRecording, diagnostics: any AgentSessionLinkCatalogEventSink,
         skillCatalogEntries: AgentSkillCatalog.Entries? = nil
     ) throws {

@@ -315,12 +315,6 @@ struct AgentCodexWindowProps: Equatable {
         selection = snapshot.codexContextWindowSelection
         isBusy = snapshot.runState.isActive
     }
-
-    // W4-REMOVE: Legacy test-compatibility initializer preserved until W4 updates `Tests/` to `init?(snapshot:)`.
-    @MainActor
-    init?(_ session: AgentTabSession) {
-        self.init(snapshot: session.w25StatusPillsSessionSnapshot())
-    }
 }
 
 struct AgentStatusPillsSnapshot: Equatable {

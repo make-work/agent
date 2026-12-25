@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
@@ -6,7 +7,7 @@ import RepoPromptSettingsCore
 
 /// Cohesive PR 4 bridge and execution-runtime helpers kept outside the
 /// `AgentSessionLinkRuntimeBridge*` and `AgentSessionLinkExecutionRuntime*` type families.
-@MainActor
+@AgentSessionActor
 enum AgentSessionLinkTurnBudgetWiring {
     // MARK: - Direct Send / Steer / Compact Commit Boundary
 
@@ -179,7 +180,7 @@ enum AgentSessionLinkTurnBudgetWiring {
     static func composedFallbackExternalInputFence(
         base: AgentDispatchFence?,
         budgetIsCurrent: (@Sendable () -> Bool)?,
-        routeIsCurrent: (@MainActor () -> Bool)? = nil
+        routeIsCurrent: (@AgentSessionActor () -> Bool)? = nil
     ) -> AgentDispatchFence? {
         guard budgetIsCurrent != nil || routeIsCurrent != nil else { return base }
         return AgentDispatchFence(isOperatorAnnouncement: base?.isOperatorAnnouncement ?? false, {
@@ -818,7 +819,7 @@ enum AgentSessionLinkTurnBudgetWiring {
 
 // MARK: - Bridge Coordination Helpers (kept outside AgentSessionLinkRuntimeBridge*.swift)
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionLinkRuntimeBridge {
     /// Active live pairs from the bridge's in-memory bookkeeping/catalog (never walks saved links).
     func activeTurnBudgetLivePairs() -> Set<DomainAgentSessionLinkPairKey> {

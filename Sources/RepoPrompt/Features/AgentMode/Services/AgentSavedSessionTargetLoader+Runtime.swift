@@ -77,13 +77,15 @@ extension AgentSavedSessionTargetLoader {
         codexPolicy: (AgentSessionHydrationRuntime.Selection) -> AgentCodexSelectionPolicy,
         isStillAuthorized: () -> Bool,
         originalColdWriter: AgentSessionRuntimeStore.Writer? = nil,
-        readRecord: (UUID, WorkspaceModel) async throws -> AgentSessionMetadataRecord? = {
+        readRecord: ((UUID, WorkspaceModel) async throws -> AgentSessionMetadataRecord?)? = nil,
+        readPayload: ((AgentSessionHydrationRequest) async throws -> AgentSessionHydrationPayload?)? = nil
+    ) async -> Result<RuntimeLoad, RuntimeLoadFailure> {
+        let readRecord = readRecord ?? {
             try await AgentSessionDataService.shared.metadataRecordForSessionID($0, for: $1)
-        },
-        readPayload: (AgentSessionHydrationRequest) async throws -> AgentSessionHydrationPayload? = {
+        }
+        let readPayload = readPayload ?? {
             try await AgentSessionDataService.shared.preparePersistedHydration($0)
         }
-    ) async -> Result<RuntimeLoad, RuntimeLoadFailure> {
         func failed(_ reason: RuntimeLoadFailure.Reason) -> Result<RuntimeLoad, RuntimeLoadFailure> {
             .failure(.init(reason: reason, effects: .none))
         }
@@ -248,7 +250,7 @@ extension AgentSavedSessionTargetLoader {
         }
     }
 
-    static func sameStorage(_ lhs: any AgentSessionWorkspaceTarget, _ rhs: any AgentSessionWorkspaceTarget) -> Bool {
+    nonisolated static func sameStorage(_ lhs: any AgentSessionWorkspaceTarget, _ rhs: any AgentSessionWorkspaceTarget) -> Bool {
         lhs.id == rhs.id && WorkspaceSessionSidecarMigration.workspaceDirectory(
             for: lhs, root: AgentSessionDataService.defaultWorkspaceRootURL()
         ).standardizedFileURL == WorkspaceSessionSidecarMigration.workspaceDirectory(

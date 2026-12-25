@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import os
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -23,7 +24,7 @@ import RepoPromptSettingsCore
 ///   source publication sequence, so a late MainActor task can never regress status.
 /// - Revoke eagerly on every lifecycle seam and lazily on every identity revalidation.
 /// - Refetch and publish both endpoints' UI projections from authority change events.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkRuntimeBridge {
     typealias DurableIntentPolicy = AgentSessionLinkDurableIntentPolicy
     typealias AuthorizationFailure = AgentSessionLinkAuthorizationFailure
@@ -37,8 +38,13 @@ final class AgentSessionLinkRuntimeBridge {
     /// The same immutable authority reference used to construct `shared`. Pure membership
     /// queries can reach its actor directly without a presentation/MainActor forwarding hop.
     nonisolated static let sharedLinkAuthority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
+    nonisolated static let sharedPresentation = AgentSessionLinkPresentation()
     static let shared = AgentSessionLinkRuntimeBridge(
-        authority: sharedLinkAuthority
+        authority: sharedLinkAuthority,
+        delegationScopes: DelegationScopeRuntime(
+            persistenceMode: AppLaunchConfiguration.isUnitTestProcess ? .ephemeral : .requiresStore,
+            presentation: sharedPresentation
+        )
     )
 
     let readOnlyApprovalState = ReadOnlyApprovalState()
@@ -52,241 +58,20 @@ final class AgentSessionLinkRuntimeBridge {
 
     /// One observed target: its exact endpoint incarnation, its retained observation, and the tail of
     /// its serial publication chain.
-    /// How much of the projection tree one refresh pass has to rebuild.
-    ///
-    /// Status churn on a busy target is by far the highest-frequency event, and it can only change
-    /// the outbound rows of that target's observers. Rebuilding every projection in every window for
-    /// each token of streamed output would be quadratic in windows × candidates.
-    enum ProjectionRefreshScope {
-        case full
-        case sessions(Set<UUID>)
-
-        func merged(with other: ProjectionRefreshScope) -> ProjectionRefreshScope {
-            switch (self, other) {
-            case (.full, _), (_, .full):
-                .full
-            case let (.sessions(lhs), .sessions(rhs)):
-                .sessions(lhs.union(rhs))
-            }
-        }
-
-        var isFull: Bool {
-            if case .full = self {
-                return true
-            }
-            return false
-        }
-    }
-
-    struct TargetPublicationFrame {
-        let endpoint: DomainAgentSessionLinkEndpointIdentity
-        let sourceSequence: UInt64
-        let snapshot: DomainAgentSessionObservationSnapshot
-        let runFacts: AgentRunQuietFacts?
-    }
-
-    final class TargetPublicationChain {
-        var scheduledFrame: TargetPublicationFrame?
-
-        let endpoint: DomainAgentSessionLinkEndpointIdentity
-        var token: AgentSessionLinkObservationToken?
-        var tail: Task<Void, Never>?
-        /// Monotonic canonical activity for this exact target incarnation.
-        var activityHighWater: Date?
-
-        init(endpoint: DomainAgentSessionLinkEndpointIdentity, activityHighWater: Date? = nil) {
-            self.endpoint = endpoint
-            self.activityHighWater = activityHighWater
-        }
-
-        @discardableResult
-        func noteActivity(_ date: Date?) -> Date? {
-            guard let date else { return activityHighWater }
-            if let activityHighWater {
-                if date > activityHighWater {
-                    self.activityHighWater = date
-                }
-            } else {
-                activityHighWater = date
-            }
-            return activityHighWater
-        }
-    }
-
-    /// One observer's acknowledgement watermark for one generation-qualified link.
-    /// `activityWatermark` is optional because a link can be granted before its target has any valid
-    /// activity at all. That baseline renders read — there is nothing to have missed — and the first
-    /// later valid activity is what becomes unread.
-    struct MonitorSeenRecord: Equatable {
-        let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-        let targetEndpoint: DomainAgentSessionLinkEndpointIdentity
-        let activityWatermark: Date?
-    }
-
-    /// Optional exact-incarnation constraints used by Handoff/Fork inheritance and sidebar Add.
-    ///
-    /// Pasted-ID Add and launch restoration pass no constraints and retain their existing UUID
-    /// resolution semantics. Exact callers supply both endpoints so duplicate UUID incarnations do
-    /// not introduce ambiguity and a stale presentation can never mint against a replacement.
-    /// Only the creator can construct this proof, after the exact new lane's durable first save.
-    struct LaneCreationActivationBasis: Hashable {
-        let activation: AgentSessionOverseerActivation
-        let target: DomainAgentSessionLinkEndpointIdentity
-        let bindingToken: AgentSessionRestorationBindingToken
-    }
-
-    enum LaneCreationCallerBasis {
-        case linked
-        case activated(AgentSessionOverseerActivation)
-    }
-
-    struct AddEndpointExpectations: Equatable, Hashable {
-        let observer: DomainAgentSessionLinkEndpointIdentity?
-        let target: DomainAgentSessionLinkEndpointIdentity?
-        /// Sidebar target-management may only extend authority already held by this exact observer.
-        /// Other Add callers leave this false so they can still create an observer's first link.
-        let requiresExistingOutboundLink: Bool
-        /// Only lane creation needs an exact direct relationship, in either direction.
-        let requiresExistingDirectLink: Bool
-        let laneCreationActivation: LaneCreationActivationBasis?
-        /// Delegated (`session_admin`) Adds carry the caller's live scope authority through the
-        /// transaction; see `AgentSessionLinkDelegatedAddAuthorization`.
-        let delegatedAuthorization: AgentSessionLinkDelegatedAddAuthorization?
-
-        init(
-            observer: DomainAgentSessionLinkEndpointIdentity?,
-            target: DomainAgentSessionLinkEndpointIdentity?,
-            requiresExistingOutboundLink: Bool = false,
-            requiresExistingDirectLink: Bool = false,
-            laneCreationActivation: LaneCreationActivationBasis? = nil,
-            delegatedAuthorization: AgentSessionLinkDelegatedAddAuthorization? = nil
-        ) {
-            self.observer = observer
-            self.target = target
-            self.requiresExistingOutboundLink = requiresExistingOutboundLink
-            self.requiresExistingDirectLink = requiresExistingDirectLink
-            self.laneCreationActivation = laneCreationActivation
-            self.delegatedAuthorization = delegatedAuthorization
-        }
-
-        var isEmpty: Bool {
-            observer == nil && target == nil
-        }
-
-        /// Caller authority that can end while the transaction is suspended, and so is re-proved at
-        /// the durable insert, around reservation, and around activation — not only up front.
-        var requiresLiveRecheck: Bool {
-            laneCreationActivation != nil || delegatedAuthorization != nil
-        }
-
-        func matches(
-            observer actualObserver: DomainAgentSessionLinkEndpointIdentity,
-            target actualTarget: DomainAgentSessionLinkEndpointIdentity
-        ) -> Bool {
-            (observer == nil || observer == actualObserver)
-                && (target == nil || target == actualTarget)
-        }
-    }
-
-    /// Identifies one attempt to establish a durable pair under one durable token.
-    ///
-    /// Keyed by token, not by pair: a Stop followed immediately by a re-add produces token A and
-    /// token B for the same pair, and a task table keyed by pair alone would let the re-add join —
-    /// and then be settled or compensated by — the retiring attempt.
-    struct EstablishmentKey: Hashable {
-        let pair: AgentSessionOversightIntent
-        /// `nil` when no durable layer is installed. Concurrent callers with the same exact endpoint
-        /// constraints still join, which is the same linearization pair keying would give, without
-        /// pretending a token exists. A constrained inheritance attempt never joins an unconstrained
-        /// manual/restoration attempt whose valid incarnation could differ.
-        let token: AgentSessionOversightIntentToken?
-        let expectedEndpoints: AddEndpointExpectations
-    }
-
-    /// What one reservation or grant reference belongs to.
-    ///
-    /// Bookkeeping only: it never authorizes anything. Its purpose is to let a Stop, compensation, or
-    /// lifecycle owner identify *its own* token before removing durable state, so a stale owner
-    /// cannot delete an intent a newer token reasserted.
-    struct ReferenceBookkeeping: Equatable {
-        let pair: AgentSessionOversightIntent
-        let token: AgentSessionOversightIntentToken?
-        /// The pair's assertion generation this reference belongs to.
-        ///
-        /// The token alone is not enough. An idempotent re-add of an existing pair deliberately
-        /// *reuses* it, so a lifecycle owner suspended on an authority hop would resume holding a
-        /// token that is still current and delete the intent the user reasserted in the meantime.
-        /// The generation is what makes that owner compare out.
-        let assertionGeneration: UInt64?
-        let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-        let targetEndpoint: DomainAgentSessionLinkEndpointIdentity
-        enum Restoration: Equatable {
-            case establishing(UUID?)
-            case active
-        }
-
-        var restoration: Restoration?
-    }
-
-    enum IntentContinuityLookup {
-        /// No durable layer is installed in this process.
-        case noDurableLayer
-        case available(AgentSessionOversightIntentStore)
-    }
-
+    typealias ProjectionRefreshScope = AgentSessionLinkProjectionRefreshScope
+    typealias TargetPublicationFrame = AgentSessionLinkTargetPublicationFrame
+    typealias TargetPublicationChain = AgentSessionLinkTargetPublicationChain
+    typealias MonitorSeenRecord = AgentSessionLinkMonitorSeenRecord
+    typealias LaneCreationActivationBasis = AgentSessionLinkLaneCreationActivationBasis
+    typealias LaneCreationCallerBasis = AgentSessionLinkLaneCreationCallerBasis
+    typealias AddEndpointExpectations = AgentSessionLinkAddEndpointExpectations
+    typealias EstablishmentKey = AgentSessionLinkEstablishmentKey
+    typealias ReferenceBookkeeping = AgentSessionLinkReferenceBookkeeping
+    typealias IntentContinuityLookup = AgentSessionLinkIntentContinuityLookup
     typealias EstablishmentResult = AgentSessionLinkEstablishmentResult
-
-    /// One pair-exclusive durable retirement in flight.
-    ///
-    /// Identified so the lane can release itself *before* its task finishes: a waiter that resumes to
-    /// find its own lane still installed would otherwise have no way to tell "the release is queued
-    /// behind me" from "a newer lane took over", which is what made the old bounded spin necessary.
-    struct PairRetirementLane {
-        let id: UUID
-        let task: Task<Void, Never>
-    }
-
-    /// One complete Add or restoration transaction for a semantic UUID pair.
-    ///
-    /// Durable intent is pair-keyed, while authority grants are exact-endpoint-keyed. Serializing the
-    /// complete transaction prevents two incarnations of the same UUID pair from
-    /// activating sibling grants against one durable token.
-    struct PairEstablishmentLane {
-        let id: UUID
-        let task: Task<Void, Never>
-    }
-
-    /// One-shot gate shared by transaction settlement and its cancellation/deadline branch.
-    ///
-    /// MainActor-confined, so the single-resume guarantee is a plain flag rather than a lock, and the
-    /// losing branch is abandoned rather than awaited.
-    @MainActor
-    final class TransactionSettlementGate {
-        private var continuation: CheckedContinuation<Bool, Never>?
-        private var result: Bool?
-
-        init(_ continuation: CheckedContinuation<Bool, Never>? = nil) {
-            self.continuation = continuation
-        }
-
-        func wait() async -> Bool {
-            await withCheckedContinuation { continuation in
-                if let result {
-                    continuation.resume(returning: result)
-                } else {
-                    self.continuation = continuation
-                }
-            }
-        }
-
-        func finish(_ completed: Bool) {
-            guard result == nil else { return }
-            result = completed
-            let continuation = continuation
-            self.continuation = nil
-            continuation?.resume(returning: completed)
-        }
-    }
+    typealias PairRetirementLane = AgentSessionLinkPairRetirementLane
+    typealias PairEstablishmentLane = AgentSessionLinkPairEstablishmentLane
+    typealias TransactionSettlementGate = AgentSessionLinkTransactionSettlementGate
 
     /// `NSWindow` for a logical window ID through the installed host — nil when absent or no host.
     func agentSessionLinkSheetWindow(windowID: Int?) -> NSWindow? {
@@ -401,7 +186,7 @@ final class AgentSessionLinkRuntimeBridge {
     var launchPreparedTargetIDs: Set<UUID> = []
     weak var launchPreparationWindowHost: (any PreparedAgentSessionRuntimeRegistry)?
     #if DEBUG
-        var test_overseeWatchTimeout: (@MainActor (Int) -> TimeInterval)?
+        var test_overseeWatchTimeout: (@AgentSessionActor (Int) -> TimeInterval)?
         var test_activeOverseeWatches = 0
     #endif
     /// The single process-wide durable-oversight level every window renders.
@@ -503,7 +288,7 @@ final class AgentSessionLinkRuntimeBridge {
     var bookkeepingByReference = AgentSessionLinkBookkeepingStore()
     var lastPublishedCommunicationSurfaceByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPeerCommunication.SurfaceStamp] = [:]
     #if DEBUG
-        var test_afterListPeersAuthorityRead: (@MainActor () async -> Void)?
+        var test_afterListPeersAuthorityRead: (@AgentSessionActor () async -> Void)?
     #endif
     /// Process-memory, observer-local unread baselines. Never persisted and never agent-visible.
     var monitorSeenByReference: [DomainAgentSessionLinkReference: MonitorSeenRecord] = [:]
@@ -582,17 +367,17 @@ final class AgentSessionLinkRuntimeBridge {
     var monitorProjectionRefreshTask: Task<Void, Never>?
     private var bindingChangeObserver: AgentSessionLinkNotificationObserverToken?
     private var communicationAvailability: AnyCancellable?
-    var communicationToolEnabled: @MainActor () -> Bool = {
+    var communicationToolEnabled: @AgentSessionActor () -> Bool = {
         W25WorkflowAvailability.isToolEnabledSync(MCPWindowToolName.agentSessionLink)
     }
 
     private var continuityChangeObserver: AgentSessionLinkNotificationObserverToken?
 
     #if DEBUG
-        var test_afterPresentationSnapshot: (@MainActor () async -> Void)?
-        var test_beforePassiveObservationSnapshot: (@MainActor (DomainAgentSessionLinkEndpointIdentity) async -> Void)?
-        var test_afterPassiveObservationSnapshot: (@MainActor (DomainAgentSessionLinkEndpointIdentity) async -> Void)?
-        var test_onPassiveSample: (@MainActor (AgentSessionLinkPassiveStatusNotices.Sample) -> Void)?
+        var test_afterPresentationSnapshot: (@AgentSessionActor () async -> Void)?
+        var test_beforePassiveObservationSnapshot: (@AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) async -> Void)?
+        var test_afterPassiveObservationSnapshot: (@AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) async -> Void)?
+        var test_onPassiveSample: (@AgentSessionActor (AgentSessionLinkPassiveStatusNotices.Sample) -> Void)?
 
         func test_pairedRunStatus(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> AgentSessionLinkPassiveStatusNotices.Status? {
             guard let envelope = await authority.observationSnapshot(forTargetEndpoint: endpoint) else { return nil }
@@ -604,11 +389,11 @@ final class AgentSessionLinkRuntimeBridge {
         }
 
         /// Deterministic completion supersession; no production suspension is added.
-        var test_afterTargetPublicationAcceptance: (@MainActor (UInt64) async -> Void)?
+        var test_afterTargetPublicationAcceptance: (@AgentSessionActor (UInt64) async -> Void)?
         /// Opt-in whole facts-only fanout wall duration, including actor hops and coalescer wait.
-        var test_onFactsFanout: (@MainActor (Duration) -> Void)?
+        var test_onFactsFanout: (@AgentSessionActor (Duration) -> Void)?
 
-        var test_afterMonitorProjection: (@MainActor () async -> Void)?
+        var test_afterMonitorProjection: (@AgentSessionActor () async -> Void)?
         /// Fault injection for native tracking tests: hide coherent UI inputs without installing
         /// another catalog or blocking AppKit's nested run loop on an async authority turn.
         var test_menuCatalogUnavailable = false {
@@ -646,60 +431,60 @@ final class AgentSessionLinkRuntimeBridge {
         }
 
         /// Runs after the terminal survivor authority hop, before release to the observer.
-        var test_afterTerminalWaitSurvivorAuthorityValidation: (@MainActor () -> Void)?
+        var test_afterTerminalWaitSurvivorAuthorityValidation: (@AgentSessionActor () -> Void)?
         /// Parks managed prompt projection after authority validation and before release.
-        var test_afterManagedObservationAuthorityValidation: (@MainActor () async -> Void)?
+        var test_afterManagedObservationAuthorityValidation: (@AgentSessionActor () async -> Void)?
         /// Deterministic interleaving seam after authority revocation and before durable cleanup enters
         /// the pair lane. Tests use it to reassert the same token in the exact stale-owner window.
-        var test_beforeSynchronousSeed: (@MainActor () -> Void)?
+        var test_beforeSynchronousSeed: (@AgentSessionActor () -> Void)?
 
-        var test_beforeDurableIntentSettlement: (@MainActor (AgentSessionOversightIntent) async -> Void)?
-        var test_beforeLaunchAuditRevocation: (@MainActor () async -> Void)?
-        var test_afterDurableIntentRemoval: (@MainActor () async -> Void)?
-        var test_afterStopAdmission: (@MainActor () async -> Void)?
+        var test_beforeDurableIntentSettlement: (@AgentSessionActor (AgentSessionOversightIntent) async -> Void)?
+        var test_beforeLaunchAuditRevocation: (@AgentSessionActor () async -> Void)?
+        var test_afterDurableIntentRemoval: (@AgentSessionActor () async -> Void)?
+        var test_afterStopAdmission: (@AgentSessionActor () async -> Void)?
         /// Deterministic interleaving seam after activation is live and bookkeeping is installed, but
         /// before the post-activation deletion/token fence.
-        var test_afterActivationBeforeDeletionFence: (@MainActor (AgentSessionOversightIntent) async -> Void)?
+        var test_afterActivationBeforeDeletionFence: (@AgentSessionActor (AgentSessionOversightIntent) async -> Void)?
         /// Deterministic interleaving seam after a fresh authority reservation is owned by this
         /// transaction, but before its final live-candidate checks and activation.
         var test_afterReservationBeforeActivation:
-            (@MainActor (AgentSessionOversightIntent) async -> Void)?
+            (@AgentSessionActor (AgentSessionOversightIntent) async -> Void)?
         /// Pauses retirement after its fenced relationship snapshot but before Stop.
-        var test_afterRetireRelationshipPrecheck: (@MainActor () async -> Void)?
+        var test_afterRetireRelationshipPrecheck: (@AgentSessionActor () async -> Void)?
         /// Pauses after authorization but before the target fence and relationship snapshot.
-        var test_afterRetireAuthorizationBeforeFence: (@MainActor () async -> Void)?
+        var test_afterRetireAuthorizationBeforeFence: (@AgentSessionActor () async -> Void)?
         /// Holds a claimed key before its first admission hop; replays must join this task.
-        var test_afterLaneCreationClaim: (@MainActor () async -> Void)?
+        var test_afterLaneCreationClaim: (@AgentSessionActor () async -> Void)?
         /// Parks bootstrap after route success, before its terminal no-link authority sample.
-        var test_afterBootstrapRouteValidation: (@MainActor () async -> Void)?
-        var test_afterTargetedLink: (@MainActor () async -> Void)?
-        var test_afterTargetedDelivery: (@MainActor () async -> Void)?
-        var test_beforeIntentBootstrap: (@MainActor () -> Void)?
+        var test_afterBootstrapRouteValidation: (@AgentSessionActor () async -> Void)?
+        var test_afterTargetedLink: (@AgentSessionActor () async -> Void)?
+        var test_afterTargetedDelivery: (@AgentSessionActor () async -> Void)?
+        var test_beforeIntentBootstrap: (@AgentSessionActor () -> Void)?
         /// Signals a linked-basis creation waiting for an exact bootstrap establishment to settle.
-        var test_beforeLaneCreationBootstrapSettlement: (@MainActor () -> Void)?
+        var test_beforeLaneCreationBootstrapSettlement: (@AgentSessionActor () -> Void)?
         /// Emulates scheduling delay before the independent-grant actor hop and before its returned
         /// value is consumed. Tests retain the real authority sample; neither seam replaces it.
-        var test_beforeLaneCreationIndependentGrantSample: (@MainActor (Set<DomainAgentSessionLinkEndpointIdentity>) async -> Void)?
-        var test_afterLaneCreationIndependentGrantSample: (@MainActor (DomainAgentSessionLinkGrant?) async -> Void)?
-        var test_afterLaneCapInventoryBeforeRevision: (@MainActor () async -> Void)?
+        var test_beforeLaneCreationIndependentGrantSample: (@AgentSessionActor (Set<DomainAgentSessionLinkEndpointIdentity>) async -> Void)?
+        var test_afterLaneCreationIndependentGrantSample: (@AgentSessionActor (DomainAgentSessionLinkGrant?) async -> Void)?
+        var test_afterLaneCapInventoryBeforeRevision: (@AgentSessionActor () async -> Void)?
         /// Emulates scheduling delay at the final cap-admission caller authorization hop.
-        var test_beforeLaneCapCallerValidation: (@MainActor () async -> Void)?
-        var test_afterAddInsertionBeforeEstablishment: (@MainActor (AgentSessionOversightIntent) async -> Void)?
+        var test_beforeLaneCapCallerValidation: (@AgentSessionActor () async -> Void)?
+        var test_afterAddInsertionBeforeEstablishment: (@AgentSessionActor (AgentSessionOversightIntent) async -> Void)?
         /// Deterministic interleaving seam inside the pair retirement lane, after persistence admission
         /// and the Add's own precondition hops, immediately before the final pre-insert fence.
-        var test_beforeDurableAddInsert: (@MainActor (AgentSessionOversightIntent) async -> Void)?
+        var test_beforeDurableAddInsert: (@AgentSessionActor (AgentSessionOversightIntent) async -> Void)?
         /// Parks the exact entry owner after its mutation, before outer compensation/cap release.
-        var test_afterActivationBackedEstablishmentMutation: (@MainActor (AgentSessionOversightIntent, Bool) async -> Void)?
+        var test_afterActivationBackedEstablishmentMutation: (@AgentSessionActor (AgentSessionOversightIntent, Bool) async -> Void)?
         /// Signals that an Add is waiting behind another complete establishment for the same
         /// semantic UUID pair. Tests use it instead of timing assumptions.
         var test_beforePairEstablishmentWait:
-            (@MainActor (AgentSessionOversightIntent) async -> Void)?
+            (@AgentSessionActor (AgentSessionOversightIntent) async -> Void)?
         /// Suspends Seen's final lease validation so tests can advance live endpoint state before the
         /// post-validation synchronous commit.
-        var test_duringFinalSeenLeaseValidation: (@MainActor () async -> Void)?
+        var test_duringFinalSeenLeaseValidation: (@AgentSessionActor () async -> Void)?
         /// Observes only the domain operation selected for Seen authorization.
         var test_observeSeenAuthorizationOperation:
-            (@MainActor (DomainAgentSessionTargetOperation) -> Void)?
+            (@AgentSessionActor (DomainAgentSessionTargetOperation) -> Void)?
     #endif
 
     init(
@@ -771,12 +556,12 @@ final class AgentSessionLinkRuntimeBridge {
         self.host = host
         AgentSessionLinkInvalidationSink.invalidateBinding = { [weak self] windowID, tabID, reason in
             guard let self else { return }
-            Task { @MainActor in
+            Task { @AgentSessionActor in
                 await self.invalidateBinding(windowID: windowID, tabID: tabID, reason: reason)
             }
         }
         AgentSessionLinkInvalidationSink.overseerActivationRetired = { [weak self] sessionID in
-            Task { @MainActor in
+            Task { @AgentSessionActor in
                 guard let self, !self.isFrozenForTermination else { return }
                 await self.invalidateToolAdvertisement(forObserverSession: sessionID)
             }
@@ -810,7 +595,7 @@ final class AgentSessionLinkRuntimeBridge {
             self?.noteCandidateReadinessChanged()
         }
         observeBindingChangesIfNeeded()
-        observeCommunicationAvailability(.shared)
+        observeCommunicationAvailability()
         startChangeFeedIfNeeded()
         // An attach can arrive *after* the store load, the restore gate, or a discovery level already
         // settled. Republishing the current level and marking reconciliation dirty is what keeps a
@@ -823,66 +608,43 @@ final class AgentSessionLinkRuntimeBridge {
         }
     }
 
-    func observeCommunicationAvailability(_ tools: ToolAvailabilityStore) {
+    func observeCommunicationAvailability(_ tools: ToolAvailabilityStore? = nil) {
         guard communicationAvailability == nil else { return }
         let name = MCPWindowToolName.agentSessionLink
-        let initialEnabled = Thread.isMainThread
-            ? MainActor.assumeIsolated { tools.isEnabled(name) }
-            : W25WorkflowAvailability.isToolEnabledSync(name)
+        let initialEnabled = tools?.isEnabledSnapshot(name) ?? !ToolAvailability.disabledToolsSnapshot().contains(name)
         let enabledLock = OSAllocatedUnfairLock(initialState: initialEnabled)
         communicationToolEnabled = { enabledLock.withLock { $0 } }
         let readiness = authority.communicationReadiness
-        let installOnMain: () -> Void = { [weak self] in
-            Task { [weak self] in
-                let tokenID = await MainActor.run { () -> UUID in
-                    let isCurrentlyEnabled = tools.isEnabled(name)
-                    enabledLock.withLock { $0 = isCurrentlyEnabled }
-                    let sub = tools.$disabledTools.combineLatest(tools.$globallySuppressedTools)
-                        .map { disabled, suppressed in disabled.contains(name) || suppressed.contains(name) }
-                        .removeDuplicates().dropFirst()
-                        .sink { [weak self] disabled in
-                            enabledLock.withLock { $0 = !disabled }
-                            // @Published sends in willSet. Fence all live inventories synchronously behind
-                            // the lock-backed readiness table, then reconcile authority asynchronously.
-                            let preSampled = disabled ? readiness.sampleAllWithdrawn() : nil
-                            Task { @MainActor [weak self] in
-                                self?.noteCandidateReadinessChanged(
-                                    toolDisabled: disabled,
-                                    preSampledWithdrawal: preSampled
-                                )
-                            }
-                        }
-                    return W25MainActorCancellables.retain(sub)
-                }
-                guard let self, self.communicationAvailability == nil else {
-                    W25MainActorCancellables.cancel(tokenID)
-                    return
-                }
-                self.communicationAvailability = AnyCancellable {
-                    W25MainActorCancellables.cancel(tokenID)
-                }
-            }
-        }
-        if Thread.isMainThread {
-            communicationAvailability = MainActor.assumeIsolated {
-                tools.$disabledTools.combineLatest(tools.$globallySuppressedTools)
+        let bridgeRef = self
+        Task { [weak bridgeRef] in
+            let tokenID = await MainActor.run { [weak bridgeRef] () -> UUID in
+                let resolvedTools = tools ?? .shared
+                let isCurrentlyEnabled = resolvedTools.isEnabled(name)
+                enabledLock.withLock { $0 = isCurrentlyEnabled }
+                let sub = resolvedTools.$disabledTools.combineLatest(resolvedTools.$globallySuppressedTools)
                     .map { disabled, suppressed in disabled.contains(name) || suppressed.contains(name) }
                     .removeDuplicates().dropFirst()
-                    .sink { [weak self] disabled in
+                    .sink { [weak bridgeRef] disabled in
                         enabledLock.withLock { $0 = !disabled }
                         // @Published sends in willSet. Fence all live inventories synchronously behind
                         // the lock-backed readiness table, then reconcile authority asynchronously.
                         let preSampled = disabled ? readiness.sampleAllWithdrawn() : nil
-                        Task { @MainActor [weak self] in
-                            self?.noteCandidateReadinessChanged(
+                        Task { @AgentSessionActor [weak bridgeRef] in
+                            bridgeRef?.noteCandidateReadinessChanged(
                                 toolDisabled: disabled,
                                 preSampledWithdrawal: preSampled
                             )
                         }
                     }
+                return W25MainActorCancellables.retain(sub)
             }
-        } else {
-            installOnMain()
+            guard let bridgeRef, bridgeRef.communicationAvailability == nil else {
+                W25MainActorCancellables.cancel(tokenID)
+                return
+            }
+            bridgeRef.communicationAvailability = AnyCancellable {
+                W25MainActorCancellables.cancel(tokenID)
+            }
         }
     }
 

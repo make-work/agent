@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -12,7 +13,7 @@ package enum AgentDerivedTranscriptRefreshReason: String, Sendable {
 
 /// Runtime transcript refresh and save snapshots. Optional publication is composed by the
 /// caller after this synchronous state transition; no selected tab controls owned state.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionTranscriptRefreshRuntime {
     package nonisolated static let pendingToolFinalizationNonToolBoundary = 200
 

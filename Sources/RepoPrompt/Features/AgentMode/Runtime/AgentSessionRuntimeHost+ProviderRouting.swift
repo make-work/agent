@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -22,14 +23,14 @@ extension MCPHostRouteResources {
     /// run owns the suspended message.
     func captureOverseerMessageOrigin(
         _ invocation: ToolInvocationContext, windowRuntime: AgentSessionLinkExecutionRuntime? = nil
-    ) -> (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> Bool)? {
+    ) -> (@AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) -> Bool)? {
         guard invocation.toolName == MCPWindowToolName.agentSessionLink else { return nil }
         return captureOverseerOrigin(invocation, windowRuntime: windowRuntime)
     }
 
     func captureWorkspaceOpenOrigin(
         _ invocation: ToolInvocationContext
-    ) -> (@MainActor @Sendable (DomainAgentSessionLinkEndpointIdentity) -> Bool)? {
+    ) -> (@AgentSessionActor @Sendable (DomainAgentSessionLinkEndpointIdentity) -> Bool)? {
         guard identity.kind == .independent, invocation.toolName == MCPWindowToolName.sessionAdmin,
               invocation.dispatchAuthorization?.runRoutingRegistrationID != nil else { return nil }
         return captureOverseerOrigin(invocation, windowRuntime: nil)
@@ -37,7 +38,7 @@ extension MCPHostRouteResources {
 
     private func captureOverseerOrigin(
         _ invocation: ToolInvocationContext, windowRuntime: AgentSessionLinkExecutionRuntime?
-    ) -> (@MainActor @Sendable (DomainAgentSessionLinkEndpointIdentity) -> Bool)? {
+    ) -> (@AgentSessionActor @Sendable (DomainAgentSessionLinkEndpointIdentity) -> Bool)? {
         guard case .network = invocation.origin, !isClosing,
               let auth = invocation.dispatchAuthorization,
               let window = auth.windowIdentity, window.windowID == identity.routeID,
@@ -154,7 +155,7 @@ extension AgentSessionRuntimeHost {
         let sessionID = writerIdentity.sessionID
         let context = DomainContextIdentity(workspaceID: workspaceID, contextID: session.tabID)
         let routeID = route.identity.routeID
-        let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak activation, weak session] in
+        let isCurrent: @AgentSessionActor @Sendable () -> Bool = { [weak self, weak activation, weak session] in
             guard let self, let activation, let session else { return false }
             return !Task.isCancelled && activation.owns(scope: scope, route: route)
                 && writer.disposition(for: session) == .current && stopFence.permitsStart(of: session)

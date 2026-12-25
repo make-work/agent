@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -7,7 +8,7 @@ import RepoPromptMCPServer
 /// Resolves whether a physical-window MCP request targets the window's local scope,
 /// a detached-retained canonical `.independent` host (e.g. after `A -> B` switch or
 /// window close), or another open window's live presenter (which remains strictly isolated).
-@MainActor
+@AgentSessionActor
 enum AgentMCPCanonicalSessionResolver {
     enum LiveTarget {
         case local(AgentSessionRuntimeStore.Writer)
@@ -35,13 +36,6 @@ enum AgentMCPCanonicalSessionResolver {
         case let .unavailable(reason):
             return .unavailable(reason)
         }
-    }
-
-    static func resolveLiveTarget(
-        sessionID: UUID,
-        agentModeVM: AgentModeViewModel
-    ) -> LiveTarget {
-        resolveLiveTarget(sessionID: sessionID, localScope: agentModeVM.runtimeSessionStore)
     }
 
     static func resolveLiveTargetAsync(
@@ -75,13 +69,6 @@ enum AgentMCPCanonicalSessionResolver {
         return (writer, host)
     }
 
-    static func detachedCanonicalWriter(
-        sessionID: UUID,
-        agentModeVM: AgentModeViewModel
-    ) -> (writer: AgentSessionRuntimeStore.Writer, host: AgentSessionRuntimeHost)? {
-        detachedCanonicalWriter(sessionID: sessionID, localScope: agentModeVM.runtimeSessionStore)
-    }
-
     static func detachedCanonicalWriterAsync(
         sessionID: UUID,
         agentModeVM: AgentModeViewModel
@@ -104,18 +91,6 @@ enum AgentMCPCanonicalSessionResolver {
             writer.scope.mcp
         case .otherWindowPresented, .conflicting, .unavailable:
             localScope.mcp
-        }
-    }
-
-    static func readMCPRuntime(
-        sessionID: UUID,
-        agentModeVM: AgentModeViewModel
-    ) -> AgentSessionMCPRuntime {
-        switch resolveLiveTarget(sessionID: sessionID, agentModeVM: agentModeVM) {
-        case let .local(writer), let .detachedCanonical(writer, _):
-            writer.scope.mcp
-        case .otherWindowPresented, .conflicting, .unavailable:
-            agentModeVM.mcpRuntime
         }
     }
 
@@ -395,8 +370,8 @@ enum AgentMCPCanonicalSessionResolver {
         text: String,
         workflow: AgentWorkflowDefinition?,
         expectedInstructionID: UUID? = nil,
-        isTargetCurrent: @escaping @MainActor () -> Bool,
-        revalidateTarget: @escaping @MainActor () async throws -> Void
+        isTargetCurrent: @escaping @AgentSessionActor () -> Bool,
+        revalidateTarget: @escaping @AgentSessionActor () async throws -> Void
     ) async throws -> AgentMCPInstructionDispatch {
         try await revalidateTarget()
         let scope = writer.scope
@@ -495,8 +470,8 @@ enum AgentMCPCanonicalSessionResolver {
         attachments: [AgentFileAttachment] = [],
         resident: Bool,
         ownsPendingStart: Bool,
-        isTargetCurrent: @escaping @MainActor () -> Bool,
-        revalidateTarget: @escaping @MainActor () async throws -> Void
+        isTargetCurrent: @escaping @AgentSessionActor () -> Bool,
+        revalidateTarget: @escaping @AgentSessionActor () async throws -> Void
     ) async throws -> AgentMCPInstructionDispatch {
         let scope = writer.scope
         let session = writer.session
@@ -595,6 +570,7 @@ enum AgentMCPCanonicalSessionResolver {
     }
 }
 
+@AgentSessionActor
 extension AgentRunMCPToolService {
     func detachedResidentPoll(
         writer: AgentSessionRuntimeStore.Writer,
@@ -657,12 +633,12 @@ extension AgentRunMCPToolService {
         guard let interactions = writer.scope.installedInteractions else {
             throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
         }
-        let isCurrent: @MainActor () -> Bool = {
+        let isCurrent: @AgentSessionActor () -> Bool = {
             !MCPRoutingInventory.shared.snapshot.isTerminating
                 && command.isCurrent
                 && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: host)
         }
-        let revalidate: @MainActor () async throws -> Void = {
+        let revalidate: @AgentSessionActor () async throws -> Void = {
             guard isCurrent() else {
                 throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
             }
@@ -709,12 +685,12 @@ extension AgentRunMCPToolService {
             on: host.effectiveWorkflowRouteToolSupport,
             sessionPolicy: session.workflowSessionPolicy
         )
-        let isCurrent: @MainActor () -> Bool = {
+        let isCurrent: @AgentSessionActor () -> Bool = {
             !MCPRoutingInventory.shared.snapshot.isTerminating
                 && command.isCurrent
                 && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: host)
         }
-        let revalidate: @MainActor () async throws -> Void = {
+        let revalidate: @AgentSessionActor () async throws -> Void = {
             guard isCurrent() else {
                 throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
             }
@@ -787,7 +763,8 @@ extension AgentRunMCPToolService {
                     guard isCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
                 }
             )
-            WindowStatesManager.shared.retainChildControl(command, host: host)
+            let coordinator = await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
+            coordinator.retainChildControl(command, host: host)
             installed = context
         }
 

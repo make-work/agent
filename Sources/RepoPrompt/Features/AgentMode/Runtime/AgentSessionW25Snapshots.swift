@@ -1,0 +1,358 @@
+import Combine
+import Foundation
+import MCP
+import OSLog
+import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
+import RepoPromptAIContracts
+import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
+import RepoPromptFileSystem
+import RepoPromptFoundation
+import RepoPromptInstrumentation
+import RepoPromptMCPServer
+import RepoPromptSettingsCore
+import RepoPromptShared
+import RepoPromptVCS
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
+
+// MARK: - W25 Cross-Actor Value Snapshots
+
+/// Plain main-actor workspace/window facts pushed to the runtime host so runtime composition
+/// closures never call synchronously back into `@MainActor` view models after the W4 actor flip.
+struct W25HostWorkspaceInputs {
+    var activeWorkspace: WorkspaceModel?
+    var workspacesByID: [UUID: WorkspaceModel] = [:]
+    var activeWorkspaceID: UUID?
+    var workspacePaths: [String] = []
+    var fallbackWorkspacePath: String?
+    var declaredRepoPaths: [String] = []
+    var storageDirectory: URL?
+    var tabNamesByID: [UUID: String] = [:]
+    var sessionNamesBySessionID: [UUID: String] = [:]
+    var workspaceFileContextStore: WorkspaceFileContextStore?
+    var agentAvailability: AgentModelCatalog.AvailabilityContext?
+    var suppressesAgentSessionPersistence: Bool = false
+    var bypassesSuppressionForTesting: Bool = false
+    var isRestoringState: Bool = false
+    var currentTabID: UUID?
+    var provisionalClaims: Set<AgentSessionMCPRuntime.ProvisionalClaimKey> = []
+    var attachmentWorkspaceDirectory: URL?
+    var attachmentRootOverride: URL?
+    var clearConsumedAttachmentsAfterProviderConsumption: Bool = true
+    var sessionAttachmentLimits: AgentSessionAttachmentStore.Limits = .standard
+    var modelDisplayNamesByKey: [String: String] = [:]
+}
+
+/// Plain value snapshot of a single live tab session for `@MainActor` UI projections.
+struct W25TabSessionSnapshot: Equatable {
+    let tabID: UUID
+    let sessionObjectID: ObjectIdentifier
+    let activeAgentSessionID: UUID?
+    let persistentBinding: AgentPersistentSessionBindingIdentity?
+    let bindingTransitionGeneration: UInt64
+    let bindingTransitionInProgress: Bool
+    let hasLoadedPersistedState: Bool
+    let isUnsentForegroundComposer: Bool
+    let isDirty: Bool
+    let isProviderSelectionLocked: Bool
+    let selectedAgent: AgentProviderKind
+    let selectedModelRaw: String
+    let selectedReasoningEffortRaw: String?
+    let runState: AgentSessionRunState
+    let hasActiveRunOwnership: Bool
+    let isMCPControlled: Bool
+    let hasBindingBlockingInteraction: Bool
+    let hasPendingInteraction: Bool
+    let hasPersistedLoadTask: Bool
+    let parentSessionID: UUID?
+    var worktreeBindings: [AgentSessionWorktreeBinding]
+    let worktreeMergeOperations: [AgentSessionWorktreeMergeOperation]
+    let pendingWorktreeMergeReview: PendingWorktreeMergeReview?
+    let activeWorktreeMergeConflict: AgentSessionWorktreeMergeOperation?
+    let runtimeFooters: [UUID: AgentMessageRuntimeFooter]
+    let hasPendingHandoffProviderSwitch: Bool
+    let isWorktreeBindingTransitionInProgress: Bool
+    let isCreating: Bool
+    let isInterrupted: Bool
+    let terminalFailure: AgentSessionRestorationReadiness.Failure?
+    let operationAdmissionFailureMessage: String?
+    let restorationRecoveryNotice: AgentSessionRestorationRecoveryNotice?
+    let pendingUserTurnState: AgentModeViewModel.PendingUserTurnState
+    let draftText: String
+    let hasUnshownDraftText: Bool
+    let isCodexComputerUseArmed: Bool
+    let codexComputerUseArmingRequestID: UUID?
+    let sourceItemsRevision: Int
+    let persistenceMutationGeneration: UInt64
+    let saveRequestGeneration: UInt64
+    let isMCPOriginated: Bool
+    let roleAllowsOutboundMonitoring: Bool
+    let restorationReadiness: AgentSessionRestorationReadiness
+    let createdByOverseerSessionID: UUID?
+    let isLaneQuiescent: Bool
+    let oversightLocationLabel: String?
+    let observerEndpoint: DomainAgentSessionLinkEndpointIdentity?
+    let autoWakeOnUpdates: Bool
+    let autoWakeTargetSessionIDs: Set<UUID>
+    let routineWakeIntervalEnabled: Bool
+    let routineWakeIntervalSeconds: Int
+    let periodicIdleWakeEnabled: Bool
+    let periodicIdleWakeIntervalSeconds: Int
+    let overseerBootstrapState: AgentSessionOverseerBootstrapState?
+    var codexComputerUseEnabled: Bool = false
+    var activeRunID: UUID?
+    var activeRunAttemptID: UUID?
+    var latestUserSequenceIndex: Int?
+    var reconnectCandidateEnabled: Bool?
+    var isComposerSubmissionInFlight: Bool = false
+    var composerSubmissionToken: UUID = UUID()
+    var admittedRestoredWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
+    var composerSessionSnapshot: AgentComposerSessionSnapshot?
+    var runCancelTarget: AgentRunCancelTarget?
+    var activeAgentRunStartedAt: Date?
+    var canMutateCursorComposerModel: Bool = false
+    var canNormalizeProviderAvailability: Bool = true
+    var canPresentAskUserInteraction: Bool = false
+    var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot?
+    var oracleBackgroundOwner: OracleBackgroundInvocationRegistry.Owner?
+    var lastTerminalCommitID: UUID?
+    var acpModelParameterSelections: [ACPModelParameterSelection] = []
+    var currentRestorationBindingToken: AgentSessionRestorationBindingToken?
+    var activeComposerSubmitAttemptID: UUID?
+    var blocksProviderOperations: Bool = false
+    var hasDraftIntake: Bool = false
+    var isUntouchedForNewSessionSwallow: Bool = false
+    var workflowSessionPolicy: AgentWorkflowAvailability.SessionPolicy = .init()
+    var unpublishedCarrierOwnerID: UUID?
+    var unpublishedCarrierInstalled: Bool?
+    var creationWorkspaceID: UUID?
+    var creationOwnerID: UUID?
+    var creationConfigurationStamp: Data?
+    var allowsRememberedApprovalDecision: Bool = false
+    var isPreparingInitialWorktree: Bool = false
+    var isChangingExecutionLocation: Bool = false
+}
+
+struct W25ProviderSwitchTabCache {
+    let tabID: UUID
+    let sessionObjectID: ObjectIdentifier
+    let binding: AgentSessionRestorationBindingToken?
+    let selectedAgentDisplayName: String
+    let hasPendingDelivery: Bool
+    let isUnconfirmed: Bool
+    let claudeOverflow: AgentSessionHandoffRuntime.ClaudeOverflowBannerProjection
+    let bannerActionTarget: AgentSessionHandoffRuntime.ProviderSwitchBannerActionTarget?
+    let defaultTransitionAdmission: AgentSessionHandoffRuntime.ProviderSwitchAdmission
+    let resolvingTransitionAdmission: AgentSessionHandoffRuntime.ProviderSwitchAdmission
+    let sessionSnapshot: AgentSessionHandoffRuntime.ProviderSwitchSessionSnapshot
+    let instructionsForCurrentAgent: [String]
+    let provenanceForCurrentAgent: [String]
+    let stopFence: AgentRunStartStopFence
+    let sourceItemsRevision: Int
+    let draftMutationGeneration: UInt64
+}
+
+struct W25TabInteractionSnapshot {
+    let pendingAskUser: AgentAskUserPendingState?
+    let pendingUserInputRequest: AgentRequestUserInputRequest?
+    let pendingApproval: AgentApprovalRequest?
+    let pendingCodexHookReview: AgentCodexHookReviewRequest?
+    let pendingPermissionsRequest: AgentPermissionsRequest?
+    let pendingMCPElicitationRequest: AgentMCPElicitationRequest?
+    let pendingApplyEditsReview: PendingApplyEditsReview?
+}
+
+struct W25HostSnapshotCache {
+    var tabSnapshots: [UUID: W25TabSessionSnapshot] = [:]
+    var sessionsByTabID: [UUID: AgentTabSession] = [:]
+    var tabInteractions: [UUID: W25TabInteractionSnapshot] = [:]
+    var rawToolResultPayloads: [UUID: [UUID: String]] = [:]
+    var provisionalTargetsByRecoveryID: [UUID: AgentModeViewModel.MCPSessionTarget] = [:]
+    var provisionalClaimStateByRecoveryID: [UUID: AgentProvisionalAdmissionClaim.State] = [:]
+    var unsettledProvisionalSessionIDs: Set<UUID> = []
+    var providerSwitchByTabID: [UUID: W25ProviderSwitchTabCache] = [:]
+    var drafts: AgentSessionDraftRuntime?
+    var effectiveWorkflowRouteToolSupport: MCPRouteToolSupport = {
+        #if DEBUG
+            return .unrestricted
+        #else
+            return .none
+        #endif
+    }()
+}
+
+/// Initial/refreshed host-level metadata mirrored onto `@MainActor`.
+struct W25HostBootstrapSnapshot {
+    let directory: AgentSessionDirectory
+    let scopeID: UUID
+    let routeID: Int
+    let skillCatalog: AgentSkillCatalog
+    let hasWorkspaceActivation: Bool
+    let isRetiring: Bool
+    let isPreservable: Bool
+    let providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation?
+    let saveInFlightSessionIDs: Set<UUID>
+    let tabSnapshots: [UUID: W25TabSessionSnapshot]
+}
+
+struct W25SelectionChangeResult: Equatable {
+    let applied: Bool
+    let revertLockedMessage: String?
+    let selectedAgent: AgentProviderKind
+    let selectedModelRaw: String
+    let selectedReasoningEffortRaw: String?
+    let snapshot: W25TabSessionSnapshot?
+}
+
+struct W25ComputerUseToggleResult: Equatable, Sendable {
+    enum Action: Equatable, Sendable {
+        case ignored
+        case revoked
+        case needsArming
+    }
+
+    let action: Action
+}
+
+struct W25ComputerUseArmingPrepResult: Equatable {
+    enum Outcome: Equatable {
+        case ineligible(String)
+        case alreadyArmed
+        case busy(String)
+        case ready(
+            requestID: UUID,
+            binding: AgentPersistentSessionBindingIdentity?,
+            transitionGeneration: UInt64,
+            bindingToken: AgentSessionRestorationBindingToken?,
+            runtimeRequirementMessage: String?,
+            isComputerUseSettingEnabled: Bool
+        )
+    }
+
+    let outcome: Outcome
+}
+
+struct W25WorkflowReconcileResult: Equatable, Sendable {
+    let updatedCurrentTabWorkflow: AgentWorkflowDefinition?
+    let didUpdateAny: Bool
+}
+
+struct W25TabActivationResult {
+    enum Action {
+        case unavailable
+        case ready(W25TabSessionSnapshot)
+        case retainedCancelledDrift(W25TabSessionSnapshot)
+        case needsDiskLoad(W25TabSessionSnapshot)
+    }
+
+    let action: Action
+}
+
+struct W25ReconnectNeeds: Equatable, Sendable {
+    let needsCodexReconnect: Bool
+    let needsClaudeReconnect: Bool
+}
+
+struct W25RunStartPrepResult: Equatable, Sendable {
+    let needsDiskLoad: Bool
+    let activeSessionID: UUID?
+}
+
+struct W25BindingInstallResult {
+    let binding: AgentPersistentSessionBindingIdentity?
+    let previousSessionID: UUID?
+    let creationHandle: AgentSessionCreationHandle?
+    let snapshot: W25TabSessionSnapshot?
+}
+
+struct W25WorkspaceExecutionDestination {
+    enum Kind {
+        case unowned
+        case blocked
+        case retained(writerIdentity: AgentSessionRuntimeStore.WriterIdentity, host: AgentSessionRuntimeHost)
+    }
+
+    let kind: Kind
+}
+
+struct W25WorkspaceSwitchTeardownResult {
+    let boundSessionIDsToRelease: [UUID]
+    let retryDraftsByTabID: [UUID: AgentQueuedDraft]
+    let tabIDsRemoved: [UUID]
+}
+
+struct W25DepartingOriginSummary: Equatable, Sendable {
+    let routeID: Int
+    let departingWorkspaceID: UUID?
+    let shouldPauseOversight: Bool
+    let wasPreservable: Bool
+}
+
+enum W25SidebarDeleteResidentStatus: Equatable, Sendable {
+    case absent
+    case ordinary
+    case missing
+    case needsDiskCheck
+    case refused(String)
+}
+
+enum W25SidebarDeleteLoadedStatus: Equatable, Sendable {
+    case ordinary
+    case missing
+    case refused(String)
+}
+
+struct W25WorktreeBindingLookupResult: Equatable, Sendable {
+    let state: AgentSessionWorktreeBindingState
+    let isSharedLiveOwner: Bool
+}
+
+struct W25GitBranchSwitchResult: Equatable {
+    let didUpdateBinding: Bool
+    let didAppendNote: Bool
+    let sessionID: UUID?
+    let bindingSummaries: [AgentSessionWorktreeBindingSummary]
+    let snapshot: W25TabSessionSnapshot?
+}
+
+struct W25StressStreamingFlushMetrics: Equatable, Sendable {
+    let sourceItemsRevision: Int
+    let flushGeneration: UInt64
+}
+
+struct W25RemovalPreflightClaim: Equatable {
+    let tabID: UUID
+    let sessionIdentity: ObjectIdentifier?
+    let activeAgentSessionID: UUID?
+    let binding: AgentPersistentSessionBindingIdentity?
+    let bindingTransitionGeneration: UInt64
+    let sourceItemsRevision: Int
+    let persistenceMutationGeneration: UInt64
+    let saveRequestGeneration: UInt64
+}
+
+struct W25HostPresentationCallbacks {
+    let onSessionsChanged: @Sendable ([UUID: W25TabSessionSnapshot]) async -> Void
+    let onRestorationNoticeChanged: @Sendable (UUID, AgentSessionRestorationRecoveryNotice?) async -> Void
+    let onWorktreeGateChanged: @Sendable (UUID) async -> Void
+    let onWorktreeLocationRequested: @Sendable (UUID) async -> AgentSessionWorktreeRuntime.OversightLocationSnapshot?
+    let onWorktreeBindingsChanged: @Sendable (AgentSessionWorktreeRuntime.WorktreeBindingsChange, AgentSessionWorktreeRuntime.OversightLocationSnapshot?) async -> Void
+    let onWorktreeRecoveryChanged: @Sendable () async -> Void
+    let onPersistenceCommit: @Sendable (UUID, AgentSessionSaveRuntime.Receipt, Int) async -> Void
+    let onRequestUIRefresh: @Sendable (UUID, Bool) async -> Void
+    let onDerivedStateRefreshed: @Sendable (UUID) async -> Void
+    let onOracleAvailabilityChanged: @Sendable (OracleBackgroundInvocationRegistry.Owner) async -> Void
+    let onSidebarWritersChanged: @Sendable (Set<UUID>) async -> Void
+    let onPrepareForkDestination: (@Sendable (
+        _ workspaceID: UUID,
+        _ sourceTabID: UUID,
+        _ cutoff: UUID,
+        _ destinationAgent: AgentProviderKind,
+        _ destinationModelRaw: String,
+        _ destinationReasoningEffortRaw: String?,
+        _ isStillAuthorized: @escaping @Sendable () async -> Bool
+    ) async throws -> AgentSessionAdministrationRuntime.ForkReceipt)?
+}

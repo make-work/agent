@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -115,10 +116,10 @@ package struct AgentPendingSourceItemsMutationSummary: Equatable, Sendable {
 /// Owns source/run observation and coalesced transcript work. Optional presentation is not a
 /// prerequisite for persistence or control publication. Existing session and save owners retain
 /// their lifecycle, binding, restoration and durable-effect authority.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionObservationRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
-    package var coalescesDerivedRefresh: @MainActor () -> Bool = { true }
+    package var coalescesDerivedRefresh: @AgentSessionActor () -> Bool = { true }
 
     private struct RunningRebuild {
         let build: Task<AgentSessionTranscriptRefreshRuntime.RebuildOutput, Never>
@@ -266,7 +267,7 @@ package final class AgentSessionObservationRuntime {
     }
 
     private func scheduleOversightPresentation(for session: AgentTabSession) {
-        Task { @MainActor [weak self, weak session] in
+        Task { @AgentSessionActor [weak self, weak session] in
             guard let self, let session, let scope, scope.sessions[session.tabID] === session else { return }
             scope.presentation.oversightBindingChanged(session)
         }
@@ -399,7 +400,7 @@ package final class AgentSessionObservationRuntime {
         let generation = session.derivedTranscriptRefreshGeneration
         session.derivedTranscriptRefreshTask?.cancel()
         session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = delayed
-        session.derivedTranscriptRefreshTask = Task { @MainActor [self, owner, session] in
+        session.derivedTranscriptRefreshTask = Task { @AgentSessionActor [self, owner, session] in
             defer {
                 if session.derivedTranscriptRefreshGeneration == generation {
                     session.derivedTranscriptRefreshTask = nil

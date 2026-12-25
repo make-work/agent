@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// Owns resume-recovery staging and ordinary handoff consumption. Workspace context is supplied
 /// as a value by the host; neither a presentation nor its lifetime is delivery authority.
-@MainActor
+@AgentSessionActor
 final class AgentSessionHandoffRuntime {
     enum RecoveryResult {
         case unchanged, staged(AgentPendingHandoffState), refused
@@ -16,7 +17,7 @@ final class AgentSessionHandoffRuntime {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     struct RecoveryPreparation {
         fileprivate let scope: AgentSessionRuntimeStore.Scope
         fileprivate let session: AgentTabSession
@@ -36,6 +37,8 @@ final class AgentSessionHandoffRuntime {
         enum Phase { case preparing, detached, staged }
         let id: UUID
         let tabID: UUID
+        let sessionObjectID: ObjectIdentifier
+        let binding: AgentSessionRestorationBindingToken?
         let writer: AgentSessionRuntimeStore.WriterIdentity
         let previewID: UUID
         let saveGenerationAtEntry: UInt64
@@ -55,7 +58,8 @@ final class AgentSessionHandoffRuntime {
         let session = command.writer.session
         guard !session.subscriptionAccountBinding.blocksProviderOperations else { return nil }
         let mutation = ProviderSwitchMutation(
-            id: UUID(), tabID: session.tabID, writer: command.identity,
+            id: UUID(), tabID: session.tabID, sessionObjectID: ObjectIdentifier(session),
+            binding: session.currentRestorationBindingToken, writer: command.identity,
             previewID: previewID, saveGenerationAtEntry: session.saveRequestGeneration
         )
         providerSwitchMutation = mutation
@@ -120,7 +124,7 @@ final class AgentSessionHandoffRuntime {
             .init(requestRowID: rowID, destination: destination, model: model, outcome: outcome)
         }
 
-        @MainActor
+        @AgentSessionActor
         func matchesSource(_ session: AgentTabSession, expectedModel: String? = nil) -> Bool {
             session.selectedAgent == sourceAgent
                 && (expectedModel ?? session.selectedModelRaw) == sourceModel
@@ -158,8 +162,8 @@ final class AgentSessionHandoffRuntime {
     func generateProviderSwitchSummary(
         _ request: ProviderSwitchSummaryRequest, command: AgentSessionRuntimeStore.Command,
         existingClaim: AgentSessionComposerSubmitClaim? = nil,
-        testGenerate: (@MainActor (AgentTabSession, UUID, String) async -> Void)? = nil,
-        testStart: (@MainActor (AgentTabSession, String, AgentRunStartOutcomeRecorder) async -> Void)? = nil
+        testGenerate: (@AgentSessionActor (AgentTabSession, UUID, String) async -> Void)? = nil,
+        testStart: (@AgentSessionActor (AgentTabSession, String, AgentRunStartOutcomeRecorder) async -> Void)? = nil
     ) async -> ProviderSwitchSummaryStart {
         guard let owner = scope, command.writer.scope === owner, command.isCurrent,
               let links = owner.linkExecution,

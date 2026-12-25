@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -10,12 +11,12 @@ import RepoPromptPersistence
 // When W4 flips `@MainActor` -> `@AgentSessionActor` here, every helper executes directly on the
 // session actor and returns `Sendable` values to `@MainActor` UI/ViewModel callers.
 
-@MainActor
+@AgentSessionActor
 extension AgentRunMCPToolService {
     struct RunReadAccess: Sendable {
-        let waitCursor: @MainActor @Sendable (UUID) async -> AgentRunSessionStore.WaitCursor?
-        let snapshot: @MainActor @Sendable (UUID) async -> AgentRunMCPSnapshot
-        let unavailable: @MainActor @Sendable (UUID) async -> AgentRunMCPSnapshot?
+        let waitCursor: @AgentSessionActor @Sendable (UUID) async -> AgentRunSessionStore.WaitCursor?
+        let snapshot: @AgentSessionActor @Sendable (UUID) async -> AgentRunMCPSnapshot
+        let unavailable: @AgentSessionActor @Sendable (UUID) async -> AgentRunMCPSnapshot?
     }
 
     static func startExpirySnapshot(
@@ -64,7 +65,7 @@ extension AgentRunMCPToolService {
 /// Async session-actor bridge used by `@MainActor` `Infrastructure/MCP/*` views, view models, and
 /// window-backed tool services to query or fence session runtime state without touching
 /// `AgentTabSession` or runtime stores synchronously on the main actor.
-@MainActor
+@AgentSessionActor
 enum AgentSessionMCPBridge {
     // MARK: - MCPServerViewModel / AskUser / OverseerWorkspaceOpen
 
@@ -75,28 +76,36 @@ enum AgentSessionMCPBridge {
     }
 
     static func observerEndpoint(
-        runtime: AgentSessionLinkExecutionRuntime,
+        scope: AgentSessionRuntimeStore.Scope,
         tabID: UUID
     ) async -> DomainAgentSessionLinkEndpointIdentity? {
-        runtime.agentSessionLinkObserverEndpoint(tabID: tabID)
+        scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID)
+    }
+
+    static func hasActiveOutboundLink(
+        scope: AgentSessionRuntimeStore.Scope,
+        endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) async -> Bool {
+        await scope.linkExecution?.agentSessionLinkHasActiveOutboundLink(endpoint) ?? false
     }
 
     static func captureWaitInput(
-        runtime: AgentSessionLinkExecutionRuntime,
+        scope: AgentSessionRuntimeStore.Scope,
         tabID: UUID
     ) async -> DomainAgentSessionLinkWaitInput? {
-        guard let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: tabID) else { return nil }
+        guard let endpoint = scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID) else { return nil }
         return AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
     }
 
     static func captureSelfCallOrigin(
-        runtime: AgentSessionLinkExecutionRuntime,
+        scope: AgentSessionRuntimeStore.Scope,
         tabID: UUID,
         runID: UUID,
         expectedSessionID: UUID?,
         expectedWorkspaceID: UUID?
     ) async -> AgentSelfMCPCallOrigin? {
-        guard let session = runtime.sessions[tabID],
+        guard let runtime = scope.linkExecution,
+              let session = runtime.sessions[tabID],
               session.runID == runID,
               let ownership = session.activeRunOwnership,
               let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: tabID)
@@ -120,7 +129,7 @@ enum AgentSessionMCPBridge {
             _ operation: @escaping AgentRunMCPToolService.HeartbeatOperation
         ) async throws -> Value,
         resolveModelObserverEndpoint: @escaping (MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity?,
-        captureMessageOrigin: @escaping @MainActor () -> AgentSessionLinkMCPToolService.MessageOrigin?,
+        captureMessageOrigin: @escaping @AgentSessionActor () -> AgentSessionLinkMCPToolService.MessageOrigin?,
         args: [String: Value]
     ) async throws -> Value {
         try await AgentSessionLinkMCPToolService(
@@ -398,25 +407,25 @@ enum AgentSessionMCPBridge {
     }
 
     static func setFollowUpRunPending(
-        runtime: AgentSessionMCPRuntime,
+        scope: AgentSessionRuntimeStore.Scope,
         sessionID: UUID,
         _ pending: Bool
     ) async {
-        runtime.setFollowUpRunPending(sessionID: sessionID, pending)
+        scope.mcp.setFollowUpRunPending(sessionID: sessionID, pending)
     }
 
     static func controlledWriter(
-        runtime: AgentSessionMCPRuntime,
+        scope: AgentSessionRuntimeStore.Scope,
         sessionID: UUID
     ) async -> AgentSessionRuntimeStore.Writer? {
-        runtime.controlledWriter(sessionID: sessionID)
+        scope.mcp.controlledWriter(sessionID: sessionID)
     }
 
     static func controlledSession(
-        runtime: AgentSessionMCPRuntime,
+        scope: AgentSessionRuntimeStore.Scope,
         sessionID: UUID
     ) async -> AgentTabSession? {
-        runtime.controlledWriter(sessionID: sessionID)?.session
+        scope.mcp.controlledWriter(sessionID: sessionID)?.session
     }
 
     static func sessionActiveIDAndRunning(
@@ -426,10 +435,10 @@ enum AgentSessionMCPBridge {
     }
 
     static func reactivatedSteerSessionIdentity(
-        runtime: AgentSessionMCPRuntime,
+        scope: AgentSessionRuntimeStore.Scope,
         sessionID: UUID
     ) async -> (session: AgentTabSession, contextSessionID: UUID, activationID: UUID, registration: AgentRunSessionStore.Registration)? {
-        guard let session = runtime.controlledWriter(sessionID: sessionID)?.session,
+        guard let session = scope.mcp.controlledWriter(sessionID: sessionID)?.session,
               let context = session.mcpControlContext,
               context.sessionID == sessionID
         else { return nil }
@@ -444,13 +453,13 @@ enum AgentSessionMCPBridge {
         sessionID: UUID,
         session: AgentTabSession,
         localScope: AgentSessionRuntimeStore.Scope,
-        runtime: AgentSessionMCPRuntime,
-        executor: AgentSessionLinkExecutionRuntime,
         targetWindowID: Int,
         targetWindowIdentity: ObjectIdentifier,
         workspaceID: UUID,
         caller: DomainAgentSessionCallerIdentity
     ) async -> AgentRunCapturedCancellation? {
+        guard let executor = localScope.linkExecution else { return nil }
+        let runtime = localScope.mcp
         let localWriter: AgentSessionRuntimeStore.Writer? =
             if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID),
                writer.scope === localScope, writer.session === session
@@ -530,29 +539,33 @@ enum AgentSessionMCPBridge {
         )
     }
 
-    static func makeWindowReadAccess(
+    nonisolated static func makeWindowReadAccess(
         localScope: AgentSessionRuntimeStore.Scope,
         readSnapshot: @escaping @Sendable (UUID) async -> AgentRunMCPSnapshot
     ) -> AgentRunMCPToolService.RunReadAccess {
         AgentRunMCPToolService.RunReadAccess(
             waitCursor: { sessionID in
-                readMCPRuntime(sessionID: sessionID, localScope: localScope).waitCursor(sessionID: sessionID)
+                await AgentSessionActor.run {
+                    readMCPRuntime(sessionID: sessionID, localScope: localScope).waitCursor(sessionID: sessionID)
+                }
             },
             snapshot: { sessionID in
                 await readSnapshot(sessionID)
             },
             unavailable: { sessionID in
-                let runtime = readMCPRuntime(sessionID: sessionID, localScope: localScope)
-                guard case .unavailable = runtime.controlRead(sessionID: sessionID) else { return nil }
-                return AgentRunMCPSnapshot(
-                    sessionID: sessionID, tabID: nil, sessionName: nil, agentRaw: nil,
-                    agentDisplayName: nil, modelRaw: nil, reasoningEffortRaw: nil,
-                    status: .running,
-                    statusText: "Control read identity is ambiguous. Retry agent_run.wait after the binding is settled.",
-                    latestAssistantPreview: nil, interaction: nil, transcriptItemCount: 0,
-                    updatedAt: Date(), parentSessionID: nil, failureReason: nil,
-                    worktreeBindings: [], activeWorktreeMerges: [], worktreeBindingState: .unknown
-                )
+                await AgentSessionActor.run {
+                    let runtime = readMCPRuntime(sessionID: sessionID, localScope: localScope)
+                    guard case .unavailable = runtime.controlRead(sessionID: sessionID) else { return nil }
+                    return AgentRunMCPSnapshot(
+                        sessionID: sessionID, tabID: nil, sessionName: nil, agentRaw: nil,
+                        agentDisplayName: nil, modelRaw: nil, reasoningEffortRaw: nil,
+                        status: .running,
+                        statusText: "Control read identity is ambiguous. Retry agent_run.wait after the binding is settled.",
+                        latestAssistantPreview: nil, interaction: nil, transcriptItemCount: 0,
+                        updatedAt: Date(), parentSessionID: nil, failureReason: nil,
+                        worktreeBindings: [], activeWorktreeMerges: [], worktreeBindingState: .unknown
+                    )
+                }
             }
         )
     }
@@ -951,7 +964,7 @@ enum AgentSessionMCPBridge {
         let isEphemeral: Bool
         let sourceTabID: UUID
         let endpoint: DomainAgentSessionLinkEndpointIdentity
-        let linkRuntime: AgentSessionLinkExecutionRuntime
+        let scope: AgentSessionRuntimeStore.Scope
     }
 
     static func callerSessionBindingIsCurrent(_ anchor: SubagentCallerAnchor) -> Bool {
@@ -967,7 +980,7 @@ enum AgentSessionMCPBridge {
               current.customStoragePath == anchor.customStoragePath,
               current.isEphemeral == anchor.isEphemeral
         else { return false }
-        return anchor.linkRuntime.agentSessionLinkObserverEndpoint(tabID: anchor.sourceTabID) == anchor.endpoint
+        return anchor.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: anchor.sourceTabID) == anchor.endpoint
     }
 
     static func callerSessionBindingIsCurrentAsync(_ anchor: SubagentCallerAnchor) async -> Bool {

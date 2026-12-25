@@ -1,26 +1,36 @@
 import Foundation
+import os
 
 /// One non-reusing integer namespace for the existing transport wire format. A host route is
 /// not a presentation window; allocating one must not change the latest physical window ID.
-@MainActor
 enum MCPRouteIdentityAllocator {
-    private static var nextID = 0
-    private(set) static var latestWindowID = 0
+    private struct State: Sendable {
+        var nextID = 0
+        var latestWindowID = 0
+    }
 
-    private static func allocate() -> Int {
-        precondition(nextID < .max, "MCP route identity space exhausted")
-        nextID += 1
-        return nextID
+    private static let state = OSAllocatedUnfairLock(initialState: State())
+
+    static var latestWindowID: Int {
+        state.withLock(\.latestWindowID)
     }
 
     static func allocateWindowID() -> Int {
-        let id = allocate()
-        latestWindowID = id
-        return id
+        state.withLock { s in
+            precondition(s.nextID < .max, "MCP route identity space exhausted")
+            s.nextID += 1
+            s.latestWindowID = s.nextID
+            return s.nextID
+        }
     }
 
     static func allocateHost() -> MCPHostRouteIdentity {
-        MCPHostRouteIdentity(id: UUID(), routeID: allocate(), kind: .independent)
+        let routeID = state.withLock { s in
+            precondition(s.nextID < .max, "MCP route identity space exhausted")
+            s.nextID += 1
+            return s.nextID
+        }
+        return MCPHostRouteIdentity(id: UUID(), routeID: routeID, kind: .independent)
     }
 }
 

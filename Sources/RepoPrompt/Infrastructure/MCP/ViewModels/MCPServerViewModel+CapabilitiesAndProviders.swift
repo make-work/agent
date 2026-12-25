@@ -1,3 +1,4 @@
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptFileSystem
 import RepoPromptMCPServer
@@ -497,6 +498,18 @@ extension MCPServerViewModel {
         return window
     }
 
+    private nonisolated static func wakeRoutingWindowSnapshot(
+        withID windowID: Int,
+        route: MCPHostRouteResources
+    ) -> (ObjectIdentifier, AgentSessionRuntimeStore.Scope)? {
+        guard !MCPRoutingInventory.shared.snapshot.isTerminating,
+              let window = WindowStatesManager.liveWindowsSnapshot().first(where: {
+                  $0.windowID == windowID && !$0.isClosingSnapshot && $0.mcpServer.routeResources === route
+              })
+        else { return nil }
+        return (ObjectIdentifier(window), window.agentModeViewModel.w25_currentRuntimeScope)
+    }
+
     func agentSelfToolService(route routeResources: MCPHostRouteResources) -> AgentSelfMCPToolService {
         AgentSelfMCPToolService(
             captureRequestMetadata: { [self] in await captureRequestMetadata() },
@@ -506,25 +519,36 @@ extension MCPServerViewModel {
             },
             captureCallOrigin: { AgentSelfMCPCallOrigin.current },
             readSelf: { window, endpoint, origin in
-                window.agentModeViewModel.linkExecutionRuntime.agentSelfContextSnapshot(endpoint: endpoint, origin: origin)
+                let scope = window.agentModeViewModel.w25_currentRuntimeScope
+                return await AgentSessionActor.run {
+                    guard let links = scope.linkExecution else { return nil }
+                    return links.agentSelfContextSnapshot(endpoint: endpoint, origin: origin)
+                }
             },
             scheduleCompact: { window, endpoint, origin, note, key in
-                await window.agentModeViewModel.linkExecutionRuntime.agentSelfCompactMCPAdmission(
+                let scope = window.agentModeViewModel.w25_currentRuntimeScope
+                guard let links = await AgentSessionActor.run(body: { scope.linkExecution }) else {
+                    return .unavailable
+                }
+                return await links.agentSelfCompactMCPAdmission(
                     endpoint: endpoint, origin: origin, note: note, idempotencyKey: key
                 )
             },
             resolveWakeRoute: { metadata, origin in
                 let endpoint = origin.endpoint
-                guard !routeResources.isClosing, let connectionID = metadata.connectionID,
+                let isRouteClosing = await routeResources.isClosing
+                guard !isRouteClosing, let connectionID = metadata.connectionID,
                       let token = await ServerNetworkManager.shared.authoritativeRunCatalogRouteToken(
                           runID: origin.runID, windowID: endpoint.windowID, tabID: endpoint.tabID
                       ), token.connectionID == connectionID, token.observerEndpoint == endpoint
                 else { return nil }
-                guard let window = Self.wakeRoutingWindow(withID: endpoint.windowID, route: routeResources) else { return nil }
-                let windowIdentity = ObjectIdentifier(window)
-                let links = window.agentModeViewModel.linkExecutionRuntime
+                guard let resolved = Self.wakeRoutingWindowSnapshot(withID: endpoint.windowID, route: routeResources) else {
+                    return nil
+                }
+                let (windowIdentity, scope) = resolved
                 return .init { patch, settings, outbound in
-                    await links.agentSelfConfigureWakeMCPAdmission(
+                    guard let links = scope.linkExecution else { return nil }
+                    return await links.agentSelfConfigureWakeMCPAdmission(
                         patch: patch, origin: origin, settings: settings, outbound: outbound
                     ) {
                         let inventory = MCPRoutingInventory.shared.snapshot
@@ -541,11 +565,13 @@ extension MCPServerViewModel {
     }
 
     private func becomeOverseerToolService(route routeResources: MCPHostRouteResources) -> BecomeOverseerMCPToolService {
-        BecomeOverseerMCPToolService(
+        let currentService = service
+        let currentWindowID = windowID
+        return BecomeOverseerMCPToolService(
             captureRequestMetadata: { [self] in await captureRequestMetadata() },
             resolveObserverEndpoint: { [self] metadata in
-                guard let invocation = try? service.captureInvocationContext(
-                    toolName: MCPWindowToolName.becomeOverseer, expectedWindowID: windowID
+                guard let invocation = try? currentService.captureInvocationContext(
+                    toolName: MCPWindowToolName.becomeOverseer, expectedWindowID: currentWindowID
                 ), let connectionID = metadata.connectionID,
                 let endpoint = await resolveAgentSessionLinkModelObserverEndpoint(
                     route: routeResources,
@@ -556,8 +582,8 @@ extension MCPServerViewModel {
                 return endpoint
             },
             resolveRoutedEndpointForRefusal: { [self] metadata in
-                guard let invocation = try? service.captureInvocationContext(
-                    toolName: MCPWindowToolName.becomeOverseer, expectedWindowID: windowID
+                guard let invocation = try? currentService.captureInvocationContext(
+                    toolName: MCPWindowToolName.becomeOverseer, expectedWindowID: currentWindowID
                 ) else { return nil }
                 return await resolveAgentSessionLinkModelObserverEndpoint(
                     route: routeResources,

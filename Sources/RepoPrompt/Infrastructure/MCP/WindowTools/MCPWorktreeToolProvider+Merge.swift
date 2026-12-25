@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -7,9 +8,9 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-@MainActor
+@AgentSessionActor
 extension MCPWorktreeToolProvider {
-    @MainActor
+    @AgentSessionActor
     private struct SessionResolution {
         let sessionID: UUID
         let isRoutedAgentMode: Bool

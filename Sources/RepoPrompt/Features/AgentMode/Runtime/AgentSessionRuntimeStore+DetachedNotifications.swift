@@ -1,5 +1,6 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 /// Coalesced, strictly ordered bridge from session-actor detached notifications to `@MainActor`
@@ -93,11 +94,11 @@ extension AgentSessionRuntimeStore.Scope {
     func installDetachedNotificationSink(
         routeID: Int,
         coordinator suppliedCoordinator: AgentNotificationCoordinator? = nil,
-        displayName: @escaping @MainActor (AgentTabSession) -> String = { _ in "Agent" }
+        displayName: @escaping @AgentSessionActor (AgentTabSession) -> String = { _ in "Agent" }
     ) {
         guard detachedNotificationCleanup == nil else { return }
         let relay = DetachedNotificationRelay(coordinator: suppliedCoordinator)
-        let state: @MainActor (AgentTabSession, Bool) -> AgentAttentionState? = { [weak self] session, interaction in
+        let state: @AgentSessionActor (AgentTabSession, Bool) -> AgentAttentionState? = { [weak self] session, interaction in
             guard let self, sessions[session.tabID] === session,
                   !presentation.hasPresenter(for: session),
                   let binding = session.persistentSessionBindingIdentity, let workspaceID = binding.workspaceID

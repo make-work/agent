@@ -1,3 +1,5 @@
+import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
 
@@ -35,7 +37,7 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
     /// Window-presented link execution runtime captured once on MainActor during preparation so
     /// `hasCurrentEndpoint` can verify the endpoint incarnation on `@AgentSessionActor` without
     /// touching `WindowStatesManager.shared`.
-    private weak var observedLinkRuntime: AgentSessionLinkExecutionRuntime?
+    private weak var observedScope: AgentSessionRuntimeStore.Scope?
     /// Installed synchronously on MainActor before network qualification starts. Sinks only revoke.
     private var familyObservers: [AnyCancellable] = []
 
@@ -80,7 +82,7 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
            ObjectIdentifier(window) == windowIdentity.windowStateIdentity,
            ObjectIdentifier(window.mcpServer) == windowIdentity.serverViewModelIdentity
         {
-            proof.observedLinkRuntime = window.agentModeViewModel.linkExecutionRuntime
+            proof.observedScope = window.agentModeViewModel.runtimeSessionStore
         }
         proof.observeFamilyAvailability()
         return proof
@@ -144,7 +146,7 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
     /// Tool family disablement/suppression is observed synchronously via `familyObservers` (which
     /// immediately sets `valid = false` on initial subscription and before every subsequent change).
     /// Flips to `@AgentSessionActor` at W4 alongside `AgentSessionLinkRuntimeBridge.becomeOverseer`.
-    @MainActor
+    @AgentSessionActor
     func commitIfCurrent(
         invocation: ToolInvocationContext,
         endpoint: DomainAgentSessionLinkEndpointIdentity,
@@ -181,7 +183,7 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
     /// Called under the proof lock. Validate the owner captured by admission,
     /// never a replacement host or the window that happened to present the original session.
     /// Flips to `@AgentSessionActor` at W4.
-    @MainActor
+    @AgentSessionActor
     private func hasCurrentEndpoint(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         if let registration = independentRegistration {
             guard let owner = registration.routeOwner,
@@ -201,7 +203,7 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
               window.route.runRouteBindings.hasCurrentMapping(
                   runID: routeToken.runID, connectionID: routeToken.connectionID, expectedTabID: endpoint.tabID
               ),
-              let linkRuntime = observedLinkRuntime
+              let linkRuntime = observedScope?.linkExecution
         else { return false }
         return linkRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
     }

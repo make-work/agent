@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 /// Ordinary sends may carry a parked continuation. Reading the frame does not consume it;
@@ -11,11 +12,11 @@ enum AgentSelfCompactParkedPrefix {
         var exactNote = false
     }
 
-    @MainActor
+    @AgentSessionActor
     static func prepare(
         _ text: String,
         session: AgentTabSession,
-        scheduleSave: @MainActor () -> Void
+        scheduleSave: @AgentSessionActor () -> Void
     ) -> Carry {
         if let dedicated = dedicatedNoteID(text: text, session: session) {
             return Carry(text: text, dispatchID: dedicated, exactNote: true)
@@ -31,7 +32,7 @@ enum AgentSelfCompactParkedPrefix {
         return Carry(text: parked.frame + "\n\n" + text, dispatchID: parked.dispatchID)
     }
 
-    @MainActor
+    @AgentSessionActor
     static func markAttempted(_ dispatchID: AgentSelfCompactionDispatchID, session: AgentTabSession) -> Bool {
         var state = session.selfCompactState
         guard state.noteWillAttempt(dispatchID) else { return false }
@@ -39,7 +40,7 @@ enum AgentSelfCompactParkedPrefix {
         return true
     }
 
-    @MainActor
+    @AgentSessionActor
     @discardableResult
     static func markAccepted(_ dispatchID: AgentSelfCompactionDispatchID, session: AgentTabSession) -> Bool {
         var state = session.selfCompactState
@@ -51,14 +52,14 @@ enum AgentSelfCompactParkedPrefix {
         return true
     }
 
-    @MainActor
+    @AgentSessionActor
     static func markTransportFailed(_ dispatchID: AgentSelfCompactionDispatchID, session: AgentTabSession) {
         var state = session.selfCompactState
         _ = state.noteTransportFailed(dispatchID)
         session.selfCompactState = state
     }
 
-    @MainActor
+    @AgentSessionActor
     static func markNotAttempted(_ dispatchID: AgentSelfCompactionDispatchID, session: AgentTabSession) {
         var state = session.selfCompactState
         // ACP invokes this only before its own transport attempt. A suspended dedicated sender
@@ -71,12 +72,12 @@ enum AgentSelfCompactParkedPrefix {
 
     /// A dedicated note that never reached `session/prompt` can safely be carried by the next
     /// ordinary input. This is not used after transport was attempted.
-    @MainActor
+    @AgentSessionActor
     @discardableResult
     static func reparkUnattemptedDedicatedNote(
         _ dispatchID: AgentSelfCompactionDispatchID,
         session: AgentTabSession,
-        scheduleSave: @MainActor () -> Void
+        scheduleSave: @AgentSessionActor () -> Void
     ) -> Bool {
         var state = session.selfCompactState
         guard state.active?.noteDispatchStarted == false,
@@ -87,7 +88,7 @@ enum AgentSelfCompactParkedPrefix {
         return true
     }
 
-    @MainActor
+    @AgentSessionActor
     static func preparedDedicatedNoteID(
         _ text: String,
         session: AgentTabSession
@@ -95,7 +96,7 @@ enum AgentSelfCompactParkedPrefix {
         dedicatedNoteID(text: text, session: session)
     }
 
-    @MainActor
+    @AgentSessionActor
     private static func dedicatedNoteID(
         text: String,
         session: AgentTabSession

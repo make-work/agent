@@ -8,19 +8,11 @@ extension AgentModeViewModel {
         sessionID: UUID,
         organizationalParentID: UUID?,
         delegationScopeID: UUID?
-    ) throws -> DelegationPlacementCommit? {
-        try runtimeHost.w25CommitDelegationPlacementSync(
+    ) async throws -> DelegationPlacementCommit? {
+        try await commitDelegationPlacementAsync(
             sessionID: sessionID,
             organizationalParentID: organizationalParentID,
-            delegationScopeID: delegationScopeID,
-            projectWriter: { [self] writer in
-                projectLocalDelegationPlacement(
-                    writer: writer,
-                    sessionID: sessionID,
-                    organizationalParentID: organizationalParentID,
-                    delegationScopeID: delegationScopeID
-                )
-            }
+            delegationScopeID: delegationScopeID
         )
     }
 
@@ -80,12 +72,8 @@ extension AgentModeViewModel {
 
     /// Placement facts of a session this window owns: the live tab when there is one, else the
     /// owner-validated index entry; `nil` when neither is known.
-    func delegationSpawnTargetPlacement(sessionID: UUID) -> DelegationSpawnTargetPlacement? {
-        runtimeHost.w25DelegationSpawnTargetPlacementSync(
-            liveTabID: resolvedUniqueLiveTabID(for: sessionID),
-            expectedSessionID: sessionID,
-            indexFallback: delegationSpawnTargetFallback(for: sessionID)
-        )
+    func delegationSpawnTargetPlacement(sessionID: UUID) async -> DelegationSpawnTargetPlacement? {
+        await delegationSpawnTargetPlacementAsync(sessionID: sessionID)
     }
 
     func delegationSpawnTargetPlacementAsync(sessionID: UUID) async -> DelegationSpawnTargetPlacement? {
@@ -100,11 +88,11 @@ extension AgentModeViewModel {
     /// a new session, an existing session with no tree placement (it joins under the creator), an
     /// already-placed session that stays put (adopted, spawned, or the creator's own lane), or another
     /// creator's lane that the start would move.
-    func delegationSpawnTarget(tabID: UUID?, creatorSessionID: UUID?) -> DelegationSpawnTarget {
+    func delegationSpawnTarget(tabID: UUID?, creatorSessionID: UUID?) async -> DelegationSpawnTarget {
         guard let tabID, let sessionID = boundSessionID(for: tabID) else { return .newSession }
         return DelegationSpawnTarget.classify(
             sessionID: sessionID,
-            placement: delegationSpawnTargetPlacement(sessionID: sessionID),
+            placement: await delegationSpawnTargetPlacement(sessionID: sessionID),
             creatorSessionID: creatorSessionID
         )
     }
@@ -117,15 +105,15 @@ extension AgentModeViewModel {
         sessionID: UUID,
         creatorSessionID: UUID,
         delegationScopeID: UUID
-    ) throws -> Bool {
-        let stamped = try runtimeHost.w25StageCreationDelegationPlacementIfUnplacedSync(
+    ) async throws -> Bool {
+        let host = runtimeHost
+        let isCurrentCreation = freshSessionCreationIsCurrent(creationHandle)
+        let stamped = try await host.w25StageCreationDelegationPlacementIfUnplacedSync(
             creationHandle: creationHandle,
             sessionID: sessionID,
             creatorSessionID: creatorSessionID,
             delegationScopeID: delegationScopeID,
-            requireAdmission: { [self] session, handle in
-                try requireSessionConfigurationAdmission(session, creationHandle: handle)
-            }
+            isCurrentCreation: isCurrentCreation
         )
         guard stamped else { return false }
         if var entry = ownerValidatedSessionIndex[sessionID] {
@@ -145,11 +133,11 @@ extension AgentModeViewModel {
         sessionID: UUID,
         creatorSessionID: UUID,
         delegationScopeID: UUID
-    ) throws -> DelegationPlacementCommit? {
-        guard let placement = delegationSpawnTargetPlacement(sessionID: sessionID),
+    ) async throws -> DelegationPlacementCommit? {
+        guard let placement = await delegationSpawnTargetPlacement(sessionID: sessionID),
               placement.admitsStamp(by: creatorSessionID)
         else { return nil }
-        return try commitDelegationPlacement(
+        return try await commitDelegationPlacement(
             sessionID: sessionID,
             organizationalParentID: creatorSessionID,
             delegationScopeID: delegationScopeID

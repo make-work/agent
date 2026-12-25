@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -8,7 +9,7 @@ import RepoPromptWorkspaceCore
 
 /// Admission for `agent_run` calls on an executable Agent route. A transport receipt proves the
 /// caller, not access to a named child; target provenance is checked separately.
-@MainActor
+@AgentSessionActor
 struct AgentRunHostAdmission {
     enum Caller {
         /// Runs started by an Agent chat are its children.
@@ -127,7 +128,7 @@ struct AgentRunHostAdmission {
     /// The chat's one owner, opening the saved chat when none has it open. Hold
     /// `beginPreparedOversightPreparation` for as long as the chat has to stay open.
     func loadedWriter(
-        _ sessionID: UUID, allowsParent: @MainActor (UUID?) -> Bool = { _ in true }
+        _ sessionID: UUID, allowsParent: @AgentSessionActor (UUID?) -> Bool = { _ in true }
     ) async throws -> AgentSessionRuntimeStore.Writer {
         let environment = try await providerEnvironment()
         let linksHost = await WindowStatesManager.shared.agentSessionLinksHost
@@ -182,11 +183,17 @@ struct AgentRunHostAdmission {
         let settings = try await providerEnvironment().settings
         let availability = await W25AppHostMainActorBridge.agentModeAvailabilityContext(settings: settings)
         try await requireCurrent()
-        return try AgentMCPSelectionResolver.resolve(
-            modelID: AgentMCPToolHelpers.normalizedString(arguments["model_id"]),
-            defaultTaskLabel: AgentRunMCPToolService.defaultTaskLabelForStart(resolvedTabID: resolvedTabID),
-            availability: availability, workspaceID: workspaceID
-        )
+        let modelID = AgentMCPToolHelpers.normalizedString(arguments["model_id"])
+        let defaultTaskLabel = AgentRunMCPToolService.defaultTaskLabelForStart(resolvedTabID: resolvedTabID)
+        let targetWorkspaceID = workspaceID
+        return try await MainActor.run {
+            try AgentMCPSelectionResolver.resolve(
+                modelID: modelID,
+                defaultTaskLabel: defaultTaskLabel,
+                availability: availability,
+                workspaceID: targetWorkspaceID
+            )
+        }
     }
 
     /// Capture from the admitted carrier before child publication or routing can suspend.
@@ -212,7 +219,7 @@ struct AgentRunHostAdmission {
     }
 
     func executeAgentRun(_ args: [String: Value]) async throws -> Value {
-        switch try makeHostToolService().resolveOperation(args) {
+        switch try await makeHostToolService().resolveOperation(args) {
         case .start:
             if case let .tab(tab, _) = origin, !tab.hasTab {
                 throw MCPError.invalidParams(MCPBoundTab.unboundRefusalMessage(tool: .agentRun, name: MCPWindowToolName.agentRun))

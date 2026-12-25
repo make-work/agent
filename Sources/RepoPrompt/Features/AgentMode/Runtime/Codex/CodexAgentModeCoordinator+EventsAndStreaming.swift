@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -13,7 +14,7 @@ import RepoPromptShared
     import Darwin
 #endif
 
-@MainActor
+@AgentSessionActor
 extension CodexAgentModeCoordinator {
     func ensureCodexToolTrackingForReadySessionIfNeeded(for session: AgentTabSession, runID: UUID) async {
         guard shouldManageCodexTooling else { return }

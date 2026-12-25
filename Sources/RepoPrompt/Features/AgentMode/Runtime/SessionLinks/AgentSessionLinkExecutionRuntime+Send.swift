@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 /// The existing attributed-send transaction and provider-switch acceptance, owned by the runtime.
-@MainActor
+@AgentSessionActor
 extension AgentSessionLinkExecutionRuntime {
     typealias PendingHandoffState = AgentPendingHandoffState
     typealias ProviderSwitchAdmissionEvidence = AgentProviderSwitchAdmissionEvidence
@@ -20,7 +21,7 @@ extension AgentSessionLinkExecutionRuntime {
         inputAlreadyIncludesSupplement: Bool = false,
         supplementalInput: String? = nil,
         autoWakeID: UUID? = nil,
-        isCurrent: @MainActor () -> Bool = { !Task.isCancelled }
+        isCurrent: @AgentSessionActor () -> Bool = { !Task.isCancelled }
     ) async -> Result<ProviderSwitchSendPreparation?, AgentSessionLinkSendFailure> {
         guard let owner = scope, !owner.hasReleasedWriterClaims else { return .failure(.targetStopped) }
         defer { withExtendedLifetime(owner) {} }
@@ -740,11 +741,11 @@ extension AgentSessionLinkExecutionRuntime {
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
         linkReference: DomainAgentSessionLinkReference? = nil,
         directStartOptions: AgentDirectRunStartOptions? = nil,
-        revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
-        prePersistIsCurrent: (@MainActor () -> Bool)? = nil,
-        noteAppended: (@MainActor (UUID) -> Void)? = nil,
-        startupIsCurrent: @escaping @MainActor () -> Bool = { true },
-        dispatchIsCurrent: @MainActor () -> Bool
+        revalidateBeforeDispatch: (@AgentSessionActor () async throws -> Void)? = nil,
+        prePersistIsCurrent: (@AgentSessionActor () -> Bool)? = nil,
+        noteAppended: (@AgentSessionActor (UUID) -> Void)? = nil,
+        startupIsCurrent: @escaping @AgentSessionActor () -> Bool = { true },
+        dispatchIsCurrent: @AgentSessionActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
         guard let owner = scope, !owner.hasReleasedWriterClaims, !owner.isRetiring else {
             releaseComposerSubmitClaim(claim)
@@ -911,11 +912,11 @@ extension AgentSessionLinkExecutionRuntime {
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
         managedStart: LinkStartedAttempt? = nil,
         directStartOptions: AgentDirectRunStartOptions? = nil,
-        revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
+        revalidateBeforeDispatch: (@AgentSessionActor () async throws -> Void)? = nil,
         externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
         acpInitialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]? = nil,
-        startupIsCurrent: @escaping @MainActor () -> Bool = { true },
-        dispatchIsCurrent: @MainActor () -> Bool
+        startupIsCurrent: @escaping @AgentSessionActor () -> Bool = { true },
+        dispatchIsCurrent: @AgentSessionActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
         let persistedOnly = AgentSessionLinkSendDelivery(
             targetItemID: savedItemID,

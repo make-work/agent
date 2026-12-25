@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -110,7 +111,7 @@ enum AgentSessionAdministrationOutcome {
 
 /// Implements one or more administration operations. Lanes B and C register these; the core owns
 /// authorization, so a handler only ever sees an already-authorized batch.
-@MainActor
+@AgentSessionActor
 protocol AgentSessionAdministrationOperationHandler: AnyObject {
     var operations: Set<DomainAgentSessionTargetOperation> { get }
     /// Rows for a batch confirmation card. The default lists each target by ID.
@@ -141,7 +142,7 @@ extension AgentSessionAdministrationOperationHandler {
 }
 
 /// The one shared service behind every administration surface (design §3.4).
-@MainActor
+@AgentSessionActor
 protocol AgentSessionAdministrationService: AnyObject {
     /// The single authority check: scope liveness, membership, capability, guardrails, card.
     func authorize(_ request: AgentSessionAdministrationRequest) -> AgentSessionAdministrationAuthorization
@@ -150,7 +151,7 @@ protocol AgentSessionAdministrationService: AnyObject {
     func register(_ handler: any AgentSessionAdministrationOperationHandler)
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionAdministrationCore: AgentSessionAdministrationService {
     private let scopes: DelegationScopeRuntime
     private let projector: any DelegationMembershipProjector

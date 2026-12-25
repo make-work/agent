@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Owns provider consumption, retention and canonical-path repair independently of presentation.
 /// File admission/deletion remains with AgentSessionDataService; this owner joins those operations
 /// and fences their in-memory publication to the exact incarnation that requested them.
-@MainActor
+@AgentSessionActor
 final class AgentSessionAttachmentRuntime {
     static let activeSendRefusalMessage = "Files are still attached to your draft. Send them after this turn finishes."
 
@@ -67,8 +68,8 @@ final class AgentSessionAttachmentRuntime {
     }
 
     struct Configuration {
-        typealias LocationProvider = @MainActor (AgentTabSession) -> AgentSessionAttachmentLocation?
-        typealias LocationValidator = @MainActor (AgentSessionAttachmentLocation, AgentTabSession) async -> Bool
+        typealias LocationProvider = @AgentSessionActor (AgentTabSession) -> AgentSessionAttachmentLocation?
+        typealias LocationValidator = @AgentSessionActor (AgentSessionAttachmentLocation, AgentTabSession) async -> Bool
 
         let location: LocationProvider
         let locationIsCurrent: LocationValidator
@@ -388,7 +389,7 @@ final class AgentSessionAttachmentRuntime {
     /// Once the tab is closed or rebound, leave them alone: a saved row still points at them.
     func steerFilesConsumer(
         _ files: [AgentFileAttachment], session: AgentTabSession, ownership: AgentRunOwnership
-    ) -> @MainActor () -> Void {
+    ) -> @AgentSessionActor () -> Void {
         guard !files.isEmpty else { return {} }
         let placement = session.attachmentRetentionPlacement ?? makeRetentionPlacement(for: session)
         let binding = session.currentRestorationBindingToken
@@ -445,7 +446,7 @@ final class AgentSessionAttachmentRuntime {
     /// Until delivery is known, neither restore its files nor schedule their removal.
     private var unsettledSteerReservations: Set<UUID> = []
 
-    func protectSteerReservation(_ id: UUID?) -> @MainActor () -> Void {
+    func protectSteerReservation(_ id: UUID?) -> @AgentSessionActor () -> Void {
         guard let id, unsettledSteerReservations.insert(id).inserted else { return {} }
         return { [weak self] in self?.unsettledSteerReservations.remove(id) }
     }

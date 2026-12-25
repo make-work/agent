@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 // Value model for one managed cross-session `steer`: the provider route it was classified onto
@@ -33,7 +34,7 @@ package enum AgentSessionLinkManagedSteerOutcome: Equatable {
 /// Later resolutions are ignored, so a route that resolves on both a fast path and a teardown path
 /// reports whichever happened first. `awaitOutcome` is bounded: a route that never resolves reports
 /// `unconfirmed` rather than parking the observer's tool call forever.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionLinkManagedSteerSink {
     package private(set) var outcome: AgentSessionLinkManagedSteerOutcome?
     /// The attributed row the submission appended, recorded synchronously at append time.

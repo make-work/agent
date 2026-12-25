@@ -1,16 +1,17 @@
 import Foundation
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 final class ACPIntegratedAgentModeRunner {
-    typealias SessionCallback<Input, Output> = @MainActor (Input) -> Output
-    typealias AsyncSessionCallback<Input, Output> = @MainActor (Input) async -> Output
-    typealias SessionAction = @MainActor () -> Void
+    typealias SessionCallback<Input, Output> = @AgentSessionActor (Input) -> Output
+    typealias AsyncSessionCallback<Input, Output> = @AgentSessionActor (Input) async -> Output
+    typealias SessionAction = @AgentSessionActor () -> Void
     typealias ModelSnapshotResolver = @Sendable (ACPProviderID) -> ACPDiscoveredSessionModels?
 
     let antigravityPermission: SessionCallback<AgentProviderPermissionProfile, AgentProviderRuntimePermissionBinding>
@@ -39,7 +40,7 @@ final class ACPIntegratedAgentModeRunner {
     let toolTrackingState = ToolTrackingState()
     /// Host-owned callbacks for ACP attempt steering readiness and exact terminal cut.
     var onACPSteeringAttemptReady: SessionCallback<AgentTabSession, Void>?
-    var onACPSteeringTerminalCut: (@MainActor (AgentTabSession, AgentRunOwnership, ACPAgentSessionController?, AgentSessionRunState) -> Void)?
+    var onACPSteeringTerminalCut: (@AgentSessionActor (AgentTabSession, AgentRunOwnership, ACPAgentSessionController?, AgentSessionRunState) -> Void)?
 
     func log(_ message: String, runID: UUID) {
         guard debugLoggingEnabled else { return }
@@ -507,7 +508,7 @@ final class ACPIntegratedAgentModeRunner {
         localComposerCandidate: UUID?,
         initialDelivery: AgentACPSteeringAttemptLedger.InitialDelivery?,
         allowsDispatch: (() -> Bool)? = nil,
-        operation: @escaping @MainActor (ACPIntegratedAgentModeRunner, AgentTabSession) async -> Void
+        operation: @escaping @AgentSessionActor (ACPIntegratedAgentModeRunner, AgentTabSession) async -> Void
     ) -> Task<Void, Never> {
         initialDelivery?.install()
         return Task { [weak self, weak session] in
@@ -759,8 +760,8 @@ final class ACPIntegratedAgentModeRunner {
         batchID: UUID = UUID(),
         ledger: AgentACPSteeringAttemptLedger? = nil,
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
-        inputResourcesAreCurrent validateCurrentInput: @escaping @MainActor () -> Bool = { true },
-        validateInputResources: (@MainActor () async -> Bool)? = nil,
+        inputResourcesAreCurrent validateCurrentInput: @escaping @AgentSessionActor () -> Bool = { true },
+        validateInputResources: (@AgentSessionActor () async -> Bool)? = nil,
         onContentRefusal: SessionCallback<String?, Void> = { _ in }
     ) async -> Bool {
         func inputResourcesAreCurrent() -> Bool {
@@ -1273,7 +1274,7 @@ final class ACPIntegratedAgentModeRunner {
                 await lease.providerInitializationStarted(provider: providerName)
                 guard await admitFresh(.bootstrapStarting) else { return .superseded }
                 log("bootstrap begin", runID: runID)
-                let permitsLaunch: (@MainActor @Sendable () -> Bool)? = if runRequest.agentKind == .antigravity {
+                let permitsLaunch: (@AgentSessionActor @Sendable () -> Bool)? = if runRequest.agentKind == .antigravity {
                     { [self, session] in
                         session.acpController === controller &&
                             antigravityPermission(session.permissionProfile).autoApproveAllACPToolPermissions == runRequest.autoApproveAllToolPermissions

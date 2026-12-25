@@ -75,7 +75,7 @@ extension AgentModeViewModel {
             ?? activeTranscriptPresentation.tabID
             ?? currentTabID
         guard let resolvedTabID else { return nil }
-        return runtimeHost.w25_rawToolResultPayloadForRendering(
+        return runtimeHost.w25_cachedRawToolResultPayload(
             tabID: resolvedTabID,
             itemID: itemID
         )
@@ -97,10 +97,8 @@ extension AgentModeViewModel {
     }
 
     var activeTranscriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot {
-        runtimeHost.w25_activeTranscriptAnalyticsSnapshot(
-            tabID: currentTabID,
-            fallbackAgent: selectedAgent
-        )
+        currentTabID.flatMap { runtimeHost.w25_cachedTabSnapshot(for: $0)?.transcriptAnalyticsSnapshot }
+            ?? .init(selectedAgent: selectedAgent)
     }
 
     func modelOptions(
@@ -131,10 +129,9 @@ extension AgentModeViewModel {
               let expectedTabID,
               currentTabID == expectedTabID,
               !isMCPControlled(tabID: expectedTabID),
-              runtimeHost.w25_canMutateCursorComposerModel(
-                  tabID: expectedTabID,
-                  expectedSessionObjectID: ObjectIdentifier(expectedSession)
-              )
+              let snapshot = runtimeHost.w25_cachedTabSnapshot(for: expectedTabID),
+              snapshot.sessionObjectID == ObjectIdentifier(expectedSession),
+              snapshot.canMutateCursorComposerModel
         else { return false }
         return canSelectAgentInCurrentChat(.cursor)
     }
@@ -173,39 +170,51 @@ extension AgentModeViewModel {
             resolvedWorkspacePath = (try? effectiveWorkspacePath(for: session)) ?? workspacePathProvider()
         }
 
-        guard runtimeHost.w25_selectACPModelParameter(
-            target,
-            tabID: tabID,
-            selectedAgent: selectedAgent,
-            selectedModelRaw: selectedModelRaw,
-            isMCPControlled: isMCPControlled(tabID: tabID),
-            workspacePath: resolvedWorkspacePath,
-            openCodeParameters: openCodeParameters
-        ) else { return }
-        syncComposerUIState()
-        syncRunInteractionUIState()
+        let host = runtimeHost
+        let agent = selectedAgent
+        let modelRaw = selectedModelRaw
+        let controlled = isMCPControlled(tabID: tabID)
+        Task { @MainActor [weak self] in
+            let applied = await host.w25_selectACPModelParameter(
+                target,
+                tabID: tabID,
+                selectedAgent: agent,
+                selectedModelRaw: modelRaw,
+                isMCPControlled: controlled,
+                workspacePath: resolvedWorkspacePath,
+                openCodeParameters: openCodeParameters
+            )
+            guard let self, runtimeHost === host, applied else { return }
+            syncComposerUIState()
+            syncRunInteractionUIState()
+        }
     }
 
     func clearCursorModelParameter(_ identity: ACPModelParameterIdentity) {
-        guard let tabID = currentTabID,
-              let result = runtimeHost.w25_clearCursorModelParameter(
-                  identity,
-                  tabID: tabID,
-                  selectedAgent: selectedAgent,
-                  selectedModelRaw: selectedModelRaw,
-                  isMCPControlled: isMCPControlled(tabID: tabID)
-              )
-        else { return }
-        if let clearedModel = result.clearedModel {
-            // Removing an override is not a new model selection. Preserve the same base model
-            // even if connectivity changed while this menu was open.
-            isRestoringState = true
-            selectedModelRaw = clearedModel
-            isRestoringState = false
-            persistLastUsedModelIfNeeded(agent: .cursor, modelRaw: clearedModel)
+        guard let tabID = currentTabID else { return }
+        let host = runtimeHost
+        let agent = selectedAgent
+        let modelRaw = selectedModelRaw
+        let controlled = isMCPControlled(tabID: tabID)
+        Task { @MainActor [weak self] in
+            guard let result = await host.w25_clearCursorModelParameter(
+                identity,
+                tabID: tabID,
+                selectedAgent: agent,
+                selectedModelRaw: modelRaw,
+                isMCPControlled: controlled
+            ), let self, runtimeHost === host else { return }
+            if let clearedModel = result.clearedModel {
+                // Removing an override is not a new model selection. Preserve the same base model
+                // even if connectivity changed while this menu was open.
+                isRestoringState = true
+                selectedModelRaw = clearedModel
+                isRestoringState = false
+                persistLastUsedModelIfNeeded(agent: .cursor, modelRaw: clearedModel)
+            }
+            syncComposerUIState()
+            syncRunInteractionUIState()
         }
-        syncComposerUIState()
-        syncRunInteractionUIState()
     }
 
     /// Persist the last-used model for a given agent to UserDefaults.
@@ -245,7 +254,7 @@ extension AgentModeViewModel {
 
     /// Read the defaults used by a fresh window without borrowing a historical foreground tab.
     /// Catalog inputs may come from a donor, but this function never changes its selection.
-    static func freshComposerSelection(
+    nonisolated static func freshComposerSelection(
         defaults: UserDefaults = .standard,
         availability: AgentModelCatalog.AvailabilityContext = .current,
         codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil
@@ -319,8 +328,12 @@ extension AgentModeViewModel {
     }
 
     func setAgentRunActive(_ tabID: UUID, isActive: Bool) {
-        let startedAt = runtimeHost.w25_applyRunActivity(tabID: tabID, isActive: isActive)
-        publishAgentRunActivity(tabID: tabID, startedAt: startedAt, isActive: isActive)
+        let host = runtimeHost
+        Task { @MainActor [weak self] in
+            let startedAt = await host.w25_applyRunActivity(tabID: tabID, isActive: isActive)
+            guard let self, runtimeHost === host else { return }
+            publishAgentRunActivity(tabID: tabID, startedAt: startedAt, isActive: isActive)
+        }
     }
 
     private func publishAgentRunActivity(tabID: UUID, startedAt: Date?, isActive: Bool) {
@@ -347,25 +360,35 @@ extension AgentModeViewModel {
     /// Applies run-activity projection only to the exact supplied session.
     /// A recycled tab identifier must not let a predecessor update its successor.
     func setAgentRunActive(_ session: TabSession, isActive: Bool) {
-        let result = runtimeHost.w25_applyRunActivityForExactSession(session, isActive: isActive)
-        guard result.isCurrentSlot else { return }
-        publishAgentRunActivity(tabID: result.tabID, startedAt: result.startedAt, isActive: isActive)
+        let host = runtimeHost
+        Task { @MainActor [weak self] in
+            let result = await host.w25_applyRunActivityForExactSession(session, isActive: isActive)
+            guard let self, runtimeHost === host, result.isCurrentSlot else { return }
+            publishAgentRunActivity(tabID: result.tabID, startedAt: result.startedAt, isActive: isActive)
+        }
     }
 
     func synchronizeRunPresentationAttachments(previous: [UUID: TabSession]) {
+        w25_syncPresentationWindowState()
         let host = runtimeHost
         let previousObjectIDs = previous.mapValues(ObjectIdentifier.init)
-        host.w25_synchronizeRunPresentationAttachments(
-            previousSessionObjectIDs: previousObjectIDs,
-            attachments: &runPresentationAttachments,
-            canAttach: !hasPreparedForWindowClose && !hasDetachedClosingPresentation,
-            callbacks: makeRunPresentationCallbacks(host: host, workspaceOwner: sessionIndexOwner)
-        )
+        let canAttach = !hasPreparedForWindowClose && !hasDetachedClosingPresentation
+        let callbacks = makeRunPresentationCallbacks(host: host, workspaceOwner: sessionIndexOwner)
+        Task { @MainActor [weak self] in
+            let updated = await host.w25_synchronizeRunPresentationAttachments(
+                previousSessionObjectIDs: previousObjectIDs,
+                canAttach: canAttach,
+                callbacks: callbacks
+            )
+            guard let self, runtimeHost === host else { return }
+            runPresentationAttachments = updated
+        }
     }
 
     /// A managed lane or saved writer can be installed directly in the host between
     /// workspace adoptions. Only a local visit to its own carrier may pick it up.
     func attachSelectedHostWriterIfNeeded(_ session: TabSession) {
+        w25_syncPresentationWindowState()
         let host = runtimeHost
         guard isAgentModeActive,
               let tabID = currentTabID,
@@ -375,14 +398,20 @@ extension AgentModeViewModel {
               let carrier = workspaceManager?.uniqueSessionCarrier(tabID: tabID, workspaceID: workspaceID),
               carrier.stashedTabID == nil
         else { return }
-        host.w25_attachSelectedHostWriterIfNeeded(
-            tabID: tabID,
-            expectedSessionObjectID: ObjectIdentifier(session),
-            workspaceID: workspaceID,
-            carrierSessionID: carrier.tab.activeAgentSessionID,
-            attachments: &runPresentationAttachments,
-            callbacks: makeRunPresentationCallbacks(host: host, workspaceOwner: sessionIndexOwner)
-        )
+        let expectedSessionObjectID = ObjectIdentifier(session)
+        let carrierSessionID = carrier.tab.activeAgentSessionID
+        let callbacks = makeRunPresentationCallbacks(host: host, workspaceOwner: sessionIndexOwner)
+        Task { @MainActor [weak self] in
+            let updated = await host.w25_attachSelectedHostWriterIfNeeded(
+                tabID: tabID,
+                expectedSessionObjectID: expectedSessionObjectID,
+                workspaceID: workspaceID,
+                carrierSessionID: carrierSessionID,
+                callbacks: callbacks
+            )
+            guard let self, runtimeHost === host else { return }
+            runPresentationAttachments = updated
+        }
     }
 
     private func makeRunPresentationCallbacks(
@@ -402,13 +431,13 @@ extension AgentModeViewModel {
                 guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
                 requestUIRefresh(tabID: tabID, urgent: urgent, scope: scope)
             },
-            turnComplete: { [weak self] tabID, objectID in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
-                notifyAgentTurnComplete(for: session)
+            turnComplete: { [weak self] tabID, objectID, snapshot, preview in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                notifyAgentTurnComplete(for: snapshot, preview: preview)
             },
-            turnFailed: { [weak self] tabID, objectID, error in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
-                notifyAgentTurnFailed(for: session, errorText: error)
+            turnFailed: { [weak self] tabID, objectID, snapshot, error in
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                notifyAgentTurnFailed(for: snapshot, errorText: error)
             },
             assistantDelta: { [weak self] tabID, objectID, revision, generation in
                 guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
@@ -439,8 +468,8 @@ extension AgentModeViewModel {
                 finishWithdrawnComposerSubmission(session: session, attemptID: attemptID)
             },
             steerReady: { [weak self] tabID, objectID in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
-                sendReadyMessages(in: session, mayInterrupt: false)
+                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                sendReadyMessages(tabID: tabID, mayInterrupt: false)
             },
             binding: { [weak self] tabID, objectID in
                 guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
@@ -462,8 +491,9 @@ extension AgentModeViewModel {
                 guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
                 agentSessionLinkRepaintCurrentPillIfOwned(session)
             },
-            oversightProjection: { [weak self] tabID, objectID in
+            oversightProjection: { [weak self] tabID, objectID, monitorProps in
                 guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                w25_applyMonitorPillPropsFromHost(monitorProps)
                 agentSessionLinkProjectionDidChange()
             },
             oversightPolicy: { [weak self] tabID, objectID in
@@ -543,31 +573,34 @@ extension AgentModeViewModel {
                     publishDerivedTranscriptState(for: session)
                 }
             },
-            isWindowPresentationCurrent: { [weak self] expectedWorkspaceID in
-                guard let self, let workspaceOwner, workspaceOwner.workspaceID == expectedWorkspaceID else {
-                    return false
+            isWindowPresentationCurrent: { [windowState = w25_presentationWindowState] expectedWorkspaceID in
+                windowState.withLock { state in
+                    state.workspaceOwnerWorkspaceID == expectedWorkspaceID && state.workspaceOwnerIsCurrent
                 }
-                return sessionIndexStore.isOwnerCurrent(workspaceOwner)
             },
-            isPresenterHostCurrent: { [weak self, weak host] in
-                guard let self, let host else { return false }
-                return runtimeHost === host
+            isPresenterHostCurrent: { [windowState = w25_presentationWindowState, hostID = ObjectIdentifier(host)] in
+                windowState.withLock { $0.runtimeHostObjectID == hostID }
             },
-            hasPreparedForWindowClose: { [weak self] in
-                self?.hasPreparedForWindowClose ?? true
+            hasPreparedForWindowClose: { [windowState = w25_presentationWindowState] in
+                windowState.withLock { $0.hasPreparedForWindowClose }
             },
-            hasDetachedClosingPresentation: { [weak self] in
-                self?.hasDetachedClosingPresentation ?? true
+            hasDetachedClosingPresentation: { [windowState = w25_presentationWindowState] in
+                windowState.withLock { $0.hasDetachedClosingPresentation }
             },
-            isActivelyPresenting: { [weak self] tabID in
-                self?.currentTabID == tabID
+            isActivelyPresenting: { [windowState = w25_presentationWindowState] tabID in
+                windowState.withLock { $0.currentTabID == tabID }
             },
-            canPublishActiveTranscriptBindings: { [weak self] tabID, objectID in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return false }
-                return canBuildOrPublishActiveTranscriptBindings(for: session)
+            canPublishActiveTranscriptBindings: { [windowState = w25_presentationWindowState] tabID, _ in
+                windowState.withLock { state in
+                    guard !state.hasPreparedForWindowClose, !state.hasDetachedClosingPresentation else { return false }
+                    if state.currentTabID == tabID { return true }
+                    guard state.allowsHeadlessActiveTranscriptBindingPublication else { return false }
+                    return state.activeTranscriptPresentationTabID == nil
+                        || state.activeTranscriptPresentationTabID == tabID
+                }
             },
-            sessionDisplayName: { [weak self] tabID in
-                self?.codexThreadDisplayName(for: tabID)
+            sessionDisplayName: { [windowState = w25_presentationWindowState] tabID in
+                windowState.withLock { $0.tabDisplayNamesByID[tabID] }
             }
         )
     }
@@ -575,14 +608,17 @@ extension AgentModeViewModel {
     /// Window close and project switch both leave through here, while the window's own tools
     /// setting is still installed.
     func detachRunPresentation() {
-        runtimeHost.w25_detachRunPresentation(
-            toolsEnabled: mcpServer.map { !$0.windowToolsExplicitlyDisabled },
-            attachments: &runPresentationAttachments
-        )
+        w25_syncPresentationWindowState()
+        let host = runtimeHost
+        let toolsEnabled = mcpServer.map { !$0.windowToolsExplicitlyDisabled }
+        runPresentationAttachments.removeAll()
+        Task {
+            await host.w25_detachRunPresentation(toolsEnabled: toolsEnabled)
+        }
     }
 
     func publishActiveAgentRunStartedAt(for tabID: UUID, session: TabSession?) {
-        let nextStartedAt = session != nil ? runtimeHost.w25_activeAgentRunStartedAt(tabID: tabID) : nil
+        let nextStartedAt = session != nil ? runtimeHost.w25_cachedTabSnapshot(for: tabID)?.activeAgentRunStartedAt : nil
         publishActiveAgentRunStartedAt(for: tabID, startedAt: nextStartedAt)
     }
 
@@ -684,7 +720,9 @@ extension AgentModeViewModel {
 
     func handleAgentProviderAvailabilityChanged() {
         refreshAvailableAgents()
-        guard runtimeHost.w25_canNormalizeProviderAvailability(forTabID: currentTabID) else {
+        let tabID = currentTabID
+        let canNormalize = tabID.flatMap { runtimeHost.w25_cachedTabSnapshot(for: $0)?.canNormalizeProviderAvailability } ?? true
+        guard canNormalize else {
             return
         }
         let normalized = normalizedSelection(agentRaw: selectedAgent.rawValue, modelRaw: selectedModelRaw)
@@ -695,11 +733,14 @@ extension AgentModeViewModel {
         selectedAgent = normalized.agent
         selectedModelRaw = normalized.modelRaw
         isRestoringState = false
-        runtimeHost.w25_applyProviderAvailabilityNormalization(
-            tabID: currentTabID,
-            agent: normalized.agent,
-            modelRaw: normalized.modelRaw
-        )
+        let host = runtimeHost
+        Task {
+            await host.w25_applyProviderAvailabilityNormalization(
+                tabID: tabID,
+                agent: normalized.agent,
+                modelRaw: normalized.modelRaw
+            )
+        }
         updateDynamicModelPolling()
         syncAllActiveUIState()
     }

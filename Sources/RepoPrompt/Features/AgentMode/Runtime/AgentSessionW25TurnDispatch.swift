@@ -28,25 +28,25 @@ extension AgentSessionRuntimeHost {
         }
     }
 
-    struct W25PreparedTurnBridge {
+    struct W25PreparedTurnBridge: Sendable {
         let includeCleanupGuidance: Bool
         let staleMessage: String
-        let workspaceID: () -> UUID?
+        let workspaceID: @AgentSessionActor () -> UUID?
         let presenterIsCurrent: @Sendable () async -> Bool
         let liveWorkspaceID: @Sendable () async -> UUID?
         let publishWorkflowAsync: @Sendable (UUID, AgentWorkflowDefinition?) async -> Void
-        let interviewFirst: () -> Bool
-        let clearInterviewFirst: () -> Void
-        let publishWorkflow: (UUID, AgentWorkflowDefinition?) -> Void
-        let autoSelect: (UUID, String, [AgentTaggedFileAttachment]) -> Void
-        let makeTarget: (UUID, AgentTabSession) -> AgentComposerSubmitTarget?
-        let claim: (AgentComposerSubmitAttempt) -> AgentSessionComposerSubmitClaimResult
-        let recordResult: (W25TurnSubmissionResult, AgentSessionComposerSubmitClaim?) -> Void
-        let providerInput: () -> AgentSessionProviderInputRuntime
+        let interviewFirst: @AgentSessionActor () -> Bool
+        let clearInterviewFirst: @Sendable () -> Void
+        let publishWorkflow: @Sendable (UUID, AgentWorkflowDefinition?) -> Void
+        let autoSelect: @Sendable (UUID, String, [AgentTaggedFileAttachment]) -> Void
+        let makeTarget: @AgentSessionActor (UUID, AgentTabSession) -> AgentComposerSubmitTarget?
+        let claim: @AgentSessionActor (AgentComposerSubmitAttempt) -> AgentSessionComposerSubmitClaimResult
+        let recordResult: @Sendable (W25TurnSubmissionResult, AgentSessionComposerSubmitClaim?) -> Void
+        let providerInput: @AgentSessionActor () -> AgentSessionProviderInputRuntime
         let workspacePaths: @Sendable () async -> [String]
         let workspaceSource: @Sendable (UUID?, AgentTabSession?) async -> AgentSessionProviderInputRuntime.WorkspaceSource?
         let hasMCPServer: @Sendable () async -> Bool
-        let wakeControlledWaiters: (AgentTabSession, String?, AgentSessionRuntimeStore.Scope) -> Void
+        let wakeControlledWaiters: @AgentSessionActor (AgentTabSession, String?, AgentSessionRuntimeStore.Scope) -> Void
         let legacyEndpoint: @Sendable (UUID, UUID) async -> W25EndpointIdentity?
         let start: @Sendable (
             UUID, String, [AgentFileAttachment], [AgentTaggedFileAttachment], AgentTabSession.CodexFallbackSubmissionContext?,
@@ -57,9 +57,9 @@ extension AgentSessionRuntimeHost {
         let afterTaggedPreparation: (@Sendable (AgentTabSession) async -> Void)?
         let afterAttachmentRestartStop: (@Sendable () async -> Void)?
         let attachmentRestartFinished: (@Sendable () async -> Void)?
-        let initializeLegacyRunService: () -> Void
-        let codexLog: (String) -> Void
-        let steeringLog: (String) -> Void
+        let initializeLegacyRunService: @AgentSessionActor () -> Void
+        let codexLog: @Sendable (String) -> Void
+        let steeringLog: @Sendable (String) -> Void
     }
 
     func w25ActiveProviderSteeringRoute(for session: AgentTabSession, attachments: [AgentFileAttachment] = []) -> W25ActiveSteeringRoute? {
@@ -255,7 +255,7 @@ extension AgentSessionRuntimeHost {
             let capturedAgent = session.selectedAgent
             let capturedModel = session.selectedModelRaw
             let capturedStop = stopFence ?? AgentSessionComposerSubmitRuntime.captureStartFence(for: session, cancellation: claim.cancellation)
-            let task = Task<W25TurnSubmissionResult, Never> { @MainActor [self] in
+            let task = Task<W25TurnSubmissionResult, Never> { @AgentSessionActor [self] in
                 defer { if ownsClaim { _ = claim.scope.submissions.release(claim) } }
                 #if DEBUG
                     await bridge.beforeAdmission?(session)
@@ -263,7 +263,7 @@ extension AgentSessionRuntimeHost {
                 guard session.isCodexComputerUseArmed == computerUseArmedAtComposition else {
                     return .blocked(message: bridge.staleMessage)
                 }
-                @MainActor
+                @AgentSessionActor
                 func inputIsCurrent() -> Bool {
                     let workspaceIsCurrent = if let canonicalHost {
                         canonicalCommand?.isCurrent == true && canonicalHost.workspaceActivation?.isCurrent == true
@@ -743,13 +743,13 @@ extension AgentSessionRuntimeHost {
 
         if route == .restartClaudeForImages {
             let producerStopFence = stopFence ?? AgentSessionComposerSubmitRuntime.captureStartFence(for: session, cancellation: session.composerStartCancellation)
-            Task { @MainActor [weak self, weak session] in
+            Task { @AgentSessionActor [weak self, weak session] in
                 guard let self, let session else { return }
                 defer { AgentSessionComposerSubmitRuntime.retainLocalComposerOrigin(localComposerCandidate, for: session) }
                 #if DEBUG
                     defer { if let finished = bridge.attachmentRestartFinished { Task { await finished() } } }
                 #endif
-                @MainActor
+                @AgentSessionActor
                 func restoreIfStopped() {
                     recoverRejectedPreparedTurn(
                         draftText: restorationDraftText,
@@ -1048,7 +1048,7 @@ extension AgentSessionRuntimeHost {
         w25RequiredLinks.agentSessionLinkManagedSteerRoute(for: session)
     }
 
-    func w25ProviderInputRuntime(legacy: () -> AgentSessionProviderInputRuntime) -> AgentSessionProviderInputRuntime {
+    func w25ProviderInputRuntime(legacy: @AgentSessionActor () -> AgentSessionProviderInputRuntime) -> AgentSessionProviderInputRuntime {
         if let input = scope.installedProviderInput { return input }
         precondition(workspaceActivation == nil, "Compose canonical provider input before attaching presentation.")
         return legacy()

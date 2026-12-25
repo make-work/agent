@@ -1,17 +1,18 @@
 import Foundation
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 extension ACPIntegratedAgentModeRunner {
     // MARK: - Tool Tracking (per-tab, using shared AgentToolTrackingController)
 
-    @MainActor
+    @AgentSessionActor
     final class ToolTrackingState {
         fileprivate var controllerByTabID: [UUID: AgentToolTrackingController] = [:]
         fileprivate var ownerByTabID: [UUID: AgentRunOwnership] = [:]
@@ -27,7 +28,7 @@ extension ACPIntegratedAgentModeRunner {
 
     private typealias ToolObservationSource = ACPToolObservationSource
 
-    @MainActor private final class OracleToolAssociation {
+    @AgentSessionActor private final class OracleToolAssociation {
         var rowID: UUID?
         var groupID: OracleGroupID?
         var turnID: OracleTurnID?
@@ -39,7 +40,7 @@ extension ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         invocationID: UUID,
         toolName: String,
-        isOwnerCurrent: @escaping @MainActor @Sendable () -> Bool
+        isOwnerCurrent: @escaping @AgentSessionActor @Sendable () -> Bool
     ) -> OracleToolSettlementCallbacks? {
         guard let ownership = session.activeRunOwnership, let runID = session.runID,
               let sessionID = session.activeAgentSessionID else { return nil }
@@ -104,7 +105,7 @@ extension ACPIntegratedAgentModeRunner {
         toolTrackingState.ownerByTabID[session.tabID] = owner
         let controller = AgentToolTrackingController()
         toolTrackingState.controllerByTabID[session.tabID] = controller
-        let isTrackerCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak session, weak controller] in
+        let isTrackerCurrent: @AgentSessionActor @Sendable () -> Bool = { [weak self, weak session, weak controller] in
             guard let self, let session, let controller else { return false }
             return session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
                 && toolTrackingState.controllerByTabID[session.tabID] === controller

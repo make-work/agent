@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 extension AgentSessionHostDrainRuntime.EffectJoin {
@@ -22,7 +23,7 @@ extension AgentSessionHostDrainRuntime.Adapters {
     static func live(
         managedInput: AgentSessionHostDrainRuntime.EffectJoin?,
         selfCompact: AgentSessionHostDrainRuntime.EffectJoin?,
-        finishProvider: @escaping @MainActor (AgentTabSession) async throws -> Void
+        finishProvider: @escaping @AgentSessionActor (AgentTabSession) async throws -> Void
     ) -> Self {
         .init(managedInput: managedInput, selfCompact: selfCompact, finishProvider: finishProvider, probe: { session, current in
             let claude = session.claudeController

@@ -135,7 +135,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                 ) {
                     var chatConfiguration: RemoteChatConfiguration?
                     if includesChatConfiguration {
-                        let capabilities = context.agentMode.mcpSessionSelectionCapabilities(
+                        let capabilities = await context.agentMode.mcpSessionSelectionCapabilitiesAsync(
                             tabID: live.tabID, sessionID: sessionID,
                             discoveryAgents: context.agentMode.remoteDiscoveryAgents()
                         )
@@ -161,11 +161,11 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
             var chatConfiguration: RemoteChatConfiguration?
             if includesChatConfiguration {
                 let availability = live.modelAvailability
-                let discoveryAgents = AgentModeViewModel.remoteDiscoveryAgents(
+                let discoveryAgents = await AgentModeViewModel.remoteDiscoveryAgents(
                     availability: availability,
                     codexCoordinator: detached.host.codexCoordinator
                 )
-                let capabilities = AgentModeViewModel.remoteSessionSelectionCapabilities(
+                let capabilities = await AgentModeViewModel.remoteSessionSelectionCapabilities(
                     for: detached.session,
                     availability: availability,
                     discoveryAgents: discoveryAgents
@@ -363,7 +363,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                 else { continue }
 
                 if let attachment = found.attachment {
-                    let location = context.agentMode.attachmentLocation(for: found.session)
+                    let location = await context.agentMode.attachmentLocation(for: found.session)
                     let retainedRoot = location?.retainedRoot ?? context.workspaceManager
                         .workspace(withID: found.bindingWorkspaceID)
                         .flatMap { context.agentMode.sessionAttachmentsRootURL(for: $0) }

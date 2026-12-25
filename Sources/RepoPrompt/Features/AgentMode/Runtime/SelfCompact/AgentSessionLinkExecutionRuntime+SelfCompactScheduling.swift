@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -89,7 +90,7 @@ extension AgentSessionLinkExecutionRuntime {
         session: TabSession,
         revision: AgentRunTerminalCommitRevision,
         publication: AgentRunTerminalPublicationResult,
-        teardownSettled: @escaping @MainActor () -> Bool
+        teardownSettled: @escaping @AgentSessionActor () -> Bool
     ) {
         let overflowOrigin = admitClaudeOverflowCompaction(session: session, revision: revision, publication: publication)
         if session.selfCompactState.active?.phase == .scheduled {
@@ -294,8 +295,8 @@ extension AgentSessionLinkExecutionRuntime {
         requestID: UUID,
         session: TabSession,
         support: AgentSessionLinkCompactSupport,
-        stillAdmissible: @escaping @MainActor () -> Bool,
-        physicalStartIsSafe: @escaping @MainActor () -> Bool
+        stillAdmissible: @escaping @AgentSessionActor () -> Bool,
+        physicalStartIsSafe: @escaping @AgentSessionActor () -> Bool
     ) async -> Bool {
         guard let owner = session.selfCompactState.active?.owner,
               stillAdmissible(),
@@ -303,7 +304,7 @@ extension AgentSessionLinkExecutionRuntime {
               target.route == .existingAgentSession,
               target.expectedSourceAgentSessionID == owner.sessionID
         else { return false }
-        let ownerIsCurrent: @MainActor () -> Bool = { [weak self, weak session] in
+        let ownerIsCurrent: @AgentSessionActor () -> Bool = { [weak self, weak session] in
             guard let self, let session else { return false }
             return agentSelfCompactOwnerIsCurrent(owner, session: session)
         }
@@ -327,7 +328,7 @@ extension AgentSessionLinkExecutionRuntime {
         defer { releaseComposerSubmitClaim(claim) }
         guard let command = claim.command else { return false }
 
-        let ready: @MainActor () -> Bool = { [weak self] in
+        let ready: @AgentSessionActor () -> Bool = { [weak self] in
             guard let self, selfCompactClaimIsReady(claim, session: session, stillAdmissible: stillAdmissible),
                   command.identity.workspaceID == owner.workspaceID
             else { return false }
@@ -433,7 +434,7 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     private func selfCompactClaimIsReady(
-        _ claim: AgentComposerSubmitClaim, session: TabSession, stillAdmissible: @MainActor () -> Bool
+        _ claim: AgentComposerSubmitClaim, session: TabSession, stillAdmissible: @AgentSessionActor () -> Bool
     ) -> Bool {
         stillAdmissible() && composerSubmitClaimIsCurrent(claim)
             && !AgentSessionLinkExecutionRuntime.agentSessionLinkCompactHasQueuedProviderWork(session)
@@ -442,7 +443,7 @@ extension AgentSessionLinkExecutionRuntime {
     private func agentSelfCompactDispatchNote(
         requestID: UUID,
         session: TabSession,
-        stillAdmissible: @escaping @MainActor () -> Bool
+        stillAdmissible: @escaping @AgentSessionActor () -> Bool
     ) async -> Bool {
         guard stillAdmissible(), let owner = session.selfCompactState.active?.owner,
               let target = makeComposerSubmitTarget(tabID: owner.tabID, session: session),
@@ -455,7 +456,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard let claim = claimComposerSubmitAttempt(submit) else { return false }
         defer { releaseComposerSubmitClaim(claim) }
         guard let command = claim.command else { return false }
-        let ready: @MainActor () -> Bool = { [weak self] in
+        let ready: @AgentSessionActor () -> Bool = { [weak self] in
             guard let self, selfCompactClaimIsReady(claim, session: session, stillAdmissible: stillAdmissible),
                   agentSelfCompactOwnerIsCurrent(owner, session: session),
                   command.identity.workspaceID == owner.workspaceID

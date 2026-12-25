@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -13,9 +14,9 @@ import RepoPromptShared
     import Darwin
 #endif
 
-@MainActor
+@AgentSessionActor
 extension CodexAgentModeCoordinator {
-    typealias CodexControllerFactory = @MainActor (
+    typealias CodexControllerFactory = @AgentSessionActor (
         _ runID: UUID,
         _ tabID: UUID,
         _ windowID: Int,
@@ -27,7 +28,7 @@ extension CodexAgentModeCoordinator {
         _ contextWindowSelection: CodexContextWindowPreferences.Selection
     ) -> any CodexSessionControlling
 
-    typealias BeforeShutdownAction = @MainActor () async -> Void
+    typealias BeforeShutdownAction = @AgentSessionActor () async -> Void
 
     struct FeaturePreferences: Equatable, Sendable {
         let goalSupportEnabled: Bool
@@ -51,7 +52,7 @@ extension CodexAgentModeCoordinator {
         }
     }
 
-    typealias FeaturePreferencesProvider = @MainActor () -> FeaturePreferences
+    typealias FeaturePreferencesProvider = @AgentSessionActor () -> FeaturePreferences
 
     static func liveFeaturePreferences() -> FeaturePreferences {
         FeaturePreferences(
@@ -59,7 +60,7 @@ extension CodexAgentModeCoordinator {
             computerUseEnabled: CodexComputerUseWorkflow.isEnabled,
             reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled,
             memoriesEnabled: CodexMemories.isEnabled,
-            showBuiltInWorkflowCleanupGuidance: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance()
+            showBuiltInWorkflowCleanupGuidance: GlobalSettingsStore.sharedSessionSettings().showBuiltInWorkflowCleanupGuidance
         )
     }
 
@@ -686,13 +687,13 @@ extension CodexAgentModeCoordinator {
         handoverStartup: HandoverStartup? = nil
     ) async {
         guard session.operationAdmissionFailureMessage == nil else { return }
-        let managedSessionFence = CodexManagedSessionFence.shared
         let (sessionInstallationToken, initialInstallationAllowed) = await MainActor.run {
+            let managedSessionFence = CodexManagedSessionFence.shared
             let token = managedSessionFence.capturePublicationToken()
             return (token, managedSessionFence.allowsCodexSessionInstallation(token))
         }
         func allowsCodexInstallation() async -> Bool {
-            await MainActor.run { managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken) }
+            await MainActor.run { CodexManagedSessionFence.shared.allowsCodexSessionInstallation(sessionInstallationToken) }
         }
         guard session.selectedAgent == .codexExec,
               initialInstallationAllowed,
@@ -1415,7 +1416,7 @@ extension CodexAgentModeCoordinator {
                         expectedAgentPID: pid, registration: registration
                     )
                 }
-                let validateBeforeRoutingCleanup: @MainActor () async -> Bool = { [weak self, weak session] in
+                let validateBeforeRoutingCleanup: @AgentSessionActor () async -> Bool = { [weak self, weak session] in
                     guard let self, let session,
                           !Task.isCancelled,
                           session.runID == runID,

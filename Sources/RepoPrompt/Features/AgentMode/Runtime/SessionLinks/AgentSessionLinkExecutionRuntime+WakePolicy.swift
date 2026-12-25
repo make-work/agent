@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -144,7 +145,7 @@ extension AgentSessionLinkExecutionRuntime {
         origin: AgentSelfMCPCallOrigin,
         settings: GlobalSettingsStore,
         outbound: DomainAgentSessionLinkOutboundCommit?,
-        isRouteCurrent: @MainActor () -> Bool
+        isRouteCurrent: @AgentSessionActor () -> Bool
     ) async -> [String: Value]? {
         let disabledTools = await ToolAvailability.disabledTools()
         let endpoint = origin.endpoint

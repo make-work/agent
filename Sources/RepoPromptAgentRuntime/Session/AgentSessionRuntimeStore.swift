@@ -1,5 +1,6 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -8,11 +9,18 @@ import RepoPromptInstrumentation
 /// their actual host in that same census until full retirement acknowledgement, independently
 /// of presentation. Neither registration nor run lifecycle
 /// is duplicated here: those remain with the domain store and attempt/terminal owners.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionRuntimeStore {
-    package let deletionStatus: @MainActor (UUID) -> AgentSessionDeletionStatus
-    private let reconcileContextWindow: @MainActor (AgentTabSession) -> Void
-    private let configureScope: @MainActor (Scope) -> Void
+    private struct StoreCallbacks: Sendable {
+        let deletionStatus: @AgentSessionActor @Sendable (UUID) -> AgentSessionDeletionStatus
+        let reconcileContextWindow: @AgentSessionActor @Sendable (AgentTabSession) -> Void
+        let configureScope: @AgentSessionActor @Sendable (Scope) -> Void
+    }
+
+    private nonisolated let callbacks: StoreCallbacks
+    package nonisolated var deletionStatus: @AgentSessionActor (UUID) -> AgentSessionDeletionStatus { callbacks.deletionStatus }
+    private nonisolated var reconcileContextWindow: @AgentSessionActor (AgentTabSession) -> Void { callbacks.reconcileContextWindow }
+    private nonisolated var configureScope: @AgentSessionActor (Scope) -> Void { callbacks.configureScope }
     /// Read-only main-thread snapshot for UI rows, badges, and titles. Updated in coalesced
     /// batches; never consulted by writer resolution, settlement, or command admission.
     package nonisolated let directory: AgentSessionDirectory
@@ -69,15 +77,17 @@ package final class AgentSessionRuntimeStore {
     private nonisolated let unsettledExecutionLock = OSAllocatedUnfairLock(initialState: false)
     private nonisolated let backgroundProjectHostsLock = OSAllocatedUnfairLock(initialState: BackgroundProjectHostsState())
 
-    package init(
-        deletionStatus: @escaping @MainActor (UUID) -> AgentSessionDeletionStatus,
-        reconcileContextWindow: @escaping @MainActor (AgentTabSession) -> Void,
-        configureScope: @escaping @MainActor (Scope) -> Void = { _ in },
+    package nonisolated init(
+        deletionStatus: @escaping @AgentSessionActor @Sendable (UUID) -> AgentSessionDeletionStatus,
+        reconcileContextWindow: @escaping @AgentSessionActor @Sendable (AgentTabSession) -> Void,
+        configureScope: @escaping @AgentSessionActor @Sendable (Scope) -> Void = { _ in },
         directory: AgentSessionDirectory = AgentSessionDirectory()
     ) {
-        self.deletionStatus = deletionStatus
-        self.reconcileContextWindow = reconcileContextWindow
-        self.configureScope = configureScope
+        self.callbacks = StoreCallbacks(
+            deletionStatus: deletionStatus,
+            reconcileContextWindow: reconcileContextWindow,
+            configureScope: configureScope
+        )
         self.directory = directory
     }
 
@@ -137,7 +147,7 @@ package final class AgentSessionRuntimeStore {
 
     /// Admission is not authorization. Callers retain their existing consent, operation and
     /// cancellation fences and must revalidate this capability after every suspension.
-    @MainActor
+    @AgentSessionActor
     package struct Command {
         package let writer: Writer
         package let requirement: CommandRequirement
@@ -152,7 +162,7 @@ package final class AgentSessionRuntimeStore {
 
     /// Persistent tasks remember their admitted writer without retaining the scope through its
     /// session/task graph. This is not new admission and cannot adopt a replacement writer.
-    @MainActor
+    @AgentSessionActor
     package struct WriterReceipt {
         package enum Disposition {
             case current, ownedSuspended, claimLost
@@ -183,7 +193,7 @@ package final class AgentSessionRuntimeStore {
 
     /// Exact-object capability. Holding one keeps its scope alive across suspension; it does
     /// not grant consent, bypass restoration, or survive replacement/rebinding in the store.
-    @MainActor
+    @AgentSessionActor
     package struct Writer {
         package let scope: Scope
         package let session: AgentTabSession
@@ -244,7 +254,7 @@ package final class AgentSessionRuntimeStore {
     /// Provenance for binding preparation, including an unbound local draft. This is not a
     /// restored command or permission to save. Keeping it across an await cannot adopt a
     /// remove/re-add of the same object, even when its persistent binding is unchanged.
-    @MainActor
+    @AgentSessionActor
     package struct Membership {
         fileprivate let scope: Scope
         fileprivate let session: AgentTabSession
@@ -273,40 +283,39 @@ package final class AgentSessionRuntimeStore {
 
     /// Narrow app-owned capability hooks consumed by runtime store, settlement, persistence,
     /// save, and observation without pulling app sub-runtimes into `RepoPromptAgentRuntime`.
-    @MainActor
     package struct ScopeAppHooks {
-        package var retainedCarrierSessionID: @MainActor () -> UUID? = { nil }
-        package var applyPermissionProfileChange: @MainActor (AgentTabSession) -> Void = { _ in }
-        package var installSessionStateObservation: @MainActor (AgentTabSession) -> Void = { _ in }
-        package var adoptReadyApprovalPayload: @MainActor (AgentTabSession) -> Void = { _ in }
-        package var providerSwitchBlocksSave: @MainActor (AgentTabSession) -> Bool = { _ in false }
-        package var protectQueuedFiles: @MainActor (AgentTabSession, UUID) -> ((Bool) -> Void)? = { _, _ in nil }
-        package var pendingAttachmentSweepProtection: @MainActor () -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>) = { ([], []) }
-        package var hasPendingAttachmentRetention: @MainActor () -> Bool = { false }
-        package var hasPendingAttachmentRetentionForSession: @MainActor (AgentTabSession) -> Bool = { _ in false }
-        package var hasPendingWorktreeTransitions: @MainActor () -> Bool = { false }
-        package var hasPendingInteractionEffects: @MainActor () -> Bool = { false }
-        package var hasPendingInteractionEffectsForSession: @MainActor (AgentTabSession) -> Bool = { _ in false }
-        package var hasPendingLinkSendOrStopEffects: @MainActor () -> Bool = { false }
-        package var hasPendingLinkSelfCompactEffects: @MainActor () -> Bool = { false }
-        package var hasPendingLinkEffectsForSession: @MainActor (ObjectIdentifier) -> Bool = { _ in false }
-        package var hasInstalledLinkOrExecutionOwner: @MainActor () -> Bool = { false }
-        package var providerSwitchTerminalIsSettled: @MainActor (AgentTabSession) -> Bool = { _ in false }
-        package var hasBlockingContextBuilderRun: @MainActor (ObjectIdentifier) -> Bool = { _ in false }
-        package var shouldCheckDetachedFinalSaveFailureOnSettlement: @MainActor () -> Bool = { false }
-        package var onObservedMCPStateChange: @MainActor (AgentTabSession) -> Void = { _ in }
-        package var onSignalMCPInstructionDelivered: @MainActor (AgentTabSession) async -> Void = { _ in }
-        package var drainAttachmentRetention: @MainActor () async -> Void = {}
-        package var drainAttachmentRetentionForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
-        package var drainInteractionEffects: @MainActor () async -> Void = {}
-        package var drainInteractionEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
-        package var drainLinkSendAndStopEffects: @MainActor () async -> Void = {}
-        package var drainLinkSendEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
-        package var drainLinkStopEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
-        package var drainWorktreeTransitions: @MainActor () async -> Void = {}
-        package var backgroundProjectHostInfo: @MainActor () -> BackgroundProjectHostInfo? = { nil }
+        package var retainedCarrierSessionID: @AgentSessionActor () -> UUID? = { nil }
+        package var applyPermissionProfileChange: @AgentSessionActor (AgentTabSession) -> Void = { _ in }
+        package var installSessionStateObservation: @AgentSessionActor (AgentTabSession) -> Void = { _ in }
+        package var adoptReadyApprovalPayload: @AgentSessionActor (AgentTabSession) -> Void = { _ in }
+        package var providerSwitchBlocksSave: @AgentSessionActor (AgentTabSession) -> Bool = { _ in false }
+        package var protectQueuedFiles: @AgentSessionActor (AgentTabSession, UUID) -> ((Bool) -> Void)? = { _, _ in nil }
+        package var pendingAttachmentSweepProtection: @AgentSessionActor () -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>) = { ([], []) }
+        package var hasPendingAttachmentRetention: @AgentSessionActor () -> Bool = { false }
+        package var hasPendingAttachmentRetentionForSession: @AgentSessionActor (AgentTabSession) -> Bool = { _ in false }
+        package var hasPendingWorktreeTransitions: @AgentSessionActor () -> Bool = { false }
+        package var hasPendingInteractionEffects: @AgentSessionActor () -> Bool = { false }
+        package var hasPendingInteractionEffectsForSession: @AgentSessionActor (AgentTabSession) -> Bool = { _ in false }
+        package var hasPendingLinkSendOrStopEffects: @AgentSessionActor () -> Bool = { false }
+        package var hasPendingLinkSelfCompactEffects: @AgentSessionActor () -> Bool = { false }
+        package var hasPendingLinkEffectsForSession: @AgentSessionActor (ObjectIdentifier) -> Bool = { _ in false }
+        package var hasInstalledLinkOrExecutionOwner: @AgentSessionActor () -> Bool = { false }
+        package var providerSwitchTerminalIsSettled: @AgentSessionActor (AgentTabSession) -> Bool = { _ in false }
+        package var hasBlockingContextBuilderRun: @AgentSessionActor (ObjectIdentifier) -> Bool = { _ in false }
+        package var shouldCheckDetachedFinalSaveFailureOnSettlement: @AgentSessionActor () -> Bool = { false }
+        package var onObservedMCPStateChange: @AgentSessionActor (AgentTabSession) -> Void = { _ in }
+        package var onSignalMCPInstructionDelivered: @AgentSessionActor (AgentTabSession) async -> Void = { _ in }
+        package var drainAttachmentRetention: @AgentSessionActor () async -> Void = {}
+        package var drainAttachmentRetentionForSession: @AgentSessionActor (AgentTabSession) async -> Void = { _ in }
+        package var drainInteractionEffects: @AgentSessionActor () async -> Void = {}
+        package var drainInteractionEffectsForSession: @AgentSessionActor (AgentTabSession) async -> Void = { _ in }
+        package var drainLinkSendAndStopEffects: @AgentSessionActor () async -> Void = {}
+        package var drainLinkSendEffectsForSession: @AgentSessionActor (AgentTabSession) async -> Void = { _ in }
+        package var drainLinkStopEffectsForSession: @AgentSessionActor (AgentTabSession) async -> Void = { _ in }
+        package var drainWorktreeTransitions: @AgentSessionActor () async -> Void = {}
+        package var backgroundProjectHostInfo: @AgentSessionActor () -> BackgroundProjectHostInfo? = { nil }
 
-        package init() {}
+        package nonisolated init() {}
     }
 
     private struct WeakScope {
@@ -325,9 +334,9 @@ package final class AgentSessionRuntimeStore {
 
     /// Only outstanding startup projections, keyed like writer invalidation. Withdraw synchronously,
     /// before the coalesced presentation signal, including when another scope claims this ID.
-    private var startupWithdrawals: [UUID: @MainActor () -> Void] = [:]
+    private var startupWithdrawals: [UUID: @AgentSessionActor () -> Void] = [:]
 
-    package func observeStartupWriter(sessionID: UUID, withdraw: @escaping @MainActor () -> Void) {
+    package func observeStartupWriter(sessionID: UUID, withdraw: @escaping @AgentSessionActor () -> Void) {
         withdrawStartupCatalog(sessionID: sessionID)
         startupWithdrawals[sessionID] = withdraw
     }
@@ -614,7 +623,7 @@ package final class AgentSessionRuntimeStore {
         LaneArchiveAdmission(store: self, targets: targets)
     }
 
-    @MainActor
+    @AgentSessionActor
     package final class LaneArchiveAdmission {
         private let store: AgentSessionRuntimeStore
         private let targets: Set<AgentSessionLaneArchiveTarget>
@@ -646,6 +655,17 @@ package final class AgentSessionRuntimeStore {
         }
     }
 
+    package nonisolated func makeDeferredScope() -> Scope {
+        Scope(store: self)
+    }
+
+    package func attachDeferredScope(_ scope: Scope) {
+        guard scopes[scope.id]?.value !== scope else { return }
+        scopes = scopes.filter { $0.value.value != nil }
+        scopes[scope.id] = WeakScope(value: scope)
+        configureScope(scope)
+    }
+
     package func makeScope() -> Scope {
         scopes = scopes.filter { $0.value.value != nil }
         let scope = Scope(store: self)
@@ -661,8 +681,8 @@ package final class AgentSessionRuntimeStore {
     }
 
     #if DEBUG
-        package var test_onWriterResolution: (@MainActor () -> Void)?
-        package var test_onWriterScopeVisit: (@MainActor () -> Void)?
+        package var test_onWriterResolution: (@AgentSessionActor () -> Void)?
+        package var test_onWriterScopeVisit: (@AgentSessionActor () -> Void)?
     #endif
 
     package func resolveWriter(sessionID: UUID, expectedWorkspaceID: UUID? = nil) -> WriterResolution {
@@ -970,9 +990,9 @@ package final class AgentSessionRuntimeStore {
 
     /// A lifetime scope, not a window. Only this scope stores its live objects and reverse
     /// binding index. Presentation publishes around replacement, not from this authority.
-    @MainActor
+    @AgentSessionActor
     package final class Scope {
-        package let id = UUID()
+        package nonisolated let id = UUID()
         package let store: AgentSessionRuntimeStore
 
         /// Composition lookup only. Writer resolution/admission remains with this store; a saved
@@ -1237,7 +1257,7 @@ package final class AgentSessionRuntimeStore {
         private var directoryTitlesByTabID: [UUID: String] = [:]
         fileprivate var incarnations = AgentSessionIncarnationIndex()
 
-        fileprivate init(store: AgentSessionRuntimeStore) {
+        fileprivate nonisolated init(store: AgentSessionRuntimeStore) {
             self.store = store
         }
 

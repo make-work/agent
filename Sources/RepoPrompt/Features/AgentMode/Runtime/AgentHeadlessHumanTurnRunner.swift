@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -13,7 +14,7 @@ struct AgentRunCancelTarget: Equatable {
     var expectedPendingComposerAttemptID: UUID?
     var expectedPendingComposerSession: ObjectIdentifier?
 
-    @MainActor
+    @AgentSessionActor
     static func capture(
         tabID: UUID,
         session: AgentTabSession,
@@ -41,7 +42,7 @@ struct AgentSharedTurnTarget: Equatable {
     let model: String
     let state: AgentSessionRunState
 
-    @MainActor
+    @AgentSessionActor
     init(_ session: AgentTabSession) {
         cancellation = .capture(
             tabID: session.tabID, session: session,
@@ -53,7 +54,7 @@ struct AgentSharedTurnTarget: Equatable {
         state = session.runState
     }
 
-    @MainActor
+    @AgentSessionActor
     func permitsSubmission(to session: AgentTabSession) -> Bool {
         // The new claim may install its own pending start. Its identity is checked by submissions.
         fence.permitsStart(of: session) && fence == AgentRunStartStopFence(session: session)
@@ -69,7 +70,7 @@ struct AgentSharedTurnTarget: Equatable {
 /// Submits, steers, or cancels a human turn directly on a headless canonical
 /// `AgentSessionRuntimeHost` (such as an independent subagent host) without
 /// attaching a presenter window or creating a second session writer.
-@MainActor
+@AgentSessionActor
 enum AgentHeadlessHumanTurnRunner {
     enum SubmissionResult: Equatable {
         case submitted

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptShared
 import RepoPromptWorkspaceContext
@@ -79,10 +80,10 @@ extension AgentSkillDefinition.Source {
 
 /// One window's or chat's view of the skills for the folders and provider it last loaded.
 /// Catalogs that look up the same folders and provider share one `Entries` entry.
-@MainActor
+@AgentSessionActor
 final class AgentSkillCatalog {
     #if DEBUG
-        var test_beforePublish: (@MainActor () async -> Void)?
+        var test_beforePublish: (@AgentSessionActor () async -> Void)?
         var test_beforeSecondRoot: (@Sendable () async -> Void)?
         var test_scheduledRefreshTask: Task<Void, Never>? {
             refreshTask
@@ -135,8 +136,8 @@ final class AgentSkillCatalog {
 
     // MARK: - State
 
-    private static let promptTreeMaxDepth = 4
-    private static let promptTreeMaxChildrenPerDirectory = 12
+    private nonisolated static let promptTreeMaxDepth = 4
+    private nonisolated static let promptTreeMaxChildrenPerDirectory = 12
 
     private let entries: Entries
     /// Holding the entry keeps it alive for as long as this catalog needs it.
@@ -161,7 +162,7 @@ final class AgentSkillCatalog {
         let agentKind: AgentProviderKind
     }
 
-    @MainActor
+    @AgentSessionActor
     fileprivate final class Scan {
         let number: UInt64
         let task: Task<[AgentSkillDefinition], Never>
@@ -173,7 +174,7 @@ final class AgentSkillCatalog {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     fileprivate final class Entry {
         let key: EntryKey
         private(set) var orderedSkills: [AgentSkillDefinition] = []
@@ -224,7 +225,7 @@ final class AgentSkillCatalog {
     }
 
     /// The entries in use. References are weak, so an entry goes away with its last catalog.
-    @MainActor
+    @AgentSessionActor
     final class Entries {
         private struct WeakEntry {
             weak var entry: Entry?
@@ -271,7 +272,7 @@ final class AgentSkillCatalog {
             scheduledScan.task.cancel()
         }
         scheduledScan = nil
-        refreshTask = Task { @MainActor [weak self] in
+        refreshTask = Task { @AgentSessionActor [weak self] in
             guard let self, !Task.isCancelled else { return }
             await load(key, joiningRunningScan: current?.key != key, isScheduled: true) { !Task.isCancelled }
             if !Task.isCancelled {
@@ -281,7 +282,7 @@ final class AgentSkillCatalog {
     }
 
     /// Perform a full skill rescan. This catalog switches to the result only if `shouldPublish()` allows it.
-    func refresh(workspacePaths: [String], agentKind: AgentProviderKind, shouldPublish: @MainActor () -> Bool = { true }) async {
+    func refresh(workspacePaths: [String], agentKind: AgentProviderKind, shouldPublish: @AgentSessionActor () -> Bool = { true }) async {
         let key = Self.entryKey(workspacePaths: workspacePaths, agentKind: agentKind)
         await load(key, joiningRunningScan: false, shouldPublish: shouldPublish)
     }
@@ -306,7 +307,7 @@ final class AgentSkillCatalog {
     /// Loads skills unless this catalog already holds a current entry for them. A finished scan
     /// is not enough on a first lookup: global folders and projects without a window are not
     /// watched, so another holder's result may be outdated.
-    func refreshIfNeeded(workspacePaths: [String], agentKind: AgentProviderKind, shouldPublish: @MainActor () -> Bool = { true }) async {
+    func refreshIfNeeded(workspacePaths: [String], agentKind: AgentProviderKind, shouldPublish: @AgentSessionActor () -> Bool = { true }) async {
         let key = Self.entryKey(workspacePaths: workspacePaths, agentKind: agentKind)
         if let current, current.key == key, current.isCurrent {
             return
@@ -318,7 +319,7 @@ final class AgentSkillCatalog {
         _ key: EntryKey,
         joiningRunningScan: Bool,
         isScheduled: Bool = false,
-        shouldPublish: @MainActor () -> Bool
+        shouldPublish: @AgentSessionActor () -> Bool
     ) async {
         let entry = entries.entry(for: key)
         let scan = entry.scan(joiningRunning: joiningRunningScan) { startDiscovery(key) }

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
@@ -19,7 +20,7 @@ enum AgentSessionLanePolicy {
         let modelParameterSelections: [ACPModelParameterSelection]
     }
 
-    @MainActor
+    @AgentSessionActor
     static func matches(
         _ selection: AgentSessionLanePolicy.RoleSelection,
         session: AgentTabSession
@@ -57,21 +58,21 @@ enum AgentSessionLanePolicy {
         )
     }
 
-    @MainActor
+    @AgentSessionActor
     static func resolveRole(
         _ rawRole: String?,
         availability: AgentModelCatalog.AvailabilityContext,
         workspaceID: UUID,
         settingsStore: (any MCPAgentRoleDefaultsStoring)? = nil
-    ) throws -> RoleSelection {
+    ) async throws -> RoleSelection {
         let normalized = rawRole?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "pair"
         guard let role = AgentModelCatalog.TaskLabelKind(rawValue: normalized) else {
             throw RoleResolutionError.roleUnavailable
         }
         let effective: AgentModelCatalog.NormalizedAgentSelection
         let modelParameters: [ACPModelParameterSelection]
-        if Thread.isMainThread {
-            let resolved: (AgentModelCatalog.NormalizedAgentSelection, [ACPModelParameterSelection]) = try MainActor.assumeIsolated {
+        if let settingsStore {
+            let resolved: (AgentModelCatalog.NormalizedAgentSelection, [ACPModelParameterSelection]) = try await MainActor.run {
                 if let resolution = MCPAgentRoleDefaultsService.effectiveSelection(
                     for: role,
                     availability: availability,
@@ -81,13 +82,10 @@ enum AgentSessionLanePolicy {
                     guard !resolution.overrideUnavailable else { throw RoleResolutionError.roleUnavailable }
                     return (resolution.effective, resolution.modelParameters)
                 }
-                // A lane may use an executable explicit pin even when the role chain has no
-                // recommendation. Do not synthesize a recommendation row or substitute a pin.
-                let store = settingsStore ?? GlobalSettingsStore.shared
                 guard let storedSelection = MCPAgentRoleDefaultsService.executableStoredSelection(
                     for: role,
-                    overrides: store.mcpAgentRoleOverrides(workspaceID: workspaceID),
-                    roleModelParameters: store.mcpAgentRoleModelParameters(workspaceID: workspaceID),
+                    overrides: settingsStore.mcpAgentRoleOverrides(workspaceID: workspaceID),
+                    roleModelParameters: settingsStore.mcpAgentRoleModelParameters(workspaceID: workspaceID),
                     availability: availability
                 ) else { throw RoleResolutionError.roleUnavailable }
                 return (storedSelection.selection, storedSelection.modelParameters)

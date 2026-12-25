@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 // MARK: - Persistence copy & presentation
@@ -335,7 +336,7 @@ package struct AgentSessionDormantCoverage: Equatable {
 }
 
 /// Minimal host surface consumed by `AgentSessionOversightLaunchCoordinator`.
-@MainActor
+@AgentSessionActor
 package protocol AgentSessionOversightLaunchHost: AnyObject {
     func agentSessionLinkCandidates(includeLocation: Bool) -> [AgentSessionLinkEndpointCandidate]
     func agentSessionLinkCandidates(
@@ -361,7 +362,7 @@ package extension AgentSessionOversightLaunchHost {
 }
 
 package extension AgentSessionLinkDispatchContext {
-    @MainActor
+    @AgentSessionActor
     init(session: AgentTabSession, dispatchID: AgentSessionLinkPromptDispatchID) {
         if var attempt = session.oversight.pendingAutoWake,
            attempt.phase.ownsTransportBoundary,

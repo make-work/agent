@@ -261,21 +261,6 @@ extension AgentSessionRuntimeStore {
         return writer
     }
 
-    // W4-REMOVE: Used only by `AgentRunningSessionTranscript.convenience init(writer:)` shim.
-    static func w25InitialRunningSessionSnapshot(
-        _ writer: Writer,
-        requiresAuthority: Bool
-    ) -> (isLoading: Bool, snapshot: AgentRunningSessionTranscript.Snapshot?) {
-        let session = writer.session
-        if session.terminalCommitInProgress { return (true, nil) }
-        let readiness = session.qualifiedRestorationReadiness
-        guard session.hasLoadedPersistedState, !requiresAuthority || readiness.isAuthoritative else {
-            if case .failedBeforeConfiguration = readiness.creationState?.phase { return (false, nil) }
-            return (!readiness.isInterrupted && readiness.terminalFailure == nil, nil)
-        }
-        return (false, w25MakeRunningSessionSnapshot(writer))
-    }
-
     static func w25EvaluateRunningTranscript(
         identity: WriterIdentity,
         requiresAuthority: Bool,

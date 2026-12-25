@@ -211,7 +211,10 @@ final class LiveAgentNotificationActionDispatcher: AgentNotificationActionDispat
             return await model.runtimeHost.w25DispatchPresentedNotificationAction(
                 request,
                 preferences: preferences,
-                target: model
+                approvalStore: model.applyEditsApprovalStore,
+                submitInstruction: { [weak model] tabID, text in
+                    _ = await model?.submitUserTurn(text: text, tabID: tabID, remoteAttachments: [])
+                }
             )
         }
         guard let sessionID = route.sessionID,

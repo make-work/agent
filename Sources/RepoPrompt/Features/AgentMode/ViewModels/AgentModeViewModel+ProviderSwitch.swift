@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -11,10 +12,16 @@ extension AgentModeViewModel {
     func providerSwitchTransitionAdmission(
         _ session: TabSession, ownsComposerClaim: Bool = false, resolvingHandoff: PendingHandoffState? = nil
     ) -> ProviderSwitchAdmission {
-        _ = runService
-        return runtimeHost.w25_providerSwitchTransitionAdmission(
-            for: session, ownsComposerClaim: ownsComposerClaim, resolvingHandoff: resolvingHandoff
-        )
+        guard let tabID = w25_tabID(for: session),
+              let cache = runtimeHost.w25_cachedProviderSwitchTab(for: tabID),
+              cache.sessionObjectID == ObjectIdentifier(session)
+        else {
+            return .hard(AgentSessionLinkSendFailure.endpointInvalidated.message)
+        }
+        if let resolvingHandoff, cache.sessionSnapshot.originalHandoff == resolvingHandoff {
+            return cache.resolvingTransitionAdmission
+        }
+        return cache.defaultTransitionAdmission
     }
 
     func providerSwitchTransitionBlocker(
@@ -26,8 +33,8 @@ extension AgentModeViewModel {
         case .clear: return nil
         case let .hard(message): return message
         case let .forceable(cause):
-            let name = sessions.first(where: { $0.value === session }).flatMap {
-                runtimeHost.w25_providerSwitchSelectedAgentDisplayName(tabID: $0.key)
+            let name = w25_tabID(for: session).flatMap {
+                runtimeHost.w25_cachedProviderSwitchTab(for: $0)?.selectedAgentDisplayName
             } ?? selectedAgent.displayName
             return cause.message(provider: name)
         }
@@ -206,10 +213,11 @@ extension AgentModeViewModel {
         var failure: String?
         var generationItemID: UUID?
         var generationFinished = false
-        @MainActor
+        @AgentSessionActor
         func matches(_ session: TabSession) -> Bool {
-            session.tabID == tabID && ObjectIdentifier(session) == sessionObjectID
-                && session.currentRestorationBindingToken == binding
+            let token = session.currentRestorationBindingToken
+            return session.tabID == tabID && ObjectIdentifier(session) == sessionObjectID
+                && token == binding
         }
 
         var isReview: Bool {
@@ -249,56 +257,80 @@ extension AgentModeViewModel {
         let sessionObjectID: ObjectIdentifier
         let binding: AgentSessionRestorationBindingToken?
 
-        @MainActor
+        @AgentSessionActor
         func matches(_ session: TabSession) -> Bool {
-            session.tabID == tabID && ObjectIdentifier(session) == sessionObjectID
-                && session.currentRestorationBindingToken == binding
+            let token = session.currentRestorationBindingToken
+            return session.tabID == tabID && ObjectIdentifier(session) == sessionObjectID
+                && token == binding
         }
     }
 
     func providerSwitchBannerProjection(forTabID tabID: UUID?) -> AgentSessionHandoffRuntime.ProviderSwitchBannerProjection? {
-        guard let tabID else { return nil }
-        let presentedPreview = providerSwitchPreview.map {
-            AgentSessionHandoffRuntime.SessionIdentitySnapshot(
-                tabID: $0.tabID, sessionObjectID: $0.sessionObjectID, binding: $0.binding
-            )
+        guard let tabID,
+              let cache = runtimeHost.w25_cachedProviderSwitchTab(for: tabID)
+        else { return nil }
+        let isCompletingInBackground = providerSwitchMutation.map { mutation in
+            mutation.tabID == tabID
+                && mutation.sessionObjectID == cache.sessionObjectID
+                && mutation.binding == cache.binding
+                && mutation.previewID != providerSwitchPreview?.id
+        } ?? false
+        let showBackgroundFailureOutcome = providerSwitchBackgroundOutcome.map { outcome in
+            outcome.tabID == tabID
+                && outcome.sessionObjectID == cache.sessionObjectID
+                && outcome.binding == cache.binding
+        } ?? false
+        let isPreviewPresented = providerSwitchPreview.map { preview in
+            preview.tabID == tabID
+                && preview.sessionObjectID == cache.sessionObjectID
+                && preview.binding == cache.binding
+        } ?? false
+        let canDiscard: Bool = if cache.hasPendingDelivery, let session = sessions[tabID] {
+            providerSwitchDiscardBlocker(session) == nil
+        } else {
+            false
         }
-        let backgroundOutcome = providerSwitchBackgroundOutcome.map {
-            AgentSessionHandoffRuntime.SessionIdentitySnapshot(
-                tabID: $0.tabID, sessionObjectID: $0.sessionObjectID, binding: $0.binding
-            )
-        }
-        return runtimeHost.w25_providerSwitchBannerProjection(
-            forTabID: tabID,
-            presentedPreviewID: providerSwitchPreview?.id,
-            presentedPreview: presentedPreview,
-            backgroundOutcome: backgroundOutcome,
-            canDiscard: { [weak self] session in
-                self?.providerSwitchDiscardBlocker(session) == nil
-            }
+        return AgentSessionHandoffRuntime.ProviderSwitchBannerProjection(
+            tabID: tabID,
+            binding: cache.binding,
+            isCompletingInBackground: isCompletingInBackground,
+            showBackgroundFailureOutcome: showBackgroundFailureOutcome,
+            hasPendingDelivery: cache.hasPendingDelivery,
+            isUnconfirmed: cache.isUnconfirmed,
+            selectedAgentDisplayName: cache.selectedAgentDisplayName,
+            canDiscard: canDiscard,
+            hasMutationInFlight: providerSwitchMutation != nil,
+            isPreviewPresented: isPreviewPresented,
+            claudeOverflow: cache.claudeOverflow
         )
     }
 
     func isProviderSwitchPreviewPresented(forTabID tabID: UUID?) -> Bool {
-        guard let tabID, let preview = providerSwitchPreview, preview.tabID == tabID else { return false }
-        return runtimeHost.w25_matchesSessionIdentity(
-            tabID: tabID,
-            sessionObjectID: preview.sessionObjectID,
-            binding: preview.binding
-        )
+        guard let tabID, let preview = providerSwitchPreview, preview.tabID == tabID,
+              let snapshot = runtimeHost.w25_cachedTabSnapshot(for: tabID)
+        else { return false }
+        return snapshot.sessionObjectID == preview.sessionObjectID
+            && snapshot.currentRestorationBindingToken == preview.binding
     }
 
     func providerSwitchIsCompletingInBackground(_ session: TabSession) -> Bool {
-        runtimeHost.w25_isProviderSwitchCompletingInBackground(
-            for: session,
-            presentedPreviewID: providerSwitchPreview?.id
-        )
+        guard let tabID = w25_tabID(for: session),
+              let snapshot = runtimeHost.w25_cachedTabSnapshot(for: tabID),
+              snapshot.sessionObjectID == ObjectIdentifier(session),
+              let mutation = providerSwitchMutation
+        else { return false }
+        return mutation.tabID == tabID
+            && mutation.sessionObjectID == snapshot.sessionObjectID
+            && mutation.binding == snapshot.currentRestorationBindingToken
+            && mutation.previewID != providerSwitchPreview?.id
     }
 
     /// UI-only interception. The shared picker/MCP selection predicate deliberately stays locked.
     func providerSwitchPickerRequiresPreview(_ agent: AgentProviderKind, session: TabSession) -> Bool {
-        if let tabID = sessions.first(where: { $0.value === session })?.key,
-           runtimeHost.w25_hasPendingProviderSwitchDelivery(tabID: tabID, expectedSessionObjectID: ObjectIdentifier(session))
+        if let tabID = w25_tabID(for: session),
+           let snapshot = runtimeHost.w25_cachedTabSnapshot(for: tabID),
+           snapshot.sessionObjectID == ObjectIdentifier(session),
+           snapshot.hasPendingHandoffProviderSwitch
         {
             return true
         }
@@ -311,7 +343,8 @@ extension AgentModeViewModel {
         guard providerSwitchPickerRequiresPreview(agent, session: session) else { return false }
         let host = runtimeHost
         let sessionObjectID = ObjectIdentifier(session)
-        let binding = host.w25_providerSwitchBindingToken(tabID: tabID, expectedSessionObjectID: sessionObjectID)
+        let binding = host.w25_cachedTabSnapshot(for: tabID)
+            .flatMap { $0.sessionObjectID == sessionObjectID ? $0.currentRestorationBindingToken : nil }
         let workspaceID = workspaceManager?.activeWorkspaceID
         Task { @MainActor [weak self, weak host] in
             guard let self, let host, runtimeHost === host,
@@ -329,8 +362,9 @@ extension AgentModeViewModel {
     /// Capture banner intent before its task hop; a later binding or slot is not the clicked chat.
     @discardableResult
     func requestProviderSwitchBannerAction(forTabID tabID: UUID, discard: Bool) -> Task<Bool, Never>? {
-        requestProviderSwitchBannerAction(
-            target: runtimeHost.w25_captureProviderSwitchBannerActionTarget(forTabID: tabID),
+        guard providerSwitchMutation == nil else { return nil }
+        return requestProviderSwitchBannerAction(
+            target: runtimeHost.w25_cachedProviderSwitchTab(for: tabID)?.bannerActionTarget,
             discard: discard
         )
     }
@@ -338,12 +372,13 @@ extension AgentModeViewModel {
     /// Capture banner intent before its task hop; a later binding or slot is not the clicked chat.
     @discardableResult
     func requestProviderSwitchBannerAction(for session: TabSession, discard: Bool) -> Task<Bool, Never>? {
-        guard let tabID = sessions.first(where: { $0.value === session })?.key else { return nil }
+        guard providerSwitchMutation == nil,
+              let tabID = w25_tabID(for: session),
+              let cache = runtimeHost.w25_cachedProviderSwitchTab(for: tabID),
+              cache.sessionObjectID == ObjectIdentifier(session)
+        else { return nil }
         return requestProviderSwitchBannerAction(
-            target: runtimeHost.w25_captureProviderSwitchBannerActionTarget(
-                forTabID: tabID,
-                expectedSessionObjectID: ObjectIdentifier(session)
-            ),
+            target: cache.bannerActionTarget,
             discard: discard
         )
     }
@@ -426,11 +461,9 @@ extension AgentModeViewModel {
 
     private func providerSwitchSession(for preview: ProviderSwitchPreview) -> TabSession? {
         guard workspaceManager?.activeWorkspaceID == preview.workspaceID,
-              runtimeHost.w25_matchesSessionIdentity(
-                  tabID: preview.tabID,
-                  sessionObjectID: preview.sessionObjectID,
-                  binding: preview.binding
-              ),
+              let snapshot = runtimeHost.w25_cachedTabSnapshot(for: preview.tabID),
+              snapshot.sessionObjectID == preview.sessionObjectID,
+              snapshot.currentRestorationBindingToken == preview.binding,
               let session = sessions[preview.tabID],
               ObjectIdentifier(session) == preview.sessionObjectID
         else { return nil }
@@ -442,11 +475,35 @@ extension AgentModeViewModel {
     }
 
     private func providerSwitchPreviewIsCurrent(_ preview: ProviderSwitchPreview, content: Bool = true) -> Bool {
+        guard workspaceManager?.activeWorkspaceID == preview.workspaceID,
+              let cache = runtimeHost.w25_cachedProviderSwitchTab(for: preview.tabID),
+              cache.sessionObjectID == preview.sessionObjectID,
+              cache.binding == preview.binding
+        else { return false }
+        let snap = cache.sessionSnapshot
+        let metadataMatches = snap.sourceAgent == preview.sourceAgent
+            && snap.sourceModel == preview.sourceModel
+            && snap.sourceReasoningEffort == preview.sourceReasoningEffort
+            && snap.sourceClaudeEffort == preview.sourceClaudeEffort
+            && snap.originalHandoff == preview.originalHandoff
+            && preview.stopFence.binding == cache.stopFence.binding
+            && preview.stopFence.cancellationGeneration == cache.stopFence.cancellationGeneration
+            && snap.sourceParameters == preview.sourceParameters
+        if !content {
+            return metadataMatches
+        }
+        return metadataMatches
+            && cache.sourceItemsRevision == preview.sourceRevision
+            && cache.draftMutationGeneration == preview.draftRevision
+            && providerSwitchComposition(snap, destination: preview.destination) == preview.composition
+    }
+
+    private func providerSwitchPreviewIsCurrentAuthoritative(_ preview: ProviderSwitchPreview, content: Bool = true) async -> Bool {
         guard workspaceManager?.activeWorkspaceID == preview.workspaceID else { return false }
         if !content {
-            return runtimeHost.w25_providerSwitchMetadataMatches(preview.hostIdentity)
+            return await runtimeHost.w25_providerSwitchMetadataMatches(preview.hostIdentity)
         }
-        guard let check = runtimeHost.w25_providerSwitchContentSnapshot(preview.hostIdentity) else { return false }
+        guard let check = await runtimeHost.w25_providerSwitchContentSnapshot(preview.hostIdentity) else { return false }
         return check.metadataMatches
             && check.revisionMatches
             && providerSwitchComposition(check.snapshot, destination: preview.destination) == preview.composition
@@ -471,18 +528,15 @@ extension AgentModeViewModel {
     }
 
     func providerSwitchDiscardBlocker(_ session: TabSession) -> String? {
-        guard let tabID = sessions.first(where: { $0.value === session })?.key,
-              let captured = runtimeHost.w25_providerSwitchCaptureSnapshot(
-                  tabID: tabID,
-                  expectedSessionObjectID: ObjectIdentifier(session),
-                  destination: nil
-              )
+        guard let tabID = w25_tabID(for: session),
+              let cache = runtimeHost.w25_cachedProviderSwitchTab(for: tabID),
+              cache.sessionObjectID == ObjectIdentifier(session)
         else { return AgentSessionLinkSendFailure.providerHandoverNeedsReview.message }
-        let snapshot = captured.snapshot
+        let snapshot = cache.sessionSnapshot
         let preview = makeProviderSwitchPreview(
             from: snapshot,
-            instructions: captured.instructions,
-            instructionProvenance: captured.provenance,
+            instructions: cache.instructionsForCurrentAgent,
+            instructionProvenance: cache.provenanceForCurrentAgent,
             agent: snapshot.sourceAgent,
             model: snapshot.sourceModel,
             source: nil,
@@ -495,7 +549,8 @@ extension AgentModeViewModel {
     /// binding, lifecycle, relocation and all live-work admission gates remain mandatory.
     func providerSwitchDiscardBlocker(_ preview: ProviderSwitchPreview, owningMutationID: UUID? = nil) -> String? {
         guard providerSwitchPreviewIsCurrent(preview, content: false),
-              preview.isReview, let session = providerSwitchSession(for: preview), providerSwitchHasExactOwner(session)
+              preview.isReview, let session = providerSwitchSession(for: preview),
+              providerSwitchExactOwnerProbe != nil
         else { return AgentSessionLinkSendFailure.providerHandoverNeedsReview.message }
         if let mutation = providerSwitchMutation, mutation.id != owningMutationID {
             return AgentSessionLinkSendFailure.targetBusy.message
@@ -558,7 +613,7 @@ extension AgentModeViewModel {
         ), runtimeHost === host else { return }
         let originalSlot = preview.originalHandoff
         let composition = preview.composition
-        let wrapped = composeProviderSwitchPreviewDraft(composition, destination: preview.destination, session: session)
+        let wrapped = await composeProviderSwitchPreviewDraft(composition, destination: preview.destination, session: session)
         let live: @MainActor () -> Bool = { [weak self] in
             self?.providerSwitchPreview?.id == id && self?.providerSwitchPreview?.building == true
                 && self?.providerSwitchPreview?.failure == nil
@@ -581,7 +636,7 @@ extension AgentModeViewModel {
             providerSwitchPreview?.failure = AgentSessionLinkSendFailure.targetNotIdle.message
             return
         }
-        guard runtimeHost === host, providerSwitchPreviewIsCurrent(preview) else {
+        guard runtimeHost === host, await providerSwitchPreviewIsCurrentAuthoritative(preview) else {
             refreshProviderSwitchPreviewAfterDrift(preview)
             return
         }
@@ -605,7 +660,7 @@ extension AgentModeViewModel {
                 budget: budget
             )
             guard providerSwitchPreview?.id == id else { return }
-            guard runtimeHost === host, providerSwitchPreviewIsCurrent(preview) else {
+            guard runtimeHost === host, await providerSwitchPreviewIsCurrentAuthoritative(preview) else {
                 refreshProviderSwitchPreviewAfterDrift(preview)
                 return
             }
@@ -747,11 +802,9 @@ extension AgentModeViewModel {
     func providerSwitchPreviewDidChange(_ session: TabSession) {
         guard let preview = providerSwitchPreview,
               ObjectIdentifier(session) == preview.sessionObjectID,
-              runtimeHost.w25_matchesSessionIdentity(
-                  tabID: preview.tabID,
-                  sessionObjectID: preview.sessionObjectID,
-                  binding: preview.binding
-              ),
+              let snapshot = runtimeHost.w25_cachedTabSnapshot(for: preview.tabID),
+              snapshot.sessionObjectID == preview.sessionObjectID,
+              snapshot.currentRestorationBindingToken == preview.binding,
               !preview.building, preview.generationItemID == nil, providerSwitchMutation == nil,
               !providerSwitchPreviewIsCurrent(preview) else { return }
         // Identity loss is not refreshable configuration drift. Keep the original intent blocked.
@@ -763,7 +816,10 @@ extension AgentModeViewModel {
     }
 
     func cancelProviderSwitchPreview() {
-        runtimeHost.w25_endProviderSwitchMutationIfPreparing()
+        let host = runtimeHost
+        Task { [weak host] in
+            await host?.w25_endProviderSwitchMutationIfPreparing()
+        }
         providerSwitchPreview = nil
     }
 
@@ -773,34 +829,38 @@ extension AgentModeViewModel {
         if let payload = choice.retainedPayload { return payload }
         guard let carrier = choice.carrier else { return nil }
         let payload = await Task.detached(priority: .userInitiated) { AgentProviderHandover.render(carrier) }.value
-        guard providerSwitchPreview?.id == id, providerSwitchPreviewIsCurrent(preview) else { return nil }
+        guard providerSwitchPreview?.id == id, await providerSwitchPreviewIsCurrentAuthoritative(preview) else { return nil }
         return payload
     }
 
-    private func providerSwitchHasExactOwner(_ session: TabSession) -> Bool {
-        providerSwitchExactOwnerProbe?(session) ?? false
+    private func providerSwitchHasExactOwner(_ session: TabSession) async -> Bool {
+        await providerSwitchExactOwnerProbe?(session) ?? false
     }
 
-    private func providerSwitchClaim(_ preview: ProviderSwitchPreview, discard: Bool = false, allowsPendingStartWithdrawal: Bool = true) -> AgentComposerSubmitClaim? {
-        guard providerSwitchPreviewIsCurrent(preview, content: !discard), let session = providerSwitchSession(for: preview), providerSwitchHasExactOwner(session) else { return nil }
-        return claimProviderLifecycleMutation(tabID: preview.tabID, session: session, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal)
+    private func providerSwitchClaim(_ preview: ProviderSwitchPreview, discard: Bool = false, allowsPendingStartWithdrawal: Bool = true) async -> AgentComposerSubmitClaim? {
+        guard await providerSwitchPreviewIsCurrentAuthoritative(preview, content: !discard),
+              let session = providerSwitchSession(for: preview),
+              await providerSwitchHasExactOwner(session)
+        else { return nil }
+        return await claimProviderLifecycleMutation(tabID: preview.tabID, session: session, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal)
     }
 
-    func claimProviderLifecycleMutation(_ session: TabSession, allowsPendingStartWithdrawal: Bool) -> AgentComposerSubmitClaim? {
-        guard let tabID = sessions.first(where: { $0.value === session })?.key else { return nil }
-        return claimProviderLifecycleMutation(tabID: tabID, session: session, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal)
+    func claimProviderLifecycleMutation(_ session: TabSession, allowsPendingStartWithdrawal: Bool) async -> AgentComposerSubmitClaim? {
+        guard let tabID = w25_tabID(for: session) else { return nil }
+        return await claimProviderLifecycleMutation(tabID: tabID, session: session, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal)
     }
 
-    private func claimProviderLifecycleMutation(tabID: UUID, session: TabSession, allowsPendingStartWithdrawal: Bool) -> AgentComposerSubmitClaim? {
-        guard let target = makeComposerSubmitTarget(tabID: tabID, session: session) else { return nil }
+    private func claimProviderLifecycleMutation(tabID: UUID, session: TabSession, allowsPendingStartWithdrawal: Bool) async -> AgentComposerSubmitClaim? {
+        guard let target = await makeComposerSubmitTargetAsync(tabID: tabID, session: session) else { return nil }
+        let rawDraft = await runtimeHost.w25_draftText(forTabID: tabID)
         let attempt = AgentComposerSubmitAttempt(
             id: UUID(),
             target: target,
             inputRevision: 0,
             noticeRevision: 0,
-            rawDraftSnapshot: runtimeHost.w25_draftText(forTabID: tabID)
+            rawDraftSnapshot: rawDraft
         )
-        guard case let .claimed(claim) = claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal) else { return nil }
+        guard case let .claimed(claim) = await claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal) else { return nil }
         return claim
     }
 
@@ -809,8 +869,12 @@ extension AgentModeViewModel {
     func generateProviderSwitchHandover(_ id: UUID) async {
         guard let preview = providerSwitchPreview, preview.id == id, !preview.isReview,
               let words = preview.wordLimit,
-              providerSwitchPreviewBlocker(preview) == nil, let claim = providerSwitchClaim(preview) else { return }
-        defer { releaseComposerSubmitClaim(claim) }
+              providerSwitchPreviewBlocker(preview) == nil, let claim = await providerSwitchClaim(preview) else { return }
+        defer {
+            Task { @MainActor [weak self] in
+                await self?.releaseComposerSubmitClaim(claim)
+            }
+        }
         let host = runtimeHost
         let rowID = UUID()
         let request = AgentSessionHandoffRuntime.ProviderSwitchSummaryRequest(
@@ -893,33 +957,39 @@ extension AgentModeViewModel {
               workspaceManager?.activeWorkspaceID == preview.workspaceID,
               let rowID = preview.generationItemID, !preview.generationFinished else { return }
         let host = runtimeHost
-        guard let info = host.w25_providerSwitchGenerationSettledInfo(
-            tabID: preview.tabID,
-            expectedSessionObjectID: preview.sessionObjectID,
-            expectedBinding: preview.binding,
-            expectedHandoff: preview.originalHandoff,
-            destination: preview.destination
-        ) else { return }
-        guard info.matchesOriginalHandoff,
-              let result = info.summary,
-              result.requestRowID == rowID
-        else {
-            providerSwitchPreview?.generationFinished = true
-            refreshProviderSwitchPreviewAfterDrift(preview)
-            return
-        }
-        guard let outcome = result.outcome else { return }
-        providerSwitchPreview?.generationFinished = true
-        guard providerSwitchGenerationSourceIsCurrent(preview, snapshot: info.snapshot, provenance: info.instructionProvenance) else {
-            refreshProviderSwitchPreviewAfterDrift(preview)
-            return
-        }
-        let settledRevision = info.sourceItemsRevision
         Task { @MainActor [weak self, weak host] in
-            #if DEBUG
-                defer { self?.test_providerSwitchGenerationRebuildDidFinish?() }
-            #endif
             guard let self, let host, runtimeHost === host,
+                  let currentPreview = providerSwitchPreview,
+                  currentPreview.id == preview.id,
+                  !currentPreview.generationFinished,
+                  workspaceManager?.activeWorkspaceID == preview.workspaceID
+            else { return }
+            guard let info = await host.w25_providerSwitchGenerationSettledInfo(
+                tabID: preview.tabID,
+                expectedSessionObjectID: preview.sessionObjectID,
+                expectedBinding: preview.binding,
+                expectedHandoff: preview.originalHandoff,
+                destination: preview.destination
+            ) else { return }
+            guard info.matchesOriginalHandoff,
+                  let result = info.summary,
+                  result.requestRowID == rowID
+            else {
+                providerSwitchPreview?.generationFinished = true
+                refreshProviderSwitchPreviewAfterDrift(preview)
+                return
+            }
+            guard let outcome = result.outcome else { return }
+            providerSwitchPreview?.generationFinished = true
+            guard providerSwitchGenerationSourceIsCurrent(preview, snapshot: info.snapshot, provenance: info.instructionProvenance) else {
+                refreshProviderSwitchPreviewAfterDrift(preview)
+                return
+            }
+            let settledRevision = info.sourceItemsRevision
+            #if DEBUG
+                defer { test_providerSwitchGenerationRebuildDidFinish?() }
+            #endif
+            guard runtimeHost === host,
                   providerSwitchPreview?.id == preview.id,
                   workspaceManager?.activeWorkspaceID == preview.workspaceID,
                   await host.w25_providerSwitchGenerationSettledCheck(
@@ -1039,9 +1109,13 @@ extension AgentModeViewModel {
               discard ? preview.isReview : (preview.chosen != nil && preview.chosen?.unavailable == nil),
               // This claim owns a lifecycle mutation, not an input waiting to start. Forced
               // quiescence withdraws queued input through Stop without cancelling its own claim.
-              let claim = providerSwitchClaim(preview, discard: discard, allowsPendingStartWithdrawal: false)
+              let claim = await providerSwitchClaim(preview, discard: discard, allowsPendingStartWithdrawal: false)
         else { return false }
-        defer { releaseComposerSubmitClaim(claim) }
+        defer {
+            Task { @MainActor [weak self] in
+                await self?.releaseComposerSubmitClaim(claim)
+            }
+        }
 
         let parameters: AgentSessionHandoffRuntime.ProviderSwitchDestination.ParameterChange?
         if let intent = preview.cursorParameterIntent,
@@ -1135,6 +1209,7 @@ extension AgentModeViewModel {
                 #endif
             }()
         )
+        let exactOwnerProbe = providerSwitchExactOwnerProbe
         let callbacks = AgentSessionRuntimeHost.W25ApplyProviderSwitchCallbacks(
             notifyObjectWillChange: { [weak self] in
                 self?.objectWillChange.send()
@@ -1148,8 +1223,8 @@ extension AgentModeViewModel {
             isPreviewStillPresented: { [weak self] in
                 self?.providerSwitchPreview?.id == id
             },
-            hasExactOwner: { [weak self] session in
-                self?.providerSwitchHasExactOwner(session) == true
+            hasExactOwner: { session in
+                exactOwnerProbe?(session) == true
             },
             isDiscardAllowed: { [weak self] mutationID in
                 self?.providerSwitchDiscardBlocker(preview, owningMutationID: mutationID) == nil

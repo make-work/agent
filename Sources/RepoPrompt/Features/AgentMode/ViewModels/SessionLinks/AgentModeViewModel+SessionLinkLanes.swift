@@ -22,7 +22,26 @@ extension AgentModeViewModel {
     }
 
     func agentSessionLinkChildRetirementRecords() -> [AgentSessionLaneChildRetirementRecord] {
-        runtimeHost.w25ChildRetirementRecordsSync(indexEntries: ownerValidatedSessionIndex)
+        let indexEntries = ownerValidatedSessionIndex
+        let loadedSessionIDs = Set(w25_tabSessionSnapshotsByTabID.values.filter(\.hasLoadedPersistedState).compactMap(\.activeAgentSessionID))
+        var records = indexEntries.values.filter { !loadedSessionIDs.contains($0.id) }.map { entry in
+            AgentSessionLaneChildRetirementRecord(
+                sessionID: entry.id, parentSessionID: entry.parentSessionID,
+                blocksRetirement: entry.lastRunStateRaw.flatMap(AgentSessionRunState.init(rawValue:))?.isActive ?? true,
+                source: .sessionIndex
+            )
+        }
+        for snapshot in w25_tabSessionSnapshotsByTabID.values {
+            guard let sessionID = snapshot.activeAgentSessionID else { continue }
+            let indexed = indexEntries[sessionID]
+            records.append(.init(
+                sessionID: sessionID,
+                parentSessionID: snapshot.hasLoadedPersistedState ? snapshot.parentSessionID : snapshot.parentSessionID ?? indexed?.parentSessionID,
+                blocksRetirement: !snapshot.isLaneQuiescent,
+                source: snapshot.hasLoadedPersistedState ? .hydratedSession : .unhydratedSession
+            ))
+        }
+        return records
     }
 
     enum MCPOversightLaneCreationOutcome: Equatable {
@@ -147,13 +166,16 @@ extension AgentModeViewModel {
         }
 
         do {
-            try requireCurrentMCPWorkspaceTarget(settledTarget, expectedWorkspaceID: expectedWorkspaceID)
+            try await requireCurrentMCPWorkspaceTarget(settledTarget, expectedWorkspaceID: expectedWorkspaceID)
+            let isCurrentCreation = target.creationHandle.map { freshSessionCreationIsCurrent($0) } ?? false
             try await host.w25RequireSessionConfigurationAdmission(
                 tabID: target.tabID,
                 creationHandle: target.creationHandle,
-                requireCurrentCreation: { [self] in try requireCurrentCreationPreparation($0) },
-                admitCommand: { [self] sessionID, requirement in
-                    try runtimeCommand(sessionID: sessionID, requirement: requirement)
+                requireCurrentCreation: { handle in
+                    try host.w25RequireCurrentCreationPreparationSync(handle, isCurrentCreation: isCurrentCreation)
+                },
+                admitCommand: { sessionID, requirement in
+                    try host.w25RuntimeCommandSync(sessionID: sessionID, requirement: requirement)
                 }
             )
         } catch {
@@ -175,7 +197,7 @@ extension AgentModeViewModel {
             await test_afterOversightLaneProvision?(target.tabID)
         #endif
         do {
-            try requireCurrentMCPWorkspaceTarget(settledTarget, expectedWorkspaceID: expectedWorkspaceID)
+            try await requireCurrentMCPWorkspaceTarget(settledTarget, expectedWorkspaceID: expectedWorkspaceID)
             try await mcpConfigureSession(
                 tabID: target.tabID,
                 agentRaw: selection.agentRaw,
@@ -189,8 +211,8 @@ extension AgentModeViewModel {
                 ),
                 creationHandle: target.creationHandle
             )
-            try requireCurrentMCPWorkspaceTarget(settledTarget, expectedWorkspaceID: expectedWorkspaceID)
-            try mcpApplyModelParameterSelections(
+            try await requireCurrentMCPWorkspaceTarget(settledTarget, expectedWorkspaceID: expectedWorkspaceID)
+            try await mcpApplyModelParameterSelections(
                 tabID: target.tabID,
                 selections: selection.modelParameterSelections,
                 creationHandle: target.creationHandle
@@ -233,7 +255,13 @@ extension AgentModeViewModel {
     func agentSessionLinkLaneProvenance(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> UUID? {
-        runtimeHost.w25LaneProvenanceSync(for: endpoint, indexEntries: ownerValidatedSessionIndex)
+        guard let snapshot = w25_tabSessionSnapshotsByTabID[endpoint.tabID],
+              snapshot.activeAgentSessionID == endpoint.sessionID,
+              agentSidebarOversightTargetEndpoint(tabID: endpoint.tabID, expectedSessionID: endpoint.sessionID) == endpoint
+        else { return nil }
+        return snapshot.hasLoadedPersistedState
+            ? snapshot.createdByOverseerSessionID
+            : ownerValidatedSessionIndex[endpoint.sessionID]?.createdByOverseerSessionID
     }
 
     func agentSessionLinkLaneCreatorLabel(
@@ -289,14 +317,16 @@ extension AgentModeViewModel {
         let canRetire: @MainActor () -> Bool = { [weak self] in
             guard let self,
                   isStillRetirable(),
-                  runtimeHost.w25LaneIsQuiescentAndRetirableSync(
-                      endpoint: endpoint,
-                      indexEntries: ownerValidatedSessionIndex
-                  )
+                  agentSessionLinkLaneIsQuiescentAndRetirable(endpoint: endpoint)
             else { return false }
             return true
         }
-        guard canRetire(), let promptManager, let workspaceManager else { return false }
+        guard canRetire(),
+              await runtimeHost.w25LaneIsQuiescentAndRetirableSync(
+                  endpoint: endpoint,
+                  indexEntries: ownerValidatedSessionIndex
+              ),
+              let promptManager, let workspaceManager else { return false }
         let subtreeTabIDs = Set(promptManager.currentComposeTabs.compactMap { tab in
             tab.activeAgentSessionID.map { descendantSessionIDs.contains($0) } == true ? tab.id : nil
         }).union([endpoint.tabID])
@@ -330,14 +360,25 @@ extension AgentModeViewModel {
         return true
     }
 
+    private func agentSessionLinkLaneIsQuiescentAndRetirable(
+        endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        guard let snapshot = w25_tabSessionSnapshotsByTabID[endpoint.tabID],
+              snapshot.activeAgentSessionID == endpoint.sessionID,
+              agentSidebarOversightTargetEndpoint(tabID: endpoint.tabID, expectedSessionID: endpoint.sessionID) == endpoint,
+              snapshot.isLaneQuiescent,
+              !AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(
+                  of: endpoint.sessionID, in: agentSessionLinkChildRetirementRecords()
+              )
+        else { return false }
+        return true
+    }
+
     /// The synchronous slice of the retire CAS run immediately before unlinking: endpoint
     /// currentness, target quiescence, live subtree settlement, and the save-admission probe.
     func agentSessionLinkRetirementReadiness(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        guard runtimeHost.w25LaneIsQuiescentAndRetirableSync(
-            endpoint: endpoint,
-            indexEntries: ownerValidatedSessionIndex
-        ),
-            let workspaceManager
+        guard agentSessionLinkLaneIsQuiescentAndRetirable(endpoint: endpoint),
+              let workspaceManager
         else { return false }
         return workspaceManager.canAdmitLifecycleWorkspaceSave(workspaceID: endpoint.workspaceID)
     }

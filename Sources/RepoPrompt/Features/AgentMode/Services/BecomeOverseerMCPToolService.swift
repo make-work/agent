@@ -1,11 +1,12 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
 /// Bootstrap only: exact installed model route, memory-only eligibility, and no invented grant.
-@MainActor
+@AgentSessionActor
 struct BecomeOverseerMCPToolService {
     /// Read the setting for each call, never freeze mode-specific instructions at first access.
     static var nextTurnResult: String {
@@ -18,19 +19,57 @@ struct BecomeOverseerMCPToolService {
 
     /// Transport-owned proof adapted to the bridge's synchronous, network-independent commit fence.
     struct ActivationCommitFence {
-        let commitIfCurrent: @MainActor (_ commit: () -> Bool) async -> Bool
+        let commitIfCurrent: @AgentSessionActor (_ commit: () -> Bool) async -> Bool
         let invalidate: @Sendable () -> Void
     }
 
-    let captureRequestMetadata: () async -> MCPRequestMetadata
-    let resolveObserverEndpoint: (MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity?
-    /// Refusal text only: the routed endpoint without the availability check. Never admits activation.
-    var resolveRoutedEndpointForRefusal: (MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity? = { _ in nil }
-    var isEnabled: AgentDispatchCondition = { AgentSessionLinkRuntimeBridge.shared.communicationToolEnabled() }
-    var bridge: AgentSessionLinkRuntimeBridge = .shared
-    var prepareActivationCommit: (
+    typealias PrepareActivationCommit = @Sendable (
         ToolInvocationContext?, DomainAgentSessionLinkEndpointIdentity
-    ) async -> ActivationCommitFence? = { invocation, endpoint in
+    ) async -> ActivationCommitFence?
+
+    private struct CustomOverrides: @unchecked Sendable {
+        let isEnabled: AgentDispatchCondition?
+        let bridge: AgentSessionLinkRuntimeBridge?
+        let prepareActivationCommit: PrepareActivationCommit?
+    }
+
+    let captureRequestMetadata: @Sendable () async -> MCPRequestMetadata
+    let resolveObserverEndpoint: @Sendable (MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity?
+    /// Refusal text only: the routed endpoint without the availability check. Never admits activation.
+    var resolveRoutedEndpointForRefusal: @Sendable (MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity?
+    private nonisolated let overrides: CustomOverrides
+
+    var isEnabled: AgentDispatchCondition {
+        overrides.isEnabled ?? { AgentSessionLinkRuntimeBridge.shared.communicationToolEnabled() }
+    }
+
+    var bridge: AgentSessionLinkRuntimeBridge {
+        overrides.bridge ?? .shared
+    }
+
+    var prepareActivationCommit: PrepareActivationCommit {
+        overrides.prepareActivationCommit ?? Self.defaultPrepareActivationCommit
+    }
+
+    nonisolated init(
+        captureRequestMetadata: @escaping @Sendable () async -> MCPRequestMetadata,
+        resolveObserverEndpoint: @escaping @Sendable (MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity?,
+        resolveRoutedEndpointForRefusal: @escaping @Sendable (MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity? = { _ in nil },
+        isEnabled: AgentDispatchCondition? = nil,
+        bridge: AgentSessionLinkRuntimeBridge? = nil,
+        prepareActivationCommit: PrepareActivationCommit? = nil
+    ) {
+        self.captureRequestMetadata = captureRequestMetadata
+        self.resolveObserverEndpoint = resolveObserverEndpoint
+        self.resolveRoutedEndpointForRefusal = resolveRoutedEndpointForRefusal
+        self.overrides = CustomOverrides(
+            isEnabled: isEnabled,
+            bridge: bridge,
+            prepareActivationCommit: prepareActivationCommit
+        )
+    }
+
+    private static let defaultPrepareActivationCommit: PrepareActivationCommit = { invocation, endpoint in
         // Install family observation synchronously before the first network qualification hop.
         // This same proof remains unarmed until the issuer independently verifies and registers it.
         guard let invocation,
@@ -50,10 +89,7 @@ struct BecomeOverseerMCPToolService {
         guard let proof = issued else { return nil }
         return ActivationCommitFence(
             commitIfCurrent: { commit in
-                let committedProof = await MainActor.run {
-                    proof.commitIfCurrent(invocation: invocation, endpoint: endpoint) { true }
-                }
-                guard committedProof else { return false }
+                guard proof.commitIfCurrent(invocation: invocation, endpoint: endpoint, { true }) else { return false }
                 return commit()
             },
             invalidate: { proof.invalidate() }

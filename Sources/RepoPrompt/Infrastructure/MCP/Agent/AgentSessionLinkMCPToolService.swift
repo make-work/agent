@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -113,7 +114,7 @@ struct AgentSessionLinkPeerListCursor: Equatable {
 /// common authorizer. Nothing here accepts an authority basis, caller identity, window, tab, link
 /// generation, or capability from tool arguments. `request_attention` alone accepts an optional
 /// observer session UUID solely to disambiguate an already-authorized inbound grant.
-@MainActor
+@AgentSessionActor
 struct AgentSessionLinkMCPToolService {
     typealias RequestMetadata = MCPRequestMetadata
     typealias HeartbeatOperation = AgentRunMCPToolService.HeartbeatOperation
@@ -149,8 +150,8 @@ struct AgentSessionLinkMCPToolService {
     var captureWaitInput: () -> DomainAgentSessionLinkWaitInput? = { AgentSessionLinkWaitCallOrigin.current }
     // Deliberately fail-closed by default: never fall back to the generic recovery resolver.
     var resolveModelObserverEndpoint: (RequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity? = { _ in nil }
-    typealias MessageOrigin = @MainActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
-    var captureMessageOrigin: @MainActor () -> MessageOrigin? = { nil }
+    typealias MessageOrigin = @AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
+    var captureMessageOrigin: @AgentSessionActor () -> MessageOrigin? = { nil }
     var bridge: AgentSessionLinkRuntimeBridge?
 
     func resolvedBridge() async -> AgentSessionLinkRuntimeBridge {

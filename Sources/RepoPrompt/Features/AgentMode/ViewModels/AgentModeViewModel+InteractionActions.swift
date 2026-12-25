@@ -9,6 +9,6 @@ extension AgentModeViewModel {
     }
 
     func codexRememberedApprovalAllowed(for tabID: UUID?) -> Bool {
-        runtimeHost.w25CodexRememberedApprovalAllowed(tabID: tabID)
+        tabID.flatMap { w25_tabSessionSnapshotsByTabID[$0] }?.codexComputerUseEnabled != true
     }
 }

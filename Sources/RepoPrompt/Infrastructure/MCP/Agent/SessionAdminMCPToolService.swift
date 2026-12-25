@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
@@ -20,7 +21,7 @@ protocol SessionAdminStructuredRefusal: Error {
     func refusalValue(op: String, targets: [UUID]) -> Value
 }
 
-@MainActor
+@AgentSessionActor
 struct SessionAdminMCPToolService {
     typealias Endpoint = DomainAgentSessionLinkEndpointIdentity
     typealias ObserverEndpointResolver = AgentSessionTargetOperationGuard.ObserverEndpointResolver

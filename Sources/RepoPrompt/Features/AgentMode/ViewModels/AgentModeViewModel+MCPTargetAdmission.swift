@@ -66,7 +66,7 @@ extension AgentModeViewModel {
                 reservedSessionID = intendedSessionID
                 // A published replica is not another payload owner. Preserve the provisional
                 // reservation refusal above, then reject before local hydration can create a copy.
-                try requireLocalMCPRuntimeWriter(sessionID: intendedSessionID, expectedWorkspaceID: reservationWorkspaceID)
+                try await requireLocalMCPRuntimeWriter(sessionID: intendedSessionID, expectedWorkspaceID: reservationWorkspaceID)
             }
             triggerPendingMCPSessionTargetDiscardRetries()
             guard sessionIndexStore.latestSessionIndexOwner == activation, runtimeHost === host else {
@@ -656,13 +656,13 @@ extension AgentModeViewModel {
         } else {
             nil
         }
-        try requireLocalMCPRuntimeWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
+        try await requireLocalMCPRuntimeWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
         let hydrated = await ensureSessionReady(tabID: tabID)
         #if DEBUG
             await test_afterExplicitTabSessionReady?()
         #endif
         try Task.checkCancellation()
-        try requireLocalMCPRuntimeWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
+        try await requireLocalMCPRuntimeWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
         try await requireFrozenMCPSessionBinding(
             tabID: tabID,
             sessionID: sessionID,
@@ -680,7 +680,7 @@ extension AgentModeViewModel {
             } else {
                 try await mcpPreflightResidentActivation(sessionID: sessionID, admittedWindow: admittedWindow)
             }
-            try mcpRequireActivationOwnerFence(hydratedActivationTarget, session: hydrated)
+            try await mcpRequireActivationOwnerFence(hydratedActivationTarget, session: hydrated)
         }
         let resolvedSessionID = sessionID
         let target = MCPSessionTarget(
@@ -830,7 +830,7 @@ extension AgentModeViewModel {
                 lifecycleAuthority: sessionLifecycleAuthority,
                 onCreated: { [self] tab in
                     if let freshCreation {
-                        capturedFreshSession = captureFreshSessionCreation(tab: tab, claim: freshCreation)
+                        capturedFreshSession = await captureFreshSessionCreation(tab: tab, claim: freshCreation)
                         return capturedFreshSession != nil
                     }
                     return true
@@ -992,7 +992,7 @@ extension AgentModeViewModel {
             )
             guard let freshCreation, freshCreation.sessionID == intendedSessionID,
                   freshCreation.workspaceID == expectedWorkspaceID,
-                  let installedBinding = installPersistentSessionBinding(
+                  let installedBinding = await installPersistentSessionBinding(
                       sessionID: intendedSessionID,
                       on: session,
                       mutationTarget: .compareAndSet(workspaceID: expectedWorkspaceID),
@@ -1111,7 +1111,7 @@ extension AgentModeViewModel {
             )
         else { return }
 
-        _ = installPersistentSessionBinding(
+        _ = await installPersistentSessionBinding(
             sessionID: nil,
             on: session,
             mutationTarget: .runtimeOnly,
@@ -1121,7 +1121,14 @@ extension AgentModeViewModel {
 
     /// Closes the provisional recovery claim once a target becomes externally real.
     func mcpAcceptSessionTarget(_ target: MCPSessionTarget) {
-        runtimeHost.w25_markProvisionalClaimAccepted(target.recoveryClaim)
+        let host = runtimeHost
+        let claim = target.recoveryClaim
+        if let recoveryID = claim?.identity.recoveryID {
+            host.w25SnapshotCache.withLock { _ = $0.provisionalTargetsByRecoveryID.removeValue(forKey: recoveryID) }
+        }
+        Task {
+            await host.w25_markProvisionalClaimAccepted(claim)
+        }
         releaseOutstandingProvisionalMCPSessionTarget(target)
     }
 
@@ -1413,7 +1420,11 @@ extension AgentModeViewModel {
 
     func registerOutstandingProvisionalMCPSessionTarget(_ target: MCPSessionTarget) {
         guard let recoveryID = target.recoveryClaim?.identity.recoveryID else { return }
-        runtimeHost.w25_registerOutstandingProvisionalTarget(target, recoveryID: recoveryID)
+        let host = runtimeHost
+        host.w25SnapshotCache.withLock { $0.provisionalTargetsByRecoveryID[recoveryID] = target }
+        Task {
+            await host.w25_registerOutstandingProvisionalTarget(target, recoveryID: recoveryID)
+        }
         if let lifecycleIdentity = target.lifecycleIdentity,
            let sessionID = target.sessionID,
            let session = sessions[target.tabID],
@@ -1430,7 +1441,7 @@ extension AgentModeViewModel {
     }
 
     func outstandingProvisionalMCPSessionTargetMatches(_ target: MCPSessionTarget) -> Bool {
-        runtimeHost.w25_outstandingProvisionalTargetMatches(target)
+        runtimeHost.w25_outstandingProvisionalTargetMatchesSnapshot(target)
     }
 
     func requireSettledClaimlessMCPSessionTarget(
@@ -1447,7 +1458,7 @@ extension AgentModeViewModel {
                 throw MCPError.invalidParams("The Agent session target is still provisional.")
             }
         }
-        guard !runtimeHost.w25_hasUnsettledProvisionalTarget(sessionID: sessionID),
+        guard !runtimeHost.w25_hasUnsettledProvisionalTargetSnapshot(sessionID: sessionID),
               !pendingMCPSessionTargetDiscards.values.contains(where: { $0.target.sessionID == sessionID }),
               !retiringMCPSessionTargetDiscardSessionIDByRecoveryID.values.contains(sessionID)
         else {
@@ -1456,14 +1467,18 @@ extension AgentModeViewModel {
     }
 
     /// Stop is a control read, so it must not mutate a session whose recovery owner has not settled.
-    func mcpSettledLiveSessionForStop(sessionID: UUID) throws -> TabSession? {
-        try runtimeHost.w25_mcpSettledLiveSessionForStop(sessionID: sessionID)
+    func mcpSettledLiveSessionForStop(sessionID: UUID) async throws -> TabSession? {
+        try await runtimeHost.w25_mcpSettledLiveSessionForStop(sessionID: sessionID)
     }
 
     private func releaseOutstandingProvisionalMCPSessionTarget(_ target: MCPSessionTarget) {
         guard let recoveryID = target.recoveryClaim?.identity.recoveryID else { return }
         if outstandingProvisionalMCPSessionTargetMatches(target) {
-            runtimeHost.w25_removeOutstandingProvisionalTarget(recoveryID: recoveryID)
+            let host = runtimeHost
+            host.w25SnapshotCache.withLock { _ = $0.provisionalTargetsByRecoveryID.removeValue(forKey: recoveryID) }
+            Task {
+                await host.w25_removeOutstandingProvisionalTarget(recoveryID: recoveryID)
+            }
             provisionalRuntimeTargetIdentityByRecoveryID.removeValue(forKey: recoveryID)
         }
         guard let sessionID = target.sessionID,
@@ -1547,7 +1562,6 @@ extension AgentModeViewModel {
                   expectedSessionID: sessionID
               ) == runtimeIdentity.lifecycleIdentity
         else { return }
-        _ = mcpRuntime
         let originatingHost = runtimeHost
         let sessionObjectID = ObjectIdentifier(session)
         func stillOwnsMainActorIdentity() -> Bool {
@@ -1567,7 +1581,7 @@ extension AgentModeViewModel {
             expectedSessionObjectID: sessionObjectID,
             approvalStore: applyEditsApprovalStore,
             ensureRunService: { [weak self] in
-                _ = self?.runService
+                _ = await self?.w25_ensureRunService()
             },
             stillOwnsMainActorIdentity: { [weak self] in
                 self?.runtimeHost === originatingHost

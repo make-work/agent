@@ -1,7 +1,8 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
-@MainActor
+@AgentSessionActor
 final class CodexIntegratedAgentModeRunner {
     private let mcpServerEnabler: AgentRunExecutionContracts.MCPServerEnabler
     private let codexCoordinator: CodexAgentModeCoordinator

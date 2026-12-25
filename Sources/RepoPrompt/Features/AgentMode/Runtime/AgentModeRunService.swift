@@ -24,7 +24,7 @@ extension AgentSessionRuntimeStore.Scope {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentModeRunService {
     let dependencies: Dependencies
     let hooks: Hooks
@@ -55,7 +55,7 @@ final class AgentModeRunService {
     private let perfRecorder: any AgentModePerfRecording
 
     #if DEBUG
-        var testBeforeCancellationCommit: (@MainActor (AgentTabSession) async -> Void)?
+        var testBeforeCancellationCommit: (@AgentSessionActor (AgentTabSession) async -> Void)?
         var testACPRunner: ACPIntegratedAgentModeRunner {
             acpRunner
         }
@@ -250,7 +250,7 @@ final class AgentModeRunService {
         session: AgentTabSession,
         invocationID: UUID,
         toolName: String,
-        isOwnerCurrent: @escaping @MainActor @Sendable () -> Bool
+        isOwnerCurrent: @escaping @AgentSessionActor @Sendable () -> Bool
     ) -> OracleToolSettlementCallbacks? {
         guard session.selectedAgent.acpProviderID != nil else { return nil }
         return acpRunner.oracleToolSettlementCallbacks(session: session, invocationID: invocationID, toolName: toolName, isOwnerCurrent: isOwnerCurrent)
@@ -435,7 +435,7 @@ final class AgentModeRunService {
         let acpProcess = session.acpController
         let routingOwner = dependencies.routingOwner
         let originatingContextSource = dependencies.originatingContextSource?()
-        let makeLease: @MainActor (_ runID: UUID) -> MCPBootstrapLease = { runID in
+        let makeLease: @AgentSessionActor (_ runID: UUID) -> MCPBootstrapLease = { runID in
             self.dependencies.bindPendingOracleReviewContext(tabID, runID)
             let leaseSpec = MCPBootstrapLeaseSpec.agentMode(
                 tabID: tabID,
@@ -572,9 +572,9 @@ final class AgentModeRunService {
         batchID: UUID = UUID(),
         ledger: AgentACPSteeringAttemptLedger? = nil,
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
-        inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
-        validateInputResources: (@MainActor () async -> Bool)? = nil,
-        onContentRefusal: @MainActor (String?) -> Void = { _ in }
+        inputResourcesAreCurrent: @escaping @AgentSessionActor () -> Bool = { true },
+        validateInputResources: (@AgentSessionActor () async -> Bool)? = nil,
+        onContentRefusal: @AgentSessionActor (String?) -> Void = { _ in }
     ) async -> Bool {
         guard inputResourcesAreCurrent() else { return false }
         guard session.operationAdmissionFailureMessage == nil else { return false }
@@ -790,7 +790,7 @@ final class AgentModeRunService {
         let flushID = UUID()
         let task = Task { [weak self, weak session] in
             guard let self, let session else { return }
-            @MainActor func ownsFlush() -> Bool {
+            @AgentSessionActor func ownsFlush() -> Bool {
                 session.claudeSteeringFlushTask?.id == flushID
             }
             defer {
@@ -805,14 +805,14 @@ final class AgentModeRunService {
                    session.selectedAgent.usesClaudeNativeRuntime,
                    !session.pendingClaudeSteeringInstructions.isEmpty
                 {
-                    Task { @MainActor [weak self, weak session] in
+                    Task { @AgentSessionActor [weak self, weak session] in
                         guard let self, let session else { return }
                         _ = await self.submitQueuedClaudeSteeringIfSupported(session: session)
                     }
                 }
             }
 
-            @MainActor func restoreAttemptDrafts() {
+            @AgentSessionActor func restoreAttemptDrafts() {
                 restoreQueuedClaudeSteeringDrafts(
                     tabID: tabID, session: session, strategy: .prependAlways,
                     matching: { $0.targetRunID == runID && $0.targetRunAttemptID == runAttemptID }
@@ -917,7 +917,7 @@ final class AgentModeRunService {
                     continue
                 }
                 var preparationRefused = false
-                @MainActor func admitsPreparation() -> Bool {
+                @AgentSessionActor func admitsPreparation() -> Bool {
                     if !ownsFlush()
                         || !self.isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID)
                         || session.pendingClaudeSteeringInstructions.first?.id != queued.id
@@ -992,7 +992,7 @@ final class AgentModeRunService {
                 )
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush send completed id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) outcome=\(String(describing: sendOutcome))")
                 if inputWasAttempted { consumeFiles() }
-                @MainActor func recoverDetachedInput() {
+                @AgentSessionActor func recoverDetachedInput() {
                     guard !inputWasAttempted else { return }
                     guard steering.runtimeInputAdmission?.ownsCleanup() != false,
                           self.hooks.queuedWorkRecovery.isCurrentSessionBinding(session, sendFence)

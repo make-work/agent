@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import MCP
 import OSLog
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -17,8 +18,8 @@ import RepoPromptWorkspaceCore
 import SwiftUI
 
 extension AgentModeViewModel {
-    func remoteCodexToolBinding() -> (binding: AgentProviderControlsBinding, isMutable: Bool) {
-        runtimeHost.w25RemoteCodexToolBindingSync()
+    func remoteCodexToolBinding() async -> (binding: AgentProviderControlsBinding, isMutable: Bool) {
+        await runtimeHost.w25RemoteCodexToolBinding()
     }
 
     func remoteCodexToolBindingAsync() async -> (binding: AgentProviderControlsBinding, isMutable: Bool) {
@@ -29,8 +30,8 @@ extension AgentModeViewModel {
         settingID: String,
         enabled: Bool,
         expectedRevision: Int
-    ) throws -> AgentProviderControlsBinding {
-        let current = remoteCodexToolBinding()
+    ) async throws -> AgentProviderControlsBinding {
+        let current = await remoteCodexToolBindingAsync()
         guard current.isMutable else {
             throw MCPError.invalidParams("Tool controls are locked during an active Codex run.")
         }
@@ -56,10 +57,11 @@ extension AgentModeViewModel {
             }
             mutation = .mcpServer(normalizedName: entry.normalizedName, enabled: enabled)
         }
-        applyCodexToolSettingMutation(mutation)
-        return runtimeHost.w25TopLevelCodexControlsBindingSync()
+        await applyCodexToolSettingMutationAsync(mutation)
+        return await runtimeHost.w25TopLevelCodexControlsBindingSync()
     }
 
+    @AgentSessionActor
     static func remoteSelectableDiscoveryAgent(
         for agent: AgentProviderKind,
         availability: AgentModelCatalog.AvailabilityContext,
@@ -74,6 +76,7 @@ extension AgentModeViewModel {
         )
     }
 
+    @AgentSessionActor
     static func remoteDiscoveryAgents(
         availability: AgentModelCatalog.AvailabilityContext,
         codexCoordinator: CodexAgentModeCoordinator,
@@ -89,6 +92,7 @@ extension AgentModeViewModel {
         }
     }
 
+    @AgentSessionActor
     static func remoteSessionSelectionCapabilities(
         for session: TabSession,
         availability: AgentModelCatalog.AvailabilityContext,
@@ -101,6 +105,7 @@ extension AgentModeViewModel {
         )
     }
 
+    @AgentSessionActor
     static func remoteDefaultSelection(
         availability: AgentModelCatalog.AvailabilityContext,
         codexCoordinator: CodexAgentModeCoordinator,
@@ -236,21 +241,12 @@ extension AgentModeViewModel {
         sessionID: UUID,
         discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent],
         discoveryLookups: [AgentProviderKind: RemoteDiscoveryModelLookup]? = nil
-    ) -> AgentSessionSelectionCapabilities? {
-        guard let snapshot = runtimeHost.w25RemoteSessionSnapshotSync(
+    ) async -> AgentSessionSelectionCapabilities? {
+        await mcpSessionSelectionCapabilitiesAsync(
             tabID: tabID,
-            expectedSessionID: sessionID,
-            availableAgents: availableAgents
-        ) else { return nil }
-        return remoteSessionSelectionCapabilities(
-            discoveryAgent: discoveryAgents[snapshot.selectedAgent],
-            discoveryLookup: discoveryLookups?[snapshot.selectedAgent],
-            allowedAgents: snapshot.allowedAgents.filter { discoveryAgents[$0] != nil },
-            modelRaw: snapshot.selectedModelRaw,
-            reasoningEffortRaw: snapshot.selectedAgent.usesClaudeNativeRuntime
-                ? snapshot.selectedClaudeEffortRaw : snapshot.selectedReasoningEffortRaw,
-            isMutable: !snapshot.isRunActive && !snapshot.hasBlockingInteraction
-                && !snapshot.hasProviderSwitchDelivery
+            sessionID: sessionID,
+            discoveryAgents: discoveryAgents,
+            discoveryLookups: discoveryLookups
         )
     }
 
@@ -435,23 +431,6 @@ extension AgentModeViewModel {
         )
     }
 
-    func currentRemoteSelection(tabID: UUID, sessionID: UUID) -> AgentSessionResolvedConfiguration? {
-        guard let snapshot = runtimeHost.w25RemoteSessionSnapshotSync(
-            tabID: tabID,
-            expectedSessionID: sessionID,
-            availableAgents: []
-        ) else { return nil }
-        let model = remoteSelectableDiscoveryAgent(for: snapshot.selectedAgent).flatMap {
-            Self.discoveryModel(matching: snapshot.selectedModelRaw, in: $0)
-        }
-        return AgentSessionResolvedConfiguration(
-            agentRaw: snapshot.selectedAgent.rawValue,
-            modelRaw: model?.id ?? snapshot.selectedModelRaw,
-            reasoningEffortRaw: snapshot.selectedAgent.usesClaudeNativeRuntime
-                ? snapshot.selectedClaudeEffortRaw : snapshot.selectedReasoningEffortRaw
-        )
-    }
-
     func currentRemoteSelectionAsync(tabID: UUID, sessionID: UUID) async -> AgentSessionResolvedConfiguration? {
         guard let snapshot = await runtimeHost.w25RemoteSessionSnapshot(
             tabID: tabID,
@@ -599,6 +578,7 @@ extension AgentModeViewModel {
         return agent.models.first(where: \.available)
     }
 
+    @AgentSessionActor
     static func hasBlockingInteraction(_ session: TabSession) -> Bool {
         AgentSessionRuntimeHost.w25HasBlockingInteraction(session)
     }

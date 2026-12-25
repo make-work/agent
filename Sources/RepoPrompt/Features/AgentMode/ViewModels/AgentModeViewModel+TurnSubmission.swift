@@ -25,22 +25,23 @@ extension AgentModeViewModel {
     func hasCurrentRunCatalogRouteTokenInCurrentMCPServer(
         _ token: AgentSessionLinkRunCatalogRouteToken,
         tabID: UUID
-    ) -> Bool {
-        _ = mcpRuntime
-        return runtimeHost.w25HasCurrentRunCatalogRouteToken(token, tabID: tabID)
+    ) async -> Bool {
+        await runtimeHost.w25HasCurrentRunCatalogRouteToken(token, tabID: tabID)
     }
 
     /// Submit a user message to the agent
     func submitUserMessage(_ text: String) {
-        _ = submitUserTurn(text: text)
+        Task { [weak self] in
+            _ = await self?.submitUserTurn(text: text)
+        }
     }
 
     @discardableResult
-    func submitUserTurn(text: String) -> UserTurnSubmissionResult {
+    func submitUserTurn(text: String) async -> UserTurnSubmissionResult {
         guard let tabID = currentTabID else {
             return .blocked(message: "")
         }
-        return submitUserTurn(text: text, tabID: tabID)
+        return await submitUserTurn(text: text, tabID: tabID)
     }
 
     @discardableResult
@@ -127,14 +128,14 @@ extension AgentModeViewModel {
         return runtimeHost === host ? ObjectIdentifier(session) : nil
     }
 
-    private func w25Materialize(tabID: UUID, host: AgentSessionRuntimeHost) -> ObjectIdentifier? {
+    private func w25Materialize(tabID: UUID, host: AgentSessionRuntimeHost) async -> ObjectIdentifier? {
         guard runtimeHost === host else { return nil }
-        return ObjectIdentifier(session(for: tabID))
+        return await ObjectIdentifier(session(for: tabID))
     }
 
-    private func w25Claim(_ attempt: AgentComposerSubmitAttempt, host: AgentSessionRuntimeHost) -> AgentComposerSubmitClaimResult {
+    private func w25Claim(_ attempt: AgentComposerSubmitAttempt, host: AgentSessionRuntimeHost) async -> AgentComposerSubmitClaimResult {
         guard runtimeHost === host else { return .rejected(.missingSession) }
-        return claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
+        return await claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
     }
 
     private func w25CreateTab(_ claim: AgentComposerSubmitClaim, host: AgentSessionRuntimeHost) async -> UUID? {
@@ -259,27 +260,48 @@ extension AgentModeViewModel {
         )
     }
 
-    func isFreshFirstSendDestination(_ session: TabSession) -> Bool {
-        runtimeHost.w25IsFreshFirstSendDestination(session)
+    func isFreshFirstSendDestination(_ session: TabSession) async -> Bool {
+        await runtimeHost.w25IsFreshFirstSendDestination(session)
     }
 
     func preflightInitialUserTurn(
         text: String, session: TabSession, draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session
-    ) -> UserTurnSubmissionResult? {
-        runtimeHost.w25PreflightInitialUserTurn(text: text, session: session, draftOrigin: draftOrigin, bridge: w25UserTurnBridge)
+    ) async -> UserTurnSubmissionResult? {
+        await runtimeHost.w25PreflightInitialUserTurn(text: text, session: session, draftOrigin: draftOrigin, bridge: w25UserTurnBridge)
     }
 
     var w25UserTurnBridge: AgentSessionRuntimeHost.W25UserTurnBridge {
-        .init(
+        let hasAvailable = hasAvailableAgentProviders
+        let host = runtimeHost
+        let codexFenceMessage = CodexManagedSessionFence.shared.isFenced ? CodexManagedSessionFence.blockedMessage : nil
+        return .init(
             prepared: w25PreparedTurnBridge, availability: agentAvailabilityContext,
-            materialize: { [self] in session(for: $0) },
-            unavailableMessage: { [self] in unavailableAgentMessage(for: $0) },
-            retireTimedOutStop: { [self] in retireTimedOutManagedStopIfEligible($0) },
-            refreshSkills: { [weak self] in self?.scheduleSkillCatalogRefresh() },
-            codexFenceMessage: { CodexManagedSessionFence.shared.isFenced ? CodexManagedSessionFence.blockedMessage : nil },
+            materialize: { [self] tabID in await session(for: tabID) },
+            unavailableMessage: { agent in
+                if let message = agent.switchedOffMessage { return message }
+                if hasAvailable {
+                    return "\(agent.displayName) is not connected. Fork or start a new chat to switch providers, or connect it in Settings."
+                }
+                return "Connect a CLI provider in Settings before starting Agent Mode."
+            },
+            retireTimedOutStop: { [weak host] session in
+                guard let host, host.w25_retireTimedOutManagedStopIfEligible(for: session) != nil else { return false }
+                host.scope.presentation.requestUIRefresh(for: session, urgent: true)
+                return true
+            },
+            refreshSkills: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.scheduleSkillCatalogRefresh()
+                }
+            },
+            codexFenceMessage: { codexFenceMessage },
             hydrate: { [weak self] in await self?.prepareSessionForRunStart(tabID: $0, session: $1) },
-            isMarkedActive: { [weak self] in self?.tabsWithActiveAgentRun.contains($0) == true },
-            setMarkedActive: { [weak self] in self?.setAgentRunActive($0, isActive: $1) },
+            isMarkedActive: { [weak self] tabID in
+                await MainActor.run { self?.tabsWithActiveAgentRun.contains(tabID) == true }
+            },
+            setMarkedActive: { [weak self] tabID, active in
+                await MainActor.run { self?.setAgentRunActive(tabID, isActive: active) }
+            },
             publishRunStart: { [weak self] tabID, identity in
                 await self?.w25PublishRunStart(tabID: tabID, identity: identity)
             },
@@ -293,8 +315,8 @@ extension AgentModeViewModel {
         publishActiveAgentRunStartedAt(for: tabID, session: session)
     }
 
-    private func w25InitializeRunService() {
-        _ = runService
+    private func w25InitializeRunService() async {
+        _ = await w25_ensureRunService()
     }
 
     @discardableResult
@@ -311,8 +333,8 @@ extension AgentModeViewModel {
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil,
         waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil,
         stopFence: AgentRunStartStopFence? = nil
-    ) -> UserTurnSubmissionResult {
-        runtimeHost.w25SubmitUserTurn(
+    ) async -> UserTurnSubmissionResult {
+        await runtimeHost.w25SubmitUserTurn(
             text: text, tabID: tabID, codexAttemptID: codexAttemptID,
             rawDraftText: rawDraftText, composerOrigin: composerOrigin, isLocalComposerInput: isLocalComposerInput,
             providerSwitchClaim: providerSwitchClaim, remoteAttachments: remoteAttachments, remoteInterviewFirst: remoteInterviewFirst,
@@ -321,9 +343,9 @@ extension AgentModeViewModel {
     }
 
     #if DEBUG
-        func test_replaceSessionForDeferredHydration(tabID: UUID, with replacement: TabSession) {
+        func test_replaceSessionForDeferredHydration(tabID: UUID, with replacement: TabSession) async {
             precondition(replacement.tabID == tabID)
-            installRuntimeSession(replacement)
+            await installRuntimeSessionAsync(replacement)
         }
     #endif
 
@@ -398,8 +420,8 @@ extension AgentModeViewModel {
         itemID: UUID,
         reason: String,
         scope: AgentSessionRuntimeStore.Scope
-    ) {
-        runtimeHost.w25RemoveUnconfirmedOptimisticCodexUserItem(
+    ) async {
+        await runtimeHost.w25RemoveUnconfirmedOptimisticCodexUserItem(
             session: session, itemID: itemID, reason: reason, originalScope: scope, log: { Self.steeringDebugLog($0) }
         )
     }

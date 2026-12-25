@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptShared
 
@@ -173,7 +174,7 @@ package struct AgentSessionLinkSendLiveness: Equatable, Sendable {
 /// Synchronous MainActor probe re-read at every fence the send transaction crosses.
 ///
 /// A closure rather than a host reference so the transaction can read these facts and nothing else.
-package typealias AgentSessionLinkSendLivenessProbe = @MainActor () -> AgentSessionLinkSendLiveness
+package typealias AgentSessionLinkSendLivenessProbe = @AgentSessionActor () -> AgentSessionLinkSendLiveness
 
 // MARK: - Commit fence
 

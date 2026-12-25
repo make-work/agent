@@ -1,11 +1,12 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionComposerSubmitClaim {
     func retainPeerInput(_ peerInput: (any AgentPeerComposerInput)?) {
         cancellation.peerInput = peerInput
@@ -26,7 +27,7 @@ extension AgentSessionComposerSubmitClaim {
     }
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionComposerSubmitRuntime {
     static func beginInitialWorktreePreparation(for session: AgentTabSession) {
         session.isPreparingInitialWorktree = true
@@ -61,7 +62,7 @@ extension AgentSessionComposerSubmitRuntime {
         session.pendingTaggedFileAttachments.removeAll { fileIDs.contains($0.id) }
     }
 
-    static func beginComputerUseRevocation(for session: AgentTabSession) -> @MainActor () -> Void {
+    static func beginComputerUseRevocation(for session: AgentTabSession) -> @AgentSessionActor () -> Void {
         session.codexController?.revokeComputerUseAutoApproval()
         return session.holdCodexComputerUseAdmission()
     }

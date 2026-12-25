@@ -1,9 +1,10 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Process-wide hook that lets runtime code notify the app's MCP server layer that catalog
 /// advertisements may have changed without coupling `RepoPromptAgentRuntime` to `ServerNetworkManager`.
-@MainActor
+@AgentSessionActor
 package enum AgentRuntimeCatalogAdvertisementSignal {
     package static var onChange: (@Sendable (UUID?) -> Void)?
 
@@ -19,7 +20,7 @@ package enum AgentRuntimeCatalogAdvertisementSignal {
 ///
 /// The persistent session ID scopes the lookup, never grants authority. Unscoped changes
 /// (such as window closure) require a topology-wide audit.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionLinkCandidateReadinessSignal {
     package static var onChange: ((UUID?) -> Void)?
 
@@ -39,7 +40,7 @@ package enum AgentSessionLinkCandidateReadinessSignal {
 /// link exists. The closures stay `nil` until a bridge attaches to a live host, so a workspace rename
 /// or a global worktree-label edit in a headless context — or in a focused test — never forces
 /// domain-runtime composition just to repaint a label.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionLinkLocationInvalidationSink {
     /// Exact target incarnations whose effective location label just changed.
     package static var refreshExactTargets: ((Set<DomainAgentSessionLinkEndpointIdentity>) -> Void)?
@@ -68,7 +69,7 @@ package enum AgentSessionLinkLocationInvalidationSink {
 /// The seam is deliberately `(window, tab)`-scoped rather than session-UUID-scoped. A session UUID
 /// can be live in more than one window at once, so escalating one removed tab to a UUID-wide
 /// invalidation would revoke a different window's still-valid grants.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionLinkInvalidationSink {
     package static var invalidateBinding: ((Int, UUID, DomainAgentSessionLinkRevocationReason) -> Void)?
     /// Advertisement only — never revocation or a grant. Carries the retired session UUID captured

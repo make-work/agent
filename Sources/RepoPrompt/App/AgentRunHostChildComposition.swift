@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -10,11 +11,11 @@ import RepoPromptWorkspaceCore
 
 /// App wiring only. This creates a child route and empty scope; publishing a carrier and
 /// admitting a provider still belong to the exact workspace and session transactions.
-@MainActor
+@AgentSessionActor
 enum AgentRunHostChildComposition {
     static func compose(
         from parent: AgentRunHostAdmission, childSessionID: UUID,
-        displayName: @escaping @MainActor (UUID) -> String
+        displayName: @escaping @AgentSessionActor (UUID) -> String
     ) async throws -> AgentSessionRuntimeHost {
         let folders = try await parent.rootLease()
         guard folders.hasEveryFolder else {
@@ -149,9 +150,9 @@ extension AgentRunHostStartTransaction {
         for target: AgentMCPStartWorktreeCoordinator.Request.Target, from source: AgentRunHostAdmission,
         host: AgentSessionRuntimeHost, command: AgentSessionRuntimeStore.Command, stopFence: AgentRunStartStopFence,
         expiry: AgentRunStartExpiry? = nil,
-        validatesCarrier: @escaping @MainActor (DomainWorkspaceSnapshot) -> Bool = { _ in true },
+        validatesCarrier: @escaping @AgentSessionActor (DomainWorkspaceSnapshot) -> Bool = { _ in true },
         proposedParentID: UUID? = nil,
-        requireTarget: @escaping @MainActor () throws -> Void
+        requireTarget: @escaping @AgentSessionActor () throws -> Void
     ) async throws -> String? {
         let workspace = try await source.canonicalWorkspace()
         let folders = try await source.rootLease()

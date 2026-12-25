@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
@@ -1125,7 +1126,7 @@ package struct AgentSessionLinkDecoratedProviderText {
 /// rule an observer that never completes a turn could retain one rendered fragment per attempt.
 ///
 /// Nothing here is persisted: links do not survive a restart, so neither may an owed supplement.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionLinkOutboundPromptClaimStore {
     /// Hard per-observer ceiling on unaccepted claims. Eviction is oldest-first: a claim that has sat
     /// unaccepted through this many later dispatches is not coming back, and the current dispatch's

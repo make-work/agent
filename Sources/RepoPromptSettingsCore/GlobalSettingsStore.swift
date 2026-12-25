@@ -8,8 +8,7 @@ import RepoPromptShared
 
 // MARK: - Codex Hook Approval Settings
 
-@MainActor
-package protocol CodexHookApprovalSettingsProviding {
+package protocol CodexHookApprovalSettingsProviding: Sendable {
     func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool
 }
 
@@ -1477,13 +1476,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         scalarPreferences.agentMode?.codexHookApprovalStrictModeWorkspaceOverrides?[workspaceID.uuidString]
     }
 
-    package func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
-        if let workspaceID,
-           let workspaceOverride = codexHookApprovalStrictModeWorkspaceOverride(workspaceID: workspaceID)
-        {
-            return workspaceOverride
-        }
-        return globalCodexHookApprovalStrictModeEnabled()
+    package nonisolated func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
+        sessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
     }
 
     package func setGlobalCodexHookApprovalStrictModeEnabled(_ enabled: Bool, commit: Bool = true) {
@@ -2209,7 +2203,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         return trimmed
     }
 
-    package static func isValidWorktreeColorHex(_ value: String) -> Bool {
+    package nonisolated static func isValidWorktreeColorHex(_ value: String) -> Bool {
         let scalars = Array(value.unicodeScalars)
         guard scalars.count == 7, scalars.first == "#" else { return false }
         return scalars.dropFirst().allSatisfy { scalar in

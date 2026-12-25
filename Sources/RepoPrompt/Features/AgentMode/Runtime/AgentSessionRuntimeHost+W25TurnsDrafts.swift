@@ -178,6 +178,7 @@ extension AgentSessionRuntimeHost {
             isOwnedByCurrentViewModel: scope.sessions[session.tabID] === session,
             claudeEffortLevel: claudeCoordinator.displayedClaudeEffortLevel(for: session),
             canQueueWhileRunning: w25CanQueueComposerMessage(for: session),
+            returnMustWait: w25ReturnMustWait(for: session),
             queuedMessages: session.userQueuedComposerMessages { w25CanPromoteQueuedComposerMessage($0, for: session) }
         )
     }
@@ -200,18 +201,35 @@ extension AgentSessionRuntimeHost {
         session: AgentTabSession?, selectedAgent: AgentProviderKind, selectedModelRaw: String,
         openCodeModelParameterObservation: OpenCodeACPModelParameterSnapshot?, fallbackWorkspacePath: String?
     ) -> [AgentComposerModelParameterControlProps] {
+        Self.w25ACPModelParameterControls(
+            worktreeBindings: session?.worktreeBindings,
+            persistedSelections: session?.acpModelParameterSelections ?? [],
+            selectedAgent: selectedAgent,
+            selectedModelRaw: selectedModelRaw,
+            openCodeModelParameterObservation: openCodeModelParameterObservation,
+            fallbackWorkspacePath: fallbackWorkspacePath
+        )
+    }
+
+    nonisolated static func w25ACPModelParameterControls(
+        worktreeBindings: [AgentSessionWorktreeBinding]?,
+        persistedSelections: [ACPModelParameterSelection],
+        selectedAgent: AgentProviderKind,
+        selectedModelRaw: String,
+        openCodeModelParameterObservation: OpenCodeACPModelParameterSnapshot?,
+        fallbackWorkspacePath: String?
+    ) -> [AgentComposerModelParameterControlProps] {
         guard let providerID = selectedAgent.acpProviderID else { return [] }
         let workspacePath: String?
         do {
-            workspacePath = try session.map {
-                try AgentWorktreeRuntimeWorkspaceResolver.effectiveWorkspacePath(bindings: $0.worktreeBindings, fallbackWorkspacePath: fallbackWorkspacePath)
+            workspacePath = try worktreeBindings.map {
+                try AgentWorktreeRuntimeWorkspaceResolver.effectiveWorkspacePath(bindings: $0, fallbackWorkspacePath: fallbackWorkspacePath)
             } ?? fallbackWorkspacePath
         } catch {
             // A failed authority lookup is not a successful OpenCode lookup in the nil-workspace context.
             guard providerID != .openCode else { return [] }
             workspacePath = nil
         }
-        let persistedSelections = session?.acpModelParameterSelections ?? []
         let savedSelections = ACPModelParameterResolver.effectiveSelections(
             providerID: providerID, selectedModelRaw: selectedModelRaw, persistedSelections: persistedSelections
         )
@@ -345,7 +363,7 @@ extension AgentSessionRuntimeHost {
 
     func w25RestoreComposerDraft(
         tabID: UUID, text: String, message: String, strategy: AgentDraftRestorationStrategy, operation: AgentComposerDraftRestorationOperation?,
-        publish: (UUID, String, AgentComposerDraftRestorationEvent) -> Void
+        publish: @Sendable (UUID, String, AgentComposerDraftRestorationEvent) -> Void
     ) {
         let outcome = scope.drafts.performRestoreDraft(
             tabID: tabID, text: text, message: message, strategy: .init(strategy), operation: operation.map(AgentSessionDraftRuntime.RestorationOperationPayload.init)
@@ -356,7 +374,7 @@ extension AgentSessionRuntimeHost {
     func w25RestoreRejectedManualSubmissionComposerState(
         tabID: UUID, session: AgentTabSession, draftText: String, attachments: [AgentFileAttachment], taggedFiles: [AgentTaggedFileAttachment],
         workflow: AgentWorkflowDefinition?, workflowMutationGeneration: UInt64?, message: String,
-        originalScope: AgentSessionRuntimeStore.Scope?, publishWorkflow: (AgentWorkflowDefinition?) -> Void
+        originalScope: AgentSessionRuntimeStore.Scope?, publishWorkflow: @Sendable (AgentWorkflowDefinition?) -> Void
     ) -> Bool {
         let owner = originalScope ?? scope
         guard tabID == session.tabID, owner.drafts.restoreRejectedSubmission(
@@ -367,7 +385,7 @@ extension AgentSessionRuntimeHost {
         return true
     }
 
-    func w25StoreDraftText(tabID: UUID, text: String, acknowledgingThrough sequence: UInt64, publish: (UUID, String) -> Void) {
+    func w25StoreDraftText(tabID: UUID, text: String, acknowledgingThrough sequence: UInt64, publish: @Sendable (UUID, String) -> Void) {
         let outcome = scope.drafts.performStoreDraft(tabID: tabID, text: text, acknowledgingThrough: sequence)
         if !outcome.hadRuntime { publish(tabID, outcome.previousText) }
     }
@@ -510,7 +528,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25PublishAttachmentFailures(
-        _ messages: [String], session: @autoclosure () -> AgentTabSession?, refreshNotice: () -> Void
+        _ messages: [String], session: @autoclosure () -> AgentTabSession?, refreshNotice: @Sendable () -> Void
     ) {
         guard !messages.isEmpty, let session = session() else { return }
         if w25PublishAttachmentFailures(messages, to: session) { refreshNotice() }
@@ -531,7 +549,7 @@ extension AgentSessionRuntimeHost {
         return false
     }
 
-    func w25AcknowledgeAttachmentNotice(_ notice: AgentImageAttachmentNoticeProps, session: AgentTabSession, refreshNotice: () -> Void) {
+    func w25AcknowledgeAttachmentNotice(_ notice: AgentImageAttachmentNoticeProps, session: AgentTabSession, refreshNotice: @Sendable () -> Void) {
         guard scope.sessions[notice.tabID] === session,
               AgentSessionAttachmentRuntime.acknowledgeAttachmentNotice(notice.id, for: session) else { return }
         refreshNotice()
@@ -576,14 +594,14 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25AttachmentLocation(
-        session: AgentTabSession, workspaceDirectory: URL?, retainedRootOverride: (() -> URL?)?,
-        workspaceLocation: (UUID?) -> (retainedRoot: URL?, sessionLocation: WorkspaceSessionLocation?)
-    ) -> AgentSessionAttachmentLocation? {
+        session: AgentTabSession, workspaceDirectory: URL?, retainedRootOverride: (@Sendable () -> URL?)?,
+        workspaceLocation: @Sendable (UUID?) async -> (retainedRoot: URL?, sessionLocation: WorkspaceSessionLocation?)
+    ) async -> AgentSessionAttachmentLocation? {
         guard let workspaceDirectory else { return nil }
         if let retainedRootOverride {
             return .init(workspaceDirectory: workspaceDirectory, retainedRoot: retainedRootOverride()?.standardizedFileURL)
         }
-        let location = workspaceLocation(session.persistentSessionBindingIdentity?.workspaceID)
+        let location = await workspaceLocation(session.persistentSessionBindingIdentity?.workspaceID)
         return .init(workspaceDirectory: workspaceDirectory, retainedRoot: location.retainedRoot, sessionLocation: location.sessionLocation)
     }
 
@@ -817,14 +835,14 @@ extension AgentSessionRuntimeHost {
         case refused(message: String)
     }
 
-    // Synchronous presentation admission for untouched composer callers. Queue state and
+    // Presentation admission for composer callers. Queue state and
     // reservation completion remain owned here, including after prepared input suspends.
-    struct W25QueueAdmission {
-        let input: () -> AgentSessionProviderInputRuntime
-        let disabledReason: (UUID, AgentTabSession) -> String?
-        let publishWorkflow: (UUID, AgentWorkflowDefinition?) -> Void
-        let makeTarget: (UUID, AgentTabSession) -> AgentComposerSubmitTarget?
-        let claim: (AgentComposerSubmitAttempt) -> AgentSessionComposerSubmitClaimResult
+    struct W25QueueAdmission: Sendable {
+        let input: @AgentSessionActor () -> AgentSessionProviderInputRuntime
+        let disabledReason: @AgentSessionActor (UUID, AgentTabSession) -> String?
+        let publishWorkflow: @Sendable (UUID, AgentWorkflowDefinition?) -> Void
+        let makeTarget: @AgentSessionActor (UUID, AgentTabSession) -> AgentComposerSubmitTarget?
+        let claim: @AgentSessionActor (AgentComposerSubmitAttempt) -> AgentSessionComposerSubmitClaimResult
         let prepared: W25PreparedTurnBridge
         let staleMessage: String
     }
@@ -1036,10 +1054,15 @@ extension AgentSessionRuntimeHost {
         }
     }
 
+    func w25SendReadyMessages(tabID: UUID, mayInterrupt: Bool, admission: W25QueueAdmission) {
+        guard let session = scope.sessions[tabID] else { return }
+        w25SendReadyMessages(in: session, mayInterrupt: mayInterrupt, admission: admission)
+    }
+
     /// Cancels an unreserved queued composer message and restores its draft, tagged files,
     /// and generation-matched workflow back into the composer.
     @discardableResult
-    func w25CancelQueuedComposerMessage(tabID: UUID, id: UUID, publishWorkflow: (UUID, AgentWorkflowDefinition?) -> Void) -> Bool {
+    func w25CancelQueuedComposerMessage(tabID: UUID, id: UUID, publishWorkflow: @Sendable (UUID, AgentWorkflowDefinition?) -> Void) -> Bool {
         guard let session = scope.sessions[tabID], w25CanEditQueue(session),
               scope.drafts.cancelQueuedComposerInstruction(id, for: session) else { return false }
         publishWorkflow(tabID, session.selectedWorkflow)
@@ -1049,7 +1072,7 @@ extension AgentSessionRuntimeHost {
 
     /// Send the captured input through the same steering route as Return, without consuming a newer draft.
     func w25PromoteQueuedComposerMessageToSteer(
-        tabID: UUID, id: UUID, mayInterrupt: Bool, admission: W25QueueAdmission, onAccepted: (() -> Void)? = nil
+        tabID: UUID, id: UUID, mayInterrupt: Bool, admission: W25QueueAdmission, onAccepted: (@AgentSessionActor () -> Void)? = nil
     ) -> W25TurnSubmissionResult {
         guard let session = scope.sessions[tabID],
               let instruction = session.pendingInstructions.first(where: { $0.queuedTurn?.id == id }),
@@ -1218,7 +1241,7 @@ extension AgentSessionRuntimeHost {
             publishRunStart: { _, _ in }, clearMarkedActive: { _ in }, initializeRunService: {}
         )
         var pending: Task<W25TurnSubmissionResult, Never>?
-        let result = w25SubmitUserTurn(
+        let result = await w25SubmitUserTurn(
             text: text, tabID: tabID, rawDraftText: rawDraftText, providerSwitchClaim: claim,
             remoteAttachments: remoteAttachments, scheduledProviderSwitchSubmission: { pending = $0 },
             stopFence: .init(session: session), bridge: bridge

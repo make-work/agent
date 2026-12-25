@@ -58,7 +58,7 @@ extension AgentModeViewModel {
         )
     }
 
-    private var allowsHeadlessActiveTranscriptBindingPublication: Bool {
+    var allowsHeadlessActiveTranscriptBindingPublication: Bool {
         #if DEBUG
             if test_currentTabIDOverride != nil {
                 return false
@@ -1483,13 +1483,15 @@ extension AgentModeViewModel {
         guard let tabID = requested ?? currentTabID else { return }
         let isCurrentTab = tabID == currentTabID
         if isCurrentTab {
-            _ = session(for: tabID)
             selectedWorkflow = workflow
         } else if sessions[tabID] == nil {
             return
         }
         let host = runtimeHost
         Task { [weak self] in
+            if isCurrentTab {
+                _ = await self?.session(for: tabID)
+            }
             let outcome = await host.w25SelectWorkflow(
                 workflow,
                 tabID: tabID,
@@ -1524,12 +1526,14 @@ extension AgentModeViewModel {
         tabID: UUID,
         state: AgentTranscriptAutoFollowArmingState
     ) {
-        _ = session(for: tabID)
         if tabID == currentTabID {
             syncActiveTranscriptFollowBindings(tabID: tabID, armingState: state)
         }
         let host = runtimeHost
-        Task { _ = await host.w25SetTranscriptAutoFollowArmingState(state, tabID: tabID) }
+        Task { [weak self] in
+            _ = await self?.session(for: tabID)
+            _ = await host.w25SetTranscriptAutoFollowArmingState(state, tabID: tabID)
+        }
     }
 
     func refreshDerivedTranscriptState(

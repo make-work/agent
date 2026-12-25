@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 /// The originating writer owns relocation through terminal drain, binding publication and launch.
@@ -10,7 +11,7 @@ extension AgentSessionWorktreeRuntime {
     /// or publishing any change. A different writer cannot acquire the scheduled transition.
     func scheduleSelfWorktreeRelocation(
         _ desiredBindings: [AgentSessionWorktreeBinding], admission: AgentSessionWorktreeRuntime.Admission,
-        originRunID: UUID, originRunAttemptID: UUID, beforeRecord: @MainActor () async throws -> Void
+        originRunID: UUID, originRunAttemptID: UUID, beforeRecord: @AgentSessionActor () async throws -> Void
     ) async throws -> AgentSelfWorktreeRelocation? {
         guard let scope, admission.command.writer.scope === scope else { throw TransitionError.stale }
         try admission.requireCurrent()
@@ -80,7 +81,7 @@ extension AgentSessionWorktreeRuntime {
         session: AgentTabSession,
         revision: AgentRunTerminalCommitRevision,
         publication: AgentRunTerminalPublicationResult,
-        teardownSettled: @escaping @MainActor () -> Bool
+        teardownSettled: @escaping @AgentSessionActor () -> Bool
     ) {
         guard var pending = session.pendingSelfWorktreeRelocation,
               pending.phase == .scheduled,
@@ -134,7 +135,7 @@ extension AgentSessionWorktreeRuntime {
     private func applySelfWorktreeRelocation(
         _ pending: AgentSelfWorktreeRelocation,
         session: AgentTabSession,
-        teardownSettled: @escaping @MainActor () -> Bool
+        teardownSettled: @escaping @AgentSessionActor () -> Bool
     ) async {
         let stopFence = pending.stopFence
         guard let command = try? terminalCommand(for: pending.writer),
@@ -263,7 +264,7 @@ extension AgentSessionWorktreeRuntime {
         session: AgentTabSession,
         command: AgentSessionRuntimeStore.Command,
         reservedContinuation: Bool,
-        launcher: @MainActor (AgentSessionRuntimeStore.Command, String, AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder) async -> Void
+        launcher: @AgentSessionActor (AgentSessionRuntimeStore.Command, String, AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder) async -> Void
     ) async {
         guard command.writer.isCurrent else {
             releaseSelfWorktreeRelocationReservation(session, owner: pending.id, reserved: reservedContinuation)

@@ -157,10 +157,6 @@ struct AgentModeSidebarSessionBuilder {
                     resolvedSnapshots[entry.tabID] = LiveSessionSnapshot(directoryEntry: entry)
                 }
             }
-            // W4-REMOVE: Legacy compatibility fallback for unregistered in-memory sessions until W4 updates W25-2 & Tests/.
-            for (tabID, session) in sessions where resolvedSnapshots[tabID] == nil {
-                resolvedSnapshots[tabID] = session.w25SidebarLiveSessionSnapshot()
-            }
         }
         self.init(
             allTabs: allTabs,
@@ -219,7 +215,7 @@ struct AgentModeSidebarSessionBuilder {
         return result
     }
 
-    static func preferredSidebarEntry(
+    nonisolated static func preferredSidebarEntry(
         for tabID: UUID,
         tabName: String? = nil,
         sessionIndex: [UUID: AgentSessionIndexEntry]
@@ -431,7 +427,7 @@ struct AgentModeSidebarSessionBuilder {
         )
     }
 
-    static func preferredSidebarEntry(
+    nonisolated static func preferredSidebarEntry(
         for tabID: UUID,
         tabName: String?,
         entries: [AgentSessionIndexEntry]
@@ -973,7 +969,7 @@ struct AgentModeSidebarSessionBuilder {
         )
     }
 
-    private static func normalizedSessionTitle(_ raw: String?) -> String {
+    private nonisolated static func normalizedSessionTitle(_ raw: String?) -> String {
         AgentSessionRestoreSupport.normalizedSessionTitle(raw)
     }
 

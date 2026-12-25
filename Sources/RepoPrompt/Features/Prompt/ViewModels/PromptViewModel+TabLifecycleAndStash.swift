@@ -252,7 +252,7 @@ extension PromptViewModel {
         subtractDirtyTabIDs(resolvedIDs)
         // Detach the committed stash's runtime before listeners or activation can restore it.
         let settleExactStash: ExactStashSettlement? = if reason == .stash, validateBeforeRequiredSave != nil {
-            composeTabsRemovalPreflight?.prepareExactStash?(
+            await composeTabsRemovalPreflight?.prepareExactStash?(
                 Dictionary(uniqueKeysWithValues: stashedTabs.filter { newStashIDs[$0.tab.id] == $0.id }.map { ($0.tab.id, $0.tab.activeAgentSessionID) }),
                 workspace.id
             )

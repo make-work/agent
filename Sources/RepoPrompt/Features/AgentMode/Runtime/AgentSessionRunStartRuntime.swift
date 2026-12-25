@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
@@ -6,26 +7,26 @@ import RepoPromptAIContracts
 /// workspace/creation/input authorities for this request, not an implementation of `start`.
 /// These inputs are still presentation-composed in the legacy host; they must be replaced with
 /// canonical runtime composition before sharing writers or retiring the prepared-window path.
-@MainActor
+@AgentSessionActor
 final class AgentSessionRunStartRuntime {
     typealias BindingAdmission = AgentSessionPersistenceRuntime.Admission
 
     struct Environment {
-        let currentWorkspaceID: @MainActor () -> UUID?
-        let prepareSession: @MainActor (AgentTabSession) async -> Void
-        let availabilityFailure: @MainActor (AgentProviderKind) -> String?
-        let bindSession: @MainActor (AgentTabSession) -> BindingAdmission?
-        let providerSwitchRefusal: @MainActor (AgentTabSession) -> String
+        let currentWorkspaceID: @AgentSessionActor () -> UUID?
+        let prepareSession: @AgentSessionActor (AgentTabSession) async -> Void
+        let availabilityFailure: @AgentSessionActor (AgentProviderKind) -> String?
+        let bindSession: @AgentSessionActor (AgentTabSession) async -> BindingAdmission?
+        let providerSwitchRefusal: @AgentSessionActor (AgentTabSession) -> String
         let input: AgentSessionProviderInputRuntime
-        let workspacePaths: @MainActor () -> [String]
-        let inputWorkspace: @MainActor (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
-        let initialThreadInput: @MainActor (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
-        let composition: @MainActor () -> AgentModeRunComposition
+        let workspacePaths: @AgentSessionActor () -> [String]
+        let inputWorkspace: @AgentSessionActor (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
+        let initialThreadInput: @AgentSessionActor (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
+        let composition: @AgentSessionActor () -> AgentModeRunComposition
         var hostResources: AgentSessionHostStartupResources?
-        var captureVisualProviderLaunchInput: (@MainActor (AgentSessionRuntimeStore.Command) throws -> AgentProviderLaunchInput)?
+        var captureVisualProviderLaunchInput: (@AgentSessionActor (AgentSessionRuntimeStore.Command) async throws -> AgentProviderLaunchInput)?
         var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder = .beforeSkillExpansion
         #if DEBUG
-            var test_startOverride: (@MainActor (AgentTabSession, String, String) async -> Bool)?
+            var test_startOverride: (@AgentSessionActor (AgentTabSession, String, String) async -> Bool)?
         #endif
     }
 
@@ -300,7 +301,7 @@ final class AgentSessionRunStartRuntime {
                 owner.mcp.handleObservedMCPStateChange(for: session)
             }
         }
-        guard let bindingAdmission = environment.bindSession(session) else {
+        guard let bindingAdmission = await environment.bindSession(session) else {
             let message = "The tab could not be bound to an agent session."
             startOutcome?.recordStartFailure(message: message)
             return .failed(message: message)
@@ -354,7 +355,7 @@ final class AgentSessionRunStartRuntime {
         let visualLaunchInput: AgentProviderLaunchInput?
         do {
             if environment.hostResources == nil, directStartOptions.externalInputFence != nil {
-                guard let captured = try environment.captureVisualProviderLaunchInput?(command) else {
+                guard let captured = try await environment.captureVisualProviderLaunchInput?(command) else {
                     throw AgentHostWorkspaceResources.Failure.authorityUnavailable
                 }
                 visualLaunchInput = captured
@@ -557,7 +558,7 @@ final class AgentSessionRunStartRuntime {
         attachments: [AgentFileAttachment], taggedFiles: [AgentTaggedFileAttachment],
         draftText: String, userItem: AgentChatItem, localComposerCandidate: UUID?,
         skipsSlashExpansion: Bool, providerTaggedFiles: [AgentTaggedFileAttachment]? = nil,
-        waitedForAdoption: Bool = false, accepted: (@MainActor () -> Void)? = nil,
+        waitedForAdoption: Bool = false, accepted: (@AgentSessionActor () -> Void)? = nil,
         inputAdmission: AgentSessionProviderInputRuntime.Admission? = nil
     ) -> Bool {
         guard let owner = scope, owner.sessions[session.tabID] === session,

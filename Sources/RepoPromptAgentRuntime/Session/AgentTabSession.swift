@@ -9,10 +9,10 @@ import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 
 package extension AgentQuietMarkerProducerLifetime {
-    @MainActor
+    @AgentSessionActor
     convenience init(wakeID: UUID, binding: AgentSessionRestorationBindingToken, session: AgentTabSession) {
         self.init { [weak session, binding, wakeID] in
-            Task { @MainActor in
+            Task { @AgentSessionActor in
                 guard let session, session.currentRestorationBindingToken == binding else { return }
                 session.retireQuietUnmaterializedWake(wakeID)
             }
@@ -24,16 +24,16 @@ package extension AgentQuietMarkerProducerLifetime {
 
 /// Authoritative per-tab Agent Mode state for session binding, creation, runs, and the transcript.
 /// Presentation observes this state through the existing session observation callbacks.
-@MainActor
+@AgentSessionActor
 package final class AgentTabSession: ClaudeCoordinatorSession {
-    package typealias SessionCallback = @MainActor (AgentTabSession) -> Void
-    package typealias VoidCallback = @MainActor () -> Void
-    package typealias BoolCallback = @MainActor (Bool) -> Void
-    package typealias SourceItemsChangeCallback = @MainActor (AgentTabSession, AgentSourceItemsMutation) -> Void
-    package typealias OverseerActivationCallback = @MainActor (AgentTabSession, AgentSessionOverseerActivation) -> Void
-    package typealias Predicate = @MainActor () -> Bool
+    package typealias SessionCallback = @AgentSessionActor (AgentTabSession) -> Void
+    package typealias VoidCallback = @AgentSessionActor () -> Void
+    package typealias BoolCallback = @AgentSessionActor (Bool) -> Void
+    package typealias SourceItemsChangeCallback = @AgentSessionActor (AgentTabSession, AgentSourceItemsMutation) -> Void
+    package typealias OverseerActivationCallback = @AgentSessionActor (AgentTabSession, AgentSessionOverseerActivation) -> Void
+    package typealias Predicate = @AgentSessionActor () -> Bool
 
-    package let tabID: UUID
+    package nonisolated let tabID: UUID
     package var quietLedger = AgentRunQuietLedger() {
         didSet {
             guard oldValue.displayCandidate != quietLedger.displayCandidate else { return }
@@ -245,7 +245,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         draftIntake = (binding, generation, pending + 1)
         if !wasOccupied { noteDraftOccupancyChanged() }
         return AnyCancellable { [weak self] in
-            Task { @MainActor in
+            Task { @AgentSessionActor in
                 guard let self, let intake = self.draftIntake, intake.binding == binding, intake.generation == generation,
                       self.hasDraftIntake else { return }
                 self.draftIntake = intake.count > 1 ? (binding, generation, intake.count - 1) : nil
@@ -990,7 +990,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     // Direct sends need the original writer, a live tab and a fresh idle submission.
     // PendingInstruction cannot retain that proof and may be consumed by a running agent.
-    package typealias DirectFollowUp = @MainActor @Sendable () async -> Void
+    package typealias DirectFollowUp = @AgentSessionActor @Sendable () async -> Void
     private var directFollowUps: [(message: AgentChatItem, binding: AgentPersistentSessionBindingIdentity?, submit: DirectFollowUp)] = []
 
     var directFollowUpDrafts: [AgentQueuedDraft] {

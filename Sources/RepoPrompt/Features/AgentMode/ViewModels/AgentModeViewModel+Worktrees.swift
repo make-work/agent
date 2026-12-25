@@ -238,17 +238,9 @@ extension AgentModeViewModel {
     func commitWorktreeBindings(
         _ bindings: [AgentSessionWorktreeBinding],
         to session: TabSession
-    ) -> [AgentSessionWorktreeBinding] {
-        // W4-REMOVE: sync compat for tests (NewWindowInitialSelectionTests,
-        // AgentSessionLinkLocationPresentationRefreshTests) & MCPControlPlane.
+    ) async -> [AgentSessionWorktreeBinding] {
         let tabID = w25_tabID(for: session) ?? session.tabID
-        let previousLocation = worktreeOversightLocationSnapshot(forTabID: tabID)
-        guard let committed = runtimeSessionStore.worktrees.commitBindings(bindings, to: session) else {
-            return w25_tabSessionSnapshotsByTabID[tabID]?.worktreeBindings ?? []
-        }
-        w25_tabSessionSnapshotsByTabID[tabID]?.worktreeBindings = bindings
-        presentWorktreeBindingChange(committed.change, from: previousLocation)
-        return committed.previousBindings
+        return await w25_commitWorktreeBindings(bindings, tabID: tabID)
     }
 
     func worktreeOversightLocationSnapshot(forTabID tabID: UUID) -> AgentSessionWorktreeRuntime.OversightLocationSnapshot? {
@@ -374,7 +366,7 @@ extension AgentModeViewModel {
         initializationHintsByBindingID: [String: WorkspaceRootMaterializationHint] = [:],
         beforeCommit: (@MainActor () async throws -> Void)? = nil,
         revalidateAuthority: (@MainActor () async throws -> Void)? = nil,
-        commitAuthority: (@MainActor (@MainActor () throws -> Void) throws -> Void)? = nil,
+        commitAuthority: W25WorktreeCommitAuthority? = nil,
         afterCommit: (@MainActor () -> Void)? = nil
     ) async throws -> [AgentSessionWorktreeBinding] {
         let sendableBefore: (@Sendable () async throws -> Void)? = beforeCommit.map { hook in

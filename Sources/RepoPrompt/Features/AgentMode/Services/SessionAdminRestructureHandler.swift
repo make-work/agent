@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -13,7 +14,7 @@ import RepoPromptDomainRuntime
 ///   untouched. `reparent` needs both endpoints in scope, and neither `reparent` nor `adopt` may
 ///   change the membership of any live scope outside the caller's own chain (S9).
 /// - `attenuate` creates a nested sub-scope for a member without a prompt, via the scope runtime.
-@MainActor
+@AgentSessionActor
 final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationHandler {
     let operations: Set<DomainAgentSessionTargetOperation> = [
         .adminLink, .adminUnlink, .adminReparent, .adminAdopt, .adminAttenuate

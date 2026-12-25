@@ -430,7 +430,7 @@ extension MCPTabContent {
         }, uniquingKeysWith: { first, _ in first })
         return .init(tabs: tabs) { tabs in
             AgentModeSidebarSessionBuilder(
-                allTabs: tabs, rowTabs: tabs.filter { $0.activeAgentSessionID != nil }, sessions: [:],
+                allTabs: tabs, rowTabs: tabs.filter { $0.activeAgentSessionID != nil }, sessionSnapshots: [:],
                 authoritativeSessionIDByTabID: Dictionary(
                     tabs.compactMap { tab in tab.activeAgentSessionID.map { (tab.id, $0) } }, uniquingKeysWith: { first, _ in first }
                 ),
@@ -613,9 +613,9 @@ extension AgentRunHostAdmission {
         let changesModel = AgentMCPToolHelpers.normalizedString(args["model_id"]) != nil
             || AgentMCPToolHelpers.normalizedString(args["reasoning_effort"]) != nil || args["model_parameters"] != nil
 
-        let manager = WindowStatesManager.shared
-        manager.beginPreparedOversightPreparation(id)
-        defer { manager.endPreparedOversightPreparation(id) }
+        let coordinator = await AgentSessionLinksHostCoordinator.resolveSharedCoordinator()
+        coordinator.beginPreparedOversightPreparation(id)
+        defer { coordinator.endPreparedOversightPreparation(id) }
         let writer: AgentSessionRuntimeStore.Writer
         do {
             writer = try await loadedWriter(id)
@@ -676,7 +676,7 @@ extension AgentRunHostAdmission {
             }
             throw error
         }
-        manager.retainChildControl(command, host: host)
+        coordinator.retainChildControl(command, host: host)
         await followChat(of: writer)
         return .object(AgentManageMCPToolService.summary(writer))
     }

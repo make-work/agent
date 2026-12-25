@@ -111,21 +111,25 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    struct W25VisualWorkspaceSnapshot {
+    struct W25VisualWorkspaceSnapshot: Sendable {
         let fallbackWorkspacePath: String?
-        let isCurrent: @MainActor () -> Bool
+        let isCurrent: @Sendable () -> Bool
     }
 
     func w25_captureVisualProviderLaunchInput(
         for command: AgentSessionRuntimeStore.Command,
-        captureWorkspace: @MainActor (UUID) -> W25VisualWorkspaceSnapshot?
-    ) throws -> AgentProviderLaunchInput {
+        captureWorkspace: @MainActor (UUID) async -> W25VisualWorkspaceSnapshot?
+    ) async throws -> AgentProviderLaunchInput {
         try command.requireCurrent()
         let session = command.writer.session
         let workspaceID = command.identity.workspaceID
         guard !session.worktreeBindingTransitionInProgress,
-              let snapshot = captureWorkspace(workspaceID)
+              let snapshot = await captureWorkspace(workspaceID)
         else {
+            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+        }
+        try command.requireCurrent()
+        guard !session.worktreeBindingTransitionInProgress else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let bindings = session.worktreeBindings
@@ -142,17 +146,17 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    struct W25RunStartEnvironmentCallbacks {
-        let currentWorkspaceID: @MainActor () -> UUID?
-        let prepareSession: @MainActor (UUID, AgentTabSession) async -> Void
-        let availabilityFailure: @MainActor (AgentProviderKind) -> String?
-        let bindSession: @MainActor (AgentTabSession) -> AgentSessionRunStartRuntime.BindingAdmission?
-        let workspacePaths: @MainActor () -> [String]
-        let inputWorkspace: @MainActor (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
-        let initialThreadInput: @MainActor (UUID, AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
-        let composition: @MainActor () -> AgentModeRunComposition
-        let captureVisualWorkspace: @MainActor (UUID) -> W25VisualWorkspaceSnapshot?
-        let testStartOverride: (@MainActor (AgentTabSession, String, String) async -> Bool)?
+    struct W25RunStartEnvironmentCallbacks: Sendable {
+        let currentWorkspaceID: @AgentSessionActor () -> UUID?
+        let prepareSession: @MainActor @Sendable (UUID, AgentTabSession) async -> Void
+        let availabilityFailure: @Sendable (AgentProviderKind) -> String?
+        let bindSession: @MainActor @Sendable (AgentTabSession) async -> AgentSessionRunStartRuntime.BindingAdmission?
+        let workspacePaths: @Sendable () -> [String]
+        let inputWorkspace: @MainActor @Sendable (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
+        let initialThreadInput: @MainActor @Sendable (UUID, AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
+        let composition: @AgentSessionActor () -> AgentModeRunComposition
+        let captureVisualWorkspace: @MainActor @Sendable (UUID) async -> W25VisualWorkspaceSnapshot?
+        let testStartOverride: (@MainActor @Sendable (AgentTabSession, String, String) async -> Bool)?
     }
 
     func w25_makeRunStartEnvironment(
@@ -165,18 +169,22 @@ extension AgentSessionRuntimeHost {
                 await callbacks.prepareSession(session.tabID, session)
             },
             availabilityFailure: callbacks.availabilityFailure,
-            bindSession: callbacks.bindSession,
+            bindSession: { session in
+                await callbacks.bindSession(session)
+            },
             providerSwitchRefusal: { AgentSessionLinkExecutionRuntime.providerSwitchStartRefusal($0).message },
             input: providerInput,
             workspacePaths: callbacks.workspacePaths,
-            inputWorkspace: callbacks.inputWorkspace,
+            inputWorkspace: { session in
+                try await callbacks.inputWorkspace(session)
+            },
             initialThreadInput: { session in
                 try await callbacks.initialThreadInput(session.tabID, session)
             },
             composition: callbacks.composition,
             captureVisualProviderLaunchInput: { [weak self] command in
                 guard let self else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-                return try self.w25_captureVisualProviderLaunchInput(
+                return try await self.w25_captureVisualProviderLaunchInput(
                     for: command,
                     captureWorkspace: callbacks.captureVisualWorkspace
                 )
@@ -184,7 +192,11 @@ extension AgentSessionRuntimeHost {
             workspaceCaptureOrder: .afterSkillExpansion
         )
         #if DEBUG
-            environment.test_startOverride = callbacks.testStartOverride
+            environment.test_startOverride = callbacks.testStartOverride.map { override in
+                { session, message, display in
+                    await override(session, message, display)
+                }
+            }
         #endif
         return environment
     }
@@ -417,7 +429,7 @@ extension AgentSessionRuntimeHost {
     func w25_claimComposerSubmitAttempt(
         _ attempt: AgentComposerSubmitAttempt,
         presentationRejection: String?,
-        foregroundDraftCarrierProvider: (UUID, UUID) -> ComposeTabState?,
+        foregroundDraftCarrierProvider: @Sendable (UUID, UUID) -> ComposeTabState?,
         awaitsExecutor: Bool,
         allowsPendingStartWithdrawal: Bool
     ) -> (result: AgentSessionComposerSubmitClaimResult, acceptedLog: W25SubmitClaimAcceptedSnapshot?) {

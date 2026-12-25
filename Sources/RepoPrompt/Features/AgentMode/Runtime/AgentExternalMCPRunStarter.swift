@@ -1,10 +1,11 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
-@MainActor
+@AgentSessionActor
 enum AgentExternalMCPRunStarter {
     struct StartOutcome: Equatable {
         let snapshot: AgentRunMCPSnapshot
@@ -14,13 +15,14 @@ enum AgentExternalMCPRunStarter {
     /// The caller supplies the originally admitted runtime and its producer-specific adapters.
     /// The pending-start fence and configured-save/dispatch ordering cannot vary by presenter.
     struct PendingStartActions {
-        let ownerIsCurrent: @MainActor () -> Bool
-        let configure: @MainActor () async throws -> Void
-        let prepareRequestBinding: @MainActor () async throws -> Void
-        let commitConfiguration: @MainActor () async throws -> Void
-        let dispatch: @MainActor (_ requirePendingStart: @escaping @MainActor () throws -> Void) async throws -> AgentModeViewModel.MCPInstructionDispatch
-        let snapshot: @MainActor () async -> AgentRunMCPSnapshot
-        var requireAuthority: @MainActor () throws -> Void = {}
+        let ownerIsCurrent: @AgentSessionActor () -> Bool
+        let configure: @AgentSessionActor () async throws -> Void
+        let prepareRequestBinding: @AgentSessionActor () async throws -> Void
+        let commitConfiguration: @AgentSessionActor () async throws -> Void
+        let dispatch: @AgentSessionActor (_ requirePendingStart: @escaping @AgentSessionActor () throws -> Void) async throws -> AgentModeViewModel.MCPInstructionDispatch
+        let snapshot: @AgentSessionActor () async -> AgentRunMCPSnapshot
+        var requireAuthority: @AgentSessionActor () throws -> Void = {}
+        var requireAuthorityAsync: (@AgentSessionActor () async throws -> Void)? = nil
     }
 
     static func finishPendingStart(
@@ -36,7 +38,7 @@ enum AgentExternalMCPRunStarter {
             throw MCPError.invalidParams("The pending agent start was withdrawn or replaced during activation.")
         }
         let stop = originalStopFence ?? AgentRunStartStopFence(session: session)
-        let requirePendingStart: @MainActor () throws -> Void = {
+        let requirePendingStart: @AgentSessionActor () throws -> Void = {
             try actions.requireAuthority()
             guard actions.ownerIsCurrent(), session.activeAgentSessionID == sessionID,
                   session.mcpControlContext == ownedActivation, stop.permitsStart(of: session)
@@ -45,10 +47,12 @@ enum AgentExternalMCPRunStarter {
             }
         }
         try actions.requireAuthority()
+        try await actions.requireAuthorityAsync?()
         try await actions.configure()
         try await actions.prepareRequestBinding()
         try Task.checkCancellation()
         try requirePendingStart()
+        try await actions.requireAuthorityAsync?()
         if let expiry {
             let expiredError: Error? = await MainActor.run {
                 expiry.expiredBeforeActivation ? expiry.timeoutError : nil
@@ -58,13 +62,14 @@ enum AgentExternalMCPRunStarter {
         try await actions.commitConfiguration()
         try Task.checkCancellation()
         try requirePendingStart()
+        try await actions.requireAuthorityAsync?()
         let delivery = try await actions.dispatch(requirePendingStart)
         return await .init(snapshot: actions.snapshot(), delivery: delivery)
     }
 
     typealias RequestMetadata = MCPRequestMetadata
-    typealias BindCurrentRequestToTab = @MainActor (_ tabID: UUID, _ metadata: MCPRequestMetadata, _ startExpiry: AgentRunStartExpiry?) async throws -> Void
-    typealias DispatchInstruction = @MainActor (
+    typealias BindCurrentRequestToTab = @AgentSessionActor (_ tabID: UUID, _ metadata: MCPRequestMetadata, _ startExpiry: AgentRunStartExpiry?) async throws -> Void
+    typealias DispatchInstruction = @AgentSessionActor (
         _ sessionID: UUID,
         _ tabID: UUID,
         _ message: String,
@@ -110,7 +115,7 @@ enum AgentExternalMCPRunStarter {
         startExpiry: AgentRunStartExpiry? = nil,
         remoteAttachments: [AgentFileAttachment]? = nil,
         remoteInterviewFirst: Bool? = nil,
-        validateDispatch: (@MainActor () throws -> Void)? = nil,
+        validateDispatch: (@AgentSessionActor () throws -> Void)? = nil,
         workspaceAuthority: AgentModeViewModel.MCPWorkspaceTargetAuthority? = nil
     ) async throws -> StartOutcome {
         try await startWithBindingDisposition(
@@ -186,7 +191,7 @@ enum AgentExternalMCPRunStarter {
         startExpiry: AgentRunStartExpiry?,
         remoteAttachments: [AgentFileAttachment]? = nil,
         remoteInterviewFirst: Bool? = nil,
-        validateDispatch: (@MainActor () throws -> Void)? = nil,
+        validateDispatch: (@AgentSessionActor () throws -> Void)? = nil,
         workspaceAuthority: AgentModeViewModel.MCPWorkspaceTargetAuthority? = nil
     ) async throws -> StartOutcome {
         let resolvedModel: String?
@@ -225,19 +230,10 @@ enum AgentExternalMCPRunStarter {
             ) {
                 throw MCPError.invalidRequest(reason.message)
             }
-            if let workspaceAuthority, Thread.isMainThread {
-                try MainActor.assumeIsolated {
-                    try agentModeVM.requireCurrentMCPWorkspaceTarget(
-                        workspaceAuthority.target,
-                        expectedWorkspaceID: workspaceAuthority.expectedWorkspaceID,
-                        allowMatchingControlledSession: workspaceAuthority.allowMatchingControlledSession
-                    )
-                }
-            }
         }
         func requireWorkspaceAuthorityAsync() async throws {
             try validateDispatch?()
-            let currentSession = await MainActor.run { agentModeVM.session(for: target.tabID, createIfNeeded: false) }
+            let currentSession = runtimeHost.scope.sessions[target.tabID]
             let parent = currentSession?.parentSessionID ?? expectedParentSessionID
             if case let .unavailable(reason) = await W25WorkflowAvailability.current(
                 workflow, routeToolSupport: runtimeHost.effectiveWorkflowRouteToolSupport,
@@ -246,13 +242,11 @@ enum AgentExternalMCPRunStarter {
                 throw MCPError.invalidRequest(reason.message)
             }
             if let workspaceAuthority {
-                try await MainActor.run {
-                    try agentModeVM.requireCurrentMCPWorkspaceTarget(
-                        workspaceAuthority.target,
-                        expectedWorkspaceID: workspaceAuthority.expectedWorkspaceID,
-                        allowMatchingControlledSession: workspaceAuthority.allowMatchingControlledSession
-                    )
-                }
+                try await agentModeVM.requireCurrentMCPWorkspaceTarget(
+                    workspaceAuthority.target,
+                    expectedWorkspaceID: workspaceAuthority.expectedWorkspaceID,
+                    allowMatchingControlledSession: workspaceAuthority.allowMatchingControlledSession
+                )
             }
         }
         // A fresh target remains creation-owned through control, model and request setup.
@@ -283,7 +277,7 @@ enum AgentExternalMCPRunStarter {
         }
 
         // All failures after activation may clean up only this exact inactive producer.
-        let activatedSession = await MainActor.run { agentModeVM.session(for: target.tabID, createIfNeeded: false) }
+        let activatedSession = runtimeHost.scope.sessions[target.tabID]
         do {
             let outcome = try await finishPendingStart(
                 sessionID: sessionID, tabID: target.tabID, session: activatedSession,
@@ -292,12 +286,10 @@ enum AgentExternalMCPRunStarter {
                     configure: {
                         try await requireWorkspaceAuthorityAsync()
                         if let oracleReviewSource {
-                            try await MainActor.run {
-                                try agentModeVM.mcpStageAgentRunOracleReviewSource(
-                                    oracleReviewSource, targetTabID: target.tabID,
-                                    targetSessionID: sessionID, expectedParentSessionID: expectedParentSessionID
-                                )
-                            }
+                            try await agentModeVM.mcpStageAgentRunOracleReviewSource(
+                                oracleReviewSource, targetTabID: target.tabID,
+                                targetSessionID: sessionID, expectedParentSessionID: expectedParentSessionID
+                            )
                         }
                         try await agentModeVM.mcpConfigureSession(
                             tabID: target.tabID, agentRaw: agentRaw, modelRaw: resolvedModel,
@@ -344,7 +336,8 @@ enum AgentExternalMCPRunStarter {
                             validateInitialStart: nil
                         )
                     }, snapshot: { await resolveInitialSnapshot(sessionID: sessionID, agentModeVM: agentModeVM) },
-                    requireAuthority: requireWorkspaceAuthoritySync
+                    requireAuthority: requireWorkspaceAuthoritySync,
+                    requireAuthorityAsync: requireWorkspaceAuthorityAsync
                 )
             )
             #if DEBUG
@@ -362,7 +355,7 @@ enum AgentExternalMCPRunStarter {
                     message: "This session did not finish preparing its first run. Create a new session."
                 )
             }
-            let currentSession = await MainActor.run { agentModeVM.session(for: target.tabID, createIfNeeded: false) }
+            let currentSession = runtimeHost.scope.sessions[target.tabID]
             if let activatedSession,
                currentSession === activatedSession,
                activatedSession.mcpControlContext == ownedActivation
@@ -380,15 +373,16 @@ enum AgentExternalMCPRunStarter {
         sessionID: UUID,
         agentModeVM: AgentModeViewModel
     ) async -> AgentRunMCPSnapshot {
-        let mcpRuntime = await MainActor.run { agentModeVM.mcpRuntime }
-        return await resolveInitialSnapshot(sessionID: sessionID, registration: mcpRuntime.registration(sessionID: sessionID)) { registration in
-            await MainActor.run { agentModeVM.mcpSnapshot(registration: registration) }
+        let runtimeHost = await MainActor.run { agentModeVM.runtimeHost }
+        let registration = runtimeHost.scope.mcp.registration(sessionID: sessionID)
+        return await resolveInitialSnapshot(sessionID: sessionID, registration: registration) { registration in
+            await agentModeVM.mcpSnapshot(registration: registration)
         }
     }
 
     static func resolveInitialSnapshot(
         sessionID: UUID, registration: AgentRunSessionStore.Registration?,
-        live: @MainActor (AgentRunSessionStore.Registration) async -> AgentRunMCPSnapshot?
+        live: @AgentSessionActor (AgentRunSessionStore.Registration) async -> AgentRunMCPSnapshot?
     ) async -> AgentRunMCPSnapshot {
         guard let registration else { return .expired(sessionID: sessionID) }
         if let liveSnapshot = await live(registration) {

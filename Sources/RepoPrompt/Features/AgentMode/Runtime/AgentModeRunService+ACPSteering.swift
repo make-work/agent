@@ -212,7 +212,7 @@ extension AgentModeRunService {
                 let consumeFiles = hooks.attachments.steerFilesConsumer(steeringBatch.flatMap(\.attachments), session, ownership)
                 let writePhaseSignal = cancelFirst ? nil : ACPNonCancellingWritePhaseSignal()
                 let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak ledger, writePhaseSignal] in
-                    Task { @MainActor in
+                    Task { @AgentSessionActor in
                         consumeFiles()
                         steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
                         writePhaseSignal?.runBeforeSlotRelease()
@@ -998,7 +998,7 @@ private struct ACPActivePromptOutcome: Sendable {
     let refusalMessage: String?
 }
 
-@MainActor
+@AgentSessionActor
 private final class ACPNonCancellingWritePhaseSignal {
     struct ConfirmedDelivery {
         weak var service: AgentModeRunService?

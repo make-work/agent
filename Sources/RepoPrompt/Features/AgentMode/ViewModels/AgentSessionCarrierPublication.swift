@@ -32,17 +32,16 @@ enum AgentSessionCarrierPublication {
     }
 
     static func matches(
-        _ creation: AgentSessionCreationHandle, in scope: AgentSessionRuntimeStore.Scope, manager: WorkspaceManagerViewModel,
+        _ creation: AgentSessionCreationHandle, in host: AgentSessionRuntimeHost, manager: WorkspaceManagerViewModel,
         handoff: Bool = false
     ) -> Bool {
-        AgentSessionRuntimeHost.w25CarrierMatchesSync(
-            creation,
-            in: scope,
-            handoff: handoff,
-            workspaceProjection: { workspaceID, tabID, sessionID in
-                workspaceProjection(manager: manager, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
-            }
+        let projection = workspaceProjection(
+            manager: manager,
+            workspaceID: creation.workspaceID,
+            tabID: creation.bindingToken.bindingIdentity.tabID,
+            sessionID: creation.bindingToken.bindingIdentity.sessionID
         )
+        return host.w25_cachedCarrierMatches(creation, handoff: handoff, projection: projection)
     }
 
     private static func compareAndSetCarrier(

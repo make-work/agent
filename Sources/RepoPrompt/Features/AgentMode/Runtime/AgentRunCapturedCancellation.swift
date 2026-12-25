@@ -1,9 +1,10 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 /// A cancellation never retargets after suspension, even to a successor run of the same session.
-@MainActor
+@AgentSessionActor
 struct AgentRunCapturedCancellation {
     let sessionID: UUID
     let control: AgentMCPControlContext
@@ -11,7 +12,7 @@ struct AgentRunCapturedCancellation {
     private let session: AgentTabSession
     private let runtime: AgentSessionMCPRuntime
     private let executor: AgentSessionLinkExecutionRuntime
-    private let requireOrigin: @MainActor () throws -> Void
+    private let requireOrigin: @AgentSessionActor () throws -> Void
     private let binding: AgentPersistentSessionBindingIdentity
     private let controlGeneration: UInt64
     private let ownership: AgentRunOwnership?
@@ -25,7 +26,7 @@ struct AgentRunCapturedCancellation {
     init?(
         sessionID: UUID, session: AgentTabSession,
         runtime: AgentSessionMCPRuntime, executor: AgentSessionLinkExecutionRuntime,
-        requireOrigin: @escaping @MainActor () throws -> Void
+        requireOrigin: @escaping @AgentSessionActor () throws -> Void
     ) {
         guard runtime.controlledWriter(sessionID: sessionID)?.session === session,
               session.activeAgentSessionID == sessionID,

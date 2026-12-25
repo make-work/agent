@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -8,7 +9,7 @@ import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionLinkRuntimeBridge {
     // MARK: - Overseer-created lane transactions
 
@@ -79,7 +80,7 @@ extension AgentSessionLinkRuntimeBridge {
     func enableOverseerFromToolbar(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         expected: AgentSessionOverseerBootstrapState,
-        isEnabled: @MainActor () -> Bool = { AgentSessionLinkRuntimeBridge.shared.communicationToolEnabled() }
+        isEnabled: @AgentSessionActor () -> Bool = { AgentSessionLinkRuntimeBridge.shared.communicationToolEnabled() }
     ) async -> Bool {
         guard !isFrozenForTermination, !Task.isCancelled, isEnabled(), let host,
               host.agentSessionLinkBootstrapState(for: endpoint) == expected,
@@ -97,9 +98,9 @@ extension AgentSessionLinkRuntimeBridge {
 
     func becomeOverseer(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
-        isEnabled: @escaping @MainActor () -> Bool,
-        revalidateRoute: @MainActor () async -> Bool,
-        commitIfCurrent: @MainActor (_ commit: () -> Bool) async -> Bool,
+        isEnabled: @escaping @AgentSessionActor () -> Bool,
+        revalidateRoute: @AgentSessionActor () async -> Bool,
+        commitIfCurrent: @AgentSessionActor (_ commit: () -> Bool) async -> Bool,
         continuingTargetedRequest: Bool = false
     ) async -> AgentProviderKind? {
         guard !isFrozenForTermination, !Task.isCancelled, isEnabled(), let host,
@@ -215,7 +216,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// As with shutdown settlement, the losing completion branch has no side effects after release.
     private func awaitLaneCreationBootstrapSettlement(_ owners: [Task<Void, Never>]) async -> Bool {
         let gate = TransactionSettlementGate()
-        Task { @MainActor in
+        Task { @AgentSessionActor in
             for owner in owners {
                 await owner.value
             }
@@ -225,7 +226,7 @@ extension AgentSessionLinkRuntimeBridge {
             if Task.isCancelled { gate.finish(false) }
             return await gate.wait()
         } onCancel: {
-            Task { @MainActor in gate.finish(false) }
+            Task { @AgentSessionActor in gate.finish(false) }
         }
     }
 
@@ -257,7 +258,7 @@ extension AgentSessionLinkRuntimeBridge {
     func createLane(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         request: AgentSessionLaneCreateRequest,
-        resolveDestination: @escaping @MainActor () -> AgentSessionLaneDestinationResolution
+        resolveDestination: @escaping @AgentSessionActor () -> AgentSessionLaneDestinationResolution
     ) async -> AgentSessionLaneCreateReceipt {
         guard !isFrozenForTermination else { return .refused(.shuttingDown) }
         let key = LaneCreationKey(endpoint: observerEndpoint, idempotencyKey: request.idempotencyKey)
@@ -292,7 +293,7 @@ extension AgentSessionLinkRuntimeBridge {
         // exact task even while authorization, persistence, or destination discovery is suspended.
         let claimID = UUID()
         let callerBasis = laneCreationCallerBasis(for: observerEndpoint)
-        let task = Task { @MainActor [weak self] in
+        let task = Task { @AgentSessionActor [weak self] in
             guard let self else { return AgentSessionLaneCreateReceipt.refused(.denied) }
             #if DEBUG
                 await test_afterLaneCreationClaim?()
@@ -330,7 +331,7 @@ extension AgentSessionLinkRuntimeBridge {
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         callerBasis: LaneCreationCallerBasis,
         request: AgentSessionLaneCreateRequest,
-        resolveDestination: @escaping @MainActor () -> AgentSessionLaneDestinationResolution
+        resolveDestination: @escaping @AgentSessionActor () -> AgentSessionLaneDestinationResolution
     ) async -> AgentSessionLaneCreateReceipt {
         guard !isFrozenForTermination, !Task.isCancelled else { return .refused(.shuttingDown) }
         guard let host, await laneCreationCallerIsCurrent(observerEndpoint, basis: callerBasis)
@@ -356,7 +357,7 @@ extension AgentSessionLinkRuntimeBridge {
             } else {
                 // Role/default selections retain persisted-catalog warming. Explicit selections never warm.
                 await AgentModelCatalogRuntime.shared.acpRegistry.warmStandardStoreIfNeeded()
-                selection = try AgentSessionLanePolicy.resolveRole(
+                selection = try await AgentSessionLanePolicy.resolveRole(
                     request.role,
                     availability: host.agentSessionLinkModelAvailability(windowID: destination.windowID),
                     workspaceID: destination.workspaceID
@@ -711,7 +712,7 @@ extension AgentSessionLinkRuntimeBridge {
         #if DEBUG
             await test_afterRetireAuthorizationBeforeFence?()
         #endif
-        guard let retirementClaim = host.agentSessionLinkClaimLaneRetirement(endpoint: endpoint) else {
+        guard let retirementClaim = await host.agentSessionLinkClaimLaneRetirement(endpoint: endpoint) else {
             return .notRetired(sessionID: targetSessionID, reason: .laneInUse)
         }
         let preparedOwner = (host as? any PreparedAgentSessionRuntimeRegistry).flatMap { registry in
@@ -747,7 +748,7 @@ extension AgentSessionLinkRuntimeBridge {
         #if DEBUG
             await test_afterRetireRelationshipPrecheck?()
         #endif
-        let stillRetirable: @MainActor () -> Bool = { [weak self, weak host] in
+        let stillRetirable: @AgentSessionActor () -> Bool = { [weak self, weak host] in
             guard let self, let host, !self.isFrozenForTermination,
                   retiringTargets.contains(endpoint),
                   !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: targetSessionID),
@@ -1056,7 +1057,7 @@ extension AgentSessionLinkRuntimeBridge: AgentSessionOversightLaunchCoordinatorD
         }
         guard let token = await intentStore.token(for: pair), token.pair.sourceScopeID == scopeID,
               delegationScopes.record(id: scopeID)?.grant.kind == .session(targetSessionID: target) else { return nil }
-        let authorized: @MainActor () -> Bool = { [weak self] in
+        let authorized: @AgentSessionActor () -> Bool = { [weak self] in
             guard let self, !Task.isCancelled, !self.isFrozenForTermination, self.host === host,
                   self.intentStore === intentStore, host.preparedSessionRuntimes === windows, launchDemandIDs[pair.messagesKey] == demandID,
                   Self.deletionRefusal(for: pair) == nil, !self.isRetiringEndpoint(in: pair),
@@ -1066,7 +1067,7 @@ extension AgentSessionLinkRuntimeBridge: AgentSessionOversightLaunchCoordinatorD
             else { return false }
             return true
         }
-        let stillPermitted: @MainActor () -> Bool = { [weak self] in
+        let stillPermitted: @AgentSessionActor () -> Bool = { [weak self] in
             guard let self, authorized(), let current = host.agentSessionLinkDormantCoverage(),
                   current.generation == coverage.generation else { return false }
             return launchPlacementsAreUnambiguous(pair, coverage: current)

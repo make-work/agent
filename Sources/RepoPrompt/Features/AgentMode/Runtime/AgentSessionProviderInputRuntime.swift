@@ -23,14 +23,14 @@ struct AgentResolvedSlashSkillInvocation: Equatable, Sendable {
 
 /// Actual provider-input construction. Workspace roots, lookup scope and content storage are
 /// supplied explicitly by composition; this service never selects a window or an active tab.
-@MainActor
+@AgentSessionActor
 final class AgentSessionProviderInputRuntime {
-    typealias TaggedFileFailuresHandler = @MainActor ([ExplicitFileFailure]) -> Void
+    typealias TaggedFileFailuresHandler = @AgentSessionActor ([ExplicitFileFailure]) -> Void
 
     let skillCatalog: AgentSkillCatalog
     private let perfRecorder: any AgentModePerfRecording
     #if DEBUG
-        var test_afterProviderInputAugmentation: (@MainActor () async -> Void)?
+        var test_afterProviderInputAugmentation: (@AgentSessionActor () async -> Void)?
     #endif
 
     init(skillCatalog: AgentSkillCatalog, perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
@@ -54,7 +54,7 @@ final class AgentSessionProviderInputRuntime {
         session: AgentTabSession?,
         handoff: AgentSessionHandoffRuntime,
         ignoresPendingHandoff: Bool,
-        isCurrent: @MainActor () -> Bool,
+        isCurrent: @AgentSessionActor () -> Bool,
         onTaggedFileFailures: TaggedFileFailuresHandler = { _ in }
     ) async -> String {
         let tagged = await Self.prepareTaggedFileContents(
@@ -363,7 +363,7 @@ final class AgentSessionProviderInputRuntime {
         _ text: String,
         agentKind: AgentProviderKind,
         workspacePaths: [String],
-        shouldPublishCatalog: @MainActor () -> Bool = { true }
+        shouldPublishCatalog: @AgentSessionActor () -> Bool = { true }
     ) async -> String {
         let tokens = Self.localSlashSkillTokens(in: text, agentKind: agentKind)
         guard !tokens.isEmpty else { return text }

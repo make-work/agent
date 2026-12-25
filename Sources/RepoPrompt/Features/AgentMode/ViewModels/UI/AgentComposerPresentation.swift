@@ -116,6 +116,7 @@ enum AgentComposerProjection {
             draftText: current ? nil : sessionSnapshot?.draftText,
             draftReplacementSequence: sessionSnapshot.flatMap { vm?.ui.statusPills.cachedDraftReplacementSequence(for: $0.tabID) } ?? 0,
             canQueueWhileRunning: sessionSnapshot?.canQueueWhileRunning ?? false,
+            returnMustWait: sessionSnapshot?.returnMustWait ?? false,
             hasSelectedWorkflow: current ? (vm?.selectedWorkflow != nil) : (sessionSnapshot?.hasSelectedWorkflow ?? false),
             queuedMessages: sessionSnapshot?.queuedMessages ?? []
         )

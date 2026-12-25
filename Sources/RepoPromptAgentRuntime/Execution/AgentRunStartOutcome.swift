@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
@@ -81,7 +82,7 @@ package struct AgentProviderControlCommand: Equatable {
 
     /// Whether `session`'s live ACP controller currently advertises `kind` in the provider session
     /// `providerConversation`. Live-unverified: no provider-recorded advertisement has been observed.
-    @MainActor
+    @AgentSessionActor
     package static func acpSession(
         _ session: AgentTabSession,
         advertises kind: Kind,
@@ -230,7 +231,7 @@ package struct AgentDirectRunStartOptions: Equatable {
 
 // MARK: - Start outcome
 
-@MainActor
+@AgentSessionActor
 package final class AgentDispatchFence: Equatable {
     package let isCurrent: AgentDispatchCondition
 
@@ -256,7 +257,7 @@ package final class AgentDispatchFence: Equatable {
 
 /// An idle external submission observes the existing provider admission boundary, not
 /// the earlier transfer of a task to the session. Every provider-owned producer settles it.
-@MainActor
+@AgentSessionActor
 package final class AgentRunDispatchObservation {
     package enum Outcome: Equatable {
         case dispatched, queued, notAttempted, unconfirmed
@@ -331,7 +332,7 @@ package enum AgentRefusedInputOwner {
 }
 
 /// A run's first message, until something is written to the provider.
-@MainActor
+@AgentSessionActor
 package struct AgentRunOpeningInput {
     package let rowID: UUID
     package let peer: AgentPeerInputOrigin?
@@ -352,7 +353,7 @@ package struct AgentRunOpeningInput {
 /// Defaults to `.startFailed` on purpose: a path that returns without recording is a path nobody
 /// proved started, and a receipt that says `run_start_failed` makes the observer poll, whereas a
 /// wrong `run_started` makes it wait for output that will never arrive.
-@MainActor
+@AgentSessionActor
 package final class AgentRunStartOutcomeRecorder {
     package enum Outcome: Equatable {
         /// The run reached its provider pipeline. Later provider failures are ordinary run failures.
@@ -405,8 +406,8 @@ package final class AgentRunStartOutcomeRecorder {
     /// The runner then reports the reason here instead of adding an error row to the chat. It also leaves
     /// marking the row as composer input to the composer, which can only remove an unchanged row.
     package var returnsUnsentMessage = false
-    package var recoverUnwrittenProviderSwitch: (@MainActor (AgentSessionLinkPromptDispatchID) async -> Void)?
-    package var recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)?
+    package var recoverUnwrittenProviderSwitch: (@AgentSessionActor (AgentSessionLinkPromptDispatchID) async -> Void)?
+    package var recoverRejectedCodexStart: (@AgentSessionActor (AgentRunOwnership, String) async -> Void)?
 
     package let allowsStartup: () -> Bool
     /// Checked inside async runner tasks after the run enters `.running` and releases its pre-start

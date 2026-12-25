@@ -372,10 +372,24 @@ actor AgentsMapLiveStateProjection {
 }
 
 extension WindowStatesManager {
+    private nonisolated static func subscribeNotificationCenter(
+        _ name: Notification.Name,
+        notify: @escaping @Sendable () -> Void
+    ) -> AnyCancellable {
+        NotificationCenter.default.publisher(for: name)
+            .sink { _ in notify() }
+    }
+
+    private nonisolated static func subscribeObjectWillChange(
+        _ publisher: ObservableObjectPublisher,
+        notify: @escaping @Sendable () -> Void
+    ) -> AnyCancellable {
+        publisher.sink { _ in notify() }
+    }
+
     func observeAgentsMapLiveStateChanges(notify: @escaping @Sendable () -> Void) -> Set<AnyCancellable> {
         var cancellables: Set<AnyCancellable> = []
-        objectWillChange
-            .sink { _ in notify() }
+        Self.subscribeObjectWillChange(objectWillChange, notify: notify)
             .store(in: &cancellables)
         let directoryChanges = agentRuntimeStore.directory.observeChanges()
         let directoryTask = Task {
@@ -385,18 +399,21 @@ extension WindowStatesManager {
         }
         AnyCancellable { directoryTask.cancel() }
             .store(in: &cancellables)
-        agentRuntimeStore.writerLiveStateChanges
-            .sink { _ in notify() }
+        let liveStateTask = Task { [agentRuntimeStore] in
+            let stream = await agentRuntimeStore.observeWriterLiveStateChanges()
+            for await _ in stream {
+                notify()
+            }
+        }
+        AnyCancellable { liveStateTask.cancel() }
             .store(in: &cancellables)
-        let center = NotificationCenter.default
         for name in [
             Notification.Name.windowCountDidChange,
             Notification.Name.repoPromptWindowInstanceNumberDidChange,
             Notification.Name.activeComposeTabChanged,
             Notification.Name.agentSessionBindingDidChange
         ] {
-            center.publisher(for: name)
-                .sink { _ in notify() }
+            Self.subscribeNotificationCenter(name, notify: notify)
                 .store(in: &cancellables)
         }
         return cancellables

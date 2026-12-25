@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -13,14 +14,14 @@ import RepoPromptShared
     import Darwin
 #endif
 
-@MainActor
+@AgentSessionActor
 extension CodexAgentModeCoordinator {
-    typealias HandoverCurrentCheck = @MainActor () -> Bool
-    typealias HandoverRejectHandler = @MainActor (String) async -> Void
+    typealias HandoverCurrentCheck = @AgentSessionActor () -> Bool
+    typealias HandoverRejectHandler = @AgentSessionActor (String) async -> Void
 
     /// One local handover can span a transport restart. A successor's active thread cannot
     /// serve as evidence that this request completed startup.
-    @MainActor
+    @AgentSessionActor
     final class HandoverStartup {
         let isCurrent: HandoverCurrentCheck
         let reject: HandoverRejectHandler
@@ -104,11 +105,11 @@ extension CodexAgentModeCoordinator {
         terminalizeRejectedSend: Bool = true,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
-        recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)? = nil,
+        recoverRejectedCodexStart: (@AgentSessionActor (AgentRunOwnership, String) async -> Void)? = nil,
         returnsUnsentMessage: Bool = false,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping HandoverCurrentCheck = { true },
-        validateInputResources: (@MainActor () async -> Bool)? = nil,
-        inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil
+        validateInputResources: (@AgentSessionActor () async -> Bool)? = nil,
+        inputAttemptChanged: (@AgentSessionActor (Bool) -> Void)? = nil
     ) async -> NativeSendOutcome {
         let inputResourcesAreCurrent: HandoverCurrentCheck = {
             callerResourcesAreCurrent() && providerLaunchInput?.isCurrent(for: session) != false
@@ -703,14 +704,14 @@ extension CodexAgentModeCoordinator {
             return acquired
         }
 
-        @MainActor func releaseParkedNoteBeforeDispatch(_ dispatchID: AgentSelfCompactionDispatchID) {
+        @AgentSessionActor func releaseParkedNoteBeforeDispatch(_ dispatchID: AgentSelfCompactionDispatchID) {
             var state = session.selfCompactState
             _ = state.noteDefinitivelyNotAttempted(dispatchID)
             session.selfCompactState = state
             persistenceRuntime?.scheduleSave(for: session)
         }
 
-        @MainActor func ownsPhysicalSendAfterProof(allowSelfNote: Bool) -> Bool {
+        @AgentSessionActor func ownsPhysicalSendAfterProof(allowSelfNote: Bool) -> Bool {
             writerReceipt.disposition(for: session) == .current
                 && inputResourcesAreCurrent() && !Task.isCancelled && effectiveStopFence.permitsStart(of: session)
                 && session.runID == sendRunID && session.activeRunAttemptID == sendRunAttemptIDAtEntry

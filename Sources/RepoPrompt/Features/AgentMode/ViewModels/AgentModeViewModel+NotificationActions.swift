@@ -2,21 +2,16 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
-/// Notification-action capability surface. Every mutator re-checks the exact pending id and reports
-/// whether *that* interaction was consumed, and every path forwards to the same API the in-app card
-/// uses.
+/// Async notification-action convenience helpers on `AgentModeViewModel`.
+/// Live notification dispatch routes directly through `runtimeHost.w25DispatchPresentedNotificationAction`.
 @MainActor
-extension AgentModeViewModel: AgentNotificationActionTarget {
-    func notificationSession(tabID: UUID) -> AgentTabSession? {
-        runtimeHost.w25NotificationSessionSync(tabID: tabID)
-    }
-
+extension AgentModeViewModel {
     func notificationSessionIsMCPControlled(tabID: UUID) -> Bool {
-        runtimeHost.w25NotificationSessionIsMCPControlledSync(tabID: tabID)
+        w25_tabSessionSnapshotsByTabID[tabID]?.isMCPControlled == true
     }
 
-    func notificationSubmitApproval(tabID: UUID, requestID: UUID, decision: AgentApprovalDecision) -> Bool {
-        runtimeHost.w25NotificationSubmitApprovalSync(
+    func notificationSubmitApproval(tabID: UUID, requestID: UUID, decision: AgentApprovalDecision) async -> Bool {
+        await runtimeHost.w25NotificationSubmitApprovalSync(
             tabID: tabID,
             requestID: requestID,
             decision: decision,
@@ -24,8 +19,8 @@ extension AgentModeViewModel: AgentNotificationActionTarget {
         )
     }
 
-    func notificationDeclinePermissions(tabID: UUID, requestID: UUID) -> Bool {
-        runtimeHost.w25NotificationDeclinePermissionsSync(
+    func notificationDeclinePermissions(tabID: UUID, requestID: UUID) async -> Bool {
+        await runtimeHost.w25NotificationDeclinePermissionsSync(
             tabID: tabID,
             requestID: requestID,
             approvalStore: applyEditsApprovalStore
@@ -36,8 +31,8 @@ extension AgentModeViewModel: AgentNotificationActionTarget {
         tabID: UUID,
         interactionID: UUID,
         draftsByQuestionID: [String: AgentAskUserDraft]
-    ) throws -> Bool {
-        try runtimeHost.w25NotificationSubmitAskUserSync(
+    ) async throws -> Bool {
+        try await runtimeHost.w25NotificationSubmitAskUserSync(
             tabID: tabID,
             interactionID: interactionID,
             draftsByQuestionID: draftsByQuestionID,
@@ -45,16 +40,16 @@ extension AgentModeViewModel: AgentNotificationActionTarget {
         )
     }
 
-    func notificationSkipAskUser(tabID: UUID, interactionID: UUID) -> Bool {
-        runtimeHost.w25NotificationSkipAskUserSync(
+    func notificationSkipAskUser(tabID: UUID, interactionID: UUID) async -> Bool {
+        await runtimeHost.w25NotificationSkipAskUserSync(
             tabID: tabID,
             interactionID: interactionID,
             approvalStore: applyEditsApprovalStore
         )
     }
 
-    func notificationSubmitUserInput(tabID: UUID, requestID: UUID, answers: [String: [String]]) -> Bool {
-        runtimeHost.w25NotificationSubmitUserInputSync(
+    func notificationSubmitUserInput(tabID: UUID, requestID: UUID, answers: [String: [String]]) async -> Bool {
+        await runtimeHost.w25NotificationSubmitUserInputSync(
             tabID: tabID,
             requestID: requestID,
             answers: answers,
@@ -63,8 +58,8 @@ extension AgentModeViewModel: AgentNotificationActionTarget {
     }
 
     /// Sends `text` through the composer submission path, including the waiting-instruction resume.
-    func notificationSubmitInstruction(tabID: UUID, text: String) -> Bool {
+    func notificationSubmitInstruction(tabID: UUID, text: String) async -> Bool {
         // A notification reply is local user input but supplies only its own text.
-        submitUserTurn(text: text, tabID: tabID, remoteAttachments: []) == .submitted
+        await submitUserTurn(text: text, tabID: tabID, remoteAttachments: []) == .submitted
     }
 }

@@ -9,13 +9,13 @@ import RepoPromptSettingsCore
 
 /// Commands over the canonical session writer. Composition supplies the existing destination
 /// creation owner, not a window/session selector. The runtime never manufactures a writer.
-@MainActor
+@AgentSessionActor
 final class AgentSessionAdministrationRuntime {
     struct ForkRequest {
         let source: AgentTabSession
         let cutoff: UUID
         let workspaceID: UUID
-        let isStillAuthorized: @MainActor () -> Bool
+        let isStillAuthorized: @AgentSessionActor () -> Bool
     }
 
     /// Captured at the destination creation owner's configured durable-save boundary. Completion
@@ -25,7 +25,7 @@ final class AgentSessionAdministrationRuntime {
     }
 
     /// A committed-but-incomplete destination must throw SessionAdminPartialForkError unchanged.
-    typealias PrepareForkDestination = @MainActor (ForkRequest) async throws -> ForkReceipt
+    typealias PrepareForkDestination = @AgentSessionActor (ForkRequest) async throws -> ForkReceipt
 
     private weak var scope: AgentSessionRuntimeStore.Scope?
     var prepareForkDestination: PrepareForkDestination?
@@ -37,7 +37,7 @@ final class AgentSessionAdministrationRuntime {
     func fork(
         command: AgentSessionRuntimeStore.Command,
         upToItemID: UUID?,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping @AgentSessionActor () -> Bool
     ) async throws -> UUID {
         guard command.writer.scope === scope, command.isCurrent else {
             throw SessionAdminHostError.sessionUnavailable
@@ -402,7 +402,7 @@ final class AgentSessionAdministrationRuntime {
         return outcome
     }
 
-    typealias LocalCleanupCurrencyCheck = @MainActor () -> Bool
+    typealias LocalCleanupCurrencyCheck = @AgentSessionActor () -> Bool
 
     @discardableResult
     func cleanUpDeletedSessionRuntime(
@@ -413,9 +413,9 @@ final class AgentSessionAdministrationRuntime {
         codexCoordinator: CodexAgentModeCoordinator,
         claudeCoordinator: ClaudeAgentModeCoordinator,
         localOnlyWhileCurrent: LocalCleanupCurrencyCheck? = nil,
-        cancelPersistedLoad: @MainActor (AgentTabSession) -> Void,
-        teardownApplyEditsSync: @MainActor (AgentTabSession) async -> Void,
-        teardownMCPControl: @MainActor (AgentTabSession, Bool) async -> Void
+        cancelPersistedLoad: @AgentSessionActor (AgentTabSession) -> Void,
+        teardownApplyEditsSync: @AgentSessionActor (AgentTabSession) async -> Void,
+        teardownMCPControl: @AgentSessionActor (AgentTabSession, Bool) async -> Void
     ) async -> ProviderConversationCleanupOutcome? {
         guard localOnlyWhileCurrent?() != false else { return nil }
         cancelPersistedLoad(session)
@@ -442,7 +442,7 @@ final class AgentSessionAdministrationRuntime {
     func beginSessionRestorationRetry(
         tabID: UUID,
         expectedSession: AgentTabSession? = nil,
-        cancelPersistedLoad: @MainActor (AgentTabSession) -> Void
+        cancelPersistedLoad: @AgentSessionActor (AgentTabSession) -> Void
     ) -> (session: AgentTabSession, token: AgentSessionRestorationBindingToken?)? {
         guard let session = scope?.sessions[tabID],
               expectedSession == nil || expectedSession === session,
@@ -517,8 +517,8 @@ final class AgentSessionAdministrationRuntime {
     func requireSessionConfigurationAdmission(
         _ session: AgentTabSession,
         creationHandle: AgentSessionCreationHandle?,
-        requireCurrentCreation: @MainActor (AgentSessionCreationHandle) throws -> Void,
-        admitCommand: @MainActor (UUID, AgentSessionRuntimeStore.CommandRequirement) throws -> AgentSessionRuntimeStore.Command?
+        requireCurrentCreation: @AgentSessionActor (AgentSessionCreationHandle) throws -> Void,
+        admitCommand: @AgentSessionActor (UUID, AgentSessionRuntimeStore.CommandRequirement) throws -> AgentSessionRuntimeStore.Command?
     ) throws {
         try Task.checkCancellation()
         guard !session.isAwaitingWorkspaceAdoption else {
@@ -542,7 +542,7 @@ final class AgentSessionAdministrationRuntime {
     func failSessionCreation(
         _ handle: AgentSessionCreationHandle?,
         message: String,
-        isCurrentCreation: @MainActor (AgentSessionCreationHandle) -> Bool
+        isCurrentCreation: @AgentSessionActor (AgentSessionCreationHandle) -> Bool
     ) {
         guard let handle, isCurrentCreation(handle) else { return }
         handle.session.failCreationPreparation(handle, message: message)
@@ -550,7 +550,7 @@ final class AgentSessionAdministrationRuntime {
 
     func captureSessionCreationRetry(
         for session: AgentTabSession,
-        isCurrentCreation: @MainActor (AgentSessionCreationHandle) -> Bool
+        isCurrentCreation: @AgentSessionActor (AgentSessionCreationHandle) -> Bool
     ) -> AgentSessionCreationHandle? {
         guard scope?.sessions[session.tabID] === session,
               let handle = session.captureCreationRetryHandle(),
@@ -586,9 +586,9 @@ final class AgentSessionAdministrationRuntime {
     func executeReconnect(
         _ target: AgentModeRunService.ReconnectTarget,
         command: AgentSessionRuntimeStore.Command,
-        claimMutation: @MainActor (AgentTabSession) -> AgentSessionComposerSubmitClaim?,
-        releaseClaim: @MainActor (AgentSessionComposerSubmitClaim) -> Void,
-        isStillCurrent: @escaping @MainActor () -> Bool
+        claimMutation: @AgentSessionActor (AgentTabSession) -> AgentSessionComposerSubmitClaim?,
+        releaseClaim: @AgentSessionActor (AgentSessionComposerSubmitClaim) -> Void,
+        isStillCurrent: @escaping @AgentSessionActor () -> Bool
     ) async -> Bool {
         guard command.writer.scope === scope,
               let execution = command.writer.scope.execution,
@@ -636,7 +636,7 @@ final class AgentSessionAdministrationRuntime {
 
     func claudeSlashRuntimeInfo(
         forTabID tabID: UUID,
-        isCurrent: @MainActor () -> Bool
+        isCurrent: @AgentSessionActor () -> Bool
     ) async -> (commands: [NativeAgentRuntimeSlashCommand], canCompact: Bool)? {
         guard let scope, let session = scope.sessions[tabID] else { return nil }
         let commands = await session.claudeController?.availableSlashCommands() ?? []

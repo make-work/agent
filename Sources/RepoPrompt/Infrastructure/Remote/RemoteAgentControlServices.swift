@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -253,7 +254,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 modelRaw: request.modelID,
                 reasoningEffortRaw: request.reasoningEffort
             )
-            try context.agentMode.requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)
+            try await context.agentMode.requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)
             try authorizeDispatch()
             let attachments = try await importAttachments(files, sessionID: sessionID, workspaceID: workspaceID, in: context)
             try authorizeDispatch()
@@ -274,7 +275,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                     target: target, expectedWorkspaceID: workspaceID, allowMatchingControlledSession: false
                 )
             )
-            let resolved = context.agentMode.currentRemoteSelection(tabID: target.tabID, sessionID: sessionID)
+            let resolved = await context.agentMode.currentRemoteSelectionAsync(tabID: target.tabID, sessionID: sessionID)
                 ?? selection
             context.agentMode.mcpAcceptSessionTarget(target)
             let response = await response(
@@ -345,7 +346,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                     )
                 }
                 try authorizeDispatch()
-                let updatedBinding = try window.agentModeViewModel.mcpApplyRemoteCodexToolMutation(
+                let updatedBinding = try await window.agentModeViewModel.mcpApplyRemoteCodexToolMutation(
                     settingID: mutation.settingID,
                     enabled: mutation.enabled,
                     expectedRevision: mutation.expectedRevision
@@ -392,7 +393,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             )
         }
         try authorizeDispatch()
-        let updatedBinding = try context.agentMode.mcpApplyRemoteCodexToolMutation(
+        let updatedBinding = try await context.agentMode.mcpApplyRemoteCodexToolMutation(
             settingID: mutation.settingID,
             enabled: mutation.enabled,
             expectedRevision: mutation.expectedRevision
@@ -522,18 +523,18 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         let session = await context.agentMode.ensureSessionReady(
             tabID: target.tabID, expectedWorkspaceID: voiceTarget?.workspaceID
         )
-        let validateTarget: RemoteDispatchAuthorization = {
+        let validateTarget: @MainActor @Sendable () async throws -> Void = {
             try authorizeDispatch()
             guard self.windowStatesManager?.window(withID: context.window.windowID) === context.window,
                   !context.window.isClosing, !WindowStatesManager.shared.isTerminating
             else {
                 throw RemoteAgentControlServiceError.sessionNotFound
             }
-            try context.agentMode.requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: expectedWorkspaceID)
+            try await context.agentMode.requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: expectedWorkspaceID)
             guard let voiceSelection else { return }
             let snapshot = context.agentMode.composerSessionSnapshot(for: target.tabID)
             guard snapshot?.runState.isActive == false,
-                  let current = context.agentMode.currentRemoteSelection(tabID: target.tabID, sessionID: sessionID),
+                  let current = await context.agentMode.currentRemoteSelectionAsync(tabID: target.tabID, sessionID: sessionID),
                   current.agentRaw == voiceSelection.agentID, current.modelRaw == voiceSelection.modelID,
                   current.reasoningEffortRaw == voiceSelection.reasoningEffort
             else {
@@ -542,7 +543,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 )
             }
         }
-        try validateTarget()
+        try await validateTarget()
         let initialPreflight = await context.agentMode.runtimeHost.w25ContinueRunPreflight(
             session: session,
             sessionID: sessionID
@@ -559,7 +560,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             throw RemoteAgentControlServiceError.commandRejected("Wait for the current run to finish before sending attachments.")
         }
         let attachments = try await importAttachments(files, sessionID: sessionID, workspaceID: expectedWorkspaceID, in: context)
-        try validateTarget()
+        try await validateTarget()
         let dispatchPreflight = await context.agentMode.runtimeHost.w25ContinueRunPreflight(
             session: session,
             sessionID: sessionID
@@ -753,7 +754,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         )
         defer { context.agentMode.mcpAcceptSessionTarget(target) }
         let session = await context.agentMode.ensureSessionReady(tabID: target.tabID)
-        try context.agentMode.requireCurrentMCPWorkspaceTarget(
+        try await context.agentMode.requireCurrentMCPWorkspaceTarget(
             target, expectedWorkspaceID: expectedWorkspaceID
         )
         guard let preflight = await context.agentMode.runtimeHost.w25PrepareRemoteRespond(
@@ -783,13 +784,13 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             }
             payload = try Self.plainInteractionPayload(request, userInput: preflight.userInputRequest)
         }
-        guard let command = try context.agentMode.runtimeCommand(sessionID: sessionID),
-              command.writer.session === session
+        guard let command = try await context.agentMode.runtimeCommand(sessionID: sessionID),
+              await AgentSessionActor.run(body: { command.writer.session === session })
         else {
             throw RemoteAgentControlServiceError.sessionNotFound
         }
         try authorizeDispatch()
-        try context.agentMode.applyBoundInteractionResponse(
+        try await context.agentMode.applyBoundInteractionResponse(
             kind: preflight.interactionKind,
             interactionID: interactionID,
             payload: payload,
@@ -900,7 +901,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         )
         defer { context.agentMode.mcpAcceptSessionTarget(target) }
         let session = await context.agentMode.ensureSessionReady(tabID: target.tabID)
-        try context.agentMode.requireCurrentMCPWorkspaceTarget(
+        try await context.agentMode.requireCurrentMCPWorkspaceTarget(
             target, expectedWorkspaceID: expectedWorkspaceID
         )
         guard await context.agentMode.runtimeHost.w25IsSessionRunActive(for: session) else {
@@ -908,7 +909,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 "The requested session has no active run to cancel."
             )
         }
-        let cancelTarget = context.agentMode.makeRunCancelTarget(
+        let cancelTarget = await context.agentMode.makeRunCancelTarget(
             tabID: target.tabID,
             session: session
         )
@@ -1063,12 +1064,12 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
     }
 
     private func hasActiveCodexToolLock() async -> Bool {
-        if let manager = windowStatesManager,
-           manager.allWindows.contains(where: {
-               !$0.isClosing && !$0.agentModeViewModel.remoteCodexToolBinding().isMutable
-           })
-        {
-            return true
+        if let manager = windowStatesManager {
+            for window in manager.allWindows where !window.isClosing {
+                if !(await window.agentModeViewModel.remoteCodexToolBindingAsync().isMutable) {
+                    return true
+                }
+            }
         }
         return await AgentSessionRuntimeStore.shared.w25HasActiveRetainedCodexRun()
     }

@@ -1,10 +1,11 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// User work belongs to the runtime, not the lifetime of its composer. The existing
 /// fragment ledger remains the one acknowledgement authority; presentation only observes.
-@MainActor
+@AgentSessionActor
 package final class AgentSessionDraftRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
     /// Input of a tab that has no session, or whose chat is being deleted.
@@ -515,7 +516,7 @@ package final class AgentSessionDraftRuntime {
     @discardableResult
     package func migrateRecoveredMessagesIfNeeded(
         for session: AgentTabSession, entries: [AgentQueuedDraft]? = nil,
-        clearChatCopy: (@MainActor (AgentTabSession, AgentPersistentSessionBindingIdentity?) -> Bool)? = nil
+        clearChatCopy: (@AgentSessionActor (AgentTabSession, AgentPersistentSessionBindingIdentity?) -> Bool)? = nil
     ) async -> Bool {
         let recoveredEntries = entries ?? session.composerState.recoveredQueue
         guard !recoveredEntries.isEmpty, let workspaceID, let scope, !scope.isRetiring,

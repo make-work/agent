@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -55,7 +56,7 @@ struct AgentsMapDirectSendRoutingBackend: AgentsMapDirectSendBackend {
 /// When a visual window presents the host, an async presentation overlay supplies its visual
 /// `window_id`, live open-tab ownership, and explicit window-tools switch while dispatch still
 /// runs through the same host executor. Nothing here loads a session or opens a window.
-@MainActor
+@AgentSessionActor
 enum AgentsMapDirectSendRouting {
     typealias Wire = AgentsMapDirectSend
 
@@ -1016,7 +1017,7 @@ enum AgentsMapDirectSendRouting {
 }
 
 extension WindowStatesManager {
-    @MainActor
+    @AgentSessionActor
     static func makeAgentsMapLiveStateSessionEntry(
         session: AgentTabSession,
         workspaceID: UUID,

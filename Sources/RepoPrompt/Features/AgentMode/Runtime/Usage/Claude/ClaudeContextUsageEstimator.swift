@@ -1,21 +1,27 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
 
-@MainActor
+@AgentSessionActor
 final class ClaudeContextUsageEstimator: ContextUsageEstimating {
-    let agent: AgentProviderKind = .claudeCode
-    private let tokenEstimator: @MainActor (String) -> Int
-    private let contextUsageBuilder: @MainActor (_ turns: [AgentTokenUsagePersist], _ modelContextWindow: Int?) -> AgentContextUsage?
+    private struct Callbacks: @unchecked Sendable {
+        let tokenEstimator: @AgentSessionActor (String) -> Int
+        let contextUsageBuilder: @AgentSessionActor (_ turns: [AgentTokenUsagePersist], _ modelContextWindow: Int?) -> AgentContextUsage?
+    }
 
-    init(
-        tokenEstimator: @escaping @MainActor (String) -> Int,
-        contextUsageBuilder: @escaping @MainActor (_ turns: [AgentTokenUsagePersist], _ modelContextWindow: Int?) -> AgentContextUsage?
+    let agent: AgentProviderKind = .claudeCode
+    private nonisolated let callbacks: Callbacks
+    private var tokenEstimator: @AgentSessionActor (String) -> Int { callbacks.tokenEstimator }
+    private var contextUsageBuilder: @AgentSessionActor (_ turns: [AgentTokenUsagePersist], _ modelContextWindow: Int?) -> AgentContextUsage? { callbacks.contextUsageBuilder }
+
+    nonisolated init(
+        tokenEstimator: @escaping @AgentSessionActor (String) -> Int,
+        contextUsageBuilder: @escaping @AgentSessionActor (_ turns: [AgentTokenUsagePersist], _ modelContextWindow: Int?) -> AgentContextUsage?
     ) {
-        self.tokenEstimator = tokenEstimator
-        self.contextUsageBuilder = contextUsageBuilder
+        self.callbacks = Callbacks(tokenEstimator: tokenEstimator, contextUsageBuilder: contextUsageBuilder)
     }
 
     @discardableResult

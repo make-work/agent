@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import MCP
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
@@ -15,7 +16,7 @@ extension AgentPendingInteractionDescriptor {
     ///
     /// Lives in `Features/AgentMode/Runtime/` so it moves onto `@AgentSessionActor` alongside
     /// `AgentTabSession` at the W4 switch without forcing `Models/` onto the session actor.
-    @MainActor
+    @AgentSessionActor
     static func make(from session: AgentTabSession) -> AgentPendingInteractionDescriptor? {
         if let request = session.pendingCodexHookReview {
             return AgentPendingInteractionDescriptor(
@@ -361,8 +362,8 @@ enum W25WorkflowAvailability {
 
     /// Synchronous lock-backed / defaults-backed disabled tool names matching `ToolAvailabilityStore.shared`.
     static func persistedDisabledToolNames(defaults: UserDefaults = .standard) -> Set<String> {
-        if defaults === UserDefaults.standard, Thread.isMainThread {
-            return MainActor.assumeIsolated { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        if defaults === UserDefaults.standard {
+            return ToolAvailability.disabledToolsSnapshot()
         }
         let saved = Set(defaults.stringArray(forKey: "mcp.disabledTools") ?? [])
         let normalized = Set(saved.map { $0 == "agent_self" ? "self_compact" : $0 })
@@ -491,7 +492,7 @@ extension LegacyWorkspaceSessionMigration {
     ///
     /// Lives in `Features/AgentMode/Runtime/` so it moves onto `@AgentSessionActor` alongside
     /// `AgentSessionRuntimeStore.Scope` and `AgentTabSession` at the W4 switch.
-    @MainActor
+    @AgentSessionActor
     static func permitsRestore(
         tabID: UUID, sessionID: UUID, workspaceID: UUID, in scope: AgentSessionRuntimeStore.Scope
     ) -> Bool {
@@ -510,7 +511,7 @@ extension LegacyWorkspaceSessionMigration {
     }
 }
 
-@MainActor
+@AgentSessionActor
 enum W25HostCreationValidation {
     static func matchesConfiguredCreation(
         writer: AgentSessionRuntimeStore.Writer,

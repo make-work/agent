@@ -68,7 +68,8 @@ extension WindowStatesManager {
             for: self,
             agentRuntimeStore: agentRuntimeStore,
             routingInventory: routingInventory,
-            workspaceActivityCoordinator: workspaceActivityCoordinator
+            workspaceActivityCoordinator: workspaceActivityCoordinator,
+            isSharedManager: self === WindowStatesManager.shared
         )
     }
 

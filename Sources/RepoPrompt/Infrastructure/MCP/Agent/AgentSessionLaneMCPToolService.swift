@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -23,7 +24,7 @@ enum AgentSessionLaneMCPToolService {
     }
 
     // W4 `@AgentSessionActor` flip target.
-    @MainActor
+    @AgentSessionActor
     static func resolveDestination(
         workspaceSelector: String?, callerWindowID: Int, callerWorkspaceID: UUID?,
         observer: DomainAgentSessionLinkEndpointIdentity? = nil

@@ -54,7 +54,7 @@ final class AgentModeNavigationController: ObservableObject {
         Task { [weak agentModeVM] in
             guard let agentModeVM else { return }
             let activeTabID = await MainActor.run { agentModeVM.currentTabID }
-            if await MainActor.run(body: { agentModeVM.shouldSwallowNewSessionClick(for: activeTabID) }) {
+            if await agentModeVM.shouldSwallowNewSessionClickAsync(for: activeTabID) {
                 return
             }
             await agentModeVM.openNewAgentComposer()

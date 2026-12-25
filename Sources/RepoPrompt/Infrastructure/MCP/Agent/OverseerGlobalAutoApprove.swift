@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptShared
 
 /// The user's global Overseer auto-approve ("yolo") setting, Settings › Agent Permissions › Overseer.
@@ -7,7 +8,6 @@ import RepoPromptShared
 /// `isGlobalAutoApproveEnabled`. What "on" permits is decided solely by `OverseerAuthorizationEngine`;
 /// no admission or authorization code reads this setting directly. Defaults to on in Minibrain Agent
 /// and off in RepoPrompt CE. Only the Settings toggle writes it; MCP `app_settings` cannot turn it on.
-@MainActor
 enum OverseerGlobalAutoApprove {
     private static let key = "agentMode.delegation.autoApproveAllRequests"
     static let defaultsKey = MCPFilesystemIdentity.current.authorityPreferenceKey(key)
@@ -21,8 +21,13 @@ enum OverseerGlobalAutoApprove {
         return identity.authorityChoice(key, in: .standard, default: identity.grantsOverseerFullAccessByDefault)
     }
 
+    private static let isEnabledLock = OSAllocatedUnfairLock<@Sendable () -> Bool>(initialState: { userChoice })
+
     /// Injectable for tests; production reads the user's stored setting.
-    static var isEnabled: @MainActor () -> Bool = { userChoice }
+    static var isEnabled: @Sendable () -> Bool {
+        get { isEnabledLock.withLock { $0 } }
+        set { isEnabledLock.withLock { $0 = newValue } }
+    }
 
     private static var isUnitTestProcess: Bool {
         if Bundle.main.bundleURL.pathExtension == "xctest" || NSClassFromString("XCTestCase") != nil {

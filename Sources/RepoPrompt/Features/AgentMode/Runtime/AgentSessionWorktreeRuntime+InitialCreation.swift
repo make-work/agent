@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
 import RepoPromptVCS
@@ -34,8 +35,8 @@ extension AgentSessionWorktreeRuntime {
     func prepareInitialExecutionLocation(
         _ choice: AgentModeViewModel.InitialStartLocation,
         admission: Admission, sessionName: String,
-        operationIsCurrent: @escaping @MainActor () -> Bool,
-        revalidateResources: @escaping @MainActor () async throws -> Void
+        operationIsCurrent: @escaping @AgentSessionActor () -> Bool,
+        revalidateResources: @escaping @AgentSessionActor () async throws -> Void
     ) async throws {
         let session = admission.session
         let stale = AgentModeViewModel.staleComposerSubmitTargetMessage
@@ -81,7 +82,7 @@ extension AgentSessionWorktreeRuntime {
                 )
                 worktree = try await VCSService.shared.createGitWorktree(
                     request: plan.createRequest, at: repo.rootURL,
-                    beforeCommit: { @MainActor in try await validateOrigin() }
+                    beforeCommit: { @AgentSessionActor in try await validateOrigin() }
                 )
                 createdWorktree = worktree
                 bindingSource = "agent_ui.initial_send"
@@ -190,7 +191,7 @@ extension AgentSessionWorktreeRuntime {
             let plan = try GitWorktreeDefaultPathPlanner.planAgentStart(repoRoot: context.repo.rootPath, worktrees: existingWorktrees, sessionID: sessionID)
             worktree = try await VCSService.shared.createGitWorktree(
                 request: plan.createRequest, at: context.repo.rootURL,
-                beforeCommit: { @MainActor in try await validateOrigin() }
+                beforeCommit: { @AgentSessionActor in try await validateOrigin() }
             )
             createdWorktree = worktree
         case let .existingWorktree(selection):

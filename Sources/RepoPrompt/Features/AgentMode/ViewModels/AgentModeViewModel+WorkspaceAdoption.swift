@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import os
 import OSLog
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
@@ -23,10 +24,22 @@ import SwiftUI
 extension AgentModeViewModel {
     @MainActor
     final class WorkspaceHostBinding {
-        fileprivate(set) var host: AgentSessionRuntimeHost
+        private nonisolated let hostLock: OSAllocatedUnfairLock<AgentSessionRuntimeHost>
+
+        fileprivate(set) var host: AgentSessionRuntimeHost {
+            didSet {
+                let updated = host
+                hostLock.withLock { $0 = updated }
+            }
+        }
+
+        nonisolated var currentHost: AgentSessionRuntimeHost {
+            hostLock.withLock { $0 }
+        }
 
         init(_ host: AgentSessionRuntimeHost) {
             self.host = host
+            hostLock = OSAllocatedUnfairLock(initialState: host)
         }
     }
 
@@ -971,7 +984,7 @@ extension AgentModeViewModel {
         )
     }
 
-    var ownedSubagentRetirementOverride: (@MainActor (TabSession) async -> Void)? {
+    var ownedSubagentRetirementOverride: (@AgentSessionActor (TabSession) async -> Void)? {
         #if DEBUG
             test_providerSwitchRetirement
         #else
@@ -983,7 +996,7 @@ extension AgentModeViewModel {
     /// Detach exact runtime resources now; the returned settlement does not depend on stash survival.
     func prepareExactStashRuntimeCleanup(
         bindings: [UUID: UUID?], workspaceID: UUID
-    ) -> PromptViewModel.ExactStashSettlement {
+    ) async -> PromptViewModel.ExactStashSettlement {
         let retiringHost = runtimeHost
         let releasePermits = OSAllocatedUnfairLock(initialState: Set<UUID>())
         let activeMatches = workspaceManager?.activeWorkspaceID == workspaceID
@@ -995,8 +1008,7 @@ extension AgentModeViewModel {
             #endif
             return nil
         }()
-        // W4-REMOVE: PromptViewModel exact stash cleanup becomes async in W4 (use w25_detachAndSettleExactStash).
-        let detached = retiringHost.w25_prepareExactStashDetachSync(
+        let detached = await retiringHost.w25_prepareExactStashDetachSync(
             bindings: bindings,
             activeWorkspaceIDMatches: activeMatches,
             approvalStore: applyEditsApprovalStore,
@@ -1216,15 +1228,6 @@ extension AgentModeViewModel {
 
     // MARK: - Persistence
 
-    // W4-REMOVE: legacy sync compat getters for sibling slices & tests (composition installed on runtimeHost).
-    var attachmentRuntime: AgentSessionAttachmentRuntime {
-        runtimeSessionStore.attachments
-    }
-
-    var persistenceRuntime: AgentSessionPersistenceRuntime {
-        runtimeSessionStore.persistence
-    }
-
     private typealias SessionCreationSave = AgentSessionCreationSave
 
     func publishSessionSave(tabID: UUID, receipt: AgentSessionSaveRuntime.Receipt, canonicalItemCount: Int) {
@@ -1431,7 +1434,8 @@ extension AgentModeViewModel {
         w25_pendingWorktreeMergeReviewByTabID = newPendingReviews
         w25_activeWorktreeMergeConflictByTabID = newActiveConflicts
         w25_pendingUserTurnStateByTabID = newPendingTurns
-        w25_cachedSessionsByTabID = w25_cachedSessionsByTabID.filter { snapshots[$0.key] != nil }
+        let liveSessions = runtimeHost.w25SnapshotCache.withLock { $0.sessionsByTabID }
+        w25_cachedSessionsByTabID = liveSessions.filter { snapshots[$0.key] != nil }
     }
 
     func w25_applyBootstrapSnapshot(_ snapshot: W25HostBootstrapSnapshot) {
@@ -1502,6 +1506,7 @@ extension AgentModeViewModel {
     }
 
     func w25_pushWorkspaceInputs() {
+        w25_syncPresentationWindowState()
         let inputs = w25_captureWorkspaceInputs()
         Task { [runtimeHost] in
             await runtimeHost.w25_updateWorkspaceInputs(inputs)
@@ -1562,7 +1567,7 @@ extension AgentModeViewModel {
             inheritOversightLinks: false,
             missingImagePolicy: .strict,
             isStillAuthorized: { [weak self] in
-                self?.workspaceManager?.activeWorkspaceID == workspaceID
+                await self?.workspaceManager?.activeWorkspaceID == workspaceID
             },
             onConfiguredDestination: { receipt = .init(identity: $0) }
         )
@@ -1619,32 +1624,6 @@ extension AgentModeViewModel {
                 )
             }
         )
-    }
-
-    func w25_bootstrapRuntimeHostCompositionSync(
-        useBootstrapPlaceholderLinks: Bool,
-        usesSharedSkillCatalog: Bool = true
-    ) {
-        let inputs = w25_captureWorkspaceInputs()
-        let callbacks = w25_makeHostPresentationCallbacks()
-        let snapshot = runtimeHost.w25_installInitialCompositionSync(
-            windowID: windowID,
-            inputs: inputs,
-            skillCatalog: w25_injectedSkillCatalog,
-            usesSharedSkillCatalog: usesSharedSkillCatalog,
-            applyEditsApprovalStore: applyEditsApprovalStore,
-            catalogDiagnosticsSink: catalogDiagnosticsSink,
-            perfRecorder: perfRecorder,
-            mcpServerEnabler: mcpServerEnabler,
-            connectionPolicyInstaller: connectionPolicyInstaller,
-            shouldManageCodexTooling: shouldManageCodexTooling,
-            useBootstrapPlaceholderLinks: useBootstrapPlaceholderLinks,
-            callbacks: callbacks,
-            runRouteBindings: mcpServer?.runRouteBindings,
-            staleSubmitMessage: Self.staleComposerSubmitTargetMessage,
-            startLegacyRun: nil
-        )
-        w25_applyBootstrapSnapshot(snapshot)
     }
 
     func w25_bootstrapRuntimeHostComposition(

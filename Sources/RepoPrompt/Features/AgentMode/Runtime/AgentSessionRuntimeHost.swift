@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -10,7 +11,6 @@ import RepoPromptSettingsCore
 import RepoPromptShared
 
 /// Any-thread Codex hook strict-mode reader backed by `GlobalSettingsStore.sharedSessionSettings()`.
-@MainActor
 private struct SharedSessionCodexHookApprovalSettings: CodexHookApprovalSettingsProviding {
     func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
         GlobalSettingsStore.sharedSessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
@@ -19,21 +19,21 @@ private struct SharedSessionCodexHookApprovalSettings: CodexHookApprovalSettings
 
 /// The executable composition owns the live scope and provider coordinators. Presentation
 /// consumes these same objects; it cannot create a second writer or provider lifecycle.
-@MainActor
+@AgentSessionActor
 final class AgentSessionRuntimeHost {
     enum RunRoutingCleanup: ClaudeControllerRoutingCleanupToken {
         case registered([MCPRunRoutingCleanupReceipt])
     }
 
-    typealias RunRoutingCleaner = @MainActor (_ cleanup: RunRoutingCleanup, _ routeID: Int, _ reason: String) async -> Void
-    typealias RunToolCanceller = @MainActor (_ runID: UUID, _ reason: String?) -> Int
-    typealias CodexAgentRunWaitDrain = @MainActor (
+    typealias RunRoutingCleaner = @AgentSessionActor (_ cleanup: RunRoutingCleanup, _ routeID: Int, _ reason: String) async -> Void
+    typealias RunToolCanceller = @AgentSessionActor (_ runID: UUID, _ reason: String?) -> Int
+    typealias CodexAgentRunWaitDrain = @AgentSessionActor (
         _ runID: UUID, _ runAttemptID: UUID?, _ source: String, _ steeringMessage: String?
     ) async -> Bool
     nonisolated static let childAgentRunWaitDrainTimeoutSeconds: TimeInterval = 2.0
 
     let route: MCPHostRouteResources
-    private let releaseExecutionRoute: (@MainActor () async -> Void)?
+    private let releaseExecutionRoute: (@AgentSessionActor () async -> Void)?
     #if DEBUG
         private let usesInjectedTestRouting: Bool
     #endif
@@ -54,7 +54,10 @@ final class AgentSessionRuntimeHost {
 
     let runRoutingCleaner: RunRoutingCleaner
     let runToolCanceller: RunToolCanceller
-    let scope = AgentSessionRuntimeStore.shared.makeScope()
+    let scope: AgentSessionRuntimeStore.Scope
+    nonisolated let w25SnapshotCache = OSAllocatedUnfairLock(uncheckedState: W25HostSnapshotCache())
+    private var didCompleteBootstrapSetup = false
+    private let pendingActiveAgentRunWaitDrain: CodexAgentRunWaitDrain?
     let codexCoordinator: CodexAgentModeCoordinator
     let claudeCoordinator: ClaudeAgentModeCoordinator
     let providerBindingService: AgentModeProviderBindingService
@@ -80,12 +83,12 @@ final class AgentSessionRuntimeHost {
 
     func retainControlRegistration(
         _ registration: AgentRunSessionStore.Registration,
-        onReleased: @escaping @MainActor @Sendable () -> Void
+        onReleased: @escaping @AgentSessionActor @Sendable () -> Void
     ) {
         guard workspaceActivation?.retainedCarrierSessionID == registration.sessionID,
               retainedControlRegistration != registration else { return }
         retainedControlRegistration = registration
-        let release: @MainActor @Sendable (AgentRunSessionStore.Registration) -> Void = { [weak self] registration in
+        let release: @AgentSessionActor @Sendable (AgentRunSessionStore.Registration) -> Void = { [weak self] registration in
             guard let self, retainedControlRegistration == registration else { return }
             retainedControlRegistration = nil
             scope.presentation.notifyTranscriptReaders()
@@ -198,11 +201,11 @@ final class AgentSessionRuntimeHost {
 
     /// The legacy launch projection is shared by the app composition root and injected fixtures.
     /// Canonical request-local launch inputs replace its fallback at executable-host activation.
-    static func makeSessionWorkspaceProviders(
-        fallbackWorkspacePath: @escaping @MainActor () -> String?
+    nonisolated static func makeSessionWorkspaceProviders(
+        fallbackWorkspacePath: @escaping @AgentSessionActor () -> String?
     ) -> (
-        sessionWorkspacePath: @MainActor (AgentTabSession) throws -> String?,
-        codexRuntimeWorkspacePaths: @MainActor (AgentTabSession) throws -> CodexRuntimeWorkspacePaths
+        sessionWorkspacePath: @AgentSessionActor (AgentTabSession) throws -> String?,
+        codexRuntimeWorkspacePaths: @AgentSessionActor (AgentTabSession) throws -> CodexRuntimeWorkspacePaths
     ) {
         (
             sessionWorkspacePath: { session in
@@ -236,8 +239,8 @@ final class AgentSessionRuntimeHost {
     init(
         route: MCPHostRouteResources,
         executionRouteLease: MCPHostRouteResources.LeaseOwner.Lease? = nil,
-        workspacePath: @escaping @MainActor (AgentTabSession) throws -> String?,
-        runtimeWorkspacePaths: @escaping @MainActor (AgentTabSession) throws -> CodexRuntimeWorkspacePaths,
+        workspacePath: @escaping @AgentSessionActor (AgentTabSession) throws -> String?,
+        runtimeWorkspacePaths: @escaping @AgentSessionActor (AgentTabSession) throws -> CodexRuntimeWorkspacePaths,
         connectionPolicyInstaller: @escaping AgentRunExecutionContracts.ConnectionPolicyInstaller,
         modelRouterSettingsStore: GlobalSettingsStore,
         catalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink,
@@ -247,6 +250,7 @@ final class AgentSessionRuntimeHost {
         precondition(route.isLeaseManaged == (executionRouteLease != nil), "A leased route requires an execution lease")
         let releaseExecutionRoute = executionRouteLease?.transferToExecutionHost(on: route)
         precondition(executionRouteLease == nil || releaseExecutionRoute != nil, "Transfer the execution lease synchronously at acquisition")
+        scope = AgentSessionRuntimeStore.shared.makeScope()
         self.route = route
         self.releaseExecutionRoute = releaseExecutionRoute
         #if DEBUG
@@ -254,6 +258,7 @@ final class AgentSessionRuntimeHost {
         #endif
         self.modelRouterSettingsStore = modelRouterSettingsStore
         self.claudeControllerFactory = claudeControllerFactory
+        pendingActiveAgentRunWaitDrain = nil
         let routeID = route.identity.routeID
         let tools = route.toolExecutionRuntime
         runRoutingCleaner = Self.cleanRunRouting
@@ -321,6 +326,120 @@ final class AgentSessionRuntimeHost {
         scope.installExecutableHost(self)
         codexCoordinator.setActiveAgentRunWaitDrain(makeChildAgentRunWaitDrain())
         observeProviderPermissionPreferences()
+        didCompleteBootstrapSetup = true
+        let routeToolSupport = effectiveWorkflowRouteToolSupport
+        let drafts = scope.drafts
+        w25SnapshotCache.withLock {
+            $0.effectiveWorkflowRouteToolSupport = routeToolSupport
+            $0.drafts = drafts
+        }
+    }
+
+    /// Synchronous bootstrap constructor callable from `@MainActor` during window construction.
+    /// Registers the deferred scope and attaches host hooks asynchronously on `@AgentSessionActor`.
+    nonisolated init(
+        bootstrapRoute route: MCPHostRouteResources,
+        workspacePath: @escaping @AgentSessionActor (AgentTabSession) throws -> String?,
+        runtimeWorkspacePaths: @escaping @AgentSessionActor (AgentTabSession) throws -> CodexRuntimeWorkspacePaths,
+        connectionPolicyInstaller: @escaping AgentRunExecutionContracts.ConnectionPolicyInstaller,
+        modelRouterSettingsStore: GlobalSettingsStore,
+        catalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink,
+        perfRecorder: any AgentModePerfRecording,
+        providerResources: AgentRunProviderComposition? = nil,
+        claudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil
+    ) {
+        precondition(!route.isLeaseManaged, "Leased routes must use the @AgentSessionActor initializer")
+        scope = AgentSessionRuntimeStore.shared.makeDeferredScope()
+        self.route = route
+        releaseExecutionRoute = nil
+        #if DEBUG
+            usesInjectedTestRouting = false
+        #endif
+        self.modelRouterSettingsStore = modelRouterSettingsStore
+        self.claudeControllerFactory = claudeControllerFactory
+        pendingActiveAgentRunWaitDrain = nil
+        let routeID = route.identity.routeID
+        let tools = route.toolExecutionRuntime
+        runRoutingCleaner = Self.cleanRunRouting
+        runToolCanceller = { tools.cancelActiveToolsForRun(runID: $0, reason: $1) }
+        let providerBindingService = AgentModeProviderBindingService()
+        self.providerBindingService = providerBindingService
+        self.providerResources = providerResources ?? .live()
+        codexCoordinator = CodexAgentModeCoordinator(
+            windowID: routeID,
+            routingOwner: route.identity.kind == .independent ? route : nil,
+            runtimeWorkspacePathsProvider: runtimeWorkspacePaths,
+            codexControllerFactory: { runID, tabID, routeID, workspacePaths, permissionProfile, _, computerUseEnabled, capabilities, contextWindowSelection in
+                let client = CodexAppServerClient(provisionsRepoPromptMCPOnStart: false)
+                let sessionSettings = GlobalSettingsStore.sharedSessionSettings()
+                let options = CodexNativeSessionController.Options.agentModeDefault(
+                    approvalPolicyProvider: { permissionProfile.codexApprovalPolicy },
+                    sandboxModeProvider: { permissionProfile.codexSandboxMode },
+                    approvalReviewerProvider: { permissionProfile.codexApprovalReviewer },
+                    shellToolEnabled: permissionProfile == .mcpSafeDefaults ? true : nil,
+                    suppressThirdPartyMCPServers: permissionProfile.codexSuppressesThirdPartyMCPServers,
+                    capabilities: capabilities,
+                    goalSupportEnabled: CodexGoalSupport.isEnabled(persistedValue: sessionSettings.codexGoalSupportEnabledStored),
+                    reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled(persistedValue: sessionSettings.codexReasoningSummariesEnabledStored),
+                    memoriesEnabled: CodexMemories.isEnabled(persistedValue: sessionSettings.codexMemoriesEnabledStored),
+                    computerUseEnabled: computerUseEnabled,
+                    contextWindowSelection: contextWindowSelection,
+                    readsUserConfiguredRequestPermissions: permissionProfile == .userConfigured
+                )
+                return CodexNativeSessionController(
+                    client: client,
+                    runID: runID,
+                    tabID: tabID,
+                    windowID: routeID,
+                    workspacePaths: workspacePaths,
+                    options: options,
+                    clientShutdownBehavior: .stopOnShutdown,
+                    expectedMCPClientName: AgentProviderKind.codexExec.mcpClientNameHint,
+                    perfRecorder: perfRecorder
+                )
+            },
+            connectionPolicyInstaller: connectionPolicyInstaller,
+            shouldManageCodexTooling: true,
+            codexCapabilitiesForLaunch: { isMCPRelated in
+                providerBindingService.codexCapabilitiesForLaunch(isMCPRelated: isMCPRelated)
+            },
+            codexHookApprovalSettings: SharedSessionCodexHookApprovalSettings(),
+            activeToolQuery: { runID in tools.hasActiveToolExecutions(runID: runID) },
+            activeAgentRunWaitQuery: { runID in tools.hasActiveChildAgentRunWaits(runID: runID) },
+            stallWatchdogProbeThreshold: 90,
+            stallWatchdogRecoveryThreshold: 300,
+            catalogDiagnosticsSink: catalogDiagnosticsSink,
+            perfRecorder: perfRecorder,
+            initialLastUsedReasoningEffort: CodexAgentToolPreferences.lastUsedReasoningEffort(),
+            initialLastUsedReasoningEffortsByModelSlug: CodexAgentToolPreferences.lastUsedReasoningEffortsByModelSlug()
+        )
+        claudeCoordinator = ClaudeAgentModeCoordinator(
+            windowID: routeID,
+            workspacePathProvider: workspacePath,
+            claudeControllerFactory: claudeControllerFactory,
+            awaitNoActiveMCPTools: { runID in try await tools.awaitNoActiveToolExecutions(runID: runID) },
+            toolEndedCount: { runID in tools.toolEndedCount(runID: runID) },
+            hasActiveMCPTools: { runID in tools.hasActiveToolExecutions(runID: runID) },
+            hasActiveChildAgentRunWaits: { runID in tools.hasActiveChildAgentRunWaits(runID: runID) }
+        )
+        Task { @AgentSessionActor [weak self] in
+            self?.finishBootstrapSetupIfNeeded()
+        }
+    }
+
+    func finishBootstrapSetupIfNeeded(activeAgentRunWaitDrain: CodexAgentRunWaitDrain? = nil) {
+        guard !didCompleteBootstrapSetup else { return }
+        didCompleteBootstrapSetup = true
+        AgentSessionRuntimeStore.shared.attachDeferredScope(scope)
+        scope.installExecutableHost(self)
+        codexCoordinator.setActiveAgentRunWaitDrain(activeAgentRunWaitDrain ?? pendingActiveAgentRunWaitDrain ?? makeChildAgentRunWaitDrain())
+        observeProviderPermissionPreferences()
+        let routeToolSupport = effectiveWorkflowRouteToolSupport
+        let drafts = scope.drafts
+        w25SnapshotCache.withLock {
+            $0.effectiveWorkflowRouteToolSupport = routeToolSupport
+            $0.drafts = drafts
+        }
     }
 
     /// Retain the execution owner, not its presenter. A missing presentation is neither a
@@ -346,8 +465,8 @@ final class AgentSessionRuntimeHost {
 
     func makeClaudeCapabilities(
         links: AgentSessionLinkExecutionRuntime,
-        inputEnvironmentForSession: @escaping @MainActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment,
-        sessionTitle: @escaping @MainActor (AgentTabSession) -> String
+        inputEnvironmentForSession: @escaping @AgentSessionActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment,
+        sessionTitle: @escaping @AgentSessionActor (AgentTabSession) -> String
     ) -> ClaudeAgentModeCoordinator.HostCapabilities {
         let inputEnvironmentForSession = workspaceActivation == nil ? inputEnvironmentForSession : makeCanonicalInputEnvironment()
         let persistence = scope.persistence
@@ -509,9 +628,9 @@ final class AgentSessionRuntimeHost {
 
     func makeExecution(
         dependencies: AgentModeRunService.Dependencies,
-        inputEnvironmentForSession: @escaping @MainActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment,
-        sessionTitle: @escaping @MainActor (AgentTabSession) -> String,
-        prepareLaunch: @escaping @MainActor () -> AgentSessionRunContinuationRuntime.Launch?,
+        inputEnvironmentForSession: @escaping @AgentSessionActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment,
+        sessionTitle: @escaping @AgentSessionActor (AgentTabSession) -> String,
+        prepareLaunch: @escaping @AgentSessionActor () -> AgentSessionRunContinuationRuntime.Launch?,
         perfRecorder: any AgentModePerfRecording
     ) -> AgentModeRunService {
         let inputEnvironmentForSession = workspaceActivation == nil ? inputEnvironmentForSession : makeCanonicalInputEnvironment()
@@ -523,7 +642,7 @@ final class AgentSessionRuntimeHost {
         let persistence = scope.persistence
         let publication = scope.mcp
         let observation = scope.observation
-        let prepareContinuation: @MainActor (AgentTabSession) -> AgentSessionRunContinuationRuntime.Launch? = if workspaceActivation != nil {
+        let prepareContinuation: @AgentSessionActor (AgentTabSession) -> AgentSessionRunContinuationRuntime.Launch? = if workspaceActivation != nil {
             { [weak self] in self?.makeCanonicalContinuationLaunch(for: $0) }
         } else {
             { _ in prepareLaunch() }
@@ -612,6 +731,7 @@ final class AgentSessionRuntimeHost {
 
     #if DEBUG
         /// Existing fixtures keep their injected provider controllers, but use the same scope owner.
+        @MainActor
         init(
             route: MCPHostRouteResources,
             codexCoordinator: CodexAgentModeCoordinator, claudeCoordinator: ClaudeAgentModeCoordinator,
@@ -622,6 +742,7 @@ final class AgentSessionRuntimeHost {
             usesInjectedTestRouting: Bool = false
         ) {
             precondition(!route.isLeaseManaged, "Inject leased hosts through the production initializer")
+            scope = AgentSessionRuntimeStore.shared.makeDeferredScope()
             self.route = route
             releaseExecutionRoute = nil
             self.usesInjectedTestRouting = usesInjectedTestRouting
@@ -632,10 +753,11 @@ final class AgentSessionRuntimeHost {
             self.providerResources = providerResources
             modelRouterSettingsStore = .shared
             claudeControllerFactory = nil
+            pendingActiveAgentRunWaitDrain = activeAgentRunWaitDrain
             self.providerBindingService = providerBindingService ?? AgentModeProviderBindingService()
-            scope.installExecutableHost(self)
-            codexCoordinator.setActiveAgentRunWaitDrain(activeAgentRunWaitDrain ?? makeChildAgentRunWaitDrain())
-            observeProviderPermissionPreferences()
+            Task { @AgentSessionActor [weak self] in
+                self?.finishBootstrapSetupIfNeeded()
+            }
         }
     #endif
 }

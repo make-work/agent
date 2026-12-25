@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
 extension AgentPersistentBindingTransitionToken {
-    @MainActor
+    @AgentSessionActor
     func matches(_ session: AgentTabSession) -> Bool {
         session.tabID == tabID && ObjectIdentifier(session) == sessionIdentity
             && session.persistentSessionBindingIdentity == binding
@@ -21,11 +22,11 @@ struct AgentPersistedHydrationCommitToken: Equatable {
 
 /// Reads and commits persisted payloads for an exact runtime incarnation. Optional display
 /// updates pass through the presentation owner; no attached UI is needed to earn readiness.
-@MainActor
+@AgentSessionActor
 enum AgentSessionHydrationRuntime {
     /// An operation-local capture made before reading storage. A binding token alone survives
     /// removal/reacquisition of the same object; the existing writer incarnation does not.
-    @MainActor
+    @AgentSessionActor
     struct Attempt {
         let writer: AgentSessionRuntimeStore.Writer
         let transition: AgentPersistentBindingTransitionToken
@@ -123,7 +124,7 @@ enum AgentSessionHydrationRuntime {
         fileprivate let attempt: Attempt
         fileprivate let recoveredQueueEntries: [AgentQueuedDraft]
 
-        @MainActor
+        @AgentSessionActor
         @discardableResult
         func commitReadiness() -> Bool {
             guard attempt.ownsBinding else { return false }
@@ -596,15 +597,7 @@ enum AgentSessionHydrationRuntime {
             }
             let workflow: AgentWorkflowDefinition? = if entries.count == 1, session.selectedWorkflow == nil, let id = entries.first?.workflowID {
                 {
-                    let candidates: [AgentWorkflowDefinition]
-                    if let availableWorkflows {
-                        candidates = availableWorkflows
-                    } else if Thread.isMainThread {
-                        candidates = MainActor.assumeIsolated { AgentWorkflowStore.shared.allWorkflows }
-                    } else {
-                        let hidden = Set(UserDefaults.standard.stringArray(forKey: "AgentWorkflowStore.hiddenBuiltInIDs") ?? [AgentWorkflow.build.rawValue])
-                        candidates = AgentWorkflow.builtInSections(hiddenBuiltInIDs: hidden).visibleBuiltIns
-                    }
+                    let candidates = availableWorkflows ?? AgentWorkflowStore.sharedAllWorkflowsSnapshot()
                     return candidates.first { $0.id == id }
                 }()
             } else {

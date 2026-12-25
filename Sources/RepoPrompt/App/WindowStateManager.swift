@@ -1,3 +1,4 @@
+import os
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
@@ -250,8 +251,23 @@ class WindowStatesManager: ObservableObject {
         }
     #endif
 
+    private final class WeakWindowBox: @unchecked Sendable {
+        weak var window: WindowState?
+        init(_ window: WindowState) { self.window = window }
+    }
+
+    private nonisolated static let sharedLiveWindowsLock = OSAllocatedUnfairLock<[WeakWindowBox]>(initialState: [])
+
+    nonisolated static func liveWindowsSnapshot() -> [WindowState] {
+        sharedLiveWindowsLock.withLock { $0.compactMap(\.window) }
+    }
+
     @Published private var materializedWindows: [WindowState] = [] {
         didSet {
+            if self === WindowStatesManager.shared {
+                let boxes = materializedWindows.map(WeakWindowBox.init)
+                Self.sharedLiveWindowsLock.withLock { $0 = boxes }
+            }
             modelRoutingWindowIndexes = Dictionary(
                 materializedWindows.enumerated().map { ($1.windowID, $0) },
                 uniquingKeysWith: { _, _ in -1 }

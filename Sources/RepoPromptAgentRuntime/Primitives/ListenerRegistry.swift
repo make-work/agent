@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 
 /// One removable listener-token registration. The token is removed via the
 /// `@MainActor` closure supplied at registration time (e.g.
@@ -10,11 +11,11 @@ import Foundation
 /// The nonisolated `deinit` cannot safely call it; deinit relies on
 /// `prepareForWindowClose()` having been called, matching the established
 /// codebase convention (`WindowState.deinit`, `ContextBuilderAgentViewModel`).
-@MainActor
+@AgentSessionActor
 package struct ListenerRegistration {
-    private let removal: @MainActor () -> Void
+    private let removal: @AgentSessionActor () -> Void
 
-    package init(removal: @escaping @MainActor () -> Void) {
+    package init(removal: @escaping @AgentSessionActor () -> Void) {
         self.removal = removal
     }
 
@@ -33,7 +34,7 @@ package struct ListenerRegistration {
 /// `Set<AnyCancellable>` because `AnyCancellable.cancel()` is nonisolated-safe
 /// and the view model's `deinit` uses that as a best-effort fallback; token
 /// removal requires `@MainActor` hops and cannot run in `deinit`.
-@MainActor
+@AgentSessionActor
 package final class ListenerRegistry {
     private var registrations: [ListenerRegistration] = []
 
@@ -41,7 +42,7 @@ package final class ListenerRegistry {
 
     /// Registers a listener token returned by an `add*Listener` call. If the
     /// token is `nil` (the manager was unavailable), registration is skipped.
-    package func addToken(_ token: UUID?, remover: @escaping @MainActor (UUID) -> Void) {
+    package func addToken(_ token: UUID?, remover: @escaping @AgentSessionActor (UUID) -> Void) {
         guard let token else { return }
         registrations.append(ListenerRegistration { remover(token) })
     }

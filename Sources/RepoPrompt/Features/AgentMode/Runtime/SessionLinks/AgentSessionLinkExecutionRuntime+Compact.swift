@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -325,14 +326,14 @@ extension AgentSessionLinkExecutionRuntime {
         session: TabSession,
         tabID: UUID,
         support: AgentSessionLinkCompactSupport,
-        isStillAdmissible: @escaping @MainActor () -> Bool,
+        isStillAdmissible: @escaping @AgentSessionActor () -> Bool,
         postStartDispatchIsAllowed: (@Sendable () -> Bool)? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil
     ) async -> AgentNativeCompactDispatchResult {
         guard let scope, session.tabID == tabID,
               let command = try? scope.admit(session: session)
         else { return .notStarted }
-        let mayDispatch = { @MainActor in command.isCurrent && isStillAdmissible() }
+        let mayDispatch = { @AgentSessionActor in command.isCurrent && isStillAdmissible() }
         guard mayDispatch(), await agentSessionLinkCompactSupport(for: session) == support,
               mayDispatch()
         else { return .notStarted }

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -6,7 +7,7 @@ import RepoPromptSettingsCore
 /// Provider interaction state and approval-store work belong to the runtime scope, not its
 /// presentation. The route ID preserves the existing MCP approval namespace; it is not a window
 /// reference. Approval and run lifecycle authorities remain unchanged.
-@MainActor
+@AgentSessionActor
 protocol AgentRunInteractionStateObserving: AnyObject {
     func runInteractionStateChanged(for session: AgentTabSession, reason: AgentRunInteractionStateChangeReason)
 }
@@ -22,7 +23,7 @@ enum AgentRunInteractionStateChangeReason: String, Equatable, Sendable {
     case codexHookReviewChanged
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionInteractionRuntime {
     private(set) weak var scope: AgentSessionRuntimeStore.Scope?
     private(set) weak var claudeCommands: ClaudeAgentModeCoordinator?
@@ -38,7 +39,7 @@ final class AgentSessionInteractionRuntime {
 
     /// Admit an effect synchronously, retaining its exact owner until the effect has joined.
     @discardableResult
-    func performEffect(for session: AgentTabSession, operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+    func performEffect(for session: AgentTabSession, operation: @escaping @AgentSessionActor () async -> Void) -> Task<Void, Never> {
         let id = UUID()
         let owner = scope
         let task = Task { [self, owner] in
@@ -56,7 +57,7 @@ final class AgentSessionInteractionRuntime {
     let routeID: Int
     let approvalStore: ApplyEditsApprovalStore
     weak var observer: (any AgentRunInteractionStateObserving)?
-    @MainActor
+    @AgentSessionActor
     private final class ApprovalSync {
         weak var session: AgentTabSession?
         let identity: AgentSessionRuntimeStore.MembershipIdentity
@@ -102,15 +103,15 @@ final class AgentSessionInteractionRuntime {
     private var pendingEffects: [UUID: PendingEffect] = [:]
 
     #if DEBUG
-        var test_beforeApprovalCancellation: (@MainActor () async -> Void)?
-        var test_beforeApprovalSyncCommit: (@MainActor () async -> Void)?
-        var test_onApprovalEffectEnqueued: (@MainActor (AgentTabSession) -> Void)?
-        var test_onApprovalListenerJoin: (@MainActor () -> Void)?
-        var test_beforeApprovalSyncCleanup: (@MainActor () async -> Void)?
-        var test_beforeApprovalSnapshot: (@MainActor () async -> Void)?
-        var test_beforeAutoEditWrite: (@MainActor () async -> Void)?
-        var test_beforeApprovalDecision: (@MainActor () async -> Void)?
-        var test_onHookGateCoalescedWaiterInstalled: (@MainActor () -> Void)?
+        var test_beforeApprovalCancellation: (@AgentSessionActor () async -> Void)?
+        var test_beforeApprovalSyncCommit: (@AgentSessionActor () async -> Void)?
+        var test_onApprovalEffectEnqueued: (@AgentSessionActor (AgentTabSession) -> Void)?
+        var test_onApprovalListenerJoin: (@AgentSessionActor () -> Void)?
+        var test_beforeApprovalSyncCleanup: (@AgentSessionActor () async -> Void)?
+        var test_beforeApprovalSnapshot: (@AgentSessionActor () async -> Void)?
+        var test_beforeAutoEditWrite: (@AgentSessionActor () async -> Void)?
+        var test_beforeApprovalDecision: (@AgentSessionActor () async -> Void)?
+        var test_onHookGateCoalescedWaiterInstalled: (@AgentSessionActor () -> Void)?
     #endif
 
     init(scope: AgentSessionRuntimeStore.Scope, routeID: Int, approvalStore: ApplyEditsApprovalStore) {
@@ -142,7 +143,7 @@ final class AgentSessionInteractionRuntime {
     /// guarantee. Stream listeners stay outside this finite effect queue.
     @discardableResult
     private func enqueueApprovalEffect(
-        for session: AgentTabSession, operation: @escaping @MainActor () async -> Void
+        for session: AgentTabSession, operation: @escaping @AgentSessionActor () async -> Void
     ) -> Task<Void, Never> {
         let address = approvalScope(for: session)
         let predecessor = approvalTails[address]?.task

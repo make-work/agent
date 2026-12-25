@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
@@ -452,7 +453,7 @@ struct AgentSessionInventoryRead {
 }
 
 /// Produces snapshots over loaded sessions, the history index, and live/durable links.
-@MainActor
+@AgentSessionActor
 protocol AgentSessionInventorySource: AnyObject {
     func snapshot() async -> DomainAgentSessionInventorySnapshot
     func snapshot(read: AgentSessionInventoryRead) async throws -> DomainAgentSessionInventorySnapshot
@@ -468,21 +469,21 @@ extension AgentSessionInventorySource {
 }
 
 /// Production inventory over open windows, the cross-workspace history index, and the bridge.
-@MainActor
+@AgentSessionActor
 final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
     private let scanner: any HistorySessionScanning
     private let runtimeStore: AgentSessionRuntimeStore
     /// Optional suspension seam for deterministic capture-invalidation tests; never tool-configured.
     private let loadedProjectionCheckpoint: (@MainActor () async throws -> Void)?
     private let windows: (@MainActor () -> [WindowState])?
-    private let links: @MainActor () async -> (live: [DomainAgentSessionLinkInventoryItem], persisted: [AgentSessionOversightIntent])
+    private let links: @AgentSessionActor () async -> (live: [DomainAgentSessionLinkInventoryItem], persisted: [AgentSessionOversightIntent])
 
     init(
         scanner: any HistorySessionScanning = HistorySessionScanner(),
         runtimeStore: AgentSessionRuntimeStore = .shared,
         windows: (@MainActor () -> [WindowState])? = nil,
         loadedProjectionCheckpoint: (@MainActor () async throws -> Void)? = nil,
-        links: @escaping @MainActor () async -> (
+        links: @escaping @AgentSessionActor () async -> (
             live: [DomainAgentSessionLinkInventoryItem],
             persisted: [AgentSessionOversightIntent]
         ) = { await AgentSessionLinkRuntimeBridge.shared.oversightInventory(includeLocation: false) }
@@ -824,7 +825,7 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
     ) async throws -> (records: [DomainAgentSessionInventoryRecord], unresolved: [UUID: String], details: [UUID: String]) {
         try await Self.projectionCheckpoint(projected: 0, budget: read.budget)
         let currentWindows: [WindowState] = if let windows {
-            windows()
+            await windows()
         } else {
             await MainActor.run { WindowStatesManager.shared.allWindows }
         }

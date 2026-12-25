@@ -9,7 +9,28 @@ extension AgentModeViewModel {
         guard let tab = workspaceManager?.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
               tab.activeAgentSessionID == sessionID
         else { return nil }
-        return runtimeHost.w25ModelIdentitySync(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+        if let snapshot = w25_tabSessionSnapshotsByTabID[tabID], snapshot.activeAgentSessionID == sessionID {
+            return AgentSessionLifecycleAuthority.Identity(
+                workspaceID: workspaceID,
+                tabID: tabID,
+                sessionID: sessionID,
+                persistentBindingGeneration: snapshot.persistentBinding?.generation,
+                bindingTransitionGeneration: snapshot.bindingTransitionGeneration
+            )
+        }
+        if let scopeID = w25_runtimeScopeID,
+           let entry = sessionDirectory.snapshot.entry(scopeID: scopeID, tabID: tabID),
+           entry.sessionID == sessionID
+        {
+            return AgentSessionLifecycleAuthority.Identity(
+                workspaceID: workspaceID,
+                tabID: tabID,
+                sessionID: sessionID,
+                persistentBindingGeneration: entry.bindingGeneration,
+                bindingTransitionGeneration: entry.bindingTransitionGeneration
+            )
+        }
+        return nil
     }
 
     func agentSessionLinkModelIdentityAsync(
@@ -23,10 +44,13 @@ extension AgentModeViewModel {
 
     /// Optional projection only. The writer has already committed the session configuration.
     func publishSessionLinkModelConfiguration(_ session: TabSession, selection: AgentModelCatalogRuntime.Selection) {
-        guard let snapshot = runtimeHost.w25ModelConfigurationSnapshotSync(for: session, selection: selection) else {
-            return
+        let host = runtimeHost
+        Task { [weak self] in
+            guard let self,
+                  let snapshot = await host.w25ModelConfigurationSnapshotSync(for: session, selection: selection)
+            else { return }
+            self.publishSessionLinkModelConfiguration(snapshot)
         }
-        publishSessionLinkModelConfiguration(snapshot)
     }
 
     func publishSessionLinkModelConfiguration(_ snapshot: AgentSessionRuntimeHost.W25ModelConfigurationSnapshot) {

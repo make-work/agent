@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
@@ -129,7 +130,7 @@ package enum BatchConfirmationRequestResult: Equatable {
 }
 
 /// Owns pending batch confirmation cards. Process-local; cards do not survive relaunch.
-@MainActor
+@AgentSessionActor
 package final class BatchConfirmationCoordinator {
     private struct Key: Hashable {
         let granteeSessionID: UUID
@@ -144,17 +145,17 @@ package final class BatchConfirmationCoordinator {
     package private(set) var confirmations: [UUID: PendingBatchConfirmation] = [:]
     private var confirmationIDByKey: [Key: UUID] = [:]
     private var order: [UUID] = []
-    private let now: @MainActor () -> Date
-    private let makeUUID: @MainActor () -> UUID
-    package var onDidChange: (@MainActor () -> Void)?
+    private let now: @AgentSessionActor () -> Date
+    private let makeUUID: @AgentSessionActor () -> UUID
+    package var onDidChange: (@AgentSessionActor () -> Void)?
 
     package var confirmationOrder: [UUID] {
         order
     }
 
     package init(
-        now: @escaping @MainActor () -> Date = Date.init,
-        makeUUID: @escaping @MainActor () -> UUID = UUID.init
+        now: @escaping @AgentSessionActor () -> Date = Date.init,
+        makeUUID: @escaping @AgentSessionActor () -> UUID = UUID.init
     ) {
         self.now = now
         self.makeUUID = makeUUID
@@ -312,7 +313,7 @@ package final class BatchConfirmationCoordinator {
     /// Invalidates a grantee's undecided cards whose tab no longer shows it, even when that tab's view
     /// is not on screen to run `invalidateStaleConfirmations`. Such a card could never be presented
     /// again, so it must not keep holding one of the grantee's pending slots.
-    package func invalidateUnpresentableConfirmations(granteeSessionID: UUID, liveBoundSession: @MainActor (UUID) -> UUID?) {
+    package func invalidateUnpresentableConfirmations(granteeSessionID: UUID, liveBoundSession: @AgentSessionActor (UUID) -> UUID?) {
         var didMutate = false
         for (id, card) in confirmations where card.granteeSessionID == granteeSessionID
             && (card.state == .pending || card.state == .approved)

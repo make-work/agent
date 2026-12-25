@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -13,7 +14,7 @@ import RepoPromptShared
     import Darwin
 #endif
 
-@MainActor
+@AgentSessionActor
 extension CodexAgentModeCoordinator {
     /// Keep the missing-rollout replacement phase even when no binding response arrives.
     struct CodexFreshStartFallbackFailure: LocalizedError {
@@ -589,7 +590,7 @@ extension CodexAgentModeCoordinator {
 
     /// Cold compaction resumes the controller before it can begin a turn attempt. Capture
     /// that exact controller startup claim so provider routing can admit the initial connection.
-    func captureProviderStartupClaim(for session: AgentTabSession) -> (@MainActor @Sendable () -> Bool)? {
+    func captureProviderStartupClaim(for session: AgentTabSession) -> (@AgentSessionActor @Sendable () -> Bool)? {
         let tabID = session.tabID
         guard session.selectedAgent == .codexExec,
               let claim = codexStartupClaimsByTabID[tabID], claim.sessionID == ObjectIdentifier(session)
@@ -1767,7 +1768,7 @@ extension CodexAgentModeCoordinator {
                       replayTurn.externalInputFence?.isCurrent() != false,
                       computerUseActivationID == nil || session.activeRunAttemptID == computerUseRecoveryAttemptID
                 else { throw CancellationError() }
-                @MainActor func composedReplay(_ released: AgentSessionLinkProviderInputRelease.ReleasedDispatchContext?) -> String {
+                @AgentSessionActor func composedReplay(_ released: AgentSessionLinkProviderInputRelease.ReleasedDispatchContext?) -> String {
                     let presence = linkExecutionRuntime?.operatorPresence(for: session, dispatchID: replayDispatchID)
                     if let released { return released.withOperatorPresence(presence).text(replayTurn.text) }
                     return presence?.prefixing(replayText) ?? replayText

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -37,8 +38,8 @@ extension AgentSessionHandoffRuntime {
 
     func detachProviderForSwitch(
         claim: AgentSessionComposerSubmitClaim, mutationID: UUID,
-        retirementOverride: (@MainActor (AgentTabSession) async -> Void)?
-    ) -> (@MainActor () async -> Void)? {
+        retirementOverride: (@AgentSessionActor (AgentTabSession) async -> Void)?
+    ) -> (@AgentSessionActor () async -> Void)? {
         guard let command = claim.command, switchWriterIsCurrent(claim, mutationID: mutationID),
               !command.writer.session.subscriptionAccountBinding.blocksProviderOperations,
               providerSwitchMutation?.phase == .preparing, let host = claim.scope.executableHost,
@@ -52,8 +53,8 @@ extension AgentSessionHandoffRuntime {
     func commitProviderSwitch(
         _ change: ProviderSwitchCommit, claim: AgentSessionComposerSubmitClaim, mutationID: UUID,
         rollback: ProviderSwitchRollback, message: String,
-        presentFailure: @MainActor (String) -> Bool,
-        beforeSave: (@MainActor (AgentTabSession) -> Void)?
+        presentFailure: @AgentSessionActor (String) async -> Bool,
+        beforeSave: (@AgentSessionActor (AgentTabSession) -> Void)?
     ) async -> ProviderSwitchCommitResult {
         guard let command = claim.command, switchWriterIsCurrent(claim, mutationID: mutationID) else { return .refused }
         let session = command.writer.session
@@ -134,12 +135,12 @@ extension AgentSessionHandoffRuntime {
                     removeProviderSwitchNotice(noticeID: notice.id, from: session)
                     isRolledBack = true
                 }
-                if !presentFailure(failure.message) {
+                if !(await presentFailure(failure.message)) {
                     session.appendItem(.error(failure.message, sequenceIndex: session.nextSequenceIndex))
                 }
                 owner.presentation.bindingChanged(session)
             } else {
-                _ = presentFailure(failure.message)
+                _ = await presentFailure(failure.message)
             }
             if isRolledBack { return .rolledBack(failure.message) }
             return .unconfirmed(failure.message)
@@ -163,7 +164,7 @@ extension AgentSessionHandoffRuntime {
         for session: AgentTabSession,
         deadlineSeconds: TimeInterval = AgentRunStopState.managedStopDeadlineSeconds,
         expiry: (@Sendable () async -> Void)? = nil,
-        testIdleProbe: (@MainActor (AgentTabSession) async throws -> Void)? = nil
+        testIdleProbe: (@AgentSessionActor (AgentTabSession) async throws -> Void)? = nil
     ) async -> String? {
         let result: String?? = await Self.awaitProviderSwitchDeadline(seconds: deadlineSeconds, expiry: expiry) {
             do {
@@ -225,7 +226,7 @@ extension AgentSessionHandoffRuntime {
     func captureHandoffSourceWorktreeSnapshot(
         sourceTabID: UUID,
         sourceSession: AgentTabSession,
-        worktreeBindingState: @MainActor (UUID, UUID) -> AgentSessionWorktreeBindingState
+        worktreeBindingState: @AgentSessionActor (UUID, UUID) -> AgentSessionWorktreeBindingState
     ) throws -> AgentModeHandoffSourceWorktreeSnapshot {
         guard let sourceSessionID = sourceSession.activeAgentSessionID else {
             // Worktree bindings are only installed on a bound session identity, so a source without
@@ -268,7 +269,7 @@ extension AgentSessionHandoffRuntime {
         _ snapshot: AgentModeHandoffSourceWorktreeSnapshot,
         sourceTabID: UUID,
         sourceSession: AgentTabSession,
-        worktreeBindingState: @MainActor (UUID, UUID) -> AgentSessionWorktreeBindingState
+        worktreeBindingState: @AgentSessionActor (UUID, UUID) -> AgentSessionWorktreeBindingState
     ) throws -> [AgentSessionWorktreeBinding] {
         guard let sourceSessionID = snapshot.sourceSessionID,
               scope?.sessions[sourceTabID] === sourceSession,
@@ -343,7 +344,7 @@ extension AgentSessionHandoffRuntime {
 
     func withHandoffWorktreeInstallGate(
         on destSession: AgentTabSession,
-        body: @MainActor () async throws -> Void
+        body: @AgentSessionActor () async throws -> Void
     ) async throws {
         destSession.isInstallingHandoffWorktreeBindings = true
         destSession.isPreparingInitialWorktree = true
@@ -356,7 +357,7 @@ extension AgentSessionHandoffRuntime {
         try await body()
     }
 
-    typealias BeforeInstallHook = @MainActor () async -> Void
+    typealias BeforeInstallHook = @AgentSessionActor () async -> Void
 
     func installHandoffDestinationWorktreeBindings(
         _ snapshot: AgentModeHandoffSourceWorktreeSnapshot,
@@ -364,8 +365,8 @@ extension AgentSessionHandoffRuntime {
         sourceSession: AgentTabSession,
         destinationTabID: UUID,
         destinationSession: AgentTabSession,
-        worktreeBindingState: @MainActor (UUID, UUID) -> AgentSessionWorktreeBindingState,
-        transitionBindings: @MainActor ([AgentSessionWorktreeBinding], UUID) async throws -> Void,
+        worktreeBindingState: @AgentSessionActor (UUID, UUID) -> AgentSessionWorktreeBindingState,
+        transitionBindings: @AgentSessionActor ([AgentSessionWorktreeBinding], UUID) async throws -> Void,
         beforeInstall: BeforeInstallHook? = nil
     ) async throws {
         await beforeInstall?()
@@ -418,7 +419,7 @@ extension AgentSessionHandoffRuntime {
         tabID: UUID,
         expectedHoldID: UUID,
         claudeCoordinator: ClaudeAgentModeCoordinator,
-        onBindingsChanged: (@MainActor (AgentTabSession) -> Void)? = nil
+        onBindingsChanged: (@AgentSessionActor (AgentTabSession) -> Void)? = nil
     ) async -> Bool {
         guard let session = scope?.sessions[tabID] else { return false }
         return await continueFreshAfterClaudeOverflow(
@@ -436,7 +437,7 @@ extension AgentSessionHandoffRuntime {
         _ session: AgentTabSession,
         expectedHoldID: UUID,
         claudeCoordinator: ClaudeAgentModeCoordinator,
-        onBindingsChanged: (@MainActor (AgentTabSession) -> Void)? = nil
+        onBindingsChanged: (@AgentSessionActor (AgentTabSession) -> Void)? = nil
     ) async -> Bool {
         guard let owner = scope, let links = owner.linkExecution,
               let hold = session.activeClaudeContextAutoWakeHold, hold.id == expectedHoldID,
@@ -472,7 +473,7 @@ extension AgentSessionHandoffRuntime {
         guard command.isCurrent, links.composerSubmitClaimIsCurrent(claim),
               !session.runState.isActive, session.providerSessionID == nil, session.pendingHandoff == staged
         else { return false }
-        let notifyBindings: @MainActor (AgentTabSession) -> Void = onBindingsChanged ?? { owner.presentation.bindingChanged($0) }
+        let notifyBindings: @AgentSessionActor (AgentTabSession) -> Void = onBindingsChanged ?? { owner.presentation.bindingChanged($0) }
         switch saved {
         case .success:
             session.clearClaudeContextAutoWakeHold(matching: hold)
@@ -517,7 +518,7 @@ extension AgentSessionHandoffRuntime {
         AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
     }
 
-    @MainActor
+    @AgentSessionActor
     struct ProviderSwitchRollback {
         let agent: AgentProviderKind
         let model: String
@@ -590,8 +591,8 @@ extension AgentSessionRuntimeHost {
     /// Transfers runtime ownership without suspension. The returned cleanup touches only captured
     /// instances, so a deadline may stop waiting without retiring a same-tab successor.
     func detachProviderResourcesForRetirement(
-        _ session: AgentTabSession, retirementOverride: (@MainActor (AgentTabSession) async -> Void)? = nil
-    ) -> (@MainActor () async -> Void) {
+        _ session: AgentTabSession, retirementOverride: (@AgentSessionActor (AgentTabSession) async -> Void)? = nil
+    ) -> (@AgentSessionActor () async -> Void) {
         let provider = session.provider
         session.provider = nil
         let acp = session.acpController

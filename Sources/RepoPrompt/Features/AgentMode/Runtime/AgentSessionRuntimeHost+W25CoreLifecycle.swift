@@ -18,250 +18,6 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-// MARK: - W25 Cross-Actor Value Snapshots
-
-/// Plain main-actor workspace/window facts pushed to the runtime host so runtime composition
-/// closures never call synchronously back into `@MainActor` view models after the W4 actor flip.
-struct W25HostWorkspaceInputs {
-    var activeWorkspace: WorkspaceModel?
-    var workspacesByID: [UUID: WorkspaceModel] = [:]
-    var activeWorkspaceID: UUID?
-    var workspacePaths: [String] = []
-    var fallbackWorkspacePath: String?
-    var declaredRepoPaths: [String] = []
-    var storageDirectory: URL?
-    var tabNamesByID: [UUID: String] = [:]
-    var sessionNamesBySessionID: [UUID: String] = [:]
-    var workspaceFileContextStore: WorkspaceFileContextStore?
-    var agentAvailability: AgentModelCatalog.AvailabilityContext?
-    var suppressesAgentSessionPersistence: Bool = false
-    var bypassesSuppressionForTesting: Bool = false
-    var isRestoringState: Bool = false
-    var currentTabID: UUID?
-    var provisionalClaims: Set<AgentSessionMCPRuntime.ProvisionalClaimKey> = []
-    var attachmentWorkspaceDirectory: URL?
-    var attachmentRootOverride: URL?
-    var clearConsumedAttachmentsAfterProviderConsumption: Bool = true
-    var sessionAttachmentLimits: AgentSessionAttachmentStore.Limits = .standard
-    var modelDisplayNamesByKey: [String: String] = [:]
-}
-
-/// Plain value snapshot of a single live tab session for `@MainActor` UI projections.
-struct W25TabSessionSnapshot: Equatable {
-    let tabID: UUID
-    let sessionObjectID: ObjectIdentifier
-    let activeAgentSessionID: UUID?
-    let persistentBinding: AgentPersistentSessionBindingIdentity?
-    let bindingTransitionGeneration: UInt64
-    let bindingTransitionInProgress: Bool
-    let hasLoadedPersistedState: Bool
-    let isUnsentForegroundComposer: Bool
-    let isDirty: Bool
-    let isProviderSelectionLocked: Bool
-    let selectedAgent: AgentProviderKind
-    let selectedModelRaw: String
-    let selectedReasoningEffortRaw: String?
-    let runState: AgentSessionRunState
-    let hasActiveRunOwnership: Bool
-    let isMCPControlled: Bool
-    let hasBindingBlockingInteraction: Bool
-    let hasPendingInteraction: Bool
-    let hasPersistedLoadTask: Bool
-    let parentSessionID: UUID?
-    var worktreeBindings: [AgentSessionWorktreeBinding]
-    let worktreeMergeOperations: [AgentSessionWorktreeMergeOperation]
-    let pendingWorktreeMergeReview: PendingWorktreeMergeReview?
-    let activeWorktreeMergeConflict: AgentSessionWorktreeMergeOperation?
-    let runtimeFooters: [UUID: AgentMessageRuntimeFooter]
-    let hasPendingHandoffProviderSwitch: Bool
-    let isWorktreeBindingTransitionInProgress: Bool
-    let isCreating: Bool
-    let isInterrupted: Bool
-    let terminalFailure: AgentSessionRestorationReadiness.Failure?
-    let operationAdmissionFailureMessage: String?
-    let restorationRecoveryNotice: AgentSessionRestorationRecoveryNotice?
-    let pendingUserTurnState: AgentModeViewModel.PendingUserTurnState
-    let draftText: String
-    let hasUnshownDraftText: Bool
-    let isCodexComputerUseArmed: Bool
-    let codexComputerUseArmingRequestID: UUID?
-    let sourceItemsRevision: Int
-    let persistenceMutationGeneration: UInt64
-    let saveRequestGeneration: UInt64
-}
-
-/// Initial/refreshed host-level metadata mirrored onto `@MainActor`.
-struct W25HostBootstrapSnapshot {
-    let directory: AgentSessionDirectory
-    let scopeID: UUID
-    let routeID: Int
-    let skillCatalog: AgentSkillCatalog
-    let hasWorkspaceActivation: Bool
-    let isRetiring: Bool
-    let isPreservable: Bool
-    let providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation?
-    let saveInFlightSessionIDs: Set<UUID>
-    let tabSnapshots: [UUID: W25TabSessionSnapshot]
-}
-
-struct W25SelectionChangeResult: Equatable {
-    let applied: Bool
-    let revertLockedMessage: String?
-    let selectedAgent: AgentProviderKind
-    let selectedModelRaw: String
-    let selectedReasoningEffortRaw: String?
-    let snapshot: W25TabSessionSnapshot?
-}
-
-struct W25ComputerUseToggleResult: Equatable, Sendable {
-    enum Action: Equatable, Sendable {
-        case ignored
-        case revoked
-        case needsArming
-    }
-
-    let action: Action
-}
-
-struct W25ComputerUseArmingPrepResult: Equatable {
-    enum Outcome: Equatable {
-        case ineligible(String)
-        case alreadyArmed
-        case busy(String)
-        case ready(
-            requestID: UUID,
-            binding: AgentPersistentSessionBindingIdentity?,
-            transitionGeneration: UInt64,
-            bindingToken: AgentSessionRestorationBindingToken?,
-            runtimeRequirementMessage: String?,
-            isComputerUseSettingEnabled: Bool
-        )
-    }
-
-    let outcome: Outcome
-}
-
-struct W25WorkflowReconcileResult: Equatable, Sendable {
-    let updatedCurrentTabWorkflow: AgentWorkflowDefinition?
-    let didUpdateAny: Bool
-}
-
-struct W25TabActivationResult {
-    enum Action {
-        case unavailable
-        case ready(W25TabSessionSnapshot)
-        case retainedCancelledDrift(W25TabSessionSnapshot)
-        case needsDiskLoad(W25TabSessionSnapshot)
-    }
-
-    let action: Action
-}
-
-struct W25ReconnectNeeds: Equatable, Sendable {
-    let needsCodexReconnect: Bool
-    let needsClaudeReconnect: Bool
-}
-
-struct W25RunStartPrepResult: Equatable, Sendable {
-    let needsDiskLoad: Bool
-    let activeSessionID: UUID?
-}
-
-struct W25BindingInstallResult {
-    let binding: AgentPersistentSessionBindingIdentity?
-    let previousSessionID: UUID?
-    let creationHandle: AgentSessionCreationHandle?
-    let snapshot: W25TabSessionSnapshot?
-}
-
-struct W25WorkspaceExecutionDestination {
-    enum Kind {
-        case unowned
-        case blocked
-        case retained(writerIdentity: AgentSessionRuntimeStore.WriterIdentity, host: AgentSessionRuntimeHost)
-    }
-
-    let kind: Kind
-}
-
-struct W25WorkspaceSwitchTeardownResult {
-    let boundSessionIDsToRelease: [UUID]
-    let retryDraftsByTabID: [UUID: AgentQueuedDraft]
-    let tabIDsRemoved: [UUID]
-}
-
-struct W25DepartingOriginSummary: Equatable, Sendable {
-    let routeID: Int
-    let departingWorkspaceID: UUID?
-    let shouldPauseOversight: Bool
-    let wasPreservable: Bool
-}
-
-enum W25SidebarDeleteResidentStatus: Equatable, Sendable {
-    case absent
-    case ordinary
-    case missing
-    case needsDiskCheck
-    case refused(String)
-}
-
-enum W25SidebarDeleteLoadedStatus: Equatable, Sendable {
-    case ordinary
-    case missing
-    case refused(String)
-}
-
-struct W25WorktreeBindingLookupResult: Equatable, Sendable {
-    let state: AgentSessionWorktreeBindingState
-    let isSharedLiveOwner: Bool
-}
-
-struct W25GitBranchSwitchResult: Equatable {
-    let didUpdateBinding: Bool
-    let didAppendNote: Bool
-    let sessionID: UUID?
-    let bindingSummaries: [AgentSessionWorktreeBindingSummary]
-    let snapshot: W25TabSessionSnapshot?
-}
-
-struct W25StressStreamingFlushMetrics: Equatable, Sendable {
-    let sourceItemsRevision: Int
-    let flushGeneration: UInt64
-}
-
-struct W25RemovalPreflightClaim: Equatable {
-    let tabID: UUID
-    let sessionIdentity: ObjectIdentifier?
-    let activeAgentSessionID: UUID?
-    let binding: AgentPersistentSessionBindingIdentity?
-    let bindingTransitionGeneration: UInt64
-    let sourceItemsRevision: Int
-    let persistenceMutationGeneration: UInt64
-    let saveRequestGeneration: UInt64
-}
-
-struct W25HostPresentationCallbacks {
-    let onSessionsChanged: @Sendable ([UUID: W25TabSessionSnapshot]) async -> Void
-    let onRestorationNoticeChanged: @Sendable (UUID, AgentSessionRestorationRecoveryNotice?) async -> Void
-    let onWorktreeGateChanged: @Sendable (UUID) async -> Void
-    let onWorktreeLocationRequested: @Sendable (UUID) async -> AgentSessionWorktreeRuntime.OversightLocationSnapshot?
-    let onWorktreeBindingsChanged: @Sendable (AgentSessionWorktreeRuntime.WorktreeBindingsChange, AgentSessionWorktreeRuntime.OversightLocationSnapshot?) async -> Void
-    let onWorktreeRecoveryChanged: @Sendable () async -> Void
-    let onPersistenceCommit: @Sendable (UUID, AgentSessionSaveRuntime.Receipt, Int) async -> Void
-    let onRequestUIRefresh: @Sendable (UUID, Bool) async -> Void
-    let onDerivedStateRefreshed: @Sendable (UUID) async -> Void
-    let onOracleAvailabilityChanged: @Sendable (OracleBackgroundInvocationRegistry.Owner) async -> Void
-    let onSidebarWritersChanged: @Sendable (Set<UUID>) async -> Void
-    let onPrepareForkDestination: (@Sendable (
-        _ workspaceID: UUID,
-        _ sourceTabID: UUID,
-        _ cutoff: UUID,
-        _ destinationAgent: AgentProviderKind,
-        _ destinationModelRaw: String,
-        _ destinationReasoningEffortRaw: String?,
-        _ isStillAuthorized: @escaping @Sendable () async -> Bool
-    ) async throws -> AgentSessionAdministrationRuntime.ForkReceipt)?
-}
 
 // MARK: - AgentSessionRuntimeHost W25 Core & Lifecycle Extension
 
@@ -318,21 +74,48 @@ extension AgentSessionRuntimeHost {
 
     /// Per-host auxiliary state owned exclusively on the runtime actor (avoids adding stored
     /// properties to `AgentSessionRuntimeHost.swift`).
-    @MainActor
+    final class W25MainPresentationDispatcher: Sendable {
+        private let continuation: AsyncStream<@MainActor @Sendable () -> Void>.Continuation
+        private let task: Task<Void, Never>
+
+        nonisolated init() {
+            let (stream, continuation) = AsyncStream<@MainActor @Sendable () -> Void>.makeStream(bufferingPolicy: .unbounded)
+            self.continuation = continuation
+            task = Task { @MainActor in
+                for await action in stream {
+                    action()
+                }
+            }
+        }
+
+        nonisolated func enqueue(_ action: @escaping @MainActor @Sendable () -> Void) {
+            continuation.yield(action)
+        }
+
+        deinit {
+            continuation.finish()
+            task.cancel()
+        }
+    }
+
+    @AgentSessionActor
     final class W25RuntimeHostAuxState {
         var workspaceInputs = W25HostWorkspaceInputs()
         var skillCatalog: AgentSkillCatalog?
         var lifecycleAuthority = AgentSessionLifecycleAuthority()
         var presentationCallbacks: W25HostPresentationCallbacks?
+        let presentationDispatcher = W25MainPresentationDispatcher()
+        var runPresentationAttachments: [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] = [:]
         var workspaceSwitchDelegate: W25WorkspaceSwitchCleanupDelegate?
         var writerRunStateCancellable: AnyCancellable?
         var oracleAvailabilityCancellable: AnyCancellable?
         var draftAttachmentIntakeHolds: [UUID: AnyCancellable] = [:]
+        var childRunSubscriptions: [UUID: AnyCancellable] = [:]
         var persistedSaver: (@Sendable (AgentSession, WorkspaceModel) async throws -> URL)?
         var testBeforeACPToolIdleWait: (@Sendable () async throws -> Void)?
     }
 
-    @MainActor
+    @AgentSessionActor
     private enum W25RuntimeHostAuxRegistry {
         private final class WeakBox {
             weak var host: AgentSessionRuntimeHost?
@@ -707,7 +490,7 @@ extension AgentSessionRuntimeHost {
 
     func w25_resolvedSkillCatalog() -> AgentSkillCatalog {
         if let existing = w25Aux.skillCatalog { return existing }
-        let catalog = AgentSkillCatalog(sharing: AppDomainRuntimeComposition.shared.skillCatalogEntries)
+        let catalog = AgentSkillCatalog(sharing: Self.w25SharedSkillCatalogEntries)
         w25Aux.skillCatalog = catalog
         return catalog
     }
@@ -751,6 +534,7 @@ extension AgentSessionRuntimeHost {
             || session.waitingPrompt != nil
             || session.instructionContinuation != nil
             || session.pendingWorktreeMergeReview != nil
+        let observerEndpoint = scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: session.tabID)
         return W25TabSessionSnapshot(
             tabID: session.tabID,
             sessionObjectID: ObjectIdentifier(session),
@@ -796,13 +580,375 @@ extension AgentSessionRuntimeHost {
             codexComputerUseArmingRequestID: session.codexComputerUseArmingRequestID,
             sourceItemsRevision: session.sourceItemsRevision,
             persistenceMutationGeneration: session.persistenceMutationGeneration,
-            saveRequestGeneration: session.saveRequestGeneration
+            saveRequestGeneration: session.saveRequestGeneration,
+            isMCPOriginated: session.isMCPOriginated,
+            roleAllowsOutboundMonitoring: AgentSessionLinkToolPolicy.allowsOutboundMonitoring(
+                taskLabelKind: session.mcpControlContext?.taskLabelKind
+            ),
+            restorationReadiness: readiness,
+            createdByOverseerSessionID: session.createdByOverseerSessionID,
+            isLaneQuiescent: !session.runState.isActive && session.waitingPrompt == nil && !hasPendingInteraction
+                && !session.isComposerSubmissionInFlight && !session.mcpFollowUpRunPending && !session.terminalCommitInProgress
+                && session.pendingInstructions.isEmpty && session.pendingACPSteeringInstructions.isEmpty
+                && session.pendingClaudeSteeringInstructions.isEmpty && session.oversight.pendingAutoWake == nil,
+            oversightLocationLabel: scope.linkExecution?.canonicalOversightLocationLabel(for: session),
+            observerEndpoint: observerEndpoint,
+            autoWakeOnUpdates: session.oversight.autoWakeOnUpdates,
+            autoWakeTargetSessionIDs: session.oversight.autoWakeTargetSessionIDs,
+            routineWakeIntervalEnabled: session.oversight.routineWakeIntervalEnabled,
+            routineWakeIntervalSeconds: session.oversight.normalizedRoutineWakeIntervalSeconds,
+            periodicIdleWakeEnabled: session.oversight.periodicIdleWakeEnabled,
+            periodicIdleWakeIntervalSeconds: AgentSessionLinkPeriodicWakeInterval.normalized(session.oversight.periodicIdleWakeIntervalSeconds),
+            overseerBootstrapState: observerEndpoint.flatMap { endpoint in
+                scope.linkExecution?.agentSessionLinkBootstrapState(for: endpoint)
+            },
+            codexComputerUseEnabled: session.codexControllerFeatureState?.computerUseEnabled == true,
+            activeRunID: session.runID,
+            activeRunAttemptID: session.activeRunAttemptID,
+            latestUserSequenceIndex: session.items.last(where: { $0.kind == .user })?.sequenceIndex,
+            reconnectCandidateEnabled: {
+                guard let workspaceID = workspaceActivation?.key.owner.workspaceID,
+                      let sessionID = session.activeAgentSessionID
+                else { return nil }
+                return w25_resolveReconnectCandidate(
+                    tabID: session.tabID,
+                    sessionID: sessionID,
+                    workspaceID: workspaceID
+                )?.isEnabled
+            }(),
+            isComposerSubmissionInFlight: session.isComposerSubmissionInFlight,
+            composerSubmissionToken: session.composerSubmissionToken,
+            admittedRestoredWriterIdentity: {
+                guard let sessionID = session.activeAgentSessionID,
+                      case let .unique(writer) = scope.store.resolveWriter(sessionID: sessionID),
+                      writer.scope === scope,
+                      let command = try? writer.admitCommand(.restored).get(),
+                      command.writer.session === session
+                else { return nil }
+                return command.identity
+            }(),
+            composerSessionSnapshot: w25ComposerSessionSnapshot(tabID: session.tabID, session: session),
+            runCancelTarget: w25ComposerRunCancelTarget(tabID: session.tabID),
+            activeAgentRunStartedAt: session.activeAgentRunStartedAt,
+            canMutateCursorComposerModel: !session.runState.isActive,
+            canNormalizeProviderAvailability: scope.administration.canNormalizeProviderAvailability(forTabID: session.tabID),
+            canPresentAskUserInteraction: w25_canPresentAskUserInteraction(tabID: session.tabID),
+            transcriptAnalyticsSnapshot: session.transcriptAnalyticsSnapshot,
+            oracleBackgroundOwner: session.oracleBackgroundOwner,
+            lastTerminalCommitID: session.lastTerminalCommitRevision?.commitID,
+            acpModelParameterSelections: session.acpModelParameterSelections,
+            currentRestorationBindingToken: session.currentRestorationBindingToken,
+            activeComposerSubmitAttemptID: session.activeComposerSubmitAttempt?.id,
+            blocksProviderOperations: session.subscriptionAccountBinding.blocksProviderOperations,
+            hasDraftIntake: session.hasDraftIntake,
+            isUntouchedForNewSessionSwallow: scope.administration.isSessionUntouchedForNewSessionSwallow(
+                tabID: session.tabID,
+                hasLinkedSession: session.activeAgentSessionID != nil
+            ),
+            workflowSessionPolicy: session.workflowSessionPolicy,
+            unpublishedCarrierOwnerID: session.unpublishedCarrier?.ownerID,
+            unpublishedCarrierInstalled: session.unpublishedCarrier?.installed,
+            creationWorkspaceID: session.creationState?.workspaceID,
+            creationOwnerID: session.creationState?.ownerID,
+            creationConfigurationStamp: session.creationConfigurationStamp,
+            allowsRememberedApprovalDecision: {
+                guard session.permissionProfile != .mcpSafeDefaults,
+                      let approval = session.uiPendingApproval,
+                      let decision = approval.rememberedDecision
+                else { return false }
+                return AgentSessionInteractionRuntime.allowsApprovalDecision(
+                    decision,
+                    request: approval,
+                    session: session,
+                    rememberExplicitSessionApproval: true
+                )
+            }(),
+            isPreparingInitialWorktree: session.isPreparingInitialWorktree,
+            isChangingExecutionLocation: session.isChangingExecutionLocation
         )
     }
 
+    func w25_makeProviderSwitchTabCache(_ session: AgentTabSession) -> W25ProviderSwitchTabCache {
+        let hasPendingDelivery = session.pendingHandoff.providerSwitchDelivery != nil
+        let sessionSnapshot = scope.handoff.captureProviderSwitchSessionSnapshot(for: session)
+        let instructions = scope.linkExecution?.providerSwitchInstructionStrings(session, destination: session.selectedAgent) ?? []
+        let provenance = scope.linkExecution?.providerSwitchInstructionStrings(session, destination: session.selectedAgent, includeOwedContent: false) ?? []
+        return W25ProviderSwitchTabCache(
+            tabID: session.tabID,
+            sessionObjectID: ObjectIdentifier(session),
+            binding: session.currentRestorationBindingToken,
+            selectedAgentDisplayName: session.selectedAgent.displayName,
+            hasPendingDelivery: hasPendingDelivery,
+            isUnconfirmed: hasPendingDelivery && AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session),
+            claudeOverflow: scope.handoff.claudeOverflowBannerProjection(for: session),
+            bannerActionTarget: scope.handoff.captureProviderSwitchBannerActionTarget(forTabID: session.tabID, expectedSession: session),
+            defaultTransitionAdmission: scope.handoff.providerSwitchTransitionAdmission(session, ownsComposerClaim: false, resolvingHandoff: nil),
+            resolvingTransitionAdmission: scope.handoff.providerSwitchTransitionAdmission(session, ownsComposerClaim: false, resolvingHandoff: session.pendingHandoff),
+            sessionSnapshot: sessionSnapshot,
+            instructionsForCurrentAgent: instructions,
+            provenanceForCurrentAgent: provenance,
+            stopFence: AgentRunStartStopFence(session: session),
+            sourceItemsRevision: session.sourceItemsRevision,
+            draftMutationGeneration: session.draftMutationGeneration
+        )
+    }
+
+    func w25_makeTabInteractionSnapshot(_ session: AgentTabSession) -> W25TabInteractionSnapshot {
+        W25TabInteractionSnapshot(
+            pendingAskUser: session.uiPendingAskUser,
+            pendingUserInputRequest: session.uiPendingUserInputRequest,
+            pendingApproval: session.uiPendingApproval,
+            pendingCodexHookReview: session.uiPendingCodexHookReview,
+            pendingPermissionsRequest: session.uiPendingPermissionsRequest,
+            pendingMCPElicitationRequest: session.uiPendingMCPElicitationRequest,
+            pendingApplyEditsReview: session.uiPendingApplyEditsReview
+        )
+    }
+
+    func w25_refreshSnapshotCache(for session: AgentTabSession) {
+        let tabID = session.tabID
+        let snapshot = w25_makeTabSessionSnapshot(session)
+        let interaction = w25_makeTabInteractionSnapshot(session)
+        let payloads = session.ephemeralToolResultPayloadByItemID
+        let providerSwitch = w25_makeProviderSwitchTabCache(session)
+        let routeToolSupport = effectiveWorkflowRouteToolSupport
+        w25SnapshotCache.withLock { cache in
+            cache.tabSnapshots[tabID] = snapshot
+            cache.sessionsByTabID[tabID] = session
+            cache.tabInteractions[tabID] = interaction
+            cache.rawToolResultPayloads[tabID] = payloads
+            cache.providerSwitchByTabID[tabID] = providerSwitch
+            cache.effectiveWorkflowRouteToolSupport = routeToolSupport
+        }
+    }
+
+    func w25_refreshAllSnapshotCaches() -> [UUID: W25TabSessionSnapshot] {
+        var snapshots: [UUID: W25TabSessionSnapshot] = [:]
+        var interactions: [UUID: W25TabInteractionSnapshot] = [:]
+        var payloads: [UUID: [UUID: String]] = [:]
+        var providerSwitches: [UUID: W25ProviderSwitchTabCache] = [:]
+        snapshots.reserveCapacity(scope.sessions.count)
+        interactions.reserveCapacity(scope.sessions.count)
+        payloads.reserveCapacity(scope.sessions.count)
+        providerSwitches.reserveCapacity(scope.sessions.count)
+        for (tabID, session) in scope.sessions {
+            snapshots[tabID] = w25_makeTabSessionSnapshot(session)
+            interactions[tabID] = w25_makeTabInteractionSnapshot(session)
+            payloads[tabID] = session.ephemeralToolResultPayloadByItemID
+            providerSwitches[tabID] = w25_makeProviderSwitchTabCache(session)
+        }
+        let immutableSnapshots = snapshots
+        let immutableInteractions = interactions
+        let immutablePayloads = payloads
+        let immutableProviderSwitches = providerSwitches
+        let currentSessions = scope.sessions
+        let routeToolSupport = effectiveWorkflowRouteToolSupport
+        w25SnapshotCache.withLock { cache in
+            cache.tabSnapshots = immutableSnapshots
+            cache.sessionsByTabID = currentSessions
+            cache.tabInteractions = immutableInteractions
+            cache.rawToolResultPayloads = immutablePayloads
+            cache.providerSwitchByTabID = immutableProviderSwitches
+            cache.effectiveWorkflowRouteToolSupport = routeToolSupport
+        }
+        return immutableSnapshots
+    }
+
+    nonisolated func w25_cachedWorkflowAvailability(
+        _ workflow: AgentWorkflowDefinition,
+        tabID: UUID?
+    ) -> AgentWorkflowAvailability {
+        let (routeToolSupport, policy) = w25SnapshotCache.withLock { cache in
+            (
+                cache.effectiveWorkflowRouteToolSupport,
+                tabID.flatMap { cache.tabSnapshots[$0]?.workflowSessionPolicy } ?? .init()
+            )
+        }
+        return .current(workflow, routeToolSupport: routeToolSupport, sessionPolicy: policy)
+    }
+
+    nonisolated func w25_cachedCarrierMatches(
+        _ creation: AgentSessionCreationHandle,
+        handoff: Bool,
+        projection: W25CarrierWorkspaceProjection
+    ) -> Bool {
+        let session = creation.session
+        let sessionID = creation.bindingToken.bindingIdentity.sessionID
+        let tabID = creation.bindingToken.bindingIdentity.tabID
+        guard projection.activeWorkspaceMatches, projection.hasMatchingCarrier,
+              let snapshot = w25SnapshotCache.withLock({ $0.tabSnapshots[tabID] }),
+              snapshot.sessionObjectID == ObjectIdentifier(session),
+              snapshot.currentRestorationBindingToken == creation.bindingToken
+        else { return false }
+        if let pendingOwnerID = snapshot.unpublishedCarrierOwnerID, pendingOwnerID != creation.ownerID {
+            return false
+        }
+        if handoff || snapshot.unpublishedCarrierOwnerID != nil {
+            guard !projection.isStashed, projection.workspaceValidForHandoff, projection.carrierCount == 1 else {
+                return false
+            }
+        }
+        let unpublished = snapshot.unpublishedCarrierInstalled == false
+        guard projection.carrierActiveAgentSessionID == (unpublished ? nil : sessionID) else { return false }
+        let handleMatches = !snapshot.bindingTransitionInProgress
+            && snapshot.currentRestorationBindingToken == creation.bindingToken
+            && snapshot.creationWorkspaceID == creation.workspaceID
+            && snapshot.creationOwnerID == creation.ownerID
+            && (creation.expectedConfigurationStamp == nil || snapshot.creationConfigurationStamp == creation.expectedConfigurationStamp)
+        return handleMatches
+            || snapshot.restorationReadiness == .authoritative(creation.bindingToken, .freshBindingDurablyCreated)
+    }
+
+    #if DEBUG
+        func w25_testPublishTerminalCommit(
+            _ revision: AgentRunTerminalCommitRevision,
+            successorKind: AgentRunEpochTransitionKind?,
+            for session: AgentTabSession
+        ) async -> AgentRunTerminalPublicationResult {
+            await scope.mcp.publishTerminalCommit(revision, successorKind: successorKind, for: session)
+        }
+    #endif
+
+    nonisolated func w25CachedDraftText(for tabID: UUID) -> String {
+        w25SnapshotCache.withLock { $0.drafts?.cachedText(for: tabID) } ?? ""
+    }
+
+    func w25HasUnshownDraftText(for tabID: UUID) async -> Bool {
+        scope.drafts.hasUnshownText(for: tabID)
+    }
+
+    func w25_transcriptItemText(tabID: UUID, itemID: UUID) async -> String? {
+        scope.sessions[tabID]?.items.first(where: { $0.id == itemID })?.text
+    }
+
+    func w25_submitCodexHookReviewDecision(
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, requestID: UUID, decision: AgentCodexHookReviewDecision
+    ) async throws {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else {
+            throw AgentCodexHookReviewResolutionError.staleWriter
+        }
+        try await w25_interactions(approvalStore: approvalStore).submitCodexHookReviewDecision(
+            command: command, requestID: requestID, decision: decision
+        )
+    }
+
+    func w25_submitApplyEditsReviewDecision(
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, reviewID: UUID, decision: ApplyEditsReviewDecision
+    ) async {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        await w25_interactions(approvalStore: approvalStore).submitApplyEditsReviewDecision(
+            command: command, reviewID: reviewID, decision: decision
+        )
+    }
+
+    func w25_submitWorktreeMergeReviewDecision(
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, reviewID: UUID, decision: WorktreeMergeReviewDecision
+    ) async {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        w25_interactions(approvalStore: approvalStore).submitWorktreeMergeReviewDecision(
+            command: command, reviewID: reviewID, decision: decision
+        )
+    }
+
+    func w25_submitApprovalDecision(
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, requestID: UUID, decision: AgentApprovalDecision
+    ) async {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        w25_interactions(approvalStore: approvalStore).submitApprovalDecision(
+            command: command, requestID: requestID, decision: decision, rememberExplicitSessionApproval: true
+        )
+    }
+
+    func w25_submitPermissionsDecision(
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, requestID: UUID, decision: AgentApprovalDecision
+    ) async {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        w25_interactions(approvalStore: approvalStore).submitPermissionsDecision(
+            command: command, requestID: requestID, decision: decision
+        )
+    }
+
+    func w25_submitMCPElicitationResponse(
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, requestID: UUID, response: AgentMCPElicitationResponse
+    ) async {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        w25_interactions(approvalStore: approvalStore).submitMCPElicitationResponse(
+            command: command, requestID: requestID, response: response
+        )
+    }
+
+    func w25_submitUserInputResponse(
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, requestID: UUID, response: AgentRequestUserInputResponse
+    ) async {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        w25_interactions(approvalStore: approvalStore).submitUserInputResponse(
+            command: command, requestID: requestID, response: response
+        )
+    }
+
+    func w25_updateAskUserDraft(
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID, questionID: String, draft: AgentAskUserDraft
+    ) async {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        if w25_interactions(approvalStore: approvalStore).updateAskUserDraft(
+            command: command, interactionID: interactionID, questionID: questionID, draft: draft
+        ) {
+            w25_refreshSnapshotCache(for: command.writer.session)
+        }
+    }
+
+    func w25_updateAskUserQuestionIndex(
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID, index: Int
+    ) async {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        if w25_interactions(approvalStore: approvalStore).updateAskUserQuestionIndex(
+            command: command, interactionID: interactionID, index: index
+        ) {
+            w25_refreshSnapshotCache(for: command.writer.session)
+        }
+    }
+
+    func w25_resolveAskUserResponse(
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID, skipAll: Bool
+    ) async {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        let runtime = w25_interactions(approvalStore: approvalStore)
+        if skipAll {
+            runtime.skipAskUser(command: command, interactionID: interactionID)
+        } else {
+            _ = try? runtime.resolveAskUserResponse(command: command, interactionID: interactionID, skipAll: false)
+        }
+    }
+
+    func w25_noteAskUserCardActivity(
+        sessionID: UUID, approvalStore: ApplyEditsApprovalStore, interactionID: UUID
+    ) async {
+        guard let command = try? w25_runtimeCommand(sessionID: sessionID) else { return }
+        w25_interactions(approvalStore: approvalStore).noteAskUserCardActivity(command: command, interactionID: interactionID)
+    }
+
+    nonisolated func w25_cachedTabSnapshot(for tabID: UUID) -> W25TabSessionSnapshot? {
+        w25SnapshotCache.withLock { $0.tabSnapshots[tabID] }
+    }
+
+    nonisolated func w25_cachedProviderSwitchTab(for tabID: UUID) -> W25ProviderSwitchTabCache? {
+        w25SnapshotCache.withLock { $0.providerSwitchByTabID[tabID] }
+    }
+
+    nonisolated func w25_cachedTabInteraction(for tabID: UUID) -> W25TabInteractionSnapshot? {
+        w25SnapshotCache.withLock { $0.tabInteractions[tabID] }
+    }
+
+    nonisolated func w25_cachedRawToolResultPayload(tabID: UUID, itemID: UUID) -> String? {
+        w25SnapshotCache.withLock { cache in
+            guard let payload = cache.rawToolResultPayloads[tabID]?[itemID], !payload.isEmpty else { return nil }
+            return payload
+        }
+    }
+
     func w25_notifySessionsChanged() {
+        let snapshots = w25_refreshAllSnapshotCaches()
         guard let callback = w25Aux.presentationCallbacks?.onSessionsChanged else { return }
-        let snapshots = w25_makeAllTabSessionSnapshots()
         Task { await callback(snapshots) }
     }
 
@@ -811,15 +957,28 @@ extension AgentSessionRuntimeHost {
     func w25_installSessionSync(_ session: AgentTabSession) -> W25TabSessionSnapshot {
         scope.installSession(session)
         scope.drafts.takeUnsentText(for: session)
+        w25_refreshSnapshotCache(for: session)
         return w25_makeTabSessionSnapshot(session)
     }
 
     func w25_removeSessionSync(tabID: UUID) {
         scope.removeSession(tabID: tabID)
+        w25SnapshotCache.withLock { cache in
+            cache.tabSnapshots.removeValue(forKey: tabID)
+            cache.sessionsByTabID.removeValue(forKey: tabID)
+            cache.tabInteractions.removeValue(forKey: tabID)
+            cache.rawToolResultPayloads.removeValue(forKey: tabID)
+        }
     }
 
     func w25_clearAllSessionsSync() {
         scope.removeAllSessions()
+        w25SnapshotCache.withLock { cache in
+            cache.tabSnapshots.removeAll()
+            cache.sessionsByTabID.removeAll()
+            cache.tabInteractions.removeAll()
+            cache.rawToolResultPayloads.removeAll()
+        }
     }
 
     func w25_tabSessionSnapshotSync(forTabID tabID: UUID) -> W25TabSessionSnapshot? {
@@ -880,6 +1039,7 @@ extension AgentSessionRuntimeHost {
         staleSubmitMessage: String,
         startLegacyRun: (@Sendable (UUID, String, [AgentFileAttachment], AgentDirectRunStartOptions) async -> CodexAgentModeCoordinator.NativeSendOutcome?)?
     ) -> W25HostBootstrapSnapshot {
+        finishBootstrapSetupIfNeeded()
         let aux = w25Aux
         aux.workspaceInputs = inputs
         aux.presentationCallbacks = callbacks
@@ -892,7 +1052,7 @@ extension AgentSessionRuntimeHost {
             aux.skillCatalog = skillCatalog
         } else if aux.skillCatalog == nil {
             aux.skillCatalog = usesSharedSkillCatalog
-                ? AgentSkillCatalog(sharing: AppDomainRuntimeComposition.shared.skillCatalogEntries)
+                ? AgentSkillCatalog(sharing: Self.w25SharedSkillCatalogEntries)
                 : AgentSkillCatalog()
         }
 
@@ -1016,15 +1176,16 @@ extension AgentSessionRuntimeHost {
                     links: runtime,
                     mcpServerEnabler: mcpServerEnabler
                 )
+                let fallbackSettings = modelRouterSettingsStore
                 claudeCoordinator.installHostCapabilities(
                     makeClaudeCapabilities(
                         links: runtime,
-                        inputEnvironmentForSession: { [weak self, weak aux] _ in
+                        inputEnvironmentForSession: { [weak self, weak aux, fallbackSettings] _ in
                             guard let self else {
                                 return .init(
                                     workspaceID: nil,
                                     resourcesAreCurrent: { false },
-                                    settings: .shared,
+                                    settings: fallbackSettings,
                                     tools: MCPToolExecutionRuntime()
                                 )
                             }
@@ -1311,14 +1472,15 @@ extension AgentSessionRuntimeHost {
             },
             childAgentRunWaitDrainTimeoutSeconds: AgentSessionRuntimeHost.childAgentRunWaitDrainTimeoutSeconds
         )
+        let fallbackSettings = modelRouterSettingsStore
         let execution = makeExecution(
             dependencies: dependencies,
-            inputEnvironmentForSession: { [weak self, weak aux] _ in
+            inputEnvironmentForSession: { [weak self, weak aux, fallbackSettings] _ in
                 guard let self else {
                     return .init(
                         workspaceID: nil,
                         resourcesAreCurrent: { false },
-                        settings: .shared,
+                        settings: fallbackSettings,
                         tools: MCPToolExecutionRuntime()
                     )
                 }

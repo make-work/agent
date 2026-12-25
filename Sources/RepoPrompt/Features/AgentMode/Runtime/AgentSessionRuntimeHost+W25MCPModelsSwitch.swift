@@ -40,6 +40,26 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25_executeReconnect(
+        tabID: UUID,
+        sessionID: UUID,
+        workspaceID: UUID,
+        isPresentationCurrent: @escaping @MainActor @Sendable () async -> Bool
+    ) async -> Bool {
+        guard let candidate = w25_resolveReconnectCandidate(
+            tabID: tabID,
+            sessionID: sessionID,
+            workspaceID: workspaceID
+        ), candidate.isEnabled else { return false }
+        return await w25_executeReconnect(
+            candidate.target,
+            tabID: tabID,
+            sessionID: sessionID,
+            workspaceID: workspaceID,
+            isPresentationCurrent: isPresentationCurrent
+        )
+    }
+
+    func w25_executeReconnect(
         _ target: AgentModeRunService.ReconnectTarget,
         tabID: UUID,
         sessionID: UUID,
@@ -509,42 +529,42 @@ extension AgentSessionRuntimeHost {
         let activeAgentRunStartedAt: Date?
     }
 
-    struct W25RunPresentationCallbacks {
-        let activityChanged: @MainActor (UUID, ObjectIdentifier, Bool, Date?) -> Void
-        let refresh: @MainActor (UUID, ObjectIdentifier, Bool, AgentSessionPresentationRefreshScope) -> Void
-        let turnComplete: @MainActor (UUID, ObjectIdentifier) -> Void
-        let turnFailed: @MainActor (UUID, ObjectIdentifier, String?) -> Void
-        let assistantDelta: @MainActor (UUID, ObjectIdentifier, Int, UInt64) -> Void
-        let derivedTranscript: @MainActor (UUID, ObjectIdentifier, Bool) -> Void
-        let prepareTerminal: @MainActor (UUID, ObjectIdentifier) -> Void
-        let composerClaim: @MainActor (UUID, ObjectIdentifier) -> Void
-        let composerStartWithdrawal: @MainActor (UUID, ObjectIdentifier, UUID) -> Void
-        let steerReady: @MainActor (UUID, ObjectIdentifier) -> Void
-        let binding: @MainActor (UUID, ObjectIdentifier) -> Void
-        let interaction: @MainActor (UUID, ObjectIdentifier) -> Void
-        let elapsedTime: @MainActor (UUID, ObjectIdentifier, Date?) -> Void
-        let runState: @MainActor (UUID, ObjectIdentifier) -> Void
-        let oversightBinding: @MainActor (UUID, ObjectIdentifier) -> Void
-        let oversightProjection: @MainActor (UUID, ObjectIdentifier) -> Void
-        let oversightPolicy: @MainActor (UUID, ObjectIdentifier) -> Void
-        let providerSwitchSummary: @MainActor (UUID) -> Void
-        let worktreeOperations: @MainActor (UUID, ObjectIdentifier) -> Void
-        let draftChanged: @MainActor (UUID, ObjectIdentifier, String) -> Void
-        let draftRestored: @MainActor (UUID, ObjectIdentifier, AgentComposerDraftRestorationEvent) -> Void
-        let modelConfiguration: @MainActor (UUID, ObjectIdentifier, AgentModelCatalogSelection) -> Void
-        let reasoningEffort: @MainActor (UUID, ObjectIdentifier, String?) -> Void
-        let mcpControl: @MainActor (UUID, ObjectIdentifier, Bool) -> Void
-        let hydration: @MainActor (UUID, ObjectIdentifier, AgentSessionHydrationProjection, String, String?) -> Void
-        let saveCommitted: @MainActor (UUID, ObjectIdentifier, AgentSessionSaveRuntime.Receipt, Int) -> Void
-        let codexSelection: @MainActor (UUID, ObjectIdentifier, String, String?) -> Void
-        let seed: @MainActor (W25RunPresentationSeed) -> Void
-        let isWindowPresentationCurrent: @MainActor (UUID?) -> Bool
-        let isPresenterHostCurrent: @MainActor () -> Bool
-        let hasPreparedForWindowClose: @MainActor () -> Bool
-        let hasDetachedClosingPresentation: @MainActor () -> Bool
-        let isActivelyPresenting: @MainActor (UUID) -> Bool
-        let canPublishActiveTranscriptBindings: @MainActor (UUID, ObjectIdentifier) -> Bool
-        let sessionDisplayName: @MainActor (UUID) -> String?
+    struct W25RunPresentationCallbacks: Sendable {
+        let activityChanged: @MainActor @Sendable (UUID, ObjectIdentifier, Bool, Date?) -> Void
+        let refresh: @MainActor @Sendable (UUID, ObjectIdentifier, Bool, AgentSessionPresentationRefreshScope) -> Void
+        let turnComplete: @MainActor @Sendable (UUID, ObjectIdentifier, AgentAttentionSessionSnapshot, String?) -> Void
+        let turnFailed: @MainActor @Sendable (UUID, ObjectIdentifier, AgentAttentionSessionSnapshot, String?) -> Void
+        let assistantDelta: @MainActor @Sendable (UUID, ObjectIdentifier, Int, UInt64) -> Void
+        let derivedTranscript: @MainActor @Sendable (UUID, ObjectIdentifier, Bool) -> Void
+        let prepareTerminal: @MainActor @Sendable (UUID, ObjectIdentifier) -> Void
+        let composerClaim: @MainActor @Sendable (UUID, ObjectIdentifier) -> Void
+        let composerStartWithdrawal: @MainActor @Sendable (UUID, ObjectIdentifier, UUID) -> Void
+        let steerReady: @MainActor @Sendable (UUID, ObjectIdentifier) -> Void
+        let binding: @MainActor @Sendable (UUID, ObjectIdentifier) -> Void
+        let interaction: @MainActor @Sendable (UUID, ObjectIdentifier) -> Void
+        let elapsedTime: @MainActor @Sendable (UUID, ObjectIdentifier, Date?) -> Void
+        let runState: @MainActor @Sendable (UUID, ObjectIdentifier) -> Void
+        let oversightBinding: @MainActor @Sendable (UUID, ObjectIdentifier) -> Void
+        let oversightProjection: @MainActor @Sendable (UUID, ObjectIdentifier, [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps]) -> Void
+        let oversightPolicy: @MainActor @Sendable (UUID, ObjectIdentifier) -> Void
+        let providerSwitchSummary: @MainActor @Sendable (UUID) -> Void
+        let worktreeOperations: @MainActor @Sendable (UUID, ObjectIdentifier) -> Void
+        let draftChanged: @MainActor @Sendable (UUID, ObjectIdentifier, String) -> Void
+        let draftRestored: @MainActor @Sendable (UUID, ObjectIdentifier, AgentComposerDraftRestorationEvent) -> Void
+        let modelConfiguration: @MainActor @Sendable (UUID, ObjectIdentifier, AgentModelCatalogSelection) -> Void
+        let reasoningEffort: @MainActor @Sendable (UUID, ObjectIdentifier, String?) -> Void
+        let mcpControl: @MainActor @Sendable (UUID, ObjectIdentifier, Bool) -> Void
+        let hydration: @MainActor @Sendable (UUID, ObjectIdentifier, AgentSessionHydrationProjection, String, String?) -> Void
+        let saveCommitted: @MainActor @Sendable (UUID, ObjectIdentifier, AgentSessionSaveRuntime.Receipt, Int) -> Void
+        let codexSelection: @MainActor @Sendable (UUID, ObjectIdentifier, String, String?) -> Void
+        let seed: @MainActor @Sendable (W25RunPresentationSeed) -> Void
+        let isWindowPresentationCurrent: @Sendable (UUID?) -> Bool
+        let isPresenterHostCurrent: @Sendable () -> Bool
+        let hasPreparedForWindowClose: @Sendable () -> Bool
+        let hasDetachedClosingPresentation: @Sendable () -> Bool
+        let isActivelyPresenting: @Sendable (UUID) -> Bool
+        let canPublishActiveTranscriptBindings: @Sendable (UUID, ObjectIdentifier) -> Bool
+        let sessionDisplayName: @Sendable (UUID) -> String?
     }
 
     func w25_rawToolResultPayloadForRendering(tabID: UUID, itemID: UUID) -> String? {
@@ -630,23 +650,24 @@ extension AgentSessionRuntimeHost {
 
     func w25_synchronizeRunPresentationAttachments(
         previousSessionObjectIDs: [UUID: ObjectIdentifier],
-        attachments: inout [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment],
         canAttach: Bool,
         callbacks: W25RunPresentationCallbacks
-    ) {
+    ) -> [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] {
         for (tabID, oldIdentity) in previousSessionObjectIDs {
             if scope.sessions[tabID].map(ObjectIdentifier.init) != oldIdentity {
-                if let attachment = attachments.removeValue(forKey: oldIdentity) {
+                if let attachment = w25Aux.runPresentationAttachments.removeValue(forKey: oldIdentity) {
                     scope.presentation.detach(attachment)
                 }
             }
         }
-        guard canAttach else { return }
+        guard canAttach else { return w25Aux.runPresentationAttachments }
         scope.installDetachedNotificationSink(routeID: routeID)
         let candidates = scope.sessions.values.filter { session in
             previousSessionObjectIDs[session.tabID] != ObjectIdentifier(session)
         }
-        w25_attachRunPresentations(candidates, attachments: &attachments, callbacks: callbacks)
+        w25_attachRunPresentations(candidates, attachments: &w25Aux.runPresentationAttachments, callbacks: callbacks)
+        _ = w25_refreshAllSnapshotCaches()
+        return w25Aux.runPresentationAttachments
     }
 
     func w25_attachSelectedHostWriterIfNeeded(
@@ -654,10 +675,9 @@ extension AgentSessionRuntimeHost {
         expectedSessionObjectID: ObjectIdentifier,
         workspaceID: UUID,
         carrierSessionID: UUID?,
-        attachments: inout [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment],
         callbacks: W25RunPresentationCallbacks
-    ) {
-        guard attachments[expectedSessionObjectID] == nil,
+    ) -> [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] {
+        guard w25Aux.runPresentationAttachments[expectedSessionObjectID] == nil,
               let session = scope.sessions[tabID],
               ObjectIdentifier(session) == expectedSessionObjectID,
               !scope.isRetiring,
@@ -670,8 +690,10 @@ extension AgentSessionRuntimeHost {
               session.persistentSessionBindingIdentity?.workspaceID == workspaceID,
               session.qualifiedRestorationReadiness.isAuthoritative,
               (try? scope.admit(session: session, expectedWorkspaceID: workspaceID)) != nil
-        else { return }
-        w25_attachRunPresentations([session], attachments: &attachments, callbacks: callbacks)
+        else { return w25Aux.runPresentationAttachments }
+        w25_attachRunPresentations([session], attachments: &w25Aux.runPresentationAttachments, callbacks: callbacks)
+        w25_refreshSnapshotCache(for: session)
+        return w25Aux.runPresentationAttachments
     }
 
     private func w25_attachRunPresentations(
@@ -679,93 +701,173 @@ extension AgentSessionRuntimeHost {
         attachments: inout [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment],
         callbacks: W25RunPresentationCallbacks
     ) {
+        let dispatcher = w25Aux.presentationDispatcher
         for session in candidates {
             let tabID = session.tabID
             let identity = ObjectIdentifier(session)
             let sink = AgentSessionPresentationRuntime.Sink(
-                activityChanged: { session, isActive in
-                    callbacks.activityChanged(session.tabID, ObjectIdentifier(session), isActive, session.activeAgentRunStartedAt)
+                activityChanged: { [weak self] session, isActive in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    let startedAt = session.activeAgentRunStartedAt
+                    dispatcher.enqueue { callbacks.activityChanged(tabID, objectID, isActive, startedAt) }
                 },
-                refresh: { session, urgent, scope in
-                    callbacks.refresh(session.tabID, ObjectIdentifier(session), urgent, scope)
+                refresh: { [weak self] session, urgent, scope in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.refresh(tabID, objectID, urgent, scope) }
                 },
-                turnComplete: { session in
-                    callbacks.turnComplete(session.tabID, ObjectIdentifier(session))
+                turnComplete: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    let snapshot = Self.w25AttentionSessionSnapshot(for: session, includeInteraction: false)
+                    let preview = self?.w25_latestAssistantPreviewText(for: session)
+                    dispatcher.enqueue { callbacks.turnComplete(tabID, objectID, snapshot, preview) }
                 },
-                turnFailed: { session, error in
-                    callbacks.turnFailed(session.tabID, ObjectIdentifier(session), error)
+                turnFailed: { [weak self] session, error in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    let snapshot = Self.w25AttentionSessionSnapshot(for: session, includeInteraction: false)
+                    dispatcher.enqueue { callbacks.turnFailed(tabID, objectID, snapshot, error) }
                 },
                 assistantDelta: { session, revision, generation in
-                    callbacks.assistantDelta(session.tabID, ObjectIdentifier(session), revision, generation)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.assistantDelta(tabID, objectID, revision, generation) }
                 },
-                derivedTranscript: { session in
-                    callbacks.derivedTranscript(session.tabID, ObjectIdentifier(session), session.runState == .running)
+                derivedTranscript: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    let isRunning = session.runState == .running
+                    dispatcher.enqueue { callbacks.derivedTranscript(tabID, objectID, isRunning) }
                 },
                 prepareTerminal: { session in
-                    callbacks.prepareTerminal(session.tabID, ObjectIdentifier(session))
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.prepareTerminal(tabID, objectID) }
                 },
-                composerClaim: { session in
-                    callbacks.composerClaim(session.tabID, ObjectIdentifier(session))
+                composerClaim: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.composerClaim(tabID, objectID) }
                 },
-                composerStartWithdrawal: { session, attemptID in
-                    callbacks.composerStartWithdrawal(session.tabID, ObjectIdentifier(session), attemptID)
+                composerStartWithdrawal: { [weak self] session, attemptID in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.composerStartWithdrawal(tabID, objectID, attemptID) }
                 },
-                steerReady: { session in
-                    callbacks.steerReady(session.tabID, ObjectIdentifier(session))
+                steerReady: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.steerReady(tabID, objectID) }
                 },
-                binding: { session in
-                    callbacks.binding(session.tabID, ObjectIdentifier(session))
+                binding: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.binding(tabID, objectID) }
                 },
-                interaction: { session in
-                    callbacks.interaction(session.tabID, ObjectIdentifier(session))
+                interaction: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.interaction(tabID, objectID) }
                 },
-                elapsedTime: { session in
-                    callbacks.elapsedTime(session.tabID, ObjectIdentifier(session), session.activeAgentRunStartedAt)
+                elapsedTime: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    let startedAt = session.activeAgentRunStartedAt
+                    dispatcher.enqueue { callbacks.elapsedTime(tabID, objectID, startedAt) }
                 },
-                runState: { session in
-                    callbacks.runState(session.tabID, ObjectIdentifier(session))
+                runState: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.runState(tabID, objectID) }
                 },
-                oversightBinding: { session in
-                    callbacks.oversightBinding(session.tabID, ObjectIdentifier(session))
+                oversightBinding: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.oversightBinding(tabID, objectID) }
                 },
-                oversightProjection: { session in
-                    callbacks.oversightProjection(session.tabID, ObjectIdentifier(session))
+                oversightProjection: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    let monitorProps = self?.scope.presentation.monitorPropsByEndpoint ?? [:]
+                    dispatcher.enqueue { callbacks.oversightProjection(tabID, objectID, monitorProps) }
                 },
-                oversightPolicy: { session in
-                    callbacks.oversightPolicy(session.tabID, ObjectIdentifier(session))
+                oversightPolicy: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.oversightPolicy(tabID, objectID) }
                 },
                 providerSwitchSummary: { tabID in
-                    callbacks.providerSwitchSummary(tabID)
+                    dispatcher.enqueue { callbacks.providerSwitchSummary(tabID) }
                 },
-                worktreeOperations: { session in
-                    callbacks.worktreeOperations(session.tabID, ObjectIdentifier(session))
+                worktreeOperations: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.worktreeOperations(tabID, objectID) }
                 },
-                draftChanged: { session, previousText in
-                    callbacks.draftChanged(session.tabID, ObjectIdentifier(session), previousText)
+                draftChanged: { [weak self] session, previousText in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.draftChanged(tabID, objectID, previousText) }
                 },
-                draftRestored: { session, event in
-                    callbacks.draftRestored(session.tabID, ObjectIdentifier(session), event)
+                draftRestored: { [weak self] session, event in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.draftRestored(tabID, objectID, event) }
                 },
-                modelConfiguration: { session, selection in
-                    callbacks.modelConfiguration(session.tabID, ObjectIdentifier(session), selection)
+                modelConfiguration: { [weak self] session, selection in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.modelConfiguration(tabID, objectID, selection) }
                 },
-                reasoningEffort: { session in
-                    callbacks.reasoningEffort(session.tabID, ObjectIdentifier(session), session.selectedReasoningEffortRaw)
+                reasoningEffort: { [weak self] session in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    let reasoningEffortRaw = session.selectedReasoningEffortRaw
+                    dispatcher.enqueue { callbacks.reasoningEffort(tabID, objectID, reasoningEffortRaw) }
                 },
-                mcpControl: { session, controlled in
-                    callbacks.mcpControl(session.tabID, ObjectIdentifier(session), controlled)
+                mcpControl: { [weak self] session, controlled in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.mcpControl(tabID, objectID, controlled) }
                 },
-                hydration: { session, event in
-                    callbacks.hydration(
-                        session.tabID,
-                        ObjectIdentifier(session),
-                        event,
-                        session.selectedModelRaw,
-                        session.selectedReasoningEffortRaw
-                    )
+                hydration: { [weak self] session, event in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    let modelRaw = session.selectedModelRaw
+                    let reasoningEffortRaw = session.selectedReasoningEffortRaw
+                    dispatcher.enqueue {
+                        callbacks.hydration(tabID, objectID, event, modelRaw, reasoningEffortRaw)
+                    }
                 },
-                saveCommitted: { session, receipt, count in
-                    callbacks.saveCommitted(session.tabID, ObjectIdentifier(session), receipt, count)
+                saveCommitted: { [weak self] session, receipt, count in
+                    self?.w25_refreshSnapshotCache(for: session)
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    dispatcher.enqueue { callbacks.saveCommitted(tabID, objectID, receipt, count) }
                 },
                 isAvailable: { [weak self, weak session] in
                     guard let self, let session,
@@ -791,12 +893,13 @@ extension AgentSessionRuntimeHost {
                     callbacks.canPublishActiveTranscriptBindings(session.tabID, ObjectIdentifier(session))
                 },
                 codexSelection: { session in
-                    callbacks.codexSelection(
-                        session.tabID,
-                        ObjectIdentifier(session),
-                        session.selectedModelRaw,
-                        session.selectedReasoningEffortRaw
-                    )
+                    let tabID = session.tabID
+                    let objectID = ObjectIdentifier(session)
+                    let modelRaw = session.selectedModelRaw
+                    let reasoningEffortRaw = session.selectedReasoningEffortRaw
+                    dispatcher.enqueue {
+                        callbacks.codexSelection(tabID, objectID, modelRaw, reasoningEffortRaw)
+                    }
                 },
                 sessionDisplayName: { session in
                     callbacks.sessionDisplayName(session.tabID)
@@ -826,13 +929,14 @@ extension AgentSessionRuntimeHost {
                         return true
                     },
                     seed: { session in
-                        callbacks.seed(W25RunPresentationSeed(
+                        let seedSnapshot = W25RunPresentationSeed(
                             tabID: session.tabID,
                             sessionObjectID: ObjectIdentifier(session),
                             isActive: session.runState.isActive,
                             isMCPControlled: session.mcpControlContext != nil,
                             activeAgentRunStartedAt: session.activeAgentRunStartedAt
-                        ))
+                        )
+                        dispatcher.enqueue { callbacks.seed(seedSnapshot) }
                     }
                 ) {
                     attachments[identity] = attachment
@@ -844,16 +948,15 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25_detachRunPresentation(
-        toolsEnabled: Bool?,
-        attachments: inout [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment]
+        toolsEnabled: Bool?
     ) {
         if let toolsEnabled {
             workspaceActivation?.recordDepartingWindow(toolsEnabled: toolsEnabled)
         }
-        for attachment in attachments.values {
+        for attachment in w25Aux.runPresentationAttachments.values {
             scope.presentation.detach(attachment)
         }
-        attachments.removeAll()
+        w25Aux.runPresentationAttachments.removeAll()
     }
 
     func w25_canNormalizeProviderAvailability(forTabID tabID: UUID?) -> Bool {
@@ -997,7 +1100,7 @@ extension AgentSessionRuntimeHost {
         presentedPreviewID: UUID?,
         presentedPreview: AgentSessionHandoffRuntime.SessionIdentitySnapshot?,
         backgroundOutcome: AgentSessionHandoffRuntime.SessionIdentitySnapshot?,
-        canDiscard: @MainActor (AgentTabSession) -> Bool
+        canDiscard: @AgentSessionActor (AgentTabSession) -> Bool
     ) -> AgentSessionHandoffRuntime.ProviderSwitchBannerProjection? {
         scope.handoff.providerSwitchBannerProjection(
             forTabID: tabID,
@@ -1254,6 +1357,22 @@ extension AgentSessionRuntimeHost {
         return (snapshot, provenance)
     }
 
+    func w25_continueFreshAfterClaudeOverflow(tabID: UUID, expectedHoldID: UUID) async -> Bool {
+        await scope.handoff.continueFreshAfterClaudeOverflow(
+            tabID: tabID,
+            expectedHoldID: expectedHoldID,
+            claudeCoordinator: claudeCoordinator
+        )
+    }
+
+    func w25_continueFreshAfterClaudeOverflow(_ session: AgentTabSession, expectedHoldID: UUID) async -> Bool {
+        await scope.handoff.continueFreshAfterClaudeOverflow(
+            session,
+            expectedHoldID: expectedHoldID,
+            claudeCoordinator: claudeCoordinator
+        )
+    }
+
     func w25_endProviderSwitchMutationIfPreparing() {
         if let mutation = scope.handoff.providerSwitchMutation, mutation.phase == .preparing {
             scope.handoff.endProviderSwitchMutation(mutation.id)
@@ -1306,9 +1425,9 @@ extension AgentSessionRuntimeHost {
         claim: AgentSessionComposerSubmitClaim,
         idleDeadlineSeconds: TimeInterval,
         idleExpiry: (@Sendable () async -> Void)?,
-        testIdleProbe: (@MainActor (AgentTabSession) async throws -> Void)?,
-        testGenerate: (@MainActor (AgentTabSession, UUID, String) async -> Void)?,
-        testStart: (@MainActor (AgentTabSession, String, AgentRunStartOutcomeRecorder) async -> Void)?,
+        testIdleProbe: (@AgentSessionActor (AgentTabSession) async throws -> Void)?,
+        testGenerate: (@AgentSessionActor (AgentTabSession, UUID, String) async -> Void)?,
+        testStart: (@AgentSessionActor (AgentTabSession, String, AgentRunStartOutcomeRecorder) async -> Void)?,
         isPreviewStillCurrent: @escaping @MainActor @Sendable () async -> Bool,
         onIdleFailure: @escaping @MainActor @Sendable (String) async -> Void,
         onMarkGenerationStarted: @escaping @MainActor @Sendable () async -> Void
@@ -1359,22 +1478,22 @@ extension AgentSessionRuntimeHost {
         let forcedStopExpiry: (@Sendable () async -> Void)?
         let retirementTailExpiry: (@Sendable () async -> Void)?
         let idleProbeExpiry: (@Sendable () async -> Void)?
-        let testForceStop: (@MainActor (AgentTabSession) async -> Void)?
-        let testIdleProbe: (@MainActor (AgentTabSession) async throws -> Void)?
-        let testRetirement: (@MainActor (AgentTabSession) async -> Void)?
-        let testBeforeSave: (@MainActor (AgentTabSession) -> Void)?
+        let testForceStop: (@AgentSessionActor (AgentTabSession) async -> Void)?
+        let testIdleProbe: (@AgentSessionActor (AgentTabSession) async throws -> Void)?
+        let testRetirement: (@AgentSessionActor (AgentTabSession) async -> Void)?
+        let testBeforeSave: (@AgentSessionActor (AgentTabSession) -> Void)?
     }
 
-    struct W25ApplyProviderSwitchCallbacks {
-        let notifyObjectWillChange: @MainActor () -> Void
-        let isPreviewCurrent: @MainActor (_ content: Bool, _ mutationID: UUID) -> Bool
-        let isPreviewStillPresented: @MainActor () -> Bool
-        let hasExactOwner: @MainActor (AgentTabSession) -> Bool
-        let isDiscardAllowed: @MainActor (_ mutationID: UUID) -> Bool
-        let presentFailure: @MainActor (_ message: String, _ mutationID: UUID) -> Bool
-        let renderInitialPayload: @MainActor () async -> String?
-        let cancelRunForForceStop: @MainActor (_ tabID: UUID) async -> Void
-        let clearPreviewIfMatching: @MainActor () -> Void
+    struct W25ApplyProviderSwitchCallbacks: Sendable {
+        let notifyObjectWillChange: @MainActor @Sendable () -> Void
+        let isPreviewCurrent: @MainActor @Sendable (_ content: Bool, _ mutationID: UUID) -> Bool
+        let isPreviewStillPresented: @MainActor @Sendable () -> Bool
+        let hasExactOwner: @AgentSessionActor (AgentTabSession) -> Bool
+        let isDiscardAllowed: @MainActor @Sendable (_ mutationID: UUID) -> Bool
+        let presentFailure: @MainActor @Sendable (_ message: String, _ mutationID: UUID) -> Bool
+        let renderInitialPayload: @MainActor @Sendable () async -> String?
+        let cancelRunForForceStop: @MainActor @Sendable (_ tabID: UUID) async -> Void
+        let clearPreviewIfMatching: @MainActor @Sendable () -> Void
     }
 
     func w25_applyProviderSwitch(
@@ -1387,35 +1506,42 @@ extension AgentSessionRuntimeHost {
         let session = command.writer.session
         let handoff = claim.scope.handoff
         let identity = request.identity
+        let dispatcher = w25Aux.presentationDispatcher
         var rollback = AgentSessionHandoffRuntime.ProviderSwitchRollback(session)
         guard let mutation = handoff.beginProviderSwitchMutation(command: command, previewID: identity.id) else {
             return false
         }
-        callbacks.notifyObjectWillChange()
+        await callbacks.notifyObjectWillChange()
         defer {
             handoff.endProviderSwitchMutation(mutation.id)
-            callbacks.notifyObjectWillChange()
+            dispatcher.enqueue { callbacks.notifyObjectWillChange() }
         }
 
-        func current() -> Bool {
+        func current() async -> Bool {
             let previewCurrent = request.forcing
-                ? callbacks.isPreviewCurrent(false, mutation.id)
-                : callbacks.isPreviewCurrent(!request.discard, mutation.id)
+                ? await callbacks.isPreviewCurrent(false, mutation.id)
+                : await callbacks.isPreviewCurrent(!request.discard, mutation.id)
+            let presentedCurrent = if request.requiresPresentedPreview {
+                await callbacks.isPreviewStillPresented()
+            } else {
+                true
+            }
+            let admissionCurrent: Bool = if request.discard {
+                await callbacks.isDiscardAllowed(mutation.id)
+            } else {
+                handoff.providerSwitchTransitionAdmission(
+                    session,
+                    ownsComposerClaim: true,
+                    resolvingHandoff: identity.originalHandoff
+                ).isAdmissible(forcing: request.forcing)
+            }
             return claim.scope.submissions.isCurrent(claim)
                 && command.isCurrent
                 && handoff.providerSwitchMutation?.id == mutation.id
-                && (!request.requiresPresentedPreview || callbacks.isPreviewStillPresented())
+                && presentedCurrent
                 && previewCurrent
                 && callbacks.hasExactOwner(session)
-                && (
-                    request.discard
-                        ? callbacks.isDiscardAllowed(mutation.id)
-                        : handoff.providerSwitchTransitionAdmission(
-                            session,
-                            ownsComposerClaim: true,
-                            resolvingHandoff: identity.originalHandoff
-                        ).isAdmissible(forcing: request.forcing)
-                )
+                && admissionCurrent
         }
 
         let originalScope = claim.scope
@@ -1444,8 +1570,8 @@ extension AgentSessionRuntimeHost {
                 ).isAdmissible(forcing: request.forcing)
         }
 
-        func surfaceReviewFailure() {
-            _ = callbacks.presentFailure(AgentSessionLinkSendFailure.providerHandoverNeedsReview.message, mutation.id)
+        func surfaceReviewFailure() async {
+            _ = await callbacks.presentFailure(AgentSessionLinkSendFailure.providerHandoverNeedsReview.message, mutation.id)
         }
 
         func quiesceSourceForForcedSwitch() async -> Bool {
@@ -1492,25 +1618,25 @@ extension AgentSessionRuntimeHost {
             )
         }
 
-        guard current() else { return false }
+        guard await current() else { return false }
         var payload = (request.discard || request.forcing) ? nil : await callbacks.renderInitialPayload()
-        guard request.discard || payload != nil || request.forcing, current() else { return false }
+        guard request.discard || payload != nil || request.forcing, await current() else { return false }
         var cutoff = request.initialCutoff
         let change: AgentSessionHandoffRuntime.ProviderSwitchCommit
         let message: String
         if !request.discard {
             var stagedRevision: Int?
             if request.forcing {
-                guard await quiesceSourceForForcedSwitch(), current() else {
-                    surfaceReviewFailure()
+                guard await quiesceSourceForForcedSwitch(), await current() else {
+                    await surfaceReviewFailure()
                     return false
                 }
                 guard let refreshed = await forcedHandoverPayload(),
                       session.sourceItemsRevision == refreshed.revision,
                       handoff.providerSwitchSourceIsSettled(session),
-                      current()
+                      await current()
                 else {
-                    surfaceReviewFailure()
+                    await surfaceReviewFailure()
                     return false
                 }
                 payload = refreshed.payload
@@ -1523,10 +1649,10 @@ extension AgentSessionRuntimeHost {
                     expiry: request.idleProbeExpiry,
                     testIdleProbe: request.testIdleProbe
                 ) {
-                    _ = callbacks.presentFailure(failure, mutation.id)
+                    _ = await callbacks.presentFailure(failure, mutation.id)
                     return false
                 }
-                guard current() else { return false }
+                guard await current() else { return false }
             }
             if request.forcing {
                 rollback = AgentSessionHandoffRuntime.ProviderSwitchRollback(session)
@@ -1536,7 +1662,7 @@ extension AgentSessionRuntimeHost {
                 mutationID: mutation.id,
                 retirementOverride: request.testRetirement
             ) else { return false }
-            callbacks.notifyObjectWillChange()
+            await callbacks.notifyObjectWillChange()
             _ = await AgentSessionHandoffRuntime.awaitProviderSwitchDeadline(
                 seconds: request.stopDeadlineSeconds,
                 expiry: request.retirementTailExpiry
@@ -1545,7 +1671,7 @@ extension AgentSessionRuntimeHost {
                 return true
             }
             guard transactionCurrent(), !request.forcing || handoff.providerSwitchSourceIsSettled(session) else {
-                surfaceReviewFailure()
+                await surfaceReviewFailure()
                 return false
             }
             if request.forcing, session.sourceItemsRevision != stagedRevision {
@@ -1554,7 +1680,7 @@ extension AgentSessionRuntimeHost {
                       handoff.providerSwitchSourceIsSettled(session),
                       transactionCurrent()
                 else {
-                    surfaceReviewFailure()
+                    await surfaceReviewFailure()
                     return false
                 }
                 payload = refreshed.payload
@@ -1579,12 +1705,14 @@ extension AgentSessionRuntimeHost {
             mutationID: mutation.id,
             rollback: rollback,
             message: message,
-            presentFailure: { callbacks.presentFailure($0, mutation.id) },
+            presentFailure: { message in
+                await callbacks.presentFailure(message, mutation.id)
+            },
             beforeSave: request.testBeforeSave
         )
         switch result {
         case .saved(isCurrent: true):
-            callbacks.clearPreviewIfMatching()
+            await callbacks.clearPreviewIfMatching()
             return true
         case .refused, .rolledBack, .saved, .unconfirmed:
             return false

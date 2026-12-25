@@ -9,7 +9,7 @@ import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 extension ClaudeControllerLaunchPolicy {
-    @MainActor
+    @AgentSessionActor
     static func resolve(
         permissionMode: String?,
         profile: AgentProviderPermissionProfile,
@@ -35,7 +35,7 @@ extension ClaudeControllerLaunchPolicy {
     }
 }
 
-@MainActor
+@AgentSessionActor
 extension ClaudeAgentModeCoordinator {
     /// Private evidence about the previous input, not a live usage reading. The runner retains
     /// at most one witness and may only use it for the native completion naming `inputID`.
@@ -74,16 +74,16 @@ extension ClaudeAgentModeCoordinator {
         allowsCatalogRouteControllerRecovery: Bool,
         cooperativeSteering: CooperativeSteeringContext? = nil,
         interruptingSteer: AgentTabSession.ClaudeSteeringInstruction? = nil,
-        steerDidYield: (@MainActor () -> Void)? = nil,
+        steerDidYield: (@AgentSessionActor () -> Void)? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
-        reinstallRunRoutingPolicy: (@MainActor () async -> Bool)? = nil,
-        inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil,
+        reinstallRunRoutingPolicy: (@AgentSessionActor () async -> Bool)? = nil,
+        inputAttemptChanged: (@AgentSessionActor (Bool) -> Void)? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
         routingLease: MCPBootstrapLease? = nil,
-        allowsDispatch: (@MainActor () -> Bool)? = nil,
-        inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
-        validateInputResources: (@MainActor () async -> Bool)? = nil,
+        allowsDispatch: (@AgentSessionActor () -> Bool)? = nil,
+        inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @AgentSessionActor () -> Bool = { true },
+        validateInputResources: (@AgentSessionActor () async -> Bool)? = nil,
         overflowEvidence: (writer: AgentSessionRuntimeStore.WriterReceipt, accept: (OverflowInputEvidence) -> Void)? = nil
     ) async -> ClaudeNativeSendOutcome {
         let inputResourcesAreCurrent = {
@@ -162,7 +162,7 @@ extension ClaudeAgentModeCoordinator {
             }
             return nil
         }
-        @MainActor func prepareClearTurn(_ controller: any NativeAgentRuntimeControlling) async -> ClaudeNativeSendOutcome? {
+        @AgentSessionActor func prepareClearTurn(_ controller: any NativeAgentRuntimeControlling) async -> ClaudeNativeSendOutcome? {
             if let providerControlCommand,
                let refusal = await controlCommandRefusal(providerControlCommand, controller: controller)
             {
@@ -210,7 +210,7 @@ extension ClaudeAgentModeCoordinator {
             return nil
         }
 
-        @MainActor func recycleAndRefreshTracking(_ controller: any NativeAgentRuntimeControlling) async -> Bool {
+        @AgentSessionActor func recycleAndRefreshTracking(_ controller: any NativeAgentRuntimeControlling) async -> Bool {
             guard !announcing else { return false }
             await recycleClaudeControllerForLaunchSettingsChange(
                 session: session, existingController: controller,
@@ -222,7 +222,7 @@ extension ClaudeAgentModeCoordinator {
             return true
         }
 
-        @MainActor func refreshTrackingAfterRouteRetry() async -> Bool {
+        @AgentSessionActor func refreshTrackingAfterRouteRetry() async -> Bool {
             guard intentIsCurrent(intent, for: session) else {
                 hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                 return false
@@ -232,7 +232,7 @@ extension ClaudeAgentModeCoordinator {
             return true
         }
 
-        @MainActor func acceptSentTurn(_ turnID: UUID, controller: any NativeAgentRuntimeControlling) async -> ClaudeNativeSendOutcome {
+        @AgentSessionActor func acceptSentTurn(_ turnID: UUID, controller: any NativeAgentRuntimeControlling) async -> ClaudeNativeSendOutcome {
             guard intentIsCurrent(intent, for: session),
                   sessionOwnsClaudeController(controller, for: session)
             else {
@@ -885,7 +885,7 @@ extension ClaudeAgentModeCoordinator {
     private func recycleClaudeControllerForCatalogRouteRecovery(
         session: AgentTabSession,
         existingController: any NativeAgentRuntimeControlling,
-        reinstallRunRoutingPolicy: (@MainActor () async -> Bool)?
+        reinstallRunRoutingPolicy: (@AgentSessionActor () async -> Bool)?
     ) async -> Bool {
         guard let detached = detachClaudeController(
             existingController,
@@ -912,11 +912,11 @@ extension ClaudeAgentModeCoordinator {
     /// still be connecting. The steer stays queued meanwhile, so Stop and the shutdown save still see
     /// it, and nothing has been interrupted for it. True once the refusal has been recorded.
     func steeringRouteIsRefused(
-        session: AgentTabSession, intent: ClaudeNativeSessionIntent, isCurrent: @escaping @MainActor () -> Bool
+        session: AgentTabSession, intent: ClaudeNativeSessionIntent, isCurrent: @escaping @AgentSessionActor () -> Bool
     ) async -> Bool {
         guard let controller = session.claudeController else { return false }
         let timeout = min(providerInputRouteWaitTimeoutSeconds, providerInputRouteTotalWaitBudgetSeconds)
-        let mayContinue: @MainActor () -> Bool = { [weak self] in
+        let mayContinue: @AgentSessionActor () -> Bool = { [weak self] in
             guard let self else { return false }
             return intentIsCurrent(intent, for: session) && sessionOwnsClaudeController(controller, for: session) && isCurrent()
         }

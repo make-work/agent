@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
@@ -25,7 +26,7 @@ extension ACPAgentSessionController {
         maximumTextBytes: Int? = nil,
         steeringActivePrompt: Bool = false,
         replacementToken: SteeringReplacementToken? = nil,
-        acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
+        acknowledgeBeforeTerminal: (@AgentSessionActor @Sendable () async -> Void)? = nil
     ) async throws {
         guard admitUnlessRetiring() else { throw ControllerError.transportClosed }
         let promptTurnID = UUID()
@@ -756,7 +757,7 @@ extension ACPAgentSessionController {
     package func respondToPermissionRequestForOverseer(
         id: String,
         decision: AgentApprovalDecision,
-        authorize: @MainActor @Sendable () async -> Bool
+        authorize: @AgentSessionActor @Sendable () async -> Bool
     ) async -> OverseerPermissionResponseResult {
         guard let storageKey = permissionStorageKeyByApprovalID[id],
               let initial = pendingPermissionRequests[storageKey]

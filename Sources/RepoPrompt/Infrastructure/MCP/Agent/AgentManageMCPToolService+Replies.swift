@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -7,7 +8,7 @@ import RepoPromptPersistence
 import RepoPromptShared
 
 // W4 `@AgentSessionActor` flip target — session-domain summary, stop, and cleanup helpers.
-@MainActor
+@AgentSessionActor
 extension AgentManageMCPToolService {
     /// `savedParentID` stands in until a chat that is still loading knows its own parent.
     static func summary(_ writer: AgentSessionRuntimeStore.Writer, savedParentID: UUID? = nil) -> [String: Value] {

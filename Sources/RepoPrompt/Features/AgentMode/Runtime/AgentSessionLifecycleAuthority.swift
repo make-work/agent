@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import OSLog
+import RepoPromptAgentProviderContracts
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -54,20 +55,20 @@ final class AgentProvisionalAdmissionClaim: Equatable {
     }
 
     let identity: AgentProvisionalAdmissionIdentity
-    @MainActor
+    @AgentSessionActor
     private(set) var state: State = .provisional
 
     /// A reused tab survives discard. Retain its exact compensation across retries.
-    @MainActor
+    @AgentSessionActor
     private(set) var recoveryMutation: RecoveryMutation = .removeTab
 
-    @MainActor
+    @AgentSessionActor
     func retainExistingTabBinding(wasForegroundDraft: Bool = false) {
         guard state == .provisional else { return }
         recoveryMutation = .clearBinding(.init(wasForegroundDraft: wasForegroundDraft))
     }
 
-    @MainActor
+    @AgentSessionActor
     func retainProvisionalRename(applied: String, original: String) {
         guard state == .provisional, case var .clearBinding(restore) = recoveryMutation else { return }
         restore.rename = .init(applied: applied, original: original)
@@ -78,19 +79,19 @@ final class AgentProvisionalAdmissionClaim: Equatable {
         self.identity = identity
     }
 
-    @MainActor
+    @AgentSessionActor
     @discardableResult
     func beginWorkspaceRecovery() -> Bool {
         transition(from: .provisional, to: .recoveringWorkspace)
     }
 
-    @MainActor
+    @AgentSessionActor
     @discardableResult
     func markWorkspaceRecovered() -> Bool {
         transition(from: .recoveringWorkspace, to: .workspaceRecovered)
     }
 
-    @MainActor
+    @AgentSessionActor
     @discardableResult
     func markComplete() -> Bool {
         switch state {
@@ -102,7 +103,7 @@ final class AgentProvisionalAdmissionClaim: Equatable {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     @discardableResult
     func markBlockedForManualRecovery(_ category: WorkspacePersistenceFailureCategory) -> Bool {
         switch state {
@@ -118,7 +119,7 @@ final class AgentProvisionalAdmissionClaim: Equatable {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     @discardableResult
     func resumeBlockedWorkspaceRecovery() -> Bool {
         guard case .blockedManual = state else { return false }
@@ -126,7 +127,7 @@ final class AgentProvisionalAdmissionClaim: Equatable {
         return true
     }
 
-    @MainActor
+    @AgentSessionActor
     @discardableResult
     func markAccepted() -> Bool {
         transition(from: .provisional, to: .accepted)
@@ -136,7 +137,7 @@ final class AgentProvisionalAdmissionClaim: Equatable {
         lhs.identity == rhs.identity
     }
 
-    @MainActor
+    @AgentSessionActor
     private func transition(from expected: State, to replacement: State) -> Bool {
         guard state == expected else { return false }
         state = replacement
@@ -144,8 +145,10 @@ final class AgentProvisionalAdmissionClaim: Equatable {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionLifecycleAuthority {
+    nonisolated init() {}
+
     struct Identity: Equatable, Hashable {
         let workspaceID: UUID
         let tabID: UUID
@@ -302,9 +305,9 @@ final class AgentSessionLifecycleAuthority {
     )
 
     #if DEBUG
-        private static var eventObserver: (@MainActor (Event) -> Void)?
+        private static var eventObserver: (@AgentSessionActor (Event) -> Void)?
 
-        static func setEventObserverForTesting(_ observer: (@MainActor (Event) -> Void)?) {
+        static func setEventObserverForTesting(_ observer: (@AgentSessionActor (Event) -> Void)?) {
             eventObserver = observer
         }
     #endif

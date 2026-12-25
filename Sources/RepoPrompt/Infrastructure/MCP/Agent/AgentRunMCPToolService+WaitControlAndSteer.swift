@@ -29,7 +29,7 @@ extension AgentRunMCPToolService {
             agentModeVM: agentModeVM,
             metadata: metadata
         )
-        if forcePoll, let resident = try agentModeVM.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true) {
+        if forcePoll, let resident = try await agentModeVM.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true) {
             let (snapshot, overseer) = try await residentPoll(
                 resident, targetWindow: targetWindow, agentModeVM: agentModeVM, metadata: metadata
             )
@@ -222,16 +222,19 @@ extension AgentRunMCPToolService {
         _ target: MCPResidentTarget, targetWindow: WindowState,
         agentModeVM: AgentModeViewModel, metadata: RequestMetadata
     ) async throws -> (AgentRunMCPSnapshot, Value) {
-        let hasLinks = await agentModeVM.linkExecutionRuntime.agentSessionLinkHasActiveOutboundLink(target.endpoint)
+        let hasLinks = await AgentSessionMCPBridge.hasActiveOutboundLink(
+            scope: agentModeVM.runtimeSessionStore,
+            endpoint: target.endpoint
+        )
         try await authorizeControlTargets(
             operation: .runPoll, sessionIDs: [target.endpoint.sessionID], reference: nil,
             targetWindow: targetWindow, agentModeVM: agentModeVM, metadata: metadata
         )
         guard !targetWindow.isClosing, !WindowStatesManager.shared.isTerminating,
               targetWindow === target.window,
-              agentModeVM.mcpResidentTargetIsCurrent(target)
+              await agentModeVM.mcpResidentTargetIsCurrent(target)
         else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError) }
-        return try (
+        return try await (
             agentModeVM.mcpResidentSnapshot(target),
             agentModeVM.mcpResidentOverseerValue(target, hasOutboundLinks: hasLinks)
         )
@@ -255,7 +258,7 @@ extension AgentRunMCPToolService {
         var snapshots: [AgentRunMCPSnapshot] = []
         var overseers: [UUID: Value] = [:]
         for sessionID in sessionIDs {
-            if let resident = try agentModeVM.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true) {
+            if let resident = try await agentModeVM.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true) {
                 let (snapshot, overseer) = try await residentPoll(
                     resident, targetWindow: targetWindow, agentModeVM: agentModeVM, metadata: metadata
                 )
@@ -313,8 +316,6 @@ extension AgentRunMCPToolService {
                 sessionID: sessionID,
                 session: session,
                 localScope: agentModeVM.runtimeSessionStore,
-                runtime: agentModeVM.mcpRuntime,
-                executor: agentModeVM.linkExecutionRuntime,
                 targetWindowID: targetWindow.windowID,
                 targetWindowIdentity: ObjectIdentifier(targetWindow),
                 workspaceID: workspaceID,
@@ -399,7 +400,7 @@ extension AgentRunMCPToolService {
                 metadata: metadata
             )
         }
-        if let resident = try agentModeVM.mcpResidentTarget(sessionID: sessionID) {
+        if let resident = try await agentModeVM.mcpResidentTarget(sessionID: sessionID) {
             let shouldWait = parseBool(args["wait"]) ?? (args["timeout_seconds"] != nil)
             guard !shouldWait else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentWaitError) }
             let delivery = try await agentModeVM.mcpSubmitResidentTask(
@@ -409,10 +410,10 @@ extension AgentRunMCPToolService {
                         && !targetWindow.isClosing && !WindowStatesManager.shared.isTerminating
                 }
             )
-            guard agentModeVM.mcpResidentTargetIsCurrent(resident) else {
+            guard await agentModeVM.mcpResidentTargetIsCurrent(resident) else {
                 throw MCPError.invalidParams(AgentModeViewModel.mcpResidentUnconfirmedError)
             }
-            let snapshot = try agentModeVM.mcpResidentSnapshot(resident)
+            let snapshot = try await agentModeVM.mcpResidentSnapshot(resident)
             return decoratedRunValue(
                 snapshot: snapshot, workflow: workflow, delivery: delivery,
                 warning: args["timeout_seconds"] != nil
@@ -435,7 +436,7 @@ extension AgentRunMCPToolService {
                         "The active workspace changed before the reconstructed Agent session could be steered."
                     )
                 }
-                try agentModeVM.requireCurrentMCPWorkspaceTarget(
+                try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                     reactivatedTarget,
                     expectedWorkspaceID: expectedWorkspaceID
                 )
@@ -458,7 +459,7 @@ extension AgentRunMCPToolService {
             } else {
                 // Inactive steering starts a new epoch without replacing the session activation.
                 await AgentSessionMCPBridge.setFollowUpRunPending(
-                    runtime: agentModeVM.mcpRuntime,
+                    scope: agentModeVM.runtimeSessionStore,
                     sessionID: sessionID,
                     true
                 )
@@ -476,7 +477,7 @@ extension AgentRunMCPToolService {
                                     "The active workspace changed before the reconstructed Agent session could be steered."
                                 )
                             }
-                            try agentModeVM.requireCurrentMCPWorkspaceTarget(
+                            try await agentModeVM.requireCurrentMCPWorkspaceTarget(
                                 reactivatedTarget,
                                 expectedWorkspaceID: expectedWorkspaceID
                             )
@@ -597,7 +598,7 @@ extension AgentRunMCPToolService {
         // inactive steer must always drop it so MCP snapshots stop reporting a queued run,
         // even if a concurrent replacement means destructive context cleanup must be skipped.
         await AgentSessionMCPBridge.setFollowUpRunPending(
-            runtime: agentModeVM.mcpRuntime,
+            scope: agentModeVM.runtimeSessionStore,
             sessionID: sessionID,
             false
         )
@@ -611,7 +612,7 @@ extension AgentRunMCPToolService {
         expectedWorkspaceID: UUID?
     ) async throws -> SteerControlResolution {
         if let controlledSession = await AgentSessionMCPBridge.controlledSession(
-            runtime: agentModeVM.mcpRuntime,
+            scope: agentModeVM.runtimeSessionStore,
             sessionID: sessionID
         ) {
             return SteerControlResolution(
@@ -635,7 +636,7 @@ extension AgentRunMCPToolService {
             throw MCPError.invalidParams("Session '\(sessionID.uuidString)' was not found in the active workspace.")
         }
 
-        if try agentModeVM.mcpResidentTarget(sessionID: sessionID) != nil {
+        if try await agentModeVM.mcpResidentTarget(sessionID: sessionID) != nil {
             throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError)
         }
         let target = try await agentModeVM.mcpResolveOrCreateSessionTarget(
@@ -673,7 +674,7 @@ extension AgentRunMCPToolService {
             throw error
         }
         guard let reactivated = await AgentSessionMCPBridge.reactivatedSteerSessionIdentity(
-            runtime: agentModeVM.mcpRuntime,
+            scope: agentModeVM.runtimeSessionStore,
             sessionID: sessionID
         ) else {
             await agentModeVM.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
@@ -742,12 +743,12 @@ extension AgentRunMCPToolService {
             )
         }
         guard let writer = await AgentSessionMCPBridge.controlledWriter(
-            runtime: agentModeVM.mcpRuntime,
+            scope: agentModeVM.runtimeSessionStore,
             sessionID: sessionID
         ) else {
             throw MCPError.invalidParams("The requested agent run is no longer active.")
         }
-        let read = capturedCanonicalRunReadAccess(writer: writer)
+        let read = await capturedCanonicalRunReadAccess(writer: writer)
         let dispatch = try await agentModeVM.mcpResolvePendingInteraction(
             sessionID: sessionID,
             interactionID: interactionID,

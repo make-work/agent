@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -11,15 +12,15 @@ import RepoPromptSettingsCore
 /// delivery, claim accounting and wake reservations retain their existing, disjoint owners.
 /// Commands are required composition inputs, not optional presentation callbacks. The legacy
 /// adapter still supplies run-start/placement admission until the independent host cutover.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkExecutionRuntime {
     typealias TabSession = AgentTabSession
     typealias AgentComposerSubmitClaim = AgentSessionComposerSubmitClaim
     typealias ProviderSwitchSendPreparation = AgentProviderSwitchSendPreparation
-    typealias MainRead<Value> = @MainActor () -> Value
-    typealias MainSessionRead<Value> = @MainActor (AgentTabSession) -> Value
+    typealias MainRead<Value> = @AgentSessionActor () -> Value
+    typealias MainSessionRead<Value> = @AgentSessionActor (AgentTabSession) -> Value
     typealias MainAsyncVoid = @MainActor () async -> Void
-    typealias SendCommitAuthorization = @MainActor () async -> AgentSessionLinkSendCommitOutcome
+    typealias SendCommitAuthorization = @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
 
     struct Commands {
         /// Command-owner lifetime, not link consent or endpoint currency. During the legacy
@@ -32,10 +33,10 @@ final class AgentSessionLinkExecutionRuntime {
         let workspacePaths: MainRead<[String]>
         /// Nil command is reserved for the existing unbound local-draft recovery path.
         /// Canonical hosts require the supplied command and never elect a replacement writer.
-        let inputWorkspace: @MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
-        let initialThreadInput: @MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
+        let inputWorkspace: @AgentSessionActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
+        let initialThreadInput: @AgentSessionActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
         let modelDisplayName: MainSessionRead<String>
-        let start: @MainActor (AgentSessionRuntimeStore.Command, String, [AgentFileAttachment], AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder?, AgentProviderSwitchSendPreparation?) async -> CodexAgentModeCoordinator.NativeSendOutcome?
+        let start: @AgentSessionActor (AgentSessionRuntimeStore.Command, String, [AgentFileAttachment], AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder?, AgentProviderSwitchSendPreparation?) async -> CodexAgentModeCoordinator.NativeSendOutcome?
         /// Capture resource currency from the writer's own host at managed Steer admission.
         var managedInputEnvironment: MainSessionRead<ManagedInputEnvironment?> = { _ in nil }
         var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder = .afterSkillExpansion
@@ -63,7 +64,7 @@ final class AgentSessionLinkExecutionRuntime {
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     weak var codexCoordinator: CodexAgentModeCoordinator?
     /// Required host-owned drain probe. Absence blocks terminal dispatch.
-    var activeMCPToolProbe: (@MainActor (UUID) -> Bool)?
+    var activeMCPToolProbe: (@AgentSessionActor (UUID) -> Bool)?
 
     private var automaticWakePauseObservation: AnyCancellable?
     private var automaticLinkTurnLimitObservation: AnyCancellable?
@@ -73,40 +74,28 @@ final class AgentSessionLinkExecutionRuntime {
         self.routeID = routeID
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
-        if Thread.isMainThread {
-            let pauseChanges = MainActor.assumeIsolated { GlobalSettingsStore.shared.automaticWakePauseChanges }
-            automaticWakePauseObservation = pauseChanges.sink { [weak self] paused in
-                self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
-            }
-            let limitChanges = MainActor.assumeIsolated { GlobalSettingsStore.shared.automaticLinkTurnLimitChanges }
-            automaticLinkTurnLimitObservation = limitChanges.sink { [weak self] limit in
-                guard let self else { return }
-                AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
-            }
-        } else {
-            Task { [weak self] in
-                let (pauseID, limitID) = await MainActor.run { () -> (UUID, UUID) in
-                    let pauseSub = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
-                        Task { @MainActor [weak self] in
-                            self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
-                        }
+        Task { [weak self] in
+            let (pauseID, limitID) = await MainActor.run { () -> (UUID, UUID) in
+                let pauseSub = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
+                    Task { @AgentSessionActor [weak self] in
+                        self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
                     }
-                    let limitSub = GlobalSettingsStore.shared.automaticLinkTurnLimitChanges.sink { [weak self] limit in
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
-                        }
+                }
+                let limitSub = GlobalSettingsStore.shared.automaticLinkTurnLimitChanges.sink { [weak self] limit in
+                    Task { @AgentSessionActor [weak self] in
+                        guard let self else { return }
+                        AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
                     }
-                    return (W25MainActorCancellables.retain(pauseSub), W25MainActorCancellables.retain(limitSub))
                 }
-                guard let self else {
-                    W25MainActorCancellables.cancel(pauseID)
-                    W25MainActorCancellables.cancel(limitID)
-                    return
-                }
-                self.automaticWakePauseObservation = AnyCancellable { W25MainActorCancellables.cancel(pauseID) }
-                self.automaticLinkTurnLimitObservation = AnyCancellable { W25MainActorCancellables.cancel(limitID) }
+                return (W25MainActorCancellables.retain(pauseSub), W25MainActorCancellables.retain(limitSub))
             }
+            guard let self else {
+                W25MainActorCancellables.cancel(pauseID)
+                W25MainActorCancellables.cancel(limitID)
+                return
+            }
+            self.automaticWakePauseObservation = AnyCancellable { W25MainActorCancellables.cancel(pauseID) }
+            self.automaticLinkTurnLimitObservation = AnyCancellable { W25MainActorCancellables.cancel(limitID) }
         }
     }
 
@@ -122,7 +111,7 @@ final class AgentSessionLinkExecutionRuntime {
     let agentSessionLinkPromptClaimStore = AgentSessionLinkOutboundPromptClaimStore()
     private(set) var customOperatorPresenceOwner: MainRead<OperatorPresenceCoordinator?>?
     var operatorPresenceOwner: MainRead<OperatorPresenceCoordinator?> {
-        get { customOperatorPresenceOwner ?? { WindowStatesManager.shared.operatorPresenceIndex } }
+        get { customOperatorPresenceOwner ?? { nil } }
         set { customOperatorPresenceOwner = newValue }
     }
 
@@ -150,8 +139,8 @@ final class AgentSessionLinkExecutionRuntime {
         var test_agentSessionLinkLocalInputDecoration: ((AgentSessionLinkPromptRenderResult) -> AgentSessionLinkLocalInputDecoration?)?
         var test_agentSessionLinkLocalInputReadProof: ((AgentSessionLinkLocalInputDecoration) async -> Bool)?
         var test_agentSessionLinkManagedMetadataProof: ((DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]?)?
-        var test_agentSessionLinkOverseerMessageProof: (@MainActor (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainOverseerMessageWithdrawal?)?
-        var test_agentSessionLinkMembershipProof: (@MainActor (DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof?)?
+        var test_agentSessionLinkOverseerMessageProof: (@AgentSessionActor (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainOverseerMessageWithdrawal?)?
+        var test_agentSessionLinkMembershipProof: (@AgentSessionActor (DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof?)?
     #endif
 
     func agentSessionLinkObserverEndpoint(tabID: UUID) -> DomainAgentSessionLinkEndpointIdentity? {
@@ -209,13 +198,7 @@ final class AgentSessionLinkExecutionRuntime {
         else { return }
         if let customOwner = customOperatorPresenceOwner {
             let coordinator = customOwner()
-            if Thread.isMainThread {
-                MainActor.assumeIsolated { coordinator?.outboundLinksChanged(props, endpoint: endpoint) }
-            } else {
-                Task { await MainActor.run { coordinator?.outboundLinksChanged(props, endpoint: endpoint) } }
-            }
-        } else if Thread.isMainThread {
-            MainActor.assumeIsolated { WindowStatesManager.shared.operatorPresenceIndex.outboundLinksChanged(props, endpoint: endpoint) }
+            Task { await MainActor.run { coordinator?.outboundLinksChanged(props, endpoint: endpoint) } }
         } else {
             Task { await MainActor.run { WindowStatesManager.shared.operatorPresenceIndex.outboundLinksChanged(props, endpoint: endpoint) } }
         }

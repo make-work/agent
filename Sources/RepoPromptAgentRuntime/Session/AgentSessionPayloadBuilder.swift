@@ -1,11 +1,12 @@
 import CryptoKit
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// Frozen payload construction and configured-creation stamps. Provider coordinators and
 /// presentation objects do not participate in serializing a session's owned state.
-@MainActor
+@AgentSessionActor
 package enum AgentSessionPayloadBuilder {
     package enum ConfigurationEncodingError: LocalizedError, Sendable {
         case invalidJSONObject

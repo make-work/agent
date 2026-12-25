@@ -1388,7 +1388,7 @@ extension MCPServerViewModel {
         let agentModeVM = targetWindow.agentModeViewModel
         guard let sessionID = agentModeVM.mcpSpawnParentSessionID(sourceTabID: sourceTabID),
               let endpoint = await AgentSessionMCPBridge.observerEndpoint(
-                  runtime: agentModeVM.linkExecutionRuntime,
+                  scope: agentModeVM.runtimeSessionStore,
                   tabID: sourceTabID
               ),
               endpoint.sessionID == sessionID

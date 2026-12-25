@@ -113,9 +113,8 @@ extension AgentModeViewModel {
     func resolvedHandoffSourceTranscript(
         for session: TabSession,
         upToItemID: UUID?
-    ) -> AgentTranscript? {
-        _ = persistenceRuntime
-        return runtimeHost.w25_resolvedHandoffSourceTranscript(for: session, upToItemID: upToItemID)
+    ) async -> AgentTranscript? {
+        await runtimeHost.w25_resolvedHandoffSourceTranscript(for: session, upToItemID: upToItemID)
     }
 
     /// Build transcript items prefix for the destination session (copies items up through upToItemID,
@@ -161,7 +160,7 @@ extension AgentModeViewModel {
         inheritOversightLinks: Bool = true,
         missingImagePolicy: AgentSessionAttachmentStore.HandoffMissingImagePolicy = .strict,
         onImagesOmitted: (@MainActor (Int) -> Void)? = nil,
-        isStillAuthorized: (@MainActor () -> Bool)? = nil,
+        isStillAuthorized: (@Sendable () async -> Bool)? = nil,
         onConfiguredDestination: (@MainActor (AgentSessionRuntimeStore.WriterIdentity) -> Void)? = nil
     ) async throws -> UUID {
         guard let promptManager,
@@ -238,18 +237,20 @@ extension AgentModeViewModel {
             workspaceID: sourceWorkspaceID
         )
         var destinationCreation: FreshSessionCreation?
-        guard isStillAuthorized?() ?? true else { throw SessionAdminHostError.authorityEnded }
+        if let isStillAuthorized {
+            guard await isStillAuthorized() else { throw SessionAdminHostError.authorityEnded }
+        }
         guard let destTab = await promptManager.createBackgroundForkComposeTab(
             sourceTabID: sourceTabID,
             named: "\(sourceTabName) (handoff)",
             schedulesWorkspaceSave: false,
             isMutationContextCurrent: isStillAuthorized,
             onCreated: { [self] tab in
-                destinationCreation = captureFreshSessionCreation(tab: tab, claim: destinationClaim)
+                destinationCreation = await captureFreshSessionCreation(tab: tab, claim: destinationClaim)
                 return destinationCreation != nil
             }
         ) else {
-            if isStillAuthorized?() == false {
+            if let isStillAuthorized, await isStillAuthorized() == false {
                 throw SessionAdminHostError.authorityEnded
             }
             throw AgentSessionError.emptySession
@@ -283,7 +284,7 @@ extension AgentModeViewModel {
             // Storage placement can change without rebinding the tab. Copied paths must still
             // belong to the destination's current root at every later preparation boundary.
             runtimeHost === sourceHost && self.workspaceManager === workspaceManager
-                && AgentSessionCarrierPublication.matches(destinationCreation, in: sourceHost.scope, manager: workspaceManager, handoff: true)
+                && AgentSessionCarrierPublication.matches(destinationCreation, in: sourceHost, manager: workspaceManager, handoff: true)
                 && (localAttachments.isEmpty || sessionAttachmentsRootURL() == handoffAttachmentStore?.rootURL)
         }
         #if DEBUG
@@ -382,7 +383,6 @@ extension AgentModeViewModel {
         if needsDurableExecutionGate {
             // Save the recovery marker before awaiting mapping installation. If installation or a
             // later write fails, the last acknowledged record already blocks sends after restart.
-            _ = persistenceRuntime
             let stagedSave = await sourceHost.w25_saveSessionCore(for: destTabID, creationSave: .recovery(destinationCreation))
             guard case let .durablySaved(token) = await publishCreationIfSaved(destinationCreation, result: stagedSave),
                   token == expectedChildBindingToken,
@@ -520,12 +520,10 @@ extension AgentModeViewModel {
             clonedActiveChatSessionID = await sourceOracle.cloneChatSessions(
                 sourceChats, activeID: sourceChatID, toTabID: destTabID
             ) {
-                !Task.isCancelled && destinationIsCurrent() && oracleViewModel === sourceOracle
-                    && sourceHost.w25_sourceBindingTokenMatches(
-                        tabID: sourceTabID,
-                        expectedSessionObjectID: sourceSnapshot.sessionObjectID,
-                        expectedBindingToken: sourceBindingToken
-                    )
+                let sourceSnap = sourceHost.w25_cachedTabSnapshot(for: sourceTabID)
+                return !Task.isCancelled && destinationIsCurrent() && oracleViewModel === sourceOracle
+                    && sourceSnap?.sessionObjectID == sourceSnapshot.sessionObjectID
+                    && sourceSnap?.currentRestorationBindingToken == sourceBindingToken
                     && workspaceManager.activeChatSessionID(forTabID: sourceTabID) == sourceChatID
                     && workspaceManager.activeChatSessionID(forTabID: destTabID) == nil
             }
@@ -602,30 +600,6 @@ extension AgentModeViewModel {
         AgentTranscriptIO.buildForkTranscriptXML(
             from: transcript,
             upToRowID: upToItemID,
-            maxTranscriptItems: maxTranscriptItems,
-            maxToolArgsCharacters: maxToolArgsCharacters
-        )
-    }
-
-    /// Compatibility wrapper for callers with a session; resolves historical rows against
-    /// the structured transcript rather than the mutable working suffix.
-    private func buildForkTranscriptXML(
-        from source: TabSession,
-        upToItemID: UUID? = nil,
-        maxTranscriptItems: Int = 200,
-        maxToolArgsCharacters: Int = 2000
-    ) -> String {
-        guard let transcript = resolvedHandoffSourceTranscript(for: source, upToItemID: upToItemID) else {
-            return AgentTranscriptIO.buildForkTranscriptXML(
-                from: .empty,
-                upToRowID: nil,
-                maxTranscriptItems: maxTranscriptItems,
-                maxToolArgsCharacters: maxToolArgsCharacters
-            )
-        }
-        return buildForkTranscriptXML(
-            from: transcript,
-            upToItemID: upToItemID,
             maxTranscriptItems: maxTranscriptItems,
             maxToolArgsCharacters: maxToolArgsCharacters
         )

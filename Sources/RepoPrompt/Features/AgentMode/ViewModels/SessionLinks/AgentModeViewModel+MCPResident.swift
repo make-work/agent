@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -7,16 +8,16 @@ import RepoPromptSettingsCore
 import RepoPromptShared
 
 /// An exact resident binding, not a control registration or a session-link grant.
-struct MCPResidentTarget {
+struct MCPResidentTarget: Sendable {
     let session: AgentTabSession
     let endpoint: DomainAgentSessionLinkEndpointIdentity
     /// Strong, action-scoped incarnation anchor. Absence at admission is not window loss.
     let window: WindowState?
 }
 
-typealias W25ManagedInputEnvironmentProvider = @MainActor () -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment?
-typealias W25ResidentIdleTurnClaimer = @MainActor (UUID, UUID) -> AgentSessionComposerSubmitClaim?
-typealias W25ThrowingMainCheck = @MainActor () throws -> Void
+typealias W25ManagedInputEnvironmentProvider = @MainActor @Sendable () async -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment?
+typealias W25ResidentIdleTurnClaimer = @MainActor @Sendable (UUID, UUID) async -> AgentSessionComposerSubmitClaim?
+typealias W25ThrowingMainCheck = @MainActor @Sendable () async throws -> Void
 
 extension AgentModeViewModel {
     nonisolated static let mcpResidentWaitError = "App-owned sessions do not support message-and-wait. Use agent_run.steer with wait=false, agent_run.poll for status, and agent_manage.get_log for replies."
@@ -25,6 +26,7 @@ extension AgentModeViewModel {
     nonisolated static let mcpResidentProtectedError = "Client task input was not submitted. Resolve the protected prompt in the app, then retry agent_run.steer."
     nonisolated static let mcpResidentUnconfirmedError = "Client task input was recorded, but delivery was not confirmed. Check agent_manage.get_log and agent_run.poll; do not resend automatically."
 
+    @AgentSessionActor
     static func isMCPResidentAppOwned(_ session: TabSession) -> Bool {
         AgentSessionRuntimeHost.w25IsMCPResidentAppOwned(session)
     }
@@ -34,11 +36,11 @@ extension AgentModeViewModel {
         requiringLoadedState: Bool = false,
         exactVisualWindow: WindowState? = nil,
         knownSession: TabSession? = nil
-    ) throws -> MCPResidentTarget? {
+    ) async throws -> MCPResidentTarget? {
         guard let session = try knownSession ?? authoritativeLiveSession(for: sessionID) else {
             return nil
         }
-        return try runtimeHost.w25ResolveMCPResidentTargetSync(
+        return try await runtimeHost.w25ResolveMCPResidentTargetSync(
             session: session,
             sessionID: sessionID,
             requiringLoadedState: requiringLoadedState,
@@ -47,16 +49,17 @@ extension AgentModeViewModel {
         )
     }
 
-    func mcpResidentTargetIsCurrent(_ target: MCPResidentTarget) -> Bool {
+    func mcpResidentTargetIsCurrent(_ target: MCPResidentTarget) async -> Bool {
         // External resident access always requires an actual registered app window.
-        target.window != nil && mcpActivationTargetIsCurrent(target)
+        guard target.window != nil else { return false }
+        return await mcpActivationTargetIsCurrent(target)
     }
 
     typealias MCPActivationOwnership = AgentSessionMCPRuntime.ControlActivationOwnership
 
     private func mcpActivationTargetIsCurrent(
         _ target: MCPResidentTarget, ownership: MCPActivationOwnership = .resident
-    ) -> Bool {
+    ) async -> Bool {
         // The execution endpoint names the retained host route. Resident entry points also
         // require their own physical presentation witness; neither ID can substitute for the other.
         guard !WindowStatesManager.shared.isTerminating,
@@ -70,7 +73,7 @@ extension AgentModeViewModel {
             // Internal admission may start before UI registration, never against its successor.
             return false
         }
-        return runtimeHost.w25ActivationTargetIsCurrentSync(
+        return await runtimeHost.w25ActivationTargetIsCurrentSync(
             target: target,
             currentSession: current,
             ownership: ownership,
@@ -88,12 +91,12 @@ extension AgentModeViewModel {
     func mcpPreflightResidentActivation(sessionID: UUID, admittedWindow: WindowState?) async throws -> MCPResidentTarget? {
         // An unloaded runtime has not established persisted origin yet. Explicit adoption may
         // hydrate it; the shared preparation/activation fences requalify before any control action.
-        guard let resolved = try mcpResidentTarget(sessionID: sessionID) else { return nil }
+        guard let resolved = try await mcpResidentTarget(sessionID: sessionID) else { return nil }
         return try await runtimeHost.w25PreflightResidentActivation(
             resolved: resolved,
             admittedWindow: admittedWindow,
             requireFence: { [self] target, hasLinks in
-                try mcpRequireResidentActivationFence(target, authoritativeHasLinks: hasLinks)
+                try await mcpRequireResidentActivationFence(target, authoritativeHasLinks: hasLinks)
             }
         )
     }
@@ -103,38 +106,42 @@ extension AgentModeViewModel {
     func mcpRequireResidentActivationFence(
         _ target: MCPResidentTarget, authoritativeHasLinks: Bool = false,
         ownership: MCPActivationOwnership = .resident
-    ) throws {
-        try runtimeHost.w25RequireResidentActivationFenceSync(
+    ) async throws {
+        let isCurrent = await mcpActivationTargetIsCurrent(target, ownership: ownership)
+        try await runtimeHost.w25RequireResidentActivationFenceSync(
             target,
             authoritativeHasLinks: authoritativeHasLinks,
-            isCurrent: mcpActivationTargetIsCurrent(target, ownership: ownership)
+            isCurrent: isCurrent
         )
     }
 
     func mcpRequireActivationOwnerFence(
         _ target: MCPResidentTarget?, session: TabSession, ownership: MCPActivationOwnership = .resident
-    ) throws {
-        try runtimeHost.w25RequireActivationOwnerFenceSync(
+    ) async throws {
+        try await runtimeHost.w25RequireActivationOwnerFenceSync(
             target,
             session: session,
             ownership: ownership,
             requireFence: { [self] target in
-                try mcpRequireResidentActivationFence(target, ownership: ownership)
+                try await mcpRequireResidentActivationFence(target, ownership: ownership)
             }
         )
     }
 
     /// Pure in-memory projection. Never acquires control, hydrates, clears masks or scans transcripts.
-    func mcpResidentSnapshot(_ target: MCPResidentTarget) throws -> AgentRunMCPSnapshot {
-        try runtimeHost.w25MCPResidentSnapshotSync(
+    func mcpResidentSnapshot(_ target: MCPResidentTarget) async throws -> AgentRunMCPSnapshot {
+        let isCurrent = await mcpResidentTargetIsCurrent(target)
+        let title = workspaceManager?.composeTabName(with: target.endpoint.tabID) ?? "Agent Session"
+        return try await runtimeHost.w25MCPResidentSnapshotSync(
             target,
-            isCurrent: mcpResidentTargetIsCurrent(target),
-            title: workspaceManager?.composeTabName(with: target.endpoint.tabID) ?? "Agent Session"
+            isCurrent: isCurrent,
+            title: title
         )
     }
 
     /// Sanitized value-only snapshot. The exact owner is authorized by the calling surface;
     /// source text and protected interaction payloads are never projected here.
+    @AgentSessionActor
     static func mcpResidentStatusSnapshot(
         _ session: AgentTabSession, observation: AgentSessionObservationRuntime, sessionID: UUID, title: String
     ) -> AgentRunMCPSnapshot {
@@ -146,15 +153,18 @@ extension AgentModeViewModel {
         )
     }
 
-    func mcpResidentOverseerValue(_ target: MCPResidentTarget, hasOutboundLinks: Bool) throws -> Value {
-        try runtimeHost.w25MCPResidentOverseerValueSync(
+    func mcpResidentOverseerValue(_ target: MCPResidentTarget, hasOutboundLinks: Bool) async throws -> Value {
+        let isCurrent = await mcpResidentTargetIsCurrent(target)
+        let monitorProps = monitorPillProps(for: target.endpoint)
+        return try await runtimeHost.w25MCPResidentOverseerValueSync(
             target,
-            isCurrent: mcpResidentTargetIsCurrent(target),
+            isCurrent: isCurrent,
             hasOutboundLinks: hasOutboundLinks,
-            monitorProps: monitorPillProps(for: target.endpoint)
+            monitorProps: monitorProps
         )
     }
 
+    @AgentSessionActor
     static func mcpResidentOverseerValue(
         session: AgentTabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
         counts: (idle: Int, running: Int, awaitingUser: Int, unavailable: Int),
@@ -193,8 +203,8 @@ extension AgentModeViewModel {
         return "\(openingTag)\n\(contextFrame)<message>\n\(body)\n</message>\n</client_message>"
     }
 
-    func agentsMapResidentWriter(_ target: MCPResidentTarget) -> AgentSessionRuntimeStore.Command? {
-        runtimeHost.w25AgentsMapResidentWriterSync(target)
+    func agentsMapResidentWriter(_ target: MCPResidentTarget) async -> AgentSessionRuntimeStore.Command? {
+        await runtimeHost.w25AgentsMapResidentWriterSync(target)
     }
 
     nonisolated static func agentsMapProviderRefusal(
@@ -208,17 +218,17 @@ extension AgentModeViewModel {
 
     func agentsMapResidentRefusal(
         _ target: MCPResidentTarget
-    ) -> (AgentsMapDirectSend.Status, AgentsMapDirectSend.Reason.Code)? {
-        runtimeHost.w25AgentsMapResidentRefusalSync(target)
+    ) async -> (AgentsMapDirectSend.Status, AgentsMapDirectSend.Reason.Code)? {
+        await runtimeHost.w25AgentsMapResidentRefusalSync(target)
     }
 
     /// The window's composer stays the admission owner for its own tabs, so a send still yields
     /// to a workspace switch or a refused activation there.
-    private func claimResidentIdleTurn(tabID: UUID, sessionID: UUID) -> AgentSessionComposerSubmitClaim? {
+    private func claimResidentIdleTurn(tabID: UUID, sessionID: UUID) async -> AgentSessionComposerSubmitClaim? {
         guard let session = sessions[tabID],
               let target = makeComposerSubmitTarget(tabID: tabID, session: session),
               target.route == .existingAgentSession, target.expectedSourceAgentSessionID == sessionID,
-              case let .claimed(claim) = claimComposerSubmitAttempt(AgentComposerSubmitAttempt(
+              case let .claimed(claim) = await claimComposerSubmitAttempt(AgentComposerSubmitAttempt(
                   id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
               ), requireActiveTabOwnership: false)
         else { return nil }
@@ -229,9 +239,8 @@ extension AgentModeViewModel {
     func mcpSubmitResidentTask(
         _ target: MCPResidentTarget, text: String, workflow: AgentWorkflowDefinition?,
         remoteAttachments: [AgentFileAttachment] = [],
-        windowIsAvailable: @escaping AgentTabSession.Predicate
+        windowIsAvailable: @escaping @MainActor () -> Bool
     ) async throws -> MCPInstructionDispatch {
-        if !remoteAttachments.isEmpty { _ = attachmentRuntime }
         return try await runtimeHost.w25SubmitBoundTaskInput(
             tabID: target.endpoint.tabID,
             endpoint: target.endpoint,
@@ -240,13 +249,15 @@ extension AgentModeViewModel {
             workflow: workflow,
             attachments: remoteAttachments,
             externalInputMetadata: .init(origin: .mcpResident, clientLabel: "MCP client"),
-            environmentProvider: { [weak self] in self?.managedInputEnvironment() },
+            environmentProvider: { [weak self] in await self?.managedInputEnvironment() },
             claimIdleTurn: { [weak self] tabID, sessionID in
-                self?.claimResidentIdleTurn(tabID: tabID, sessionID: sessionID)
+                await self?.claimResidentIdleTurn(tabID: tabID, sessionID: sessionID)
             },
-            targetIsCurrent: { [weak self] in
+            revalidateTarget: { [weak self] in
                 guard let self else { return false }
-                return windowIsAvailable() && mcpResidentTargetIsCurrent(target)
+                let windowReady = await MainActor.run { windowIsAvailable() }
+                guard windowReady else { return false }
+                return await self.mcpResidentTargetIsCurrent(target)
             }
         )
     }
@@ -256,7 +267,7 @@ extension AgentModeViewModel {
         to session: TabSession, sessionID: UUID, workspaceID: UUID, text: String,
         attachments: [AgentFileAttachment], validateDispatch: @escaping W25ThrowingMainCheck
     ) async throws -> MCPInstructionDispatch {
-        try validateDispatch()
+        try await validateDispatch()
         guard let tabID = sessions.first(where: { $0.value === session })?.key else {
             throw MCPError.invalidParams(Self.mcpResidentTargetError)
         }
@@ -274,16 +285,15 @@ extension AgentModeViewModel {
         tabID: UUID, sessionID: UUID, workspaceID: UUID, text: String,
         attachments: [AgentFileAttachment], validateDispatch: @escaping W25ThrowingMainCheck
     ) async throws -> MCPInstructionDispatch {
-        if !attachments.isEmpty { _ = attachmentRuntime }
         return try await runtimeHost.w25SubmitRemoteSessionMessage(
             tabID: tabID,
             sessionID: sessionID,
             workspaceID: workspaceID,
             text: text,
             attachments: attachments,
-            environmentProvider: { [weak self] in self?.managedInputEnvironment() },
+            environmentProvider: { [weak self] in await self?.managedInputEnvironment() },
             claimIdleTurn: { [weak self] tabID, sessionID in
-                self?.claimResidentIdleTurn(tabID: tabID, sessionID: sessionID)
+                await self?.claimResidentIdleTurn(tabID: tabID, sessionID: sessionID)
             },
             validateDispatch: validateDispatch
         )
@@ -294,7 +304,7 @@ extension AgentModeViewModel {
         when: AgentsMapDirectSend.SubmitWhen? = nil,
         writer: AgentSessionRuntimeStore.Command,
         externalInputMetadata: AgentExternalInputMetadata = .init(origin: .agentsMap, clientLabel: "Agents Map"),
-        windowIsCurrent: @escaping AgentTabSession.Predicate
+        windowIsCurrent: @escaping @MainActor () -> Bool
     ) async -> AgentsMapDirectSend.Response {
         await runtimeHost.w25AgentsMapSubmitResidentTask(
             tabID: target.endpoint.tabID,
@@ -305,9 +315,9 @@ extension AgentModeViewModel {
             when: when,
             writer: writer,
             externalInputMetadata: externalInputMetadata,
-            environmentProvider: { [weak self] in self?.managedInputEnvironment() },
+            environmentProvider: { [weak self] in await self?.managedInputEnvironment() },
             claimIdleTurn: { [weak self] tabID, sessionID in
-                self?.claimResidentIdleTurn(tabID: tabID, sessionID: sessionID)
+                await self?.claimResidentIdleTurn(tabID: tabID, sessionID: sessionID)
             },
             windowIsCurrent: windowIsCurrent
         )

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -101,7 +102,7 @@ extension AgentSessionInteractionRuntime {
             self.generation = generation
         }
 
-        @MainActor
+        @AgentSessionActor
         func isCurrent(in session: AgentTabSession) -> Bool {
             guard session.codexHookGateGeneration == generation,
                   session.codexHookGateOrigin == origin,
@@ -257,7 +258,7 @@ extension AgentSessionInteractionRuntime {
                 publishCodexHookGateState(for: session)
             }
         } onCancel: { [weak self, weak session] in
-            Task { @MainActor in
+            Task { @AgentSessionActor in
                 guard let self, let session else { return }
                 self.cancelHookGate(origin: origin, generation: generation, session: session)
             }
@@ -284,7 +285,7 @@ extension AgentSessionInteractionRuntime {
                 #endif
             }
         } onCancel: { [weak session] in
-            Task { @MainActor in
+            Task { @AgentSessionActor in
                 session?.cancelCodexHookGateCoalescedWaiter(waiterID)
             }
         }
@@ -408,7 +409,7 @@ extension AgentSessionInteractionRuntime {
     /// synchronous with the caller's authorization check, before this task boundary.
     private func performHookInventoryEffect(
         for session: AgentTabSession,
-        operation: @escaping @MainActor () async throws -> CodexHookInventory
+        operation: @escaping @AgentSessionActor () async throws -> CodexHookInventory
     ) async throws -> CodexHookInventory {
         var result: Result<CodexHookInventory, Error>?
         let task = performEffect(for: session) {

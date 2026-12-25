@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -6,7 +7,7 @@ import RepoPromptInstrumentation
 /// App-owned runtime services box held behind `AgentSessionRuntimeStore.Scope.appServicesStorage`.
 /// Keeps app-layer sub-runtimes attached to each scope without pulling `RepoPromptApp` types
 /// into `RepoPromptAgentRuntime`.
-@MainActor
+@AgentSessionActor
 final class AgentSessionAppScopeServices {
     private unowned let scope: AgentSessionRuntimeStore.Scope
 
@@ -34,20 +35,25 @@ extension AgentSessionRuntimeStore.WriterReceipt {
     }
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionRuntimeStore {
-    static let shared: AgentSessionRuntimeStore = {
+    nonisolated static let shared: AgentSessionRuntimeStore = {
         let store = AgentSessionRuntimeStore()
-        store.registerAsSharedInstance()
+        Task { @AgentSessionActor in
+            AgentSessionDataServiceAppIntegration.installHooks()
+            store.registerAsSharedInstance()
+        }
         return store
     }()
 
-    convenience init() {
-        AgentSessionDataServiceAppIntegration.installHooks()
+    nonisolated convenience init() {
         self.init(
             deletionStatus: { AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: $0) },
             reconcileContextWindow: AgentTabSession.reconcileAppContextWindow,
-            configureScope: { $0.installAppHooksIfNeeded() }
+            configureScope: {
+                AgentSessionDataServiceAppIntegration.installHooks()
+                $0.installAppHooksIfNeeded()
+            }
         )
     }
 
@@ -56,7 +62,7 @@ extension AgentSessionRuntimeStore {
     }
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionRuntimeStore.Scope {
     var appServices: AgentSessionAppScopeServices {
         if let existing = appServicesStorage as? AgentSessionAppScopeServices {
@@ -317,10 +323,10 @@ extension AgentSessionPersistenceRuntime.CanonicalStorage {
     }
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionPersistenceRuntime {
-    var observeRetainedVisibleDrain: (@MainActor (AgentSessionHostDrainRuntime) -> Void)? {
-        get { observeRetainedVisibleDrainStorage as? @MainActor (AgentSessionHostDrainRuntime) -> Void }
+    var observeRetainedVisibleDrain: (@AgentSessionActor (AgentSessionHostDrainRuntime) -> Void)? {
+        get { observeRetainedVisibleDrainStorage as? @AgentSessionActor (AgentSessionHostDrainRuntime) -> Void }
         set {
             observeRetainedVisibleDrainStorage = newValue
             if let observer = newValue {
@@ -337,7 +343,7 @@ extension AgentSessionPersistenceRuntime {
     }
 }
 
-@MainActor
+@AgentSessionActor
 extension AgentSessionPresentationRuntime {
     var monitorPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] {
         get {
@@ -373,7 +379,7 @@ extension AgentSessionPresentationRuntime {
 
 /// Canonical ownership is a property of the execution host. Window and MCP
 /// routing use the same check and never infer ownership from presentation alone.
-@MainActor
+@AgentSessionActor
 extension AgentSessionRuntimeStore.Writer {
     var currentCanonicalHost: AgentSessionRuntimeHost? {
         guard isCurrent, !scope.isRetiring,

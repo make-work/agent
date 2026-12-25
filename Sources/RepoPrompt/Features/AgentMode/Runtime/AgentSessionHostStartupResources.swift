@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -7,7 +8,7 @@ import RepoPromptWorkspaceContext
 /// A request's existing authorities, not a new workspace, writer or activation owner. Visible
 /// edits must already be published to the canonical context before acquiring the supplied lease.
 /// The composing host owns release of both leases after joining their users.
-@MainActor
+@AgentSessionActor
 final class AgentSessionHostStartupResources {
     let origin: AgentSessionRuntimeStore.Command
     let context: DomainContextIdentity
@@ -59,28 +60,22 @@ final class AgentSessionHostStartupResources {
                   hostActivation.owns(scope: origin.writer.scope, route: route)
             else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
             capturedActivation = hostActivation.key.owner
-        } else if Thread.isMainThread {
-            capturedActivation = MainActor.assumeIsolated { activations.latestSessionIndexOwner }
         } else {
-            capturedActivation = nil
+            capturedActivation = activations.latestSessionIndexOwnerSnapshot
         }
         let settingsReleased: Bool = if let precapturedSettingsReleased {
             precapturedSettingsReleased
         } else if let hostActivation {
             hostActivation.settingsIsReleasedSnapshot
-        } else if Thread.isMainThread {
-            MainActor.assumeIsolated { settings.isReleased }
         } else {
-            true
+            settings.isReleasedSnapshot
         }
         let initialAvailability: AgentModelCatalog.AvailabilityContext = if let precapturedAvailability {
             precapturedAvailability
         } else if let hostAvailability = hostActivation?.modelAvailability {
             hostAvailability
-        } else if Thread.isMainThread {
-            MainActor.assumeIsolated { settings.settings.agentModeAvailabilityContext }
         } else {
-            .none
+            settings.settings.agentAvailabilitySnapshot
         }
         guard !lease.isReleased, !settingsReleased,
               let activation = capturedActivation, activation.workspaceID == workspaceID
@@ -116,10 +111,7 @@ final class AgentSessionHostStartupResources {
     }
 
     private var settingsIsReleased: Bool {
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated { settings.isReleased }
-        }
-        return cachedSettingsReleased || (hostActivation?.isReleased == true)
+        settings.isReleasedSnapshot || cachedSettingsReleased || (hostActivation?.isReleased == true)
     }
 
     /// Command admission never substitutes for the independent activation/resource receipt.
@@ -137,10 +129,7 @@ final class AgentSessionHostStartupResources {
             return hostActivation.key.owner == activation
                 && hostActivation.owns(scope: origin.writer.scope, route: route)
         }
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated { activations.latestSessionIndexOwner == activation }
-        }
-        return cachedLatestActivation == activation
+        return (activations.latestSessionIndexOwnerSnapshot ?? cachedLatestActivation) == activation
     }
 
     func validate() async -> Bool {
@@ -217,11 +206,7 @@ final class AgentSessionHostStartupResources {
     }
 
     func availabilityFailure(_ agent: AgentProviderKind) -> String? {
-        let availability: AgentModelCatalog.AvailabilityContext = if Thread.isMainThread {
-            MainActor.assumeIsolated { settings.settings.agentModeAvailabilityContext }
-        } else {
-            cachedAvailability
-        }
+        let availability = settings.settings.agentAvailabilitySnapshot
         guard AgentModelCatalog.isAgentAvailable(agent, availability: availability) else {
             return agent.switchedOffMessage ?? "\(agent.displayName) is not connected. Connect it in Settings before starting a run."
         }
@@ -230,6 +215,6 @@ final class AgentSessionHostStartupResources {
 
     #if DEBUG
         /// Holds the real authority check; it cannot bypass or supply its result.
-        var test_beforeValidation: (@MainActor () async -> Void)?
+        var test_beforeValidation: (@AgentSessionActor () async -> Void)?
     #endif
 }

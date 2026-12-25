@@ -259,7 +259,7 @@ struct AgentManageMCPToolService {
               let sourceTabID = await resolveSpawnSourceTabID(metadata),
               let workspace = window.workspaceManager.activeWorkspace, !window.isClosing,
               let endpoint = await AgentSessionMCPBridge.observerEndpoint(
-                  runtime: window.agentModeViewModel.linkExecutionRuntime,
+                  scope: window.agentModeViewModel.runtimeSessionStore,
                   tabID: sourceTabID
               ),
               endpoint.sessionID == ownerID, endpoint.workspaceID == workspace.id
@@ -324,7 +324,7 @@ struct AgentManageMCPToolService {
             isEphemeral: workspace.isEphemeral,
             sourceTabID: sourceTabID,
             endpoint: endpoint,
-            linkRuntime: window.agentModeViewModel.linkExecutionRuntime
+            scope: window.agentModeViewModel.runtimeSessionStore
         )
         let authority: @MainActor @Sendable () async -> Bool = {
             guard !Task.isCancelled, clock.now < deadline,

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -8,11 +9,11 @@ import RepoPromptWorkspaceCore
 
 /// Exact resource ownership for one visible activation. This retains existing authorities and
 /// their leases; it does not mirror the workspace catalog or elect a session writer.
-@MainActor
+@AgentSessionActor
 final class AgentSessionHostWorkspaceActivation {
     let gitArtifactAdvertisements = MCPGitArtifactAdvertisementRegistry()
     #if DEBUG
-        var test_beforeGitArtifactAdvertisement: (@MainActor () async -> Void)?
+        var test_beforeGitArtifactAdvertisement: (@AgentSessionActor () async -> Void)?
     #endif
 
     struct Key: Equatable {
@@ -182,27 +183,9 @@ final class AgentSessionHostWorkspaceActivation {
         precapturedSettingsReleased: Bool? = nil,
         precapturedAvailability: AgentModelCatalog.AvailabilityContext? = nil
     ) throws {
-        let resolvedOwner: AgentWorkspaceSessionIndexStore.SessionIndexOwner? = if let precapturedOwner {
-            precapturedOwner
-        } else if Thread.isMainThread {
-            MainActor.assumeIsolated { activations.latestSessionIndexOwner }
-        } else {
-            nil
-        }
-        let resolvedSettingsReleased: Bool = if let precapturedSettingsReleased {
-            precapturedSettingsReleased
-        } else if Thread.isMainThread {
-            MainActor.assumeIsolated { settings.isReleased }
-        } else {
-            true
-        }
-        let resolvedAvailability: AgentModelCatalog.AvailabilityContext = if let precapturedAvailability {
-            precapturedAvailability
-        } else if Thread.isMainThread {
-            MainActor.assumeIsolated { settings.settings.agentModeAvailabilityContext }
-        } else {
-            .none
-        }
+        let resolvedOwner = precapturedOwner ?? activations.latestSessionIndexOwnerSnapshot
+        let resolvedSettingsReleased = precapturedSettingsReleased ?? settings.isReleasedSnapshot
+        let resolvedAvailability = precapturedAvailability ?? settings.settings.agentAvailabilitySnapshot
         guard let owner = resolvedOwner, owner.workspaceID != nil,
               !resolvedSettingsReleased, resources.contexts != nil,
               savedTarget.map({ $0.workspace.id == owner.workspaceID }) ?? true
@@ -222,7 +205,7 @@ final class AgentSessionHostWorkspaceActivation {
         Task { [weak self] in
             let id = await MainActor.run {
                 let cancellable = apiSettings.$agentAvailability.sink { [weak self] availability in
-                    Task { @MainActor [weak self] in
+                    Task { @AgentSessionActor [weak self] in
                         self?.cachedModelAvailability = availability
                     }
                 }
@@ -237,17 +220,11 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     var settingsIsReleasedSnapshot: Bool {
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated { settings.isReleased }
-        }
-        return isReleased || cachedSettingsReleased
+        isReleased || settings.isReleasedSnapshot || cachedSettingsReleased
     }
 
     private var latestOwnerSnapshot: AgentWorkspaceSessionIndexStore.SessionIndexOwner? {
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated { activations.latestSessionIndexOwner }
-        }
-        return cachedLatestOwner
+        activations.latestSessionIndexOwnerSnapshot ?? cachedLatestOwner
     }
 
     private func refreshMainActorSnapshots() async {
@@ -397,11 +374,8 @@ final class AgentSessionHostWorkspaceActivation {
     func recordLifecycleProjectionOwner(
         _ presenter: AgentWorkspaceSessionIndexStore, owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner
     ) {
-        let presenterOwnsEpoch: Bool = if Thread.isMainThread {
-            MainActor.assumeIsolated { presenter.isOwnerCurrent(owner) }
-        } else {
-            latestOwnerSnapshot == owner
-        }
+        let presenterOwnsEpoch = presenter.latestSessionIndexOwnerSnapshot == owner
+            && (presenter.sessionIndexOwnerSnapshot == nil || presenter.sessionIndexOwnerSnapshot == owner)
         guard isCurrent, savedTarget == nil, owner.workspaceID == key.owner.workspaceID,
               presenterOwnsEpoch else { return }
         lifecycleProjectionOwner = presenter
@@ -488,7 +462,7 @@ final class AgentSessionHostWorkspaceActivation {
     func commitHostSelection(
         _ selection: StoredSelection, replacing previous: StoredSelection,
         in snapshot: DomainWorkspaceSnapshot, command: AgentSessionRuntimeStore.Command,
-        connectionID: UUID, validatesOrigin: @escaping @MainActor @Sendable () async -> Bool
+        connectionID: UUID, validatesOrigin: @escaping @AgentSessionActor @Sendable () async -> Bool
     ) async throws -> DomainWorkspaceSnapshot? {
         try await commitHostContext(selection: selection, previous: previous, in: snapshot, command: command, connectionID: connectionID, validatesOrigin: validatesOrigin)
     }
@@ -496,7 +470,7 @@ final class AgentSessionHostWorkspaceActivation {
     func commitHostContext(
         selection: StoredSelection, previous: StoredSelection, prompt: String? = nil, clearsPromptOverride: Bool = false, expectedSavedRevision: UInt64? = nil,
         in snapshot: DomainWorkspaceSnapshot, command: AgentSessionRuntimeStore.Command, connectionID: UUID,
-        validatesOrigin: @escaping @MainActor @Sendable () async -> Bool
+        validatesOrigin: @escaping @AgentSessionActor @Sendable () async -> Bool
     ) async throws -> DomainWorkspaceSnapshot? {
         guard await authority.canonicalWorkspaceSnapshot(command.identity.workspaceID) == snapshot,
               await validatesOrigin() else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
@@ -578,7 +552,7 @@ final class AgentSessionHostWorkspaceActivation {
         _ name: String,
         command: AgentSessionRuntimeStore.Command,
         connectionID: UUID,
-        validatesOrigin: @escaping @MainActor @Sendable () async -> Bool
+        validatesOrigin: @escaping @AgentSessionActor @Sendable () async -> Bool
     ) async throws -> HostTabNameCommitResult {
         for _ in 0 ..< 4 {
             guard let snapshot = await authority.canonicalWorkspaceSnapshot(command.identity.workspaceID),
@@ -641,10 +615,8 @@ final class AgentSessionHostWorkspaceActivation {
 
     var modelAvailability: AgentModelCatalog.AvailabilityContext? {
         guard let providerSettings else { return nil }
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated { providerSettings.agentModeAvailabilityContext }
-        }
-        return cachedModelAvailability
+        let snapshot = providerSettings.agentAvailabilitySnapshot
+        return snapshot == .none ? cachedModelAvailability : snapshot
     }
 
     var providerSettings: APISettingsViewModel? {
@@ -701,7 +673,7 @@ final class AgentSessionHostWorkspaceActivation {
         }
         let bindings = session.worktreeBindings
         _ = try W25LeaseHelpers.executionDirectory(of: lease, for: bindings)
-        let current: @MainActor () -> Bool = {
+        let current: @AgentSessionActor () -> Bool = {
             !Task.isCancelled && command.isCurrent && self.isCurrent && !route.isClosing
                 && lease.rootsAreCurrent && session.worktreeBindings == bindings
         }
@@ -729,10 +701,10 @@ final class AgentSessionHostWorkspaceActivation {
         let bindings = command.writer.session.worktreeBindings
         // Worktree discovery and binding use the repository roots, carrier and original
         // bindings. Compose content changes have no bearing on that placement.
-        let current: @MainActor () -> Bool = {
+        let current: @AgentSessionActor () -> Bool = {
             self.owns(scope: command.writer.scope, route: route) && !route.isClosing && base.rootsAreCurrent
         }
-        let readPlacement: @MainActor () async throws -> DomainWorkspaceSnapshot? = {
+        let readPlacement: @AgentSessionActor () async throws -> DomainWorkspaceSnapshot? = {
             try Task.checkCancellation()
             try command.requireCurrent()
             guard current(), await base.retainedRootsAreCurrent(), current(),
@@ -749,7 +721,7 @@ final class AgentSessionHostWorkspaceActivation {
         guard let initial = try await readPlacement() else { throw AgentHostWorkspaceResources.Failure.contextUnavailable }
         let metadata = initial.document.metadata
         let repoPaths = metadata.canonicalLoadableRepoPaths
-        let validatePlacement: @MainActor () async throws -> Void = {
+        let validatePlacement: @AgentSessionActor () async throws -> Void = {
             guard let latest = try await readPlacement(),
                   latest.document.metadata.canonicalLoadableRepoPaths == repoPaths,
                   latest.document.metadata.customStoragePath == metadata.customStoragePath

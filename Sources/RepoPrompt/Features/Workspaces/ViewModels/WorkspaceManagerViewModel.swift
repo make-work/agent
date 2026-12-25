@@ -18,13 +18,84 @@ import SwiftUI
 class WorkspaceManagerViewModel: ObservableObject {
     let restorePerfRecorder: any WorkspaceRestorePerfRecording
     let workspaceSaveTracer: WorkspaceSaveTracer
+    struct W25CarrierWorkspaceSnapshot: @unchecked Sendable {
+        var activeWorkspaceID: UUID?
+        var workspaces: [WorkspaceModel] = []
+        var positionsByTabID: [UUID: [SessionCarrierPosition]] = [:]
+        var positionsBySessionID: [UUID: [SessionCarrierPosition]] = [:]
+
+        var activeWorkspace: WorkspaceModel? {
+            guard let activeWorkspaceID else { return nil }
+            return workspaces.first { $0.id == activeWorkspaceID }
+        }
+
+        func workspace(withID id: UUID) -> WorkspaceModel? {
+            workspaces.first { $0.id == id }
+        }
+
+        func sessionCarrier(at position: SessionCarrierPosition) -> SessionCarrier? {
+            guard workspaces.indices.contains(position.workspace) else { return nil }
+            let workspace = workspaces[position.workspace]
+            guard workspace.consolidatedIntoWorkspaceID == nil else { return nil }
+            if position.isStashed {
+                guard workspace.stashedTabs.indices.contains(position.tab) else { return nil }
+                let stash = workspace.stashedTabs[position.tab]
+                return SessionCarrier(workspaceID: workspace.id, tab: stash.tab, stashedTabID: stash.id)
+            }
+            guard workspace.composeTabs.indices.contains(position.tab) else { return nil }
+            return SessionCarrier(workspaceID: workspace.id, tab: workspace.composeTabs[position.tab], stashedTabID: nil)
+        }
+
+        func sessionCarriers(
+            sessionIDs: Set<UUID>,
+            tabIDs: Set<UUID> = [],
+            excludingSessionIDs: Set<UUID> = []
+        ) -> [SessionCarrier] {
+            var positions: Set<SessionCarrierPosition> = []
+            for id in sessionIDs {
+                positions.formUnion(positionsBySessionID[id] ?? [])
+            }
+            for id in tabIDs {
+                positions.formUnion(positionsByTabID[id] ?? [])
+            }
+            for id in excludingSessionIDs {
+                positions.subtract(positionsBySessionID[id] ?? [])
+            }
+            return positions.sorted {
+                if $0.workspace != $1.workspace { return $0.workspace < $1.workspace }
+                if $0.isStashed != $1.isStashed { return !$0.isStashed }
+                return $0.tab < $1.tab
+            }.compactMap { sessionCarrier(at: $0) }
+        }
+    }
+
+    private nonisolated let w25_carrierSnapshotLock = OSAllocatedUnfairLock<W25CarrierWorkspaceSnapshot>(
+        initialState: W25CarrierWorkspaceSnapshot()
+    )
+
+    nonisolated func w25_carrierSnapshot() -> W25CarrierWorkspaceSnapshot {
+        w25_carrierSnapshotLock.withLock { $0 }
+    }
+
+    func w25_syncCarrierSnapshot() {
+        let snapshot = W25CarrierWorkspaceSnapshot(
+            activeWorkspaceID: activeWorkspaceID,
+            workspaces: workspaces,
+            positionsByTabID: sessionCarrierPositionsByTabID,
+            positionsBySessionID: sessionCarrierPositionsBySessionID
+        )
+        w25_carrierSnapshotLock.withLock { $0 = snapshot }
+    }
+
     @Published var workspaces: [WorkspaceModel] = [] {
         willSet {
             beginWorkspacePublication(newValue)
         }
         didSet {
+            DelegationDisplayNames.recordWorkspaceNames(workspaces)
             onRoutingFactsChange?()
             finishWorkspacePublication(previous: oldValue)
+            w25_syncCarrierSnapshot()
         }
     }
 
@@ -140,6 +211,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     var onRoutingFactsChange: (() -> Void)?
     @Published private(set) var activeWorkspaceID: UUID? = nil {
         didSet {
+            w25_syncCarrierSnapshot()
             if oldValue != activeWorkspaceID { onRoutingFactsChange?() }
             // Latched before the unchanged-ID return so a previously dangling ID that now
             // resolves still establishes history. Clearing never resets it.

@@ -255,7 +255,7 @@ enum W25AppHostMainActorBridge {
     }
 
     static func sharedSkillCatalogEntries() async -> AgentSkillCatalog.Entries {
-        AppDomainRuntimeComposition.shared.skillCatalogEntries
+        await AppDomainRuntimeComposition.shared.skillCatalogEntries
     }
 
     static func workspaceRuntimeRegistry(for domain: MCPDomainRuntime) async -> WorkspaceRuntimeRegistry {
@@ -306,7 +306,8 @@ enum W25AppHostMainActorBridge {
     static func agentModeReadRuntime(
         of viewModel: AgentModeViewModel
     ) async -> (scope: AgentSessionRuntimeStore.Scope, mcp: AgentSessionMCPRuntime) {
-        (viewModel.runtimeSessionStore, viewModel.mcpRuntime)
+        let scope = viewModel.runtimeSessionStore
+        return (scope, await scope.mcp)
     }
 
     static func discoveryAccepts(_ discovery: AppHostContextBuilderRun, connectionID: UUID) async -> Bool {

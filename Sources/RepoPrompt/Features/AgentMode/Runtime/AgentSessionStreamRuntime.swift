@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// Provider event application and buffered transcript mutation. Presentation is optional; accepted
 /// stream events, usage and terminal transcript repair remain runtime work when it detaches.
-@MainActor
+@AgentSessionActor
 final class AgentSessionStreamRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
     private let usage: AgentSessionUsageRuntime
@@ -17,8 +18,8 @@ final class AgentSessionStreamRuntime {
 
     weak var codexCoordinator: CodexAgentModeCoordinator?
     /// Each flush rebuilds the open chat, so flushing much more often than it is drawn is wasted work.
-    var assistantFlushDelay: @MainActor () async throws -> Void = { try await Task.sleep(nanoseconds: 75_000_000) }
-    var backgroundAssistantFlushDelay: @MainActor () async throws -> Void = { try await Task.sleep(nanoseconds: 250_000_000) }
+    var assistantFlushDelay: @AgentSessionActor () async throws -> Void = { try await Task.sleep(nanoseconds: 75_000_000) }
+    var backgroundAssistantFlushDelay: @AgentSessionActor () async throws -> Void = { try await Task.sleep(nanoseconds: 250_000_000) }
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
@@ -215,7 +216,7 @@ final class AgentSessionStreamRuntime {
         guard session.claudeReasoningStatusFlushTask == nil else { return false }
         let binding = session.persistentSessionBindingIdentity
         let capturedScope = scope
-        session.claudeReasoningStatusFlushTask = Task { @MainActor [self, session, capturedScope] in
+        session.claudeReasoningStatusFlushTask = Task { @AgentSessionActor [self, session, capturedScope] in
             do {
                 try await Task.sleep(nanoseconds: Self.claudeReasoningStatusUpdateIntervalNanos)
             } catch {
@@ -329,7 +330,7 @@ final class AgentSessionStreamRuntime {
     private func applyVerifiedStreamResult(_ result: AIStreamResult, to session: AgentTabSession, owner: AgentRunOwnership) {
         session.noteAcceptedStream(result, owner: owner)
         var shouldUpdateBindings = false
-        @MainActor func consumedProviderToolEvent(_ toolName: String) -> Bool {
+        @AgentSessionActor func consumedProviderToolEvent(_ toolName: String) -> Bool {
             flushPendingAssistantDelta(session)
             endActiveAssistantSegment(session)
             endActiveReasoningSegment(session)
@@ -727,7 +728,7 @@ final class AgentSessionStreamRuntime {
             let delay = presentation.isActivelyPresenting(session)
                 ? assistantFlushDelay
                 : backgroundAssistantFlushDelay
-            session.assistantDeltaFlushTask = Task { @MainActor [self, session, capturedScope] in
+            session.assistantDeltaFlushTask = Task { @AgentSessionActor [self, session, capturedScope] in
                 do {
                     try await delay()
                 } catch {

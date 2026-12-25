@@ -29,7 +29,13 @@ extension AgentModeViewModel {
 
     /// Clear the chat transcript for a specific tab
     func clearChat(tabID: UUID) {
-        guard let session = runtimeHost.w25ClearChatSync(
+        Task { @MainActor [weak self] in
+            await self?.clearChatAsync(tabID: tabID)
+        }
+    }
+
+    func clearChatAsync(tabID: UUID) async {
+        guard let session = await runtimeHost.w25ClearChatSync(
             tabID: tabID,
             approvalStore: applyEditsApprovalStore
         ) else { return }
@@ -52,11 +58,11 @@ extension AgentModeViewModel {
         target: AgentSessionLifecycleAuthority.MutationTarget,
         to newName: String,
         onlyIfDefaultName: Bool = false
-    ) throws -> Bool {
+    ) async throws -> Bool {
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         let session = try requireCurrentAgentSessionLifecycleTarget(target, intent: .setStatus)
-        if AgentSessionRuntimeHost.w25SessionBlocksProviderOperationsSync(session) {
+        if await AgentSessionRuntimeHost.w25SessionBlocksProviderOperationsSync(session) {
             throw MCPError.invalidParams(AgentSessionSubscriptionBinding.notRunnableMessage)
         }
         // The presenter writes to the active workspace. Validate the same record here, including
@@ -67,9 +73,10 @@ extension AgentModeViewModel {
               !workspace.composeTabsDecodeWasLossy
         else { return false }
         let matches = workspace.composeTabs.filter { $0.id == target.tabID }
+        let sessionActiveID = await AgentSessionRuntimeHost.w25SessionActiveIDSync(session)
         guard matches.count == 1, let tab = matches.first,
               tab.activeAgentSessionID == target.identity?.sessionID,
-              AgentSessionRuntimeHost.w25SessionActiveIDSync(session) == target.identity?.sessionID,
+              sessionActiveID == target.identity?.sessionID,
               !onlyIfDefaultName || (tab.hasDefaultName && tab.name != validatedName),
               promptManager.renameComposeTab(target.tabID, to: validatedName)
         else { return false }
@@ -80,7 +87,7 @@ extension AgentModeViewModel {
     }
 
     func renameSession(tabID: UUID, to newName: String) {
-        guard !runtimeHost.w25IsSessionBlockingProviderOperationsSync(tabID: tabID) else { return }
+        guard runtimeHost.w25_cachedTabSnapshot(for: tabID)?.blocksProviderOperations != true else { return }
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
@@ -88,14 +95,23 @@ extension AgentModeViewModel {
         guard promptManager?.renameComposeTab(tabID, to: validatedName) != false else { return }
 
         guard let sessionID = boundSessionID(for: tabID) else { return }
-        if let session = runtimeHost.w25UnboundLiveSessionSync(tabID: tabID) {
-            _ = installPersistentSessionBindingUpdatingInferredWorkspace(
-                sessionID: sessionID,
-                on: session,
-                invalidateAsyncWork: true
-            )
+        if var entry = ownerValidatedSessionIndex[sessionID] {
+            entry.name = validatedName
+            applyLocalSessionIndexUpsert(entry)
         }
-        saveRenamedSession(sessionID, tabID: tabID, name: validatedName, source: "renameSession")
+        let host = runtimeHost
+        Task { @MainActor [weak self, weak host] in
+            guard let self, let host, runtimeHost === host else { return }
+            if await host.w25IsSessionBlockingProviderOperationsSync(tabID: tabID) { return }
+            if let session = await host.w25UnboundLiveSessionSync(tabID: tabID) {
+                _ = await installPersistentSessionBindingUpdatingInferredWorkspace(
+                    sessionID: sessionID,
+                    on: session,
+                    invalidateAsyncWork: true
+                )
+            }
+            await saveRenamedSessionAsync(sessionID, tabID: tabID, name: validatedName, source: "renameSession", host: host)
+        }
     }
 
     /// Every chat rename ends here, after its tab has the new name. While a chat is open anywhere,
@@ -105,9 +121,22 @@ extension AgentModeViewModel {
             entry.name = name
             applyLocalSessionIndexUpsert(entry)
         }
-        let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot
         let host = runtimeHost
-        let shouldRenamePersisted = host.w25SaveRenamedSessionSync(
+        Task { @MainActor [weak self, weak host] in
+            guard let self, let host else { return }
+            await saveRenamedSessionAsync(sessionID, tabID: tabID, name: name, source: source, host: host)
+        }
+    }
+
+    private func saveRenamedSessionAsync(
+        _ sessionID: UUID,
+        tabID: UUID,
+        name: String,
+        source: String,
+        host: AgentSessionRuntimeHost
+    ) async {
+        let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot
+        let shouldRenamePersisted = await host.w25SaveRenamedSessionSync(
             sessionID: sessionID,
             tabID: tabID,
             name: name,
@@ -121,20 +150,18 @@ extension AgentModeViewModel {
             let tab = workspaceManager?.composeTab(for: .init(workspaceID: workspaceID, tabID: tabID))
             return tab == nil || tab?.name == name
         }
-        let isWanted: @MainActor @Sendable () -> Bool = {
-            guard host.w25IsWriterAbsentSync(sessionID: sessionID) else { return false }
-            return isLatestName()
+        let isWanted: @Sendable () async -> Bool = {
+            guard await host.w25IsWriterAbsentSync(sessionID: sessionID) else { return false }
+            return await isLatestName()
         }
-        Task { [self] in
-            try? await dataService.renameAgentSession(id: sessionID, to: name, for: workspace, isWanted: isWanted)
-            // Opened meanwhile: its owner takes the name.
-            guard isLatestName() else { return }
-            await host.w25RenameLiveSessionIfUnique(
-                sessionID: sessionID,
-                expectedWorkspaceID: workspaceID,
-                to: name
-            )
-        }
+        try? await dataService.renameAgentSession(id: sessionID, to: name, for: workspace, isWanted: isWanted)
+        // Opened meanwhile: its owner takes the name.
+        guard isLatestName() else { return }
+        await host.w25RenameLiveSessionIfUnique(
+            sessionID: sessionID,
+            expectedWorkspaceID: workspaceID,
+            to: name
+        )
     }
 
     func cleanupACPStateForDeletedSession(_ session: TabSession) async {
@@ -154,7 +181,6 @@ extension AgentModeViewModel {
             registry: providerConversationCleanupRegistry,
             approvalStore: applyEditsApprovalStore,
             localOnlyWhileCurrent: localOnlyWhileCurrent,
-            cancelPersistedLoad: { [self] in cancelPersistedLoad(for: $0) },
             teardownApplyEditsSync: { [self] in
                 await teardownApplyEditsApprovalSessionSync(for: $0, cleanupScope: true)
             },
@@ -222,7 +248,7 @@ extension AgentModeViewModel {
 
         var failures = Set<UUID>()
         var removedTabs = Set<UUID>()
-        var retireProviders: [@MainActor () async -> Void] = []
+        var retireProviders: [@AgentSessionActor () async -> Void] = []
         let cleanupAction = GlobalSettingsStore.shared.providerConversationCleanupAction()
         for binding in bindings {
             let tabID = binding.tabID
@@ -233,7 +259,6 @@ extension AgentModeViewModel {
                 registry: providerConversationCleanupRegistry,
                 approvalStore: applyEditsApprovalStore,
                 retirementOverride: ownedSubagentRetirementOverride,
-                cancelPersistedLoad: { [self] in cancelPersistedLoad(for: $0) },
                 teardownApplyEditsSync: { [self] in
                     await teardownApplyEditsApprovalSessionSync(for: $0, cleanupScope: true)
                 },
@@ -378,7 +403,6 @@ extension AgentModeViewModel {
                 action: cleanupAction,
                 registry: providerConversationCleanupRegistry,
                 approvalStore: applyEditsApprovalStore,
-                cancelPersistedLoad: { [self] in cancelPersistedLoad(for: $0) },
                 teardownApplyEditsSync: { [self] in
                     await teardownApplyEditsApprovalSessionSync(for: $0, cleanupScope: true)
                 },
@@ -504,7 +528,8 @@ extension AgentModeViewModel {
             _ = await promptManager?.removeComposeTabs(withIDs: [tabID], expandCascade: false, isMutationContextCurrent: { [self] in
                 sidebarLiveSessionSnapshot(for: tabID) == nil && tabDraftText[tabID] == nil
                     && !preparation.hasDraftIntake
-                    && !host.w25HasRecordedUnsentInputSync(tabID: tabID, workspaceID: workspaceID, liveSession: liveSession)
+                    && host.w25_cachedTabSnapshot(for: tabID)?.hasDraftIntake != true
+                    && !AgentUnsentTextStore.shared.hasRecordedInput(for: tabID, in: workspaceID)
                     && workspaceManager?.activeWorkspaceID == workspaceID
                     && workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID) == sessionID
             })
@@ -582,10 +607,10 @@ extension AgentModeViewModel {
     /// This prevents creating multiple consecutive empty sessions.
     func shouldSwallowNewSessionClick(for tabID: UUID?) -> Bool {
         guard let tabID else { return false }
-        return runtimeHost.w25IsSessionUntouchedForNewSessionSwallowSync(
-            tabID: tabID,
-            hasLinkedSession: hasLinkedAgentSession(for: tabID)
-        )
+        if let snapshot = runtimeHost.w25_cachedTabSnapshot(for: tabID) {
+            return snapshot.isUntouchedForNewSessionSwallow && !hasLinkedAgentSession(for: tabID)
+        }
+        return !hasLinkedAgentSession(for: tabID)
     }
 
     func shouldSwallowNewSessionClickAsync(for tabID: UUID?) async -> Bool {
@@ -600,36 +625,37 @@ extension AgentModeViewModel {
 
     func captureFreshSessionCreation(
         tab: ComposeTabState, claim: AgentSessionCreationClaim
-    ) -> FreshSessionCreation? {
+    ) async -> FreshSessionCreation? {
         guard !isAwaitingWorkspaceAdoption, workspaceManager?.activeWorkspaceID == claim.workspaceID,
               tab.activeAgentSessionID == nil || tab.activeAgentSessionID == claim.sessionID,
               sidebarLiveSessionSnapshot(for: tab.id) == nil else { return nil }
         // Build the complete blocked runtime before either the runtime map or tab carrier exposes it.
-        let session = makeSession(for: tab.id)
-        _ = installPersistentSessionBinding(
+        let session = await makeSession(for: tab.id)
+        _ = await installPersistentSessionBinding(
             sessionID: claim.sessionID, on: session, mutationTarget: .runtimeOnly,
             invalidateAsyncWork: false, freshCreation: claim
         )
-        guard let handle = runtimeHost.w25FinalizeCapturedFreshCreationSync(
+        guard let handle = await runtimeHost.w25FinalizeCapturedFreshCreationSync(
             session: session,
             claim: claim,
             tabActiveAgentSessionID: tab.activeAgentSessionID,
             tabName: tab.name
         ) else { return nil }
-        installRuntimeSession(session)
+        await installRuntimeSessionAsync(session)
         markSessionAsFreshlyCreated(session)
         return handle
     }
 
     func freshSessionCreationIsCurrent(_ creation: FreshSessionCreation) -> Bool {
         guard let workspaceManager else { return false }
-        return AgentSessionCarrierPublication.matches(creation, in: runtimeSessionStore, manager: workspaceManager)
+        return AgentSessionCarrierPublication.matches(creation, in: runtimeHost, manager: workspaceManager)
     }
 
-    func requireCurrentCreationPreparation(_ handle: AgentSessionCreationHandle) throws {
-        try runtimeHost.w25RequireCurrentCreationPreparationSync(
+    func requireCurrentCreationPreparation(_ handle: AgentSessionCreationHandle) async throws {
+        let isCurrent = freshSessionCreationIsCurrent(handle)
+        try await runtimeHost.w25RequireCurrentCreationPreparationSync(
             handle,
-            isCurrentCreation: freshSessionCreationIsCurrent(handle)
+            isCurrentCreation: isCurrent
         )
     }
 
@@ -637,41 +663,39 @@ extension AgentModeViewModel {
     /// Local composition may address only its own exact writer; metadata never supplies a fallback.
     func runtimeCommand(
         sessionID: UUID, requirement: AgentSessionRuntimeStore.CommandRequirement = .restored
-    ) throws -> AgentSessionRuntimeStore.Command? {
-        try runtimeHost.w25RuntimeCommandSync(sessionID: sessionID, requirement: requirement)
+    ) async throws -> AgentSessionRuntimeStore.Command? {
+        try await runtimeHost.w25RuntimeCommandSync(sessionID: sessionID, requirement: requirement)
     }
 
-    func runtimeWriter(sessionID: UUID, expectedWorkspaceID: UUID? = nil) throws -> AgentSessionRuntimeStore.Writer? {
-        try AgentSessionRuntimeHost.w25RuntimeWriterSync(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
+    func runtimeWriter(sessionID: UUID, expectedWorkspaceID: UUID? = nil) async throws -> AgentSessionRuntimeStore.Writer? {
+        try await AgentSessionRuntimeHost.w25RuntimeWriterSync(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
     }
 
-    func requireLocalMCPRuntimeWriter(sessionID: UUID, expectedWorkspaceID: UUID?) throws {
-        try runtimeHost.w25RequireLocalMCPRuntimeWriterSync(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
+    func requireLocalMCPRuntimeWriter(sessionID: UUID, expectedWorkspaceID: UUID?) async throws {
+        try await runtimeHost.w25RequireLocalMCPRuntimeWriterSync(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
     }
 
     func requireSessionConfigurationAdmission(
         _ session: TabSession, creationHandle: AgentSessionCreationHandle?
-    ) throws {
-        try runtimeHost.w25RequireSessionConfigurationAdmissionSync(
+    ) async throws {
+        let isCurrent = creationHandle.map { freshSessionCreationIsCurrent($0) } ?? false
+        try await runtimeHost.w25RequireSessionConfigurationAdmission(
             session,
             creationHandle: creationHandle,
-            requireCurrentCreation: { [self] in try requireCurrentCreationPreparation($0) },
-            admitCommand: { [self] sessionID, requirement in
-                try runtimeCommand(sessionID: sessionID, requirement: requirement)
-            }
+            isCurrentCreation: isCurrent
         )
     }
 
     func failSessionCreation(_ handle: AgentSessionCreationHandle?, message: String) {
-        runtimeHost.w25FailSessionCreationSync(
-            handle,
-            message: message,
-            isCurrentCreation: { [self] in freshSessionCreationIsCurrent($0) }
-        )
+        let host = runtimeHost
+        let isCurrent = handle.map { freshSessionCreationIsCurrent($0) } ?? false
+        Task { [weak host] in
+            await host?.w25FailSessionCreation(handle, message: message, isCurrentCreation: isCurrent)
+        }
     }
 
-    func captureSessionCreationRetry(for session: TabSession) -> AgentSessionCreationHandle? {
-        runtimeHost.w25CaptureSessionCreationRetrySync(
+    func captureSessionCreationRetry(for session: TabSession) async -> AgentSessionCreationHandle? {
+        await runtimeHost.w25CaptureSessionCreationRetry(
             for: session,
             isCurrentCreation: { [self] in freshSessionCreationIsCurrent($0) }
         )
@@ -683,13 +707,13 @@ extension AgentModeViewModel {
             guard let workspaceID = workspaceManager?.activeWorkspaceID,
                   let sessionID = target.sessionID,
                   await runtimeHost.w25CheckCommittedTargetAdmission(tabID: target.tabID, sessionID: sessionID),
-                  (try? requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil else { return false }
+                  (try? await requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil else { return false }
             return true
         }
         guard let workspaceID = workspaceManager?.activeWorkspaceID,
-              (try? requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil,
+              (try? await requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil,
               await commitConfiguredSessionCreation(handle: handle),
-              (try? requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil else { return false }
+              (try? await requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil else { return false }
         // Configured durability is the completed-creation boundary. Later caller cancellation
         // must not invoke provisional rollback against the acknowledged new session.
         mcpAcceptSessionTarget(target)
@@ -733,8 +757,7 @@ extension AgentModeViewModel {
     func retrySessionRestoration(tabID: UUID, expectedSession: TabSession? = nil) async -> Bool {
         guard let retry = await runtimeHost.w25BeginSessionRestorationRetry(
             tabID: tabID,
-            expectedSession: expectedSession,
-            cancelPersistedLoad: { [self] in cancelPersistedLoad(for: $0) }
+            expectedSession: expectedSession
         ) else { return false }
         await loadSessionFromDisk(for: retry.session)
         let outcome = await runtimeHost.w25FinishSessionRestorationRetry(
@@ -784,9 +807,9 @@ extension AgentModeViewModel {
         guard case let .created(tab) = await promptManager.createBlankComposeTab(
             onAgentDraftCreated: { [self] tab in
                 guard runtimeHost === host, sidebarLiveSessionSnapshot(for: tab.id) == nil else { return false }
-                let draft = makeSession(for: tab.id)
-                host.w25InitializeUnboundForegroundDraftSync(draft)
-                installRuntimeSession(draft)
+                let draft = await makeSession(for: tab.id)
+                await host.w25InitializeUnboundForegroundDraftSync(draft)
+                await installRuntimeSessionAsync(draft)
                 return true
             }
         ), currentTabID == tab.id else { return }
@@ -801,10 +824,10 @@ extension AgentModeViewModel {
         guard case let .created(createdTab) = await promptManager.createBlankComposeTab(
             createAgentSession: true, schedulesWorkspaceSave: !requiresCarrier,
             onAgentSessionCreated: { [self] tab, claim in
-                guard runtimeHost === host, let handle = captureFreshSessionCreation(tab: tab, claim: claim) else { return false }
+                guard runtimeHost === host, let handle = await captureFreshSessionCreation(tab: tab, claim: claim) else { return false }
                 if let composerClaim {
-                    guard host.w25AliasComposerSubmissionSync(composerClaim: composerClaim, handle: handle) else {
-                        if runtimeHost === host, host.w25SessionMatchesSync(tabID: tab.id, session: handle.session) {
+                    guard await host.w25AliasComposerSubmissionSync(composerClaim: composerClaim, handle: handle) else {
+                        if runtimeHost === host, await host.w25SessionMatchesSync(tabID: tab.id, session: handle.session) {
                             removeRuntimeSession(tabID: tab.id)
                         }
                         return false

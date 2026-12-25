@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import RepoPromptShared
 import SwiftUI
 
@@ -16,9 +17,44 @@ import SwiftUI
 final class AgentWorkflowStore: ObservableObject {
     static let shared = AgentWorkflowStore()
 
+    private nonisolated static let sharedAllWorkflowsLock = OSAllocatedUnfairLock<[AgentWorkflowDefinition]?>(initialState: nil)
+
+    nonisolated static func sharedAllWorkflowsSnapshot() -> [AgentWorkflowDefinition] {
+        if let cached = sharedAllWorkflowsLock.withLock({ $0 }) {
+            return cached
+        }
+        let hidden: Set<String> = if let saved = UserDefaults.standard.stringArray(forKey: Self.hiddenBuiltInKey) {
+            Set(saved)
+        } else {
+            Self.defaultHiddenBuiltInIDs
+        }
+        return AgentWorkflow.builtInSections(hiddenBuiltInIDs: hidden).visibleBuiltIns
+    }
+
+    nonisolated static func resolveSharedWorkflowReference(_ reference: String) -> AgentWorkflowDefinition? {
+        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let workflows = sharedAllWorkflowsSnapshot()
+        if let direct = workflows.first(where: { $0.id == trimmed }) {
+            return direct
+        }
+        return workflows.first(where: {
+            $0.displayName.caseInsensitiveCompare(trimmed) == .orderedSame
+        })
+    }
+
+    private func publishAllWorkflowsSnapshot() {
+        let snapshot = allWorkflows
+        Self.sharedAllWorkflowsLock.withLock { $0 = snapshot }
+    }
+
     // MARK: Published state
 
-    @Published private(set) var customWorkflows: [AgentWorkflowDefinition] = []
+    @Published private(set) var customWorkflows: [AgentWorkflowDefinition] = [] {
+        didSet {
+            publishAllWorkflowsSnapshot()
+        }
+    }
 
     /// Maps custom workflow UUID to its file URL on disk.
     private var fileURLsByID: [UUID: URL] = [:]
@@ -27,13 +63,14 @@ final class AgentWorkflowStore: ObservableObject {
     @Published var hiddenBuiltInIDs: Set<String> {
         didSet {
             UserDefaults.standard.set(Array(hiddenBuiltInIDs), forKey: Self.hiddenBuiltInKey)
+            publishAllWorkflowsSnapshot()
         }
     }
 
     @Published private(set) var featuredWorkflowIDs: [String]
 
-    private static let hiddenBuiltInKey = "AgentWorkflowStore.hiddenBuiltInIDs"
-    static let defaultHiddenBuiltInIDs: Set<String> = [AgentWorkflow.build.rawValue]
+    private nonisolated static let hiddenBuiltInKey = "AgentWorkflowStore.hiddenBuiltInIDs"
+    nonisolated static let defaultHiddenBuiltInIDs: Set<String> = [AgentWorkflow.build.rawValue]
     private static let featuredWorkflowIDsKey = "AgentWorkflowStore.featuredWorkflowIDs"
     private static let featuredDefaultsVersionKey = "AgentWorkflowStore.featuredDefaultsVersion"
     static let maxFeaturedWorkflowCount = 4
@@ -153,6 +190,7 @@ final class AgentWorkflowStore: ObservableObject {
         }
         featuredWorkflowIDs = UserDefaults.standard.stringArray(forKey: Self.featuredWorkflowIDsKey)
             ?? Self.defaultFeaturedWorkflowIDs
+        publishAllWorkflowsSnapshot()
 
         let persistedVersion = UserDefaults.standard.integer(forKey: Self.featuredDefaultsVersionKey)
         if persistedVersion < Self.featuredDefaultsVersion {

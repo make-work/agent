@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -87,9 +88,9 @@ extension AgentSessionLinkExecutionRuntime {
             steering.peerOrigin = session.peerOrigin(ofRow: userItem.id)
             let command = originatingCommand ?? instructionCommand(for: session)
             #if DEBUG
-                let steeringAdmitted: @MainActor () -> Bool = { command?.isCurrent ?? (owner.executableHost?.workspaceActivation == nil) }
+                let steeringAdmitted: @AgentSessionActor () -> Bool = { command?.isCurrent ?? (owner.executableHost?.workspaceActivation == nil) }
             #else
-                let steeringAdmitted: @MainActor () -> Bool = { command?.isCurrent == true }
+                let steeringAdmitted: @AgentSessionActor () -> Bool = { command?.isCurrent == true }
             #endif
             return enqueueACPSteering(
                 steering, session: session, owner: owner, service: service, localComposerCandidate: localComposerCandidate,
@@ -234,7 +235,7 @@ extension AgentSessionLinkExecutionRuntime {
     func enqueueACPSteering(
         _ instruction: TabSession.ACPSteeringInstruction, session: TabSession, owner: AgentSessionRuntimeStore.Scope,
         service: AgentModeRunService, localComposerCandidate: UUID? = nil,
-        admitted: @escaping @MainActor () -> Bool
+        admitted: @escaping @AgentSessionActor () -> Bool
     ) -> Bool {
         guard scope === owner, owner.execution === service,
               let membership = owner.membership(of: session), admitted() else { return false }
@@ -320,7 +321,7 @@ extension AgentSessionLinkExecutionRuntime {
             }
             defer { session.codexDispatchSerialGate.finish(ticket) }
             var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
-            @MainActor func isCurrent() -> Bool {
+            @AgentSessionActor func isCurrent() -> Bool {
                 command.isCurrent && environment.resourcesAreCurrent() && (turn.turnBudgetReleaseIsCurrent?() ?? true)
                     && (capturedWorkspace?.isCurrent() ?? true)
                     && stopFence.permitsStart(of: session)
@@ -405,7 +406,7 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
-    static func agentSessionLinkManagedSteerOutcome(for state: CodexSteerAckTracker.TerminalState) -> AgentSessionLinkManagedSteerOutcome {
+    nonisolated static func agentSessionLinkManagedSteerOutcome(for state: CodexSteerAckTracker.TerminalState) -> AgentSessionLinkManagedSteerOutcome {
         switch state {
         case .steerAccepted, .controlAccepted: .delivered(.steered)
         case .startAccepted: .delivered(.runStarted)
@@ -435,11 +436,11 @@ extension AgentSessionLinkExecutionRuntime {
         session: TabSession, text: String, row: AgentChatItem, providerTaggedFiles: [AgentTaggedFileAttachment],
         rollback: AgentTurnUserAnchorRollbackState, draftText: String, workflow: AgentWorkflowDefinition?, workflowGeneration: UInt64?,
         localComposerCandidate: UUID?, skipsSlashExpansion: Bool, sink: AgentSessionLinkManagedSteerSink? = nil,
-        rejectedPresentation: (@MainActor (String) -> Void)? = nil
+        rejectedPresentation: (@AgentSessionActor (String) -> Void)? = nil
     ) {
         guard let owner = scope, let membership = owner.membership(of: session) else { return }
         let command = instructionCommand(for: session)
-        let reject: @MainActor (String) -> Void = { message in
+        let reject: @AgentSessionActor (String) -> Void = { message in
             guard membership.isCurrent, command?.writer.ownsPersistentClaim ?? true else {
                 sink?.resolve(.unconfirmed(message: message))
                 return
@@ -492,7 +493,7 @@ extension AgentSessionLinkExecutionRuntime {
         taggedFiles: [AgentTaggedFileAttachment] = [], skipsSlashExpansion: Bool = false,
         localComposerCandidate: UUID? = nil, environment: ManagedInputEnvironment?, stop: AgentRunStartStopFence? = nil,
         releaseIsCurrent: (@Sendable () -> Bool)? = nil,
-        rejectInput: @escaping @MainActor (String) -> Void, acceptInput: @escaping MainRead<Void>
+        rejectInput: @escaping @AgentSessionActor (String) -> Void, acceptInput: @escaping MainRead<Void>
     ) {
         let owner = command.writer.scope
         let session = command.writer.session
@@ -509,7 +510,7 @@ extension AgentSessionLinkExecutionRuntime {
             }
             defer { session.codexDispatchSerialGate.finish(ticket) }
             var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
-            @MainActor func isCurrent() -> Bool {
+            @AgentSessionActor func isCurrent() -> Bool {
                 guard let waitID else { return false }
                 return command.isCurrent && (stop?.permitsStart(of: session) ?? true) && (releaseIsCurrent?() ?? true)
                     && (environment?.resourcesAreCurrent() ?? true) && (capturedWorkspace?.isCurrent() ?? true)
@@ -522,7 +523,7 @@ extension AgentSessionLinkExecutionRuntime {
                     && session.codexController.map(ObjectIdentifier.init) == controllerID
             }
             var ownsDispatchClaim = false
-            @MainActor func reject(_ message: String = "The waiting request changed before the provider received this reply.") {
+            @AgentSessionActor func reject(_ message: String = "The waiting request changed before the provider received this reply.") {
                 if ownsDispatchClaim { agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID) }
                 rejectInput(message)
             }
@@ -608,7 +609,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard session.runState == .running, !session.isMCPInstructionDispatchInProgress, let owner = scope else { return }
         let runID = session.runID
         let attemptID = session.activeRunAttemptID
-        let currentOrigin: @MainActor () -> UUID? = { [weak session, weak owner] in
+        let currentOrigin: @AgentSessionActor () -> UUID? = { [weak session, weak owner] in
             guard let session, owner?.sessions[session.tabID] === session,
                   session.runState.isActive, session.runID == runID, session.activeRunAttemptID == attemptID else { return nil }
             return runID

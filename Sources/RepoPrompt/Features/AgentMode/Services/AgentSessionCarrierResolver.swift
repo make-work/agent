@@ -1,10 +1,11 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// One synchronous view of presented identities and every physical claim touching them. This is
 /// request-local evidence, never a cache or authority retained across an await or mutation.
-@MainActor
+@AgentSessionActor
 enum AgentSessionCarrierResolver {
     /// Evidence for projecting an already acknowledged workspace group-order edit. Only the exact
     /// before/after rank may differ; every other carrier and placement conflict remains visible.
@@ -33,7 +34,7 @@ enum AgentSessionCarrierResolver {
         let entry: AgentSessionIndexEntry
     }
 
-    @MainActor
+    @AgentSessionActor
     struct RuntimeOwner {
         let location: Observation
         let writer: AgentSessionRuntimeStore.Writer
@@ -82,14 +83,14 @@ enum AgentSessionCarrierResolver {
 
         /// Agreement across windows is useful evidence for reads. It never confers
         /// write access. Only the current runtime binding can identify a presenter.
-        @MainActor
+        @AgentSessionActor
         func agrees(sessionID: UUID, workspaceID: UUID) -> Bool {
             !ambiguousSessionIDs.contains(sessionID) && runtimeWriterRejections[sessionID] == nil
                 && affectedWorkspaceIDs(for: sessionID).allSatisfy { $0 == workspaceID }
                 && isCurrent()
         }
 
-        @MainActor
+        @AgentSessionActor
         func agreesAsync(sessionID: UUID, workspaceID: UUID) async -> Bool {
             guard !ambiguousSessionIDs.contains(sessionID),
                   runtimeWriterRejections[sessionID] == nil,
@@ -98,25 +99,19 @@ enum AgentSessionCarrierResolver {
             return await isCurrentAsync()
         }
 
-        @MainActor
+        @AgentSessionActor
         func presenter(sessionID: UUID, workspaceID: UUID, tabID: UUID? = nil) -> RuntimeOwner? {
             guard agrees(sessionID: sessionID, workspaceID: workspaceID),
                   let owner = uniqueRuntimeOwners[sessionID], owner.writer.isCurrent,
                   owner.location.workspaceID == workspaceID,
                   tabID == nil || owner.location.tab.id == tabID
             else { return nil }
-            let windowCurrent: Bool = if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    !owner.location.window.isClosing
-                        && owner.location.window.workspaceManager.activeWorkspaceID == workspaceID
-                }
-            } else {
-                false
-            }
+            let windowCurrent = !owner.location.window.isClosingSnapshot
+                && owner.location.window.workspaceManager.w25_carrierSnapshot().activeWorkspaceID == workspaceID
             return windowCurrent ? owner : nil
         }
 
-        @MainActor
+        @AgentSessionActor
         func presenterAsync(sessionID: UUID, workspaceID: UUID, tabID: UUID? = nil) async -> RuntimeOwner? {
             guard await agreesAsync(sessionID: sessionID, workspaceID: workspaceID),
                   let owner = uniqueRuntimeOwners[sessionID], owner.writer.isCurrent,
@@ -147,32 +142,40 @@ enum AgentSessionCarrierResolver {
                 .union(claimedWorkspaceIDs[sessionID] ?? [])
         }
 
-        @MainActor
+        @AgentSessionActor
         func isCurrent() -> Bool {
-            guard Thread.isMainThread else { return false }
-            return Self.fencesAreCurrentAssumingMain(fences)
-        }
-
-        @MainActor
-        func isCurrentAsync() async -> Bool {
-            let capturedFences = fences
-            return await MainActor.run {
-                Self.fencesAreCurrentAssumingMain(capturedFences)
+            fences.allSatisfy { fence in
+                let vm = fence.window.agentModeViewModel
+                let indexSnapshot = vm.sessionIndexStore.w25_snapshot()
+                let presentationSnapshot = vm.w25_presentationWindowState.withLock { $0 }
+                return !fence.window.isClosingSnapshot
+                    && fence.window.workspaceManager.w25_carrierSnapshot().activeWorkspaceID == fence.workspaceID
+                    && indexSnapshot.owner == fence.owner
+                    && indexSnapshot.latestOwner == fence.latestOwner
+                    && presentationSnapshot.isAwaitingWorkspaceAdoption == fence.isAwaitingWorkspaceAdoption
+                    && indexSnapshot.ownerValidatedSessionListCacheReady == fence.sessionListCacheReady
             }
         }
 
-        private nonisolated static func fencesAreCurrentAssumingMain(_ fences: [WindowFence]) -> Bool {
-            MainActor.assumeIsolated {
-                fences.allSatisfy { fence in
-                    let viewModel = fence.window.agentModeViewModel
-                    let store = viewModel.sessionIndexStore
-                    return !fence.window.isClosing
-                        && fence.window.workspaceManager.activeWorkspaceID == fence.workspaceID
-                        && store.sessionIndexOwner == fence.owner
-                        && store.latestSessionIndexOwner == fence.latestOwner
-                        && viewModel.isAwaitingWorkspaceAdoption == fence.isAwaitingWorkspaceAdoption
-                        && store.ownerValidatedSessionListCacheReady == fence.sessionListCacheReady
-                }
+        @AgentSessionActor
+        func isCurrentAsync() async -> Bool {
+            let capturedFences = fences
+            return await MainActor.run {
+                Self.fencesAreCurrentOnMain(capturedFences)
+            }
+        }
+
+        @MainActor
+        private static func fencesAreCurrentOnMain(_ fences: [WindowFence]) -> Bool {
+            fences.allSatisfy { fence in
+                let viewModel = fence.window.agentModeViewModel
+                let store = viewModel.sessionIndexStore
+                return !fence.window.isClosing
+                    && fence.window.workspaceManager.activeWorkspaceID == fence.workspaceID
+                    && store.sessionIndexOwner == fence.owner
+                    && store.latestSessionIndexOwner == fence.latestOwner
+                    && viewModel.isAwaitingWorkspaceAdoption == fence.isAwaitingWorkspaceAdoption
+                    && store.ownerValidatedSessionListCacheReady == fence.sessionListCacheReady
             }
         }
     }
@@ -267,165 +270,301 @@ enum AgentSessionCarrierResolver {
         let statesByWindow: [ObjectIdentifier: [UUID: AgentModeViewModel.AuthoritativeLiveSessionState]]
     }
 
-    private nonisolated static func capturePhase1AssumingMain(
+    @MainActor
+    private static func capturePhase1OnMain(
         windows: [WindowState],
         discoverIDs: Bool
     ) -> [MainPhase1Window] {
-        MainActor.assumeIsolated {
-            var seenWindows: Set<ObjectIdentifier> = []
-            let openWindows = windows.filter { !$0.isClosing && seenWindows.insert(ObjectIdentifier($0)).inserted }
-            return openWindows.map { window in
-                let manager = window.workspaceManager
-                let workspace = manager.activeWorkspace
-                let vm = window.agentModeViewModel
-                let store = vm.sessionIndexStore
-                let owner = store.sessionIndexOwner
-                let isAwaitingWorkspaceAdoption = vm.isAwaitingWorkspaceAdoption
-                let sessionListCacheReady = store.ownerValidatedSessionListCacheReady
-                let validOwner = !isAwaitingWorkspaceAdoption
-                    && (owner.map { $0.workspaceID == workspace?.id && store.isOwnerCurrent($0) } ?? false)
-                let ownerEntries = validOwner ? store.ownerValidatedSessionIndex : [:]
-                var discovered: Set<UUID> = []
-                if discoverIDs {
-                    discovered.formUnion(vm.ownerValidatedSessionIndex.keys)
-                    if let workspace {
-                        for tab in workspace.composeTabs {
-                            if let id = tab.activeAgentSessionID { discovered.insert(id) }
-                        }
-                        for stash in workspace.stashedTabs {
-                            if let id = stash.tab.activeAgentSessionID { discovered.insert(id) }
-                        }
+        var seenWindows: Set<ObjectIdentifier> = []
+        let openWindows = windows.filter { !$0.isClosing && seenWindows.insert(ObjectIdentifier($0)).inserted }
+        return openWindows.map { window in
+            let manager = window.workspaceManager
+            let workspace = manager.activeWorkspace
+            let vm = window.agentModeViewModel
+            let store = vm.sessionIndexStore
+            let owner = store.sessionIndexOwner
+            let isAwaitingWorkspaceAdoption = vm.isAwaitingWorkspaceAdoption
+            let sessionListCacheReady = store.ownerValidatedSessionListCacheReady
+            let validOwner = !isAwaitingWorkspaceAdoption
+                && (owner.map { $0.workspaceID == workspace?.id && store.isOwnerCurrent($0) } ?? false)
+            let ownerEntries = validOwner ? store.ownerValidatedSessionIndex : [:]
+            var discovered: Set<UUID> = []
+            if discoverIDs {
+                discovered.formUnion(vm.ownerValidatedSessionIndex.keys)
+                if let workspace {
+                    for tab in workspace.composeTabs {
+                        if let id = tab.activeAgentSessionID { discovered.insert(id) }
+                    }
+                    for stash in workspace.stashedTabs {
+                        if let id = stash.tab.activeAgentSessionID { discovered.insert(id) }
                     }
                 }
-                return MainPhase1Window(
-                    window: window,
-                    windowID: window.windowID,
-                    workspace: workspace,
-                    owner: owner,
-                    latestOwner: store.latestSessionIndexOwner,
-                    isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption,
-                    sessionListCacheReady: sessionListCacheReady,
-                    validOwner: validOwner,
-                    ownerEntries: ownerEntries,
-                    runtimeScope: vm.runtimeSessionStore,
-                    discoveredIDs: discovered
-                )
             }
+            return MainPhase1Window(
+                window: window,
+                windowID: window.windowID,
+                workspace: workspace,
+                owner: owner,
+                latestOwner: store.latestSessionIndexOwner,
+                isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption,
+                sessionListCacheReady: sessionListCacheReady,
+                validOwner: validOwner,
+                ownerEntries: ownerEntries,
+                runtimeScope: vm.runtimeSessionStore,
+                discoveredIDs: discovered
+            )
         }
     }
 
-    private nonisolated static func capturePhase3AssumingMain(
+    @MainActor
+    private static func capturePhase3OnMain(
         windows: [WindowState],
         validOwnerByWindow: [ObjectIdentifier: Bool],
         activeWorkspaceIDByWindow: [ObjectIdentifier: UUID?],
         ids: Set<UUID>,
         initialTabIDs: Set<UUID>
     ) -> MainPhase3Result {
-        MainActor.assumeIsolated {
-            var allTabIDs = initialTabIDs
-            var directByWindow: [ObjectIdentifier: [WorkspaceManagerViewModel.SessionCarrier]] = [:]
-            for window in windows {
-                let direct = window.workspaceManager.sessionCarriers(sessionIDs: ids)
-                allTabIDs.formUnion(direct.map(\.tab.id))
-                directByWindow[ObjectIdentifier(window)] = direct
-            }
-            var carriersByWindow: [ObjectIdentifier: [MainPhase3Carrier]] = [:]
-            for window in windows {
-                let key = ObjectIdentifier(window)
-                let vm = window.agentModeViewModel
-                let store = vm.sessionIndexStore
-                let hasCurrentOwner = validOwnerByWindow[key] ?? false
-                let activeWorkspaceID = activeWorkspaceIDByWindow[key] ?? nil
-                let direct = directByWindow[key] ?? []
-                let additional = window.workspaceManager.sessionCarriers(
-                    sessionIDs: [], tabIDs: allTabIDs, excludingSessionIDs: ids
-                )
-                carriersByWindow[key] = (direct + additional).map { carrier in
-                    let tab = carrier.tab
-                    let isActiveWorkspace = carrier.workspaceID == activeWorkspaceID
-                    let preferredActiveID: UUID? = if isActiveWorkspace, carrier.stashedTabID == nil, hasCurrentOwner {
-                        vm.preferredActiveSidebarEntry(for: tab.id, tabName: tab.name, workspaceID: carrier.workspaceID)?.id
-                    } else {
-                        nil
-                    }
-                    let preferredStashedID: UUID? = if isActiveWorkspace, carrier.stashedTabID != nil, hasCurrentOwner {
-                        AgentModeSidebarSessionBuilder.preferredSidebarEntry(
-                            for: tab.id, tabName: tab.name, entries: store.ownerValidatedEntries(forTabID: tab.id)
-                        )?.id
-                    } else {
-                        nil
-                    }
-                    return MainPhase3Carrier(
-                        carrier: carrier,
-                        workspaceName: window.workspaceManager.workspace(withID: carrier.workspaceID)?.name,
-                        preferredActiveID: preferredActiveID,
-                        preferredStashedID: preferredStashedID
-                    )
-                }
-            }
-            return MainPhase3Result(allTabIDs: allTabIDs, carriersByWindow: carriersByWindow)
+        var allTabIDs = initialTabIDs
+        var directByWindow: [ObjectIdentifier: [WorkspaceManagerViewModel.SessionCarrier]] = [:]
+        for window in windows {
+            let direct = window.workspaceManager.sessionCarriers(sessionIDs: ids)
+            allTabIDs.formUnion(direct.map(\.tab.id))
+            directByWindow[ObjectIdentifier(window)] = direct
         }
+        var carriersByWindow: [ObjectIdentifier: [MainPhase3Carrier]] = [:]
+        for window in windows {
+            let key = ObjectIdentifier(window)
+            let vm = window.agentModeViewModel
+            let store = vm.sessionIndexStore
+            let hasCurrentOwner = validOwnerByWindow[key] ?? false
+            let activeWorkspaceID = activeWorkspaceIDByWindow[key] ?? nil
+            let direct = directByWindow[key] ?? []
+            let additional = window.workspaceManager.sessionCarriers(
+                sessionIDs: [], tabIDs: allTabIDs, excludingSessionIDs: ids
+            )
+            carriersByWindow[key] = (direct + additional).map { carrier in
+                let tab = carrier.tab
+                let isActiveWorkspace = carrier.workspaceID == activeWorkspaceID
+                let preferredActiveID: UUID? = if isActiveWorkspace, carrier.stashedTabID == nil, hasCurrentOwner {
+                    vm.preferredActiveSidebarEntry(for: tab.id, tabName: tab.name, workspaceID: carrier.workspaceID)?.id
+                } else {
+                    nil
+                }
+                let preferredStashedID: UUID? = if isActiveWorkspace, carrier.stashedTabID != nil, hasCurrentOwner {
+                    AgentModeSidebarSessionBuilder.preferredSidebarEntry(
+                        for: tab.id, tabName: tab.name, entries: store.ownerValidatedEntries(forTabID: tab.id)
+                    )?.id
+                } else {
+                    nil
+                }
+                return MainPhase3Carrier(
+                    carrier: carrier,
+                    workspaceName: window.workspaceManager.workspace(withID: carrier.workspaceID)?.name,
+                    preferredActiveID: preferredActiveID,
+                    preferredStashedID: preferredStashedID
+                )
+            }
+        }
+        return MainPhase3Result(allTabIDs: allTabIDs, carriersByWindow: carriersByWindow)
     }
 
-    private nonisolated static func captureCensusAssumingMain(
+    @MainActor
+    private static func captureCensusOnMain(
         windows: [WindowState],
         ownerIDs: Set<UUID>
     ) -> MainCensusResult {
-        MainActor.assumeIsolated {
-            let pairs = windows.map { window in
-                (ObjectIdentifier(window), window.agentModeViewModel.authoritativeLiveSessionCensus(for: ownerIDs).states)
-            }
-            return MainCensusResult(statesByWindow: Dictionary(pairs, uniquingKeysWith: { first, _ in first }))
+        let pairs = windows.map { window in
+            (ObjectIdentifier(window), window.agentModeViewModel.authoritativeLiveSessionCensus(for: ownerIDs).states)
         }
+        return MainCensusResult(statesByWindow: Dictionary(pairs, uniquingKeysWith: { first, _ in first }))
+    }
+
+    private static func capturePhase1FromSnapshots(
+        windows: [WindowState],
+        discoverIDs: Bool
+    ) -> [MainPhase1Window] {
+        var seenWindows: Set<ObjectIdentifier> = []
+        let openWindows = windows.filter { !$0.isClosingSnapshot && seenWindows.insert(ObjectIdentifier($0)).inserted }
+        return openWindows.map { window in
+            let workspaceSnapshot = window.workspaceManager.w25_carrierSnapshot()
+            let workspace = workspaceSnapshot.activeWorkspace
+            let vm = window.agentModeViewModel
+            let indexSnapshot = vm.sessionIndexStore.w25_snapshot()
+            let presentationSnapshot = vm.w25_presentationWindowState.withLock { $0 }
+            let owner = indexSnapshot.owner
+            let isAwaitingWorkspaceAdoption = presentationSnapshot.isAwaitingWorkspaceAdoption
+            let sessionListCacheReady = indexSnapshot.ownerValidatedSessionListCacheReady
+            let validOwner = !isAwaitingWorkspaceAdoption
+                && (owner.map { $0.workspaceID == workspace?.id && indexSnapshot.isOwnerCurrent } ?? false)
+            let ownerEntries = validOwner ? indexSnapshot.ownerValidatedSessionIndex : [:]
+            var discovered: Set<UUID> = []
+            if discoverIDs {
+                discovered.formUnion(indexSnapshot.ownerValidatedSessionIndex.keys)
+                if let workspace {
+                    for tab in workspace.composeTabs {
+                        if let id = tab.activeAgentSessionID { discovered.insert(id) }
+                    }
+                    for stash in workspace.stashedTabs {
+                        if let id = stash.tab.activeAgentSessionID { discovered.insert(id) }
+                    }
+                }
+            }
+            return MainPhase1Window(
+                window: window,
+                windowID: window.windowID,
+                workspace: workspace,
+                owner: owner,
+                latestOwner: indexSnapshot.latestOwner,
+                isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption,
+                sessionListCacheReady: sessionListCacheReady,
+                validOwner: validOwner,
+                ownerEntries: ownerEntries,
+                runtimeScope: vm.w25_currentRuntimeScope,
+                discoveredIDs: discovered
+            )
+        }
+    }
+
+    private static func capturePhase3FromSnapshots(
+        windows: [WindowState],
+        validOwnerByWindow: [ObjectIdentifier: Bool],
+        activeWorkspaceIDByWindow: [ObjectIdentifier: UUID?],
+        ids: Set<UUID>,
+        initialTabIDs: Set<UUID>
+    ) -> MainPhase3Result {
+        var allTabIDs = initialTabIDs
+        var directByWindow: [ObjectIdentifier: [WorkspaceManagerViewModel.SessionCarrier]] = [:]
+        var snapshotsByWindow: [ObjectIdentifier: WorkspaceManagerViewModel.W25CarrierWorkspaceSnapshot] = [:]
+        for window in windows {
+            let key = ObjectIdentifier(window)
+            let workspaceSnapshot = window.workspaceManager.w25_carrierSnapshot()
+            snapshotsByWindow[key] = workspaceSnapshot
+            let direct = workspaceSnapshot.sessionCarriers(sessionIDs: ids)
+            allTabIDs.formUnion(direct.map(\.tab.id))
+            directByWindow[key] = direct
+        }
+        var carriersByWindow: [ObjectIdentifier: [MainPhase3Carrier]] = [:]
+        for window in windows {
+            let key = ObjectIdentifier(window)
+            guard let workspaceSnapshot = snapshotsByWindow[key] else { continue }
+            let indexEntries = window.agentModeViewModel.sessionIndexStore.w25_snapshot().ownerValidatedSessionIndex
+            let hasCurrentOwner = validOwnerByWindow[key] ?? false
+            let activeWorkspaceID = activeWorkspaceIDByWindow[key] ?? nil
+            let direct = directByWindow[key] ?? []
+            let additional = workspaceSnapshot.sessionCarriers(
+                sessionIDs: [], tabIDs: allTabIDs, excludingSessionIDs: ids
+            )
+            carriersByWindow[key] = (direct + additional).map { carrier in
+                let tab = carrier.tab
+                let isActiveWorkspace = carrier.workspaceID == activeWorkspaceID
+                let preferredActiveID: UUID? = if isActiveWorkspace, carrier.stashedTabID == nil, hasCurrentOwner {
+                    AgentModeSidebarSessionBuilder.preferredSidebarEntry(
+                        for: tab.id, tabName: tab.name, sessionIndex: indexEntries
+                    )?.id
+                } else {
+                    nil
+                }
+                let preferredStashedID: UUID? = if isActiveWorkspace, carrier.stashedTabID != nil, hasCurrentOwner {
+                    AgentModeSidebarSessionBuilder.preferredSidebarEntry(
+                        for: tab.id, tabName: tab.name, sessionIndex: indexEntries
+                    )?.id
+                } else {
+                    nil
+                }
+                return MainPhase3Carrier(
+                    carrier: carrier,
+                    workspaceName: workspaceSnapshot.workspace(withID: carrier.workspaceID)?.name,
+                    preferredActiveID: preferredActiveID,
+                    preferredStashedID: preferredStashedID
+                )
+            }
+        }
+        return MainPhase3Result(allTabIDs: allTabIDs, carriersByWindow: carriersByWindow)
+    }
+
+    static func authoritativeLiveSessionStatesOffMain(
+        for sessionIDs: Set<UUID>,
+        in window: WindowState
+    ) -> [UUID: AgentModeViewModel.AuthoritativeLiveSessionState] {
+        guard !sessionIDs.isEmpty else { return [:] }
+        let scope = window.agentModeViewModel.w25_currentRuntimeScope
+        let workspaceSnapshot = window.workspaceManager.w25_carrierSnapshot()
+        var liveTabIDsBySessionID: [UUID: Set<UUID>] = [:]
+        for (tabID, session) in scope.sessions {
+            if let id = session.activeAgentSessionID, sessionIDs.contains(id) {
+                liveTabIDsBySessionID[id, default: []].insert(tabID)
+            }
+        }
+        let direct = workspaceSnapshot.sessionCarriers(sessionIDs: sessionIDs)
+        let tabIDs = Set(direct.map(\.tab.id)).union(liveTabIDsBySessionID.values.flatMap { $0 })
+        var carrierTabIDsBySessionID: [UUID: Set<UUID>] = [:]
+        for carrier in workspaceSnapshot.sessionCarriers(sessionIDs: [], tabIDs: tabIDs) {
+            if let id = carrier.tab.activeAgentSessionID {
+                carrierTabIDsBySessionID[id, default: []].insert(carrier.tab.id)
+            }
+        }
+        var states: [UUID: AgentModeViewModel.AuthoritativeLiveSessionState] = [:]
+        for id in sessionIDs {
+            let liveTabs = liveTabIDsBySessionID[id] ?? []
+            let carrierTabs = carrierTabIDsBySessionID[id] ?? []
+            let allTabs = liveTabs.union(carrierTabs)
+            if allTabs.count > 1 {
+                states[id] = .ambiguous
+            } else if let tabID = liveTabs.first, let session = scope.sessions[tabID] {
+                states[id] = session.runState.isActive ? .running : .idle
+            } else {
+                states[id] = .notFound
+            }
+        }
+        return states
     }
 
     /// Pure `@MainActor` carrier check used inside synchronous `@MainActor` stash validation hooks
     /// where hopping to `@AgentSessionActor` is not permitted.
-    nonisolated static func hasUniqueWritableMainActorCarrier(
+    @MainActor
+    static func hasUniqueWritableMainActorCarrier(
         windows: [WindowState],
         sessionID: UUID,
         expectedWindow: WindowState,
         workspaceID: UUID,
         tabID: UUID
     ) -> Bool {
-        MainActor.assumeIsolated {
-            var seenWindows: Set<ObjectIdentifier> = []
-            let openWindows = windows.filter { !$0.isClosing && seenWindows.insert(ObjectIdentifier($0)).inserted }
-            guard openWindows.contains(where: { $0 === expectedWindow }),
-                  expectedWindow.workspaceManager.activeWorkspaceID == workspaceID
-            else { return false }
-            let activeWorkspaceIDs = Set(openWindows.compactMap { $0.workspaceManager.activeWorkspace?.id })
-            var matchedExpected = false
-            for window in openWindows {
-                let manager = window.workspaceManager
-                let activeWorkspaceID = manager.activeWorkspace?.id
-                let carriers = manager.sessionCarriers(sessionIDs: [sessionID], tabIDs: [tabID])
-                for carrier in carriers {
-                    let isActiveWorkspace = carrier.workspaceID == activeWorkspaceID
-                    if !isActiveWorkspace, activeWorkspaceIDs.contains(carrier.workspaceID) { continue }
-                    let persistedID = carrier.tab.activeAgentSessionID
-                    if carrier.tab.id == tabID, let persistedID, persistedID != sessionID {
-                        return false
-                    }
-                    if persistedID == sessionID {
-                        guard window === expectedWindow,
-                              carrier.workspaceID == workspaceID,
-                              carrier.tab.id == tabID,
-                              carrier.stashedTabID == nil
-                        else { return false }
-                        if matchedExpected { return false }
-                        matchedExpected = true
-                    }
+        var seenWindows: Set<ObjectIdentifier> = []
+        let openWindows = windows.filter { !$0.isClosing && seenWindows.insert(ObjectIdentifier($0)).inserted }
+        guard openWindows.contains(where: { $0 === expectedWindow }),
+              expectedWindow.workspaceManager.activeWorkspaceID == workspaceID
+        else { return false }
+        let activeWorkspaceIDs = Set(openWindows.compactMap { $0.workspaceManager.activeWorkspace?.id })
+        var matchedExpected = false
+        for window in openWindows {
+            let manager = window.workspaceManager
+            let activeWorkspaceID = manager.activeWorkspace?.id
+            let carriers = manager.sessionCarriers(sessionIDs: [sessionID], tabIDs: [tabID])
+            for carrier in carriers {
+                let isActiveWorkspace = carrier.workspaceID == activeWorkspaceID
+                if !isActiveWorkspace, activeWorkspaceIDs.contains(carrier.workspaceID) { continue }
+                let persistedID = carrier.tab.activeAgentSessionID
+                if carrier.tab.id == tabID, let persistedID, persistedID != sessionID {
+                    return false
+                }
+                if persistedID == sessionID {
+                    guard window === expectedWindow,
+                          carrier.workspaceID == workspaceID,
+                          carrier.tab.id == tabID,
+                          carrier.stashedTabID == nil
+                    else { return false }
+                    if matchedExpected { return false }
+                    matchedExpected = true
                 }
             }
-            if matchedExpected { return true }
-            // Legacy unloaded carrier without persisted session ID: require exact active tab and no conflicting window.
-            guard let tab = expectedWindow.workspaceManager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
-                  tab.activeAgentSessionID == nil
-            else { return false }
-            let vm = expectedWindow.agentModeViewModel
-            return vm.ownerValidatedSessionIndex[sessionID]?.tabID == tabID
         }
+        if matchedExpected { return true }
+        // Legacy unloaded carrier without persisted session ID: require exact active tab and no conflicting window.
+        guard let tab = expectedWindow.workspaceManager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
+              tab.activeAgentSessionID == nil
+        else { return false }
+        let vm = expectedWindow.agentModeViewModel
+        return vm.ownerValidatedSessionIndex[sessionID]?.tabID == tabID
     }
 
     static func capture(
@@ -433,11 +572,10 @@ enum AgentSessionCarrierResolver {
         acknowledgedGroupOrders: [UUID: AcknowledgedGroupOrder] = [:],
         includeRuntimeOwners: Bool = false
     ) -> Snapshot {
-        guard Thread.isMainThread else { return Snapshot() }
-        let phase1 = capturePhase1AssumingMain(windows: windows, discoverIDs: requestedIDs == nil)
+        let phase1 = capturePhase1FromSnapshots(windows: windows, discoverIDs: requestedIDs == nil)
         let openWindows = phase1.map(\.window)
         let phase2 = resolveIDsAndLiveClaims(phase1: phase1, requestedIDs: requestedIDs)
-        let phase3 = capturePhase3AssumingMain(
+        let phase3 = capturePhase3FromSnapshots(
             windows: openWindows,
             validOwnerByWindow: phase2.validOwnerByWindow,
             activeWorkspaceIDByWindow: phase2.activeWorkspaceIDByWindow,
@@ -452,13 +590,18 @@ enum AgentSessionCarrierResolver {
         )
         if includeRuntimeOwners {
             let ownerIDs = requestedIDs ?? snapshot.sessionIDs
-            let census = captureCensusAssumingMain(windows: openWindows, ownerIDs: ownerIDs)
+            let statesByWindow = Dictionary(
+                openWindows.map { window in
+                    (ObjectIdentifier(window), authoritativeLiveSessionStatesOffMain(for: ownerIDs, in: window))
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
             snapshot.uniqueRuntimeOwners = runtimeOwners(
                 in: &snapshot,
                 sessionIDs: ownerIDs,
                 scopesByWindow: phase2.scopesByWindow
             )
-            snapshot.runtimeStatesByWindow = census.statesByWindow
+            snapshot.runtimeStatesByWindow = statesByWindow
         }
         return snapshot
     }
@@ -470,7 +613,7 @@ enum AgentSessionCarrierResolver {
     ) async -> Snapshot {
         let discoverIDs = requestedIDs == nil
         let phase1 = await MainActor.run {
-            capturePhase1AssumingMain(windows: windows, discoverIDs: discoverIDs)
+            capturePhase1OnMain(windows: windows, discoverIDs: discoverIDs)
         }
         let openWindows = phase1.map(\.window)
         let phase2 = resolveIDsAndLiveClaims(phase1: phase1, requestedIDs: requestedIDs)
@@ -479,7 +622,7 @@ enum AgentSessionCarrierResolver {
         let ids = phase2.ids
         let initialTabIDs = phase2.tabIDs
         let phase3 = await MainActor.run {
-            capturePhase3AssumingMain(
+            capturePhase3OnMain(
                 windows: openWindows,
                 validOwnerByWindow: validOwnerByWindow,
                 activeWorkspaceIDByWindow: activeWorkspaceIDByWindow,
@@ -496,7 +639,7 @@ enum AgentSessionCarrierResolver {
         if includeRuntimeOwners {
             let ownerIDs = requestedIDs ?? snapshot.sessionIDs
             let census = await MainActor.run {
-                captureCensusAssumingMain(windows: openWindows, ownerIDs: ownerIDs)
+                captureCensusOnMain(windows: openWindows, ownerIDs: ownerIDs)
             }
             snapshot.uniqueRuntimeOwners = runtimeOwners(
                 in: &snapshot,

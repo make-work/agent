@@ -21,6 +21,117 @@ import RepoPromptWorkspaceCore
 extension AgentSessionRuntimeHost {
     // MARK: - Session Bindings, Creation, Rebind & Hydration
 
+    func w25_makeSession(
+        tabID: UUID,
+        selectedAgent: AgentProviderKind,
+        selectedModelRaw: String,
+        selectedReasoningEffortRaw: String?,
+        explicitSessionID: UUID?,
+        indexEntry: AgentSessionIndexEntry?,
+        draft: (text: String, attachments: [AgentFileAttachment], tags: [AgentTaggedFileAttachment])?,
+        perfRecorder: any AgentModePerfRecording,
+        coalescesDerivedRefresh: (@Sendable () -> Bool)? = nil
+    ) async -> AgentTabSession {
+        #if DEBUG
+            if let coalescesDerivedRefresh {
+                scope.observation.coalescesDerivedRefresh = coalescesDerivedRefresh
+            }
+        #endif
+        let newSession = scope.makeSession(tabID: tabID, perfRecorder: perfRecorder)
+        newSession.selectedAgent = selectedAgent
+        newSession.selectedModelRaw = selectedModelRaw
+        newSession.selectedReasoningEffortRaw = selectedReasoningEffortRaw
+        newSession.autoEditEnabled = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+        if let indexEntry {
+            w25_seedUnhydratedSession(newSession, from: indexEntry)
+        } else if explicitSessionID == nil, newSession.selectedAgent.usesClaudeTooling {
+            newSession.selectedClaudeEffortRaw = newSession.selectedClaudeEffortRaw
+                ?? providerBindingService.claudeEffortLevel(
+                    forModelRaw: newSession.selectedModelRaw,
+                    agentKind: newSession.selectedAgent
+                ).rawValue
+        }
+        if let draft {
+            newSession.draftText = draft.text
+            newSession.pendingFileAttachments = draft.attachments
+            newSession.pendingTaggedFileAttachments = draft.tags
+        }
+        return newSession
+    }
+
+    func w25_resolveOrCreateSession(
+        tabID: UUID,
+        explicitSessionID: UUID?,
+        isForegroundDraft: Bool,
+        createIfNeeded: Bool,
+        hasCanonicalWorkspaceHostPreparation: Bool,
+        isAwaitingWorkspaceAdoption: Bool,
+        selectedAgent: AgentProviderKind,
+        selectedModelRaw: String,
+        selectedReasoningEffortRaw: String?,
+        indexEntry: AgentSessionIndexEntry?,
+        cachedLastUserMessageAt: Date?,
+        tabLastModified: Date?,
+        pendingDraft: (text: String, attachments: [AgentFileAttachment], tags: [AgentTaggedFileAttachment])?,
+        approvalStore: ApplyEditsApprovalStore,
+        perfRecorder: any AgentModePerfRecording,
+        coalescesDerivedRefresh: (@Sendable () -> Bool)? = nil,
+        lookupSingleClaimWorkspaceID: @escaping @Sendable (UUID) async -> UUID?
+    ) async -> (session: AgentTabSession, snapshot: W25TabSessionSnapshot, created: Bool)? {
+        let interactions = scope.interactions(routeID: routeID, approvalStore: approvalStore)
+        if let existing = scope.sessions[tabID] {
+            interactions.ensureApprovalSync(for: existing)
+            let snapshot = w25_makeTabSessionSnapshot(existing)
+            w25_refreshSnapshotCache(for: existing)
+            return (existing, snapshot, false)
+        }
+        guard !hasCanonicalWorkspaceHostPreparation || !isAwaitingWorkspaceAdoption else {
+            return nil
+        }
+        guard createIfNeeded || explicitSessionID != nil else {
+            return nil
+        }
+        if let explicitSessionID, hasCanonicalWorkspaceHostPreparation {
+            switch scope.resolveWriter(sessionID: explicitSessionID) {
+            case .unavailable(.absent): break
+            case .unique, .unavailable, .conflicting:
+                return nil
+            }
+        }
+        let newSession = await w25_makeSession(
+            tabID: tabID,
+            selectedAgent: selectedAgent,
+            selectedModelRaw: selectedModelRaw,
+            selectedReasoningEffortRaw: selectedReasoningEffortRaw,
+            explicitSessionID: explicitSessionID,
+            indexEntry: indexEntry,
+            draft: pendingDraft,
+            perfRecorder: perfRecorder,
+            coalescesDerivedRefresh: coalescesDerivedRefresh
+        )
+        if let explicitSessionID, scope.permitsBinding(explicitSessionID, on: newSession) {
+            let claimWorkspaceID = await lookupSingleClaimWorkspaceID(tabID)
+            _ = newSession.beginPersistentBindingTransition()
+            newSession.installPersistentSessionBinding(.init(
+                tabID: tabID,
+                sessionID: explicitSessionID,
+                workspaceID: claimWorkspaceID
+            ))
+        }
+        if newSession.activeAgentSessionID == nil {
+            newSession.initializeUnboundConversation(isForegroundDraft: isForegroundDraft)
+        } else {
+            if let cachedLastUserMessageAt { newSession.lastUserMessageAt = cachedLastUserMessageAt }
+            if let tabLastModified { newSession.lastActivityAt = tabLastModified }
+        }
+        scope.installSession(newSession)
+        scope.drafts.takeUnsentText(for: newSession)
+        interactions.ensureApprovalSync(for: newSession)
+        w25_installRestorationRecoveryObserverSync(on: newSession)
+        w25_notifySessionsChanged()
+        return (newSession, w25_makeTabSessionSnapshot(newSession), true)
+    }
+
     func w25_activateTabSession(
         tabID: UUID,
         explicitSessionID: UUID?,
@@ -291,10 +402,12 @@ extension AgentSessionRuntimeHost {
 
     func w25_installPersistentSessionBinding(
         tabID: UUID,
+        explicitSession: AgentTabSession? = nil,
         sessionID: UUID?,
         compareAndSetWorkspaceID: UUID?,
         invalidateAsyncWork: Bool,
         freshCreationWorkspaceID: UUID?,
+        freshCreation: AgentSessionCreationClaim? = nil,
         approvalStore: ApplyEditsApprovalStore,
         hasPreparedRuntimeForRequested: Bool,
         readWorkspaceSessionID: @escaping @Sendable (UUID, UUID) async -> UUID?,
@@ -302,7 +415,7 @@ extension AgentSessionRuntimeHost {
         lookupSingleClaimWorkspaceID: @escaping @Sendable (UUID) async -> UUID?,
         cleanupRetiredClaudeRun: @escaping @Sendable (UUID?, UUID) async -> Void
     ) async -> W25BindingInstallResult {
-        guard let session = scope.sessions[tabID] else {
+        guard let session = explicitSession ?? scope.sessions[tabID] else {
             return .init(binding: nil, previousSessionID: nil, creationHandle: nil, snapshot: nil)
         }
         if let sessionID, !scope.permitsBinding(sessionID, on: session) {
@@ -311,8 +424,9 @@ extension AgentSessionRuntimeHost {
         if sessionID != nil, hasPreparedRuntimeForRequested {
             return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
         }
-        if let freshCreationWorkspaceID, let compareAndSetWorkspaceID,
-           freshCreationWorkspaceID != compareAndSetWorkspaceID
+        let effectiveFreshCreationWorkspaceID = freshCreation?.workspaceID ?? freshCreationWorkspaceID
+        if let effectiveFreshCreationWorkspaceID, let compareAndSetWorkspaceID,
+           effectiveFreshCreationWorkspaceID != compareAndSetWorkspaceID
         {
             return .init(binding: nil, previousSessionID: session.activeAgentSessionID, creationHandle: nil, snapshot: nil)
         }
@@ -360,16 +474,16 @@ extension AgentSessionRuntimeHost {
         let previousSessionID = session.activeAgentSessionID
         let previousBinding = session.persistentSessionBindingIdentity
         var deferredCreationWorkspaceID: UUID?
-        let freshCreation: AgentSessionCreationClaim? = freshCreationWorkspaceID.map {
+        let resolvedFreshCreation: AgentSessionCreationClaim? = freshCreation ?? freshCreationWorkspaceID.map {
             AgentSessionCreationClaim(workspaceID: $0)
         }
-        let targetSessionID = freshCreation?.sessionID ?? sessionID
+        let targetSessionID = resolvedFreshCreation?.sessionID ?? sessionID
         if let workspaceID = compareAndSetWorkspaceID {
             let currentWorkspaceSessionID = await readWorkspaceSessionID(tabID, workspaceID)
             guard currentWorkspaceSessionID == previousSessionID else {
                 return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
             }
-            if freshCreation != nil {
+            if resolvedFreshCreation != nil {
                 guard previousSessionID == nil else {
                     return .init(binding: nil, previousSessionID: previousSessionID, creationHandle: nil, snapshot: nil)
                 }
@@ -395,8 +509,8 @@ extension AgentSessionRuntimeHost {
         _ = session.beginPersistentBindingTransition()
         let bindingWorkspaceID: UUID? = if let compareAndSetWorkspaceID {
             compareAndSetWorkspaceID
-        } else if let freshCreation {
-            freshCreation.workspaceID
+        } else if let resolvedFreshCreation {
+            resolvedFreshCreation.workspaceID
         } else {
             await lookupSingleClaimWorkspaceID(tabID)
         }
@@ -406,8 +520,8 @@ extension AgentSessionRuntimeHost {
         session.installPersistentSessionBinding(binding)
         if qualifiesUnscopedBinding { session.hasLoadedPersistedState = false }
         var creationHandle: AgentSessionCreationHandle?
-        if let freshCreation {
-            creationHandle = session.acceptFreshCreation(freshCreation, workspaceID: freshCreation.workspaceID)
+        if let resolvedFreshCreation {
+            creationHandle = session.acceptFreshCreation(resolvedFreshCreation, workspaceID: resolvedFreshCreation.workspaceID)
         }
         if let workspaceID = deferredCreationWorkspaceID {
             let committed: Bool = if creationHandle != nil {
@@ -870,7 +984,7 @@ extension AgentSessionRuntimeHost {
         bindings: [UUID: UUID?],
         activeWorkspaceIDMatches: Bool,
         approvalStore: ApplyEditsApprovalStore,
-        retirementOverride: AgentModeViewModel.W25SessionRetirementOverride?,
+        retirementOverride: AgentSessionMCPRuntime.SessionAsyncHandler?,
         workspaceFileContextStore: WorkspaceFileContextStore?,
         consumeReleasePermit: @escaping @Sendable (UUID) -> Bool,
         beforeWorktreeRelease: (@Sendable (UUID) async -> Void)?
@@ -922,7 +1036,7 @@ extension AgentSessionRuntimeHost {
                 await retire()
                 if let boundID, let workspaceFileContextStore {
                     await beforeWorktreeRelease?(boundID)
-                    await workspaceFileContextStore.releaseSessionWorktreeOwnership(ownerID: boundID) {
+                    await workspaceFileContextStore.releaseSessionWorktreeOwnership(ownerID: boundID) { @Sendable in
                         consumeReleasePermit(boundID)
                     }
                 }
@@ -989,7 +1103,7 @@ extension AgentSessionRuntimeHost {
                 await retire()
                 if let boundID, let workspaceFileContextStore {
                     await beforeWorktreeRelease?(boundID)
-                    await workspaceFileContextStore.releaseSessionWorktreeOwnership(ownerID: boundID) {
+                    await workspaceFileContextStore.releaseSessionWorktreeOwnership(ownerID: boundID) { @Sendable in
                         consumeReleasePermit(boundID)
                     }
                 }

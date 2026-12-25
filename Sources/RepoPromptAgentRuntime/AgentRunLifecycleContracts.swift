@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
 /// Runtime-only snapshot of the tab/session binding captured when a run attempt begins.
@@ -49,10 +50,10 @@ package struct AgentRunOwnership: Equatable, Hashable {
     }
 }
 
-@MainActor
+@AgentSessionActor
 package final class AgentRunAttemptTerminalResources {
-    package typealias Teardown = @MainActor () async -> Void
-    package typealias Prepare = @MainActor (_ terminalState: AgentSessionRunState) -> Teardown?
+    package typealias Teardown = @AgentSessionActor () async -> Void
+    package typealias Prepare = @AgentSessionActor (_ terminalState: AgentSessionRunState) -> Teardown?
 
     package let ownership: AgentRunOwnership
     private let prepare: Prepare

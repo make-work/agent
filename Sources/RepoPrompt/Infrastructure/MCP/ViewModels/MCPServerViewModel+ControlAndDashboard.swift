@@ -906,7 +906,7 @@ extension MCPServerViewModel {
                                                                   let window = try? requireTargetWindow()
         {
             await AgentSessionMCPBridge.captureWaitInput(
-                runtime: window.agentModeViewModel.linkExecutionRuntime,
+                scope: window.agentModeViewModel.runtimeSessionStore,
                 tabID: context.tabID
             )
         } else {
@@ -920,7 +920,7 @@ extension MCPServerViewModel {
                                                      let window = Self.wakeRoutingWindow(withID: windowID, route: routeResources)
         {
             await AgentSessionMCPBridge.captureSelfCallOrigin(
-                runtime: window.agentModeViewModel.linkExecutionRuntime,
+                scope: window.agentModeViewModel.runtimeSessionStore,
                 tabID: context.tabID,
                 runID: runID,
                 expectedSessionID: sessionID,
@@ -947,7 +947,7 @@ extension MCPServerViewModel {
             let window = try? requireTargetWindow()
         {
             await AgentSessionMCPBridge.captureSelfCallOrigin(
-                runtime: window.agentModeViewModel.linkExecutionRuntime,
+                scope: window.agentModeViewModel.runtimeSessionStore,
                 tabID: context.tabID,
                 runID: runID,
                 expectedSessionID: nil,

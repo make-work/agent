@@ -1,4 +1,7 @@
 import Foundation
+import os
+import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Persisted placement facts for one session, read from app-owned state only.
@@ -79,7 +82,7 @@ extension DelegationSessionProvenance {
 }
 
 /// Read-only source of session provenance. Never consults tool arguments.
-@MainActor
+@AgentSessionActor
 protocol DelegationProvenanceSource {
     func provenance(for sessionID: UUID) -> DelegationSessionProvenance?
     func provenance(for sessionIDs: Set<UUID>) -> [UUID: DelegationSessionProvenance]
@@ -121,7 +124,7 @@ extension DelegationProvenanceSource {
 /// Computes scope membership proofs and usage from persisted provenance, for presentation to
 /// `DomainDelegationScopeAuthority`. The authority validates proof consistency; this type is the only
 /// place that decides which sessions a scope covers.
-@MainActor
+@AgentSessionActor
 protocol DelegationMembershipProjector {
     /// One fresh synchronous read region. Its projector must not escape the closure or be retained
     /// across an await/mutation; return derived values only, never an authority cache.
@@ -208,12 +211,12 @@ struct SpawnProvenanceDelegationMembershipProjector: DelegationMembershipProject
     let source: any DelegationProvenanceSource
     /// Worktrees created by any of the given sessions under a scope and not yet released
     /// (`WorktreeOwnershipStore`). Counted toward `maxWorktrees` even while unbound.
-    var ownedUnreleasedWorktreeIDs: @MainActor (_ createdBy: Set<UUID>) -> Set<String> = { _ in [] }
+    var ownedUnreleasedWorktreeIDs: @AgentSessionActor (_ createdBy: Set<UUID>) -> Set<String> = { _ in [] }
     /// Standalone projectors model known in-memory ownership. Production supplies the durable
     /// store's live readiness; unavailable ownership is unknown usage, never an empty set.
-    var ownershipAccountingReady: @MainActor () -> Bool = { true }
+    var ownershipAccountingReady: @AgentSessionActor () -> Bool = { true }
     /// Optional operation-count witness; not retained in an authority proof.
-    var onAncestryLookup: (@MainActor (UUID) -> Void)?
+    var onAncestryLookup: (@AgentSessionActor (UUID) -> Void)?
 
     func withSynchronousCensus<Result>(_ body: (any DelegationMembershipProjector) -> Result) -> Result {
         var projector = Self(source: census(), onAncestryLookup: onAncestryLookup)
@@ -503,25 +506,38 @@ struct SpawnProvenanceDelegationMembershipProjector: DelegationMembershipProject
 
 /// Display names for delegation cards and the "Active delegations" list. Presentation only.
 enum DelegationDisplayNames {
-    static func sessionTitle(_ sessionID: UUID) -> String? {
-        guard Thread.isMainThread else { return nil }
-        return MainActor.assumeIsolated {
-            for window in WindowStatesManager.shared.allWindows {
-                if let name = window.agentModeViewModel.sessionIndex[sessionID]?.name, !name.isEmpty { return name }
+    private struct CacheState: Sendable {
+        var sessionTitles: [UUID: String] = [:]
+        var workspaceNames: [UUID: String] = [:]
+    }
+
+    private static let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
+
+    nonisolated static func recordSessionTitles(_ entries: [UUID: AgentSessionIndexEntry]) {
+        cacheLock.withLock { state in
+            for (id, entry) in entries where !entry.name.isEmpty {
+                state.sessionTitles[id] = entry.name
             }
-            return nil
         }
     }
 
-    static func workspaceName(_ workspaceID: UUID) -> String? {
-        guard Thread.isMainThread else { return nil }
-        return MainActor.assumeIsolated {
-            for window in WindowStatesManager.shared.allWindows {
-                if let workspace = window.workspaceManager.workspaces.first(where: { $0.id == workspaceID }) {
-                    return workspace.name
-                }
+    nonisolated static func recordWorkspaceNames(_ workspaces: [WorkspaceModel]) {
+        cacheLock.withLock { state in
+            for workspace in workspaces where !workspace.name.isEmpty {
+                state.workspaceNames[workspace.id] = workspace.name
             }
-            return nil
         }
+    }
+
+    nonisolated static func sessionTitle(_ sessionID: UUID) -> String? {
+        cacheLock.withLock { $0.sessionTitles[sessionID] }
+    }
+
+    nonisolated static func workspaceName(_ workspaceID: UUID) -> String? {
+        if let cached = cacheLock.withLock({ $0.workspaceNames[workspaceID] }) {
+            return cached
+        }
+        return AgentSessionRuntimeStore.shared.backgroundProjectHostSnapshots()
+            .first(where: { $0.workspaceID == workspaceID })?.workspaceName
     }
 }

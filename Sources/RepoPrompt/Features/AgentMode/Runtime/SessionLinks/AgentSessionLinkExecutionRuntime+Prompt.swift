@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -31,7 +32,7 @@ extension AgentSessionLinkExecutionRuntime {
     struct ProviderInputRouteWait {
         let timeout: TimeInterval
         let isSteering: Bool
-        let isCurrent: @MainActor () -> Bool
+        let isCurrent: @AgentSessionActor () -> Bool
     }
 
     private static let providerInputRouteWaitSlice: TimeInterval = 0.25

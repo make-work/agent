@@ -12,12 +12,12 @@ extension AgentModeViewModel {
         agentRaw: String?,
         modelRaw: String?,
         selections: [ACPModelParameterSelection]
-    ) throws -> MCPModelParameterSelectionStagingRollback? {
+    ) async throws -> MCPModelParameterSelectionStagingRollback? {
         guard !selections.isEmpty else { return nil }
         guard let agentRaw, let agent = AgentProviderKind(rawValue: agentRaw), agent.acpProviderID != nil, let modelRaw else {
             throw MCPError.invalidParams("Model parameters require an explicit ACP model selection.")
         }
-        let (rollback, didStore) = try runtimeHost.w25_stageModelParameters(
+        let (rollback, didStore) = try await runtimeHost.w25_stageModelParameters(
             tabID: tabID,
             agent: agent,
             modelRaw: modelRaw,
@@ -30,8 +30,8 @@ extension AgentModeViewModel {
         return rollback
     }
 
-    func mcpRollbackStagedModelParameterSelections(_ rollback: MCPModelParameterSelectionStagingRollback) {
-        guard let tabID = runtimeHost.w25_rollbackModelParameters(rollback) else { return }
+    func mcpRollbackStagedModelParameterSelections(_ rollback: MCPModelParameterSelectionStagingRollback) async {
+        guard let tabID = await runtimeHost.w25_rollbackModelParameters(rollback) else { return }
         if tabID == currentTabID {
             syncComposerUIState()
             syncRunInteractionUIState()
@@ -42,13 +42,17 @@ extension AgentModeViewModel {
         tabID: UUID,
         selections: [ACPModelParameterSelection],
         creationHandle: AgentSessionCreationHandle? = nil
-    ) throws {
+    ) async throws {
         guard !selections.isEmpty else { return }
-        guard let session = session(for: tabID, createIfNeeded: false) else {
-            throw MCPError.internalError("Failed to resolve the Agent session for model parameter configuration.")
-        }
-        try requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
-        guard try runtimeHost.w25_applyModelParameters(tabID: tabID, selections: selections) else { return }
+        let host = runtimeHost
+        let isCurrentCreation = creationHandle.map { freshSessionCreationIsCurrent($0) } ?? false
+        try await host.w25RequireSessionConfigurationAdmission(
+            tabID: tabID,
+            creationHandle: creationHandle,
+            requireCurrentCreation: { try host.w25RequireCurrentCreationPreparationSync($0, isCurrentCreation: isCurrentCreation) },
+            admitCommand: { try host.w25RuntimeCommandSync(sessionID: $0, requirement: $1) }
+        )
+        guard try await host.w25_applyModelParameters(tabID: tabID, selections: selections) else { return }
         if tabID == currentTabID {
             syncComposerUIState()
             syncRunInteractionUIState()

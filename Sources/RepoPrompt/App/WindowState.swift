@@ -85,9 +85,17 @@ class WindowState: ObservableObject {
     }
 
     /// Per-window teardown guard. Not @Published (we don't want SwiftUI updates during teardown).
+    private nonisolated let w25_closingLock = OSAllocatedUnfairLock(initialState: false)
+
+    nonisolated var isClosingSnapshot: Bool {
+        w25_closingLock.withLock { $0 }
+    }
+
     private(set) var isClosing: Bool = false {
         didSet {
             guard oldValue != isClosing else { return }
+            let closing = isClosing
+            w25_closingLock.withLock { $0 = closing }
             windowStatesManager?.publishRoutingInventory()
             // Exact candidate lookup excludes this window only after the flag changes.
             Task { await AgentSessionLinkCandidateReadinessSignal.didChange() }

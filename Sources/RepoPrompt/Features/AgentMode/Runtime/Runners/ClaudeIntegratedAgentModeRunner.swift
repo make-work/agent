@@ -5,7 +5,7 @@ import RepoPromptDomainRuntime
 import RepoPromptProcess
 import RepoPromptSettingsCore
 
-@MainActor
+@AgentSessionActor
 final class ClaudeIntegratedAgentModeRunner {
     private enum ConsumeEventsOutcome {
         case completed
@@ -26,7 +26,7 @@ final class ClaudeIntegratedAgentModeRunner {
     private let terminalCommitBarrier: AgentRunTerminalCommitBarrier
     /// Host-owned callback, fired once per started attempt: after its first message is sent, or once a
     /// start that sent nothing has been cleaned up.
-    var onOpeningInputSettled: (@MainActor (AgentTabSession, UUID) -> Void)?
+    var onOpeningInputSettled: (@AgentSessionActor (AgentTabSession, UUID) -> Void)?
 
     #if DEBUG
         private func reasoningDebug(_ message: @autoclosure () -> String) {
@@ -316,7 +316,7 @@ final class ClaudeIntegratedAgentModeRunner {
             defer { dispatchObservation?.finish() }
             guard let session else { return }
             var openingInputIsPending = true
-            @MainActor func settleOpeningInput() {
+            @AgentSessionActor func settleOpeningInput() {
                 guard openingInputIsPending else { return }
                 openingInputIsPending = false
                 if session.claudeOpeningInputAttemptID == runAttemptID { session.claudeOpeningInputAttemptID = nil }
@@ -1064,7 +1064,7 @@ final class ClaudeIntegratedAgentModeRunner {
         acquired: Bool,
         attachmentReservationID: UUID?,
         recordsHandoff: Bool,
-        returnWaiting: @MainActor () -> Void
+        returnWaiting: @AgentSessionActor () -> Void
     ) async -> Bool {
         guard Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) else {
             listener.close(subscription, returningTail: false)
@@ -1120,7 +1120,7 @@ final class ClaudeIntegratedAgentModeRunner {
         receipt: AgentSessionRuntimeStore.WriterReceipt,
         attachmentReservationID: UUID?,
         opening: AgentRunOpeningInput?,
-        returnWaiting: @MainActor () -> Void
+        returnWaiting: @AgentSessionActor () -> Void
     ) async {
         let outcome = await lease.acquireFailureOutcome
         guard Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) else { return }

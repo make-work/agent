@@ -1,10 +1,11 @@
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
-import RepoPromptDomainRuntime
 
 private enum AppDomainRuntimeMetrics {
     static let editFlowSink = DomainRuntimeMetricsSink { metric in
@@ -68,7 +69,7 @@ final class AppDomainRuntimeComposition: Sendable {
 
     /// Skill lists shared by every window and background chat. Entries live only while one uses them.
     /// Owned by `AgentSessionRuntimeHost.w25SharedSkillCatalogEntries` so W4 flips storage with `Runtime/`.
-    @MainActor var skillCatalogEntries: AgentSkillCatalog.Entries {
+    @AgentSessionActor var skillCatalogEntries: AgentSkillCatalog.Entries {
         AgentSessionRuntimeHost.w25SharedSkillCatalogEntries
     }
 

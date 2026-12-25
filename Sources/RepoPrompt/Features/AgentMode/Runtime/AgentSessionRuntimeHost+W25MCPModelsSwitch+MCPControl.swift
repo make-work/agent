@@ -162,7 +162,7 @@ extension AgentSessionRuntimeHost {
         creationHandle: AgentSessionCreationHandle?,
         allowMatchingControlledSession: Bool,
         workspaceOwnsTarget: Bool,
-        isCreationCurrent: (AgentSessionCreationHandle) -> Bool
+        isCreationCurrent: @Sendable (AgentSessionCreationHandle) -> Bool
     ) throws -> W25WorkspaceTargetCheckResult {
         guard let session = scope.sessions[tabID],
               session.activeAgentSessionID == sessionID
@@ -223,8 +223,8 @@ extension AgentSessionRuntimeHost {
         expectedParentSessionID: UUID,
         targetTabID: UUID,
         targetSessionID: UUID?,
-        commitBindings: (UUID, [AgentSessionWorktreeBinding]) -> Void
-    ) throws -> [AgentSessionWorktreeBinding] {
+        commitBindings: @MainActor @Sendable (UUID, [AgentSessionWorktreeBinding]) async -> Void
+    ) async throws -> [AgentSessionWorktreeBinding] {
         guard let sourceSession = scope.sessions[sourceTabID] else {
             throw MCPError.invalidParams(
                 "agent_run.start could not find the routed source Agent session for worktree inheritance."
@@ -260,7 +260,7 @@ extension AgentSessionRuntimeHost {
             )
         }
         if targetSession.worktreeBindings.isEmpty {
-            commitBindings(targetTabID, expectedBindings)
+            await commitBindings(targetTabID, expectedBindings)
         } else if targetSession.worktreeBindings != expectedBindings {
             throw MCPError.invalidParams(
                 "agent_run.start child worktree bindings conflict with the routed source session."
@@ -293,8 +293,8 @@ extension AgentSessionRuntimeHost {
         expectedBindings: [AgentSessionWorktreeBinding],
         targetTabID: UUID,
         targetSessionID: UUID?,
-        commitBindings: (UUID, [AgentSessionWorktreeBinding]) -> Void
-    ) throws {
+        commitBindings: @MainActor @Sendable (UUID, [AgentSessionWorktreeBinding]) async -> Void
+    ) async throws {
         guard let sourceSession = scope.sessions[sourceTabID],
               sourceSession.activeAgentSessionID == expectedSourceSessionID
         else {
@@ -322,7 +322,7 @@ extension AgentSessionRuntimeHost {
             )
         }
         if targetSession.worktreeBindings.isEmpty {
-            commitBindings(targetTabID, expectedBindings)
+            await commitBindings(targetTabID, expectedBindings)
         } else if targetSession.worktreeBindings != expectedBindings {
             throw MCPError.invalidParams(
                 "agent_run.start target worktree bindings conflict with the explicit-tab source session."
@@ -1597,8 +1597,30 @@ extension AgentSessionRuntimeHost {
         claim.retainProvisionalRename(applied: applied, original: original)
     }
 
+    private func w25_syncProvisionalTargetsCache() {
+        let targets = scope.mcp.outstandingProvisionalTargets
+        var unsettled: Set<UUID> = []
+        var states: [UUID: AgentProvisionalAdmissionClaim.State] = [:]
+        for (recoveryID, target) in targets {
+            if let state = target.recoveryClaim?.state {
+                states[recoveryID] = state
+                if state != .accepted, state != .complete, let sessionID = target.sessionID {
+                    unsettled.insert(sessionID)
+                }
+            } else if let sessionID = target.sessionID {
+                unsettled.insert(sessionID)
+            }
+        }
+        w25SnapshotCache.withLock { cache in
+            cache.provisionalTargetsByRecoveryID = targets
+            cache.provisionalClaimStateByRecoveryID = states
+            cache.unsettledProvisionalSessionIDs = unsettled
+        }
+    }
+
     func w25_markProvisionalClaimAccepted(_ claim: AgentProvisionalAdmissionClaim?) {
         claim?.markAccepted()
+        w25_syncProvisionalTargetsCache()
     }
 
     func w25_provisionalClaimState(
@@ -1615,6 +1637,7 @@ extension AgentSessionRuntimeHost {
 
     func w25_markProvisionalClaimComplete(_ claim: AgentProvisionalAdmissionClaim) async {
         _ = claim.markComplete()
+        w25_syncProvisionalTargetsCache()
     }
 
     func w25_beginProvisionalWorkspaceRecovery(_ claim: AgentProvisionalAdmissionClaim) async -> Bool {
@@ -1653,6 +1676,27 @@ extension AgentSessionRuntimeHost {
         recoveryID: UUID
     ) {
         scope.mcp.outstandingProvisionalTargets[recoveryID] = target
+        w25_syncProvisionalTargetsCache()
+    }
+
+    nonisolated func w25_outstandingProvisionalTargetMatchesSnapshot(
+        _ target: AgentModeViewModel.MCPSessionTarget
+    ) -> Bool {
+        guard let claim = target.recoveryClaim,
+              claim.identity.tabID == target.tabID,
+              claim.identity.sessionID == target.sessionID,
+              let registered = w25SnapshotCache.withLock({ $0.provisionalTargetsByRecoveryID[claim.identity.recoveryID] })
+        else { return false }
+        return registered.tabID == target.tabID
+            && registered.sessionID == target.sessionID
+            && registered.origin == target.origin
+            && registered.lifecycleIdentity == target.lifecycleIdentity
+            && registered.discardAuthorityID == target.discardAuthorityID
+            && registered.recoveryClaim === claim
+    }
+
+    nonisolated func w25_hasUnsettledProvisionalTargetSnapshot(sessionID: UUID) -> Bool {
+        w25SnapshotCache.withLock { $0.unsettledProvisionalSessionIDs.contains(sessionID) }
     }
 
     func w25_outstandingProvisionalTargetMatches(
@@ -1679,6 +1723,7 @@ extension AgentSessionRuntimeHost {
 
     func w25_removeOutstandingProvisionalTarget(recoveryID: UUID) {
         scope.mcp.outstandingProvisionalTargets.removeValue(forKey: recoveryID)
+        w25_syncProvisionalTargetsCache()
     }
 
     func w25_hasUnsettledProvisionalTarget(sessionID: UUID) -> Bool {

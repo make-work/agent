@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 extension AgentSessionInteractionRuntime {
@@ -10,7 +11,7 @@ extension AgentSessionInteractionRuntime {
         command: AgentSessionRuntimeStore.Command,
         interactionID: UUID,
         payload: AgentMCPInteractionResponsePayload,
-        dispatchInstruction: @MainActor (String) async throws -> AgentMCPInstructionDispatch
+        dispatchInstruction: @AgentSessionActor (String) async throws -> AgentMCPInstructionDispatch
     ) async throws -> AgentMCPInstructionDispatch? {
         let session = command.writer.session
         let sessionID = command.identity.sessionID

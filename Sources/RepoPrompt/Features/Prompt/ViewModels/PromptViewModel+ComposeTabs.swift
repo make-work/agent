@@ -478,7 +478,7 @@ extension PromptViewModel {
         freshAgentSessionID: UUID? = nil,
         schedulesWorkspaceSave: Bool = true,
         userInitiated: Bool = true,
-        onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
+        onCreated: (@MainActor (ComposeTabState) async -> Bool)? = nil
     ) async -> ForegroundComposeTabCreationResult {
         guard
             let manager = workspaceManager,
@@ -500,7 +500,10 @@ extension PromptViewModel {
             flushAndSnapshotActiveTab(in: manager, workspaceIndex: index)
         }
 
-        guard onCreated?(newTab) ?? true else { return .failed }
+        guard await onCreated?(newTab) ?? true else { return .failed }
+        guard manager.activeWorkspaceID == workspace.id,
+              let index = manager.workspaces.firstIndex(where: { $0.id == workspace.id })
+        else { return .failed }
         manager.workspaces[index].composeTabs.append(newTab)
         if newTab.activeAgentSessionID == nil {
             manager.recordLocalUnpublishedComposeTab(newTab.id, workspaceID: workspace.id)
@@ -536,8 +539,8 @@ extension PromptViewModel {
         createAgentSession: Bool = false,
         schedulesWorkspaceSave: Bool = true,
         userInitiated: Bool = true,
-        onAgentDraftCreated: (@MainActor (ComposeTabState) -> Bool)? = nil,
-        onAgentSessionCreated: (@MainActor (ComposeTabState, AgentSessionCreationClaim) -> Bool)? = nil
+        onAgentDraftCreated: (@MainActor (ComposeTabState) async -> Bool)? = nil,
+        onAgentSessionCreated: (@MainActor (ComposeTabState, AgentSessionCreationClaim) async -> Bool)? = nil
     ) async -> ForegroundComposeTabCreationResult {
         let creation: AgentSessionCreationClaim?
         if createAgentSession {
@@ -551,8 +554,8 @@ extension PromptViewModel {
             freshAgentSessionID: creation?.sessionID, schedulesWorkspaceSave: schedulesWorkspaceSave,
             userInitiated: userInitiated
         ) { tab in
-            if let creation { return onAgentSessionCreated?(tab, creation) ?? false }
-            return onAgentDraftCreated?(tab) ?? true
+            if let creation { return await onAgentSessionCreated?(tab, creation) ?? false }
+            return await onAgentDraftCreated?(tab) ?? true
         }
     }
 
@@ -565,8 +568,8 @@ extension PromptViewModel {
     func createBackgroundForkComposeTab(
         sourceTabID: UUID, named name: String? = nil,
         schedulesWorkspaceSave: Bool = true,
-        isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
-        onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
+        isMutationContextCurrent: (@MainActor () async -> Bool)? = nil,
+        onCreated: (@MainActor (ComposeTabState) async -> Bool)? = nil
     ) async -> ComposeTabState? {
         await createBackgroundComposeTab(
             strategy: .forkDuplicate(sourceTabID: sourceTabID), name: name,
@@ -621,8 +624,8 @@ extension PromptViewModel {
         name: String? = nil,
         freshAgentSessionID: UUID? = nil,
         schedulesWorkspaceSave: Bool = true,
-        isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
-        onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
+        isMutationContextCurrent: (@MainActor () async -> Bool)? = nil,
+        onCreated: (@MainActor (ComposeTabState) async -> Bool)? = nil
     ) async -> ComposeTabState? {
         guard
             let manager = workspaceManager,
@@ -638,9 +641,12 @@ extension PromptViewModel {
 
         // Re-prove delegated authority inside the tab owner, after any preparation and directly
         // before the first visible mutation. Ordinary human creation has no additional predicate.
-        guard isMutationContextCurrent?() ?? true else { return nil }
+        guard await isMutationContextCurrent?() ?? true else { return nil }
         // Append but do NOT change activeComposeTabID
-        guard onCreated?(newTab) ?? true else { return nil }
+        guard await onCreated?(newTab) ?? true else { return nil }
+        guard manager.activeWorkspaceID == workspace.id,
+              let index = manager.workspaces.firstIndex(where: { $0.id == workspace.id })
+        else { return nil }
         manager.workspaces[index].composeTabs.append(newTab)
         // Background creation has its own publication and rollback owner. Only
         // foreground additions participate in the unsaved-draft overlay.
@@ -658,7 +664,7 @@ extension PromptViewModel {
         sessionID: UUID,
         expectedWorkspaceID: UUID,
         lifecycleAuthority: AgentSessionLifecycleAuthority,
-        onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
+        onCreated: (@MainActor (ComposeTabState) async -> Bool)? = nil
     ) async throws -> DurableBackgroundComposeTabCreationResult {
         guard let manager = workspaceManager else {
             return .rejected(
@@ -732,10 +738,21 @@ extension PromptViewModel {
                 in: manager,
                 workspaceIndex: index
             )
-            guard onCreated?(newTab) ?? true else {
+            guard await onCreated?(newTab) ?? true else {
                 return .rejected(
                     .init(outcome: .rejected(reason: "creation_preparation_changed"), commitEvidence: .none),
                     .sessionIdentityChanged
+                )
+            }
+            guard manager.activeWorkspaceID == expectedWorkspaceID,
+                  let index = manager.workspaces.firstIndex(where: { $0.id == expectedWorkspaceID })
+            else {
+                return .rejected(
+                    AgentAdmissionPersistenceReceipt(
+                        outcome: .rejected(reason: "workspace_changed"),
+                        commitEvidence: .none
+                    ),
+                    .workspaceChanged
                 )
             }
             manager.workspaces[index].composeTabs.append(newTab)

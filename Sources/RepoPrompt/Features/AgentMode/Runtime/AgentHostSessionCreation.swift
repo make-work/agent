@@ -1,10 +1,11 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// One writer owns carrier publication, the configured first save and compensation.
 /// The same transaction provisions tool-owned children and ordinary managed lanes.
-@MainActor
+@AgentSessionActor
 final class AgentHostSessionCreation {
     enum Kind {
         case child(parentID: UUID)
@@ -19,7 +20,7 @@ final class AgentHostSessionCreation {
             }
         }
 
-        @MainActor
+        @AgentSessionActor
         func setProvenance(on session: AgentTabSession, bindingExistingTab: Bool) {
             switch self {
             case let .child(parentID):
@@ -33,7 +34,7 @@ final class AgentHostSessionCreation {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     struct PublicationFailure: Error {
         let result: WorkspaceAgentFreshAdmission.Result
     }
@@ -49,14 +50,14 @@ final class AgentHostSessionCreation {
     let stopFence: AgentRunStartStopFence
     private let publication: WorkspaceAgentCanonicalFreshAdmission
     private let claim: AgentProvisionalAdmissionClaim
-    private let cleanupUnpublishedWriter: @MainActor (AgentSessionRuntimeStore.Writer?) async -> Void
+    private let cleanupUnpublishedWriter: @AgentSessionActor (AgentSessionRuntimeStore.Writer?) async -> Void
     private var attemptedConfiguredSave = false
     private var configuredSaveWaiters: [CheckedContinuation<Void, Never>]?
 
     private init(
         host: AgentSessionRuntimeHost, command: AgentSessionRuntimeStore.Command, creation: AgentSessionCreationHandle,
         stopFence: AgentRunStartStopFence, publication: WorkspaceAgentCanonicalFreshAdmission, claim: AgentProvisionalAdmissionClaim,
-        cleanupUnpublishedWriter: @escaping @MainActor (AgentSessionRuntimeStore.Writer?) async -> Void
+        cleanupUnpublishedWriter: @escaping @AgentSessionActor (AgentSessionRuntimeStore.Writer?) async -> Void
     ) {
         self.host = host
         self.command = command
@@ -69,9 +70,9 @@ final class AgentHostSessionCreation {
 
     static func publish(
         on host: AgentSessionRuntimeHost, allocation: AgentSessionCreationClaim, kind: Kind, name: String?,
-        bindingEmptyTabID: UUID? = nil, connectionID: UUID?, validateSource: @escaping @MainActor () async -> Bool,
-        sourceIsCurrent: @escaping @MainActor () -> Bool, provesSource: @escaping @MainActor (DomainWorkspaceSnapshot) -> Bool,
-        didPublishTab: @MainActor (ComposeTabState) -> Void = { _ in }
+        bindingEmptyTabID: UUID? = nil, connectionID: UUID?, validateSource: @escaping @AgentSessionActor () async -> Bool,
+        sourceIsCurrent: @escaping @AgentSessionActor () -> Bool, provesSource: @escaping @AgentSessionActor (DomainWorkspaceSnapshot) -> Bool,
+        didPublishTab: @AgentSessionActor (ComposeTabState) -> Void = { _ in }
     ) async throws -> AgentHostSessionCreation {
         guard let activation = host.workspaceActivation else {
             if kind.usesDedicatedHost { host.beginRetirement().startIfNeeded() }
@@ -93,17 +94,17 @@ final class AgentHostSessionCreation {
                 bindingEmptyTabID: bindingEmptyTabID, bindingEmptyTabName: validatedName
             )
         }
-        let cleanup: @MainActor (AgentSessionRuntimeStore.Writer?) async -> Void = { writer in
+        let cleanup: @AgentSessionActor (AgentSessionRuntimeStore.Writer?) async -> Void = { writer in
             await removeUnpublishedWriter(writer, host: host, retireHost: kind.usesDedicatedHost)
         }
-        let onRecovery: @MainActor (AgentAdmissionRecoveryOutcome) async -> Void = { outcome in
+        let onRecovery: @AgentSessionActor (AgentAdmissionRecoveryOutcome) async -> Void = { outcome in
             switch outcome {
             case .recovered, .alreadyRecovered, .localOnly, .ownershipChanged:
                 await cleanup(pending.command?.writer)
             default: break
             }
         }
-        let prepareWriterOnSession: @MainActor (ComposeTabState) -> Bool = { tab in
+        let prepareWriterOnSession: @AgentSessionActor (ComposeTabState) -> Bool = { tab in
             let scope = host.scope
             guard scope.sessions[tab.id] == nil, !kind.usesDedicatedHost || scope.sessions.isEmpty,
                   activation.owns(scope: scope, route: host.route), !scope.isRetiring
@@ -126,7 +127,7 @@ final class AgentHostSessionCreation {
             pending.command = command
             return true
         }
-        let ownsWriterOnSession: @MainActor () -> Bool = {
+        let ownsWriterOnSession: @AgentSessionActor () -> Bool = {
             pending.command?.writer.ownsPersistentClaim == true
         }
         do {
@@ -224,8 +225,8 @@ final class AgentHostSessionCreation {
         // successful save even when the command no longer has authority to start a provider.
         guard writer.session.qualifiedRestorationReadiness != .authoritative(writer.restoration, .freshBindingDurablyCreated) else { return }
         let cleanup = cleanupUnpublishedWriter
-        let ownsWriterOnSession: @MainActor () -> Bool = { writer.ownsPersistentClaim }
-        let onRecoveryOnSession: @MainActor (AgentAdmissionRecoveryOutcome) async -> Void = { outcome in
+        let ownsWriterOnSession: @AgentSessionActor () -> Bool = { writer.ownsPersistentClaim }
+        let onRecoveryOnSession: @AgentSessionActor (AgentAdmissionRecoveryOutcome) async -> Void = { outcome in
             switch outcome {
             case .recovered, .alreadyRecovered, .localOnly, .ownershipChanged:
                 await cleanup(writer)

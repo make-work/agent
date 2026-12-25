@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -42,12 +43,12 @@ package struct AgentRunTerminalCommitRevision: Equatable {
     }
 }
 
-@MainActor
+@AgentSessionActor
 package final class AgentRunTerminalCommitBarrier {
     package struct ProviderSuccessor {
         package let id: UUID
         let transitionKind: AgentRunEpochTransitionKind
-        let consumeAfterPublication: @MainActor (
+        let consumeAfterPublication: @AgentSessionActor (
             AgentRunTerminalCommitRevision,
             AgentRunTerminalPublicationResult
         ) -> Bool
@@ -55,7 +56,7 @@ package final class AgentRunTerminalCommitBarrier {
         package init(
             id: UUID,
             transitionKind: AgentRunEpochTransitionKind,
-            consumeAfterPublication: @escaping @MainActor (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool
+            consumeAfterPublication: @escaping @AgentSessionActor (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool
         ) {
             self.id = id
             self.transitionKind = transitionKind
@@ -90,9 +91,9 @@ package final class AgentRunTerminalCommitBarrier {
         let classifiesQuietCheckIn: Bool
         let terminalAnchor: TerminalAnchor
         let providerDrainGeneration: UInt64
-        let providerBuffersAreDrained: @MainActor () -> Bool
-        let prepareProviderState: @MainActor () -> (@MainActor () async -> Void)?
-        let postCommit: @MainActor (_ revision: AgentRunTerminalCommitRevision, _ publicationResult: AgentRunTerminalPublicationResult) -> Void
+        let providerBuffersAreDrained: @AgentSessionActor () -> Bool
+        let prepareProviderState: @AgentSessionActor () -> (@AgentSessionActor () async -> Void)?
+        let postCommit: @AgentSessionActor (_ revision: AgentRunTerminalCommitRevision, _ publicationResult: AgentRunTerminalPublicationResult) -> Void
 
         package init(
             binding: AgentRunTerminalSessionBinding,
@@ -112,9 +113,9 @@ package final class AgentRunTerminalCommitBarrier {
             classifiesQuietCheckIn: Bool = false,
             terminalAnchor: TerminalAnchor = .automatic,
             providerDrainGeneration: UInt64 = 0,
-            providerBuffersAreDrained: @escaping @MainActor () -> Bool = { true },
-            prepareProviderState: @escaping @MainActor () -> (@MainActor () async -> Void)? = { nil },
-            postCommit: @escaping @MainActor (_ revision: AgentRunTerminalCommitRevision, _ publicationResult: AgentRunTerminalPublicationResult) -> Void = { _, _ in }
+            providerBuffersAreDrained: @escaping @AgentSessionActor () -> Bool = { true },
+            prepareProviderState: @escaping @AgentSessionActor () -> (@AgentSessionActor () async -> Void)? = { nil },
+            postCommit: @escaping @AgentSessionActor (_ revision: AgentRunTerminalCommitRevision, _ publicationResult: AgentRunTerminalPublicationResult) -> Void = { _, _ in }
         ) {
             self.binding = binding
             self.ownership = ownership
@@ -597,7 +598,8 @@ package final class AgentRunTerminalCommitBarrier {
         tabID: UUID
     ) -> Task<Void, Never>? {
         guard let teardown else { return nil }
-        let task = Task { @MainActor [weak self] in
+        let perfRecorder = self.perfRecorder
+        let task = Task { @AgentSessionActor [weak self, perfRecorder] in
             #if DEBUG
                 perfRecorder.increment("run.terminal.teardown.started", tabID: tabID)
             #endif

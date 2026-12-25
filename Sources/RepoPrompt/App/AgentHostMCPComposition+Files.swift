@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -7,13 +8,13 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 extension AgentSessionRuntimeHost {
-    @MainActor
+    @AgentSessionActor
     final class HostSelectionCommitReceipt {
         var snapshot: DomainWorkspaceSnapshot?
         var selection: StoredSelection?
     }
 
-    @MainActor
+    @AgentSessionActor
     struct HostFileInvocation {
         let lease: AgentHostWorkspaceResources.Lease
         let tab: ComposeTabState
@@ -22,12 +23,12 @@ extension AgentSessionRuntimeHost {
         let connection: MCPHostRouteResources.FileReadConnection
         var discovery: AppHostContextBuilderRun?
         var savedContextRevision: UInt64 = 0
-        let requireRetainedWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot
+        let requireRetainedWorkspace: @AgentSessionActor @Sendable () async throws -> DomainWorkspaceSnapshot
         let selectionCommit: HostSelectionCommitReceipt
-        let currentWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot
-        var worktreeScopeIsCurrent: (@MainActor @Sendable () async -> Bool)?
+        let currentWorkspace: @AgentSessionActor @Sendable () async throws -> DomainWorkspaceSnapshot
+        var worktreeScopeIsCurrent: (@AgentSessionActor @Sendable () async -> Bool)?
 
-        var requireCurrent: @MainActor @Sendable () async throws -> Void {
+        var requireCurrent: @AgentSessionActor @Sendable () async throws -> Void {
             let read = currentWorkspace
             return { _ = try await read() }
         }
@@ -120,7 +121,7 @@ extension AgentSessionRuntimeHost {
         let requiresActiveCatalog = frozenOrigin || isFileAction
         let requiresWritableWorkspace = isFileAction || lease.snapshot.health.acceptsMutations
         let stopFence = AgentRunStartStopFence(session: command.writer.session)
-        let worktreeScopeIsCurrent: (@MainActor @Sendable () async -> Bool)? = boundWorktreeScopeProof.map { proof in
+        let worktreeScopeIsCurrent: (@AgentSessionActor @Sendable () async -> Bool)? = boundWorktreeScopeProof.map { proof in
             { [weak self] in
                 guard let self,
                       connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings,
@@ -145,7 +146,7 @@ extension AgentSessionRuntimeHost {
                     && connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings
             }
         }
-        let validate: @MainActor @Sendable (Bool) async throws -> DomainWorkspaceSnapshot = { [weak self] requiresConnection in
+        let validate: @AgentSessionActor @Sendable (Bool) async throws -> DomainWorkspaceSnapshot = { [weak self] requiresConnection in
             try Task.checkCancellation()
             guard let self else { throw MCPFileToolAuthorityFailure.superseded }
             if isBoundWorktreeScope,
@@ -228,8 +229,8 @@ extension AgentSessionRuntimeHost {
             else { throw MCPFileToolAuthorityFailure.superseded }
             return current
         }
-        let currentWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(true) }
-        let retainedWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(false) }
+        let currentWorkspace: @AgentSessionActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(true) }
+        let retainedWorkspace: @AgentSessionActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(false) }
         _ = try await currentWorkspace()
         return .init(lease: lease, tab: tab, lookup: lookup, command: command, connection: connection, savedContextRevision: savedContextRevision, requireRetainedWorkspace: retainedWorkspace, selectionCommit: selectionCommit, currentWorkspace: currentWorkspace, worktreeScopeIsCurrent: worktreeScopeIsCurrent)
     }
