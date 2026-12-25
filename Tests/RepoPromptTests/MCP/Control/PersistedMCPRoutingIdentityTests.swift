@@ -7,6 +7,7 @@ import RepoPromptSettingsCore
     import Darwin
     import Foundation
     import MCP
+    import os
     import RepoPromptAIContracts
     @testable import RepoPromptApp
     import SwiftUI
@@ -505,6 +506,156 @@ import RepoPromptSettingsCore
                 retainedAfterRestore.lastWorkspaceInstanceNumber,
                 restoredAInstanceNumber
             )
+        }
+
+        /// Choosing a window reads only the published list, so a busy main thread can't delay the answer.
+        @MainActor
+        func testUnknownWindowIsRefusedWhileMainThreadIsBlocked() async throws {
+            let window = try await makeSoleRoutableWindow()
+            let connection = try await makeProductionMCPConnection(
+                networkManager: .shared, clientName: "BlockedMainRefusal", sessionToken: UUID().uuidString
+            )
+            addTeardownBlock { await connection.cleanup() }
+            let missing = window.windowID + 1_000_000
+            let client = connection.client
+
+            let answer = try answerWhileMainThreadIsBlocked {
+                try await client.callTool(name: "get_file_tree", arguments: ["_windowID": .int(missing)]).isError
+            }
+
+            XCTAssertEqual(answer, true)
+            let selected = await ServerNetworkManager.shared.selectedWindow(for: connection.connectionID)
+            XCTAssertNil(selected)
+        }
+
+        @MainActor
+        func testAutomaticMappingIsSavedOnlyWhileItsWindowIsStillTheOnlyOpenOne() async throws {
+            let window = try await makeSoleRoutableWindow()
+            let other = try await makeWindow(activeWorkspace: workspace(name: "Other", root: "/tmp/routing-other"))
+            addTeardownBlock { @MainActor in await other.tearDown() }
+            let manager = ServerNetworkManager.shared
+            let connection = try await makeProductionMCPConnection(
+                networkManager: manager, clientName: "AutomaticMapping", sessionToken: UUID().uuidString
+            )
+            addTeardownBlock { await connection.cleanup() }
+            func assertRefused(_ message: String) async {
+                let saved = await manager.setAutomaticConnectionWindowMapping(connection.connectionID, windowID: window.windowID)
+                XCTAssertFalse(saved, message)
+                let selected = await manager.selectedWindow(for: connection.connectionID)
+                XCTAssertNil(selected, message)
+            }
+
+            WindowStatesManager.shared.allWindows = [window, other]
+            await assertRefused("a second window opened after the choice")
+            WindowStatesManager.shared.allWindows = [other]
+            await assertRefused("the chosen window was replaced")
+            WindowStatesManager.shared.allWindows = [window]
+            window.beginClose()
+            await assertRefused("the chosen window started closing")
+        }
+
+        @MainActor
+        func testPublishedRoutingFollowsWindowChangesInTheSameTurn() async throws {
+            let window = try await makeSoleRoutableWindow()
+            func published() -> MCPRoutingInventory.Window? {
+                MCPRoutingInventory.shared.snapshot.window(withID: window.windowID)
+            }
+            XCTAssertEqual(published()?.windowIdentity, ObjectIdentifier(window))
+            XCTAssertEqual(published()?.workspaceID, window.workspaceManager.activeWorkspaceID)
+            XCTAssertTrue(MCPRoutingInventory.shared.snapshot.hasSoleScene)
+
+            window.mcpServer.updateWindowToolsEnabled(false)
+            XCTAssertEqual(published()?.toolsEnabled, false)
+            window.mcpServer.updateWindowToolsEnabled(true)
+            XCTAssertEqual(published()?.toolsEnabled, true)
+
+            let entry = WindowSessionEntry(
+                windowKind: .standard, workspaceID: UUID(), workspaceName: "Saved",
+                isEphemeral: false, primaryRepoPath: nil, lastFocused: false,
+                workspaceInstanceNumber: 1, mcpToolsEnabled: true, isMiniaturized: false
+            )
+            _ = window.restoreLifetime.accept(entry, completion: nil)
+            XCTAssertFalse(MCPRoutingInventory.shared.snapshot.isComplete)
+            _ = window.restoreLifetime.retirePending()
+            XCTAssertTrue(MCPRoutingInventory.shared.snapshot.isComplete)
+
+            window.workspaceManager.setActiveWorkspaceID(nil)
+            XCTAssertNil(try XCTUnwrap(published()).workspaceID)
+
+            window.beginClose()
+            XCTAssertEqual(published()?.isClosing, true)
+            XCTAssertEqual(MCPRoutingInventory.shared.snapshot.sceneCount, 0)
+        }
+
+        /// Off-main readers see each step, so handing a saved entry to its window must not look finished between two.
+        @MainActor
+        func testHandingASavedEntryToItsWindowNeverLooksFinished() throws {
+            let owner = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            let coordinator = owner.restoreCoordinator
+            var entry = WindowSessionEntry(
+                windowKind: .standard, workspaceID: UUID(), workspaceName: "Saved",
+                isEphemeral: false, primaryRepoPath: nil, lastFocused: false,
+                workspaceInstanceNumber: 1, mcpToolsEnabled: true, isMiniaturized: false
+            )
+            entry.sceneID = UUID()
+            coordinator.beginLoading(awaitNativeRestoration: true)
+            defer { coordinator.cancelForTermination() }
+            coordinator.finishLoading(entries: [entry])
+            coordinator.applyEntry = { _, _, _, _ in }
+            var steps: [Bool] = []
+            coordinator.onDispatchStateChange = { steps.append(coordinator.persistenceGate.isRestoreInProgress) }
+
+            XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: .nativeRestored, sceneID: entry.sceneID))
+
+            XCTAssertEqual(coordinator.persistenceGate.restoringWindowIDs, [1])
+            XCTAssertGreaterThan(steps.count, 1)
+            XCTAssertFalse(steps.contains(false))
+        }
+
+        /// The only window, with its tools on. Shared routing records and windows are put back afterwards.
+        @MainActor
+        private func makeSoleRoutableWindow() async throws -> WindowState {
+            let manager = ServerNetworkManager.shared
+            let previousWindows = WindowStatesManager.shared.allWindows
+            addTeardownBlock { @MainActor in
+                await manager.debugRestorePersistedRoutingFixtureForTesting()
+                WindowStatesManager.shared.allWindows = previousWindows
+            }
+            await manager.debugInstallPersistedRoutingFixtureForTesting(records: [])
+            let window = try await makeWindow(activeWorkspace: workspace(name: "Routable", root: "/tmp/routing-sole"))
+            addTeardownBlock { @MainActor in
+                _ = await window.mcpServer.setWindowToolsEnabled(false)
+                WindowStatesManager.shared.allWindows = []
+                WindowStatesManager.shared.clearInstanceAssignment(forWindowID: window.windowID)
+                await window.tearDown()
+            }
+            WindowStatesManager.shared.allWindows = [window]
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            let enabled = await window.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(enabled)
+            return window
+        }
+
+        /// Nil means `operation` needed the main thread, which is blocked until it answers.
+        @MainActor
+        private func answerWhileMainThreadIsBlocked<Answer: Sendable>(
+            _ operation: @escaping @Sendable () async throws -> Answer
+        ) throws -> Answer? {
+            let answer = OSAllocatedUnfairLock<Result<Answer, Error>?>(initialState: nil)
+            let answered = DispatchSemaphore(value: 0)
+            let task = Task.detached {
+                let result: Result<Answer, Error>
+                do { result = try await .success(operation()) } catch { result = .failure(error) }
+                answer.withLock { $0 = result }
+                answered.signal()
+            }
+            guard answered.wait(timeout: .now() + 10) == .success else {
+                task.cancel()
+                return nil
+            }
+            return try answer.withLock { $0 }?.get()
         }
 
         /// #1112: a registered window's real switch is held after the target ID is published and

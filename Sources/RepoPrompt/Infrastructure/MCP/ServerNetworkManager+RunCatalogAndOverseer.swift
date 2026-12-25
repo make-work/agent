@@ -318,7 +318,7 @@ extension ServerNetworkManager {
     ) async -> Data? {
         guard let snapshot, let windowID = runPolicyStateByRunID[snapshot.routeToken.runID]?.windowID else { return nil }
         let policy = effectivePolicyState(for: connectionID)
-        let disabled = if let startup { startup.disabled } else { await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools } }
+        let disabled = if let startup { startup.disabled } else { await ToolAvailability.disabledTools() }
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
             restricted: policy.restricted,
             additional: policy.additional.union(snapshot.additionalGrants),
@@ -1246,7 +1246,7 @@ extension ServerNetworkManager {
 
         // Resolve persisted stable affinity before considering any inferred binding.
         // A live-run affinity is checked separately below and remains its own authority.
-        let persistedResolution = await persistedRoutingResolution(for: connectionID)
+        let persistedResolution = persistedRoutingResolution(for: connectionID)
 
         // Preserve an explicit or already-authoritative binding exactly as before.
         if let existing = presentationWindowByConnection[connectionID] {
@@ -1260,7 +1260,7 @@ extension ServerNetworkManager {
 
         switch persistedResolution {
         case let .resolved(windowID):
-            guard await setAutomaticConnectionWindowMapping(connectionID, windowID: windowID) else {
+            guard setAutomaticConnectionWindowMapping(connectionID, windowID: windowID) else {
                 return nil
             }
             connectionLog("\(reason): restored persisted affinity for connection \(connectionID) to window \(windowID)")
@@ -1272,10 +1272,10 @@ extension ServerNetworkManager {
             break
         }
 
-        if let id = await MainActor.run(body: {
-            let manager = WindowStatesManager.shared
-            return manager.hasSoleRoutingScene ? manager.firstMCPEnabledWindow()?.windowID : nil
-        }), await setAutomaticConnectionWindowMapping(connectionID, windowID: id) {
+        let inventory = MCPRoutingInventory.shared.snapshot
+        if inventory.hasSoleScene, let id = inventory.windows.first(where: \.toolsEnabled)?.windowID,
+           setAutomaticConnectionWindowMapping(connectionID, windowID: id)
+        {
             return id
         }
 
@@ -1371,7 +1371,7 @@ extension ServerNetworkManager {
         if liveRunAffinity(for: newConnectionID) != nil {
             return nil
         }
-        let persistedResolution = await persistedRoutingResolution(for: newConnectionID)
+        let persistedResolution = persistedRoutingResolution(for: newConnectionID)
         if case .unresolved = persistedResolution {
             return nil
         }
@@ -1406,15 +1406,17 @@ extension ServerNetworkManager {
         return preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey)
     }
 
-    func setAutomaticConnectionWindowMapping(_ connectionID: UUID, windowID: Int) async -> Bool {
+    func setAutomaticConnectionWindowMapping(_ connectionID: UUID, windowID: Int) -> Bool {
         // Re-check immediately before publication: this setter is the last boundary
         // before presentationWindowByConnection and durable routing state can change.
         if liveRunAffinity(for: connectionID) != nil {
             return false
         }
-        switch await persistedRoutingResolution(for: connectionID) {
+        switch persistedRoutingResolution(for: connectionID) {
         case .none:
-            guard await WindowStatesManager.shared.hasSoleRoutingScene,
+            // The window was chosen as the only one. Save it only while that is still true.
+            let inventory = MCPRoutingInventory.shared.snapshot
+            guard inventory.hasSoleScene, inventory.window(withID: windowID)?.isClosing == false,
                   liveRunAffinity(for: connectionID) == nil,
                   presentationWindowByConnection[connectionID] == nil else { return false }
             setConnectionWindowMapping(connectionID, windowID: windowID)

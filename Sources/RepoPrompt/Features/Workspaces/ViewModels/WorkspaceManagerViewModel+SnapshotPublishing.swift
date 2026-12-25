@@ -441,7 +441,7 @@ extension WorkspaceManagerViewModel {
         )
     }
 
-    private nonisolated static func bindingCandidates(
+    nonisolated static func bindingCandidates(
         matchingWorkingDirs dirs: [String],
         workspaces: [WorkspaceModel],
         activeWorkspaceID: UUID?,

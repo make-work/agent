@@ -249,9 +249,9 @@ extension ServerNetworkManager {
             return restored
         }
 
-        if let preferredWindowID = await preferredWindowID(for: clientName, sessionKey: sessionKey),
+        if let preferredWindowID = preferredWindowID(for: clientName, sessionKey: sessionKey),
            runCatalogSocketIsCurrent(incarnation),
-           await setAutomaticConnectionWindowMapping(connectionID, windowID: preferredWindowID),
+           setAutomaticConnectionWindowMapping(connectionID, windowID: preferredWindowID),
            runCatalogSocketIsCurrent(incarnation)
         {
             await updateRoutingRecordForConnection(connectionID, clientID: clientName)
@@ -305,8 +305,8 @@ extension ServerNetworkManager {
             return
         }
 
-        if let preferredWindowID = await preferredWindowID(for: clientName, sessionKey: sessionKey),
-           await setAutomaticConnectionWindowMapping(connectionID, windowID: preferredWindowID)
+        if let preferredWindowID = preferredWindowID(for: clientName, sessionKey: sessionKey),
+           setAutomaticConnectionWindowMapping(connectionID, windowID: preferredWindowID)
         {
             connectionLog("Applying persisted routing affinity: client \(clientName) → window \(preferredWindowID)")
             await updateRoutingRecordForConnection(connectionID, clientID: clientName)
@@ -1599,7 +1599,7 @@ extension ServerNetworkManager {
         var support: MCPRouteToolSupport = if runPolicy?.purpose == .agentModeRun, let windowID {
             await resolvedRouteToolSupport(forConnection: connectionID, windowID: windowID)
         } else { .none }
-        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let disabled = await ToolAvailability.disabledTools()
         var isParented = false
         if let registration, let owner = registration.routeOwner, owner.identity.kind == .independent {
             let runID = registration.runID

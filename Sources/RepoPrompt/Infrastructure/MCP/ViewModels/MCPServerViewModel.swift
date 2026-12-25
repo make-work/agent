@@ -621,11 +621,14 @@ final class MCPServerViewModel: ObservableObject {
     /// The value becomes true only after domain registration succeeds.
     @Published private(set) var windowToolsEnabled: Bool = false {
         didSet {
+            onWindowToolsEnabledChange?()
             updateDashboardSubscriptionIfNeeded()
             recomputeCloseSafetyState()
         }
     }
 
+    /// Called synchronously, before anything else reacts to the switch.
+    var onWindowToolsEnabledChange: (() -> Void)?
     @Published private(set) var windowToolRegistrationFailureDescription: String?
     /// A per-window operational warning owned by the structure-settlement lease.
     /// It is intentionally separate from tool-registration failures because the

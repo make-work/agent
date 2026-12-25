@@ -82,6 +82,7 @@ class WindowState: ObservableObject {
     private(set) var isClosing: Bool = false {
         didSet {
             guard oldValue != isClosing else { return }
+            windowStatesManager?.publishRoutingInventory()
             // Exact candidate lookup excludes this window only after the flag changes.
             AgentSessionLinkCandidateReadinessSignal.didChange()
             WindowStatesManager.shared.schedulePreparedOversightCleanup()
@@ -193,7 +194,9 @@ class WindowState: ObservableObject {
 
     /// The sticky instance number assigned for this window's workspace, qualified by that workspace.
     /// Installed only by `setWorkspaceInstanceAssignment(_:)`; never allocated here.
-    @Published private(set) var workspaceInstanceAssignment: WorkspaceInstanceAssignment?
+    @Published private(set) var workspaceInstanceAssignment: WorkspaceInstanceAssignment? {
+        didSet { windowStatesManager?.publishRoutingInventory() }
+    }
 
     /// Durable restorable identity is separate from the fail-closed live routing pair. Never mix
     /// an incoming workspace's metadata with an outgoing assignment during publication/listener gaps.
@@ -480,7 +483,10 @@ class WindowState: ObservableObject {
     /// `WindowRestoreLifetime` for why the two lifetimes stay independent.
     var unusedNavigationRequest: UUID?
     private(set) var supersededStartupRestore = false
-    var restoreLifetime = WindowRestoreLifetime()
+    var restoreLifetime = WindowRestoreLifetime() {
+        didSet { windowStatesManager?.publishRoutingInventory() }
+    }
+
     var hasUnfinishedRestoreExecution: Bool {
         restoreLifetime.hasUnfinishedExecution
     }
@@ -737,6 +743,9 @@ class WindowState: ObservableObject {
         workspaceCatalogStore = composition.workspaceCatalogStore
         workspaceRuntimeRegistry = composition.workspaceRuntimeRegistry
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
+
+        workspaceManager.onRoutingFactsChange = { [weak manager] in manager?.publishRoutingInventory() }
+        mcpServer.onWindowToolsEnabledChange = { [weak manager] in manager?.publishRoutingInventory() }
 
         contextBuilderAgentViewModel.onRevealPendingQuestion = { [weak self] tabID in
             guard let self,

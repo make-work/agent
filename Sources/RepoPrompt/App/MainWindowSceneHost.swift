@@ -23,7 +23,10 @@ final class MainWindowSceneHost: ObservableObject {
     weak var nsWindow: NSWindow?
     var pendingRestorePlacement: WindowRestorePlacementPlanner.Placement?
     var restoredTabOrderIndex: Int?
-    private var closing = false
+    private var closing = false {
+        didSet { windowStatesManager?.publishRoutingInventory() }
+    }
+
     var isClosing: Bool {
         closing || state?.isClosing == true
     }

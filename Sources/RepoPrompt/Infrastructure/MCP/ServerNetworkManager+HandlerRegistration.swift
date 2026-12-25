@@ -656,14 +656,14 @@ extension ServerNetworkManager {
             nil
         }
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-        let (disabled, scopeExpiry): (Set<String>, Date?) = if let startup {
-            (startup.disabled, startup.scopeExpiry)
+        let disabled = if let startup { startup.disabled } else { await ToolAvailability.disabledTools() }
+        // Only an Agent connection has a grant to check, and grants live on the main thread.
+        let scopeExpiry: Date? = if let startup {
+            startup.scopeExpiry
+        } else if let offerRoute {
+            await Self.runCatalogScopeOfferExpiry(grantedTo: offerRoute.observerEndpoint.sessionID)
         } else {
-            await MainActor.run {
-                (ToolAvailabilityStore.shared.effectiveDisabledTools, offerRoute.flatMap {
-                    Self.runCatalogScopeOfferExpiry(grantedTo: $0.observerEndpoint.sessionID)
-                })
-            }
+            nil
         }
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         let linkExpiry: Date? = if let endpoint = offerRoute?.observerEndpoint {

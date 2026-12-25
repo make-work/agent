@@ -141,7 +141,9 @@ class WindowStatesManager: ObservableObject {
     /// Flag indicating the app is terminating. When true, observation-triggering
     /// operations should be skipped to prevent EXC_BAD_ACCESS crashes during shutdown.
     /// This is checked by views and view models before triggering updates.
-    private(set) var isTerminating = false
+    private(set) var isTerminating = false {
+        didSet { publishRoutingInventory() }
+    }
 
     /// Prevent accidental secondary instances
     let agentRuntimeStore: AgentSessionRuntimeStore
@@ -163,6 +165,7 @@ class WindowStatesManager: ObservableObject {
     ) {
         self.agentRuntimeStore = agentRuntimeStore ?? .shared
         self.touchesProcessWideState = touchesProcessWideState
+        routingInventory = touchesProcessWideState ? .shared : MCPRoutingInventory()
         customOpenMainWindow = openMainWindow
         customDiscardPendingIntent = discardPendingIntent
         customIsOpenerAvailable = isOpenerAvailable
@@ -182,6 +185,8 @@ class WindowStatesManager: ObservableObject {
         isSyncingRestorePreference = false
 
         configureRestoreCoordinator()
+        restoreCoordinator.onDispatchStateChange = { [weak self] in self?.publishRoutingInventory() }
+        publishRoutingInventory()
 
         if touchesProcessWideState {
             GlobalSettingsStore.shared.objectWillChange
@@ -222,7 +227,9 @@ class WindowStatesManager: ObservableObject {
     // ──────────────────────────────────────────────────────────────
 
     /// Native scenes retain their registration order even when activated out of order.
-    private(set) var sceneHosts: [MainWindowSceneHost] = []
+    private(set) var sceneHosts: [MainWindowSceneHost] = [] {
+        didSet { publishRoutingInventory() }
+    }
 
     var attachedSceneCount: Int {
         sceneHosts.count { !$0.isClosing && $0.placementOwner.nsWindow != nil }
@@ -248,6 +255,7 @@ class WindowStatesManager: ObservableObject {
                 materializedWindows.enumerated().map { ($1.windowID, $0) },
                 uniquingKeysWith: { _, _ in -1 }
             )
+            publishRoutingInventory()
             scheduleMCPApprovalHostUpdate()
         }
     }
@@ -480,6 +488,7 @@ class WindowStatesManager: ObservableObject {
     private let windowSessionWriter: WindowSessionDiskWriter
     let restoreCoordinator: WindowRestoreCoordinator
     private let touchesProcessWideState: Bool
+    let routingInventory: MCPRoutingInventory
     private let customOpenMainWindow: ((MainWindowOpenIntent) throws -> Void)?
     private let customDiscardPendingIntent: ((MainWindowOpenIntent) -> Void)?
     private let customIsOpenerAvailable: (() -> Bool)?
@@ -1442,30 +1451,32 @@ class WindowStatesManager: ObservableObject {
         allWindows.contains { $0.windowID == id }
     }
 
-    /// Check if a window exists and has MCP tools enabled.
-    func hasWindowWithMCPEnabled(_ id: Int) -> Bool {
-        allWindows.contains { $0.windowID == id && $0.mcpServer.windowToolsEnabled }
-    }
-
-    /// Get a window only if it exists and has MCP tools enabled.
-    func mcpEnabledWindow(withID id: Int) -> WindowState? {
-        allWindows.first { $0.windowID == id && $0.mcpServer.windowToolsEnabled }
-    }
-
-    /// Get the first window that has MCP tools enabled.
-    func firstMCPEnabledWindow() -> WindowState? {
-        allWindows.first { $0.mcpServer.windowToolsEnabled }
-    }
-
     /// Get all window IDs that have MCP tools enabled.
     func mcpEnabledWindowIDs() -> [Int] {
         allWindows.filter(\.mcpServer.windowToolsEnabled).map(\.windowID)
     }
 
-    /// Returns window count and multi-window mode status in a single call.
-    func windowCountAndMode() -> (count: Int, isMultiWindowActive: Bool) {
-        let count = routingSceneCount
-        return (count, !routingInventoryComplete || count > 1)
+    /// What tool calls route by. Every change to one of these facts must republish before its
+    /// main-actor turn ends: scenes, closing, restore progress, workspaces and the tools switch.
+    func publishRoutingInventory() {
+        routingInventory.publish(.init(
+            windows: materializedWindows.map { window in
+                let workspaceID = window.workspaceManager.activeWorkspaceID
+                return .init(
+                    windowID: window.windowID,
+                    windowIdentity: ObjectIdentifier(window),
+                    serverIdentity: ObjectIdentifier(window.mcpServer),
+                    workspaces: window.workspaceManager.workspaces,
+                    workspaceID: workspaceID,
+                    workspaceInstanceNumber: workspaceID.flatMap { window.workspaceInstanceNumber(for: $0) },
+                    toolsEnabled: window.mcpServer.windowToolsEnabled,
+                    isClosing: window.isClosing
+                )
+            },
+            sceneCount: routingSceneCount,
+            isComplete: routingInventoryComplete,
+            isTerminating: isTerminating
+        ))
     }
 
     // MARK: - App Termination
