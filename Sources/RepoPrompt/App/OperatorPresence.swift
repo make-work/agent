@@ -7,9 +7,9 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
-struct OperatorPresencePreferences: Equatable {
-    enum Scope: String { case overseersAndOptedIn, optedInOnly }
-    enum Mode: String, CaseIterable { case auto, on, off }
+struct OperatorPresencePreferences: Equatable, Sendable {
+    enum Scope: String, Sendable { case overseersAndOptedIn, optedInOnly }
+    enum Mode: String, CaseIterable, Sendable { case auto, on, off }
 
     static let scopeKey = "agentModeOperatorPresenceScope"
     static let inactivityKey = "agentModeOperatorPresenceInactivityMinutes"
@@ -123,19 +123,35 @@ final class OperatorPresenceCoordinator: ObservableObject {
         }
     }
 
-    /// A shown chat that shares presence, with the choices and grant that allow it. `listedState` checks those again.
-    private struct Listed {
-        let windowID: Int
-        let workspaceID, tabID: UUID
+    /// Plain lock-backed presence value for one live chat, readable from any thread without
+    /// hopping to the main actor. `OperatorPresenceCoordinator` is its sole writer.
+    private struct PublishedEntry {
+        let tabID: UUID
         let isHere: Bool
         var lastActivity: ContinuousClock.Instant
+        var deadline: ContinuousClock.Instant?
         let preferences: OperatorPresencePreferences
-        let mode: OperatorPresencePreferences.Mode
         let role: DomainAgentSessionLinkOutboundCommit?
+        let hasActiveParkedLink: Bool
+        let isLive: Bool
+        /// Non-nil only while exactly one unminimized window displays this chat and it shares presence.
+        var listedWindowID: Int?
+        var listedWorkspaceID: UUID?
+        var listedMode: OperatorPresencePreferences.Mode?
     }
 
+    private struct PublishedSnapshot {
+        var isActive = false
+        var entries: [UUID: PublishedEntry] = [:]
+    }
+
+    /// Process-wide reference to the active shared presence coordinator so off-main readers
+    /// (`OperatorPresenceRouting`, `AgentSessionLinkExecutionRuntime`) read its lock-backed value
+    /// synchronously without hopping to the main actor.
+    private nonisolated static let sharedValueCoordinator = OSAllocatedUnfairLock<OperatorPresenceCoordinator?>(initialState: nil)
+
     /// By chat.
-    private nonisolated let listed = OSAllocatedUnfairLock(initialState: [UUID: Listed]())
+    private nonisolated let published = OSAllocatedUnfairLock(initialState: PublishedSnapshot())
     /// `UserDefaults` is documented as thread-safe.
     private nonisolated(unsafe) let defaults: UserDefaults
     private let now: () -> ContinuousClock.Instant
@@ -198,46 +214,63 @@ final class OperatorPresenceCoordinator: ObservableObject {
     func start(in manager: WindowStatesManager?) {
         guard !isActive else { return }
         isActive = true
+        published.withLock { $0.isActive = true }
+        if let manager, manager === WindowStatesManager.shared {
+            Self.sharedValueCoordinator.withLock { $0 = self }
+        }
         preferencesChanged()
         self.manager = manager
         guard let manager else { return }
         // Another `UserDefaults` instance can write the same suite, so this cannot filter by object.
         NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in MainActor.assumeIsolated { self?.preferencesChanged() } }
+            .sink { [weak self] _ in
+                Task { [weak self] in self?.preferencesChanged() }
+            }
             .store(in: &observations)
         manager.agentRuntimeStore.writerInvalidations.sink { [weak self] id in
-            MainActor.assumeIsolated { self?.writerInvalidated(id) }
+            self?.writerInvalidated(id)
         }.store(in: &observations)
         manager.agentRuntimeStore.writerRunStateChanges.sink { [weak self] ids in
-            MainActor.assumeIsolated { ids.forEach { self?.refresh($0) } }
+            ids.forEach { self?.refresh($0) }
         }.store(in: &observations)
         GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
-            MainActor.assumeIsolated { self?.automaticWakePauseChanged(paused) }
+            self?.automaticWakePauseChanged(paused)
         }.store(in: &observations)
-        AgentSessionLinkRuntimeBridge.shared.delegationScopes.$revision.dropFirst().sink { [weak self] _ in
-            MainActor.assumeIsolated { self?.records.values.forEach { self?.reconcile($0, keepingResumable: true) } }
-        }.store(in: &observations)
+        AgentSessionLinkRuntimeBridge.shared.presentation.$scopeSnapshot
+            .map(\.revision)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.reconcileAllKeepingResumable()
+            }
+            .store(in: &observations)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.publisher(for: NSWorkspace.willSleepNotification).map { _ in true }
             .merge(with: workspace.publisher(for: NSWorkspace.didWakeNotification).map { _ in false })
-            .sink { [weak self] asleep in MainActor.assumeIsolated { self?.systemSleepChanged(asleep) } }
+            .sink { [weak self] asleep in
+                self?.systemSleepChanged(asleep)
+            }
             .store(in: &observations)
         inputMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
         ) { [weak self] event in
-            let isShortcut = MainActor.assumeIsolated {
-                if let state = OperatorPresenceShortcut.state(for: event) {
-                    self?.perform(state)
-                    return true
-                }
-                self?.noteInput(event)
-                return false
-            }
-            return isShortcut ? nil : event
+            self?.handleLocalInputEvent(event) ?? event
         }
         manager.allWindows.forEach { $0.refreshOperatorPresence() }
         refreshRetainedWriters()
+    }
+
+    private func reconcileAllKeepingResumable() {
+        records.values.forEach { reconcile($0, keepingResumable: true) }
+    }
+
+    private func handleLocalInputEvent(_ event: NSEvent) -> NSEvent? {
+        if let state = OperatorPresenceShortcut.state(for: event) {
+            perform(state)
+            return nil
+        }
+        noteInput(event)
+        return event
     }
 
     private func refreshRetainedWriters() {
@@ -249,7 +282,13 @@ final class OperatorPresenceCoordinator: ObservableObject {
     func stop() {
         guard isActive else { return }
         isActive = false
-        listed.withLock { $0.removeAll() }
+        published.withLock {
+            $0.isActive = false
+            $0.entries.removeAll()
+        }
+        Self.sharedValueCoordinator.withLock {
+            if $0 === self { $0 = nil }
+        }
         observations.removeAll()
         inputMonitor.map(NSEvent.removeMonitor)
         inputMonitor = nil
@@ -257,44 +296,124 @@ final class OperatorPresenceCoordinator: ObservableObject {
         manager?.allWindows.forEach { $0.operatorPresence.clear() }
     }
 
+    /// Lock-backed activity flag readable from any thread without hopping to the main actor.
+    nonisolated var isActiveValue: Bool {
+        published.withLock(\.isActive)
+    }
+
+    /// Lock-backed activity flag for the shared coordinator, readable from any thread.
+    nonisolated static var sharedIsActive: Bool {
+        sharedValueCoordinator.withLock { $0 }?.isActiveValue ?? false
+    }
+
+    /// Readable from any thread without hopping to the main actor. Nil unless the live writer
+    /// (displayed or hidden) shares presence right now under the current stored preferences.
+    nonisolated func presenceState(
+        for sessionID: UUID,
+        tabID: UUID? = nil,
+        at now: ContinuousClock.Instant = .now
+    ) -> OperatorPresenceState? {
+        let (active, entry) = published.withLock { ($0.isActive, $0.entries[sessionID]) }
+        guard active, let entry, entry.isLive, tabID == nil || entry.tabID == tabID else { return nil }
+        let stored = OperatorPresencePreferences(defaults)
+        let modes = OperatorPresencePreferences.sessionModes(in: defaults)
+        switch OperatorPresencePreferences.mode(for: sessionID, in: modes) {
+        case .on:
+            break
+        case .off, nil:
+            return nil
+        case .auto:
+            guard stored.scope == .overseersAndOptedIn,
+                  entry.role?.withLiveGrant({ true }) == true || entry.hasActiveParkedLink
+            else { return nil }
+        }
+        let isOverdue = entry.isHere && entry.deadline.map { now >= $0 } ?? false
+        return entry.isHere && !isOverdue ? .here : .away
+    }
+
+    /// Readable from any thread via the shared coordinator's lock-backed value.
+    nonisolated static func sharedPresenceState(
+        for sessionID: UUID,
+        tabID: UUID? = nil,
+        at now: ContinuousClock.Instant = .now
+    ) -> OperatorPresenceState? {
+        sharedValueCoordinator.withLock { $0 }?.presenceState(for: sessionID, tabID: tabID, at: now)
+    }
+
+    /// Readable from any thread via the shared coordinator's lock-backed window listing.
+    nonisolated static func sharedListedState(
+        windowID: Int, workspaceID: UUID?, tabID: UUID?, at now: ContinuousClock.Instant = .now
+    ) -> String? {
+        sharedValueCoordinator.withLock { $0 }?.listedState(
+            windowID: windowID, workspaceID: workspaceID, tabID: tabID, at: now
+        )
+    }
+
     /// Readable from any thread. Nil unless the window shows this tab's chat and it shares presence now: a stored
     /// choice that is not applied yet, or a link that is no longer live, already hides it.
     nonisolated func listedState(
         windowID: Int, workspaceID: UUID?, tabID: UUID?, at now: ContinuousClock.Instant = .now
     ) -> String? {
-        let match = listed.withLock { listed in
-            listed.first { $0.value.windowID == windowID && $0.value.workspaceID == workspaceID && $0.value.tabID == tabID }
+        let match = published.withLock { snapshot -> (UUID, PublishedEntry)? in
+            guard snapshot.isActive else { return nil }
+            return snapshot.entries.first {
+                $0.value.listedWindowID == windowID
+                    && $0.value.listedWorkspaceID == workspaceID
+                    && $0.value.tabID == tabID
+            }
         }
-        guard let (sessionID, entry) = match, entry.preferences == OperatorPresencePreferences(defaults),
-              entry.mode == OperatorPresencePreferences.mode(for: sessionID, in: OperatorPresencePreferences.sessionModes(in: defaults)),
-              entry.mode == .on || entry.role?.withLiveGrant({ true }) == true
+        guard let (sessionID, entry) = match,
+              let listedMode = entry.listedMode,
+              entry.preferences == OperatorPresencePreferences(defaults),
+              listedMode == OperatorPresencePreferences.mode(for: sessionID, in: OperatorPresencePreferences.sessionModes(in: defaults)),
+              listedMode == .on || entry.role?.withLiveGrant({ true }) == true
         else { return nil }
         let isRecent = entry.preferences.inactivityMinutes.map { now < entry.lastActivity.advanced(by: .seconds($0 * 60)) } ?? true
         return (entry.isHere && isRecent ? OperatorPresenceState.here : .away).rawValue
     }
 
-    /// Lists the chat only while exactly one unminimized window shows it.
+    /// Refreshes the session's lock-backed value and lists it only while exactly one unminimized window shows it.
     fileprivate func list(_ sessionID: UUID) {
+        guard isActive, let record = records[sessionID] else {
+            published.withLock { $0.entries[sessionID] = nil }
+            return
+        }
+        let live = isLive(record)
+        let parked = record.parkable.contains { isParked($0.key, $0.value) }
         let windowID = uniqueWindow(for: sessionID)
         let presenter = presenters[sessionID]?.allObjects.first { $0.target?.windowID == windowID }
-        let entry: Listed? = if let target = presenter?.target, let record = presenter?.record, shares(record),
-                                let mode = mode(for: sessionID)
-        {
-            Listed(
-                windowID: target.windowID, workspaceID: target.workspaceID, tabID: target.tabID,
-                isHere: record.current == .here, lastActivity: record.lastActivity,
-                preferences: preferences, mode: mode, role: record.role
-            )
-        } else {
-            nil
-        }
-        listed.withLock { $0[sessionID] = entry }
+        let listedTarget: (windowID: Int, workspaceID: UUID, mode: OperatorPresencePreferences.Mode)? =
+            if let target = presenter?.target, presenter?.record === record, shares(record),
+               let mode = mode(for: sessionID)
+            {
+                (target.windowID, target.workspaceID, mode)
+            } else {
+                nil
+            }
+        let entry = PublishedEntry(
+            tabID: record.carrier.endpoint.tabID,
+            isHere: record.isHere,
+            lastActivity: record.lastActivity,
+            deadline: record.deadline,
+            preferences: preferences,
+            role: record.role,
+            hasActiveParkedLink: parked,
+            isLive: live,
+            listedWindowID: listedTarget?.windowID,
+            listedWorkspaceID: listedTarget?.workspaceID,
+            listedMode: listedTarget?.mode
+        )
+        published.withLock { $0.entries[sessionID] = entry }
     }
 
     /// Its window may only be replacing its registration, so another window showing the chat is not
     /// treated as the only one before this main-thread turn ends.
     fileprivate func unlist(_ sessionID: UUID) {
-        listed.withLock { $0[sessionID] = nil }
+        published.withLock {
+            $0.entries[sessionID]?.listedWindowID = nil
+            $0.entries[sessionID]?.listedWorkspaceID = nil
+            $0.entries[sessionID]?.listedMode = nil
+        }
         Task { list(sessionID) }
     }
 
@@ -302,7 +421,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     private func writerInvalidated(_ sessionID: UUID) {
         let current = manager?.agentRuntimeStore.resolveWriter(sessionID: sessionID)
         if case let .unique(writer)? = current, writer.identity == records[sessionID]?.carrier.writer { return }
-        listed.withLock { $0[sessionID] = nil }
+        published.withLock { $0.entries[sessionID] = nil }
     }
 
     func uniqueWindow(for sessionID: UUID) -> Int? {
@@ -395,6 +514,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     }
 
     private func drop(_ sessionID: UUID) {
+        published.withLock { $0.entries[sessionID] = nil }
         records.removeValue(forKey: sessionID).map(endSharing)
     }
 
@@ -551,7 +671,8 @@ final class OperatorPresenceCoordinator: ObservableObject {
     func sample(_ session: AgentTabSession) -> OperatorPresenceState? {
         guard let id = session.activeAgentSessionID, let record = records[id],
               record.carrier.endpoint.tabID == session.tabID, shares(record) else { return nil }
-        return record.current
+        list(id)
+        return presenceState(for: id, tabID: session.tabID, at: now())
     }
 
     fileprivate func set(_ state: OperatorPresenceState, _ record: Record) {
@@ -568,6 +689,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
             record.timer?.cancel()
             (record.timer, record.deadline, record.occupancy) = (nil, nil, nil)
         }
+        list(record.sessionID)
         if changed { publish(record.sessionID) }
     }
 
@@ -575,7 +697,10 @@ final class OperatorPresenceCoordinator: ObservableObject {
     private func schedule(_ record: Record) {
         let previous = record.deadline
         record.deadline = preferences.inactivityMinutes.map { record.lastActivity.advanced(by: .seconds($0 * 60)) }
-        listed.withLock { [id = record.sessionID, time = record.lastActivity] in $0[id]?.lastActivity = time }
+        published.withLock { [id = record.sessionID, time = record.lastActivity, deadline = record.deadline] in
+            $0.entries[id]?.lastActivity = time
+            $0.entries[id]?.deadline = deadline
+        }
         guard let deadline = record.deadline else {
             record.timer?.cancel()
             (record.timer, record.occupancy) = (nil, nil)
@@ -584,7 +709,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
         if record.occupancy == nil, let session = record.carrier.runtime?.sessions[record.carrier.endpoint.tabID] {
             // A blocker that changes after the deadline must not turn a late expiry into a message.
             record.occupancy = session.monitorReadinessChangePublisher.merge(with: session.operatorPresenceOccupancySignal)
-                .sink { [weak self, weak record] in MainActor.assumeIsolated { _ = record.map { self?.settleIfOverdue($0) } } }
+                .sink { [weak self, weak record] in _ = record.map { self?.settleIfOverdue($0) } }
         }
         if record.timer != nil, let previous, previous <= deadline { return }
         record.timer?.cancel()
@@ -600,7 +725,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     private func expire(_ record: Record) {
         // Stay silent if the stored preferences changed and that change is not applied yet.
         let isCurrent = preferences == OperatorPresencePreferences(defaults)
-        let minutes = isCurrent && preferences.announcesAway && !isAsleep && !GlobalSettingsStore.shared.automaticWakesPaused()
+        let minutes = isCurrent && preferences.announcesAway && !isAsleep && !GlobalSettingsStore.sharedSessionSettings().automaticWakesPaused
             ? preferences.inactivityMinutes : nil
         record.timer = nil // This runs on that task; cancelling it would refuse the message below.
         set(.away, record)
@@ -654,6 +779,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
 
     /// Also redraws a displayed overseer whose parked link depends on this chat's open tab.
     private func publish(_ sessionID: UUID) {
+        list(sessionID)
         for (id, panes) in presenters where id == sessionID
             || records[id]?.parkable.values.contains(where: { $0.targetEndpoint.sessionID == sessionID }) == true
         {
@@ -1187,8 +1313,12 @@ extension WindowState {
 
 extension AgentSessionLinkExecutionRuntime {
     func operatorPresence(for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID) -> OperatorPresenceState? {
-        guard commands.isAvailable(), !dispatchID.isHeadlessRun, sessions[session.tabID] === session else { return nil }
-        return operatorPresenceOwner()?.sample(session)
+        guard commands.isAvailable(), !dispatchID.isHeadlessRun, sessions[session.tabID] === session,
+              let sessionID = session.activeAgentSessionID else { return nil }
+        if let customOwner = customOperatorPresenceOwner {
+            return customOwner()?.sample(session)
+        }
+        return operatorPresenceValue(sessionID, session.tabID)
     }
 
     private func operatorAnnouncementIsUnblocked(_ session: TabSession) -> Bool {

@@ -15,7 +15,7 @@ extension AgentSessionLinkExecutionRuntime {
         _ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
         ignoresAutomaticWakePause: Bool = false
     ) -> Bool {
-        guard ignoresAutomaticWakePause || !GlobalSettingsStore.shared.automaticWakesPaused(),
+        guard ignoresAutomaticWakePause || !GlobalSettingsStore.sharedSessionSettings().automaticWakesPaused,
               !session.claudeContextBlocksAutoWake,
               session.oversight.periodicIdleWakeEnabled,
               session.permitsBoundOperationAndSave,
@@ -64,9 +64,8 @@ extension AgentSessionLinkExecutionRuntime {
            session.oversight.periodicIdleWakeEnabled || session.oversight.pendingAutoWake?.isPeriodic == true
         {
             session.oversight.periodicObservation = session.monitorReadinessChangePublisher
-                .receive(on: DispatchQueue.main)
                 .sink { [weak self, weak session] _ in
-                    MainActor.assumeIsolated {
+                    Task { [weak self, weak session] in
                         guard let self, let session, self.sessions[endpoint.tabID] === session else { return }
                         self.agentSessionLinkReconcilePeriodicWake(for: endpoint)
                     }
@@ -108,7 +107,7 @@ extension AgentSessionLinkExecutionRuntime {
         let token = UUID()
         session.oversight.periodicDeadline = deadline
         session.oversight.periodicDeadlineToken = token
-        session.oversight.periodicDeadlineTask = Task { @MainActor [weak self] in
+        session.oversight.periodicDeadlineTask = Task { [weak self] in
             do { try await clock.sleepUntil(deadline) } catch { return }
             guard !Task.isCancelled else { return }
             self?.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: token, deadline: deadline)

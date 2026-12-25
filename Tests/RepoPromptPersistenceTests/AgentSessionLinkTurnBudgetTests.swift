@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import RepoPromptPersistence
 import XCTest
 
@@ -490,5 +491,77 @@ final class AgentSessionLinkTurnBudgetTests: XCTestCase {
                 "Incompatible table must not be replaced for \(entry.label)"
             )
         }
+    }
+
+    /// Two concurrent off-main spends for a bidirectional pair (A -> B and B -> A) must each
+    /// charge exactly once, reach Hold at the limit, and Resume via CAS while the main thread is blocked.
+    func testConcurrentBidirectionalPairChargingHoldAndResumeOffMainWhileMainThreadIsBlocked() async throws {
+        let (store, root, _) = makeStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try store.ensureTurnUsageTable()
+        let pair = try XCTUnwrap(OverseerTurnUsagePair(UUID(), UUID()))
+
+        let summary = try await Task.detached(priority: .userInitiated) { () throws -> (Int, Int, Int64, Bool, Int, Int64) in
+            let releaseMain = DispatchSemaphore(value: 0)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                    releaseMain.wait()
+                }
+            }
+            defer { releaseMain.signal() }
+
+            let ready = DispatchSemaphore(value: 0)
+            let go = DispatchSemaphore(value: 0)
+            let group = DispatchGroup()
+            let outcomesLock = OSAllocatedUnfairLock(initialState: [Result<OverseerTurnSpendOutcome, Error>]())
+
+            for _ in 0 ..< 2 {
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    ready.signal()
+                    go.wait()
+                    let outcome = Result { try store.spendTurn(pair: pair, limit: 2) }
+                    outcomesLock.withLock { $0.append(outcome) }
+                    group.leave()
+                }
+            }
+
+            ready.wait()
+            ready.wait()
+            go.signal()
+            go.signal()
+            group.wait()
+
+            let outcomes = outcomesLock.withLock { $0 }
+            let debitedCount = try outcomes.reduce(into: 0) { count, result in
+                if case .debited = try result.get() { count += 1 }
+            }
+            let afterBoth = try store.readTurnUsage(pairs: [pair])
+            let usedAfterBoth = afterBoth.first?.used ?? -1
+            let revisionAfterBoth = afterBoth.first?.revision ?? -1
+
+            let third = try store.spendTurn(pair: pair, limit: 2)
+            let heldAtLimit: Bool = if case .exhausted = third { true } else { false }
+
+            let resumed = try store.resumeTurnUsage(
+                pair: pair,
+                expectedRevision: revisionAfterBoth,
+                expectedUsed: usedAfterBoth,
+                limit: 2
+            )
+            let (usedAfterResume, revisionAfterResume): (Int, Int64) = switch resumed {
+            case let .resumed(record): (record.used, record.revision)
+            case .stale: (-1, -1)
+            }
+            return (debitedCount, usedAfterBoth, revisionAfterBoth, heldAtLimit, usedAfterResume, revisionAfterResume)
+        }.value
+
+        XCTAssertEqual(summary.0, 2, "Both bidirectional spends must debit cleanly")
+        XCTAssertEqual(summary.1, 2)
+        XCTAssertEqual(summary.2, 2)
+        XCTAssertTrue(summary.3, "Third spend at limit must enter Hold")
+        XCTAssertEqual(summary.4, 0, "CAS Resume must reset pair usage to zero")
+        XCTAssertEqual(summary.5, 3, "CAS Resume must advance revision")
     }
 }

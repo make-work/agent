@@ -316,7 +316,7 @@ extension AgentSessionLinkExecutionRuntime {
             }
             defer { session.codexDispatchSerialGate.finish(ticket) }
             var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
-            @MainActor func isCurrent() -> Bool {
+            func isCurrent() -> Bool {
                 command.isCurrent && environment.resourcesAreCurrent() && (turn.turnBudgetReleaseIsCurrent?() ?? true)
                     && (capturedWorkspace?.isCurrent() ?? true)
                     && stopFence.permitsStart(of: session)
@@ -431,11 +431,11 @@ extension AgentSessionLinkExecutionRuntime {
         session: TabSession, text: String, row: AgentChatItem, providerTaggedFiles: [AgentTaggedFileAttachment],
         rollback: AgentTurnUserAnchorRollbackState, draftText: String, workflow: AgentWorkflowDefinition?, workflowGeneration: UInt64?,
         localComposerCandidate: UUID?, skipsSlashExpansion: Bool, sink: AgentSessionLinkManagedSteerSink? = nil,
-        rejectedPresentation: ((String) -> Void)? = nil
+        rejectedPresentation: (@MainActor (String) -> Void)? = nil
     ) {
         guard let owner = scope, let membership = owner.membership(of: session) else { return }
         let command = instructionCommand(for: session)
-        let reject: (String) -> Void = { message in
+        let reject: @MainActor (String) -> Void = { message in
             guard membership.isCurrent, command?.writer.ownsPersistentClaim ?? true else {
                 sink?.resolve(.unconfirmed(message: message))
                 return
@@ -488,7 +488,7 @@ extension AgentSessionLinkExecutionRuntime {
         taggedFiles: [AgentTaggedFileAttachment] = [], skipsSlashExpansion: Bool = false,
         localComposerCandidate: UUID? = nil, environment: ManagedInputEnvironment?, stop: AgentRunStartStopFence? = nil,
         releaseIsCurrent: (@Sendable () -> Bool)? = nil,
-        rejectInput: @escaping (String) -> Void, acceptInput: @escaping () -> Void
+        rejectInput: @escaping @MainActor (String) -> Void, acceptInput: @escaping MainRead<Void>
     ) {
         let owner = command.writer.scope
         let session = command.writer.session
@@ -505,7 +505,7 @@ extension AgentSessionLinkExecutionRuntime {
             }
             defer { session.codexDispatchSerialGate.finish(ticket) }
             var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
-            @MainActor func isCurrent() -> Bool {
+            func isCurrent() -> Bool {
                 guard let waitID else { return false }
                 return command.isCurrent && (stop?.permitsStart(of: session) ?? true) && (releaseIsCurrent?() ?? true)
                     && (environment?.resourcesAreCurrent() ?? true) && (capturedWorkspace?.isCurrent() ?? true)
@@ -518,7 +518,7 @@ extension AgentSessionLinkExecutionRuntime {
                     && session.codexController.map(ObjectIdentifier.init) == controllerID
             }
             var ownsDispatchClaim = false
-            @MainActor func reject(_ message: String = "The waiting request changed before the provider received this reply.") {
+            func reject(_ message: String = "The waiting request changed before the provider received this reply.") {
                 if ownsDispatchClaim { agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID) }
                 rejectInput(message)
             }

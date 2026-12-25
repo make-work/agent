@@ -66,19 +66,38 @@ extension AgentSessionLinkExecutionRuntime {
         )
     }
 
+    struct SetModelCommand {
+        let candidate: AgentSessionLinkEndpointCandidate
+        let modelID: String
+        let liveness: AgentSessionLinkSendLivenessProbe
+        let availability: MainRead<AgentModelCatalog.AvailabilityContext?>
+        var roleSelectionProvider: AgentMCPSelectionResolver.RoleSelectionProvider?
+        let reauthorize: SendCommitAuthorization
+    }
+
     /// The exact writer owns the final suspension and synchronous configuration commit. Catalog
     /// availability is a host resource input; neither a presenter nor a window index elects the writer.
     func agentSessionLinkPerformSetModel(
         to candidate: AgentSessionLinkEndpointCandidate,
         modelID: String,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        availability: @escaping @MainActor () -> AgentModelCatalog.AvailabilityContext?,
+        availability: @escaping MainRead<AgentModelCatalog.AvailabilityContext?>,
         roleSelectionProvider: AgentMCPSelectionResolver.RoleSelectionProvider? = nil,
-        reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        reauthorize: @escaping SendCommitAuthorization
     ) async -> AgentSessionLinkModelOutcome {
-        guard let command = admit(candidate),
+        await perform(SetModelCommand(
+            candidate: candidate, modelID: modelID, liveness: liveness,
+            availability: availability, roleSelectionProvider: roleSelectionProvider, reauthorize: reauthorize
+        ))
+    }
+
+    func perform(_ setModelCommand: SetModelCommand) async -> AgentSessionLinkModelOutcome {
+        let (candidate, modelID, liveness) = (setModelCommand.candidate, setModelCommand.modelID, setModelCommand.liveness)
+        let (availability, roleSelectionProvider, reauthorize) = (setModelCommand.availability, setModelCommand.roleSelectionProvider, setModelCommand.reauthorize)
+        guard let verified = verifyTargetIdentity(candidate),
               liveness().permitsDelivery, !Task.isCancelled else { return .blocked(.endpointInvalidated) }
-        let session = command.writer.session
+        let command = verified.command
+        let session = verified.session
         if Self.otherAgent(in: modelID, than: session) != nil {
             return await agentSessionLinkSwitchProvider(
                 to: modelID, candidate: candidate, command: command,
@@ -268,7 +287,7 @@ extension AgentSessionLinkExecutionRuntime {
             session.isDirty = true
             writer.scope.persistence.scheduleSave(for: session)
             writer.scope.presentation.modelConfigurationChanged(session, selection: selection)
-            Task { @MainActor in
+            Task {
                 guard writer.isCurrent else { return }
                 writer.scope.mcp.handleObservedMCPStateChange(for: session)
             }

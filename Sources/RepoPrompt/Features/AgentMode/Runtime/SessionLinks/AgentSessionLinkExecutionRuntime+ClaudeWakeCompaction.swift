@@ -24,7 +24,7 @@ extension AgentSessionLinkExecutionRuntime {
               session.selfCompactState.parkedNote == nil,
               let pressure = ClaudeWakeContextPressure.current(for: session),
               pressure.isHigh(
-                  thresholdPercent: GlobalSettingsStore.shared.claudeWakeCompactionThresholdPercent(),
+                  thresholdPercent: GlobalSettingsStore.sharedSessionSettings().claudeWakeCompactionThresholdPercent,
                   pendingOverseerMessageBytes: pendingMessageBytes
               ),
               let conversation = session.providerSessionID,
@@ -75,7 +75,7 @@ extension AgentSessionLinkExecutionRuntime {
               session.claudeController.map({ ObjectIdentifier($0 as AnyObject) }) == admission.controllerID,
               session.selectedModelRaw == admission.model,
               ClaudeWakeContextPressure.current(for: session)?.isHigh(
-                  thresholdPercent: GlobalSettingsStore.shared.claudeWakeCompactionThresholdPercent(),
+                  thresholdPercent: GlobalSettingsStore.sharedSessionSettings().claudeWakeCompactionThresholdPercent,
                   pendingOverseerMessageBytes: pendingOverseerMessageRenderedBytes(
                       for: session,
                       requiredOccurrence: attempt.requiredOverseerMessageOccurrence

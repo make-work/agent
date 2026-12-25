@@ -4,6 +4,18 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 extension AgentSessionLinkExecutionRuntime {
+    typealias WakeCommand = AgentSessionLinkWakeCommand
+
+    func perform(_ wakeCommand: WakeCommand) {
+        switch wakeCommand {
+        case let .noteOpportunity(snapshot, endpoint): agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
+        case let .cancel(endpoint, reason): cancelAgentSessionLinkAutoWake(for: endpoint, reason: reason)
+        case let .clearSuppression(endpoint): agentSessionLinkClearAutoWakeSuppression(for: endpoint)
+        case let .noteRoutineIntervalChanged(endpoint): agentSessionLinkNoteRoutineWakeIntervalChanged(for: endpoint)
+        case let .reconcilePeriodic(endpoint): agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        }
+    }
+
     /// Endpoint-addressed scheduling hint, driven by every authoritative queue publication.
     ///
     /// There is no timer and no event bus: a dropped publication is recovered by the next complete
@@ -351,7 +363,7 @@ extension AgentSessionLinkExecutionRuntime {
         else {
             return
         }
-        attempt.task = Task { @MainActor [weak self] in
+        attempt.task = Task { [weak self] in
             await self?.agentSessionLinkRunAutoWake(wakeID: wakeID, endpoint: endpoint)
         }
         session.oversight.pendingAutoWake = attempt
@@ -759,7 +771,7 @@ extension AgentSessionLinkExecutionRuntime {
             }
             return true
         }
-        @MainActor func abandonPendingWake() {
+        func abandonPendingWake() {
             if let claim = agentSessionLinkPromptClaimStore.pendingClaim(
                 dispatchID: effectiveID,
                 observerSessionID: attempt.observerEndpoint.sessionID
