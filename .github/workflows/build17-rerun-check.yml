@@ -1,0 +1,39 @@
+name: Build 17 rerun check
+on:
+  push:
+    branches: [ci/build17-rerun-check]
+permissions:
+  contents: read
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - run: echo "attempt ${{ github.run_attempt }}" > made.txt
+      - id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: made-${{ github.run_id }}-${{ github.run_attempt }}
+          path: made.txt
+          retention-days: 1
+  second:
+    needs: first
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - if: github.run_attempt == 1
+        run: sleep 300
+  third:
+    needs: [first, second]
+    if: success()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          artifact-ids: ${{ needs.first.outputs.artifact }}
+          merge-multiple: true
+          path: got
+      - run: grep -Fx 'attempt 1' got/made.txt
