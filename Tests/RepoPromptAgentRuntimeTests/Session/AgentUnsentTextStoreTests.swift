@@ -179,15 +179,24 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         window.drafts.store(tabID: session.tabID, text: "")
 
         let chat = payload(of: session)
-        var earlier = AgentSession(name: "Chat")
-        earlier.savedAt = .distantPast
         session.pendingInstructions = []
-        window.drafts.chatSaved(earlier, for: session)
+        var sent = payload(of: session)
+        window.drafts.chatSaved(sent, for: session)
         await window.save()
-        XCTAssertEqual(try saved()[session.tabID], ["yes"], "This save began before the message was queued")
-        window.drafts.chatSaved(payload(of: session), for: session)
+        XCTAssertEqual(try saved()[session.tabID], ["yes"], "That save has neither the waiting message nor its row")
+        let row = try AgentChatItem.user("yes", id: XCTUnwrap(queued.queuedTurn).id)
+        sent.transcript = .init(turns: [.init(request: .init(from: row), startedAt: row.timestamp)])
+        window.drafts.chatSaved(sent, for: session)
         await window.save()
         XCTAssertEqual(try saved(), [:], "It was sent")
+
+        session.pendingInstructions = [queued]
+        window.drafts.keepQueued(queued, for: session)
+        session.pendingInstructions = []
+        window.returnMessage("yes", to: session)
+        await window.save()
+        XCTAssertEqual(try saved()[session.tabID], ["yes"], "The composer's own entry replaces the copy")
+        window.drafts.store(tabID: session.tabID, text: "")
 
         session.pendingInstructions = [queued]
         window.drafts.keepQueued(queued, for: session)

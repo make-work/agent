@@ -547,7 +547,7 @@ package final class AgentSessionRuntimeStore {
                     attachments += scheduled.instruction.followUpAttachments
                     attachments += scheduled.queuedInstructions.flatMap(\.instruction.followUpAttachments)
                 }
-                attachments += session.composerState.dispatchingFiles.values.flatMap(\.self)
+                attachments += session.composerState.dispatchingFiles
                 switch session.attachmentTurnState {
                 case .idle: break
                 case let .reserved(_, turnAttachments), let .consumed(_, turnAttachments):

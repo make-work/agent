@@ -48,7 +48,7 @@ package final class AgentSessionRunContinuationRuntime {
                     guard let owner = scope else { return }
                     let originalMembership = owner.membership(of: session)
                     let launch = prepareSessionLaunch(session)
-                    enqueue(owner: owner, session: session, turn: instruction.queuedTurn) { [self] in
+                    enqueue(owner: owner, session: session, queued: instruction.queuedTurn == nil ? nil : instruction) { [self] in
                         guard instruction.queuedTurn == nil || originalMembership?.isCurrent == true else { return }
                         await performFollowUp(session: session, instruction: instruction, launch: launch)
                     }
@@ -82,14 +82,14 @@ package final class AgentSessionRunContinuationRuntime {
     @discardableResult
     private func enqueue(
         owner: AgentSessionRuntimeStore.Scope, session: AgentTabSession,
-        turn: AgentQueuedComposerTurn? = nil, operation: @escaping () async -> Void
+        queued: AgentRunPendingInstruction? = nil, operation: @escaping () async -> Void
     ) -> Task<Void, Never> {
-        if let turn, !turn.attachments.isEmpty { session.composerState.dispatchingFiles[turn.id] = turn.attachments }
+        if let queued { session.composerState.dispatching.append(queued) }
         let identity = ObjectIdentifier(session)
         let id = UUID()
         let task = Task { [self, owner] in
             defer {
-                if let turn { session.composerState.dispatchingFiles[turn.id] = nil }
+                if let turn = queued?.queuedTurn { session.composerState.endDispatch(turn.id) }
                 pendingStarts[identity]?.removeValue(forKey: id)
                 if pendingStarts[identity]?.isEmpty == true { pendingStarts.removeValue(forKey: identity) }
                 owner.noteSettlementChanged()
@@ -390,7 +390,7 @@ package final class AgentSessionRunContinuationRuntime {
         guard let owner = scope else { return }
         let instruction = instruction.retainingStopFence(instruction.stopFence ?? AgentRunStartStopFence(session: session))
         let originalMembership = owner.membership(of: session)
-        await enqueue(owner: owner, session: session, turn: instruction.queuedTurn) { [self] in
+        await enqueue(owner: owner, session: session, queued: instruction.queuedTurn == nil ? nil : instruction) { [self] in
             guard instruction.queuedTurn == nil || originalMembership?.isCurrent == true else { return }
             await performFollowUp(session: session, instruction: instruction, launch: launch)
         }.value
@@ -452,6 +452,7 @@ package final class AgentSessionRunContinuationRuntime {
             membership?.isCurrent == true && session.persistentSessionBindingIdentity == fence.binding
         }
         func recover(_ reason: String? = nil, clearReservation: Bool = true) {
+            session.composerState.endDispatch(turn.id)
             guard isCurrent() else { return }
             if clearReservation { session.mcpFollowUpRunPending = false }
             if owner.drafts.recoverRetiringTurn(instruction, for: session) {
@@ -470,7 +471,6 @@ package final class AgentSessionRunContinuationRuntime {
             )
             owner.appHooks.onObservedMCPStateChange(session)
         }
-        defer { session.composerState.dispatchingFiles[turn.id] = nil }
         if !turn.attachments.isEmpty {
             guard session.selectedAgent.usesClaudeNativeRuntime || session.selectedAgent.acpProviderID != nil
                 || session.selectedAgent == .codexExec
@@ -478,7 +478,6 @@ package final class AgentSessionRunContinuationRuntime {
                 recover("This provider cannot start the queued file turn.")
                 return
             }
-            session.composerState.dispatchingFiles[turn.id] = turn.attachments
             let missing = await Task.detached(priority: .userInitiated) { [files = turn.attachments] in
                 AgentQueuedDraft.unavailableFiles(files)
             }.value
@@ -512,7 +511,7 @@ package final class AgentSessionRunContinuationRuntime {
         if !turn.attachments.isEmpty {
             outcome.onQueuedFileReservation = { id in
                 settleFiles = owner.appHooks.protectQueuedFiles(session, id)
-                session.composerState.dispatchingFiles[turn.id] = nil
+                session.composerState.endDispatch(turn.id)
             }
         }
         func settleRow(sent: Bool, reason: String? = nil, producerInstalled: Bool) {

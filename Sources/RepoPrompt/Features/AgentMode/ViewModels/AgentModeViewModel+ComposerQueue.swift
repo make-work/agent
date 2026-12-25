@@ -244,8 +244,8 @@ extension AgentModeViewModel {
             releaseComposerSubmitClaim(claim)
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
-        // The claim owns the text and this hold keeps the files until the message is accepted or returned.
-        if !turn.attachments.isEmpty { session.composerState.dispatchingFiles[id] = turn.attachments }
+        // The claim owns the text. This keeps the message saved until it has its row or is returned.
+        session.composerState.dispatching.append(instruction)
         session.pendingInstructions.remove(at: index)
         claim.cancellation.oweDraftRestoration(turn.restorationText(for: session, draft: raw))
 
@@ -264,13 +264,14 @@ extension AgentModeViewModel {
             // A run that is ending has already taken its next message, so this one returns to the composer.
             guard session.runState.isActive, !session.terminalCommitInProgress else { return false }
             _ = claim.cancellation.takeOwedDraftForRecovery()
+            session.composerState.endDispatch(id)
             let firstQueued = session.pendingInstructions.firstIndex { $0.queuedTurn != nil }
             session.pendingInstructions.insert(instruction, at: firstQueued ?? session.pendingInstructions.endIndex)
             returnedToQueue = true
             return false
         }
         @MainActor func finish(_ result: UserTurnSubmissionResult) {
-            session.composerState.dispatchingFiles[id] = nil
+            session.composerState.endDispatch(id)
             if returnedToQueue {
                 releaseComposerSubmitClaim(claim)
                 if bindingIsCurrent() { publishQueueChange(session) }
@@ -298,7 +299,7 @@ extension AgentModeViewModel {
             tabID: tabID, session: session, trimmedText: turn.displayText, attachmentsToSend: turn.attachments,
             taggedFilesToSend: turn.tags, activeWorkflow: turn.workflow, rawDraftText: raw, composerOrigin: .localComposer,
             restorationSelectedWorkflow: turn.workflow, restorationSelectedWorkflowMutationGeneration: turn.workflowGeneration,
-            stopFence: instruction.stopFence, remoteInterviewFirst: false, providerSwitchClaim: claim, consumesComposerState: false,
+            stopFence: instruction.stopFence, remoteInterviewFirst: false, providerSwitchClaim: claim, consumesComposerState: false, rowID: id,
             mayStillSend: mayStillSend,
             scheduledProviderSwitchSubmission: { task in
                 scheduled = true

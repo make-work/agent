@@ -279,6 +279,7 @@ extension AgentModeViewModel {
         providerSwitchClaim: AgentComposerSubmitClaim? = nil,
         preparedTaggedInput: String? = nil,
         consumesComposerState: Bool = true,
+        rowID: UUID? = nil,
         mayStillSend: (@MainActor () -> Bool)? = nil,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil,
         waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil
@@ -494,7 +495,8 @@ extension AgentModeViewModel {
                         managedTurn: managedTurn, stopFence: capturedStop, isLocalComposerInput: isLocalComposerInput,
                         remoteInterviewFirst: remoteInterviewFirst,
                         providerSwitchPreparation: preparation, providerSwitchClaim: claim,
-                        preparedTaggedInput: preparedInput, consumesComposerState: consumesComposerState, mayStillSend: mayStillSend
+                        preparedTaggedInput: preparedInput, consumesComposerState: consumesComposerState,
+                        rowID: rowID, mayStillSend: mayStillSend
                     )
                     if result == .submitted, ownsClaim, isLocalComposerInput { clearComposerDraftIfUnchanged(for: claim) }
                     return result
@@ -552,6 +554,7 @@ extension AgentModeViewModel {
 
         var userItem = AgentChatItem.user(
             bubbleText,
+            id: rowID ?? UUID(),
             attachments: attachmentsToSend,
             taggedFileAttachments: taggedFilesToSend,
             sequenceIndex: session.nextSequenceIndex,
