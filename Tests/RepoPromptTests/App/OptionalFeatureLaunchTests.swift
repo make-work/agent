@@ -363,7 +363,8 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         )
         XCTAssertEqual(entry1.pendingInteractionID, q1ID.uuidString)
         XCTAssertEqual(entry1.activeTurnID, turn1ID.uuidString)
-        XCTAssertTrue(await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: entry1])))
+        let wroteEntry1 = await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: entry1]))
+        XCTAssertTrue(wroteEntry1)
         let countAfterQ1 = await writer.recordedWriteCount()
         XCTAssertEqual(countAfterQ1, 1)
 
@@ -381,7 +382,8 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
             name: "Atlas"
         )
         XCTAssertEqual(entry2.pendingInteractionID, q2ID.uuidString)
-        XCTAssertTrue(await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: entry2])))
+        let wroteEntry2 = await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: entry2]))
+        XCTAssertTrue(wroteEntry2)
         let countAfterQ2 = await writer.recordedWriteCount()
         XCTAssertEqual(countAfterQ2, 2)
 
@@ -416,7 +418,8 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         XCTAssertEqual(turn2Entry.activeTurnID, turn2ID.uuidString)
         XCTAssertEqual(turn2Entry.activeTurnID, AgentsMapDirectSendRouting.currentTurnRequestID(for: session)?.uuidString)
         XCTAssertNil(turn2Entry.pendingInteractionID)
-        XCTAssertTrue(await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: turn2Entry])))
+        let wroteTurn2 = await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: turn2Entry]))
+        XCTAssertTrue(wroteTurn2)
 
         let data = try Data(contentsOf: liveStateURL)
         let text = try String(contentsOf: liveStateURL, encoding: .utf8)
@@ -439,7 +442,8 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         )
         XCTAssertNil(idleEntry.activeTurnID)
         XCTAssertNil(idleEntry.pendingInteractionID)
-        XCTAssertTrue(await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: idleEntry])))
+        let wroteIdle = await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: idleEntry]))
+        XCTAssertTrue(wroteIdle)
         let idleRaw = try XCTUnwrap(JSONSerialization.jsonObject(with: try Data(contentsOf: liveStateURL)) as? [String: Any])
         let idleSessions = try XCTUnwrap(idleRaw["sessions"] as? [String: [String: Any]])
         let idleEncoded = try XCTUnwrap(idleSessions[sessionID.uuidString])
