@@ -3,7 +3,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-package enum AgentDerivedTranscriptRefreshReason: String {
+package enum AgentDerivedTranscriptRefreshReason: String, Sendable {
     case liveMutation
     case saveSession
     case coldLoad

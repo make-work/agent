@@ -300,11 +300,7 @@ final class AgentToolTrackingController {
             }
             await tracker.stop(ifTracking: previousRunID)
             await eventDeliveryMailbox.waitUntilIdle()
-            let shouldRegister = await MainActor.run { [weak self] in
-                guard let self else { return false }
-                return trackedRunID == runID && trackingGeneration == generation
-            }
-            guard shouldRegister else { return }
+            guard self?.isCurrentRegistration(runID: runID, generation: generation) == true else { return }
             let token = await tracker.registerEnhancedObserver(
                 runID: runID,
                 onCalled: { [weak self, eventDeliveryMailbox] invocationID, toolName, args in
@@ -322,7 +318,7 @@ final class AgentToolTrackingController {
                     )
                     eventDeliveryMailbox.enqueue { [weak self] in
                         #if DEBUG
-                            let bodyDurationMicroseconds = await MainActor.run { [weak self] in
+                            let deliver: @MainActor @Sendable () -> Int = { [weak self] in
                                 let enteredAt = DispatchTime.now().uptimeNanoseconds
                                 EditFlowPerf.lifecycleEvent(
                                     EditFlowPerf.Lifecycle.MCPToolCall.mainActorEntered,
@@ -333,10 +329,13 @@ final class AgentToolTrackingController {
                                         runID: runID.uuidString
                                     )
                                 )
-                                guard let self, shouldDeliverCallback(for: runID) else { return 0 }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCalled(invocationID, toolName, args) }
+                                guard self?.deliverToolCall(
+                                    runID: runID, invocationContext: invocationContext,
+                                    invocationID: invocationID, toolName: toolName, args: args, onCalled: onCalled
+                                ) == true else { return 0 }
                                 return Int((DispatchTime.now().uptimeNanoseconds - enteredAt) / 1000)
                             }
+                            let bodyDurationMicroseconds = await deliver()
                             EditFlowPerf.lifecycleEvent(
                                 EditFlowPerf.Lifecycle.MCPToolCall.mainActorExited,
                                 EditFlowPerf.Dimensions(
@@ -347,10 +346,13 @@ final class AgentToolTrackingController {
                                 )
                             )
                         #else
-                            await MainActor.run { [weak self] in
-                                guard let self, shouldDeliverCallback(for: runID) else { return }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCalled(invocationID, toolName, args) }
+                            let deliver: @MainActor @Sendable () -> Void = { [weak self] in
+                                _ = self?.deliverToolCall(
+                                    runID: runID, invocationContext: invocationContext,
+                                    invocationID: invocationID, toolName: toolName, args: args, onCalled: onCalled
+                                )
                             }
+                            await deliver()
                         #endif
                     }
                 },
@@ -369,7 +371,7 @@ final class AgentToolTrackingController {
                     )
                     eventDeliveryMailbox.enqueue { [weak self] in
                         #if DEBUG
-                            let bodyDurationMicroseconds = await MainActor.run { [weak self] in
+                            let deliver: @MainActor @Sendable () -> Int = { [weak self] in
                                 let enteredAt = DispatchTime.now().uptimeNanoseconds
                                 EditFlowPerf.lifecycleEvent(
                                     EditFlowPerf.Lifecycle.MCPToolCall.mainActorEntered,
@@ -380,10 +382,14 @@ final class AgentToolTrackingController {
                                         runID: runID.uuidString
                                     )
                                 )
-                                guard let self, shouldDeliverCallback(for: runID) else { return 0 }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCompleted(invocationID, toolName, args, resultJSON, isError) }
+                                guard self?.deliverToolCompletion(
+                                    runID: runID, invocationContext: invocationContext,
+                                    invocationID: invocationID, toolName: toolName, args: args,
+                                    resultJSON: resultJSON, isError: isError, onCompleted: onCompleted
+                                ) == true else { return 0 }
                                 return Int((DispatchTime.now().uptimeNanoseconds - enteredAt) / 1000)
                             }
+                            let bodyDurationMicroseconds = await deliver()
                             EditFlowPerf.lifecycleEvent(
                                 EditFlowPerf.Lifecycle.MCPToolCall.mainActorExited,
                                 EditFlowPerf.Dimensions(
@@ -395,10 +401,14 @@ final class AgentToolTrackingController {
                                 )
                             )
                         #else
-                            await MainActor.run { [weak self] in
-                                guard let self, shouldDeliverCallback(for: runID) else { return }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCompleted(invocationID, toolName, args, resultJSON, isError) }
+                            let deliver: @MainActor @Sendable () -> Void = { [weak self] in
+                                _ = self?.deliverToolCompletion(
+                                    runID: runID, invocationContext: invocationContext,
+                                    invocationID: invocationID, toolName: toolName, args: args,
+                                    resultJSON: resultJSON, isError: isError, onCompleted: onCompleted
+                                )
                             }
+                            await deliver()
                         #endif
                     }
                 },
@@ -430,6 +440,44 @@ final class AgentToolTrackingController {
             self.registrationTask = nil
             registrationRunID = nil
         }
+    }
+
+    @MainActor private func isCurrentRegistration(runID: UUID, generation: UInt64) -> Bool {
+        trackedRunID == runID && trackingGeneration == generation
+    }
+
+    @discardableResult
+    @MainActor private func deliverToolCall(
+        runID: UUID,
+        invocationContext: ToolInvocationContext?,
+        invocationID: UUID,
+        toolName: String,
+        args: [String: Value]?,
+        onCalled: @MainActor (UUID, String, [String: Value]?) -> Void
+    ) -> Bool {
+        guard shouldDeliverCallback(for: runID) else { return false }
+        MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
+            onCalled(invocationID, toolName, args)
+        }
+        return true
+    }
+
+    @discardableResult
+    @MainActor private func deliverToolCompletion(
+        runID: UUID,
+        invocationContext: ToolInvocationContext?,
+        invocationID: UUID,
+        toolName: String,
+        args: [String: Value]?,
+        resultJSON: String,
+        isError: Bool,
+        onCompleted: @MainActor (UUID, String, [String: Value]?, String, Bool) -> Void
+    ) -> Bool {
+        guard shouldDeliverCallback(for: runID) else { return false }
+        MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
+            onCompleted(invocationID, toolName, args, resultJSON, isError)
+        }
+        return true
     }
 
     @MainActor private func shouldDeliverCallback(for runID: UUID) -> Bool {
