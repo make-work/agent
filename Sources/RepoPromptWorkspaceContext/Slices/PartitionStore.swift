@@ -507,7 +507,7 @@ package actor PartitionStore {
 
     #if DEBUG
         package static func makeForTesting(homeDirectory: URL) -> PartitionStore {
-            let locations = AppProfileLocations(identity: .repoPromptCE(.debug), homeDirectory: homeDirectory)
+            let locations = AppProfileLocations(identity: MCPFilesystemIdentity.current, homeDirectory: homeDirectory)
             return PartitionStore(profileLocations: locations)
         }
     #endif
