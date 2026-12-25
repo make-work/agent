@@ -11,6 +11,7 @@ import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptPersistence
 import RepoPromptSettingsCore
+import RepoPromptShared
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SwiftUI
@@ -289,7 +290,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         XCTAssertEqual(bindRequest.matchKind, .contextID)
 
         let expectedDebug = """
-        Use RepoPrompt CE to continue this exact Agent Mode session.
+        Use \(MCPFilesystemIdentity.current.productDisplayName) to continue this exact Agent Mode session.
 
         Session title: "Captured"
         Window ID: 7
@@ -306,7 +307,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         `rpce-cli-debug -w 7 --context-id 22222222-2222-2222-2222-222222222222 -c agent_manage -j '{"op":"extract_handoff","session_id":"33333333-3333-3333-3333-333333333333"}'`
         """
         let expectedRelease = """
-        Use RepoPrompt CE to continue this exact Agent Mode session.
+        Use \(MCPFilesystemIdentity.current.productDisplayName) to continue this exact Agent Mode session.
 
         Session title: "Captured"
         Window ID: 7

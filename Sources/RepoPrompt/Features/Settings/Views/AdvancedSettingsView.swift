@@ -2,6 +2,7 @@ import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
 import RepoPromptSettingsUI
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 
 //
@@ -315,7 +316,7 @@ struct AdvancedSettingsView: View {
     private var urlOpenerSection: some View {
         SettingSection(
             title: "URL Opener",
-            description: "Use RepoPrompt CE links to open folders, select files, seed prompt text, and focus windows from external tools."
+            description: "Use \(MCPFilesystemIdentity.current.productDisplayName) links to open folders, select files, seed prompt text, and focus windows from external tools."
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Canonical scheme: \(AppDeepLinkURLScheme.canonical)://")

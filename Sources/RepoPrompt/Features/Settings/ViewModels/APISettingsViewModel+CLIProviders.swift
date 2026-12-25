@@ -7,6 +7,7 @@ import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptShared
 import SwiftUI
 
 extension APISettingsViewModel {
@@ -917,7 +918,7 @@ extension APISettingsViewModel {
 
         let lowered = message.lowercased()
         if lowered.contains("not installed") || lowered.contains("no such file") || lowered.contains("command not found") {
-            return "The selected Codex runtime is unavailable. Reinstall RepoPrompt CE or configure a valid explicit override."
+            return "The selected Codex runtime is unavailable. Reinstall \(MCPFilesystemIdentity.current.productDisplayName) or configure a valid explicit override."
         }
         if lowered.contains("permission denied") {
             return "Permission denied. Ensure the 'codex' executable is accessible."

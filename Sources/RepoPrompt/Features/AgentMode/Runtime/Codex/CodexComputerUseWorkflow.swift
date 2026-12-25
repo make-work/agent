@@ -5,6 +5,7 @@ import RepoPromptCodexProvider
 import RepoPromptProcess
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptShared
 
 extension Notification.Name {
     static let codexGoalSupportDidChange = Notification.Name("RepoPrompt.codexGoalSupportDidChange")
@@ -145,7 +146,7 @@ enum CodexComputerUseWorkflow {
     static let collisionMessage = "Computer Use cannot start because the RepoPrompt-owned Codex runtime already contains a reserved 'computer-use' MCP entry. Review and manually remove or rename that entry in the owned runtime configuration, then retry. RepoPrompt will not rewrite it or import personal Codex configuration."
     static let ineligibleMessage = "Computer Use requires a top-level native Codex session with its own tab, the feature enabled, and an available companion. Enable it locally in that tab."
 
-    static let runtimeRequirementMessage = "Computer Use requires an OpenAI-signed Codex runtime in RepoPrompt. The selected executable could not be verified as OpenAI-signed. Companion authentication failures have been reported with re-signed runtimes. Select an OpenAI-signed local Codex executable in Settings → Codex CLI → Advanced, restart RepoPrompt CE, then arm /computer-use again."
+    static let runtimeRequirementMessage = "Computer Use requires an OpenAI-signed Codex runtime in \(MCPFilesystemIdentity.current.shortDisplayName). The selected executable could not be verified as OpenAI-signed. Companion authentication failures have been reported with re-signed runtimes. Select an OpenAI-signed local Codex executable in Settings → Codex CLI → Advanced, restart \(MCPFilesystemIdentity.current.productDisplayName), then arm /computer-use again."
 
     /// Issue #1423 correlates companion authentication failures with re-signing, but
     /// the runtime versions also differed. Conservatively require the upstream signer;

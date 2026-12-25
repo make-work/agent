@@ -1,3 +1,4 @@
+import RepoPromptSettingsCore
 import SwiftUI
 
 /// DEBUG-only in-window identity for RepoPrompt CE debug builds.
@@ -30,7 +31,7 @@ package enum DebugBuildIdentity {
     )
 
     package static let badgeTitle = "DEBUG"
-    package static let accessibilityDescription = "RepoPrompt CE debug build"
+    package static let accessibilityDescription = "\(GlobalSettingsStore.productName) debug build"
 
     /// Height of the accent rule drawn along the top content edge, directly below the titlebar.
     package static let windowEdgeRuleHeight: CGFloat = 2

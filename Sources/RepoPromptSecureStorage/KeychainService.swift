@@ -972,7 +972,7 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
         package var recoverySuggestion: String? {
             switch self {
             case .invalidOwnerEdit, .deletionNotConfirmed:
-                "Retry the operation in the current official RepoPrompt CE app. If you intend to remove the credential and deletion still fails, use Keychain Access to verify its Account and Where fields before deleting only that credential. Do not delete migration journal or manifest items, reset the Keychain, or allow all applications. If the active item is unclear, contact support."
+                "Retry the operation in the current official \(IdentityTransitionDiagnostics.applicationSupportDirectoryName(bundleIdentifier: Bundle.main.bundleIdentifier)) app. If you intend to remove the credential and deletion still fails, use Keychain Access to verify its Account and Where fields before deleting only that credential. Do not delete migration journal or manifest items, reset the Keychain, or allow all applications. If the active item is unclear, contact support."
             default:
                 nil
             }

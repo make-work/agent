@@ -1,6 +1,7 @@
 import AppKit
 import KeyboardShortcuts
 import RepoPromptAgentRuntime
+import RepoPromptShared
 import RepoPromptWorkspaceCore
 
 struct AgentChatOptionsMenuTarget: Equatable {
@@ -34,7 +35,7 @@ enum AgentSessionHandoffPrompt {
         instructions: String = ""
     ) -> String {
         let prompt = """
-        Use RepoPrompt CE to continue this exact Agent Mode session.
+        Use \(MCPFilesystemIdentity.current.productDisplayName) to continue this exact Agent Mode session.
 
         Session title: \(quotedSingleLineTitle(target.tabName))
         Window ID: \(target.windowID)

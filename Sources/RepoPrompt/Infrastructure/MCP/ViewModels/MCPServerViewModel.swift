@@ -118,7 +118,7 @@ final class MCPServerViewModel: ObservableObject {
         }
 
         var message: String {
-            "An earlier MCP request did not stop. Wait for it to finish, or restart RepoPrompt CE to restore these tools."
+            "An earlier MCP request did not stop. Wait for it to finish, or restart \(MCPFilesystemIdentity.current.productDisplayName) to restore these tools."
         }
     }
 

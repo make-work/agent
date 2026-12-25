@@ -174,7 +174,7 @@ struct MCPSettingsView: View {
             Text("Feature")
                 .font(fontPreset.headlineFont)
 
-            Text("MCP Server integration is available in RepoPrompt CE")
+            Text("MCP Server integration is available in \(MCPFilesystemIdentity.current.productDisplayName)")
                 .font(fontPreset.captionFont)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)

@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptShared
 
 package struct MCPServerExecutionFailure {
     package let code: String
@@ -63,7 +64,7 @@ package struct MCPServerExecutionFailure {
             let abandoned = busyContext.reason == .abandoned
             if limitReached {
                 limitReachedWindowID = windowID
-                message = "Window \(windowID) reached its limit of one released operation that ignored cancellation. Wait for it to settle or restart RepoPrompt CE."
+                message = "Window \(windowID) reached its limit of one released operation that ignored cancellation. Wait for it to settle or restart \(MCPFilesystemIdentity.current.productDisplayName)."
             } else if abandoned {
                 message = "A prior canceled MCP operation for window \(windowID) is still settling. Retry after the bounded recovery wait."
             } else {

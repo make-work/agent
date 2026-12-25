@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 
 package struct DomainHeadlessMutationGrant: Codable, Hashable, Identifiable, Sendable {
     package let id: UUID
@@ -115,7 +116,7 @@ package enum DomainMutationPolicyError: Error, Equatable, LocalizedError, Custom
         case .principalUnverified:
             "Protected mutation denied because the client principal is not verified."
         case let .peerExecutableMissing(processID):
-            "Protected mutation denied because the RepoPrompt MCP helper (pid \(processID)) is running an executable that no longer exists on disk, usually because RepoPrompt CE was updated after the helper started. Reconnect the MCP server to start a current helper."
+            "Protected mutation denied because the \(MCPFilesystemIdentity.current.shortDisplayName) MCP helper (pid \(processID)) is running an executable that no longer exists on disk, usually because \(MCPFilesystemIdentity.current.productDisplayName) was updated after the helper started. Reconnect the MCP server to start a current helper."
         case .runtimeIdentityMismatch:
             "Protected mutation denied because the runtime generation changed."
         case .routingContextUnavailable:

@@ -59,15 +59,15 @@ package enum CodexRuntimeAuthority {
             case let .unsupportedArchitecture(architecture):
                 "RepoPrompt could not start Codex: architecture `\(architecture)` is unsupported. Supported macOS architectures are arm64 and x86_64."
             case .bundledResourcesUnavailable:
-                "RepoPrompt could not start Codex: the app's bundled runtime resources are unavailable. Reinstall RepoPrompt CE."
+                "RepoPrompt could not start Codex: the app's bundled runtime resources are unavailable. Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
             case let .bundledPackageMissing(target):
-                "RepoPrompt could not start Codex: the bundled \(target) package is missing. Reinstall RepoPrompt CE; RepoPrompt will not fall back to PATH."
+                "RepoPrompt could not start Codex: the bundled \(target) package is missing. Reinstall \(MCPFilesystemIdentity.current.productDisplayName); \(MCPFilesystemIdentity.current.shortDisplayName) will not fall back to PATH."
             case let .bundledMetadataUnreadable(target):
-                "RepoPrompt could not start Codex: the bundled \(target) package metadata is missing or corrupt. Reinstall RepoPrompt CE; RepoPrompt will not fall back to PATH."
+                "RepoPrompt could not start Codex: the bundled \(target) package metadata is missing or corrupt. Reinstall \(MCPFilesystemIdentity.current.productDisplayName); \(MCPFilesystemIdentity.current.shortDisplayName) will not fall back to PATH."
             case let .bundledMetadataMismatch(expectedTarget, actualTarget, actualVersion):
-                "RepoPrompt could not start Codex: bundled package identity mismatch (expected target \(expectedTarget), version \(bundledVersion); found target \(actualTarget ?? "unknown"), version \(actualVersion ?? "unknown")). Reinstall RepoPrompt CE."
+                "RepoPrompt could not start Codex: bundled package identity mismatch (expected target \(expectedTarget), version \(bundledVersion); found target \(actualTarget ?? "unknown"), version \(actualVersion ?? "unknown")). Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
             case let .bundledLayoutIncomplete(target, component):
-                "RepoPrompt could not start Codex: the bundled \(target) package is incomplete at `\(component)`. Reinstall RepoPrompt CE."
+                "RepoPrompt could not start Codex: the bundled \(target) package is incomplete at `\(component)`. Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
             case .externalPreferenceMalformed:
                 "RepoPrompt could not start Codex: the saved custom executable preference has no usable path. Choose another executable in Settings or restore the included runtime."
             case .externalOverrideMustBeAbsolute:
