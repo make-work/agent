@@ -583,10 +583,20 @@ extension ServerNetworkManager {
         return cancelledCount
     }
 
+    /// The workspace a call will use because no tab or run decides it, or nil if one does.
+    func visibleWorkspaceUsed(byConnection connectionID: UUID, windowID: Int, hasTabHint: Bool) -> UUID? {
+        guard !hasTabHint, let window = MCPRoutingInventory.shared.snapshot.window(withID: windowID) else { return nil }
+        let bindings = window.route.runRouteBindings
+        guard bindings.tabContextByConnectionID[connectionID] == nil,
+              bindings.connectionIDToRunID[connectionID] == nil else { return nil }
+        return window.workspaceID
+    }
+
     func captureWindowToolDispatchIdentity(
         windowID: Int,
         catalogRegistrationHandle: MCPDomainToolRegistrationHandle,
-        modelRouteToken: AgentSessionLinkRunCatalogRouteToken? = nil
+        modelRouteToken: AgentSessionLinkRunCatalogRouteToken? = nil,
+        workspaceID: UUID? = nil
     ) async -> WindowToolDispatchIdentity? {
         guard await AppDomainRuntimeComposition.shared.isActive(catalogRegistrationHandle) else { return nil }
         guard let target = await windowToolDispatchTarget(
@@ -597,7 +607,8 @@ extension ServerNetworkManager {
             windowStateIdentity: target.window,
             serverViewModelIdentity: target.server,
             catalogRegistrationHandle: catalogRegistrationHandle,
-            modelRouteToken: modelRouteToken
+            modelRouteToken: modelRouteToken,
+            workspaceID: workspaceID
         )
     }
 
@@ -721,6 +732,12 @@ extension ServerNetworkManager {
             guard windowIdentity.windowID == windowID,
                   await isCurrentWindowToolDispatchIdentity(windowIdentity)
             else {
+                throw ToolDispatchAdmissionError.windowTerminal
+            }
+            // Compared only before the tool starts, so a later switch can't discard finished work.
+            if let workspaceID = windowIdentity.workspaceID,
+               MCPRoutingInventory.shared.snapshot.window(withID: windowID)?.workspaceID != workspaceID
+            {
                 throw ToolDispatchAdmissionError.windowTerminal
             }
         }

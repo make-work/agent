@@ -203,6 +203,16 @@ final class MCPRunRouteBindings: @unchecked Sendable {
         return context.runID == runID && context.tabID == expectedTabID
     }
 
+    /// The run this connection serves, with the owner of that mapping. One locked read, so a run that
+    /// ends meanwhile can't come back looking unowned.
+    func currentRun(for connectionID: UUID) -> (runID: UUID, ownership: MCPRunRoutingCleanupReceipt.MappingOwnership?)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let runID = connectionIDToRunID[connectionID],
+              hasCurrentMapping(runID: runID, connectionID: connectionID) else { return nil }
+        return (runID, cleanupOwnershipByConnectionID[connectionID])
+    }
+
     /// This is the final synchronous fence after actor-qualified dispatch, not a
     /// replacement for domain admission or stable-input proof.
     func hasCurrentCatalogRouteToken(_ token: AgentSessionLinkRunCatalogRouteToken, expectedTabID: UUID) -> Bool {

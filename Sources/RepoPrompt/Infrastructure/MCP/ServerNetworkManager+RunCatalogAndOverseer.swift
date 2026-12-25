@@ -1273,7 +1273,7 @@ extension ServerNetworkManager {
         }
 
         let inventory = MCPRoutingInventory.shared.snapshot
-        if inventory.hasSoleScene, let id = inventory.windows.first(where: \.toolsEnabled)?.windowID,
+        if inventory.hasSoleScene, let id = inventory.openToolWindow?.windowID,
            setAutomaticConnectionWindowMapping(connectionID, windowID: id)
         {
             return id
@@ -1439,16 +1439,12 @@ extension ServerNetworkManager {
 
         var resolved: (runID: UUID, identity: MCPHostRouteIdentity, ownership: MCPRunRoutingCleanupReceipt.MappingOwnership?)?
         for owner in await Self.liveRouteOwners() {
-            let bindings = owner.runRouteBindings
-            // Requires the mapping in both directions.
-            if let runID = bindings.connectionIDToRunID[connectionID],
-               bindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
-            {
-                resolved = (runID, owner.identity, bindings.cleanupOwnership(for: connectionID))
+            if let run = owner.runRouteBindings.currentRun(for: connectionID) {
+                resolved = (run.runID, owner.identity, run.ownership)
                 break
             }
         }
-        guard let resolved, resolved.ownership?.isConsumed != true else {
+        guard let resolved else {
             connectionLog("runIDForConnection: no run mapping found for connection \(connectionID)")
             return nil
         }

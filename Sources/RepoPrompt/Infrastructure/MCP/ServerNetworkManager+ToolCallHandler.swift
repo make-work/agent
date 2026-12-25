@@ -910,6 +910,7 @@ extension ServerNetworkManager {
                             var chosenID: Int?
                             var singleWindowFallbackResolvedTool: MCPDomainHostResolution?
                             let windowStr: String
+                            var routedWorkspaceID: UUID?
                             let observerRunIDForCallbacksFinal: UUID?
                             do {
                                 let windowRunResolutionState = EditFlowPerf.begin(
@@ -1029,7 +1030,7 @@ extension ServerNetworkManager {
 
                                 // Connection-time topology is not an established binding.
                                 if !bypassWindowRouting, chosenID == nil, !multiWindowModeEffective, windowCount == 1 {
-                                    if let activeID = MCPRoutingInventory.shared.snapshot.windows.first(where: \.toolsEnabled)?.windowID {
+                                    if let activeID = MCPRoutingInventory.shared.snapshot.openToolWindow?.windowID {
                                         if await self.setAutomaticConnectionWindowMapping(connectionID, windowID: activeID) {
                                             chosenID = activeID
                                         } else {
@@ -1081,6 +1082,12 @@ extension ServerNetworkManager {
                                             purpose: policy.purpose,
                                             restrictedTools: policy.restricted
                                         )
+                                    )
+                                }
+
+                                if let chosenID {
+                                    routedWorkspaceID = await self.visibleWorkspaceUsed(
+                                        byConnection: connectionID, windowID: chosenID, hasTabHint: capturedTabContextHint != nil
                                     )
                                 }
 
@@ -1698,7 +1705,8 @@ extension ServerNetworkManager {
                                     guard let windowDispatchIdentity = await self.captureWindowToolDispatchIdentity(
                                         windowID: ownershipWindowID,
                                         catalogRegistrationHandle: resolvedTool.registrationHandle,
-                                        modelRouteToken: modelRouteToken
+                                        modelRouteToken: modelRouteToken,
+                                        workspaceID: routedWorkspaceID
                                     ) else {
                                         return Self.executionContractToolErrorResult(
                                             rawJSON: capturedRawJSON,
