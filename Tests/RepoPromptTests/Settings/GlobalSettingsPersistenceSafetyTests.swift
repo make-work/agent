@@ -569,7 +569,7 @@ final class OversightLinkConfirmationSuppressionTests: XCTestCase {
         XCTAssertFalse(reloaded.suppressOversightLinkConfirmation())
         XCTAssertNil(try fileStore.load().scalarPreferences?.agentMode?.suppressOversightLinkConfirmation)
         // Unrelated settings survived every write.
-        XCTAssertEqual(try fileStore.load().scalarPreferences?.agentMode?.autoEffortEnabled, true)
+        XCTAssertEqual(try fileStore.load().scalarPreferences?.agentMode?.showBuiltInWorkflowCleanupGuidance, false)
     }
 
     /// Cancel, dismissal, and a checked box that was never accepted must not persist anything.
