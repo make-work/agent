@@ -20,7 +20,8 @@ import RepoPromptSettingsCore
             _ draft: AgentQueuedDraft, tab: UUID, in workspace: AgentSessionWorkspaceDescriptor, root: URL
         ) async {
             let store = await openUnsentText(workspace, root: root)
-            store.record(draft, for: tab, in: workspace.id)
+            let owner = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
+            store.record(draft, for: tab, in: workspace.id, by: owner.drafts)
             await store.synchronize(workspace.id)
         }
 
@@ -28,7 +29,7 @@ import RepoPromptSettingsCore
             tabs: [UUID], in workspace: AgentSessionWorkspaceDescriptor, root: URL
         ) async -> [UUID: AgentQueuedDraft] {
             let store = await openUnsentText(workspace, root: root)
-            return tabs.reduce(into: [:]) { $0[$1] = store.entry(for: $1, in: workspace.id)?.draft }
+            return tabs.reduce(into: [:]) { $0[$1] = store.claim($1, in: workspace.id, for: nil, where: { _ in true }).last?.draft }
         }
 
         private static func openUnsentText(_ workspace: AgentSessionWorkspaceDescriptor, root: URL) async -> AgentUnsentTextStore {

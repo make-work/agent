@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -455,11 +456,11 @@ final class AgentComposerQueueTests: XCTestCase {
         try editor().insertText("unsent words", replacementRange: NSRange(location: 0, length: 0))
 
         host.rootView = composer(other)
-        try await AsyncTestWait.waitUntil("the other tab shows its own draft") { try editor().string == "other draft" }
+        try await AsyncTestWait.waitUntil("the other tab shows its own draft") { (try? editor().string) == "other draft" }
         XCTAssertEqual(vm.draftRuntime.text(for: tab), "unsent words")
 
         host.rootView = composer(tab)
-        try await AsyncTestWait.waitUntil("the typed text returns") { try editor().string == "unsent words" }
+        try await AsyncTestWait.waitUntil("the typed text returns") { (try? editor().string) == "unsent words" }
         XCTAssertEqual(vm.draftRuntime.text(for: other), "other draft")
     }
 
