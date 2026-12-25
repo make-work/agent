@@ -230,9 +230,11 @@ final class ACPIntegratedAgentModeRunner {
             var isCompatible = await existingController.isCompatibleWith(request: runRequest)
             if isCompatible, runRequest.agentKind == .grokBuild {
                 do {
-                    isCompatible = try await existingController.startedWithGrokKey(ACPAgentProviderFactory.storedGrokAPIKey())
+                    let key = try await ACPAgentProviderFactory.storedGrokAPIKeyWithoutPrompt()
+                    isCompatible = await existingController.startedWithGrokKey(key)
                 } catch {
-                    // An unreadable key is not a changed key, and a new process could not read it either.
+                    // The key may have changed. A new process reads it again and may prompt for it.
+                    isCompatible = false
                 }
             }
             guard await admitExistingController(.compatibility, existingController) else { return nil }
