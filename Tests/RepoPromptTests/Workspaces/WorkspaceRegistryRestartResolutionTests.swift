@@ -650,6 +650,15 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             }
 
             let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: tab.id)
+            // Opening the workspace must keep the ranges on screen, and in the tab once the window's state is copied to it.
+            for window in windows {
+                await window.workspaceFilesViewModel.waitForPendingPresentationTasks()
+                let shown = window.workspaceFilesViewModel.snapshotSelection().slices.values.first
+                XCTAssertEqual(shown, [LineRange(start: 5, end: 6)], "ranges on screen after opening")
+                window.workspaceManager.publishActiveComposeTabSnapshot()
+                let openedTab = try XCTUnwrap(window.workspaceManager.composeTab(for: identity), "tab missing")
+                XCTAssertEqual(openedTab.selection.slices.values.first, [LineRange(start: 5, end: 6)], "ranges in the tab")
+            }
             for added in 1 ... 2 {
                 let text = String(repeating: "added\n", count: added) + original
                 try await store.editFile(rootID: root.id, relativePath: "Ranges.swift", newContent: text)
@@ -660,7 +669,8 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
                     XCTAssertTrue(fence.unresolvedCandidatePaths.isEmpty)
                 }
                 for window in windows {
-                    let ranges = window.workspaceManager.composeTab(for: identity)?.selection.slices.values.first
+                    let movedTab = try XCTUnwrap(window.workspaceManager.composeTab(for: identity), "tab missing")
+                    let ranges = movedTab.selection.slices.values.first
                     XCTAssertEqual(ranges?.map(\.start), [5 + added])
                     XCTAssertEqual(ranges?.map(\.end), [6 + added])
                 }

@@ -1241,7 +1241,8 @@ extension WorkspaceFilesViewModel {
                     expectedCurrent: [relativePath: commit.expectedStoredSlices]
                 ) else {
                     if await isSliceMoveAlreadySaved(
-                        commit, rootPath: rootKey, relativePath: relativePath, modificationTime: loadedSnapshot.modificationTime
+                        commit.ranges, scope: commit.scope, rootPath: rootKey, relativePath: relativePath,
+                        modificationTime: loadedSnapshot.modificationTime
                     ) { continue }
                     persistenceSucceeded = false
                     break
@@ -1299,8 +1300,13 @@ extension WorkspaceFilesViewModel {
                 source: sourceSnapshot?.modificationTime ?? loadedSnapshot.modificationTime,
                 loaded: loadedSnapshot.modificationTime
             ),
-            asyncTransform: { _, current in
-                await Task.detached(priority: .utility) {
+            asyncTransform: { tabID, current in
+                // The window shows the saved move first, and its snapshot may already have reached the tab.
+                if await self.isSliceMoveAlreadySaved(
+                    current, scope: PartitionScope(workspaceID: workspaceID, tabID: tabID), rootPath: rootKey,
+                    relativePath: relativePath, modificationTime: loadedSnapshot.modificationTime
+                ) { return current }
+                return await Task.detached(priority: .utility) {
                     let engineStartedMS = ProcessInfo.processInfo.systemUptime * 1000
                     let result = SliceRebaseEngine.rebase(
                         oldText: tabOldText,
@@ -1338,11 +1344,11 @@ extension WorkspaceFilesViewModel {
 
     /// Another window handling the same file change may have saved this exact move first.
     func isSliceMoveAlreadySaved(
-        _ commit: SlicePartitionRebaseCommit, rootPath: String, relativePath: String, modificationTime: Double
+        _ ranges: [LineRange], scope: PartitionScope, rootPath: String, relativePath: String, modificationTime: Double
     ) async -> Bool {
-        let stored = await selectionSliceCoordinator.loadSlices(forRootPath: rootPath, scope: commit.scope)[relativePath]
+        let stored = await selectionSliceCoordinator.loadSlices(forRootPath: rootPath, scope: scope)[relativePath]
         guard let stored, let storedTime = stored.fileModificationTime else { return false }
-        return stored.ranges == commit.ranges && abs(storedTime - modificationTime) <= Self.sliceTimestampTolerance
+        return stored.ranges == SliceRangeMath.normalize(ranges) && abs(storedTime - modificationTime) <= Self.sliceTimestampTolerance
     }
 
     func stableSliceRebaseSnapshot(
