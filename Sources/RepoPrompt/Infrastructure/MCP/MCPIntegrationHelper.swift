@@ -545,7 +545,6 @@ enum MCPIntegrationHelper {
     ///
     /// Invoked from the UI when users opt-in to the integration. Ensures our MCP server exists and is
     /// enabled globally so Codex can use it outside of discovery runs.
-    @MainActor
     @discardableResult
     static func installInCodex(
         launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot? = nil
@@ -1602,13 +1601,11 @@ enum MCPIntegrationHelper {
     // MARK: - CLI PATH Installation ------------------------------------------------
 
     /// Installs the CLI command where the current product keeps it. RepoPrompt CE asks for admin privileges.
-    @MainActor
     static func installCLIToPath() async throws {
         try await CLIPathInstaller.install()
     }
 
     /// Uninstalls the CLI command. RepoPrompt CE asks for admin privileges.
-    @MainActor
     static func uninstallCLIFromPath() async throws {
         try await CLIPathInstaller.uninstall()
     }
@@ -1639,13 +1636,11 @@ enum MCPIntegrationHelper {
     /// Installs the Claude wrapper beside the CLI command.
     /// This wrapper runs Claude Code with RepoPrompt's MCP tools preferred over built-in tools.
     /// RepoPrompt CE asks for admin privileges.
-    @MainActor
     static func installClaudeRP() async throws {
         try await CLIPathInstaller.installClaudeRP()
     }
 
     /// Uninstalls the Claude wrapper. RepoPrompt CE asks for admin privileges.
-    @MainActor
     static func uninstallClaudeRP() async throws {
         try await CLIPathInstaller.uninstallClaudeRP()
     }

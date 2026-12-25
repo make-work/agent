@@ -1030,14 +1030,12 @@ extension ServerNetworkManager {
             let routeMappingIsCurrent: Bool = if let token = routeMappingToken, let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner {
                 await routeOwner.canCommitPendingPolicy(receipt, token: token, deferredTransport: policy.deferredTransport)
             } else {
-                await MainActor.run {
-                    routeMappingToken.map { token in
-                        guard let window = WindowStatesManager.shared.window(withID: policy.windowID) else {
-                            return false
-                        }
-                        return window.mcpServer.isCurrentPendingPolicyRunIDMapping(route: window.mcpServer.routeResources, token)
-                    } ?? true
-                }
+                routeMappingToken.map { token in
+                    guard let window = MCPRoutingInventory.shared.snapshot.window(withID: policy.windowID) else {
+                        return false
+                    }
+                    return window.route.runRouteBindings.isCurrent(token)
+                } ?? true
             }
             guard routeMappingIsCurrent,
                   deferredRegistrationIsCurrent(policy, client: clientName),
@@ -1309,37 +1307,43 @@ extension ServerNetworkManager {
     ) async {
         var mappingRollbackResult: MCPServerViewModel.PendingPolicyRunIDMappingRollbackResult?
         if let runID = policy.runID {
-            mappingRollbackResult = await MainActor.run {
-                if let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner {
-                    guard let pendingPolicyRunIDMappingToken else { return nil }
-                    return routeOwner.rollbackPendingPolicy(receipt, token: pendingPolicyRunIDMappingToken, clientName: clientName)
-                }
-                guard let window = WindowStatesManager.shared.window(withID: policy.windowID) else { return nil }
+            if let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner {
                 if let pendingPolicyRunIDMappingToken {
-                    return window.mcpServer.rollbackPendingPolicyRunIDMapping(
+                    mappingRollbackResult = await routeOwner.rollbackPendingPolicy(
+                        receipt,
+                        token: pendingPolicyRunIDMappingToken,
+                        clientName: clientName
+                    )
+                }
+            } else {
+                mappingRollbackResult = await MainActor.run {
+                    guard let window = WindowStatesManager.shared.window(withID: policy.windowID) else { return nil }
+                    if let pendingPolicyRunIDMappingToken {
+                        return window.mcpServer.rollbackPendingPolicyRunIDMapping(
+                            route: window.mcpServer.routeResources,
+                            pendingPolicyRunIDMappingToken,
+                            clientName: clientName,
+                            windowID: policy.windowID,
+                            signalRoutingFailure: signalRoutingFailure && routingWaitGeneration != nil,
+                            routingWaitGeneration: routingWaitGeneration
+                        )
+                    }
+                    window.mcpServer.removeTabContext(
                         route: window.mcpServer.routeResources,
-                        pendingPolicyRunIDMappingToken,
+                        forConnectionID: connectionID,
                         clientName: clientName,
                         windowID: policy.windowID,
+                        runID: runID
+                    )
+                    window.mcpServer.cleanupRunIDMapping(
+                        route: window.mcpServer.routeResources,
+                        runID: runID,
+                        connectionID: connectionID,
                         signalRoutingFailure: signalRoutingFailure && routingWaitGeneration != nil,
                         routingWaitGeneration: routingWaitGeneration
                     )
+                    return .restored
                 }
-                window.mcpServer.removeTabContext(
-                    route: window.mcpServer.routeResources,
-                    forConnectionID: connectionID,
-                    clientName: clientName,
-                    windowID: policy.windowID,
-                    runID: runID
-                )
-                window.mcpServer.cleanupRunIDMapping(
-                    route: window.mcpServer.routeResources,
-                    runID: runID,
-                    connectionID: connectionID,
-                    signalRoutingFailure: signalRoutingFailure && routingWaitGeneration != nil,
-                    routingWaitGeneration: routingWaitGeneration
-                )
-                return .restored
             }
         }
 
