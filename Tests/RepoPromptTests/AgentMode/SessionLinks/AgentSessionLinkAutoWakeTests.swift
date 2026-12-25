@@ -13869,7 +13869,10 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             testWindowID: 41,
             codexControllerFactory: { _, _, _, _, _, _ in fatalError("Unexpected Codex startup") },
             claudeControllerFactory: { _, _, _, _ in controller },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            // Stands in for the provider's own connection, which a run waits for before it reads the reply.
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+                if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+            },
             mcpServerEnabler: { true },
             testPromptManager: manager.promptViewModel,
             testWorkspaceManager: manager
@@ -13902,6 +13905,10 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertTrue(reservation.isPeriodic)
         let task = try XCTUnwrap(reservation.task)
         await task.value
+        // The Keep-alive settles when the message is accepted, before the run reads the reply.
+        try await AsyncTestWait.waitUntil("the Keep-alive turn ends", timeout: 10) {
+            !session.runState.isActive && session.lastTerminalCommitRevision != nil
+        }
         return await (session, reservation.wakeID, controller.sentMessages)
     }
 
