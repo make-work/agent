@@ -50,8 +50,6 @@ struct AgentModeSessionsSidebarView: View {
     let currentTabID: UUID?
     let onManageWorkspaces: () -> Void
     let onNewSession: () -> Void
-    /// Remembered per window; mirrored into the sidebar store, which owns filtering.
-    @SceneStorage("agentModeSidebarTab") private var storedSidebarTab = AgentSidebarTab.all.rawValue
     @ObservedObject private var fontScale = FontScaleManager.shared
 
     /// Worktree indicators for the active session, keyed by logical
@@ -126,29 +124,17 @@ struct AgentModeSessionsSidebarView: View {
         }
     }
 
-    /// Tabs choose the dataset; search, directly above the results, narrows it.
+    /// Search field above the session list.
     private var sidebarHeader: some View {
         let metrics = AgentSidebarMetrics(preset: fontScale.preset)
-        return VStack(spacing: metrics.controlSpacing) {
-            AgentSidebarTabStrip(selection: sidebarUI.snapshot.sidebarTab, metrics: metrics) { selected in
-                storedSidebarTab = selected.rawValue
-                agentModeVM.ui.sessionSidebar.setSidebarTab(selected)
-            }
-            AgentSidebarSearchField(
-                text: agentModeVM.sidebarSearchBinding(),
-                placeholder: sidebarUI.snapshot.sidebarTab.searchPlaceholder,
-                metrics: metrics
-            )
-        }
+        return AgentSidebarSearchField(
+            text: agentModeVM.sidebarSearchBinding(),
+            placeholder: "Search sessions\u{2026}",
+            metrics: metrics
+        )
         .padding(.horizontal, metrics.gutter)
         .padding(.top, metrics.topInset)
         .padding(.bottom, metrics.bottomInset)
-        .onAppear {
-            let tab = AgentSidebarTab(rawValue: storedSidebarTab) ?? .all
-            if tab != sidebarUI.snapshot.sidebarTab {
-                agentModeVM.ui.sessionSidebar.setSidebarTab(tab)
-            }
-        }
     }
 
     #if DEBUG
@@ -334,15 +320,10 @@ struct AgentModeSessionsListView: View, Equatable {
     /// Expanded archived rows derive creator labels from the same projections and are not tracked
     /// as facts, so they keep the previous unconditional invalidation.
     private func reconcileSessionLinkProjection(isWindowVisible: Bool) {
-        guard archivedSessionsExpanded || sidebarUI.snapshot.sidebarTab == .overseers
+        guard archivedSessionsExpanded
             || rowActions.renderedOversightFactsChanged(isWindowVisible: isWindowVisible)
         else { return }
         sessionLinkProjectionRevision &+= 1
-    }
-
-    static func uniqueVisibleSessions(_ rows: [AgentSidebarRenderedActiveRow]) -> [AgentModeViewModel.SidebarSession] {
-        var seen = Set<UUID>()
-        return rows.filter { !$0.hidesRow }.map(\.session).filter { seen.insert($0.tabID).inserted }
     }
 
     private func groupSectionHeader(_ item: AgentSidebarRenderedActiveRow) -> AnyView? {
@@ -370,7 +351,7 @@ struct AgentModeSessionsListView: View, Equatable {
         fontPreset.scaledClamped(2, max: 3)
     }
 
-    /// The shared gutter: row backgrounds line up with the tab track and search field.
+    /// The shared gutter: row backgrounds line up with the search field.
     private var listHorizontalPadding: CGFloat {
         AgentSidebarMetrics(preset: fontPreset).gutter
     }
@@ -455,16 +436,13 @@ struct AgentModeSessionsListView: View, Equatable {
             renderedOrder: snapshot.renderedSelectionOrder
         )
         let defaultCollapseSeedKeys = snapshot.defaultCollapseSeedKeys
-        // The Overseers tab arrives prebuilt (one-level groups, possibly repeating a session);
-        // every other tab renders through the unchanged group/date sections.
-        let renderedActiveRows = snapshot.overseerRenderedRows
-            ?? AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
-                for: snapshot.pagedSessions,
-                collapsedGroups: sidebarUI.snapshot.collapsedSidebarGroups,
-                searchText: sidebarUI.snapshot.searchText,
-                now: dateSectionNow,
-                perfRecorder: perfRecorder
-            )
+        let renderedActiveRows = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
+            for: snapshot.pagedSessions,
+            collapsedGroups: sidebarUI.snapshot.collapsedSidebarGroups,
+            searchText: sidebarUI.snapshot.searchText,
+            now: dateSectionNow,
+            perfRecorder: perfRecorder
+        )
         #if DEBUG
             let _ = AgentSidebarRowRenderProbe.onActiveRowsRendered?(renderedActiveRows)
         #endif
@@ -488,8 +466,7 @@ struct AgentModeSessionsListView: View, Equatable {
         // Bind before resolving any facts: an unbound owner resolves `.none`, and a first render
         // recorded with `.none` facts would stay stale behind row equality and the notification filter.
         let _ = rowActions.bind(agentModeVM: agentModeVM, promptManager: promptManager)
-        // One entry per session: an occurrence repeated under several overseers shares its facts.
-        let renderedRowSessions = Self.uniqueVisibleSessions(renderedActiveRows)
+        let renderedRowSessions = renderedActiveRows.compactMap { $0.hidesRow ? nil : $0.session }
         let oversightFactsByTabID = Dictionary(
             renderedRowSessions.map { ($0.tabID, rowActions.oversightFacts(for: $0)) },
             uniquingKeysWith: { first, _ in first }
@@ -538,16 +515,6 @@ struct AgentModeSessionsListView: View, Equatable {
                         .padding(.trailing, listMessageTrailingPadding)
                         .padding(.vertical, 6)
                         .accessibilityElement(children: .combine)
-                    }
-                    let isSearching = !sidebarSnapshot.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    if !snapshot.isOwnerPending, renderedActiveRows.isEmpty, sidebarSnapshot.sidebarTab != .all {
-                        Text(isSearching ? "No matching sessions" : sidebarSnapshot.sidebarTab.emptyTitle)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, listMessageTextInset)
-                            .padding(.trailing, listMessageTrailingPadding)
-                            .padding(.vertical, 8)
                     }
                     AgentSidebarKeyedRowList(
                         items: renderedActiveRows,
@@ -1448,14 +1415,10 @@ extension AgentSidebarMetrics {
         rowSpacing = preset.scaledClamped(8, max: 11)
         firstSectionHeaderTopPadding = preset.scaledClamped(2, max: 3)
         searchHeight = preset.scaledClamped(28, min: 28, max: 38)
-        trackHeight = preset.scaledClamped(26, min: 26, max: 34)
-        trackInset = preset.scaledClamped(2, min: 2, max: 3)
-        controlSpacing = preset.scaledClamped(8, max: 11)
         topInset = preset.scaledClamped(8, max: 11)
         searchToFirstHeaderGap = preset.scaledClamped(16, max: 22)
         searchIconSize = preset.scaledClamped(12, max: 16)
         searchFont = preset.swiftUIFont(sizeAtNormal: 13)
-        tabFont = preset.swiftUIFont(sizeAtNormal: 12, weight: .medium)
     }
 }
 

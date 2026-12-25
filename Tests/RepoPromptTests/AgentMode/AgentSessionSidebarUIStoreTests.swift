@@ -681,9 +681,9 @@ final class AgentSessionSidebarUIStoreTests: XCTestCase {
     }
 }
 
-/// Sidebar filter tabs: All is the unchanged sidebar; the others narrow it.
+/// Unified sidebar collapse-all availability and archived session projection.
 @MainActor
-final class AgentSidebarTabFilterTests: XCTestCase {
+final class AgentSidebarCollapseAndArchiveProjectionTests: XCTestCase {
     private let base = Date(timeIntervalSince1970: 1_800_000_000)
     /// Live writer identities are process-global. Independent sidebar fixtures must not
     /// contend with sessions still draining from another test's view model.
@@ -693,172 +693,34 @@ final class AgentSidebarTabFilterTests: XCTestCase {
         UUID(uuidString: identityPrefix + String(format: "%012d", value))!
     }
 
-    private func row(
-        _ number: Int,
-        parent: Int? = nil,
-        depth: Int = 0,
-        pinned: Bool = false,
-        runState: AgentSessionRunState = .idle,
-        laneCreator: Int? = nil
-    ) -> AgentModeViewModel.SidebarSession {
-        AgentModeViewModel.SidebarSession(
-            id: id(number), tabID: id(number), title: "Session \(number)", lastUserMessageAt: base,
-            activityDate: base, isPinned: pinned, sessionID: id(100 + number),
-            parentSessionID: parent.map { id(100 + $0) }, createdByOverseerSessionID: laneCreator.map { id(100 + $0) },
-            depth: depth, isMCPControlled: false,
-            searchFieldSource: AgentSessionSearchFieldSource(title: "Session \(number)", runState: runState)
-        )
-    }
+    func testCollapseControlFoldsAndExpandsSubagentThreadsAndDisablesWhenSoloOrSearching() async {
+        let soloModel = await makeViewModel()
+        let soloTabs = [ComposeTabState(id: id(1), name: "Solo", lastModified: base, activeAgentSessionID: id(101))]
+        await installSessions(for: soloTabs, on: soloModel)
+        XCTAssertEqual(collapseState(soloModel, tabs: soloTabs), .unavailable)
 
-    func testAllTabReturnsRowsUnchanged() {
-        let rows = [row(1), row(2, parent: 1, depth: 1), row(3, pinned: true)]
-        let filtered = AgentModeViewModel.sidebarRows(rows, in: .all, needsUserTabIDs: [], overseerSessionIDs: [])
-        XCTAssertEqual(filtered.map(\.id), rows.map(\.id))
-    }
-
-    func testPinnedTabKeepsPinnedRowsWithTheirParents() {
-        let rows = [row(1), row(2, parent: 1, depth: 1, pinned: true), row(3), row(4, pinned: true)]
-        let filtered = AgentModeViewModel.sidebarRows(rows, in: .pinned, needsUserTabIDs: [], overseerSessionIDs: [])
-        XCTAssertEqual(filtered.map(\.id), [id(1), id(2), id(4)])
-    }
-
-    func testActiveTabKeepsRunningWaitingAndSessionsThatNeedTheUser() {
-        let rows = [
-            row(1, runState: .running), row(2, runState: .waitingForApproval), row(3, runState: .failed),
-            row(4), row(5, parent: 4, depth: 1, runState: .waitingForUser)
-        ]
-        let filtered = AgentModeViewModel.sidebarRows(rows, in: .active, needsUserTabIDs: [id(3)], overseerSessionIDs: [])
-        // 3 failed while the user was away; idle 4 stays as the parent of waiting 5.
-        XCTAssertEqual(filtered.map(\.id), [id(1), id(2), id(3), id(4), id(5)])
-        XCTAssertTrue(AgentModeViewModel.sidebarRows([row(6)], in: .active, needsUserTabIDs: [], overseerSessionIDs: []).isEmpty)
-    }
-
-    func testOverseersTabKeepsSessionsOverseeingOthers() {
-        let rows = [row(1), row(2, laneCreator: 1), row(3), row(4)]
-        let filtered = AgentModeViewModel.sidebarRows(rows, in: .overseers, needsUserTabIDs: [], overseerSessionIDs: [id(101), id(103)])
-        XCTAssertEqual(filtered.map(\.id), [id(1), id(3)])
-    }
-
-    func testSelectingATabPublishesWithoutRebuildingRows() {
-        let store = AgentSessionSidebarUIStore()
-        let before = store.snapshot
-        store.setSidebarTab(.active)
-        XCTAssertEqual(store.snapshot.sidebarTab, .active)
-        XCTAssertEqual(store.snapshot.rowContentRevision, before.rowContentRevision)
-        XCTAssertGreaterThan(store.snapshot.revision, before.revision)
-    }
-
-    func testFilteredTabShowsMatchesInsideCollapsedThreadsAndAllTabKeepsCollapse() async {
-        let viewModel = await makeViewModel()
-        let tabs = [
-            ComposeTabState(id: id(1), name: "Parent", lastModified: base, activeAgentSessionID: id(101)),
-            ComposeTabState(id: id(2), name: "Pinned child", lastModified: base, isPinned: true, activeAgentSessionID: id(102))
-        ]
-        for (offset, tab) in tabs.enumerated() {
-            let parentID = offset == 1 ? id(101) : nil
-            let activityAt = base.addingTimeInterval(TimeInterval(-offset * 60))
-            let session = await AgentSessionActor.run {
-                let session = AgentModeViewModel.TabSession(tabID: tab.id)
-                session.hasLoadedPersistedState = true
-                session.lastActivityAt = activityAt
-                if let parentID { session.parentSessionID = parentID }
-                return session
-            }
-            let binding = await viewModel.test_installPersistentSessionBinding(sessionID: tab.activeAgentSessionID, on: session)
-            XCTAssertNotNil(binding)
-            await viewModel.test_installLiveSession(session)
-        }
-        viewModel.ui.sessionSidebar.refresh()
-        viewModel.ui.sessionSidebar.setThreadCollapsed(true, for: .key(sessionID: id(101), tabID: id(1)))
-        XCTAssertEqual(projection(viewModel, tabs: tabs).filteredSessions.map(\.tabID), [id(1)], "All keeps the collapse")
-
-        viewModel.ui.sessionSidebar.setSidebarTab(.pinned)
-        XCTAssertEqual(projection(viewModel, tabs: tabs).filteredSessions.map(\.tabID), [id(1), id(2)])
-        viewModel.ui.sessionSidebar.setSidebarTab(.all)
-        XCTAssertEqual(projection(viewModel, tabs: tabs).filteredSessions.map(\.tabID), [id(1)])
-    }
-
-    func testActiveTabExcludesUnseenCompletionsButKeepsUnseenFailures() async {
-        let viewModel = await makeViewModel()
-        let tabs = [
-            ComposeTabState(id: id(1), name: "Finished", lastModified: base, activeAgentSessionID: id(101)),
-            ComposeTabState(id: id(2), name: "Failed", lastModified: base, activeAgentSessionID: id(102))
-        ]
-        await installSessions(for: tabs, on: viewModel)
-        XCTAssertTrue(viewModel.ui.sessionSidebar.markRunStateAttention(tabID: id(1), state: .completed))
-        XCTAssertTrue(viewModel.ui.sessionSidebar.markRunStateAttention(tabID: id(2), state: .failed))
-
-        viewModel.ui.sessionSidebar.setSidebarTab(.active)
-        XCTAssertEqual(projection(viewModel, tabs: tabs).filteredSessions.map(\.tabID), [id(2)])
-    }
-
-    func testCollapseControlFoldsTheSelectedFilterTabOnly() async {
-        let viewModel = await makeViewModel()
-        let tabs = pinnedThreadTabs()
-        await installSessions(for: tabs, on: viewModel, childParent: id(101))
-
-        viewModel.ui.sessionSidebar.setSidebarTab(.pinned)
-        XCTAssertEqual(collapseState(viewModel, tabs: tabs), .canCollapse)
-        viewModel.collapseAllSidebarThreads(for: tabs, currentTabID: nil)
-        XCTAssertEqual(projection(viewModel, tabs: tabs).filteredSessions.map(\.tabID), [id(1)])
-        XCTAssertEqual(collapseState(viewModel, tabs: tabs), .canExpand)
-
-        viewModel.ui.sessionSidebar.setSidebarTab(.all)
-        XCTAssertEqual(projection(viewModel, tabs: tabs).filteredSessions.map(\.tabID), [id(1), id(2)], "All keeps its own fold")
-
-        viewModel.ui.sessionSidebar.setSidebarTab(.pinned)
-        viewModel.expandAllSidebarThreads(for: tabs, currentTabID: nil)
-        XCTAssertEqual(projection(viewModel, tabs: tabs).filteredSessions.map(\.tabID), [id(1), id(2)])
-    }
-
-    func testExpandingOneTabLeavesFoldsInOtherTabsAlone() async {
-        let viewModel = await makeViewModel()
-        let tabs = pinnedThreadTabs()
-        await installSessions(for: tabs, on: viewModel, childParent: id(101))
-        let allKey = AgentSidebarThreadKey.key(sessionID: id(101), tabID: id(1))
-        viewModel.ui.sessionSidebar.setThreadCollapsed(true, for: allKey)
-
-        viewModel.ui.sessionSidebar.setSidebarTab(.pinned)
-        viewModel.collapseAllSidebarThreads(for: tabs, currentTabID: nil)
-        viewModel.expandAllSidebarThreads(for: tabs, currentTabID: nil)
-
-        XCTAssertEqual(viewModel.ui.sessionSidebar.snapshot.collapsedThreadKeys, [allKey])
-    }
-
-    func testCollapseControlFoldsOverseerGroupsInTheOverseersTab() async {
-        let viewModel = await makeViewModel()
-        let tabs = pinnedThreadTabs()
-        await installSessions(for: tabs, on: viewModel, childCreator: id(101))
-
-        viewModel.ui.sessionSidebar.setSidebarTab(.overseers)
-        XCTAssertEqual(collapseState(viewModel, tabs: tabs), .canCollapse)
-        viewModel.collapseAllSidebarThreads(for: tabs, currentTabID: nil)
-        XCTAssertEqual(projection(viewModel, tabs: tabs).overseerRenderedRows?.map(\.session.tabID), [id(1)])
-        XCTAssertEqual(collapseState(viewModel, tabs: tabs), .canExpand)
-        viewModel.expandAllSidebarThreads(for: tabs, currentTabID: nil)
-        XCTAssertEqual(projection(viewModel, tabs: tabs).overseerRenderedRows?.map(\.session.tabID), [id(1), id(2)])
-    }
-
-    func testCollapseControlIsUnavailableWhenNothingCanFoldOrWhileSearching() async {
-        let viewModel = await makeViewModel()
-        let tabs = [ComposeTabState(id: id(1), name: "Solo", lastModified: base, activeAgentSessionID: id(101))]
-        await installSessions(for: tabs, on: viewModel)
-        for tab in AgentSidebarTab.allCases {
-            viewModel.ui.sessionSidebar.setSidebarTab(tab)
-            XCTAssertEqual(collapseState(viewModel, tabs: tabs), .unavailable, "\(tab) has nothing to fold")
-        }
-
-        var threaded = pinnedThreadTabs()
-        // This second live model is a different fixture, not a replica of the first writer.
-        for index in threaded.indices {
-            threaded[index].activeAgentSessionID = UUID()
-        }
         let threadedModel = await makeViewModel()
-        await installSessions(for: threaded, on: threadedModel, childParent: threaded[0].activeAgentSessionID)
-        XCTAssertEqual(collapseState(threadedModel, tabs: threaded, search: "Parent"), .unavailable)
+        let parentSessionID = UUID()
+        let childSessionID = UUID()
+        let tabs = [
+            ComposeTabState(id: id(2), name: "Parent", lastModified: base, isPinned: true, activeAgentSessionID: parentSessionID),
+            ComposeTabState(id: id(3), name: "Child", lastModified: base, isPinned: true, activeAgentSessionID: childSessionID)
+        ]
+        await installSessions(for: tabs, on: threadedModel, childParent: parentSessionID)
+
+        XCTAssertEqual(collapseState(threadedModel, tabs: tabs), .canCollapse)
+        XCTAssertEqual(collapseState(threadedModel, tabs: tabs, search: "Parent"), .unavailable)
+
+        threadedModel.collapseAllSidebarThreads(for: tabs, currentTabID: nil)
+        XCTAssertEqual(projection(threadedModel, tabs: tabs).filteredSessions.map(\.tabID), [id(2)])
+        XCTAssertEqual(collapseState(threadedModel, tabs: tabs), .canExpand)
+
+        threadedModel.expandAllSidebarThreads(for: tabs, currentTabID: nil)
+        XCTAssertEqual(projection(threadedModel, tabs: tabs).filteredSessions.map(\.tabID), [id(2), id(3)])
+        XCTAssertEqual(collapseState(threadedModel, tabs: tabs), .canCollapse)
     }
 
-    func testArchivedSessionsAppearOnlyOnTheAllTabWithOrWithoutSearch() async {
+    func testArchivedSessionsAppearWithOrWithoutSearch() async {
         let viewModel = await makeViewModel()
         let tab = ComposeTabState(id: id(1), name: "Archived work", lastModified: base, isPinned: true, activeAgentSessionID: id(101))
         let stashed = StashedTab(id: id(50), tab: tab, stashedAt: base)
@@ -882,59 +744,24 @@ final class AgentSidebarTabFilterTests: XCTestCase {
         }
         for search in ["", "Archived"] {
             viewModel.setSessionSidebarSearchText(search)
-            viewModel.ui.sessionSidebar.setSidebarTab(.all)
-            XCTAssertEqual(archivedRows(), [id(50)], "All includes archives, search '\(search)'")
-            for tab in [AgentSidebarTab.active, .pinned, .overseers] {
-                viewModel.ui.sessionSidebar.setSidebarTab(tab)
-                XCTAssertTrue(archivedRows().isEmpty, "\(tab) promises only its own sessions, search '\(search)'")
-            }
+            XCTAssertEqual(archivedRows(), [id(50)], "Unified sidebar includes archives, search '\(search)'")
         }
-    }
-
-    func testActiveTabFollowsLiveRunStateWithoutARowRebuild() async {
-        let viewModel = await makeViewModel()
-        let tab = ComposeTabState(id: id(1), name: "Worker", lastModified: base, activeAgentSessionID: id(101))
-        let session = await AgentSessionActor.run {
-            let session = AgentModeViewModel.TabSession(tabID: tab.id)
-            session.hasLoadedPersistedState = true
-            return session
-        }
-        let binding = await viewModel.test_installPersistentSessionBinding(sessionID: tab.activeAgentSessionID, on: session)
-        XCTAssertNotNil(binding)
-        await viewModel.test_installLiveSession(session)
-        viewModel.ui.sessionSidebar.refresh()
-        viewModel.ui.sessionSidebar.setSidebarTab(.active)
-        XCTAssertTrue(projection(viewModel, tabs: [tab]).filteredSessions.isEmpty)
-
-        await AgentSessionActor.run { session.runState = .running }
-        XCTAssertEqual(projection(viewModel, tabs: [tab]).filteredSessions.map(\.tabID), [id(1)])
-        await AgentSessionActor.run { session.runState = .completed }
-        XCTAssertTrue(projection(viewModel, tabs: [tab]).filteredSessions.isEmpty)
-    }
-
-    /// A parent with one pinned child, so the Pinned tab shows a two-row thread.
-    private func pinnedThreadTabs() -> [ComposeTabState] {
-        [
-            ComposeTabState(id: id(1), name: "Parent", lastModified: base, isPinned: true, activeAgentSessionID: id(101)),
-            ComposeTabState(id: id(2), name: "Child", lastModified: base, isPinned: true, activeAgentSessionID: id(102))
-        ]
     }
 
     private func installSessions(
         for tabs: [ComposeTabState],
         on viewModel: AgentModeViewModel,
-        childParent: UUID? = nil,
-        childCreator: UUID? = nil
+        childParent: UUID? = nil
     ) async {
         for (offset, tab) in tabs.enumerated() {
             let activityAt = base.addingTimeInterval(TimeInterval(-offset * 60))
+            let parentID = offset > 0 ? childParent : nil
             let session = await AgentSessionActor.run {
                 let session = AgentModeViewModel.TabSession(tabID: tab.id)
                 session.hasLoadedPersistedState = true
                 session.lastActivityAt = activityAt
-                if offset > 0 {
-                    session.parentSessionID = childParent
-                    session.createdByOverseerSessionID = childCreator
+                if let parentID {
+                    session.parentSessionID = parentID
                 }
                 return session
             }
@@ -973,168 +800,13 @@ final class AgentSidebarTabFilterTests: XCTestCase {
             testWindowID: -1408,
             testWorkspacePath: FileManager.default.currentDirectoryPath,
             codexControllerFactory: { _, _, _, _, _, _ in
-                preconditionFailure("Sidebar tab tests must not start a Codex session")
+                preconditionFailure("Sidebar projection tests must not start a Codex session")
             },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
             mcpServerEnabler: { true }
         )
         await viewModel.test_ensureRuntimeBootstrapped()
         return viewModel
-    }
-}
-
-/// Overseers tab: one-level overseer groups, duplicates allowed, no nested overseers.
-@MainActor
-final class AgentSidebarOverseerSectionBuilderTests: XCTestCase {
-    private let base = Date(timeIntervalSince1970: 1_800_000_000)
-
-    private func id(_ value: Int) -> UUID {
-        UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", value))!
-    }
-
-    /// Row `n`: tab `id(n)`, session `id(100 + n)`; larger `minutes` = older.
-    private func row(_ number: Int, minutes: Int = 0, pinned: Bool = false, lane: Int? = nil) -> AgentModeViewModel.SidebarSession {
-        AgentModeViewModel.SidebarSession(
-            id: id(number), tabID: id(number), title: "S\(number)",
-            lastUserMessageAt: base.addingTimeInterval(TimeInterval(-minutes * 60)),
-            activityDate: base, isPinned: pinned, sessionID: id(100 + number), parentSessionID: nil,
-            createdByOverseerSessionID: lane.map { id(100 + $0) }, depth: 0, isMCPControlled: false,
-            searchFieldSource: AgentSessionSearchFieldSource(title: "S\(number)")
-        )
-    }
-
-    private func links(_ pairs: [(Int, Int)]) -> Set<AgentSidebarOverseerRelation> {
-        Set(pairs.map { AgentSidebarOverseerRelation(overseerSessionID: id(100 + $0.0), overseenSessionID: id(100 + $0.1)) })
-    }
-
-    private func layout(
-        _ rows: [AgentModeViewModel.SidebarSession],
-        _ relations: Set<AgentSidebarOverseerRelation>,
-        search: Set<Int>? = nil,
-        collapsed: Set<AgentSidebarThreadKey> = [],
-        current: Int? = nil
-    ) -> (rows: [String], unique: [Int], presentation: AgentSidebarOverseerPresentation) {
-        let presentation = AgentSidebarOverseerSectionBuilder.build(
-            rows: rows,
-            relations: relations,
-            matchesSearch: search.map { numbers in { row in numbers.contains { self.id($0) == row.tabID } } },
-            collapsedKeys: collapsed,
-            currentTabID: current.map(id),
-            attentionTabIDs: []
-        )
-        let number: (UUID) -> Int = { tabID in (0 ... 99).first { self.id($0) == tabID } ?? -1 }
-        let rendered = presentation.renderedRows.map { item in
-            (item.showsHeader ? "[\(item.headerTitle)]" : "") + "\(number(item.session.tabID)):\(item.session.depth)"
-        }
-        return (rendered, presentation.orderedUniqueSessions.map { number($0.tabID) }, presentation)
-    }
-
-    func testOneToManyAndManyToOneRepeatSharedSessionsUnderEachOverseer() {
-        // 1 oversees 3 and 4; 2 oversees 4. Newest first: 1, 2, 3, 4.
-        let rows = [row(1, minutes: 0), row(2, minutes: 1), row(3, minutes: 2), row(4, minutes: 3)]
-        let result = layout(rows, links([(1, 3), (1, 4), (2, 4)]))
-        XCTAssertEqual(result.rows, ["[Overseers]1:0", "3:1", "4:1", "2:0", "4:1"])
-        XCTAssertEqual(result.unique, [1, 3, 4, 2], "each session counts once for selection and navigation")
-        let ids = result.presentation.renderedRows.map(\.id)
-        XCTAssertEqual(Set(ids).count, ids.count, "every occurrence has its own identity")
-    }
-
-    func testOverseerOfAnOverseerDoesNotNestDeeper() {
-        // 1 oversees 2; 2 oversees 3. 2 gets its own group and is a plain child under 1.
-        let result = layout([row(1), row(2, minutes: 1), row(3, minutes: 2)], links([(1, 2), (2, 3)]))
-        XCTAssertEqual(result.rows, ["[Overseers]1:0", "2:1", "2:0", "3:1"])
-    }
-
-    func testMutualLinksShowEachUnderTheOther() {
-        let result = layout([row(1), row(2, minutes: 1)], links([(1, 2), (2, 1)]))
-        XCTAssertEqual(result.rows, ["[Overseers]1:0", "2:1", "2:0", "1:1"])
-    }
-
-    func testLaneAndLiveLinkToTheSameCreatorListTheChildOnce() {
-        let rows = [row(1), row(2, minutes: 1, lane: 1)]
-        let relations = links([(1, 2)]).union(links([(1, 2)]))
-        XCTAssertEqual(layout(rows, relations).rows, ["[Overseers]1:0", "2:1"])
-    }
-
-    func testOverseenWithoutVisibleOverseerTrailsInElsewhere() {
-        // 9 is not a row (other workspace / archived). 5 has no relationship and is excluded.
-        let rows = [row(1), row(2, minutes: 1), row(3, minutes: 2), row(5, minutes: 3)]
-        let result = layout(rows, links([(1, 2), (9, 3), (9, 2)]))
-        XCTAssertEqual(result.rows, ["[Overseers]1:0", "2:1", "[Overseen elsewhere]3:0"])
-    }
-
-    func testPinnedOverseersLeadAndChildrenAreNewestFirst() {
-        let rows = [row(1), row(2, minutes: 5, pinned: true), row(3, minutes: 10), row(4, minutes: 1)]
-        let result = layout(rows, links([(1, 3), (1, 4), (2, 3)]))
-        XCTAssertEqual(result.rows, ["[Overseers]2:0", "3:1", "1:0", "4:1", "3:1"])
-    }
-
-    func testSearchShowsMatchingOverseerWithAllChildrenOrOnlyMatchingChildren() {
-        let rows = [row(1), row(2, minutes: 1), row(3, minutes: 2), row(4, minutes: 3)]
-        let relations = links([(1, 3), (1, 4), (2, 4)])
-        XCTAssertEqual(layout(rows, relations, search: [1]).rows, ["[Overseers]1:0", "3:1", "4:1"])
-        XCTAssertEqual(layout(rows, relations, search: [4]).rows, ["[Overseers]1:0", "4:1", "2:0", "4:1"])
-    }
-
-    func testFoldedGroupHidesChildrenUnlessItHoldsTheCurrentSession() {
-        let rows = [row(1), row(2, minutes: 1), row(3, minutes: 2)]
-        let folded: Set<AgentSidebarThreadKey> = [.overseerGroup(id(1))]
-        let result = layout(rows, links([(1, 2), (1, 3)]), collapsed: folded)
-        XCTAssertEqual(result.rows, ["[Overseers]1:0"])
-        XCTAssertEqual(result.presentation.renderedRows.first?.session.hiddenThreadDescendantCount, 2)
-        XCTAssertEqual(layout(rows, links([(1, 2), (1, 3)]), collapsed: folded, current: 3).rows.count, 3)
-        XCTAssertEqual(layout(rows, links([(1, 2), (1, 3)]), search: [2], collapsed: folded).rows, ["[Overseers]1:0", "2:1"])
-    }
-
-    func testOverseersTabProjectionUsesOccurrencesAndAllTabIsUntouched() async {
-        let viewModel = AgentModeViewModel(
-            testWindowID: -1409,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("no provider") },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
-        )
-        await viewModel.test_ensureRuntimeBootstrapped()
-        let tabs = (1 ... 3).map { ComposeTabState(id: id($0), name: "Session \($0)", lastModified: base, activeAgentSessionID: id(100 + $0)) }
-        for (offset, tab) in tabs.enumerated() {
-            let creatorID = offset > 0 ? id(101) : nil
-            let activityAt = base.addingTimeInterval(TimeInterval(-offset * 60))
-            let session = await AgentSessionActor.run {
-                let session = AgentModeViewModel.TabSession(tabID: tab.id)
-                session.hasLoadedPersistedState = true
-                session.lastActivityAt = activityAt
-                if let creatorID { session.createdByOverseerSessionID = creatorID }
-                return session
-            }
-            let binding = await viewModel.test_installPersistentSessionBinding(sessionID: tab.activeAgentSessionID, on: session)
-            XCTAssertNotNil(binding)
-            await viewModel.test_installLiveSession(session)
-        }
-        viewModel.ui.sessionSidebar.refresh()
-        func project() -> AgentModeViewModel.SidebarListProjection {
-            viewModel.sidebarListProjection(
-                workspaceID: nil, composeTabs: tabs, stashedTabs: [], currentTabID: nil,
-                sidebarSnapshot: viewModel.ui.sessionSidebar.snapshot, archivedSessionsExpanded: false,
-                showComposeTabsWithoutAgentSessions: true
-            )
-        }
-        let all = project()
-        XCTAssertNil(all.overseerRenderedRows)
-        XCTAssertTrue(all.filteredSessions.allSatisfy { $0.depth == 0 }, "All keeps the ordinary sidebar")
-
-        viewModel.ui.sessionSidebar.setSidebarTab(.overseers)
-        let overseers = project()
-        XCTAssertEqual(overseers.overseerRenderedRows?.map(\.session.depth), [0, 1, 1])
-        XCTAssertEqual(overseers.renderedSelectionOrder, [id(1), id(2), id(3)].map { .active(tabID: $0) })
-        XCTAssertEqual(
-            viewModel.adjacentSidebarSessionTabID(from: id(1), forward: true, in: tabs, currentTabID: nil),
-            id(2)
-        )
-        viewModel.ui.sessionSidebar.toggleThreadCollapse(.overseerGroup(id(1)))
-        XCTAssertEqual(project().overseerRenderedRows?.count, 1)
-        viewModel.ui.sessionSidebar.setSidebarTab(.all)
-        XCTAssertNil(project().overseerRenderedRows)
-        XCTAssertFalse(viewModel.ui.sessionSidebar.snapshot.collapsedThreadKeys.contains(.session(id(101))))
     }
 }
 

@@ -3185,13 +3185,12 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             await bridge.test_settleProjections()
             let projectionTabID = tab.id
             let projectionSiblingTabID = siblingTab.id
-            let (observed, overseer, isOverseer, roles, relations) = await MainActor.run {
+            let (observed, overseer, isOverseer, roles) = await MainActor.run {
                 (
                     agent.currentMonitorPillProps(tabID: projectionTabID),
                     agent.currentMonitorPillProps(tabID: projectionSiblingTabID),
                     agent.agentSessionLinkIsOverseer(tabID: projectionSiblingTabID),
-                    agent.agentSessionLinkOversightRoles(expectedSessionIDs: [projectionTabID: sessionID, projectionSiblingTabID: observerID]),
-                    agent.sidebarLiveOverseerRelations()
+                    agent.agentSessionLinkOversightRoles(expectedSessionIDs: [projectionTabID: sessionID, projectionSiblingTabID: observerID])
                 )
             }
             XCTAssertEqual(overseer.outbound.map(\.targetSessionID), [sessionID])
@@ -3199,7 +3198,6 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertTrue(isOverseer)
             XCTAssertEqual(roles[projectionTabID]?.isOverseen, true)
             XCTAssertEqual(roles[projectionSiblingTabID]?.overseeingCount, 1)
-            XCTAssertTrue(relations.contains(.init(overseerSessionID: observerID, overseenSessionID: sessionID)))
             let enableOutcome = await bridge.setAutoWakeOnOversightUpdates(true, observerEndpoint: observer)
             XCTAssertEqual(enableOutcome, .changed(enabled: true, activeLinkCount: 1))
             let enabledPill = await MainActor.run { agent.currentMonitorPillProps(tabID: projectionSiblingTabID).autoWakeOnUpdatesEnabled }
