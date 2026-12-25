@@ -276,14 +276,7 @@ extension WorkspaceFileContextStore {
         let oldFileWasDiscoverable = oldFile.map { isDiscoverableFileID($0.id) } ?? false
         let oldFolder = folder(rootID: rootID, relativePath: standardizedRelativePath)
         let oldFolderWasDiscoverable = oldFolder.map { isDiscoverableFolderID($0.id) } ?? false
-        let affectedPaths: Set<String> = if oldFolder != nil {
-            Set(state.fileIDsByRelativePath.keys.filter {
-                $0 == standardizedRelativePath || $0.hasPrefix(standardizedRelativePath + "/")
-            })
-        } else {
-            [standardizedRelativePath]
-        }
-        let mutation = beginPathMutation(rootID: rootID, relativePaths: affectedPaths)
+        let mutation = beginPathMutation(rootID: rootID, relativePaths: [standardizedRelativePath])
         var finishesAfterDrain = false
         defer {
             if !finishesAfterDrain { finishPathMutation(mutation) }

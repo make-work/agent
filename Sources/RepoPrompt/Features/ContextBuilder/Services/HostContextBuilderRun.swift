@@ -254,7 +254,7 @@ extension HostContextBuilderRun {
             }
         }
         try await validateResult()
-        let formatted = ToolOutputFormatter.formatSelectionReplyToString(rendered.selectionReply(status: "ok", invalid: MCPSelectionArguments.ignoredCodeMapNotice(for: tab.selection))) + (rendered.tokenStatsNote.map { "\n" + $0 } ?? "")
+        let formatted = ToolOutputFormatter.formatSelectionReplyToString(rendered.selectionReply(status: "ok")) + (rendered.tokenStatsNote.map { "\n" + $0 } ?? "")
         func result(_ export: OracleExportFile?) -> Value {
             ContextBuilderToolResult(
                 tabID: tab.id.uuidString,

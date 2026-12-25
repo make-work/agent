@@ -137,6 +137,67 @@ import XCTest
             XCTAssertTrue(nextIsGranted)
         }
 
+        func testCancelledRepositoryBatchWaitsItsTurnAndKeepsAFileThatExists() async throws {
+            let store = WorkspaceFileContextStore()
+            let root = try await loadRoot(in: store, name: "CancelledBatch", files: ["gone.txt", "back.txt"])
+            try FileManager.default.removeItem(atPath: root.standardizedFullPath + "/gone.txt")
+            let hold = Gate()
+            let holder = Task { await store.withRootMutationTokenForTesting(rootID: root.id) { await hold.pass() } }
+            try await waitUntil("the root is held") { await hold.wasReached }
+
+            let start = Gate()
+            let batch = Task {
+                await start.pass()
+                await store.replayObservedFileSystemDeltas(
+                    rootID: root.id,
+                    deltas: [.folderRemoved(".git"), .fileRemoved("gone.txt"), .fileRemoved("back.txt")]
+                )
+            }
+            batch.cancel()
+            await start.open()
+            try await waitUntil("the cancelled batch queues") {
+                await store.rootMutationWaiterCountForTesting(rootID: root.id) == 1
+            }
+            let whileHeld = await store.file(rootID: root.id, relativePath: "gone.txt")
+            XCTAssertNotNil(whileHeld)
+
+            await hold.open()
+            _ = await holder.value
+            await batch.value
+            let gone = await store.file(rootID: root.id, relativePath: "gone.txt")
+            XCTAssertNil(gone)
+            let back = await store.file(rootID: root.id, relativePath: "back.txt")
+            XCTAssertNotNil(back)
+        }
+
+        func testTrashingAnEmptyFolderHoldsItsPath() async throws {
+            let store = WorkspaceFileContextStore()
+            let root = try await loadRoot(in: store, name: "TrashEmptyFolder", folders: ["empty"])
+            let folder = await store.folder(rootID: root.id, relativePath: "empty")
+            XCTAssertNotNil(folder)
+            let loadedService = await store.fileSystemServiceForTesting(rootID: root.id)
+            let service = try XCTUnwrap(loadedService)
+            let release = DispatchSemaphore(value: 0)
+            await service.setMoveItemToTrashIOForTesting { url in
+                release.wait()
+                try FileManager.default.removeItem(at: url)
+                return nil
+            }
+            let trash = Task { try await store.moveItemToTrash(rootID: root.id, relativePath: "empty") }
+            do {
+                try await waitUntil("the folder path is held") {
+                    await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: "empty") == 1
+                }
+            } catch {
+                release.signal()
+                throw error
+            }
+            release.signal()
+            try await trash.value
+            let remaining = await store.pathMutationTokenCountForTesting(rootID: root.id, relativePath: "empty")
+            XCTAssertEqual(remaining, 0)
+        }
+
         func testCancelledFileWriteKeepsRootMutationsOutUntilItsBytesLand() async throws {
             let store = WorkspaceFileContextStore()
             let root = try await loadRoot(in: store, name: "CancelledWrite")
@@ -211,9 +272,13 @@ import XCTest
         private func loadRoot(
             in store: WorkspaceFileContextStore,
             name: String,
-            files: [String] = []
+            files: [String] = [],
+            folders: [String] = []
         ) async throws -> WorkspaceRootRecord {
             let url = try makeTestDirectory(name: name)
+            for folder in folders {
+                try FileManager.default.createDirectory(at: url.appendingPathComponent(folder), withIntermediateDirectories: true)
+            }
             for file in files {
                 try "content".write(to: url.appendingPathComponent(file), atomically: true, encoding: .utf8)
             }

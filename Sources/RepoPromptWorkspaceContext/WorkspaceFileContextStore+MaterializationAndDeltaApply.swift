@@ -1119,16 +1119,21 @@ extension WorkspaceFileContextStore {
         requiresFullResync: Bool = false
     ) async {
         guard isRootLifetimeCurrent(rootID: rootID, expectedLifetimeID: expectedLifetimeID) else { return }
-        let repositoryMutation: RootMutationToken? = if changesRepositoryLayout(deltas) {
-            await beginRootMutation(rootID: rootID)
+        let changesRepositoryLayout = changesRepositoryLayout(deltas)
+        // The file system service may already count this batch as published, so a cancelled caller
+        // still waits its turn. Only unloading the root ends the wait without a token.
+        let repositoryMutation: RootMutationToken? = if changesRepositoryLayout {
+            await Task { await self.beginRootMutation(rootID: rootID) }.value
         } else {
             nil
         }
+        guard !changesRepositoryLayout || repositoryMutation != nil else { return }
         defer { finishRootMutation(repositoryMutation) }
         let applicableDeltas = await preflightPreparedIndexDeltas(
             rootID: rootID,
             deltas: deltas,
-            expectedLifetimeID: expectedLifetimeID
+            expectedLifetimeID: expectedLifetimeID,
+            rechecksRemovedFiles: changesRepositoryLayout
         )
         guard isRootLifetimeCurrent(rootID: rootID, expectedLifetimeID: expectedLifetimeID) else { return }
         applyPreparedIndexDeltaMutations(
@@ -1149,7 +1154,8 @@ extension WorkspaceFileContextStore {
     func preflightPreparedIndexDeltas(
         rootID: UUID,
         deltas: [PreparedFileSystemDelta],
-        expectedLifetimeID: UUID? = nil
+        expectedLifetimeID: UUID? = nil,
+        rechecksRemovedFiles: Bool = false
     ) async -> [PreparedFileSystemDelta] {
         var applicableDeltas: [PreparedFileSystemDelta] = []
         applicableDeltas.reserveCapacity(deltas.count)
@@ -1168,6 +1174,12 @@ extension WorkspaceFileContextStore {
                       await service.catalogFolderIsDiscoverable(relativePath: prepared.relativePath),
                       isRootLifetimeCurrent(rootID: rootID, expectedLifetimeID: expectedLifetimeID)
                 else { continue }
+                applicableDeltas.append(prepared)
+            case .fileRemoved where rechecksRemovedFiles:
+                // The file can come back while the batch waits for its turn.
+                if let service = rootStatesByID[rootID]?.service,
+                   await service.catalogEligibleRegularFileExists(relativePath: prepared.relativePath)
+                { continue }
                 applicableDeltas.append(prepared)
             case .fileRemoved, .folderRemoved, .fileModified, .folderModified:
                 applicableDeltas.append(prepared)

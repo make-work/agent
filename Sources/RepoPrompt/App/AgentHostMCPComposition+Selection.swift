@@ -122,7 +122,7 @@ extension AgentSessionRuntimeHost {
                 next, origin: origin, in: current, validatesOrigin: validatesOrigin
             )
         }
-        return try Value(rendered.selectionReply(status: op == "preview" ? "preview" : "ok", invalid: selection.invalid + MCPSelectionArguments.ignoredCodeMapNotice(for: next)))
+        return try Value(rendered.selectionReply(status: op == "preview" ? "preview" : "ok", invalid: selection.invalid))
     }
 
     func commitToolSelection(

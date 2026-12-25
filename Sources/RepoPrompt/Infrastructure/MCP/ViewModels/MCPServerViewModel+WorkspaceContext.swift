@@ -146,7 +146,7 @@ extension MCPServerViewModel {
             fileTree: fileTreeDTO,
             tokenStats: tokenStatsDTO,
             userTokenStats: nil,
-            tokenStatsNote: nil,
+            tokenStatsNote: MCPSelectionArguments.ignoredCodeMapNotice(for: context.selection).first,
             tokenAccounting: preparedTokenAccounting?.tokenAccounting,
             copyPreset: copyPresetContextDTO,
             copyPresets: nil,

@@ -1485,8 +1485,16 @@ package extension ToolOutputFormatter {
             break
         }
 
-        let text = formatOracleGroup(value: value, heading: "## Ask Oracle ✅", oracleModelID: oracleModelID)
-            ?? askOracle(chatId: shortId, mode: mode, response: response, diffs: diffs)
+        let groupText = formatOracleGroup(value: value, heading: "## Ask Oracle ✅", oracleModelID: oracleModelID)
+        var text = groupText ?? askOracle(chatId: shortId, mode: mode, response: response, diffs: diffs)
+        if groupText == nil {
+            for warning in value.objectValue?["warnings"]?.arrayValue ?? [] {
+                guard let code = warning.objectValue?["code"]?.stringValue,
+                      let message = warning.objectValue?["message"]?.stringValue
+                else { continue }
+                text += "\n\nWarning [\(code)]: \(message)"
+            }
+        }
         var blocks: [MCP.Tool.Content] = [.text(text: text, annotations: nil, _meta: nil)]
         if let handoffBlock = oracleExportBlock(path: oracleExportPath, instruction: oracleExportInstruction) {
             blocks.append(.text(text: handoffBlock, annotations: nil, _meta: nil))
