@@ -755,6 +755,53 @@ final class WindowOperatorPresenceTests: XCTestCase {
         presence.clear()
     }
 
+    func testWindowListsFollowPresenceWithoutTheMainThread() throws {
+        var now = ContinuousClock.now
+        let session = UUID()
+        let index = try makeIndex(sharing: session, now: { now })
+        let presence = WindowOperatorPresence(index: index), second = WindowOperatorPresence(index: index)
+        let shown = pane(session), workspaceID = self.workspaceID, tabID = self.tabID
+        func listed(tab: UUID? = nil) -> String? {
+            let tab = tab ?? tabID, time = now, answer = OSAllocatedUnfairLock<String?>(initialState: nil)
+            let answered = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                let state = index.listedState(windowID: 1, workspaceID: workspaceID, tabID: tab, at: time)
+                answer.withLock { $0 = state }
+                answered.signal()
+            }
+            XCTAssertEqual(answered.wait(timeout: .now() + 10), .success, "Listing waited for the main thread")
+            return answer.withLock { $0 }
+        }
+
+        XCTAssertNil(listed())
+        presence.install(windowID: 1, pane: shown)
+        XCTAssertEqual(listed(), "away")
+        XCTAssertNil(listed(tab: UUID()), "Another tab must not borrow this chat's state")
+        presence.setHere(true)
+        now += .seconds(60)
+        presence.setHere(true)
+        now += .seconds(1499)
+        XCTAssertEqual(listed(), "here", "Later activity moves the listed deadline too")
+        now += .seconds(1)
+        XCTAssertEqual(listed(), "away", "An elapsed Here reads Away before its timer runs")
+
+        presence.setHere(true)
+        second.install(windowID: 2, pane: shown)
+        XCTAssertNil(listed(), "Two windows showing one chat are ambiguous")
+        second.clear()
+        XCTAssertEqual(listed(), "here")
+        presence.miniaturizationChanged(NSWindow.didMiniaturizeNotification) {}
+        XCTAssertNil(listed())
+        presence.install(windowID: 1, pane: shown)
+        XCTAssertEqual(listed(), "here")
+        presence.setMode(.off)
+        XCTAssertNil(listed(), "A chat that stops sharing leaves the list")
+        presence.setMode(.on)
+        XCTAssertEqual(listed(), "away")
+        index.stop()
+        XCTAssertNil(listed(), "Switching Presence off empties the list")
+    }
+
     func testActivityKeepsOneSleeperAndDisablingCancelsIt() async throws {
         let start = ContinuousClock.now
         var now = start

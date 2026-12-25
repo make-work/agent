@@ -4,7 +4,6 @@ import Ontology
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptMCPServer
-import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -313,13 +312,6 @@ extension WindowRoutingService {
         return closeWindow ? owners == [target.windowID] : owners.isEmpty
     }
 
-    private static func operatorPresenceState(windowID: Int, workspaceID: UUID?, activeContextID: UUID?) -> String? {
-        guard let presence = WindowOperatorPresence.lookup(windowID: windowID),
-              let target = presence.target, target.workspaceID == workspaceID, target.tabID == activeContextID,
-              WindowOperatorPresence.lookup(sessionID: target.sessionID) === presence else { return nil }
-        return presence.state
-    }
-
     nonisolated func listBindContextWindows(
         filterWindowID: Int?,
         currentWindowID: Int?,
@@ -394,20 +386,11 @@ extension WindowRoutingService {
                     }
                     let focusedWindowID = windowStates.routingInventory.snapshot.windows.first(where: \.isFocused)?.windowID
                     let currentWindowID = binding.windowID ?? selectedWindowID ?? focusedWindowID
-                    // Presence reads the displayed chat, which only the main thread can see.
-                    let windows: [MCPBindContextWindowSummary] = if GlobalSettingsStore.sharedOptionalFeatures().isOn(.operatorPresence) {
-                        try await MainActor.run {
-                            try self.listBindContextWindows(
-                                filterWindowID: request.windowID, currentWindowID: currentWindowID, bindingSummary: binding,
-                                presenceState: { Self.operatorPresenceState(windowID: $0, workspaceID: $1, activeContextID: $2) }
-                            )
-                        }
-                    } else {
-                        try listBindContextWindows(
-                            filterWindowID: request.windowID, currentWindowID: currentWindowID, bindingSummary: binding,
-                            presenceState: { _, _, _ in nil }
-                        )
-                    }
+                    let presence = windowStates.operatorPresenceIndex
+                    let windows = try listBindContextWindows(
+                        filterWindowID: request.windowID, currentWindowID: currentWindowID, bindingSummary: binding,
+                        presenceState: { presence.listedState(windowID: $0, workspaceID: $1, tabID: $2) }
+                    )
                     return BindContextResponse(windows: windows, binding: binding)
 
                 case .status:
