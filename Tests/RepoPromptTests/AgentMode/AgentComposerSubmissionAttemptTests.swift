@@ -1779,6 +1779,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         try await assertCanonicalMidTurnCodexDispatch(withAttachment: true)
     }
 
+    func testCodexBootstrapRefusalReturnsTextOnlyMessageOnce() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: false, bootstrapReady: false)
+    }
+
     func testCodexBootstrapRefusalRestoresUnwrittenFileWithoutReplacingActiveReservation() async throws {
         try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, bootstrapReady: false)
     }
@@ -2280,8 +2284,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             XCTAssertEqual(session.draftText, secondPrompt)
             XCTAssertEqual(session.items.compactMap { $0.recoveryDiagnostic?.outcome }, ["notDispatched"])
             XCTAssertEqual(session.items.filter { $0.kind == .user && $0.text == secondPrompt }.map(\.attachments), [files])
-            guard case let .localFile(path) = try XCTUnwrap(files.first).source else { return XCTFail("Expected file") }
-            XCTAssertFalse(try Data(contentsOf: URL(fileURLWithPath: path)).isEmpty)
+            if withAttachment {
+                guard case let .localFile(path) = try XCTUnwrap(files.first).source else { return XCTFail("Expected file") }
+                XCTAssertFalse(try Data(contentsOf: URL(fileURLWithPath: path)).isEmpty)
+            }
             return
         }
         let expectedText = AgentSessionProviderInputRuntime.renderProviderMessage(text: secondPrompt, attachments: files, agent: .codexExec)

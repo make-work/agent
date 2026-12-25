@@ -797,6 +797,7 @@ package final class AgentSessionRuntimeStore {
                 let drafts = AgentSessionPayloadBuilder.queuedDrafts(session) ?? []
                 let changed = drafts != session.composerState.recoveredQueue
                 session.composerState.retire(with: drafts)
+                session.takeDirectFollowUps()
                 if session.runLifecycle.queuedFollowUpReservation?.composerTurnID != nil {
                     session.mcpFollowUpRunPending = false
                 }

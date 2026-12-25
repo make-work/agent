@@ -39,6 +39,7 @@ final class AgentSessionRuntimeHost {
     let claudeCoordinator: ClaudeAgentModeCoordinator
     let providerBindingService: AgentModeProviderBindingService
     private var providerPermissionObservation: AnyCancellable?
+    private var computerUseObservation: AnyCancellable?
     let providerResources: AgentRunProviderComposition
     let modelRouterSettingsStore: GlobalSettingsStore
     let claudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory?
@@ -612,6 +613,26 @@ final class AgentSessionRuntimeHost {
 
 extension AgentSessionRuntimeHost {
     private func observeProviderPermissionPreferences() {
+        // The settings setter posts synchronously. Hold admission before a rapid off/on
+        // can race controller retirement, even when the last presenter has detached.
+        computerUseObservation = NotificationCenter.default.publisher(for: .codexComputerUseDidChange)
+            .sink { [weak self] _ in
+                guard let self, !CodexComputerUseWorkflow.isEnabled else { return }
+                for session in scope.sessions.values where session.isCodexComputerUseArmed || session.codexComputerUseArmingRequestID != nil
+                    || session.codexControllerFeatureState?.computerUseEnabled == true
+                {
+                    session.codexController?.revokeComputerUseAutoApproval()
+                    session.codexComputerUseArmingRequestID = nil
+                    let releaseAdmission = session.holdCodexComputerUseAdmission()
+                    scope.retainMessageEffect(for: session) { [self] in
+                        defer {
+                            releaseAdmission()
+                            scope.presentation.requestUIRefresh(for: session, urgent: true)
+                        }
+                        await codexCoordinator.revokeCodexComputerUse(session: session, reason: "setting-off")
+                    }
+                }
+            }
         guard let secureStore = providerBindingService.preferences.securePermissions else { return }
         providerPermissionObservation = NotificationCenter.default
             .publisher(for: .agentPermissionSecureStoreDidChange, object: secureStore)

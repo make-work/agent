@@ -179,7 +179,7 @@ struct AgentSessionResidentInput {
         externalInputMetadata: AgentExternalInputMetadata?,
         originatingCommand: AgentSessionRuntimeStore.Command?,
         context: Context,
-        drainingDirectSend: Bool = false,
+        queuedMessageID: UUID? = nil,
         targetIsCurrent: @escaping @MainActor () -> Bool
     ) async -> Outcome {
         let busy = Outcome.refused(.busy, .notSendable, legacy: AgentModeViewModel.mcpResidentBusyError)
@@ -205,6 +205,7 @@ struct AgentSessionResidentInput {
         if originatingCommand != nil, let (status, code) = AgentModeViewModel.agentsMapProviderRefusal(session.selectedAgent) {
             return .refused(status, code, legacy: AgentModeViewModel.mcpResidentBusyError)
         }
+        let drainingDirectSend = queuedMessageID != nil
         let admission = residentAdmission(session, direct: originatingCommand != nil, draining: drainingDirectSend)
         if !attachments.isEmpty {
             guard case .idleTurn = admission else {
@@ -229,21 +230,58 @@ struct AgentSessionResidentInput {
                 guard let writer = AgentSessionRuntimeStore.WriterReceipt(originatingCommand) else { return busy }
                 let stop = AgentRunStartStopFence(session: session)
                 let provider = session.selectedAgent
-                let queued = session.enqueueDirectFollowUp { @MainActor [weak runtime = runtime, weak session] in
-                    guard await context.revalidate?() ?? true else { return }
-                    guard let runtime, let session, session.selectedAgent == provider,
-                          stop.permitsQueuedDelivery(to: session), targetIsCurrent(),
-                          writer.disposition(for: session) == .current,
-                          let command = runtime.admit(endpoint: endpoint),
-                          command.writer.session === session else { return }
-                    _ = await Self(runtime: runtime).submit(
-                        session: session, endpoint: endpoint, displayText: displayText, frame: frame,
-                        workflow: workflow, attachments: attachments, externalInputMetadata: externalInputMetadata,
-                        originatingCommand: command, context: context, drainingDirectSend: true,
-                        targetIsCurrent: targetIsCurrent
-                    )
+                // A checkout switch cancels the run without replacing the writer or stopping its queue.
+                let checkout = session.worktreeBindings
+                let message = AgentChatItem.user(displayText, attachments: attachments, externalInputMetadata: externalInputMetadata)
+                let queued = session.enqueueDirectFollowUp(message) { @MainActor [weak runtime = runtime, weak session] in
+                    guard let runtime, let session, let owner = runtime.scope else { return }
+                    // Shutdown joins this producer even if it has already handed the queue entry to the transcript.
+                    await owner.retainMessageEffect(for: session) {
+                        let stillOpen = await context.revalidate?() ?? true
+                        var outcome = busy
+                        if stillOpen, stop.permitsQueuedDelivery(to: session), writer.disposition(for: session) == .current,
+                           let command = runtime.admit(endpoint: endpoint), command.writer.session === session
+                        {
+                            outcome = await Self(runtime: runtime).submit(
+                                session: session, endpoint: endpoint, displayText: displayText, frame: frame,
+                                workflow: workflow, attachments: attachments, externalInputMetadata: externalInputMetadata,
+                                originatingCommand: command, context: context, queuedMessageID: message.id
+                            ) { [weak session] in
+                                guard let session else { return false }
+                                return targetIsCurrent() && session.selectedAgent == provider && session.worktreeBindings == checkout
+                                    && stop.permitsQueuedDelivery(to: session)
+                            }
+                        }
+                        guard writer.disposition(for: session) != .claimLost else { return }
+                        let recovery = owner.drafts.makeRunHooks()
+                        let checkoutChanged = session.worktreeBindings != checkout
+                        switch outcome {
+                        case .active: return
+                        case let .idle(.delivered(delivery), _):
+                            guard delivery.deliveryState == .persisted || delivery.physicalDispatch == .notAttempted else { return }
+                            session.withdrawUnsentRows([delivery.targetItemID], recoveringWith: recovery, checkoutChanged: checkoutChanged)
+                        case .refused, .idle(.blocked, nil):
+                            // Stop or retirement may already have taken the head during revalidation.
+                            guard session.takeDirectFollowUp(message.id) else { return }
+                            fallthrough
+                        case .idle(.blocked, _):
+                            // Even an unconfirmed save ends before dispatch. It keeps the row if its writer changed meanwhile.
+                            let hadRow = session.withdrawUnsentRows([message.id], recoveringWith: recovery, checkoutChanged: checkoutChanged)
+                            // A new checkout refuses every waiting message. Returning them together keeps their order.
+                            let waiting = checkoutChanged ? session.takeDirectFollowUps() : []
+                            session.recoverUndeliveredMessages((hadRow ? [] : [message]) + waiting, with: recovery, checkoutChanged: checkoutChanged)
+                        }
+                        runtime.scheduleSave(for: session)
+                        runtime.requestUIRefresh(tabID: session.tabID, urgent: true)
+                    }.value
                 }
                 guard queued else { return busy }
+                if let draft = message.agentsMapDraft {
+                    let origin = originatingCommand.writer
+                    session.isDirty = true
+                    origin.scope.drafts.keepCopy(draft, for: session)
+                    Task { [runtime] in _ = await runtime.flushSaveRequired(writer: origin) }
+                }
                 return .active(.acpQueued, .delivered(.queuedFollowUp), itemID: nil)
             }
         }
@@ -287,7 +325,7 @@ struct AgentSessionResidentInput {
             let outcome = await runtime.persistAndStartNoncomposerTurn(
                 session: session, tabID: session.tabID, workspaceID: endpoint.workspaceID,
                 claim: claim, displayText: displayText, providerMessage: payload, workflow: workflow,
-                attribution: nil, externalInputMetadata: externalInputMetadata, stopFence: stopFence,
+                attribution: nil, externalInputMetadata: externalInputMetadata, queuedMessageID: queuedMessageID, stopFence: stopFence,
                 attachments: attachments,
                 revalidateBeforeDispatch: context.revalidate.map { revalidate in
                     { guard await revalidate() else { throw AgentHostWorkspaceResources.Failure.contextChanged } }

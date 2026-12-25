@@ -377,34 +377,13 @@ extension AgentModeViewModel {
         }
     }
 
-    func observeCodexComputerUseSetting() {
+    func observeOverseerProjection() {
         // The subscription is owned by this presenter. Passing self as the publisher's
         // object filter would retain it even after its presentation lease is released.
         NotificationCenter.default.publisher(for: .agentSessionLinkOverseerProjectionDidChange)
             .sink { [weak self] notification in
                 guard let self, notification.object as? AgentModeViewModel === self else { return }
                 syncComposerUIState()
-            }
-            .store(in: &cancellables)
-        // This notification is emitted synchronously by the MainActor settings setters. Take
-        // admission holds now, so a rapid off/on cannot re-arm while teardown is suspended.
-        NotificationCenter.default.publisher(for: .codexComputerUseDidChange)
-            .sink { [weak self] _ in
-                guard let self, !CodexComputerUseWorkflow.isEnabled else { return }
-                for session in sessions.values where session.isCodexComputerUseArmed || session.codexComputerUseArmingRequestID != nil
-                    || session.codexControllerFeatureState?.computerUseEnabled == true
-                {
-                    session.codexController?.revokeComputerUseAutoApproval()
-                    session.codexComputerUseArmingRequestID = nil
-                    let releaseAdmission = session.holdCodexComputerUseAdmission()
-                    Task { @MainActor [weak self] in
-                        defer {
-                            releaseAdmission()
-                            self?.requestUIRefresh(tabID: session.tabID, urgent: true)
-                        }
-                        await self?.codexCoordinator.revokeCodexComputerUse(session: session, reason: "setting-off")
-                    }
-                }
             }
             .store(in: &cancellables)
     }

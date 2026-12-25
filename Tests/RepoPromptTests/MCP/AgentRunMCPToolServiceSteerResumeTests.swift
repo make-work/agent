@@ -3813,23 +3813,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let script = try AgentSessionLinkACPServerScript.write(to: directory)
             let provider = AgentSessionLinkCapturingACPProvider(providerID: .openCode, commandPath: script.path)
             let fixture = try await makeFixture(directory: directory, provider: provider)
-            _ = try await AgentSessionDataService.shared.saveAgentSession(
-                .init(
-                    id: fixture.sessionID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Idle",
-                    items: [AgentChatItemPersist(from: .user("Earlier prompt", sequenceIndex: 0))],
-                    agentKind: AgentProviderKind.openCode.rawValue
-                ),
-                for: fixture.workspace
-            )
-            let window = try await openWindow(fixture)
-            window.apiSettingsViewModel.isOpenCodeConnected = true
-            let model = window.agentModeViewModel
-            let session = await model.ensureSessionReady(tabID: fixture.tabID)
-            XCTAssertEqual(session.activeAgentSessionID, fixture.sessionID)
-            session.selectedAgent = .openCode
-            session.oversight.autoWakeOnUpdates = false
-            fixture.host = model.runtimeHost
-            fixture.session = session
+            let window = try await openIdleSession(fixture)
+            let session = try fixture.liveSession()
             await close(window)
             let windowIDs = openWindowIDs()
 
@@ -3848,6 +3833,97 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertEqual(provider.promptedMessages.count, 1)
             XCTAssertTrue(provider.promptedMessages.first?.userMessage.contains("start without a window") == true)
             XCTAssertEqual(openWindowIDs(), windowIDs)
+        }
+
+        private enum WindowChange: CaseIterable {
+            case staysOpen, closes, reopens, removesTab, disablesTools
+
+            var delivers: Bool { self != .removesTab && self != .disablesTools }
+        }
+
+        private func apply(_ change: WindowChange, to window: WindowState, in fixture: Fixture) async throws {
+            if change == .staysOpen { return }
+            if change == .disablesTools { window.mcpServer.updateWindowToolsEnabled(false) }
+            await close(window)
+            if change == .reopens {
+                let successor = try await openWindow(fixture)
+                XCTAssertTrue(successor.agentModeViewModel.runtimeHost === fixture.host)
+            } else if change == .removesTab {
+                var workspace = try await canonicalWorkspace(fixture)
+                let placeholder = ComposeTabState(name: "Empty")
+                workspace.composeTabs = [placeholder]
+                workspace.activeComposeTabID = placeholder.id
+                try await replace(workspace, in: fixture)
+            }
+        }
+
+        func testBusyACPDirectSendFollowsTheHostWhileTheChatRemainsOpen() async throws {
+            for change in WindowChange.allCases {
+                let directory = try makeDirectory()
+                let script = try AgentSessionLinkACPServerScript.write(to: directory)
+                let scheduler = try AgentSessionLinkACPPromptScheduler(directory: directory)
+                let provider = AgentSessionLinkCapturingACPProvider(
+                    providerID: .openCode, commandPath: script.path,
+                    environment: ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": scheduler.fifoPath]
+                )
+                let fixture = try await makeFixture(directory: directory, provider: provider)
+                let window = try await openIdleSession(fixture)
+                let session = try fixture.liveSession()
+                let target = try await resolveReady(fixture)
+                XCTAssertEqual(target.windowID, window.windowID)
+                let first = try await submitStartingProvider(.submit(id: UUID(), target: target, text: "original"), in: fixture)
+                guard case .receipt(_, .sent, true, true, true, _?, target, nil) = first else {
+                    return XCTFail("Expected a running turn, got \(first)")
+                }
+                _ = try await scheduler.waitForPrompt(1)
+                let text = "follow-up \(change)"
+                let request = Wire.Request.submit(id: UUID(), target: target, text: text)
+                let reply = await fixture.service.handle(request)
+                guard case .receipt(_, .queued, true, false, false, nil, target, nil) = reply else {
+                    return XCTFail("Expected a queued follow-up, got \(reply)")
+                }
+                try await apply(change, to: window, in: fixture)
+                let replay = await fixture.service.handle(request)
+                XCTAssertEqual(replay, reply)
+                scheduler.complete(1)
+                if change.delivers {
+                    let second = try await scheduler.waitForPrompt(2)
+                    XCTAssertTrue(second.text.contains(text))
+                    scheduler.complete(2)
+                }
+                try await AsyncTestWait.waitUntil("follow-up settled after \(change)") {
+                    !session.hasDirectFollowUps && !session.runState.isActive && session.activeRunOwnership == nil
+                }
+                XCTAssertEqual(provider.promptedMessages.count, change.delivers ? 2 : 1, "\(change)")
+                XCTAssertEqual(session.items.count(where: { $0.text == text }), change.delivers ? 1 : 0, "\(change)")
+                if change.delivers {
+                    XCTAssertTrue(session.draftText.isEmpty)
+                    XCTAssertNil(AgentSessionPayloadBuilder.queuedDrafts(session))
+                } else {
+                    try await assertAgentsMapRecoveryAfterRestart(text, in: session)
+                }
+            }
+        }
+
+        private func openIdleSession(_ fixture: Fixture) async throws -> WindowState {
+            _ = try await AgentSessionDataService.shared.saveAgentSession(
+                .init(
+                    id: fixture.sessionID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Idle",
+                    items: [AgentChatItemPersist(from: .user("Earlier prompt", sequenceIndex: 0))],
+                    agentKind: AgentProviderKind.openCode.rawValue
+                ),
+                for: fixture.workspace
+            )
+            let window = try await openWindow(fixture)
+            window.apiSettingsViewModel.isOpenCodeConnected = true
+            let model = window.agentModeViewModel
+            let session = await model.ensureSessionReady(tabID: fixture.tabID)
+            XCTAssertEqual(session.activeAgentSessionID, fixture.sessionID)
+            session.selectedAgent = .openCode
+            session.oversight.autoWakeOnUpdates = false
+            fixture.host = model.runtimeHost
+            fixture.session = session
+            return window
         }
 
         /// The same saved chat answers sends from its own host, then from the window that takes it over.
@@ -3955,6 +4031,26 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         }
 
         // MARK: - Tools setting
+
+        func testComputerUseIsRevokedAfterTheLastWindowCloses() async throws {
+            CodexComputerUseWorkflow.setEnabledForTesting(true)
+            defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+            let fixture = try await makeFixture()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let session = try fixture.liveSession()
+            session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+            await close(window)
+            XCTAssertTrue(session.isCodexComputerUseArmed)
+
+            CodexComputerUseWorkflow.setEnabledForTesting(false)
+            CodexComputerUseWorkflow.postDidChangeIfNeeded(previousValue: true, currentValue: false)
+            XCTAssertFalse(session.codexComputerUseOwnershipTransitionHolds.isEmpty)
+            CodexComputerUseWorkflow.setEnabledForTesting(true)
+            try await AsyncTestWait.waitUntil("detached chat releases its revoked activation") {
+                !session.isCodexComputerUseArmed && session.codexComputerUseOwnershipTransitionHolds.isEmpty
+            }
+        }
 
         func testClosingWindowNeverTurnsToolsOn() async throws {
             let fixture = try await makeFixture()
@@ -4209,9 +4305,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         /// A queued interrupt waits for running tools, then interrupts Claude, then sends. Losing the
         /// target in either wait stops the message, and losing it in the first leaves the turn alone.
-        func testClaimByAnotherWorkspaceStopsAQueuedClaudeInterrupt() async throws {
-            enum Claim: CaseIterable { case never, duringToolWait, duringInterrupt }
-            for claim in Claim.allCases {
+        func testQueuedClaudeInterruptFollowsTheHostUntilTheChatOrClaimIsLost() async throws {
+            enum Claim: Equatable { case never, duringToolWait, duringInterrupt }
+            let detached: [(Claim, WindowChange?)] = [(.never, nil), (.duringToolWait, nil), (.duringInterrupt, nil)]
+            for (claim, change) in detached + WindowChange.allCases.map({ (.never, $0) }) {
                 let controller = MonitorFakeNativeController()
                 let interruptGate = AgentComposerTestGate()
                 defer { Task { await interruptGate.release() } }
@@ -4223,8 +4320,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 let session = try fixture.liveSession()
                 let runID = try XCTUnwrap(session.runID)
                 let ownership = try XCTUnwrap(session.activeRunOwnership)
-                await close(window)
+                if change == nil { await close(window) }
                 let target = try await resolveReady(fixture)
+                if change != nil { XCTAssertEqual(target.windowID, window.windowID) }
 
                 let tools = try fixture.liveHost().route.toolExecutionRuntime
                 let toolID = UUID()
@@ -4232,8 +4330,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                     executionID: toolID, runID: runID, connectionID: nil, toolName: "read_file", cancel: {}
                 )
                 defer { tools.unregisterToolExecution(executionID: toolID, countAsEnded: false) }
-                let text = "interrupt with claim \(claim)"
-                let reply = await fixture.service.handle(.submit(id: UUID(), target: target, text: text))
+                let text = "interrupt with claim \(claim) and window \(String(describing: change))"
+                let request = Wire.Request.submit(id: UUID(), target: target, text: text)
+                let reply = await fixture.service.handle(request)
                 guard case .receipt(_, .queued, true, false, false, _?, target, nil) = reply else {
                     return XCTFail("Expected a queued interrupt for \(claim), got \(reply)")
                 }
@@ -4242,6 +4341,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 }
                 let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
                 XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 1, "\(claim)")
+                if let change { try await apply(change, to: window, in: fixture) }
+                let replay = await fixture.service.handle(request)
+                XCTAssertEqual(replay, reply)
 
                 if claim == .duringToolWait { try await create(rivalWorkspace(fixture), in: fixture) }
                 tools.unregisterToolExecution(executionID: toolID, countAsEnded: false)
@@ -4254,19 +4356,22 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 await interruptGate.release()
                 await flush.task.value
 
+                let delivers = claim == .never && change?.delivers != false
                 let expected = switch claim {
-                case .never: ["interrupt:interrupt", "send"]
+                case .never: delivers ? ["interrupt:interrupt", "send"] : []
                 case .duringToolWait: [String]()
                 case .duringInterrupt: ["interrupt:interrupt"]
                 }
                 let calls = await controller.inputBoundaryCalls
                 XCTAssertEqual(calls, expected, "\(claim)")
                 let sent = await controller.sentMessages
-                XCTAssertEqual(sent.count(where: { $0.contains(text) }), claim == .never ? 1 : 0, "\(claim)")
+                XCTAssertEqual(sent.count(where: { $0.contains(text) }), delivers ? 1 : 0, text)
+                XCTAssertEqual(session.items.count(where: { $0.text == text }), delivers ? 1 : 0, text)
                 XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "\(claim)")
                 XCTAssertNil(session.claudeSteeringFlushTask, "\(claim)")
                 XCTAssertEqual(session.activeRunOwnership, ownership, "\(claim)")
-                XCTAssertEqual(session.draftText, "", "A refused send never becomes the user's draft")
+                XCTAssertEqual(session.draftText, delivers ? "" : text)
+                if claim == .duringInterrupt { try await assertAgentsMapRecoveryAfterRestart(text, in: session) }
             }
         }
 

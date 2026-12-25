@@ -443,6 +443,31 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertNil(session.agentTask)
     }
 
+    func testCatalogFailureRejectsAgentInputBeforeDispatch() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        let ownership = session.beginRunAttempt(source: "catalog unavailable")
+        session.installRunID(UUID())
+        session.runState = .running
+        let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+        let runner = CodexIntegratedAgentModeRunner(
+            mcpServerEnabler: { false }, codexCoordinator: fixture.coordinator, hooks: harness.hooks
+        )
+        let ticket = session.codexDispatchSerialGate.issueTicket()
+        defer { session.codexDispatchSerialGate.finish(ticket) }
+        let outcome = await runner.startRun(
+            tabID: session.tabID, session: session, origin: command, initialMessageForRun: "steer",
+            attachments: [], fallbackContext: .init(
+                queueID: UUID(), providerText: "steer", attachments: [], taggedFileAttachments: [],
+                draftText: "", optimisticUserItemID: UUID(), origin: .mcp(attemptID: UUID()), dispatchTicket: ticket
+            )
+        )
+        guard case .preDispatchRejected = outcome else { return XCTFail("Expected a definite refusal, got \(outcome)") }
+        XCTAssertEqual(session.activeRunOwnership, ownership)
+        XCTAssertNil(session.codexController)
+    }
+
     func testCodexCancelledBeforeEntryRetiresOnlyTheAttemptItCreated() async throws {
         let fixture = try makeFixture()
         let session = fixture.session

@@ -168,6 +168,11 @@ public struct AgentCrossSessionAttribution: Codable, Sendable, Equatable, Hashab
     /// treated as live authority, which ends with the link.
     public let linkID: UUID
 
+    package var sourceDisplayName: String {
+        if let name = sourceName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { return name }
+        return AgentMonitorSessionIDFormatter.short(sourceSessionID)
+    }
+
     public init(sourceSessionID: UUID, sourceName: String?, linkID: UUID) {
         self.sourceSessionID = sourceSessionID
         self.sourceName = sourceName

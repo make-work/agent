@@ -407,7 +407,10 @@ enum AgentSessionHydrationRuntime {
                 workflowMutationGeneration: session.userWorkflowSelectionMutationGeneration,
                 message: "Recovered queued messages for review"
             ), attempt.ownsBinding else { return nil }
+            let returned = entries.indices.filter { entries[$0].pendingAgentsMapMessage == true }
+            for index in returned { entries[index].pendingAgentsMapMessage = nil }
             session.composerState.recoveredQueue = entries
+            session.noteReturnedAgentsMapMessages(returned.count)
         }
         // No suspension separates currency verification and the full field application.
         // The caller retains this proof while completing synchronous provider repairs.

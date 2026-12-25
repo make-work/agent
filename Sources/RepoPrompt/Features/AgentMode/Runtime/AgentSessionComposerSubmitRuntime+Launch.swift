@@ -49,9 +49,8 @@ extension AgentSessionComposerSubmitRuntime {
         }
         let provider = session.selectedAgent
         let model = session.selectedModelRaw
-        // Waiting replies use a delivery receipt without registering a startup producer.
-        // Record the actual transfer so a delayed refusal can restore files above newer typing.
-        var releasedFiles = false
+        // Only a completed transfer may return input after streaming has changed the transcript.
+        var transferred = false
         return owner.messageDelivery.submit(
             publicationFailure: stale,
             publish: {
@@ -81,7 +80,13 @@ extension AgentSessionComposerSubmitRuntime {
                 )
             },
             restore: { [self] turn, message in
-                restoreUnsentInput(turn, claim: claim, message: message, rejectedPresentation: rejectedPresentation, releasedFiles: releasedFiles)
+                let hasFiles = !turn.attachments.isEmpty || !turn.taggedFiles.isEmpty
+                let refusedSerialText = provider == .codexExec && stop.permitsStart(of: session)
+                    && session.items.contains(turn.publication.item)
+                return restoreUnsentInput(
+                    turn, claim: claim, message: message, rejectedPresentation: rejectedPresentation,
+                    restoreAfterStreaming: transferred && (hasFiles || refusedSerialText)
+                )
             },
             record: { [self] turn, kind, message in
                 recordInputDiagnostic(turn.publication, outcome: kind, message: message)
@@ -137,7 +142,7 @@ extension AgentSessionComposerSubmitRuntime {
             },
             didEnqueue: { turn in
                 let row = turn.publication.item
-                releasedFiles = !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty
+                transferred = true
                 if request.consumesPreparedAttachments {
                     if session.userWorkflowSelectionMutationGeneration == request.workflowMutationGeneration {
                         session.selectedWorkflow = nil
@@ -276,7 +281,7 @@ extension AgentSessionComposerSubmitRuntime {
     /// A changed transcript/composer is retained instead of guessing which successor bytes to undo.
     @discardableResult
     private func rollbackCanonicalPublication(
-        _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim, message: String, releasedFiles: Bool = false
+        _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim, message: String, restoreAfterStreaming: Bool = false
     ) -> Bool {
         let owner = claim.scope
         let receipt = turn.publication
@@ -288,9 +293,8 @@ extension AgentSessionComposerSubmitRuntime {
         // The text goes above any newer draft, so typing meanwhile does not keep the row.
         let canRemoveRow = session.userWorkflowSelectionMutationGeneration == receipt.workflowGeneration
             && session.sourceItemsRevision == receipt.expectedSourceRevision && session.items.contains(receipt.item)
-        // Streaming may invalidate row removal after the composer released the files.
-        // Restore unsent input only to its exact writer, retaining the diagnostic and newer edits.
-        guard canRemoveRow || (releasedFiles && receipt.command.writer.isCurrent)
+        // Streaming can prevent row removal even when the provider never received the input.
+        guard canRemoveRow || (restoreAfterStreaming && receipt.command.writer.isCurrent)
         else { return false }
         let savedHandover = turn.providerSwitchPreparation?.agent == .codexExec && session.pendingHandoff.providerSwitchDelivery == .sending
         let handoffRevision = session.pendingHandoffRevision
@@ -500,14 +504,14 @@ extension AgentSessionComposerSubmitRuntime {
 
     private func restoreUnsentInput(
         _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim,
-        message: String, rejectedPresentation: ((String) -> Void)?, releasedFiles: Bool = false
+        message: String, rejectedPresentation: ((String) -> Void)?, restoreAfterStreaming: Bool = false
     ) -> Bool {
         // Pending-start Stop has already recovered the input. A late receipt cannot
         // reattach files the user removed after Stop.
         if claim.cancellation.isWithdrawn { return true }
         let session = turn.publication.command.writer.session
         if turn.publication.command.writer.ownsPersistentClaim { session.holdWaitingMessages() }
-        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, releasedFiles: releasedFiles)
+        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, restoreAfterStreaming: restoreAfterStreaming)
         session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: restored ? .rolledBack : .retained)
         if restored {
             rejectedPresentation?(message)

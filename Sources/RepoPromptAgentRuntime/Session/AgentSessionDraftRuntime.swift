@@ -63,7 +63,9 @@ package final class AgentSessionDraftRuntime {
         guard draft.map({ chatKeeps($0, of: session) }) != true else { return }
         // Files return before their text, so only a cleared composer ends a returned message's copy.
         let isCleared = draft == nil && !isReturning
-        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self) { isCleared && !Self.isInChat($0, session) }
+        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self, shownIn: session) {
+            isCleared && !Self.isInChat($0, session)
+        }
     }
 
     /// Shows a tab's saved text once its chat has loaded, except what another window still shows.
@@ -77,10 +79,11 @@ package final class AgentSessionDraftRuntime {
         let returned = session.composerState.recoveredQueue.compactMap(\.queuedID)
         guard returned.isEmpty || unsentTextStore.isRead(workspaceID) else { return }
         unsentTextStore.drop(session.tabID, in: workspaceID) { $0.draft.queuedID.map(returned.contains) == true }
-        let entries = unsentTextStore.claim(session.tabID, in: workspaceID, for: self) {
+        let entries = unsentTextStore.claim(session.tabID, in: workspaceID, for: self, showingIn: session) {
             $0.draft.queuedID.map { Self.isInChat($0, session) } != true && ($0.owner === self || $0.owner?.shows(session.tabID) != true)
         }
         guard !entries.isEmpty else { return }
+        session.noteReturnedAgentsMapMessages(entries.count { $0.draft.pendingAgentsMapMessage == true && $0.draft.queuedID != nil })
         let existing = session.draftText
         let workflow = session.selectedWorkflow ?? entries.lazy.compactMap { $0.draft.workflowID.flatMap(self.workflow) }.first
         // Equal text from anywhere else can be a second message.
@@ -108,8 +111,6 @@ package final class AgentSessionDraftRuntime {
         scope.presentation.bindingChanged(session)
         if !session.composerState.recoveredQueue.isEmpty {
             Self.preserveQueuedEditor(session)
-            // This can run again before the save. The parts taken above would then look like more unsent text.
-            unsentTextStore.record(session.composerState.unsentDraft, for: session.tabID, in: workspaceID, by: self)
             scope.persistence.scheduleSave(for: session)
         }
     }
@@ -128,7 +129,10 @@ package final class AgentSessionDraftRuntime {
     /// Queuing or sending empties the composer. This copy stays until a finished save has the message.
     package func keepCopy(_ draft: AgentQueuedDraft?, for session: AgentTabSession) {
         guard let workspaceID, let draft, !draft.isEmpty else { return }
-        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self)
+        unsentTextStore.record(
+            draft, for: session.tabID, in: workspaceID, by: self,
+            shownIn: draft.pendingAgentsMapMessage == true ? session : nil
+        )
     }
 
     /// While closing, only a finished save ends a copy: whatever else has the text by now may go with the app.
@@ -141,6 +145,7 @@ package final class AgentSessionDraftRuntime {
     private static func isInChat(_ id: UUID, _ session: AgentTabSession) -> Bool {
         if let send = session.composerStartCancellation, send.attemptID == id, !send.didRestoreDraft { return true }
         return (session.pendingInstructions + session.composerState.dispatching).contains { $0.queuedTurn?.id == id }
+            || session.directFollowUpDrafts.contains { $0.queuedID == id }
             || session.items.contains { $0.id == id }
     }
 
@@ -587,18 +592,75 @@ package final class AgentSessionDraftRuntime {
 }
 
 package extension AgentTabSession {
-    /// Removes the rows of messages that go back to the composer. Left here they would look sent.
-    @discardableResult
-    func withdrawUnsentRows(_ ids: Set<UUID>) -> Bool {
-        let rows = items.filter { ids.contains($0.id) && $0.kind == .user && !$0.hasNonLocalProvenance }.map(\.id)
-        guard !rows.isEmpty else { return false }
-        for id in rows.reversed() {
-            // Each removal can rebuild the chat at once and trim older rows, which moves the others.
-            guard let index = items.lastIndex(where: { $0.id == id }) else { continue }
-            retireRequestTurn(id)
-            _ = removeItem(at: index)
+    /// A queue receipt is final. Keep refused instructions out of replay, and return only the
+    /// person's own Agents Map input to the editor or its saved queue during shutdown.
+    func recoverUndeliveredMessages(_ messages: [AgentChatItem], with recovery: AgentQueuedWorkRecoveryHooks, checkoutChanged: Bool) {
+        let senders = messages.compactMap(\.crossSessionAttribution)
+        let notices = Dictionary(grouping: senders, by: \.sourceSessionID).values.compactMap { group -> String? in
+            guard let name = group.first?.sourceDisplayName else { return nil }
+            return group.count == 1 ? "A message from \(name) was not delivered." : "\(group.count) messages from \(name) were not delivered."
         }
-        pendingTurnRuntimeAnchors.removeAll { ids.contains($0.userItemID) }
+        for text in notices.sorted() { appendDeliveryNotice(text) }
+        let drafts = messages.compactMap(\.agentsMapDraft)
+        if !drafts.isEmpty {
+            let texts = recovery.takeLocalDrafts(self, drafts.map { (draft: $0, peer: nil) })
+            if !texts.isEmpty {
+                recovery.restoreDraftText(self, texts.joined(separator: "\n"), "Restored unsent input from Agents Map", .prependAlways)
+                _ = AgentSessionDraftRuntime.restoreAttachments(
+                    session: self, attachments: drafts.flatMap(\.attachments), taggedFiles: drafts.flatMap(\.tags)
+                )
+                AgentSessionDraftRuntime.preserveQueuedEditor(self)
+                noteReturnedAgentsMapMessages(drafts.count, checkoutChanged: checkoutChanged)
+            }
+        }
+    }
+
+    func noteReturnedAgentsMapMessages(_ count: Int, checkoutChanged: Bool = false) {
+        guard count > 0 else { return }
+        let reason = checkoutChanged ? " because the checkout changed" : ""
+        appendDeliveryNotice(count == 1
+            ? "A message from Agents Map was not sent\(reason). It’s back in the message box."
+            : "\(count) messages from Agents Map were not sent\(reason). They’re back in the message box.")
+    }
+
+    private func appendDeliveryNotice(_ text: String) {
+        appendItem(.system(text, sequenceIndex: nextSequenceIndex, recoveryDiagnostic: .init(
+            reason: "agentInput", outcome: "notDispatched", text: text
+        )))
+    }
+
+    /// Draft recovery owns only local rows. A provider queue can also prove nonlocal input was never written.
+    @discardableResult
+    func withdrawUnsentRows(
+        _ ids: Set<UUID>, recoveringWith recovery: AgentQueuedWorkRecoveryHooks? = nil, checkoutChanged: Bool = false
+    ) -> Bool {
+        guard !ids.isEmpty else { return false }
+        var rows: [AgentChatItem] = []
+        let missing = ids.subtracting(liveItemIDs)
+        if !missing.isEmpty {
+            // Older requests may already live only in the compacted transcript.
+            rows = transcript.turns.compactMap { turn in
+                guard let request = turn.request, missing.contains(request.id),
+                      recovery != nil || !request.hasNonLocalProvenance else { return nil }
+                return request.toItem()
+            }
+        }
+        rows += items.filter { ids.contains($0.id) && $0.kind == .user && (recovery != nil || !$0.hasNonLocalProvenance) }
+        guard !rows.isEmpty else { return false }
+        for row in rows.reversed() {
+            let id = row.id
+            retireRequestTurn(id)
+            // Each removal can rebuild the chat at once and trim older rows, which moves the others.
+            if let index = items.lastIndex(where: { $0.id == id }) {
+                _ = removeItem(at: index)
+            } else {
+                // No live row removal will invalidate the cached presentation for this request.
+                finishIncrementalSourceItemsMutation(.structural)
+            }
+        }
+        let withdrawn = Set(rows.map(\.id))
+        pendingTurnRuntimeAnchors.removeAll { withdrawn.contains($0.userItemID) }
+        if let recovery { recoverUndeliveredMessages(rows, with: recovery, checkoutChanged: checkoutChanged) }
         isDirty = true
         return true
     }
@@ -606,11 +668,13 @@ package extension AgentTabSession {
     /// Call right before removing the row of a message taken back, since the removal can trigger a refresh.
     /// The positional merge would otherwise keep this turn, or fill its slot with the next request and
     /// retain that request twice. Output below the message is still in `items` and is rebuilt from there.
-    /// A compacted turn cannot be rebuilt and stays.
+    /// A compacted turn cannot be rebuilt, so preserve its output and retire only its request.
     func retireRequestTurn(_ id: UUID) {
         let turns = transcript.turns
-        guard let slot = turns.firstIndex(where: { $0.request?.id == id && $0.retentionTier == .full }) else { return }
-        if slot == turns.firstIndex(where: { $0.retentionTier == .full }), let reply = leadingResponse(excluding: id) {
+        guard let slot = turns.firstIndex(where: { $0.request?.id == id }) else { return }
+        if turns[slot].retentionTier != .full {
+            transcript.turns[slot].request = nil
+        } else if slot == turns.firstIndex(where: { $0.retentionTier == .full }), let reply = leadingResponse(excluding: id) {
             // Exposing a reply creates a requestless turn before the next request.
             transcript.turns[slot] = .init(id: reply.id, startedAt: reply.timestamp)
         } else {

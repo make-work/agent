@@ -1769,20 +1769,50 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
     }
 
-    func testQueuedDirectSendWithdrawnWhenWindowCloses() async throws {
+    func testQueuedDirectSendWithdrawnWhenTargetChangesDuringSave() async throws {
         let fixture = try await makeRealFixture(providerID: .antigravity)
         let session = fixture.session
         fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
-        var open = true
-        try await queueDirectSend("Do not send", in: fixture) { open }
-        open = false
+        var current = true
+        let directory = fixture.directory
+        fixture.viewModel.test_setAgentSessionSaver { saved, _, _ in
+            if saved.toLiveItems().contains(where: { $0.text == "Do not send" }) { current = false }
+            return directory.appendingPathComponent("\(UUID()).json")
+        }
+        try await queueDirectSend("Do not send", in: fixture) { current }
         fixture.scheduler.complete(1, stopReason: "end_turn")
-        try await AsyncTestWait.waitUntil("Closed target withdrawn", timeout: 4) {
+        try await AsyncTestWait.waitUntil("Saved row withdrawn", timeout: 4) {
             session.runState == .completed && !session.hasDirectFollowUps
         }
+        XCTAssertFalse(current, "The follow-up reached persistence before its target changed")
         XCTAssertFalse(fixture.scheduler.hasPrompt(2))
         XCTAssertFalse(session.items.contains { $0.text == "Do not send" })
+        try await assertAgentsMapRecoveryAfterRestart("Do not send", in: session)
+    }
+
+    func testQueuedDirectSendReturnsWhenNeitherItsSaveNorItsRollbackIsConfirmed() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let text = "Return after failed saves"
+        var savesFail = false
+        let directory = fixture.directory
+        fixture.viewModel.test_setAgentSessionSaver { saved, _, _ in
+            if saved.toLiveItems().contains(where: { $0.text == text }) { savesFail = true }
+            if savesFail { throw CocoaError(.fileWriteUnknown) }
+            return directory.appendingPathComponent("\(UUID()).json")
+        }
+        try await queueDirectSend(text, in: fixture)
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("Unsaved row withdrawn", timeout: 4) {
+            session.runState == .completed && !session.hasDirectFollowUps
+        }
+        XCTAssertTrue(savesFail, "The follow-up reached its required save")
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertFalse(session.items.contains { $0.text == text })
+        try await assertAgentsMapRecoveryAfterRestart(text, in: session)
     }
 
     func testProtectedPromptAtSettlementBlocksQueuedDirectSend() async throws {
@@ -1876,7 +1906,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(runtime.agentSessionLinkPeriodicPreparationIsUnblocked(session))
         let release = AgentSessionLinkStopSignal<Void>()
         defer { release.finish(()) }
-        XCTAssertTrue(session.enqueueDirectFollowUp { @MainActor in await release.value() })
+        XCTAssertTrue(session.enqueueDirectFollowUp(.user("Pending")) { @MainActor in await release.value() })
         XCTAssertNil(runtime.agentSessionLinkAutoWakeRoute(session))
         XCTAssertFalse(AgentSessionLinkDeliveryReadiness.periodicWakeSessionIsIdle(session))
         XCTAssertFalse(runtime.agentSessionLinkPeriodicPreparationIsUnblocked(session))
@@ -1922,6 +1952,34 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Original", "First"])
     }
 
+    func testCheckoutChangeReturnsQueuedDirectSendOnlyToTheComposer() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let messages = ["Only for the original checkout", "Also for the original checkout"]
+        for message in messages { try await queueDirectSend(message, in: fixture) }
+
+        // An execution-location change holds the queue until the old run ends and the new binding is published.
+        session.isChangingExecutionLocation = true
+        session.stopState.invalidateScheduledStarts()
+        fixture.scheduler.complete(1)
+        try await AsyncTestWait.waitUntil("old run settled") {
+            !session.runState.isActive && session.activeRunOwnership == nil
+        }
+        XCTAssertTrue(session.hasDirectFollowUps)
+        session.worktreeBindings = [.init(
+            id: "binding", repositoryID: "repo", repoKey: "repo", logicalRootPath: fixture.directory.path,
+            worktreeID: "other", worktreeRootPath: fixture.directory.appendingPathComponent("other").path, source: "test"
+        )]
+        session.isChangingExecutionLocation = false
+        try await AsyncTestWait.waitUntil("checkout refusal settled") { !session.hasDirectFollowUps }
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertFalse(session.items.contains { $0.kind == .user && messages.contains($0.text) })
+        XCTAssertEqual(session.items.count(where: { $0.kind == .system && $0.text.contains("checkout changed") }), 1)
+        try await assertAgentsMapRecoveryAfterRestart(messages.joined(separator: "\n"), in: session)
+    }
+
     func testStopWithdrawsQueuedDirectSend() async throws {
         let fixture = try await makeRealFixture(providerID: .antigravity)
         let session = fixture.session
@@ -1933,6 +1991,102 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertFalse(session.hasDirectFollowUps)
         XCTAssertFalse(fixture.scheduler.hasPrompt(2))
         XCTAssertFalse(session.items.contains { $0.text == "Withdraw" })
+        try await assertAgentsMapRecoveryAfterRestart("Withdraw", in: session)
+    }
+
+    func testArchivingARunningChatKeepsWaitingMessagesOnlyInItsFile() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session, model = fixture.viewModel
+        model.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        var saved: AgentSession?
+        let directory = fixture.directory
+        model.test_setAgentSessionSaver { chat, _, _ in
+            saved = chat
+            return directory.appendingPathComponent("\(chat.id).json")
+        }
+        try await queueDirectSend("From Map", in: fixture)
+        XCTAssertEqual(model.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "From chat"), .queued)
+
+        var workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+        let decision = await model.preflightComposeTabsRemoval([session.tabID], reason: .stash, workspaceID: workspace.id)
+        guard case .proceed = decision else { return XCTFail("The archive save failed: \(decision)") }
+        workspace.composeTabs.removeAll { $0.id == session.tabID }
+        fixture.manager.workspaces = [workspace]
+        fixture.manager.activeWorkspace = workspace
+        _ = await model.handleComposeTabsDidRemove([session.tabID], reason: .stash, workspaceID: workspace.id)
+
+        XCTAssertFalse(session.runState.isActive)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertEqual(saved?.pendingComposerQueueRecovery?.map(\.text), ["From chat", "From Map"])
+        XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "", "Reopening adds the saved queue to this text")
+    }
+
+    func testQuitParksDirectSendOnceBeforeCancellingTheRun() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        try await queueDirectSend("Review on restart", in: fixture)
+        fixture.viewModel.runtimeSessionStore.beginRetirement()
+        XCTAssertFalse(session.hasDirectFollowUps)
+        await fixture.viewModel.runService.cancelRun(
+            tabID: session.tabID, session: session, intent: .runtimeShutdown, completion: .terminalTeardownCompleted
+        )
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["Review on restart"])
+        try await assertAgentsMapRecoveryAfterRestart("Review on restart", in: session, parked: true)
+    }
+
+    func testBusyDirectSendIsSavedBeforeTheTurnEndsAndConsumedByItsOwnRow() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        var saved: AgentSession?
+        let directory = fixture.directory
+        fixture.viewModel.test_setAgentSessionSaver { chat, _, _ in
+            saved = chat
+            return directory.appendingPathComponent("\(chat.id).json")
+        }
+        let text = "Review before sending"
+        try await queueDirectSend(text, in: fixture)
+        try await AsyncTestWait.waitUntil("Direct send saved during the active turn") {
+            saved?.pendingComposerQueueRecovery?.map(\.text) == [text]
+        }
+        let id = try XCTUnwrap(saved?.pendingComposerQueueRecovery?.first?.queuedID)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        try await assertAgentsMapRecoveryAfterRestart(text, in: session, parked: true)
+
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        let prompt = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(prompt.text.contains(text))
+        XCTAssertEqual(saved?.toLiveItems().filter { $0.text == text }.map(\.id), [id])
+        XCTAssertNil(saved?.pendingComposerQueueRecovery)
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("Direct send consumed") { session.runState == .completed && !session.hasDirectFollowUps }
+        XCTAssertEqual(session.draftText, "")
+        XCTAssertEqual(readRPCMethods(from: fixture.rpcLogURL).count(where: { $0 == "session/prompt" }), 2)
+    }
+
+    func testQueuedComposerTurnStillPrecedesWaitingDirectSend() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        try await queueDirectSend("From Map", in: fixture)
+        XCTAssertEqual(fixture.viewModel.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "From chat"), .queued)
+        XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session)?.map(\.text), ["From chat", "From Map"])
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        let local = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(local.text.contains("From chat"))
+        XCTAssertFalse(local.text.contains("From Map"))
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        let direct = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(direct.text.contains(AgentModeViewModel.externalClientMessageFrame("From Map", context: nil)))
+        fixture.scheduler.complete(3, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("Both turns finished") { session.runState == .completed && !session.hasDirectFollowUps }
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Original", "From chat", "From Map"])
     }
 
     func testExistingRoutesAndUnavailableStateStayUnchanged() async throws {

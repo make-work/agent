@@ -721,6 +721,7 @@ extension AgentSessionLinkExecutionRuntime {
         managedCandidate: AgentSessionLinkEndpointCandidate? = nil,
         managedLiveness: AgentSessionLinkSendLivenessProbe? = nil,
         externalInputMetadata: AgentExternalInputMetadata? = nil,
+        queuedMessageID: UUID? = nil,
         delegationDecisionBatch: AgentDelegationDecisionBatch? = nil,
         stopFence: AgentRunStartStopFence,
         attachments: [AgentFileAttachment] = [],
@@ -806,10 +807,15 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.workflowUnavailable)
         }
+        // Transfer the exact waiting input to its row. Stop or shutdown may already have returned it.
+        if let queuedMessageID, !liveSession.takeDirectFollowUp(queuedMessageID) {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(.endpointPostSession)
+        }
         liveSession.noteAcceptedTaskInput()
         // 6. Durable acceptance. The bubble keeps raw words; the exact provider payload is metadata.
         var userItem = AgentChatItem.user(
-            displayText,
+            displayText, id: queuedMessageID ?? UUID(),
             attachments: attachments,
             sequenceIndex: liveSession.nextSequenceIndex,
             // Badges the one-shot workflow the sender attached to *this* message through the row's

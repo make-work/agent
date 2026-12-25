@@ -1410,6 +1410,11 @@ extension AgentModeViewModel {
             if let session = capturedSession {
                 if sessions[tabID] == nil {
                     removePendingUIRefresh(for: tabID)
+                    if reason == .stash {
+                        // The preflight saved both queues with the chat. Cancelling must not return them to the tab too.
+                        session.takeDirectFollowUps()
+                        session.pendingInstructions.removeAll { $0.queuedTurn != nil }
+                    }
                 }
                 cancelPersistedLoad(for: session)
                 session.cancelEphemeralRuntimeState()

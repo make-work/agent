@@ -1380,7 +1380,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #else
             installBootstrapPlaceholderLinkExecution()
         #endif
-        observeCodexComputerUseSetting()
+        observeOverseerProjection()
         mcpServer.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
             guard let self else { return .unavailable }
             return mcpWorktreeBindingState(sessionID: sessionID, tabID: tabID)
@@ -1593,7 +1593,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             installWorktreeComposition(runtimeSessionStore.worktrees)
             installLegacyLinkExecution()
             configureCodexRuntime(codexCoordinator)
-            observeCodexComputerUseSetting()
+            observeOverseerProjection()
             claudeCoordinator.installHostCapabilities(
                 makeClaudeCoordinatorHostCapabilities(),
                 providerBindingService: providerBindingService

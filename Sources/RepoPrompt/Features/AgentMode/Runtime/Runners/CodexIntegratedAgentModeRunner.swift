@@ -122,13 +122,7 @@ final class CodexIntegratedAgentModeRunner {
                       providerLaunchInput?.isCurrent(for: session) != false,
                       allowsDispatch?() != false else { return .cancelled }
                 guard mcpServerReady else {
-                    let message = "MCP catalog registration failed before Agent launch."
-                    // A serial file submission may have no reservation of its own to unwind.
-                    // The coordinator has not run, so its composer can recover the whole input.
-                    if hasSerialFiles {
-                        return .preDispatchRejected(message: message)
-                    }
-                    return .failed(message: message)
+                    return .preDispatchRejected(message: "MCP catalog registration failed before Agent launch.")
                 }
                 coordinatorEntered = true
                 let outcome = await self.codexCoordinator.sendCodexNativeMessage(
