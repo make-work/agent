@@ -513,7 +513,7 @@ extension CodexNativeSessionController {
             let itemID = stringValue(from: candidate, keys: [
                 "id", "itemId", "item_id", "callId", "call_id", "invocationId", "invocation_id"
             ])
-            guard shouldAcceptCommandExecutionEvent(itemID: itemID, family: .normalized) else {
+            guard shouldAcceptCommandExecutionEvent(itemID: itemID, family: .normalized, completed: isCompleted) else {
                 return nil
             }
             let invocationID = invocationID(from: itemID)
@@ -991,6 +991,14 @@ extension CodexNativeSessionController {
         )
     }
 
+    // A scoped completion can outlive the mirror entry. Legacy output may omit the turn ID.
+    private func commandHasEnded(_ rawID: String, params: [String: Any]) -> Bool {
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if commandExecutionMirrorStateByItemID[id]?.completed == true { return true }
+        guard let turnID = Self.notificationTurnID(from: params) else { return false }
+        return completedCanonicalItemScopes.contains(.init(turnID: turnID, itemID: id))
+    }
+
     func parseExecCommandOutputDeltaUpdate(params: [String: Any]) -> CommandExecutionRunningUpdate? {
         let message = (params["msg"] as? [String: Any]) ?? params
         guard let callID = stringValue(from: message, keys: ["call_id", "callId", "itemId", "item_id", "id"]),
@@ -1006,7 +1014,8 @@ extension CodexNativeSessionController {
         return CommandExecutionRunningUpdate(
             invocationID: invocationID(from: callID),
             processID: stringValue(from: message, keys: ["process_id", "processId"]),
-            appendedOutput: (trimmedOutput?.isEmpty == false) ? sanitizedOutput : nil
+            appendedOutput: (trimmedOutput?.isEmpty == false) ? sanitizedOutput : nil,
+            afterCompletion: commandHasEnded(callID, params: params)
         )
     }
 
@@ -1168,6 +1177,7 @@ extension CodexNativeSessionController {
     ) -> CommandExecutionRunningUpdate? {
         let candidates = toolItemCandidates(from: params)
         var resolvedInvocationID: UUID?
+        var afterCompletion = false
         var resolvedProcessID: String?
         var resolvedOutput: String?
         var sealsAssistantBoundary = false
@@ -1178,6 +1188,7 @@ extension CodexNativeSessionController {
                     "itemId", "item_id", "callId", "call_id", "id", "invocationId", "invocation_id"
                 ])
                 resolvedInvocationID = invocationID(from: itemID)
+                if let itemID { afterCompletion = commandHasEnded(itemID, params: params) }
             }
             if resolvedProcessID == nil {
                 resolvedProcessID = stringValue(from: candidate, keys: [
@@ -1208,7 +1219,8 @@ extension CodexNativeSessionController {
             invocationID: resolvedInvocationID,
             processID: resolvedProcessID,
             appendedOutput: resolvedOutput,
-            sealsAssistantBoundary: sealsAssistantBoundary
+            sealsAssistantBoundary: sealsAssistantBoundary,
+            afterCompletion: afterCompletion
         )
     }
 

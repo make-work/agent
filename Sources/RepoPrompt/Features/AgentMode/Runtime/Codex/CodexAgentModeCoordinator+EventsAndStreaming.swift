@@ -969,6 +969,19 @@ extension CodexAgentModeCoordinator {
             #endif
             return
         }
+        // A late chunk may enrich an existing failure, but cannot start a command or
+        // report progress on another turn. A still-live process owns its remaining output.
+        if case let .commandExecutionRunning(update) = event, update.afterCompletion,
+           let id = update.invocationID,
+           existingBashExecutionLookup(invocationID: id, processID: nil, fallbackSignature: nil, session: session) == nil {
+            if applyLateRunningOutputToTerminalBashResultIfNeeded(
+                invocationID: id, argsJSON: nil, processID: nil, appendedOutput: update.appendedOutput, session: session
+            )?.didChange == true {
+                presentationRuntime.requestUIRefresh(for: session)
+                persistenceRuntime?.scheduleSave(for: session)
+            }
+            return
+        }
         if let ownership = session.activeRunOwnership {
             switch event {
             case let .assistantDelta(text), let .canonicalAssistantDelta(text, _):

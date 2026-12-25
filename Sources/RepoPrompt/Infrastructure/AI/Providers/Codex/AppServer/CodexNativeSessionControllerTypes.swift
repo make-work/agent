@@ -390,6 +390,7 @@ extension CodexNativeSessionController {
     struct CommandExecutionMirrorState {
         let family: CommandExecutionEventFamily
         var lastSeenAt: Date
+        var completed = false
     }
 
     enum TurnStatus {

@@ -425,13 +425,18 @@ package final class AgentSessionRunContinuationRuntime {
         if admitted {
             await launch?.start(session, instruction.retainingStopFence(fence), outcome)
         }
-        if !admitted, owner.sessions[session.tabID] === session,
-           session.scheduledACPFollowUp == nil,
+        // Quitting can revoke launch resources while start is suspended. The instruction
+        // has already left the queue, so shutdown cannot recover it there.
+        if !admitted || (owner.isRetiring && !outcome.outcome.didStart),
+           owner.sessions[session.tabID] === session, session.scheduledACPFollowUp == nil,
            fence.binding == session.persistentSessionBindingIdentity
         {
             session.mcpFollowUpRunPending = false
             owner.appHooks.onObservedMCPStateChange(session)
-            if owner.isRetiring { return restore([instruction], session: session, owner: owner, reason: "closing") }
+            if owner.isRetiring {
+                if !outcome.returnedInput { restore([instruction], session: session, owner: owner, reason: "closing") }
+                return
+            }
         }
         if !outcome.outcome.didStart,
            owner.sessions[session.tabID] === session, fence.permitsStart(of: session),

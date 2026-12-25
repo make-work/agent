@@ -1007,7 +1007,6 @@ extension WorkspaceFilesViewModel {
         else { return }
 
         var partitionCommits: [SlicePartitionRebaseCommit] = []
-        var encounteredStalePartition = false
 
         for scope in scopesForSliceRebase(workspaceID: workspaceID) {
             guard await isSliceRebaseCurrent(
@@ -1046,10 +1045,7 @@ extension WorkspaceFilesViewModel {
                 taskID: expectedTaskID,
                 registrationGeneration: expectedRegistrationGeneration
             ) else { return }
-            if computed.isStale {
-                encounteredStalePartition = true
-                continue
-            }
+            guard !computed.isStale else { continue }
             guard computed.ranges != stored.ranges || computed.anchors != stored.anchors else { continue }
             partitionCommits.append(SlicePartitionRebaseCommit(
                 scope: scope,
@@ -1071,8 +1067,7 @@ extension WorkspaceFilesViewModel {
             activeScope: activeScope,
             partitionCommits: partitionCommits,
             sourceSnapshot: sourceSnapshot,
-            loadedSnapshot: loadedSnapshot,
-            encounteredStalePartition: encounteredStalePartition
+            loadedSnapshot: loadedSnapshot
         )
     }
 
@@ -1164,8 +1159,7 @@ extension WorkspaceFilesViewModel {
         activeScope: PartitionScope?,
         partitionCommits: [SlicePartitionRebaseCommit],
         sourceSnapshot: SliceRebaseSourceSnapshot?,
-        loadedSnapshot: SliceRebaseSourceSnapshot,
-        encounteredStalePartition: Bool
+        loadedSnapshot: SliceRebaseSourceSnapshot
     ) async {
         let commitID = UUID()
         sliceRebaseCommitIDsByFullPath[fullPath] = commitID
@@ -1189,8 +1183,7 @@ extension WorkspaceFilesViewModel {
                 activeScope: activeScope,
                 partitionCommits: partitionCommits,
                 sourceSnapshot: sourceSnapshot,
-                loadedSnapshot: loadedSnapshot,
-                encounteredStalePartition: encounteredStalePartition
+                loadedSnapshot: loadedSnapshot
             )
         }
         sliceRebaseCommitTasksByFullPath[fullPath] = commitTask
@@ -1210,8 +1203,7 @@ extension WorkspaceFilesViewModel {
         activeScope: PartitionScope?,
         partitionCommits: [SlicePartitionRebaseCommit],
         sourceSnapshot: SliceRebaseSourceSnapshot?,
-        loadedSnapshot: SliceRebaseSourceSnapshot,
-        encounteredStalePartition: Bool
+        loadedSnapshot: SliceRebaseSourceSnapshot
     ) async {
         var activeScopeChanged = false
         var persistenceSucceeded = true
@@ -1320,8 +1312,8 @@ extension WorkspaceFilesViewModel {
             }
         )
 
+        // Tabs have processed this version even when a stale partition was skipped.
         guard persistenceSucceeded,
-              !encounteredStalePartition,
               sourceSnapshot != nil,
               await isSliceRebaseCurrent(
                   workspaceID: workspaceID,
