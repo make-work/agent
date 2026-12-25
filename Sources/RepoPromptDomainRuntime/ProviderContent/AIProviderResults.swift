@@ -207,10 +207,10 @@ package struct AIStreamResult {
         self.cost = cost
         self.toolName = toolName
         self.toolArgs = toolArgs
-        self.toolOutput = toolOutput
+        self.toolOutput = toolOutput.map(Self.native)
         self.toolInvocationID = toolInvocationID
         self.claudeToolUseID = claudeToolUseID
-        self.toolResultJSON = toolResultJSON
+        self.toolResultJSON = toolResultJSON.map(Self.native)
         self.toolArgsJSON = toolArgsJSON
         self.toolIsError = toolIsError
         self.providerSessionID = providerSessionID
@@ -221,6 +221,14 @@ package struct AIStreamResult {
         self.claudeCompactEvidence = claudeCompactEvidence
         self.cleanupHandle = cleanupHandle
         self.streamEndDiagnostics = streamEndDiagnostics
+    }
+
+    /// Text read by `JSONSerialization` can stay a Foundation string, which every later scan or hash
+    /// converts again one character at a time. A transcript scans its tool results many times.
+    private static func native(_ text: String) -> String {
+        var text = text
+        text.makeContiguousUTF8()
+        return text
     }
 
     package static func streamEnd(_ diagnostics: ProviderStreamEndDiagnostics) -> AIStreamResult {

@@ -1242,7 +1242,7 @@ extension CodexAgentModeCoordinator {
             clearCodexPendingAuthRetryTurn(session)
             sealAssistantBoundary(session)
             let parsedBashResult = Self.normalizedExternalToolName(toolName) == "bash"
-                ? BashToolResultParser.parseLivenessMetadata(raw: resultJSON)
+                ? BashToolResultParser.parseMetadata(raw: resultJSON)
                 : nil
             if let parsedBashResult, parsedBashResult.isRunning {
                 noteCodexNativeToolCall(

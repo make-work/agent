@@ -202,7 +202,7 @@ extension CodexAgentModeCoordinator {
             let item = items[index]
             guard item.kind == .toolResult else { continue }
             guard normalizedExternalToolName(item.toolName) == "bash" else { continue }
-            let parsed = BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON)
+            let parsed = BashToolResultParser.parseMetadata(raw: item.toolResultJSON)
             guard parsed.isRunning else { continue }
             guard let processID = parsed.processID?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !processID.isEmpty
@@ -322,7 +322,7 @@ extension CodexAgentModeCoordinator {
             return
         }
         guard Self.normalizedExternalToolName(toolName) == "bash" else { return }
-        let metadata = BashToolResultParser.parseLivenessMetadata(raw: resultJSON)
+        let metadata = BashToolResultParser.parseMetadata(raw: resultJSON)
         let parsedResult = Self.parsedBashLivenessResult(metadata: metadata, argsJSON: argsJSON)
         if parsedResult.isRunning {
             if let terminalApplyResult = applyLateRunningOutputToTerminalBashResultIfNeeded(
