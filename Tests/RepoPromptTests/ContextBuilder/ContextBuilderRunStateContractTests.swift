@@ -101,7 +101,7 @@ final class ContextBuilderRunStateContractTests: XCTestCase {
         return ContextBuilderRunRecord(
             runID: UUID(), tabID: tabID, session: session,
             ownership: session.beginRunAttempt(source: "discovery-budget"),
-            origin: .mcp(controlToken: UUID()), agentKind: .claudeCode,
+            controlToken: UUID(), agentKind: .claudeCode,
             modelRaw: AgentModel.defaultModel.rawValue, discoveryDeadline: deadline
         )
     }
@@ -135,7 +135,7 @@ final class ContextBuilderRunStateContractTests: XCTestCase {
             tabID: tabID,
             session: session,
             ownership: ownership,
-            origin: .ui,
+            controlToken: UUID(),
             agentKind: agent,
             modelRaw: modelRaw
         )

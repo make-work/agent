@@ -329,18 +329,12 @@ final class ContextBuilderOracleGroupStateTests: XCTestCase {
             choice: .automatic,
             mode: "plan",
             snapshot: OracleSelectionSnapshot(
-                origin: .contextBuilderUI,
                 agentModelsProfile: profile,
                 modelPresets: [],
                 modelPresetsExposed: false,
                 modelPresetsTemporarilyDisabled: true,
                 chatPresets: [chatPreset],
-                defaultChatPresets: [.plan: chatPreset],
-                contextBuilderUIModelStrings: [
-                    AIModel.gpt54Mini.rawValue,
-                    AIModel.gpt54Mini.rawValue
-                ],
-                contextBuilderUIChatPreset: chatPreset
+                defaultChatPresets: [.plan: chatPreset]
             )
         )
         var capturedMessages: [AIMessage] = []
@@ -459,18 +453,12 @@ final class ContextBuilderOracleGroupStateTests: XCTestCase {
             choice: .automatic,
             mode: "plan",
             snapshot: OracleSelectionSnapshot(
-                origin: .contextBuilderUI,
                 agentModelsProfile: profile,
                 modelPresets: [],
                 modelPresetsExposed: false,
                 modelPresetsTemporarilyDisabled: false,
                 chatPresets: [chatPreset],
-                defaultChatPresets: [.plan: chatPreset],
-                contextBuilderUIModelStrings: [
-                    composition.promptManager.preferredAIModel.rawValue,
-                    composition.promptManager.preferredAIModel.rawValue
-                ],
-                contextBuilderUIChatPreset: chatPreset
+                defaultChatPresets: [.plan: chatPreset]
             )
         )
         viewModel.installRunTestHooks(.init(

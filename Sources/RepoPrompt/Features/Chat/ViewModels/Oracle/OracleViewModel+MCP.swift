@@ -719,7 +719,6 @@ extension OracleViewModel {
         case .agentModels: "Agent Models"
         case .rawPrimaryOverride: "Raw model override"
         case .conversation: "Oracle conversation"
-        case .contextBuilderUI: "Context Builder"
         }
         let mcpControlledModel = "\(mode.capitalized) mode • \(selectionLabel) (\(selectedModel.displayName))"
         let attachments = tabContext?.attachments ?? []

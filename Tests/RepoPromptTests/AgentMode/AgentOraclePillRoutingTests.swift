@@ -804,7 +804,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             additionalOracleModelRaws: [AIModel.gpt54Mini.rawValue]
         )
         let snapshot = OracleSelectionSnapshot(
-            origin: .mcp, agentModelsProfile: profile, modelPresets: [],
+            agentModelsProfile: profile, modelPresets: [],
             modelPresetsExposed: false, modelPresetsTemporarilyDisabled: false,
             chatPresets: ChatPreset.BuiltIn.all(),
             defaultChatPresets: [.chat: ChatPreset.BuiltIn.chat]
@@ -1056,7 +1056,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             additionalOracleModelRaws: [AIModel.gpt54Mini.rawValue]
         )
         let snapshot = OracleSelectionSnapshot(
-            origin: .mcp, agentModelsProfile: profile, modelPresets: [],
+            agentModelsProfile: profile, modelPresets: [],
             modelPresetsExposed: false, modelPresetsTemporarilyDisabled: false,
             chatPresets: ChatPreset.BuiltIn.all(),
             defaultChatPresets: [.chat: ChatPreset.BuiltIn.chat]

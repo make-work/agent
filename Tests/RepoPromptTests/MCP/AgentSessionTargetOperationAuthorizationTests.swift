@@ -1218,7 +1218,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let builderRun = ContextBuilderRunRecord(
             runID: UUID(), tabID: builderChild.tabID, session: builderSession,
             ownership: builderSession.beginRunAttempt(source: "owned-subagent-cleanup-test"),
-            origin: .ui, agentKind: .claudeCode, modelRaw: AgentModel.defaultModel.rawValue,
+            controlToken: UUID(), agentKind: .claudeCode, modelRaw: AgentModel.defaultModel.rawValue,
             continuation: nil
         )
         defer {
