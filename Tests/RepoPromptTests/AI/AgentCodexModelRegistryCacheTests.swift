@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
@@ -64,7 +65,7 @@ final class AgentCodexModelRegistryCacheTests: XCTestCase {
     }
 
     @MainActor
-    func testCoordinatorReadsAndAdvertisesRefreshedRegistryOptions() throws {
+    func testCoordinatorReadsAndAdvertisesRefreshedRegistryOptions() async throws {
         let catalogue = AgentModelCatalogRuntime.shared
         let registry = catalogue.codexRegistry
         let originalModels = registry.currentLiveModels()
@@ -85,11 +86,11 @@ final class AgentCodexModelRegistryCacheTests: XCTestCase {
         let earlier = remoteModel(id: "fixture-catalog-one", displayName: "First", isDefault: true)
         let latest = remoteModel(id: "fixture-catalog-two", displayName: "Second", isDefault: true)
         XCTAssertTrue(registry.updateLiveModels([earlier]))
-        let earlierOptions = coordinator.modelOptions(for: .codexExec, availability: availability)
+        let earlierOptions = await coordinator.modelOptions(for: .codexExec, availability: availability)
         XCTAssertTrue(earlierOptions.contains { $0.rawValue == earlier.id })
 
         XCTAssertTrue(registry.updateLiveModels([latest]))
-        let latestOptions = coordinator.modelOptions(for: .codexExec, availability: availability)
+        let latestOptions = await coordinator.modelOptions(for: .codexExec, availability: availability)
         XCTAssertFalse(latestOptions.contains { $0.rawValue == earlier.id })
         XCTAssertTrue(latestOptions.contains { $0.rawValue == latest.id })
         XCTAssertEqual(

@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import os
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
@@ -37,7 +38,7 @@ private final class OneShotContinuityWriterBusy: @unchecked Sendable {
 ///
 /// The bridge talks to the real `DomainAgentSessionLinkAuthority` through a fake endpoint host, so
 /// two-window add/revoke/status flows are deterministic without constructing windows.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     private var laneIntentStores: [URL: AgentSessionOversightIntentStore] = [:]
 
@@ -50,15 +51,18 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
         let fixture = makeFixture()
-        let viewModel = AgentModeViewModel(
-            testWindowID: 1, testWorkspacePath: FileManager.default.temporaryDirectory.path,
-            shouldManageCodexTooling: false,
-            codexControllerFactory: { _, _, _, _, _, _ in fatalError("Stop must not install a controller") }
-        )
-        let workspace = AgentSessionLinkEndpointTestSupport.installWorkspace(
-            on: viewModel, tabID: fixture.target.tabID, name: "Stop ownership barrier"
-        )
-        let session = viewModel.session(for: fixture.target.tabID)
+        let (viewModel, workspace, session, coordinator) = await Task { @MainActor in
+            let viewModel = AgentModeViewModel(
+                testWindowID: 1, testWorkspacePath: FileManager.default.temporaryDirectory.path,
+                shouldManageCodexTooling: false,
+                codexControllerFactory: { _, _, _, _, _, _ in fatalError("Stop must not install a controller") }
+            )
+            let workspace = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+                on: viewModel, tabID: fixture.target.tabID, name: "Stop ownership barrier"
+            )
+            let session = await viewModel.session(for: fixture.target.tabID)
+            return (viewModel, workspace, session, viewModel.test_codexCoordinator)
+        }.value
         session.selectedAgent = .codexExec
         session.hasLoadedPersistedState = true
         session.runState = .running
@@ -72,9 +76,8 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         session.codexControllerFeatureState = .init(computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false, capabilities: .disabled)
         session.codexConversationID = "armed-thread"
         session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
-        let coordinator = viewModel.test_codexCoordinator
         await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "armed-turn"), session: session, sourceController: controller)
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             await coordinator.shutdownCodexSession(session)
             withExtendedLifetime(workspace) {}
@@ -94,7 +97,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             retirementCompleted = true
         }
         let acquisition = Task { await addLink(fixture) }
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             gate.release()
             _ = await acquisition.value
         }
@@ -116,26 +119,29 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
         let fixture = makeFixture()
-        let vm = AgentModeViewModel(
-            testWindowID: 1, testWorkspacePath: FileManager.default.temporaryDirectory.path,
-            shouldManageCodexTooling: false,
-            codexControllerFactory: { _, _, _, _, _, _ in fatalError("Arming must not launch") },
-            testCodexComputerUseCompanionReady: { true }, testCodexComputerUseReservedEntryExists: { false }
-        )
-        let workspace = AgentSessionLinkEndpointTestSupport.installWorkspace(on: vm, tabID: fixture.target.tabID, name: "Consent test")
-        let session = vm.session(for: fixture.target.tabID)
+        let (vm, workspace, session, coordinator) = await Task { @MainActor in
+            let vm = AgentModeViewModel(
+                testWindowID: 1, testWorkspacePath: FileManager.default.temporaryDirectory.path,
+                shouldManageCodexTooling: false,
+                codexControllerFactory: { _, _, _, _, _, _ in fatalError("Arming must not launch") },
+                testCodexComputerUseCompanionReady: { true }, testCodexComputerUseReservedEntryExists: { false }
+            )
+            let workspace = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(on: vm, tabID: fixture.target.tabID, name: "Consent test")
+            let session = await vm.session(for: fixture.target.tabID)
+            return (vm, workspace, session, vm.test_codexCoordinator)
+        }.value
         session.selectedAgent = .codexExec
         session.runState = .idle
-        _ = try installRestoredFixtureBinding(session, in: vm)
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: session.tabID)
+        _ = try await installRestoredFixtureBinding(session, in: vm)
+        let endpoint = try await AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: session.tabID)
         fixture.host.beforeActivation = { activating in
-            if activating == fixture.target.domainEndpoint { await vm.linkExecutionRuntime.prepareForLinkActivation(endpoint) }
+            if activating == fixture.target.domainEndpoint { await vm.test_linkExecution.prepareForLinkActivation(endpoint) }
         }
         guard case .added = await addLink(fixture) else { return XCTFail("Link must activate") }
         let armed = await vm.armComputerUseForLocalUser(session: session)
         XCTAssertNil(armed)
         let activation = try XCTUnwrap(session.pendingCodexComputerUseActivation?.id)
-        let admitted = await vm.test_codexCoordinator.test_computerUseForNextTurn(session: session)
+        let admitted = await coordinator.test_computerUseForNextTurn(session: session)
         XCTAssertTrue(admitted)
         for _ in 0 ..< 2 {
             let currentReference = await linkReference(fixture)
@@ -145,7 +151,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             guard case .added = await addLink(fixture) else { return XCTFail("Relink must activate") }
             XCTAssertEqual(session.pendingCodexComputerUseActivation?.id, activation)
         }
-        await vm.test_codexCoordinator.shutdownCodexSession(session)
+        await coordinator.shutdownCodexSession(session)
         withExtendedLifetime(workspace) {}
     }
 
@@ -183,24 +189,38 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     }
 
     /// The popover uses this editor and the bridge's payload-free readiness publisher.
-    private func makeSessionIDEditor(_ fixture: Fixture) -> AgentMonitorSessionIDEditor {
-        let editor = AgentMonitorSessionIDEditor(
-            readinessChanges: NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)
-                .map { _ in () }.eraseToAnyPublisher()
-        )
-        editor.refresh { raw in
-            fixture.bridge.resolvePreview(
-                observerSessionID: fixture.observer.sessionID,
-                rawTargetSessionID: raw,
-                existingOutboundTargetIDs: []
+    private func makeSessionIDEditor(
+        _ fixture: Fixture,
+        previewBox: OSAllocatedUnfairLock<Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>>
+    ) async -> AgentMonitorSessionIDEditor {
+        await MainActor.run {
+            let editor = AgentMonitorSessionIDEditor(
+                readinessChanges: NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)
+                    .map { _ in () }.eraseToAnyPublisher()
             )
+            editor.refresh { _ in
+                previewBox.withLock { $0 }
+            }
+            return editor
         }
-        return editor
     }
 
-    private func refreshSessionIDEditorForReadiness(_ fixture: Fixture, editor: AgentMonitorSessionIDEditor) async {
+    private func refreshSessionIDEditorForReadiness(
+        _ fixture: Fixture,
+        editor: AgentMonitorSessionIDEditor,
+        raw: String,
+        previewBox: OSAllocatedUnfairLock<Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>>
+    ) async {
+        let resolved = fixture.bridge.resolvePreview(
+            observerSessionID: fixture.observer.sessionID,
+            rawTargetSessionID: raw,
+            existingOutboundTargetIDs: []
+        )
+        previewBox.withLock { $0 = resolved }
         let refreshed = expectation(description: "Readiness refreshes the editor")
-        let subscription = editor.$validationMessage.dropFirst().sink { _ in refreshed.fulfill() }
+        let subscription = await MainActor.run {
+            editor.$validationMessage.dropFirst().sink { _ in refreshed.fulfill() }
+        }
         fixture.bridge.noteCandidateReadinessChanged()
         await fulfillment(of: [refreshed], timeout: 2)
         withExtendedLifetime(subscription) {}
@@ -209,30 +229,43 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     func testSessionIDEditorRecoversUnchangedInputWhenTargetBecomesReady() async {
         let fixture = makeFixture()
         fixture.host.candidates = [fixture.observer]
-        let editor = makeSessionIDEditor(fixture)
         let raw = fixture.target.sessionID.uuidString
-        editor.updateIdentifier(raw)
-        XCTAssertNil(editor.preview)
-        XCTAssertEqual(editor.validationMessage, AgentSessionLinkResolveFailure.notFound.uiMessage)
+        let initialResolved = fixture.bridge.resolvePreview(
+            observerSessionID: fixture.observer.sessionID,
+            rawTargetSessionID: raw,
+            existingOutboundTargetIDs: []
+        )
+        let previewBox = OSAllocatedUnfairLock(initialState: initialResolved)
+        let editor = await makeSessionIDEditor(fixture, previewBox: previewBox)
+        await MainActor.run {
+            editor.updateIdentifier(raw)
+            XCTAssertNil(editor.preview)
+            XCTAssertEqual(editor.validationMessage, AgentSessionLinkResolveFailure.notFound.uiMessage)
+        }
 
         fixture.host.candidates.append(makeCandidate(
             windowID: fixture.target.windowID, sessionID: fixture.target.sessionID, hasLoadedPersistedState: false
         ))
-        await refreshSessionIDEditorForReadiness(fixture, editor: editor)
-        XCTAssertNil(editor.preview)
-        XCTAssertEqual(editor.validationMessage, AgentSessionLinkResolveFailure.loading.uiMessage)
+        await refreshSessionIDEditorForReadiness(fixture, editor: editor, raw: raw, previewBox: previewBox)
+        await MainActor.run {
+            XCTAssertNil(editor.preview)
+            XCTAssertEqual(editor.validationMessage, AgentSessionLinkResolveFailure.loading.uiMessage)
+        }
 
         fixture.host.candidates = [fixture.observer, fixture.target]
-        await refreshSessionIDEditorForReadiness(fixture, editor: editor)
-        XCTAssertEqual(editor.identifierText, raw)
-        XCTAssertEqual(editor.preview?.sessionID, fixture.target.sessionID)
-        XCTAssertEqual(editor.preview?.displayName, fixture.target.resolvedDisplayName)
-        XCTAssertNil(editor.validationMessage)
+        await refreshSessionIDEditorForReadiness(fixture, editor: editor, raw: raw, previewBox: previewBox)
+        await MainActor.run {
+            XCTAssertEqual(editor.identifierText, raw)
+            XCTAssertEqual(editor.preview?.sessionID, fixture.target.sessionID)
+            XCTAssertEqual(editor.preview?.displayName, fixture.target.resolvedDisplayName)
+            XCTAssertNil(editor.validationMessage)
+        }
         let inventory = await fixture.authority.links(forObserver: fixture.observer.sessionID)
         XCTAssertTrue(inventory.items.isEmpty, "Preview recovery must not grant oversight")
         fixture.host.candidates = [fixture.observer]
-        await refreshSessionIDEditorForReadiness(fixture, editor: editor)
-        XCTAssertNil(editor.preview, "Readiness loss must invalidate a stale successful preview")
+        await refreshSessionIDEditorForReadiness(fixture, editor: editor, raw: raw, previewBox: previewBox)
+        let previewAfterLoss = await MainActor.run { editor.preview }
+        XCTAssertNil(previewAfterLoss, "Readiness loss must invalidate a stale successful preview")
     }
 
     // MARK: - Fake host
@@ -1046,11 +1079,12 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         in viewModel: AgentModeViewModel,
         file: StaticString = #filePath,
         line: UInt = #line
-    ) throws -> UUID {
+    ) async throws -> UUID {
         let sessionID = UUID()
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+        let installed = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, updateWorkspaceMetadata: true
-        ), file: file, line: line)
+        )
+        _ = try XCTUnwrap(installed, file: file, line: line)
         session.hasLoadedPersistedState = true
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative, file: file, line: line)
@@ -1074,8 +1108,10 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         // Clearing them at teardown breaks the host → hook → fixture retain cycle for every test,
         // including ones that leave the hooks installed on a failure or early return path.
         addTeardownBlock { [host] in
-            host.onPublishCreatorNames = nil
-            host.onCandidatesRead = nil
+            await AgentSessionActor.run {
+                host.onPublishCreatorNames = nil
+                host.onCandidatesRead = nil
+            }
         }
         let observer = makeCandidate(windowID: observerWindowID, displayName: "Planning")
         let target = makeCandidate(windowID: targetWindowID, displayName: "Build API")
@@ -1099,16 +1135,22 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         )
     }
 
-    private func oversightRoute(model: AppOversightConfirmation) -> AppDeepLinkRouter {
-        AppDeepLinkRouter(windowStatesManager: .shared) { operations in
-            await model.present(operations, showPanel: false)
+    private func oversightRoute(model: AppOversightConfirmation) async -> AppDeepLinkRouter {
+        await MainActor.run {
+            AppDeepLinkRouter(windowStatesManager: .shared) { operations in
+                await model.present(operations, showPanel: false)
+            }
         }
     }
 
-    private func oversightModel(_ fixture: Fixture) -> AppOversightConfirmation {
-        AppOversightConfirmation(resolve: { ids, _ in
-            Dictionary(grouping: fixture.host.candidates.filter { ids.contains($0.sessionID) }, by: \.sessionID)
-        }, authority: fixture.authority, bridge: fixture.bridge)
+    private func oversightModel(_ fixture: Fixture) async -> AppOversightConfirmation {
+        await MainActor.run {
+            AppOversightConfirmation(resolve: { ids, _ in
+                await AgentSessionActor.run {
+                    Dictionary(grouping: fixture.host.candidates.filter { ids.contains($0.sessionID) }, by: \.sessionID)
+                }
+            }, authority: fixture.authority, bridge: fixture.bridge)
+        }
     }
 
     private func oversightURL(_ fixture: Fixture, action: String, append: String = "") throws -> URL {
@@ -1117,36 +1159,43 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     func testOversightDeepLinkRoutingDoesNotChangeAuthorityUntilConfirm() async throws {
         let fixture = makeFixture()
-        let model = oversightModel(fixture)
-        let router = oversightRoute(model: model)
+        let model = await oversightModel(fixture)
+        let router = await oversightRoute(model: model)
         try await router.route(url: oversightURL(fixture, action: "link"))
-        XCTAssertEqual(model.rows.map(\.operation.action), [.link])
-        XCTAssertNil(model.rows.first?.status)
-        let reviewID = model.requestID
+        let reviewID = await MainActor.run {
+            XCTAssertEqual(model.rows.map(\.operation.action), [.link])
+            XCTAssertNil(model.rows.first?.status)
+            return model.requestID
+        }
         try await router.route(url: oversightURL(fixture, action: "link", append: "&unknown=1"))
-        XCTAssertEqual(model.requestID, reviewID)
-        XCTAssertEqual(model.rows.map(\.operation.action), [.link])
+        await MainActor.run {
+            XCTAssertEqual(model.requestID, reviewID)
+            XCTAssertEqual(model.rows.map(\.operation.action), [.link])
+        }
         let beforeAdd = await linkReference(fixture)
         XCTAssertNil(beforeAdd)
-        await model.confirm(model.requestID)
+        await model.confirm(reviewID)
         let added = await linkReference(fixture)
         XCTAssertNotNil(added)
-        XCTAssertEqual(model.rows.first?.status, "Linked.")
+        let linkedStatus = await MainActor.run { model.rows.first?.status }
+        XCTAssertEqual(linkedStatus, "Linked.")
 
         try await router.route(url: oversightURL(fixture, action: "unlink"))
-        XCTAssertEqual(model.rows.first?.reference, added)
+        let (unlinkRef, unlinkReqID) = await MainActor.run { (model.rows.first?.reference, model.requestID) }
+        XCTAssertEqual(unlinkRef, added)
         let beforeStop = await linkReference(fixture)
         XCTAssertEqual(beforeStop, added)
-        await model.confirm(model.requestID)
+        await model.confirm(unlinkReqID)
         let stopped = await linkReference(fixture)
         XCTAssertNil(stopped)
-        XCTAssertEqual(model.rows.first?.status, "Unlinked.")
+        let unlinkedStatus = await MainActor.run { model.rows.first?.status }
+        XCTAssertEqual(unlinkedStatus, "Unlinked.")
     }
 
     func testOversightDeepLinkConfirmRefusesReboundOrClosedEndpoints() async throws {
         let fixture = makeFixture()
-        let model = oversightModel(fixture)
-        let router = oversightRoute(model: model)
+        let model = await oversightModel(fixture)
+        let router = await oversightRoute(model: model)
         for replacement in [[fixture.observer], [fixture.observer, makeCandidate(
             windowID: fixture.target.windowID, sessionID: fixture.target.sessionID,
             workspaceID: fixture.target.workspaceID, tabID: fixture.target.tabID
@@ -1154,25 +1203,28 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             fixture.host.candidates = [fixture.observer, fixture.target]
             try await router.route(url: oversightURL(fixture, action: "link"))
             fixture.host.candidates = replacement
-            await model.confirm(model.requestID)
+            let reqID = await MainActor.run { model.requestID }
+            await model.confirm(reqID)
             let current = await linkReference(fixture)
             XCTAssertNil(current)
-            XCTAssertEqual(model.rows.first?.status, "A session changed or closed. Open the request again.")
+            let status = await MainActor.run { model.rows.first?.status }
+            XCTAssertEqual(status, "A session changed or closed. Open the request again.")
         }
     }
 
     func testOversightDeepLinkWarnsOfExistingAndProposedReverseLinks() async throws {
         let fixture = makeFixture()
-        let model = oversightModel(fixture)
-        let router = oversightRoute(model: model)
+        let model = await oversightModel(fixture)
+        let router = await oversightRoute(model: model)
         let reverse = "&op=link:\(fixture.target.sessionID):\(fixture.observer.sessionID)"
         try await router.route(url: oversightURL(fixture, action: "link", append: reverse))
-        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [true, true])
-        let replacedRequest = model.requestID
+        let (initialWarnings, replacedRequest) = await MainActor.run { (model.rows.map(\.warnsOfMutualLink), model.requestID) }
+        XCTAssertEqual(initialWarnings, [true, true])
         let result = await fixture.bridge.addMonitorLink(observerEndpoint: fixture.target.domainEndpoint, targetEndpoint: fixture.observer.domainEndpoint)
         XCTAssertNil(result.failureMessage)
         try await router.route(url: oversightURL(fixture, action: "link"))
-        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [true])
+        let singleWarnings = await MainActor.run { model.rows.map(\.warnsOfMutualLink) }
+        XCTAssertEqual(singleWarnings, [true])
         await model.confirm(replacedRequest)
         let forward = await linkReference(fixture)
         XCTAssertNil(forward)
@@ -1180,85 +1232,99 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     func testOversightDeepLinkMutualBatchUsesAdvisoryWarnings() async throws {
         let fixture = makeFixture()
-        let model = oversightModel(fixture)
-        let router = oversightRoute(model: model)
+        let model = await oversightModel(fixture)
+        let router = await oversightRoute(model: model)
         let reverse = "&op=link:\(fixture.target.sessionID):\(fixture.observer.sessionID)"
         try await router.route(url: oversightURL(fixture, action: "unlink", append: reverse))
-        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [false, false])
+        let unlinkWarnings = await MainActor.run { model.rows.map(\.warnsOfMutualLink) }
+        XCTAssertEqual(unlinkWarnings, [false, false])
         try await router.route(url: oversightURL(fixture, action: "link", append: reverse))
-        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [true, true])
-        await model.confirm(model.requestID)
-        XCTAssertEqual(model.rows.map(\.status), ["Linked.", "Linked."])
+        let (linkWarnings, reqID) = await MainActor.run { (model.rows.map(\.warnsOfMutualLink), model.requestID) }
+        XCTAssertEqual(linkWarnings, [true, true])
+        await model.confirm(reqID)
+        let statuses = await MainActor.run { model.rows.map(\.status) }
+        XCTAssertEqual(statuses, ["Linked.", "Linked."])
     }
 
     func testOversightDeepLinkRequiresFreshReviewWhenReverseLinkAppears() async throws {
         let fixture = makeFixture()
-        let model = oversightModel(fixture)
-        let router = oversightRoute(model: model)
+        let model = await oversightModel(fixture)
+        let router = await oversightRoute(model: model)
         try await router.route(url: oversightURL(fixture, action: "link"))
-        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [false])
+        let (initialWarnings, reqID1) = await MainActor.run { (model.rows.map(\.warnsOfMutualLink), model.requestID) }
+        XCTAssertEqual(initialWarnings, [false])
         let reverse = await fixture.bridge.addMonitorLink(
             observerEndpoint: fixture.target.domainEndpoint, targetEndpoint: fixture.observer.domainEndpoint
         )
         XCTAssertNil(reverse.failureMessage)
-        await model.confirm(model.requestID)
+        await model.confirm(reqID1)
         let before = await linkReference(fixture)
         XCTAssertNil(before)
-        XCTAssertEqual(model.rows.first?.status, "A reverse link appeared. Open the request again to review it.")
+        let reverseStatus = await MainActor.run { model.rows.first?.status }
+        XCTAssertEqual(reverseStatus, "A reverse link appeared. Open the request again to review it.")
         try await router.route(url: oversightURL(fixture, action: "unlink"))
-        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [true])
-        XCTAssertEqual(model.rows.first?.status, "Not linked.")
+        await MainActor.run {
+            XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [true])
+            XCTAssertEqual(model.rows.first?.status, "Not linked.")
+        }
         try await router.route(url: oversightURL(fixture, action: "link"))
-        await model.confirm(model.requestID)
+        let reqID2 = await MainActor.run { model.requestID }
+        await model.confirm(reqID2)
         let after = await linkReference(fixture)
         XCTAssertNotNil(after)
     }
 
     func testOversightDeepLinkDefersLatestPreviewUntilConfirmedBatchSettles() async throws {
         let fixture = makeFixture()
-        let model = oversightModel(fixture)
-        let router = oversightRoute(model: model)
+        let model = await oversightModel(fixture)
+        let router = await oversightRoute(model: model)
         let link = try oversightURL(fixture, action: "link")
         let unlink = try oversightURL(fixture, action: "unlink")
         _ = await addLink(fixture)
         await router.route(url: unlink)
-        let approved = model.requestID
+        let approved = await MainActor.run { model.requestID }
         fixture.bridge.test_afterStopAdmission = {
             await router.route(url: unlink)
             await router.route(url: link)
-            XCTAssertEqual(model.requestID, approved)
-            XCTAssertTrue(model.applying)
+            await MainActor.run {
+                XCTAssertEqual(model.requestID, approved)
+                XCTAssertTrue(model.applying)
+            }
         }
         await model.confirm(approved)
         fixture.bridge.test_afterStopAdmission = nil
-        XCTAssertNotEqual(model.requestID, approved)
-        XCTAssertFalse(model.applying)
-        XCTAssertEqual(model.rows.map(\.operation.action), [.link])
-        XCTAssertNil(model.rows.first?.status)
+        await MainActor.run {
+            XCTAssertNotEqual(model.requestID, approved)
+            XCTAssertFalse(model.applying)
+            XCTAssertEqual(model.rows.map(\.operation.action), [.link])
+            XCTAssertNil(model.rows.first?.status)
+        }
         let current = await linkReference(fixture)
         XCTAssertNil(current)
     }
 
     func testOversightDeepLinkUnloadedRowsStayDisabledAfterRestoration() async throws {
         let fixture = makeFixture()
-        let model = oversightModel(fixture)
-        let router = oversightRoute(model: model)
+        let model = await oversightModel(fixture)
+        let router = await oversightRoute(model: model)
         fixture.host.candidates = []
         try await router.route(url: oversightURL(fixture, action: "link"))
-        XCTAssertNotNil(model.rows.first?.status)
+        let (unloadedStatus, reqID) = await MainActor.run { (model.rows.first?.status, model.requestID) }
+        XCTAssertNotNil(unloadedStatus)
         fixture.host.candidates = [fixture.observer, fixture.target]
-        await model.confirm(model.requestID)
+        await model.confirm(reqID)
         let current = await linkReference(fixture)
         XCTAssertNil(current)
     }
 
     func testOversightDeepLinkUnlinkRefusesSuccessorGrant() async throws {
         let fixture = makeFixture()
-        let model = oversightModel(fixture)
-        let router = oversightRoute(model: model)
+        let model = await oversightModel(fixture)
+        let router = await oversightRoute(model: model)
         _ = await addLink(fixture)
         try await router.route(url: oversightURL(fixture, action: "unlink"))
-        let before = try XCTUnwrap(model.rows.first?.reference)
+        let (rawBefore, reqID) = await MainActor.run { (model.rows.first?.reference, model.requestID) }
+        let before = try XCTUnwrap(rawBefore)
         let retired = await fixture.bridge.stopMonitorLink(
             observerEndpoint: fixture.observer.domainEndpoint,
             targetEndpoint: fixture.target.domainEndpoint,
@@ -1269,10 +1335,11 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         let successor = await linkReference(fixture)
         XCTAssertNotNil(successor)
         XCTAssertNotEqual(successor, before)
-        await model.confirm(model.requestID)
+        await model.confirm(reqID)
         let current = await linkReference(fixture)
         XCTAssertEqual(current, successor)
-        XCTAssertEqual(model.rows.first?.status, "The link changed. Open the request again.")
+        let status = await MainActor.run { model.rows.first?.status }
+        XCTAssertEqual(status, "The link changed. Open the request again.")
     }
 
     private func addLink(_ fixture: Fixture) async -> AgentMonitorAddOutcome {
@@ -1318,38 +1385,45 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     func testOverseenProviderPermissionRemainsManualUntilExplicitResponse() async throws {
         let tabID = UUID()
         let controller = ApprovalRecordingCodexController()
-        let viewModel = AgentModeViewModel(
-            testWindowID: 92,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                LifecycleNoopCodexController(recorder: LifecycleRecorder())
-            },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
-        )
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
-            on: viewModel,
-            tabID: tabID,
-            name: "Overseer response target"
-        )
+        let (viewModel, workspaceManager, session) = await Task { @MainActor in
+            let viewModel = AgentModeViewModel(
+                testWindowID: 92,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true }
+            )
+            let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+                on: viewModel,
+                tabID: tabID,
+                name: "Overseer response target"
+            )
+            let session = await viewModel.session(for: tabID)
+            return (viewModel, workspaceManager, session)
+        }.value
         defer { withExtendedLifetime(workspaceManager) {} }
-        let session = viewModel.session(for: tabID)
         session.selectedAgent = .codexExec
         session.codexController = controller
-        let sessionID = try installRestoredFixtureBinding(session, in: viewModel)
-        let target = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
-            tabID: tabID,
-            sessionID: sessionID,
-            tabName: "Target",
-            isWindowClosing: false
-        ))
+        let sessionID = try await installRestoredFixtureBinding(session, in: viewModel)
+        let target = try await MainActor.run {
+            try XCTUnwrap(viewModel.agentSessionLinkCandidate(
+                tabID: tabID,
+                sessionID: sessionID,
+                tabName: "Target",
+                isWindowClosing: false
+            ))
+        }
         let observer = makeCandidate(windowID: 91, displayName: "Overseer")
         let host = FakeEndpointHost()
         host.candidates = [observer, target]
-        host.interactionRuntime = viewModel.linkExecutionRuntime
+        host.interactionRuntime = viewModel.test_linkExecution
         let bridge = AgentSessionLinkRuntimeBridge.shared
         bridge.attach(host: host)
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        addTeardownBlock {
+            await MainActor.run { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        }
         guard case .added = await bridge.addMonitorLink(
             observerSessionID: observer.sessionID,
             rawTargetSessionID: target.sessionID.uuidString
@@ -1502,6 +1576,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertNil(stub["prompt"])
     }
 
+    @MainActor
     func testBindingTitlePublisherDropsPresenterBeforeSchedulingAndMatchesLatestActiveTab() async {
         // Negative control: the old notification-bearing chain retains the object even
         // when its eventual consumer is an unrelated window and ignores the event.
@@ -1576,34 +1651,38 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         let tabID = UUID()
         let controller = ApprovalRecordingCodexController()
         weak var presenter: AgentModeViewModel?
-        let (runtimeHost, workspaceManager, session, target) = try { () -> (AgentSessionRuntimeHost, WorkspaceManagerViewModel, AgentTabSession, AgentSessionLinkEndpointCandidate) in
-            let viewModel = AgentModeViewModel(
-                testWindowID: 94,
-                testWorkspacePath: FileManager.default.currentDirectoryPath,
-                codexControllerFactory: { _, _, _, _, _, _ in
-                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
-                },
-                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-                mcpServerEnabler: { true }
-            )
-            let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
-                on: viewModel,
-                tabID: tabID,
-                name: "Managed target"
-            )
-            defer { withExtendedLifetime(workspaceManager) {} }
-            let session = viewModel.session(for: tabID)
+        let (runtimeHost, workspaceManager, session, target) = try await { () async throws -> (AgentSessionRuntimeHost, WorkspaceManagerViewModel, AgentTabSession, AgentSessionLinkEndpointCandidate) in
+            let (viewModel, workspaceManager, session, runtimeHost) = await Task { @MainActor in
+                let viewModel = AgentModeViewModel(
+                    testWindowID: 94,
+                    testWorkspacePath: FileManager.default.currentDirectoryPath,
+                    codexControllerFactory: { _, _, _, _, _, _ in
+                        LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                    },
+                    connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                    mcpServerEnabler: { true }
+                )
+                let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+                    on: viewModel,
+                    tabID: tabID,
+                    name: "Managed target"
+                )
+                let session = await viewModel.session(for: tabID)
+                return (viewModel, workspaceManager, session, viewModel.runtimeHost)
+            }.value
             session.selectedAgent = .codexExec
             session.codexController = controller
-            let sessionID = try installRestoredFixtureBinding(session, in: viewModel)
-            let target = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
-                tabID: tabID,
-                sessionID: sessionID,
-                tabName: "Target",
-                isWindowClosing: false
-            ))
+            let sessionID = try await installRestoredFixtureBinding(session, in: viewModel)
+            let target = try await MainActor.run {
+                try XCTUnwrap(viewModel.agentSessionLinkCandidate(
+                    tabID: tabID,
+                    sessionID: sessionID,
+                    tabName: "Target",
+                    isWindowClosing: false
+                ))
+            }
             presenter = viewModel
-            return (viewModel.runtimeHost, workspaceManager, session, target)
+            return (runtimeHost, workspaceManager, session, target)
         }()
         defer { withExtendedLifetime((runtimeHost, workspaceManager)) {} }
         XCTAssertNil(presenter, "Managed input must not retain or call a presenter")
@@ -1613,7 +1692,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         host.interactionRuntime = runtimeHost.scope.linkExecution
         let bridge = AgentSessionLinkRuntimeBridge.shared
         bridge.attach(host: host)
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        addTeardownBlock {
+            await MainActor.run { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        }
         guard case .added = await bridge.addMonitorLink(
             observerSessionID: observer.sessionID,
             rawTargetSessionID: target.sessionID.uuidString
@@ -1765,36 +1846,43 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     /// Decline (one-time reject or `cancelled`) and cancel stay request-scoped, so they stay answerable.
     func testACPApprovalWithoutOneTimeAllowWithholdsOnlyAcceptFromObserver() async throws {
         let tabID = UUID()
-        let viewModel = AgentModeViewModel(
-            testWindowID: 98,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                LifecycleNoopCodexController(recorder: LifecycleRecorder())
-            },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
-        )
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
-            on: viewModel,
-            tabID: tabID,
-            name: "ACP target"
-        )
+        let (viewModel, workspaceManager, session) = await Task { @MainActor in
+            let viewModel = AgentModeViewModel(
+                testWindowID: 98,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true }
+            )
+            let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+                on: viewModel,
+                tabID: tabID,
+                name: "ACP target"
+            )
+            let session = await viewModel.session(for: tabID)
+            return (viewModel, workspaceManager, session)
+        }.value
         defer { withExtendedLifetime(workspaceManager) {} }
-        let session = viewModel.session(for: tabID)
-        let sessionID = try installRestoredFixtureBinding(session, in: viewModel)
-        let target = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
-            tabID: tabID,
-            sessionID: sessionID,
-            tabName: "Target",
-            isWindowClosing: false
-        ))
+        let sessionID = try await installRestoredFixtureBinding(session, in: viewModel)
+        let target = try await MainActor.run {
+            try XCTUnwrap(viewModel.agentSessionLinkCandidate(
+                tabID: tabID,
+                sessionID: sessionID,
+                tabName: "Target",
+                isWindowClosing: false
+            ))
+        }
         let observer = makeCandidate(windowID: 97, displayName: "Overseer")
         let host = FakeEndpointHost()
         host.candidates = [observer, target]
-        host.interactionRuntime = viewModel.linkExecutionRuntime
+        host.interactionRuntime = viewModel.test_linkExecution
         let bridge = AgentSessionLinkRuntimeBridge.shared
         bridge.attach(host: host)
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        addTeardownBlock {
+            await MainActor.run { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        }
         guard case .added = await bridge.addMonitorLink(
             observerSessionID: observer.sessionID,
             rawTargetSessionID: target.sessionID.uuidString
@@ -2009,36 +2097,47 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     func testManagedRespondAnswersAMultipleChoiceQuestionAndKeepsSecretsAndHookTrustManual() async throws {
         let tabID = UUID()
-        let viewModel = AgentModeViewModel(
-            testWindowID: 96,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                LifecycleNoopCodexController(recorder: LifecycleRecorder())
-            },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
-        )
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
-            on: viewModel,
-            tabID: tabID,
-            name: "Question target"
-        )
+        let (viewModel, workspaceManager, session) = await Task { @MainActor in
+            let viewModel = AgentModeViewModel(
+                testWindowID: 96,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true }
+            )
+            let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+                on: viewModel,
+                tabID: tabID,
+                name: "Question target"
+            )
+            let session = await viewModel.session(for: tabID)
+            return (viewModel, workspaceManager, session)
+        }.value
         defer { withExtendedLifetime(workspaceManager) {} }
-        let session = viewModel.session(for: tabID)
-        let sessionID = try installRestoredFixtureBinding(session, in: viewModel)
-        let target = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
-            tabID: tabID,
-            sessionID: sessionID,
-            tabName: "Target",
-            isWindowClosing: false
-        ))
+        let sessionID = try await installRestoredFixtureBinding(session, in: viewModel)
+        let (target, questionTarget) = try await MainActor.run {
+            let target = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
+                tabID: tabID,
+                sessionID: sessionID,
+                tabName: "Target",
+                isWindowClosing: false
+            ))
+            let questionTarget = try viewModel.resolveAgentSessionLifecycleMutationTarget(
+                tabID: tabID, expectedSessionID: sessionID, intent: .askUser
+            )
+            return (target, questionTarget)
+        }
         let observer = makeCandidate(windowID: 95, displayName: "Overseer")
         let host = FakeEndpointHost()
         host.candidates = [observer, target]
-        host.interactionRuntime = viewModel.linkExecutionRuntime
+        host.interactionRuntime = viewModel.test_linkExecution
         let bridge = AgentSessionLinkRuntimeBridge.shared
         bridge.attach(host: host)
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        addTeardownBlock {
+            await MainActor.run { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        }
         guard case .added = await bridge.addMonitorLink(
             observerSessionID: observer.sessionID,
             rawTargetSessionID: target.sessionID.uuidString
@@ -2053,28 +2152,26 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
                 allowsCustom: false
             )]
         )
-        let questionTarget = try viewModel.resolveAgentSessionLifecycleMutationTarget(
-            tabID: tabID, expectedSessionID: sessionID, intent: .askUser
-        )
         var preparedPresentation = false
         var revealCount = 0
         let answered = Task { @MainActor in
             try await viewModel.askUserInteraction(
                 target: questionTarget, interaction: interaction,
                 preparePresentation: { command in
-                    XCTAssertTrue(command.isCurrent)
-                    preparedPresentation = true
+                    let isCurrent = await AgentSessionActor.run { command.isCurrent }
+                    XCTAssertTrue(isCurrent)
+                    await AgentSessionActor.run { preparedPresentation = true }
                     try await MCPAskUserToolProvider.revealAgentQuestionIfNeeded(
                         interaction: interaction,
-                        shouldRevealLocally: { command.isCurrent },
+                        shouldRevealLocally: { await AgentSessionActor.run { command.isCurrent } },
                         hasIncomingManager: { await bridge.hasIncomingManagerForQuestion(targetEndpoint: target.domainEndpoint) },
-                        reveal: { revealCount += 1 }
+                        reveal: { await AgentSessionActor.run { revealCount += 1 } }
                     )
                 }
             )
         }
         try await AsyncTestWait.waitUntil("the question to be pending") {
-            await MainActor.run { session.askUserContinuation != nil }
+            await AgentSessionActor.run { session.askUserContinuation != nil }
         }
         XCTAssertTrue(preparedPresentation)
         XCTAssertEqual(revealCount, 0, "Managed questions must not activate the target")
@@ -2116,7 +2213,8 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             fields: [.init(id: "token", prompt: "Token?", isSecret: true, allowsOther: false, options: [])],
             details: []
         )
-        XCTAssertEqual(viewModel.interactionRuntime.overseerManualOnlyReason(for: secret, session: session), .secretInput)
+        let interactions = try XCTUnwrap(viewModel.test_interactions)
+        XCTAssertEqual(interactions.overseerManualOnlyReason(for: secret, session: session), .secretInput)
         let hook = AgentRunMCPSnapshot.Interaction(
             id: UUID(),
             kind: .hookApproval,
@@ -2129,7 +2227,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             fields: [],
             details: []
         )
-        XCTAssertEqual(viewModel.interactionRuntime.overseerManualOnlyReason(for: hook, session: session), .hookApproval)
+        XCTAssertEqual(interactions.overseerManualOnlyReason(for: hook, session: session), .hookApproval)
     }
 
     private func pollState(
@@ -2438,7 +2536,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             host: host,
             toolAdvertisementInvalidator: { sessionID in
                 guard sessionID == target.sessionID else { return }
-                await MainActor.run {
+                await AgentSessionActor.run {
                     host.candidates = [deniedObserver, target]
                 }
             }
@@ -2984,38 +3082,49 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     }
 
     func testRepeatedCreatorRowReadsDoNotDiscoverCandidates() async throws {
-        let viewModel = AgentModeViewModel(
-            testWindowID: 92,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                LifecycleNoopCodexController(recorder: LifecycleRecorder())
-            },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
-        )
         let tabID = UUID()
-        let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: viewModel, tabID: tabID, name: "Row read fixture")
+        let (viewModel, manager, session) = await Task { @MainActor in
+            let viewModel = AgentModeViewModel(
+                testWindowID: 92,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true }
+            )
+            let manager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+                on: viewModel, tabID: tabID, name: "Row read fixture"
+            )
+            let session = await viewModel.session(for: tabID)
+            return (viewModel, manager, session)
+        }.value
         defer { withExtendedLifetime(manager) {} }
-        let session = viewModel.session(for: tabID)
-        let sessionID = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(session))
+        let rawSessionID = await viewModel.test_ensureSessionBoundToTab(session)
+        let sessionID = try XCTUnwrap(rawSessionID)
         let creator = makeCandidate(windowID: 93, displayName: "Remote creator")
         session.createdByOverseerSessionID = creator.sessionID
+        await viewModel.test_installLiveSession(session)
         let host = FakeEndpointHost()
         host.candidates = [creator]
         host.creatorNameConsumers = [viewModel]
         AgentSessionLinkRuntimeBridge.shared.attach(host: host)
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        addTeardownBlock { @MainActor in
+            WindowStatesManager.shared.attachAgentSessionLinkBridge()
+        }
         AgentSessionLinkRuntimeBridge.shared.noteCandidateReadinessChanged()
         await AgentSessionLinkRuntimeBridge.shared.test_settleMonitorProjectionRefresh()
         let readsBefore = host.candidateReadCount
-        for _ in 0 ..< 100 {
-            XCTAssertEqual(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID)?.label, "Remote creator")
-            XCTAssertEqual(viewModel.agentSidebarLaneCreator(
-                tabID: tabID,
-                expectedSessionID: sessionID,
-                names: viewModel.sidebarCreatorDisplayNames,
-                archived: true
-            )?.sessionID, creator.sessionID)
+        await MainActor.run {
+            for _ in 0 ..< 100 {
+                XCTAssertEqual(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID)?.label, "Remote creator")
+                XCTAssertEqual(viewModel.agentSidebarLaneCreator(
+                    tabID: tabID,
+                    expectedSessionID: sessionID,
+                    names: viewModel.sidebarCreatorDisplayNames,
+                    archived: true
+                )?.sessionID, creator.sessionID)
+            }
         }
         XCTAssertEqual(
             host.candidateReadCount,
@@ -3253,17 +3362,23 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     }
 
     func testCreatorFiftyRowsAcrossThreeWindowConsumersHaveBoundedSettledReads() async throws {
-        let consumers = (1 ... 3).map { id in
-            AgentModeViewModel(
-                testWindowID: 90 + id,
-                testWorkspacePath: FileManager.default.currentDirectoryPath,
-                codexControllerFactory: { _, _, _, _, _, _ in
-                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
-                },
-                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-                mcpServerEnabler: { true }
-            )
-        }
+        let consumers = await Task { @MainActor in
+            var created: [AgentModeViewModel] = []
+            for id in 1 ... 3 {
+                let vm = AgentModeViewModel(
+                    testWindowID: 90 + id,
+                    testWorkspacePath: FileManager.default.currentDirectoryPath,
+                    codexControllerFactory: { _, _, _, _, _, _ in
+                        LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                    },
+                    connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                    mcpServerEnabler: { true }
+                )
+                await vm.test_ensureRuntimeBootstrapped()
+                created.append(vm)
+            }
+            return created
+        }.value
         let host = FakeEndpointHost()
         let creators = (0 ..< 3).map { makeCandidate(windowID: 91 + $0, displayName: "Creator \($0)") }
         host.candidates = creators
@@ -3273,18 +3388,21 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             let consumer = consumers[index % 3]
             let tabID = UUID()
             let sessionID = UUID()
-            let session = consumer.session(for: tabID)
-            _ = consumer.test_installPersistentSessionBinding(
+            let session = await Task { @MainActor in await consumer.session(for: tabID) }.value
+            session.createdByOverseerSessionID = creators[index % 3].sessionID
+            _ = await consumer.test_installPersistentSessionBinding(
                 sessionID: sessionID,
                 on: session,
                 updateWorkspaceMetadata: false
             )
-            session.createdByOverseerSessionID = creators[index % 3].sessionID
+            await consumer.test_installLiveSession(session)
             rows.append((consumer, tabID, sessionID, "Creator \(index % 3)"))
         }
         let bridge = AgentSessionLinkRuntimeBridge.shared
         bridge.attach(host: host)
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        addTeardownBlock { @MainActor in
+            WindowStatesManager.shared.attachAgentSessionLinkBridge()
+        }
         bridge.noteCandidateReadinessChanged()
         await bridge.test_settleMonitorProjectionRefresh()
         let readsBefore = host.candidateReadCount
@@ -3292,19 +3410,23 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         // each trial under one second. These are in-process consumers without workspace managers
         // or registered windows: this measures the bounded label getter, not owner updates or UI.
         // Both active/archive getters now avoid the lifecycle/menu workspace walk entirely.
-        var durations: [Double] = []
-        for _ in 0 ..< 30 {
-            let start = Date.timeIntervalSinceReferenceDate
-            for (consumer, tabID, sessionID, name) in rows {
-                XCTAssertEqual(consumer.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID)?.label, name)
-                XCTAssertEqual(consumer.agentSidebarLaneCreator(
-                    tabID: tabID,
-                    expectedSessionID: sessionID,
-                    names: consumer.sidebarCreatorDisplayNames,
-                    archived: true
-                )?.label, name)
+        let immutableRows = rows
+        let durations = await MainActor.run {
+            var durations: [Double] = []
+            for _ in 0 ..< 30 {
+                let start = Date.timeIntervalSinceReferenceDate
+                for (consumer, tabID, sessionID, name) in immutableRows {
+                    XCTAssertEqual(consumer.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID)?.label, name)
+                    XCTAssertEqual(consumer.agentSidebarLaneCreator(
+                        tabID: tabID,
+                        expectedSessionID: sessionID,
+                        names: consumer.sidebarCreatorDisplayNames,
+                        archived: true
+                    )?.label, name)
+                }
+                durations.append(Date.timeIntervalSinceReferenceDate - start)
             }
-            durations.append(Date.timeIntervalSinceReferenceDate - start)
+            return durations
         }
         XCTAssertEqual(host.candidateReadCount, readsBefore)
         XCTAssertLessThan(try XCTUnwrap(durations.max()), 1.0)
@@ -3312,63 +3434,88 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         print("CREATOR_ROW_MEMORY_STRESS trials=30 rows=50 consumers=3 median_ms=\(sorted[15] * 1000) p95_ms=\(sorted[28] * 1000) additional_candidate_reads=\(host.candidateReadCount - readsBefore)")
     }
 
-    func testCreatorKnownTabProvenancePreservesFreshAndHydratedNilAndIndexOwnership() throws {
-        let viewModel = AgentModeViewModel(
-            testWindowID: 92, testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in }, mcpServerEnabler: { true }
-        )
+    func testCreatorKnownTabProvenancePreservesFreshAndHydratedNilAndIndexOwnership() async throws {
         let tabID = UUID()
-        let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: viewModel, tabID: tabID, name: "Provenance")
-        defer { withExtendedLifetime(manager) {} }
-        let workspace = try XCTUnwrap(manager.activeWorkspace)
-        let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
         let sessionID = UUID()
         let indexedCreator = UUID()
         let freshCreator = UUID()
-        let entry = AgentSessionIndexEntry(
-            id: sessionID, tabID: tabID, name: "Archived lane", savedAt: Date(timeIntervalSince1970: 0),
-            itemCount: 0, autoEditEnabled: false, createdByOverseerSessionID: indexedCreator,
-            hasUnknownConversationContent: false, isMCPOriginated: false,
-            worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
-        )
-        viewModel.test_installSessionIndexSnapshot([sessionID: entry], owner: owner, latestOwner: owner, activeWorkspace: workspace)
-        let first = viewModel.session(for: tabID)
-        _ = viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: first, updateWorkspaceMetadata: false)
+        let (viewModel, manager, first) = try await Task { @MainActor in
+            let viewModel = AgentModeViewModel(
+                testWindowID: 92, testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in }, mcpServerEnabler: { true }
+            )
+            let manager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+                on: viewModel, tabID: tabID, name: "Provenance"
+            )
+            let workspace = try XCTUnwrap(manager.activeWorkspace)
+            let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+            let entry = AgentSessionIndexEntry(
+                id: sessionID, tabID: tabID, name: "Archived lane", savedAt: Date(timeIntervalSince1970: 0),
+                itemCount: 0, autoEditEnabled: false, createdByOverseerSessionID: indexedCreator,
+                hasUnknownConversationContent: false, isMCPOriginated: false,
+                worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+            )
+            viewModel.test_installSessionIndexSnapshot([sessionID: entry], owner: owner, latestOwner: owner, activeWorkspace: workspace)
+            let first = await viewModel.session(for: tabID)
+            return (viewModel, manager, first)
+        }.value
+        defer { withExtendedLifetime(manager) {} }
         first.createdByOverseerSessionID = freshCreator
         first.hasLoadedPersistedState = false
-        XCTAssertEqual(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID)?.sessionID, freshCreator)
+        _ = await viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: first, updateWorkspaceMetadata: false)
+        await viewModel.test_installLiveSession(first)
+        let firstCreator = await MainActor.run {
+            viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID)?.sessionID
+        }
+        XCTAssertEqual(firstCreator, freshCreator)
         let secondTabID = UUID()
-        let second = viewModel.session(for: secondTabID)
-        XCTAssertEqual(viewModel.runtimeSessionStore.bindingRejection(sessionID, on: second), .conflictingWriter)
-        XCTAssertNil(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: second, updateWorkspaceMetadata: false))
+        let second = await Task { @MainActor in await viewModel.session(for: secondTabID) }.value
+        XCTAssertEqual(viewModel.test_runtimeScope.bindingRejection(sessionID, on: second), .conflictingWriter)
+        let rejectedBinding = await viewModel.test_installPersistentSessionBinding(
+            sessionID: sessionID, on: second, updateWorkspaceMetadata: false
+        )
+        XCTAssertNil(rejectedBinding)
         second.createdByOverseerSessionID = indexedCreator
+        await viewModel.test_installLiveSession(second)
         // A refused second writer cannot impersonate the first row's provenance.
         XCTAssertNil(second.persistentSessionBindingIdentity)
-        XCTAssertEqual(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID)?.sessionID, freshCreator)
-        XCTAssertNil(viewModel.agentSidebarLaneCreator(tabID: secondTabID, expectedSessionID: sessionID))
+        await MainActor.run {
+            XCTAssertEqual(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID)?.sessionID, freshCreator)
+            XCTAssertNil(viewModel.agentSidebarLaneCreator(tabID: secondTabID, expectedSessionID: sessionID))
+        }
         first.hasLoadedPersistedState = true
         first.createdByOverseerSessionID = nil
-        XCTAssertNil(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID))
-        viewModel.test_removeSession(tabID: tabID)
-        XCTAssertEqual(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID, archived: true)?.sessionID, indexedCreator)
-        viewModel.test_setActiveWorkspaceIDForSessionIndex(UUID())
-        XCTAssertNil(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID, archived: true))
+        await viewModel.test_installLiveSession(first)
+        await MainActor.run {
+            XCTAssertNil(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID))
+            viewModel.test_removeSession(tabID: tabID)
+            XCTAssertEqual(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID, archived: true)?.sessionID, indexedCreator)
+            viewModel.test_setActiveWorkspaceIDForSessionIndex(UUID())
+            XCTAssertNil(viewModel.agentSidebarLaneCreator(tabID: tabID, expectedSessionID: sessionID, archived: true))
+        }
     }
 
     func testCreatorWorkspaceReplacementSignalsArchiveAndFencesLatePublication() async throws {
-        let viewModel = AgentModeViewModel(
-            testWindowID: -1, testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in }, mcpServerEnabler: { true }
-        )
         let tabID = UUID()
-        let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: viewModel, tabID: tabID, name: "Name owner")
+        let (viewModel, manager, session) = await Task { @MainActor in
+            let viewModel = AgentModeViewModel(
+                testWindowID: -1, testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in }, mcpServerEnabler: { true }
+            )
+            let manager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+                on: viewModel, tabID: tabID, name: "Name owner"
+            )
+            let session = await viewModel.session(for: tabID)
+            return (viewModel, manager, session)
+        }.value
         defer { withExtendedLifetime(manager) {} }
-        let session = viewModel.session(for: tabID)
-        let sessionID = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(session))
+        let rawSessionID = await viewModel.test_ensureSessionBoundToTab(session)
+        let sessionID = try XCTUnwrap(rawSessionID)
         session.createdByOverseerSessionID = sessionID
-        let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
+        await viewModel.test_installLiveSession(session)
+        let endpoint = try XCTUnwrap(viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: tabID))
         let creator = makeCandidate(
             windowID: endpoint.windowID,
             sessionID: sessionID,
@@ -3383,33 +3530,30 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         host.creatorNameConsumers = [viewModel]
         let bridge = AgentSessionLinkRuntimeBridge.shared
         bridge.attach(host: host)
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        addTeardownBlock { @MainActor in
+            WindowStatesManager.shared.attachAgentSessionLinkBridge()
+        }
         bridge.noteCandidateReadinessChanged()
         await bridge.test_settleProjections()
         await bridge.test_settleMonitorProjectionRefresh()
-        var notifications = 0
+        let notifications = OSAllocatedUnfairLock(initialState: 0)
         let token = NotificationCenter.default.addObserver(
             forName: .agentSessionLinkOverseerProjectionDidChange,
             object: viewModel,
             queue: nil
-        ) { _ in notifications += 1 }
+        ) { _ in notifications.withLock { $0 += 1 } }
         defer { NotificationCenter.default.removeObserver(token) }
         let reads = host.candidateReadCount
-        let propsBefore = viewModel.monitorPillPropsByEndpoint
-        // Exercise whole-array reload/sync replacement, not an explicit rename notification.
-        var replacement = manager.workspaces
-        replacement[0].composeTabs[0].name = "Reloaded creator"
-        manager.workspaces = replacement
-        try await AsyncTestWait.waitUntil("reloaded creator name settles") { notifications == 1 }
+        let propsBefore = await MainActor.run {
+            let before = viewModel.monitorPillPropsByEndpoint
+            // Exercise whole-array reload/sync replacement, not an explicit rename notification.
+            var replacement = manager.workspaces
+            replacement[0].composeTabs[0].name = "Reloaded creator"
+            manager.workspaces = replacement
+            return before
+        }
+        try await AsyncTestWait.waitUntil("reloaded creator name settles") { notifications.withLock { $0 } == 1 }
         XCTAssertEqual(host.candidateReadCount, reads)
-        XCTAssertEqual(viewModel.monitorPillPropsByEndpoint, propsBefore)
-        XCTAssertEqual(notifications, 1, "Archived/unlinked rows need a settled signal even with equal exact props")
-        XCTAssertEqual(viewModel.agentSidebarLaneCreator(
-            tabID: tabID,
-            expectedSessionID: sessionID,
-            names: viewModel.sidebarCreatorDisplayNames,
-            archived: true
-        )?.label, "Reloaded creator")
         let stale = AgentMonitorPillProps(
             sessionID: sessionID,
             endpoint: endpoint,
@@ -3419,16 +3563,32 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             canAddReason: nil
         )
         XCTAssertNotNil(host.agentSessionLinkCandidate(for: endpoint, includeLocation: false), "The name fixture must prove the actual VM endpoint")
-        viewModel.agentSessionLinkPublishProjection(stale, to: endpoint)
-        XCTAssertEqual(viewModel.agentSidebarOversightMenuProps(tabID: tabID, expectedSessionID: sessionID)?.createdByLabel, "Reloaded creator")
+        await MainActor.run {
+            XCTAssertEqual(viewModel.monitorPillPropsByEndpoint, propsBefore)
+            XCTAssertEqual(notifications.withLock { $0 }, 1, "Archived/unlinked rows need a settled signal even with equal exact props")
+            XCTAssertEqual(viewModel.agentSidebarLaneCreator(
+                tabID: tabID,
+                expectedSessionID: sessionID,
+                names: viewModel.sidebarCreatorDisplayNames,
+                archived: true
+            )?.label, "Reloaded creator")
+            viewModel.agentSessionLinkPublishProjection(stale, to: endpoint)
+            XCTAssertEqual(viewModel.agentSidebarOversightMenuProps(tabID: tabID, expectedSessionID: sessionID)?.createdByLabel, "Reloaded creator")
+        }
         session.hasLoadedPersistedState = true
         session.createdByOverseerSessionID = nil
-        viewModel.agentSessionLinkPublishProjection(stale, to: endpoint)
-        XCTAssertNil(viewModel.agentSidebarOversightMenuProps(tabID: tabID, expectedSessionID: sessionID)?.creatorSessionID)
+        await viewModel.test_installLiveSession(session)
+        await MainActor.run {
+            viewModel.agentSessionLinkPublishProjection(stale, to: endpoint)
+            XCTAssertNil(viewModel.agentSidebarOversightMenuProps(tabID: tabID, expectedSessionID: sessionID)?.creatorSessionID)
+        }
         // Same UUID, new incarnation cannot inherit the old exact menu.
-        _ = viewModel.test_installPersistentSessionBinding(sessionID: nil, on: session, updateWorkspaceMetadata: false)
-        _ = viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: false)
-        XCTAssertNil(viewModel.agentSidebarOversightMenuProps(tabID: tabID, expectedSessionID: sessionID))
+        _ = await viewModel.test_installPersistentSessionBinding(sessionID: nil, on: session, updateWorkspaceMetadata: false)
+        _ = await viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: false)
+        let menuAfterRebind = await MainActor.run {
+            viewModel.agentSidebarOversightMenuProps(tabID: tabID, expectedSessionID: sessionID)
+        }
+        XCTAssertNil(menuAfterRebind)
     }
 
     func testCreatorProjectionUsesSuppliedLiveNamesWithoutFallbackDiscovery() async throws {
@@ -3851,21 +4011,24 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertEqual(fixture.host.passiveNoticePublicationCount, passivePublicationsBefore)
     }
 
-    func testClosingWindowInvalidatesWarmCensusAfterClosingFlagChanges() async {
-        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
-        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-        defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
-        let window = WindowState()
+    func testClosingWindowInvalidatesWarmCensusAfterClosingFlagChanges() async throws {
+        let (previousAutoStart, window, windowID) = await MainActor.run {
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            let window = WindowState()
+            return (previousAutoStart, window, window.windowID)
+        }
         addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
             window.beginClose()
             await window.tearDown()
+            WindowStatesManager.shared.attachAgentSessionLinkBridge()
         }
-        let fixture = makeFixture(observerWindowID: window.windowID, targetWindowID: window.windowID + 100)
+        let fixture = makeFixture(observerWindowID: windowID, targetWindowID: windowID + 100)
         fixture.bridge.attach(host: fixture.host)
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
         guard case .added = await addLink(fixture) else { return XCTFail("setup link failed") }
         await fixture.bridge.test_settleProjections()
-        let otherTarget = makeCandidate(windowID: window.windowID + 200)
+        let otherTarget = makeCandidate(windowID: windowID + 200)
         fixture.host.candidates.append(otherTarget)
         XCTAssertEqual(fixture.bridge.sidebarOversightSummary(for: otherTarget.domainEndpoint)?.availableObserverCount, 1)
 
@@ -3873,17 +4036,19 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         var closingValuesAtEmission: [Bool] = []
         AgentSessionLinkCandidateReadinessSignal.onChange = { sessionID in
             XCTAssertNil(sessionID)
-            closingValuesAtEmission.append(window.isClosing)
+            closingValuesAtEmission.append(window.isClosingSnapshot)
             productionSignal?(sessionID) // Exercise attach's real synchronous routing, not a test invalidator.
         }
         // Model exact lookup becoming absent without notifying the bridge ourselves.
         fixture.host.candidates.removeAll { $0.domainEndpoint == fixture.observer.domainEndpoint }
         XCTAssertEqual(fixture.bridge.sidebarOversightSummary(for: otherTarget.domainEndpoint)?.availableObserverCount, 1, "Negative control: a warm census is stale until the owner emits")
-        window.beginClose()
+        await MainActor.run { window.beginClose() }
+        try await AsyncTestWait.waitUntil("closing signal fires") { !closingValuesAtEmission.isEmpty }
         XCTAssertEqual(closingValuesAtEmission.first, true, "A pre-flip emission would re-cache the closing observer")
         XCTAssertEqual(fixture.bridge.sidebarOversightSummary(for: otherTarget.domainEndpoint)?.availableObserverCount, 0)
         let emissionCount = closingValuesAtEmission.count
-        window.beginClose()
+        await MainActor.run { window.beginClose() }
+        await Task.yield()
         XCTAssertEqual(closingValuesAtEmission.count, emissionCount, "Repeated close does not re-emit")
     }
 
@@ -3892,22 +4057,28 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         let observer = makeCandidate(windowID: 92)
         let target = makeCandidate(windowID: 93)
         let otherTarget = makeCandidate(windowID: 94)
-        let vm = AgentModeViewModel(
-            testWindowID: observer.windowID,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
-        )
-        let session = vm.session(for: observer.tabID)
-        _ = vm.test_installPersistentSessionBinding(sessionID: observer.sessionID, on: session, updateWorkspaceMetadata: false)
+        let (vm, session) = await Task { @MainActor in
+            let vm = AgentModeViewModel(
+                testWindowID: observer.windowID,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true }
+            )
+            await vm.test_ensureRuntimeBootstrapped()
+            let session = await vm.session(for: observer.tabID)
+            return (vm, session)
+        }.value
+        _ = await vm.test_installPersistentSessionBinding(sessionID: observer.sessionID, on: session, updateWorkspaceMetadata: false)
         host.candidates = [observer, target, otherTarget]
         host.resolveCurrentCandidate = { candidate in
-            candidate.domainEndpoint == observer.domainEndpoint && vm.sessions[observer.tabID] == nil ? nil : candidate
+            candidate.domainEndpoint == observer.domainEndpoint && vm.test_session(for: observer.tabID) == nil ? nil : candidate
         }
         let bridge = AgentSessionLinkRuntimeBridge.shared
         bridge.attach(host: host)
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        addTeardownBlock { @MainActor in
+            WindowStatesManager.shared.attachAgentSessionLinkBridge()
+        }
         guard case let .added(linkID, _) = await bridge.addMonitorLink(
             observerEndpoint: observer.domainEndpoint, targetEndpoint: target.domainEndpoint
         ) else { return XCTFail("setup link failed") }
@@ -3923,7 +4094,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         let item = try XCTUnwrap(inventory.items.first { $0.linkID == linkID })
         XCTAssertEqual(bridge.sidebarOversightSummary(for: otherTarget.domainEndpoint)?.availableObserverCount, 1)
 
-        vm.test_removeSession(tabID: observer.tabID) // real sessions.removeValue and didSet
+        vm.test_runtimeHost.w25_removeSessionSync(tabID: observer.tabID) // real sessions.removeValue and didSet
         XCTAssertNil(host.agentSessionLinkCandidate(for: observer.domainEndpoint, includeLocation: false))
         // No await, manual invalidation, or catalog refresh may heal this witness.
         XCTAssertEqual(bridge.sidebarOversightSummary(for: otherTarget.domainEndpoint)?.availableObserverCount, 0)
@@ -3933,7 +4104,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     }
 
     func testEachObserverEligibilityAndIncarnationInputInvalidatesWarmCensus() async throws {
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        addTeardownBlock { @MainActor in
+            WindowStatesManager.shared.attachAgentSessionLinkBridge()
+        }
         // Closing-window existence and sessions.removeValue are exercised by the boundary tests
         // above; authority membership revisions retain the existing 250-row revocation witness.
         for input in ["durable-binding", "hydration", "parentage", "mcp-control", "mcp-origin", "binding-transition", "deletion", "role-policy", "binding-incarnation", "session-identity"] {
@@ -5156,18 +5329,23 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertNil(fixture.host.publishedPropsByEndpoint[third.domainEndpoint])
         XCTAssertNil(fixture.host.publishedInventoriesByEndpoint[third.domainEndpoint])
         let reads = fixture.host.candidateReadCount
-        var menuResolutions = 0
-        let row = AgentSessionRow(
-            title: "Third", isActive: false, isPinned: false, isMCPControlled: false, runState: .idle,
-            threadDepth: 0, onSelectionGesture: { _ in .ignored }, onSelect: {}, onTogglePin: {},
-            onDelete: {}, onRename: { _ in },
-            resolveSidebarOversightSummary: { fixture.bridge.sidebarOversightSummary(for: third.domainEndpoint) },
-            resolveSidebarOversightMenu: { menuResolutions += 1
-                return fixture.bridge.sidebarOversightMenu(for: third.domainEndpoint)
-            },
-            sessionIDCopyAction: .init(sessionID: third.sessionID, clipboardWriter: { _ in })
-        )
-        _ = row.body
+        let initialSummary = fixture.bridge.sidebarOversightSummary(for: third.domainEndpoint)
+        let menuResolutions = await MainActor.run {
+            var count = 0
+            let row = AgentSessionRow(
+                title: "Third", isActive: false, isPinned: false, isMCPControlled: false, runState: .idle,
+                threadDepth: 0, onSelectionGesture: { _ in .ignored }, onSelect: {}, onTogglePin: {},
+                onDelete: {}, onRename: { _ in },
+                resolveSidebarOversightSummary: { initialSummary },
+                resolveSidebarOversightMenu: {
+                    count += 1
+                    return nil
+                },
+                sessionIDCopyAction: .init(sessionID: third.sessionID, clipboardWriter: { _ in })
+            )
+            _ = row.body
+            return count
+        }
         XCTAssertEqual(menuResolutions, 0, "Rendering may not materialize choices")
         XCTAssertEqual(fixture.host.candidateReadCount, reads, "Summary must not discover all chats")
         for candidate in fixture.host.candidates {
@@ -5250,7 +5428,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             XCTAssertNil(fixture.bridge.sidebarOversightMenu(for: third.domainEndpoint))
             XCTAssertNil(fixture.bridge.sidebarOversightSummary(for: third.domainEndpoint))
         }
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        addTeardownBlock { @MainActor in
+            WindowStatesManager.shared.attachAgentSessionLinkBridge()
+        }
         await fixture.bridge.test_settleProjections() // The old-host transaction is rejected.
         await fixture.bridge.test_settleProjections() // Join the replacement host's serialized pass.
         await fixture.bridge.test_settleMonitorProjectionRefresh()
@@ -6703,33 +6883,41 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     func testIdleStopImmediatelyWithdrawsQueuedInboundSend() async throws {
         let tabID = UUID()
-        let viewModel = AgentModeViewModel(
-            testWindowID: 92,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                LifecycleNoopCodexController(recorder: LifecycleRecorder())
-            },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
-        )
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
-            on: viewModel, tabID: tabID, name: "Idle Stop target"
-        )
+        let (viewModel, workspaceManager, session) = await Task { @MainActor in
+            let viewModel = AgentModeViewModel(
+                testWindowID: 92,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true }
+            )
+            let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
+                on: viewModel, tabID: tabID, name: "Idle Stop target"
+            )
+            let session = await viewModel.session(for: tabID)
+            return (viewModel, workspaceManager, session)
+        }.value
         defer { withExtendedLifetime(workspaceManager) {} }
-        let session = viewModel.session(for: tabID)
         session.selectedAgent = .claudeCode
-        let sessionID = try installRestoredFixtureBinding(session, in: viewModel)
-        let target = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
-            tabID: tabID, sessionID: sessionID, tabName: "Target", isWindowClosing: false
-        ))
+        let sessionID = try await installRestoredFixtureBinding(session, in: viewModel)
+        let rawTarget = await MainActor.run {
+            viewModel.agentSessionLinkCandidate(
+                tabID: tabID, sessionID: sessionID, tabName: "Target", isWindowClosing: false
+            )
+        }
+        let target = try XCTUnwrap(rawTarget)
         let observer = makeCandidate(windowID: 91, displayName: "Overseer")
         let host = FakeEndpointHost()
         host.candidates = [observer, target]
-        host.interactionRuntime = viewModel.linkExecutionRuntime
+        host.interactionRuntime = viewModel.test_linkExecution
         host.routeStopToInteractionRuntime = true
         let bridge = AgentSessionLinkRuntimeBridge.shared
         bridge.attach(host: host)
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+        addTeardownBlock { @MainActor in
+            WindowStatesManager.shared.attachAgentSessionLinkBridge()
+        }
         let fixture = Fixture(
             authority: AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority,
             host: host, bridge: bridge, observer: observer, target: target,
@@ -6804,10 +6992,15 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     /// A workflow that stops existing after delivery must not turn a legitimate retry into an error:
     /// the stored receipt is replayed without any lookup at all.
     func testDuplicateRetryReplaysWithoutResolvingAWorkflowThatIsGone() async throws {
-        let store = AgentWorkflowStore.shared
-        let wasHidden = store.isBuiltInHidden(.deepPlan)
-        store.setBuiltInVisibility(.deepPlan, isVisible: true)
-        defer { store.setBuiltInVisibility(.deepPlan, isVisible: !wasHidden) }
+        let wasHidden = await MainActor.run {
+            let store = AgentWorkflowStore.shared
+            let wasHidden = store.isBuiltInHidden(.deepPlan)
+            store.setBuiltInVisibility(.deepPlan, isVisible: true)
+            return wasHidden
+        }
+        addTeardownBlock { @MainActor in
+            AgentWorkflowStore.shared.setBuiltInVisibility(.deepPlan, isVisible: !wasHidden)
+        }
 
         let fixture = makeFixture()
         _ = await addLink(fixture)
@@ -6831,7 +7024,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         )
 
         // The workflow disappears between the delivery and the retry.
-        store.setBuiltInVisibility(.deepPlan, isVisible: false)
+        await MainActor.run {
+            AgentWorkflowStore.shared.setBuiltInVisibility(.deepPlan, isVisible: false)
+        }
         XCTAssertNil(reference.resolved(), "precondition: the workflow no longer resolves")
 
         let resolvedRetryTarget = await authorizedSendTarget(fixture)
@@ -6897,7 +7092,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     /// rather than awaiting it, which is what keeps the design free of timers — so a test has to give
     /// those tasks a turn. Condition-based and bounded rather than a sleep, so it returns the instant
     /// the state settles and cannot pass by waiting long enough.
-    private func settleDrains(until condition: @MainActor () async -> Bool) async {
+    private func settleDrains(until condition: @AgentSessionActor () async -> Bool) async {
         for _ in 0 ..< 500 {
             if await condition() {
                 return
@@ -7307,10 +7502,15 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     /// admitted with, and a user who renamed that template in the meantime has not changed the
     /// instruction they authorized.
     func testIdempotentQueueRetryDoesNotReResolveAWorkflowThatIsGone() async {
-        let store = AgentWorkflowStore.shared
-        let wasHidden = store.isBuiltInHidden(.deepPlan)
-        store.setBuiltInVisibility(.deepPlan, isVisible: true)
-        defer { store.setBuiltInVisibility(.deepPlan, isVisible: !wasHidden) }
+        let wasHidden = await MainActor.run {
+            let store = AgentWorkflowStore.shared
+            let wasHidden = store.isBuiltInHidden(.deepPlan)
+            store.setBuiltInVisibility(.deepPlan, isVisible: true)
+            return wasHidden
+        }
+        addTeardownBlock { @MainActor in
+            AgentWorkflowStore.shared.setBuiltInVisibility(.deepPlan, isVisible: !wasHidden)
+        }
 
         let fixture = makeFixture()
         _ = await addLink(fixture)
@@ -7325,7 +7525,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             "Admission resolves the workflow once and freezes it"
         )
 
-        store.setBuiltInVisibility(.deepPlan, isVisible: false)
+        await MainActor.run {
+            AgentWorkflowStore.shared.setBuiltInVisibility(.deepPlan, isVisible: false)
+        }
         XCTAssertNil(reference.resolved(), "precondition: the workflow no longer resolves")
 
         let retry = await queueSend(fixture, workflowReference: reference)
@@ -8713,9 +8915,15 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             .init(options: [cursorModel], currentModelRaw: cursorModel.rawValue), for: .cursor
         ))
 
-        let store = GlobalSettingsStore.shared
-        let originalProfile = store.globalAgentModelsProfile()
-        defer { store.setGlobalAgentModelsProfile(originalProfile, contextBuilderWriteIntent: .preserveExistingOwnership) }
+        let originalProfile = await MainActor.run {
+            GlobalSettingsStore.shared.globalAgentModelsProfile()
+        }
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setGlobalAgentModelsProfile(
+                originalProfile,
+                contextBuilderWriteIntent: .preserveExistingOwnership
+            )
+        }
         let scenarios: [(name: String, agent: AgentProviderKind, model: String, connected: Bool)] = [
             ("connected Grok", .grokBuild, AgentModel.defaultModel.rawValue, true),
             ("connected Cursor", .cursor, cursorModel.rawValue, true),
@@ -8741,7 +8949,13 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             profile.mcpAgentRoleOverrides = ["pair": AgentModelSelectionID(
                 agentRaw: scenario.agent.rawValue, modelRaw: scenario.model
             ).rawValue]
-            store.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
+            let updatedProfile = profile
+            await MainActor.run {
+                GlobalSettingsStore.shared.setGlobalAgentModelsProfile(
+                    updatedProfile,
+                    contextBuilderWriteIntent: .preserveExistingOwnership
+                )
+            }
 
             let receipt = await fixture.bridge.createLane(
                 observerEndpoint: fixture.observer.domainEndpoint,
@@ -9025,7 +9239,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
                 let (store, token, original) = try await installSavedLane(fixture, level: .observe)
                 fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { true }
                 var reachedCutoff = false
-                let withdraw: @MainActor () async -> Void = {
+                let withdraw: @AgentSessionActor () async -> Void = {
                     reachedCutoff = true
                     self.withdrawFullAccess(fixture, restore: restore)
                 }
@@ -9509,37 +9723,41 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("lane-published-replay-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
-        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-        let window = WindowState()
-        WindowStatesManager.shared.registerWindowState(window)
-        GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        let publishedTabID = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+        let (window, windowID, destination, elsewhere) = await Task { @MainActor in
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            let window = WindowState()
+            WindowStatesManager.shared.registerWindowState(window)
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+            await window.workspaceManager.awaitInitialized()
+            let destination = window.workspaceManager.createWorkspace(
+                name: "Lane replay destination", repoPaths: [root.path], ephemeral: true
+            )
+            let elsewhere = window.workspaceManager.createWorkspace(
+                name: "Lane replay elsewhere", repoPaths: [root.path], ephemeral: true
+            )
+            await window.workspaceManager.switchWorkspace(
+                to: destination, saveState: false, reason: "laneReplayTest"
+            )
+            let originalTabs = Set(destination.composeTabs.map(\.id))
+            window.agentModeViewModel.test_setAfterDurableChildTabCreation {
+                let createdTabID = window.workspaceManager.activeWorkspace?.composeTabs.first(where: {
+                    !originalTabs.contains($0.id)
+                })?.id
+                publishedTabID.withLock { $0 = createdTabID }
+                await window.workspaceManager.switchWorkspace(
+                    to: elsewhere, saveState: false, reason: "interruptLaneHydration"
+                )
+            }
+            return (window, window.windowID, destination, elsewhere)
+        }.value
         let cleanup: @MainActor () async -> Void = {
             window.agentModeViewModel.test_setAfterDurableChildTabCreation(nil)
             window.beginClose()
             await window.tearDown()
             WindowStatesManager.shared.unregisterWindowState(window)
             try? FileManager.default.removeItem(at: root)
-        }
-        await window.workspaceManager.awaitInitialized()
-        let destination = window.workspaceManager.createWorkspace(
-            name: "Lane replay destination", repoPaths: [root.path], ephemeral: true
-        )
-        let elsewhere = window.workspaceManager.createWorkspace(
-            name: "Lane replay elsewhere", repoPaths: [root.path], ephemeral: true
-        )
-        await window.workspaceManager.switchWorkspace(
-            to: destination, saveState: false, reason: "laneReplayTest"
-        )
-        let originalTabs = Set(destination.composeTabs.map(\.id))
-        var publishedTabID: UUID?
-        window.agentModeViewModel.test_setAfterDurableChildTabCreation {
-            publishedTabID = window.workspaceManager.activeWorkspace?.composeTabs.first(where: {
-                !originalTabs.contains($0.id)
-            })?.id
-            await window.workspaceManager.switchWorkspace(
-                to: elsewhere, saveState: false, reason: "interruptLaneHydration"
-            )
         }
         fixture.host.laneCreationHandler = { windowID, workspaceID, creatorID, name, selection in
             try await WindowStatesManager.shared.agentSessionLinkCreateLane(
@@ -9550,37 +9768,44 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         let request = laneRequest(fixture, key: "published-hydration-failure")
         let first = await fixture.bridge.createLane(
             observerEndpoint: fixture.observer.domainEndpoint, request: request,
-            resolveDestination: { .available(.init(windowID: window.windowID, workspaceID: destination.id, workspaceName: destination.name)) }
+            resolveDestination: { .available(.init(windowID: windowID, workspaceID: destination.id, workspaceName: destination.name)) }
         )
         XCTAssertEqual(first.result, .creationIncomplete)
         XCTAssertNotNil(first.sessionID)
         XCTAssertEqual(first.reason, .saveFailed)
-        XCTAssertNotNil(publishedTabID)
-        XCTAssertEqual(window.workspaceManager.activeWorkspaceID, elsewhere.id)
-        let retainedDestination = window.workspaceManager.workspaces.first { $0.id == destination.id }
-        XCTAssertEqual(retainedDestination?.composeTabs.count(where: {
-            $0.activeAgentSessionID == first.sessionID
-        }), 1)
-        XCTAssertEqual(publishedTabID, retainedDestination?.composeTabs.first(where: {
-            $0.activeAgentSessionID == first.sessionID
-        })?.id)
+        let capturedTabID = publishedTabID.withLock { $0 }
+        XCTAssertNotNil(capturedTabID)
+        await Task { @MainActor in
+            XCTAssertEqual(window.workspaceManager.activeWorkspaceID, elsewhere.id)
+            let retainedDestination = window.workspaceManager.workspaces.first { $0.id == destination.id }
+            XCTAssertEqual(retainedDestination?.composeTabs.count(where: {
+                $0.activeAgentSessionID == first.sessionID
+            }), 1)
+            XCTAssertEqual(capturedTabID, retainedDestination?.composeTabs.first(where: {
+                $0.activeAgentSessionID == first.sessionID
+            })?.id)
+        }.value
         XCTAssertEqual(fixture.host.laneCreationCount, 1)
-        await window.workspaceManager.switchWorkspace(
-            to: destination, saveState: false, reason: "restoreLaneDestination"
-        )
-        window.agentModeViewModel.test_setAfterDurableChildTabCreation(nil)
+        await Task { @MainActor in
+            await window.workspaceManager.switchWorkspace(
+                to: destination, saveState: false, reason: "restoreLaneDestination"
+            )
+            window.agentModeViewModel.test_setAfterDurableChildTabCreation(nil)
+        }.value
         let replay = await fixture.bridge.createLane(
             observerEndpoint: fixture.observer.domainEndpoint, request: request,
-            resolveDestination: { .available(.init(windowID: window.windowID, workspaceID: destination.id, workspaceName: destination.name)) }
+            resolveDestination: { .available(.init(windowID: windowID, workspaceID: destination.id, workspaceName: destination.name)) }
         )
         XCTAssertEqual(replay.result, .creationIncomplete)
         XCTAssertEqual(replay.sessionID, first.sessionID)
         XCTAssertTrue(replay.duplicate)
         XCTAssertEqual(fixture.host.laneCreationCount, 1)
-        let restoredDestination = window.workspaceManager.workspaces.first { $0.id == destination.id }
-        XCTAssertEqual(restoredDestination?.composeTabs.count(where: {
-            $0.activeAgentSessionID == first.sessionID
-        }), 1)
+        await MainActor.run {
+            let restoredDestination = window.workspaceManager.workspaces.first { $0.id == destination.id }
+            XCTAssertEqual(restoredDestination?.composeTabs.count(where: {
+                $0.activeAgentSessionID == first.sessionID
+            }), 1)
+        }
         await cleanup()
     }
 
@@ -9703,20 +9928,23 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertNotEqual(lane.windowID, fixture.observer.windowID)
 
         let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
-        let listing = APISettingsViewModel(
-            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
-            antigravityRuntimeInstalledProvider: { true },
-            antigravityCLIInstalledProvider: { false },
-            devinRuntimeInstalledProvider: { false }
-        )
-        let destination = APISettingsViewModel(
-            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
-            antigravityRuntimeInstalledProvider: { true },
-            antigravityCLIInstalledProvider: { false },
-            devinRuntimeInstalledProvider: { false }
-        )
+        let (listing, destination, destinationAvailability) = await MainActor.run {
+            let listing = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+                antigravityRuntimeInstalledProvider: { true },
+                antigravityCLIInstalledProvider: { false },
+                devinRuntimeInstalledProvider: { false }
+            )
+            let destination = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+                antigravityRuntimeInstalledProvider: { true },
+                antigravityCLIInstalledProvider: { false },
+                devinRuntimeInstalledProvider: { false }
+            )
+            return (listing, destination, destination.agentAvailability)
+        }
         fixture.host.modelAvailabilityByWindow[fixture.observer.windowID] = .some(.none)
-        fixture.host.modelAvailabilityByWindow[lane.windowID] = destination.agentAvailability
+        fixture.host.modelAvailabilityByWindow[lane.windowID] = destinationAvailability
         let catalog = AgentModelCatalogRuntime.shared
         let registry = catalog.acpRegistry
         registry.test_reset(providerID: .antigravity)
@@ -9726,8 +9954,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         let option = AgentModelOption(rawValue: raw, displayName: "Fixture Flash", description: nil, isDefault: true)
         XCTAssertTrue(registry.updateDiscoveredModels(.init(options: [option], currentModelRaw: raw), for: .antigravity))
 
-        func listModels() {
-            let entry = AgentModelCatalog.discoveryAgents(availability: listing.agentModeAvailabilityContext).first { $0.agent == .antigravity }
+        func listModels() async {
+            let availability = await MainActor.run { listing.agentModeAvailabilityContext }
+            let entry = AgentModelCatalog.discoveryAgents(availability: availability).first { $0.agent == .antigravity }
             XCTAssertTrue(entry?.models.contains { $0.modelID == id } == true)
         }
         func create(_ key: String) async -> AgentSessionLaneCreateReceipt {
@@ -9738,23 +9967,24 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             }
         }
 
-        listModels()
+        await listModels()
         catalog.invalidate(.antigravity)
-        XCTAssertThrowsError(try catalog.selection(id, availability: destination.agentAvailability)) {
+        let currentDestAvailability = await MainActor.run { destination.agentAvailability }
+        XCTAssertThrowsError(try catalog.selection(id, availability: currentDestAvailability)) {
             XCTAssertEqual($0 as? AgentModelCatalogRuntime.AdmissionError, .catalogueUnavailable)
         }
         let refused = await create("invalidated")
         XCTAssertEqual(refused.reason, .modelUnavailable)
         XCTAssertEqual(fixture.host.laneCreationCount, 0)
 
-        listModels()
+        await listModels()
         fixture.bridge.test_afterLaneCapInventoryBeforeRevision = { catalog.invalidate(.antigravity) }
         let revalidationRefusal = await create("invalidated-during-admission")
         fixture.bridge.test_afterLaneCapInventoryBeforeRevision = nil
         XCTAssertEqual(revalidationRefusal.reason, .modelUnavailable)
         XCTAssertEqual(fixture.host.laneCreationCount, 0)
 
-        listModels()
+        await listModels()
         let accepted = await create("republished")
         XCTAssertEqual(accepted.result, .created)
         XCTAssertEqual(fixture.host.laneCreationCount, 1)
@@ -11131,7 +11361,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
             fixture.bridge.test_onPassiveSample = { samples.append($0) }
             let accepted = expectation(description: "newer publication accepted")
             fixture.bridge.test_afterTargetPublicationAcceptance = { _ in accepted.fulfill() }
-            let interleave: @MainActor (DomainAgentSessionLinkEndpointIdentity) async -> Void = { endpoint in
+            let interleave: @AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) async -> Void = { endpoint in
                 guard endpoint == fixture.target.domainEndpoint, !interleaved else { return }
                 interleaved = true
                 fixture.host.runFacts[fixture.target.sessionID] = newer
@@ -11324,7 +11554,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
     func testQuietScaleThreeHundredChatsThirtyFourWindowsTenLinksSixObservers() async throws {
         let started = ContinuousClock.now
         let fixture = makeFixture()
-        let replay = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, replayTranscript: true)
+        let replay = await AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, replayTranscript: true)
         let sources = (0 ..< 300).map { _ in replay.makeSession(agent: .codexExec) }
         let candidates = sources.enumerated().map { index, source in
             makeCandidate(windowID: index % 34 + 1, tabID: source.tabID, displayName: "Task \(index)")
@@ -11585,7 +11815,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
     /// Same affected inbound observers at both link sizes; the extra 90 links are unrelated.
     func testW0dMeasuredInheritedScansAtTenAndHundredDirectionalLinks() async throws {
         let fixture = makeFixture()
-        let replay = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, replayTranscript: true)
+        let replay = await AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, replayTranscript: true)
         let sources = (0 ..< 300).map { _ in replay.makeSession(agent: .codexExec) }
         let candidates = sources.enumerated().map { index, source in
             makeCandidate(windowID: index % 3 + 1, tabID: source.tabID, displayName: "Task \(index)")
@@ -11860,10 +12090,11 @@ extension AgentSessionLinkRuntimeBridgeTests {
         XCTAssertTrue(hasMessages)
 
         // Deep link confirmation also refuses silent widening over an existing Messages link.
-        let model = oversightModel(fixture)
-        let router = oversightRoute(model: model)
+        let model = await oversightModel(fixture)
+        let router = await oversightRoute(model: model)
         try await router.route(url: oversightURL(fixture, action: "link"))
-        XCTAssertEqual(model.rows.first?.status, "Existing Messages link. Review and edit permissions in the Link editor.")
+        let messagesStatus = await MainActor.run { model.rows.first?.status }
+        XCTAssertEqual(messagesStatus, "Existing Messages link. Review and edit permissions in the Link editor.")
 
         // Upgrade to Observe only; legacy shortcut still must route to editor for escalation to Manage.
         let prepared2 = try await AgentSessionLinkPairTransaction.prepare(
@@ -11885,7 +12116,8 @@ extension AgentSessionLinkRuntimeBridgeTests {
         )
         XCTAssertTrue(hasObserve)
         try await router.route(url: oversightURL(fixture, action: "link"))
-        XCTAssertEqual(model.rows.first?.status, "Existing non-managed link. Review and edit permissions in the Link editor.")
+        let observeStatus = await MainActor.run { model.rows.first?.status }
+        XCTAssertEqual(observeStatus, "Existing non-managed link. Review and edit permissions in the Link editor.")
     }
 
     func testOversightDeepLinkRejectsUnknownPermissionParameters() throws {
@@ -12623,7 +12855,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
                 AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = nil
                 AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = nil
             }
-            let triggerClose: @MainActor () async -> Void = {
+            let triggerClose: @AgentSessionActor () async -> Void = {
                 fixture.host.candidates.removeAll { $0.domainEndpoint == second }
                 await fixture.bridge.invalidateWindow(second.windowID, reason: .windowClosed)
             }
@@ -15394,10 +15626,15 @@ extension AgentSessionLinkRuntimeBridgeTests {
     }
 
     func testTurnBudgetDefaultOffNeverTouchesCounterSpyAndExceedsSixteenManagedInputs() async {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
-        defer { settings.setAutomaticLinkTurnLimit(previousLimit, commit: false) }
+        let previousLimit = await MainActor.run {
+            let settings = GlobalSettingsStore.shared
+            let previousLimit = settings.automaticLinkTurnLimit()
+            settings.setAutomaticLinkTurnLimit(0, commit: false)
+            return previousLimit
+        }
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+        }
 
         let fixture = makeFixture()
         let host = fixture.host
@@ -15447,12 +15684,17 @@ extension AgentSessionLinkRuntimeBridgeTests {
     }
 
     func testTurnBudgetEnabledDirectSendWhenSendableHoldReplaceCancelResumeAndStorageFailure() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        settings.setAutomaticLinkTurnLimit(2, commit: false)
-        defer {
-            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        let previousLimit = await MainActor.run {
+            let settings = GlobalSettingsStore.shared
+            let previousLimit = settings.automaticLinkTurnLimit()
+            settings.setAutomaticLinkTurnLimit(2, commit: false)
+            return previousLimit
+        }
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+            }
         }
 
         let fixture = makeFixture()
@@ -15531,9 +15773,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
         XCTAssertEqual(resumed, .resumed)
         // Wait deterministically for the parked when_sendable entry to drain after Resume.
         try await AsyncTestWait.waitUntil("parked when_sendable drains after Resume") {
-            await MainActor.run {
-                bridge.pendingSendProjection(for: target.lease).pending == nil
-            }
+            bridge.pendingSendProjection(for: target.lease).pending == nil
         }
         guard case .delivered = bridge.pendingSendProjection(for: target.lease).lastResult?.outcome else {
             return XCTFail("Expected parked when_sendable entry to drain after Resume")
@@ -15622,7 +15862,9 @@ extension AgentSessionLinkRuntimeBridgeTests {
         // passive queues even when the limit is LOWERED (e.g. 3 -> 2). Drain any coalesced
         // projection/policy work from the `3` setup FIRST so the final assertion strictly proves
         // the lowered `3 -> 2` warning-clear recovery triggered the passive publication.
-        settings.setAutomaticLinkTurnLimit(3, commit: false)
+        await MainActor.run {
+            _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(3, commit: false)
+        }
         await bridge.turnBudget.test_drainWriter()
         await bridge.requestProjectionRefresh()
         let otherPair = try XCTUnwrap(DomainAgentSessionLinkPairKey(otherObserver.sessionID, otherTarget.sessionID))
@@ -15636,12 +15878,12 @@ extension AgentSessionLinkRuntimeBridgeTests {
         let pubsBeforeLower = host.passiveNoticePublicationCount
         XCTAssertNil(host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint])
         backing.setInjectedError(nil)
-        settings.setAutomaticLinkTurnLimit(2, commit: false)
+        await MainActor.run {
+            _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(2, commit: false)
+        }
         try await AsyncTestWait.waitUntil("lowered-limit storage recovery republishes other observer") {
-            await MainActor.run {
-                bridge.turnBudget.storageUnavailableDiagnostic == nil
-                    && host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint] != nil
-            }
+            bridge.turnBudget.storageUnavailableDiagnostic == nil
+                && host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint] != nil
         }
         XCTAssertGreaterThan(host.passiveNoticePublicationCount, pubsBeforeLower)
         XCTAssertEqual(
@@ -15660,12 +15902,17 @@ extension AgentSessionLinkRuntimeBridgeTests {
     }
 
     func testTurnBudgetRespondChargesContinuationsNotCancelAndDisableDuringDebitPublishesNoHold() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        settings.setAutomaticLinkTurnLimit(1, commit: false)
-        defer {
-            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        let previousLimit = await MainActor.run {
+            let settings = GlobalSettingsStore.shared
+            let previousLimit = settings.automaticLinkTurnLimit()
+            settings.setAutomaticLinkTurnLimit(1, commit: false)
+            return previousLimit
+        }
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+            }
         }
 
         let fixture = makeFixture()
@@ -15739,7 +15986,9 @@ extension AgentSessionLinkRuntimeBridgeTests {
         }
 
         // If a human already answered the interaction before authorize runs, do NOT debit or answer a successor.
-        settings.setAutomaticLinkTurnLimit(2, commit: false)
+        await MainActor.run {
+            _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(2, commit: false)
+        }
         let humanAnsweredID = UUID()
         host.pendingInteractionOverrides[fixture.target.sessionID] = .none
         let staleHumanReq = AgentSessionLinkInteractionResponseRequest(
@@ -15752,12 +16001,16 @@ extension AgentSessionLinkRuntimeBridgeTests {
         let pairCheck = try XCTUnwrap(DomainAgentSessionLinkPairKey(fixture.observer.sessionID, fixture.target.sessionID))
         let rowsAfterHuman = try backing.readUsage(pairs: [pairCheck])
         XCTAssertEqual(rowsAfterHuman.first?.used, 1)
-        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        await MainActor.run {
+            _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false)
+        }
 
         // Disabling the limit while a spend is in flight must never reinstate a hold.
         let pair = try XCTUnwrap(DomainAgentSessionLinkPairKey(fixture.observer.sessionID, fixture.target.sessionID))
         bridge.turnBudget.test_afterSpendBeforeReturn = { _ in
-            settings.setAutomaticLinkTurnLimit(0, commit: false)
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false)
+            }
         }
         defer { bridge.turnBudget.test_afterSpendBeforeReturn = nil }
         let disabledMidDebit = await bridge.turnBudget.spendTurn(
@@ -15769,7 +16022,9 @@ extension AgentSessionLinkRuntimeBridgeTests {
         XCTAssertFalse(bridge.turnBudget.isKnownHeld(pair: pair))
 
         // Re-enabling compares against retained usage (1 >= 1) and derives the hold immediately.
-        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        await MainActor.run {
+            _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false)
+        }
         XCTAssertTrue(bridge.turnBudget.isKnownHeld(pair: pair))
 
         // Raising the limit while a spend is in flight must NOT return a stale cached exhaustion:
@@ -15778,7 +16033,9 @@ extension AgentSessionLinkRuntimeBridgeTests {
         bridge.turnBudget.test_afterSpendBeforeReturn = { _ in
             guard !raisedLimitOnce else { return }
             raisedLimitOnce = true
-            settings.setAutomaticLinkTurnLimit(3, commit: false)
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(3, commit: false)
+            }
         }
         let raisedOutcome = await bridge.turnBudget.spendTurn(
             pair: pair,
@@ -15794,12 +16051,17 @@ extension AgentSessionLinkRuntimeBridgeTests {
     }
 
     func testTurnBudgetConcurrentRespondDebitsOnceAndDeletedSessionResumeNeverSetsGlobalStorageWarning() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        settings.setAutomaticLinkTurnLimit(5, commit: false)
-        defer {
-            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        let previousLimit = await MainActor.run {
+            let settings = GlobalSettingsStore.shared
+            let previousLimit = settings.automaticLinkTurnLimit()
+            settings.setAutomaticLinkTurnLimit(5, commit: false)
+            return previousLimit
+        }
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+            }
         }
 
         let fixture = makeFixture()
@@ -15854,11 +16116,11 @@ extension AgentSessionLinkRuntimeBridgeTests {
         }
         defer { bridge.turnBudget.test_beforeSpend = nil }
 
-        let firstTask = Task { @MainActor in
+        let firstTask = Task { @AgentSessionActor in
             await bridge.respondToInteraction(target: target, request: req)
         }
         try await AsyncTestWait.waitUntil("first respond enters spendTurn") {
-            await MainActor.run { firstEnteredSpend }
+            firstEnteredSpend
         }
         // Second concurrent respond arrives while first holds the single-winner reservation.
         let secondOutcome = await bridge.respondToInteraction(target: target, request: req)
@@ -15876,7 +16138,9 @@ extension AgentSessionLinkRuntimeBridgeTests {
 
         // Deleted-session Resume must clear cached state for the deleted pair and return `.stale`
         // WITHOUT recording global `storageUnavailableDiagnostic` (which would block unrelated pairs).
-        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        await MainActor.run {
+            _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false)
+        }
         XCTAssertTrue(bridge.turnBudget.isKnownHeld(pair: pair))
         backing.markSessionDeleted(fixture.target.sessionID)
         let deletedResume = await bridge.resumeTurnBudget(pair: pair, expectedRevision: 1, expectedUsed: 1)
@@ -15909,9 +16173,10 @@ extension AgentSessionLinkRuntimeBridgeTests {
         XCTAssertTrue(bridge.isFrozenForTermination)
         XCTAssertTrue(bridge.isFrozenForShutdown)
 
+        let presentation = bridge.presentation
         try await AsyncTestWait.waitUntil("actor-side freeze teardown settles") {
-            bridge.delegationScopes.availability == .terminating
-                && bridge.presentation.linkSnapshot.isFrozenForTermination
+            let presentationFrozen = await MainActor.run { presentation.linkSnapshot.isFrozenForTermination }
+            return bridge.delegationScopes.availability == .terminating && presentationFrozen
         }
 
         let addOutcome = await addLink(fixture)

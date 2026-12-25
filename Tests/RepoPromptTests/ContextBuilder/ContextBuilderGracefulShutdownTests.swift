@@ -100,7 +100,7 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
 
     func testManagerShutdownIncludesWindowUnregisteredBeforeTerminationSignal() async {
         let manager = WindowStatesManager.shared
-        let oracleInvocations = OracleBackgroundInvocationRegistry()
+        let oracleInvocations = await OracleBackgroundInvocationRegistry()
         let window = makeWindow()
         let viewModel = window.contextBuilderAgentViewModel
         let firstEvent = ContextBuilderTestFirstEvent()
@@ -159,7 +159,7 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
 
     func testTerminationSignalRetainsMCPRunOwnerUntilManagerShutdownJoinsProvider() async {
         let manager = WindowStatesManager.shared
-        let oracleInvocations = OracleBackgroundInvocationRegistry()
+        let oracleInvocations = await OracleBackgroundInvocationRegistry()
         defer { manager.setTerminatingForTesting(false) }
         var window: WindowState? = makeWindow()
         weak var weakWindow: WindowState?

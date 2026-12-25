@@ -1,3 +1,4 @@
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 #if DEBUG
     import AppKit
@@ -28,20 +29,21 @@ import RepoPromptAgentRuntime
             XCTAssertEqual(try XCTUnwrap(retained.turns.first?.summary).lastUserInteractionAt, answer.timestamp)
         }
 
-        func testFullReconciliationPreservesPayloadsAndMeasuresRetentionScan() {
+        func testFullReconciliationPreservesPayloadsAndMeasuresRetentionScan() async {
             // Keep the larger timing workloads opt-in without changing the correctness oracle.
             let resultCounts = ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "1"
                 ? [128, 1000, 4000, 16000]
                 : [128]
             for resultCount in resultCounts {
-                assertFullReconciliation(resultCount: resultCount, runState: .idle)
+                await assertFullReconciliation(resultCount: resultCount, runState: .idle)
             }
         }
 
-        func testActiveFullReconciliationPreservesPayloadsAndSynchronization() {
-            assertFullReconciliation(resultCount: 128, runState: .running)
+        func testActiveFullReconciliationPreservesPayloadsAndSynchronization() async {
+            await assertFullReconciliation(resultCount: 128, runState: .running)
         }
 
+        @AgentSessionActor
         func testCompactionPrunesPayloadsAndRepairsDuplicateOwnershipWithoutChangingSurvivingRevisions() throws {
             for isActive in [false, true] {
                 let session = AgentModeViewModel.TabSession(tabID: id(900_000))
@@ -106,6 +108,7 @@ import RepoPromptAgentRuntime
             }
         }
 
+        @AgentSessionActor
         func testOrdinaryReplacementStillRebuildsPayloadsAndAdvancesTheirRevisions() throws {
             let reasons: [AgentModeViewModel.TabSession.SilentItemReplacementReason] = [
                 .persistedSessionHydration, .routeActivation, .testOverride
@@ -138,97 +141,116 @@ import RepoPromptAgentRuntime
             }
         }
 
-        func testAssistantToolBoundaryPreservesCompactedPayload() throws {
-            let viewModel = makeViewModel()
-            let session = try compactedSession(in: viewModel)
-            let result = session.items[1]
-            let payload = try XCTUnwrap(viewModel.rawToolResultPayloadForRendering(tabID: session.tabID, itemID: result.id))
-            let revision = session.ephemeralToolResultPayloadRevisionByItemID[result.id]
-            XCTAssertTrue(viewModel.streamRuntime.applyAssistantDelta("Synthetic next-tool preamble", session: session))
-            XCTAssertEqual(session.items.last?.isStreaming, true)
-            let observer = session.onSourceItemsChanged
-            var changedRows: [ClosedRange<Int>?] = []
-            session.onSourceItemsChanged = { session, mutation in
-                changedRows.append(mutation.changedIndexRange)
-                observer?(session, mutation)
+        func testAssistantToolBoundaryPreservesCompactedPayload() async throws {
+            let viewModel = await makeViewModel()
+            let session = try await compactedSession(in: viewModel)
+            let (result, revision) = await AgentSessionActor.run {
+                let result = session.items[1]
+                return (result, session.ephemeralToolResultPayloadRevisionByItemID[result.id])
             }
+            let payload = try XCTUnwrap(viewModel.rawToolResultPayloadForRendering(tabID: session.tabID, itemID: result.id))
+            await AgentSessionActor.run {
+                XCTAssertTrue(viewModel.test_stream.applyAssistantDelta("Synthetic next-tool preamble", session: session))
+                XCTAssertEqual(session.items.last?.isStreaming, true)
+                let observer = session.onSourceItemsChanged
+                var changedRows: [ClosedRange<Int>?] = []
+                session.onSourceItemsChanged = { session, mutation in
+                    changedRows.append(mutation.changedIndexRange)
+                    observer?(session, mutation)
+                }
 
-            viewModel.streamRuntime.endActiveAssistantSegment(session)
+                viewModel.test_stream.endActiveAssistantSegment(session)
 
-            // A change without a range makes the running turn import every row again.
-            let last = session.items.count - 1
-            XCTAssertEqual(changedRows, [last ... last])
+                // A change without a range makes the running turn import every row again.
+                let last = session.items.count - 1
+                XCTAssertEqual(changedRows, [last ... last])
 
-            XCTAssertEqual(session.items.last?.isStreaming, false)
+                XCTAssertEqual(session.items.last?.isStreaming, false)
+                XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID[result.id], revision)
+            }
             XCTAssertEqual(viewModel.rawToolResultPayloadForRendering(tabID: session.tabID, itemID: result.id), payload)
-            XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID[result.id], revision)
         }
 
         func testTerminalCommitBarrierPreservesCompactedPayload() async throws {
-            let viewModel = makeViewModel()
-            let session = try compactedSession(in: viewModel)
-            session.selectedAgent = .claudeCode
-            session.installRunID(UUID())
-            let ownership = session.beginRunAttempt(source: "retained-payload-terminal-test")
-            let result = session.items[1]
+            let viewModel = await makeViewModel()
+            let session = try await compactedSession(in: viewModel)
+            let (ownership, result, revision) = await AgentSessionActor.run {
+                session.selectedAgent = .claudeCode
+                session.installRunID(UUID())
+                let ownership = session.beginRunAttempt(source: "retained-payload-terminal-test")
+                let result = session.items[1]
+                let revision = session.ephemeralToolResultPayloadRevisionByItemID[result.id]
+                return (ownership, result, revision)
+            }
             let payload = try XCTUnwrap(viewModel.rawToolResultPayloadForRendering(tabID: session.tabID, itemID: result.id))
-            let revision = session.ephemeralToolResultPayloadRevisionByItemID[result.id]
-            XCTAssertTrue(viewModel.streamRuntime.applyAssistantDelta("Synthetic final response", session: session))
-            session.appendItem(.toolCall(
-                name: "read_file", invocationID: id(700_001),
-                argsJSON: #"{"path":"synthetic.swift"}"#, sequenceIndex: session.nextSequenceIndex
-            ))
-            defer { session.saveDebounceTask?.cancel() }
+            try await Task { @AgentSessionActor in
+                XCTAssertTrue(viewModel.test_stream.applyAssistantDelta("Synthetic final response", session: session))
+                session.appendItem(.toolCall(
+                    name: "read_file", invocationID: id(700_001),
+                    argsJSON: #"{"path":"synthetic.swift"}"#, sequenceIndex: session.nextSequenceIndex
+                ))
+                defer { session.saveDebounceTask?.cancel() }
 
-            await viewModel.runService.test_publishNaturalCompletion(session)
+                let runService = try XCTUnwrap(viewModel.test_execution)
+                await runService.test_publishNaturalCompletion(session)
 
-            let commit = try XCTUnwrap(session.lastTerminalCommitRevision)
-            XCTAssertEqual(commit.ownership, ownership)
-            XCTAssertEqual(commit.terminalState, .completed)
-            XCTAssertEqual(session.runState, .completed)
-            XCTAssertFalse(session.items.contains { $0.isStreaming || $0.kind == .toolCall })
+                let commit = try XCTUnwrap(session.lastTerminalCommitRevision)
+                XCTAssertEqual(commit.ownership, ownership)
+                XCTAssertEqual(commit.terminalState, .completed)
+                XCTAssertEqual(session.runState, .completed)
+                XCTAssertFalse(session.items.contains { $0.isStreaming || $0.kind == .toolCall })
+                XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID[result.id], revision)
+            }.value
             XCTAssertEqual(viewModel.rawToolResultPayloadForRendering(tabID: session.tabID, itemID: result.id), payload)
-            XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID[result.id], revision)
         }
 
-        func testSilentRepairReasonsPreserveCompactedPayloads() throws {
+        func testSilentRepairReasonsPreserveCompactedPayloads() async throws {
             for reason in [
                 AgentModeViewModel.TabSession.SilentItemReplacementReason.pendingToolFinalizationRepair,
                 .codexCommandStatusReconciliation, .retentionCompaction
             ] {
-                let session = try compactedSession(in: makeViewModel())
-                let payloads = session.ephemeralToolResultPayloadByItemID
-                let revisions = session.ephemeralToolResultPayloadRevisionByItemID
+                let viewModel = await makeViewModel()
+                let session = try await compactedSession(in: viewModel)
+                await AgentSessionActor.run {
+                    let payloads = session.ephemeralToolResultPayloadByItemID
+                    let revisions = session.ephemeralToolResultPayloadRevisionByItemID
 
-                session.setItemsSilently(session.items, reason: reason)
+                    session.setItemsSilently(session.items, reason: reason)
 
-                XCTAssertEqual(session.ephemeralToolResultPayloadByItemID, payloads, reason.rawValue)
-                XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID, revisions, reason.rawValue)
+                    XCTAssertEqual(session.ephemeralToolResultPayloadByItemID, payloads, reason.rawValue)
+                    XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID, revisions, reason.rawValue)
+                }
             }
         }
 
-        private func compactedSession(in viewModel: AgentModeViewModel) throws -> AgentModeViewModel.TabSession {
-            let session = AgentModeViewModel.TabSession(tabID: id(900_000))
-            session.runState = .running
+        private func compactedSession(in viewModel: AgentModeViewModel) async throws -> AgentModeViewModel.TabSession {
             let sourceItems = fixture(resultCount: 2)
-            session.setItemsSilently(sourceItems, reason: .persistedSessionHydration)
             let compactedItems = try sourceItems.map { item in
                 item.kind == .toolResult ? try compacted(item) : item
             }
-            session.setItemsSilentlyForRetentionCompaction(compactedItems)
-            viewModel.test_installLiveSession(session)
+            let session = await AgentSessionActor.run {
+                let session = AgentModeViewModel.TabSession(tabID: id(900_000))
+                session.runState = .running
+                session.setItemsSilently(sourceItems, reason: .persistedSessionHydration)
+                session.setItemsSilentlyForRetentionCompaction(compactedItems)
+                return session
+            }
+            await viewModel.test_installLiveSession(session)
             return session
         }
 
+        @AgentSessionActor
         func testPendingToolRepairRefreshesChangedPayloadsAndPrunesRemovedRows() throws {
             try assertRepairRefreshesChangedPayloadsAndPrunesRemovedRows(reason: .pendingToolFinalizationRepair)
         }
 
+        @AgentSessionActor
         func testBatchAndCodexRepairsRefreshChangedPayloadsAndPruneRemovedRows() throws {
             try assertRepairRefreshesChangedPayloadsAndPrunesRemovedRows(reason: nil)
             try assertRepairRefreshesChangedPayloadsAndPrunesRemovedRows(reason: .codexCommandStatusReconciliation)
         }
 
+        @AgentSessionActor
         private func assertRepairRefreshesChangedPayloadsAndPrunesRemovedRows(
             reason: AgentModeViewModel.TabSession.SilentItemReplacementReason?
         ) throws {
@@ -298,101 +320,116 @@ import RepoPromptAgentRuntime
             window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
             let tabID = try XCTUnwrap(activeWorkspace.activeComposeTabID)
             let viewModel = window.agentModeViewModel
+            await viewModel.test_ensureRuntimeBootstrapped()
             let session = await viewModel.ensureSessionReady(tabID: tabID)
-            _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+            let installedBinding = await viewModel.test_installPersistentSessionBinding(
                 sessionID: UUID(), on: session, updateWorkspaceMetadata: true
-            ))
-            session.recordRestorationAuthoritative(.persistedPayloadApplied)
-            session.hasLoadedPersistedState = true
+            )
+            _ = try XCTUnwrap(installedBinding)
             viewModel.test_setCurrentTabIDOverride(tabID)
+            addTeardownBlock {
+                await AgentSessionActor.run {
+                    session.saveDebounceTask?.cancel()
+                    session.derivedTranscriptRefreshTask?.cancel()
+                }
+            }
             defer {
                 viewModel.test_setCurrentTabIDOverride(nil)
-                session.saveDebounceTask?.cancel()
-                session.derivedTranscriptRefreshTask?.cancel()
             }
             var saves = 0
             viewModel.test_setAgentSessionSaver { _, _, _ in
                 saves += 1
                 return FileManager.default.temporaryDirectory.appendingPathComponent("retained-tool-save.json")
             }
-            session.selectedAgent = .codexExec
-            session.runState = .completed
             let sourceItems = fixture(resultCount: 2)
-            session.setItemsSilently(sourceItems, reason: .persistedSessionHydration)
             let completedItem = try compacted(sourceItems[1])
-            let payload = try XCTUnwrap(session.ephemeralToolResultPayloadByItemID[completedItem.id])
-            let revision = try XCTUnwrap(session.ephemeralToolResultPayloadRevisionByItemID[completedItem.id])
-            let secondResultID = sourceItems[2].id
-            let secondPayload = try XCTUnwrap(session.ephemeralToolResultPayloadByItemID[secondResultID])
-            let secondRevision = try XCTUnwrap(session.ephemeralToolResultPayloadRevisionByItemID[secondResultID])
-            if repairPendingTool {
-                let compactedItems = try sourceItems.map { item in
-                    item.kind == .toolResult ? try compacted(item) : item
+            let compactedItems = try sourceItems.map { item in
+                item.kind == .toolResult ? try compacted(item) : item
+            }
+            let (payload, revision, secondResultID, secondPayload, secondRevision, itemsBeforeSave) = try await AgentSessionActor.run {
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.hasLoadedPersistedState = true
+                session.selectedAgent = .codexExec
+                session.runState = .completed
+                session.setItemsSilently(sourceItems, reason: .persistedSessionHydration)
+                let payload = try XCTUnwrap(session.ephemeralToolResultPayloadByItemID[completedItem.id])
+                let revision = try XCTUnwrap(session.ephemeralToolResultPayloadRevisionByItemID[completedItem.id])
+                let secondResultID = sourceItems[2].id
+                let secondPayload = try XCTUnwrap(session.ephemeralToolResultPayloadByItemID[secondResultID])
+                let secondRevision = try XCTUnwrap(session.ephemeralToolResultPayloadRevisionByItemID[secondResultID])
+                if repairPendingTool {
+                    session.setItemsSilentlyForRetentionCompaction(compactedItems)
+                    viewModel.test_refreshDerivedTranscriptState(session, reason: .manualRefresh)
+                    var pendingItems = session.items
+                    pendingItems.append(.toolCall(
+                        name: "read_file", invocationID: id(700_000),
+                        argsJSON: #"{"path":"synthetic.swift"}"#, sequenceIndex: session.nextSequenceIndex
+                    ))
+                    // Do not notify live refresh: save itself must own the pending-tool repair.
+                    session.setItemsSilentlyForRetentionCompaction(pendingItems)
+                    XCTAssertTrue(session.items.contains { $0.kind == .toolCall })
+                } else {
+                    // One result is already summary-only; the other forces save-time sanitization.
+                    var mixedItems = sourceItems
+                    mixedItems[1] = completedItem
+                    session.setItemsSilentlyForRetentionCompaction(mixedItems)
                 }
-                session.setItemsSilentlyForRetentionCompaction(compactedItems)
-                viewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
-                var pendingItems = session.items
-                pendingItems.append(.toolCall(
-                    name: "read_file", invocationID: id(700_000),
-                    argsJSON: #"{"path":"synthetic.swift"}"#, sequenceIndex: session.nextSequenceIndex
-                ))
-                // Do not notify live refresh: save itself must own the pending-tool repair.
-                session.setItemsSilentlyForRetentionCompaction(pendingItems)
-                XCTAssertTrue(session.items.contains { $0.kind == .toolCall })
-            } else {
-                // One result is already summary-only; the other forces save-time sanitization.
-                var mixedItems = sourceItems
-                mixedItems[1] = completedItem
-                session.setItemsSilentlyForRetentionCompaction(mixedItems)
+                let itemsBeforeSave = session.items
+                session.isDirty = true
+                return (payload, revision, secondResultID, secondPayload, secondRevision, itemsBeforeSave)
             }
             XCTAssertEqual(viewModel.rawToolResultPayloadForRendering(tabID: tabID, itemID: completedItem.id), payload)
-            let itemsBeforeSave = session.items
-            session.isDirty = true
 
-            await viewModel.persistenceRuntime.flushSave(for: tabID)
+            await Task { @AgentSessionActor in
+                await viewModel.test_persistence.flushSave(for: tabID)
+            }.value
 
             XCTAssertEqual(saves, 1, "The regression must exercise the real save boundary")
-            XCTAssertNotEqual(session.items, itemsBeforeSave, "Save must repair or reconcile the fixture")
-            XCTAssertFalse(session.items.contains { $0.kind == .toolCall })
+            await AgentSessionActor.run {
+                XCTAssertNotEqual(session.items, itemsBeforeSave, "Save must repair or reconcile the fixture")
+                XCTAssertFalse(session.items.contains { $0.kind == .toolCall })
+                XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID[completedItem.id], revision)
+                XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID[secondResultID], secondRevision)
+                session.testAssertSourceItemDerivedStateIsConsistent()
+            }
             XCTAssertEqual(viewModel.rawToolResultPayloadForRendering(tabID: tabID, itemID: completedItem.id), payload)
-            XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID[completedItem.id], revision)
             XCTAssertEqual(viewModel.rawToolResultPayloadForRendering(tabID: tabID, itemID: secondResultID), secondPayload)
-            XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID[secondResultID], secondRevision)
-            session.testAssertSourceItemDerivedStateIsConsistent()
         }
 
-        private func assertFullReconciliation(resultCount: Int, runState: AgentSessionRunState) {
-            let viewModel = makeViewModel()
-            let session = AgentModeViewModel.TabSession(tabID: id(900_000))
+        private func assertFullReconciliation(resultCount: Int, runState: AgentSessionRunState) async {
+            let viewModel = await makeViewModel()
             let sourceItems = fixture(resultCount: resultCount)
-            session.setItemsSilently(sourceItems, reason: .persistedSessionHydration)
-            session.runState = runState
-            let payloads = session.ephemeralToolResultPayloadByItemID
-            let revisions = session.ephemeralToolResultPayloadRevisionByItemID
-            let sourceRevision = session.sourceItemsRevision
-            let scannedBefore = session.test_fullRetentionPayloadMapScannedItemCount
-            let start = ContinuousClock.now
+            await AgentSessionActor.run {
+                let session = AgentModeViewModel.TabSession(tabID: id(900_000))
+                session.setItemsSilently(sourceItems, reason: .persistedSessionHydration)
+                session.runState = runState
+                let payloads = session.ephemeralToolResultPayloadByItemID
+                let revisions = session.ephemeralToolResultPayloadRevisionByItemID
+                let sourceRevision = session.sourceItemsRevision
+                let scannedBefore = session.test_fullRetentionPayloadMapScannedItemCount
+                let start = ContinuousClock.now
 
-            viewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+                viewModel.test_refreshDerivedTranscriptState(session, reason: .manualRefresh)
 
-            let duration = start.duration(to: .now)
-            let scanned = session.test_fullRetentionPayloadMapScannedItemCount - scannedBefore
-            print("RETENTION_COMPACTION_MEASUREMENT results=\(resultCount) source_items=\(sourceItems.count) run_state=\(runState.rawValue) duration=\(duration) scanned=\(scanned)")
-            XCTAssertEqual(payloads.count, resultCount)
-            XCTAssertNotEqual(session.items, sourceItems, "Fixture must reconcile, not take a no-op path")
-            XCTAssertEqual(session.sourceItemsRevision, sourceRevision + 1)
-            XCTAssertEqual(session.test_incrementalRetentionCompactionCount, 0)
-            XCTAssertEqual(scanned, 0, "Full retention reconciliation must not rebuild a payload map it discards")
-            let retainedIDs = Set(session.items.map(\.id))
-            XCTAssertEqual(session.ephemeralToolResultPayloadByItemID, payloads.filter { retainedIDs.contains($0.key) })
-            XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID, revisions.filter { retainedIDs.contains($0.key) })
-            XCTAssertEqual(session.liveItemIDs, retainedIDs)
-            XCTAssertEqual(session.nextSequenceIndex, sourceItems.count)
-            XCTAssertEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, session.sourceItemsRevision)
-            session.testAssertSourceItemDerivedStateIsConsistent()
+                let duration = start.duration(to: .now)
+                let scanned = session.test_fullRetentionPayloadMapScannedItemCount - scannedBefore
+                print("RETENTION_COMPACTION_MEASUREMENT results=\(resultCount) source_items=\(sourceItems.count) run_state=\(runState.rawValue) duration=\(duration) scanned=\(scanned)")
+                XCTAssertEqual(payloads.count, resultCount)
+                XCTAssertNotEqual(session.items, sourceItems, "Fixture must reconcile, not take a no-op path")
+                XCTAssertEqual(session.sourceItemsRevision, sourceRevision + 1)
+                XCTAssertEqual(session.test_incrementalRetentionCompactionCount, 0)
+                XCTAssertEqual(scanned, 0, "Full retention reconciliation must not rebuild a payload map it discards")
+                let retainedIDs = Set(session.items.map(\.id))
+                XCTAssertEqual(session.ephemeralToolResultPayloadByItemID, payloads.filter { retainedIDs.contains($0.key) })
+                XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID, revisions.filter { retainedIDs.contains($0.key) })
+                XCTAssertEqual(session.liveItemIDs, retainedIDs)
+                XCTAssertEqual(session.nextSequenceIndex, sourceItems.count)
+                XCTAssertEqual(session.derivedTranscriptSyncState?.sourceItemsRevision, session.sourceItemsRevision)
+                session.testAssertSourceItemDerivedStateIsConsistent()
+            }
         }
 
-        private func compacted(_ item: AgentChatItem) throws -> AgentChatItem {
+        nonisolated private func compacted(_ item: AgentChatItem) throws -> AgentChatItem {
             let sanitized = try XCTUnwrap(AgentToolResultPersistencePolicy.sanitizedToolResult(for: item))
             var result = item
             result.text = sanitized.text
@@ -401,7 +438,7 @@ import RepoPromptAgentRuntime
             return result
         }
 
-        private func fixture(resultCount: Int) -> [AgentChatItem] {
+        nonisolated private func fixture(resultCount: Int) -> [AgentChatItem] {
             let timestamp = Date(timeIntervalSince1970: 1000)
             var items = [AgentChatItem(id: id(1), timestamp: timestamp, kind: .user, text: "Synthetic request", sequenceIndex: 0)]
             for index in 0 ..< resultCount {
@@ -420,8 +457,8 @@ import RepoPromptAgentRuntime
             return items
         }
 
-        private func makeViewModel() -> AgentModeViewModel {
-            AgentModeViewModel(
+        private func makeViewModel() async -> AgentModeViewModel {
+            let viewModel = AgentModeViewModel(
                 testWindowID: -992,
                 testWorkspacePath: FileManager.default.currentDirectoryPath,
                 codexControllerFactory: { _, _, _, _, _, _ in
@@ -430,9 +467,11 @@ import RepoPromptAgentRuntime
                 connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
                 mcpServerEnabler: { true }
             )
+            await viewModel.test_ensureRuntimeBootstrapped()
+            return viewModel
         }
 
-        private func id(_ value: Int) -> UUID {
+        nonisolated private func id(_ value: Int) -> UUID {
             UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", value))!
         }
     }
@@ -1329,8 +1368,10 @@ import RepoPromptAgentRuntime
             func teardown() async {
                 window.contentView = nil
                 window.close()
-                for session in viewModel.sessions.values {
-                    session.saveDebounceTask?.cancel()
+                await AgentSessionActor.run {
+                    for session in viewModel.test_sessions.values {
+                        session.saveDebounceTask?.cancel()
+                    }
                 }
                 composition.domainWorkspacePresentationBridge?.stop()
                 await composition.mcpServer.unregisterDomainRoutingWindow()
@@ -1341,7 +1382,8 @@ import RepoPromptAgentRuntime
                 workspaceManager.prepareForWindowClose()
                 workspaceManager.activeWorkspace = nil
                 workspaceManager.workspaces = []
-                for tabID in Array(viewModel.sessions.keys) {
+                let remainingTabIDs = await AgentSessionActor.run { Array(viewModel.test_sessions.keys) }
+                for tabID in remainingTabIDs {
                     viewModel.test_removeSession(tabID: tabID)
                 }
                 recorder.reset()
@@ -1572,7 +1614,7 @@ import RepoPromptAgentRuntime
 
             if let switchedTabID {
                 let previousDraft = Self.findComposerTextView(in: harness.window.contentView)?.string
-                let targetDraft = vm.sessions[switchedTabID]?.draftText ?? ""
+                let targetDraft = await AgentSessionActor.run { vm.test_session(for: switchedTabID)?.draftText ?? "" }
                 harness.promptManager.setActiveComposeTabID(switchedTabID)
                 vm.prepareQuietTranscriptDisplay()
                 await harness.commitHostedLayout()
@@ -1588,8 +1630,9 @@ import RepoPromptAgentRuntime
                 composer.string = marker
                 composer.didChangeText()
                 await harness.commitHostedLayout()
+                let persistedDraft = await AgentSessionActor.run { vm.test_session(for: activePresentedTabID)?.draftText }
                 guard composer.window === harness.window, composer.string == marker,
-                      vm.sessions[activePresentedTabID]?.draftText == marker else { return }
+                      persistedDraft == marker else { return }
                 loopState.typingCommits += 1
             } else {
                 guard let composer = Self.findComposerTextView(in: harness.window.contentView),
@@ -1771,15 +1814,19 @@ import RepoPromptAgentRuntime
 
                 // Capture restored invariants during the timed window; assert after `probe.stop()` so
                 // XCTest failure symbolication can never perturb latency or RSS measurements.
-                let restoredTurnCount = restored.transcript.turns.count
-                let restoredHasWorkingBlocks = !restored.transcriptProjection.workingBlocks.isEmpty
-                let restoredHasArchivedBlocks = !restored.archivedTranscriptSnapshot.blocks.isEmpty
+                let (restoredTurnCount, restoredHasWorkingBlocks, restoredHasArchivedBlocks, originalBinding) = await AgentSessionActor.run {
+                    (
+                        restored.transcript.turns.count,
+                        !restored.transcriptProjection.workingBlocks.isEmpty,
+                        !restored.archivedTranscriptSnapshot.blocks.isEmpty,
+                        restored.persistentSessionBindingIdentity
+                    )
+                }
 
                 // Exercise steady hosted typing, scrolling, and tab switching on the restored 1,000-turn view.
                 try? await Task.sleep(for: .milliseconds(1000))
 
                 // Close/detach presentation and reattach a second hosted view onto the persisted workspace.
-                let originalBinding = restored.persistentSessionBindingIdentity
                 loopState.activeHarness = nil
                 loopState.isShowingCompanionTab = false
                 await harness.teardown()
@@ -1801,8 +1848,12 @@ import RepoPromptAgentRuntime
                 }
                 reattached.viewModel.prepareQuietTranscriptDisplay()
                 let reattachedRealizedView = await reattached.awaitHostedTranscriptRealization()
-                let reattachedTurnCount = reattachedSession.transcript.turns.count
-                let reattachedHasWorkingBlocks = !reattachedSession.transcriptProjection.workingBlocks.isEmpty
+                let (reattachedTurnCount, reattachedHasWorkingBlocks) = await AgentSessionActor.run {
+                    (
+                        reattachedSession.transcript.turns.count,
+                        !reattachedSession.transcriptProjection.workingBlocks.isEmpty
+                    )
+                }
 
                 // Exercise steady hosted typing, scrolling, and tab switching on the reattached 1,000-turn view.
                 try? await Task.sleep(for: .milliseconds(1000))
@@ -1883,8 +1934,9 @@ import RepoPromptAgentRuntime
                     recorder: recorder
                 )
                 let session = await harness.viewModel.ensureSessionReady(tabID: harness.tabIDs[0])
-                XCTAssertEqual(session.transcript.turns.count, 300)
-                guard session.transcript.turns.count == 300 else {
+                let initialTurns = await AgentSessionActor.run { session.transcript.turns.count }
+                XCTAssertEqual(initialTurns, 300)
+                guard initialTurns == 300 else {
                     await harness.teardown()
                     return
                 }
@@ -1899,11 +1951,13 @@ import RepoPromptAgentRuntime
                 let cpuStart = Self.currentProcessCPUSeconds()
                 probe.start()
 
-                session.runState = .running
-                let runID = UUID()
-                session.installRunID(runID)
-                _ = session.beginRunAttempt(source: "m10d.scenario2")
-                session.appendItem(.user("Stream 3000 fixed 128-byte deltas", sequenceIndex: session.nextSequenceIndex))
+                await AgentSessionActor.run {
+                    session.runState = .running
+                    let runID = UUID()
+                    session.installRunID(runID)
+                    _ = session.beginRunAttempt(source: "m10d.scenario2")
+                    session.appendItem(.user("Stream 3000 fixed 128-byte deltas", sequenceIndex: session.nextSequenceIndex))
+                }
 
                 // Deterministic off-MainActor UI input driver (10Hz: typing / scroll / single tab switch)
                 pacer.start(intervalMS: 100) { step, arrivalNanos in
@@ -1943,7 +1997,10 @@ import RepoPromptAgentRuntime
                                 continue
                             }
                             let observedAt = DispatchTime.now().uptimeNanoseconds
-                            if let streamingItemID = session.items.last(where: { $0.kind == .assistant })?.id,
+                            let streamingItemID = await AgentSessionActor.run {
+                                session.items.last(where: { $0.kind == .assistant })?.id
+                            }
+                            if let streamingItemID,
                                let committedDelta = recorder.highestCommittedDeltaIndex(
                                    for: streamingItemID,
                                    sessionIndex: 0,
@@ -1984,7 +2041,9 @@ import RepoPromptAgentRuntime
                     if !loopState.isShowingCompanionTab {
                         loopState.recordVisibleArrival(deltaIndex: deltaIndex, arrivalNanos: arrival)
                     }
-                    harness.viewModel.streamRuntime.enqueueAssistantDelta(payload, session: session)
+                    await AgentSessionActor.run {
+                        harness.viewModel.test_stream.enqueueAssistantDelta(payload, session: session)
+                    }
                 }
 
                 // Ensure the streamed tab stays visible during terminal save and final commit witness.
@@ -1995,21 +2054,27 @@ import RepoPromptAgentRuntime
                 }
 
                 // Terminal completion and durable save (keep UI input driver running through save).
-                harness.viewModel.streamRuntime.flushPendingAssistantDelta(session)
-                harness.viewModel.streamRuntime.endActiveAssistantSegment(session)
-                session.runState = .completed
-                AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .saveSession)
+                await AgentSessionActor.run {
+                    harness.viewModel.test_stream.flushPendingAssistantDelta(session)
+                    harness.viewModel.test_stream.endActiveAssistantSegment(session)
+                    session.runState = .completed
+                    AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .saveSession)
+                    session.saveDebounceTask?.cancel()
+                }
                 harness.viewModel.prepareQuietTranscriptDisplay()
-                session.saveDebounceTask?.cancel()
-                await harness.viewModel.persistenceRuntime.waitForInFlightSave(sessionID: runSession.id)
+                let saveResult = await Task { @AgentSessionActor in
+                    await harness.viewModel.test_persistence.waitForInFlightSave(sessionID: runSession.id)
+                    return await harness.viewModel.test_persistence.flushSaveRequired(
+                        for: harness.tabIDs[0],
+                        workspaceID: harness.workspace.id
+                    )
+                }.value
 
-                let saveResult = await harness.viewModel.persistenceRuntime.flushSaveRequired(
-                    for: harness.tabIDs[0],
-                    workspaceID: harness.workspace.id
-                )
-
+                let finalAssistantItemID = await AgentSessionActor.run {
+                    session.items.last(where: { $0.kind == .assistant })?.id
+                }
                 let finalWatermarkCommitted = await harness.awaitFinalWatermark(
-                    itemID: session.items.last(where: { $0.kind == .assistant })?.id,
+                    itemID: finalAssistantItemID,
                     sessionIndex: 0,
                     deltaIndex: Self.totalDeltasPerSession - 1
                 )
@@ -2022,7 +2087,7 @@ import RepoPromptAgentRuntime
                 loopState.peakFootprint = max(loopState.peakFootprint, Self.currentProcessFootprintBytes())
                 let report = probe.stop()
                 let cpuSeconds = Self.currentProcessCPUSeconds() - cpuStart
-                let perf = session.transcriptPerformanceSnapshot
+                let perf = await AgentSessionActor.run { session.transcriptPerformanceSnapshot }
                 print(
                     String(
                         format: "M10D_PERF scenario=scenario2 run=%d refreshReq=%d incAttempt=%d incOk=%d incFall=%d maxImportMS=%.1f maxSanitizeMS=%.1f projBuilds=%d projReuseOk=%d projReuseFall=%d maxProjMS=%.1f",
@@ -2053,11 +2118,16 @@ import RepoPromptAgentRuntime
                 XCTAssertGreaterThan(loopState.tabSwitchCommits, 0)
 
                 let expectedBytes = Self.totalDeltasPerSession * Self.deltaByteLength
-                let liveAssistantText = try XCTUnwrap(session.items.last(where: { $0.kind == .assistant })?.text)
+                let (liveAssistantText, liveTurnCount) = try await AgentSessionActor.run {
+                    (
+                        try XCTUnwrap(session.items.last(where: { $0.kind == .assistant })?.text),
+                        session.transcript.turns.count
+                    )
+                }
                 XCTAssertEqual(liveAssistantText.utf8.count, expectedBytes)
                 XCTAssertTrue(liveAssistantText.hasPrefix("[S0-D0000] "))
                 XCTAssertTrue(liveAssistantText.contains(String(format: "[S0-D%04d] ", Self.totalDeltasPerSession - 1)))
-                XCTAssertEqual(session.transcript.turns.count, 301)
+                XCTAssertEqual(liveTurnCount, 301)
 
                 let readBack = try await AgentSessionDataService.shared.loadAgentSession(
                     id: runSession.id,
@@ -2142,7 +2212,8 @@ import RepoPromptAgentRuntime
                 var sessions: [AgentTabSession] = []
                 for idx in 0 ..< sessionCount {
                     let s = await harness.viewModel.ensureSessionReady(tabID: harness.tabIDs[idx])
-                    XCTAssertEqual(s.transcript.turns.count, 300)
+                    let turnCount = await AgentSessionActor.run { s.transcript.turns.count }
+                    XCTAssertEqual(turnCount, 300)
                     sessions.append(s)
                 }
                 harness.promptManager.setActiveComposeTabID(harness.tabIDs[0])
@@ -2187,16 +2258,19 @@ import RepoPromptAgentRuntime
                 let cpuStart = Self.currentProcessCPUSeconds()
                 probe.start()
 
-                var originalRunIDs: [UUID] = []
-                var originalAttemptIDs: [UUID] = []
-                for (idx, session) in sessions.enumerated() {
-                    session.runState = .running
-                    let runID = UUID()
-                    session.installRunID(runID)
-                    let attempt = session.beginRunAttempt(source: "m10d.scenario3.\(idx)")
-                    originalRunIDs.append(runID)
-                    originalAttemptIDs.append(attempt.attemptID)
-                    session.appendItem(.user("Concurrent stream \(idx)", sequenceIndex: session.nextSequenceIndex))
+                let (originalRunIDs, originalAttemptIDs) = await AgentSessionActor.run {
+                    var runIDs: [UUID] = []
+                    var attemptIDs: [UUID] = []
+                    for (idx, session) in sessions.enumerated() {
+                        session.runState = .running
+                        let runID = UUID()
+                        session.installRunID(runID)
+                        let attempt = session.beginRunAttempt(source: "m10d.scenario3.\(idx)")
+                        runIDs.append(runID)
+                        attemptIDs.append(attempt.attemptID)
+                        session.appendItem(.user("Concurrent stream \(idx)", sequenceIndex: session.nextSequenceIndex))
+                    }
+                    return (runIDs, attemptIDs)
                 }
 
                 pacer.start(intervalMS: 100) { step, arrivalNanos in
@@ -2251,7 +2325,10 @@ import RepoPromptAgentRuntime
                                 continue
                             }
                             let observedAt = DispatchTime.now().uptimeNanoseconds
-                            if let streamingItemID = visibleSession.items.last(where: { $0.kind == .assistant })?.id,
+                            let streamingItemID = await AgentSessionActor.run {
+                                visibleSession.items.last(where: { $0.kind == .assistant })?.id
+                            }
+                            if let streamingItemID,
                                let committedDelta = recorder.highestCommittedDeltaIndex(
                                    for: streamingItemID,
                                    sessionIndex: idx,
@@ -2294,18 +2371,26 @@ import RepoPromptAgentRuntime
                         harness.viewModel.prepareQuietTranscriptDisplay()
                         await harness.commitHostedLayout()
                         // Original ownership must remain intact across presentation detach/reattach.
-                        for idx in 0 ..< sessionCount {
-                            XCTAssertEqual(sessions[idx].runID, originalRunIDs[idx])
-                            XCTAssertEqual(sessions[idx].activeRunAttemptID, originalAttemptIDs[idx])
+                        await AgentSessionActor.run {
+                            for idx in 0 ..< sessionCount {
+                                XCTAssertEqual(sessions[idx].runID, originalRunIDs[idx])
+                                XCTAssertEqual(sessions[idx].activeRunAttemptID, originalAttemptIDs[idx])
+                            }
                         }
                     }
                     let arrival = DispatchTime.now().uptimeNanoseconds
+                    var payloads: [String] = []
                     for idx in 0 ..< sessionCount {
                         let payload = Self.fixedDeltaPayload(sessionIndex: idx, deltaIndex: deltaIndex)
                         if idx == loopState.visibleIndex, !loopState.isShowingCompanionTab {
                             loopState.recordVisibleArrival(deltaIndex: deltaIndex, arrivalNanos: arrival)
                         }
-                        harness.viewModel.streamRuntime.enqueueAssistantDelta(payload, session: sessions[idx])
+                        payloads.append(payload)
+                    }
+                    await AgentSessionActor.run {
+                        for idx in 0 ..< sessionCount {
+                            harness.viewModel.test_stream.enqueueAssistantDelta(payloads[idx], session: sessions[idx])
+                        }
                     }
                 }
 
@@ -2315,20 +2400,22 @@ import RepoPromptAgentRuntime
                     harness.promptManager.setActiveComposeTabID(harness.tabIDs[loopState.visibleIndex])
                 }
 
-                for (idx, session) in sessions.enumerated() {
-                    harness.viewModel.streamRuntime.flushPendingAssistantDelta(session)
-                    harness.viewModel.streamRuntime.endActiveAssistantSegment(session)
-                    session.runState = .completed
-                    AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .saveSession)
-                    session.saveDebounceTask?.cancel()
-                    await harness.viewModel.persistenceRuntime.waitForInFlightSave(sessionID: runSeedIDs[idx])
-                }
+                await Task { @AgentSessionActor in
+                    for (idx, session) in sessions.enumerated() {
+                        harness.viewModel.test_stream.flushPendingAssistantDelta(session)
+                        harness.viewModel.test_stream.endActiveAssistantSegment(session)
+                        session.runState = .completed
+                        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .saveSession)
+                        session.saveDebounceTask?.cancel()
+                        await harness.viewModel.test_persistence.waitForInFlightSave(sessionID: runSeedIDs[idx])
+                    }
+                }.value
                 harness.viewModel.prepareQuietTranscriptDisplay()
 
                 if exerciseLifetimeAndDelay {
                     delayArmed = true
-                    let delayedSaveTask = Task { @MainActor in
-                        await harness.viewModel.persistenceRuntime.flushSaveRequired(
+                    let delayedSaveTask = Task { @AgentSessionActor in
+                        await harness.viewModel.test_persistence.flushSaveRequired(
                             for: harness.tabIDs[1],
                             workspaceID: harness.workspace.id
                         )
@@ -2345,10 +2432,12 @@ import RepoPromptAgentRuntime
                     }
                     let independentIndices = [0, 2, 3]
                     for idx in independentIndices {
-                        let res = await harness.viewModel.persistenceRuntime.flushSaveRequired(
-                            for: harness.tabIDs[idx],
-                            workspaceID: harness.workspace.id
-                        )
+                        let res = await Task { @AgentSessionActor in
+                            await harness.viewModel.test_persistence.flushSaveRequired(
+                                for: harness.tabIDs[idx],
+                                workspaceID: harness.workspace.id
+                            )
+                        }.value
                         if case let .failure(error) = res {
                             await releaseTask.value
                             _ = await delayedSaveTask.value
@@ -2373,10 +2462,12 @@ import RepoPromptAgentRuntime
                     }
                 } else {
                     for idx in 0 ..< sessionCount {
-                        let res = await harness.viewModel.persistenceRuntime.flushSaveRequired(
-                            for: harness.tabIDs[idx],
-                            workspaceID: harness.workspace.id
-                        )
+                        let res = await Task { @AgentSessionActor in
+                            await harness.viewModel.test_persistence.flushSaveRequired(
+                                for: harness.tabIDs[idx],
+                                workspaceID: harness.workspace.id
+                            )
+                        }.value
                         if case let .failure(error) = res {
                             await finishHostedWitness(witnessTask, pacer: pacer, loopState: loopState, recorder: recorder)
                             _ = probe.stop()
@@ -2387,8 +2478,11 @@ import RepoPromptAgentRuntime
                 }
 
                 let finalVisibleIdx = loopState.visibleIndex
+                let finalVisibleItemID = await AgentSessionActor.run {
+                    sessions[finalVisibleIdx].items.last(where: { $0.kind == .assistant })?.id
+                }
                 let finalWatermarkCommitted = await harness.awaitFinalWatermark(
-                    itemID: sessions[finalVisibleIdx].items.last(where: { $0.kind == .assistant })?.id,
+                    itemID: finalVisibleItemID,
                     sessionIndex: finalVisibleIdx,
                     deltaIndex: Self.totalDeltasPerSession - 1
                 )

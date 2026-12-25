@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -21,6 +22,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         super.tearDown()
     }
 
+    @AgentSessionActor
     private func makeSession() -> AgentModeViewModel.TabSession {
         AgentModeViewModel.TabSession(tabID: UUID())
     }
@@ -39,6 +41,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         return viewModel
     }
 
+    @AgentSessionActor
     private func bind(_ session: AgentModeViewModel.TabSession, sessionID: UUID = UUID()) {
         _ = session.beginPersistentBindingTransition()
         session.installPersistentSessionBinding(
@@ -46,6 +49,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         )
     }
 
+    @AgentSessionActor
     private func makeCreation() throws -> (
         AgentModeViewModel.TabSession, AgentSessionCreationClaim, AgentSessionCreationHandle
     ) {
@@ -58,6 +62,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
 
     // MARK: - Readiness
 
+    @AgentSessionActor
     func testUnboundTabProvesNothing() {
         let session = makeSession()
         XCTAssertEqual(session.qualifiedRestorationReadiness, .unbound)
@@ -67,6 +72,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         XCTAssertEqual(session.qualifiedRestorationReadiness, .unbound)
     }
 
+    @AgentSessionActor
     func testInstallingABindingStartsPendingAndPayloadApplicationProvesIt() throws {
         let session = makeSession()
         bind(session)
@@ -78,6 +84,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         XCTAssertEqual(session.qualifiedRestorationReadiness, .authoritative(token, .persistedPayloadApplied))
     }
 
+    @AgentSessionActor
     func testTerminalProofIsRecordedAndIsNotAuthoritative() throws {
         let session = makeSession()
         bind(session)
@@ -91,6 +98,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
 
     /// A missing payload does not prove that this runtime allocated the session. A generic save
     /// acknowledgment must not authorize replacing data that failed to restore.
+    @AgentSessionActor
     func testGenericFreshSaveAcknowledgmentCannotPromoteTerminalRestoration() throws {
         let session = makeSession()
         bind(session)
@@ -108,6 +116,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         )
     }
 
+    @AgentSessionActor
     func testOnlyExactConfiguredAcknowledgmentReleasesCreationOwner() throws {
         let (session, claim, handle) = try makeCreation()
         let stamp = Data("configured payload".utf8)
@@ -153,6 +162,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         XCTAssertTrue(session.permitsBoundOperationAndSave)
     }
 
+    @AgentSessionActor
     func testFailedPreparationCannotBecomeConfiguredOrRetryable() throws {
         let (session, _, handle) = try makeCreation()
         let message = "Could not prepare the requested worktree."
@@ -169,6 +179,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         XCTAssertEqual(session.creationState?.phase, .failedBeforeConfiguration(message))
     }
 
+    @AgentSessionActor
     func testCreationReceiptCannotActOnSameIDReplacementOrRebinding() throws {
         let (session, claim, handle) = try makeCreation()
         let stamp = Data("configured payload".utf8)
@@ -189,6 +200,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         XCTAssertEqual(session.qualifiedRestorationReadiness, .pending(current))
     }
 
+    @AgentSessionActor
     func testRejectedCreationClaimCannotBeReusedWithCorrectedWorkspace() throws {
         let session = makeSession()
         let claim = AgentSessionCreationClaim(workspaceID: UUID())
@@ -201,6 +213,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         XCTAssertEqual(session.qualifiedRestorationReadiness, .pending(current))
     }
 
+    @AgentSessionActor
     func testLaterDurableSaveDoesNotRelabelAPayloadAppliedProof() throws {
         let session = makeSession()
         bind(session)
@@ -214,6 +227,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
 
     /// The whole point of qualifying the proof: a rebound tab must wait for a fresh hydration rather
     /// than inherit the previous incarnation's authorization.
+    @AgentSessionActor
     func testProofDoesNotSurviveARebindEvenToTheSameSessionID() throws {
         let session = makeSession()
         let sessionID = UUID()
@@ -228,6 +242,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         XCTAssertFalse(session.qualifiedRestorationReadiness.isAuthoritative)
     }
 
+    @AgentSessionActor
     func testTerminalProofAlsoDoesNotSurviveARebind() throws {
         let session = makeSession()
         bind(session)
@@ -239,6 +254,7 @@ final class AgentSessionOversightReadinessTests: XCTestCase {
         XCTAssertEqual(session.qualifiedRestorationReadiness, .pending(token))
     }
 
+    @AgentSessionActor
     func testUnbindingClearsTheProof() {
         let session = makeSession()
         bind(session)
