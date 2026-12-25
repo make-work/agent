@@ -191,7 +191,7 @@ import XCTest
                         XCTAssertTrue(error.localizedDescription.hasPrefix("context_builder_\(category); retryable=false."))
                         XCTAssertFalse(error.localizedDescription.contains("sensitive"))
                     }
-                    XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), before.shellPaths)
+                    XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), before.shellPaths)
                     XCTAssertEqual(fixture.files.snapshotSelection(), before.selection)
                     let roots = await fixture.files.workspaceFileContextStore.roots()
                     XCTAssertEqual(Set(roots.map(\.id)), Set(before.primaryRoots.map(\.id)))
@@ -609,14 +609,14 @@ import XCTest
                 try await fixture.selectFixtureFiles([fixture.rootPaths[2] + "/README.md"])
                 let store = fixture.files.workspaceFileContextStore
                 let before = await store.roots()
-                let shells = fixture.files.visibleRootShellProjections
+                let shells = fixture.files.visibleRootFolders
                 let selection = fixture.files.snapshotSelection()
                 await self.expectReadiness(.wrongRootKind, code: "wrong_root_kind", retryable: false, guidance: "Correct workspace root ownership") {
                     _ = try await self.resolve(fixture)
                 }
                 let after = await store.roots()
                 XCTAssertEqual(Set(after), Set(before))
-                XCTAssertEqual(fixture.files.visibleRootShellProjections, shells)
+                XCTAssertEqual(fixture.files.visibleRootFolders, shells)
                 XCTAssertEqual(fixture.files.snapshotSelection(), selection)
             }
         }
@@ -779,7 +779,7 @@ import XCTest
                 XCTAssertFalse(addFinished)
                 XCTAssertEqual(events.values.map(\.phase), [.admission])
                 XCTAssertEqual(events.values.first?.expectedCount, 2)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), [fixture.rootPaths[0]])
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), [fixture.rootPaths[0]])
                 fixture.manager.clearRootPreloadGateForTesting()
                 try await fixture.perform("delayed add cooperatively completes") { await add.value }
                 let retry = try await self.resolve(fixture)

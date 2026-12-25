@@ -4,14 +4,15 @@ import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptSettingsCore
 import RepoPromptVCS
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SwiftUI
 
 @MainActor
 final class GitViewModel: ObservableObject {
-    @Published var selectedRootFolder: FolderViewModel?
+    @Published var selectedRootFolder: WorkspaceRootRecord?
     @Published var unstagedFiles: [VCSUncommittedFile] = []
-    @Published var availableRootFolders: [FolderViewModel] = []
+    @Published var availableRootFolders: [WorkspaceRootRecord] = []
     @Published private var gitEnabledStatus: [String: Bool] = [:] // fullPath -> isGitRepo
     @Published private(set) var gitWorktreeContextsByRootPath: [String: GitWorktreeContextSummary] = [:]
 
@@ -164,7 +165,7 @@ final class GitViewModel: ObservableObject {
             .store(in: &cancellables)
     }
 
-    func updateRootFolders(_ rootFolders: [FolderViewModel]) {
+    func updateRootFolders(_ rootFolders: [WorkspaceRootRecord]) {
         guard !isPreparingForWindowClose else { return }
         availableRootFolders = rootFolders
 
@@ -222,7 +223,7 @@ final class GitViewModel: ObservableObject {
         }
     }
 
-    private static func standardizedPathByRootPath(for rootFolders: [FolderViewModel]) -> [String: String] {
+    private static func standardizedPathByRootPath(for rootFolders: [WorkspaceRootRecord]) -> [String: String] {
         Dictionary(uniqueKeysWithValues: rootFolders.map {
             ($0.fullPath, CheckoutPathIdentity.canonicalPathOrOriginal($0.standardizedFullPath))
         })
@@ -408,7 +409,7 @@ final class GitViewModel: ObservableObject {
     }
 
     /// Returns only folders that are git repositories
-    var gitEnabledRootFolders: [FolderViewModel] {
+    var gitEnabledRootFolders: [WorkspaceRootRecord] {
         availableRootFolders.filter { folder in
             gitEnabledStatus[folder.fullPath] ?? false
         }

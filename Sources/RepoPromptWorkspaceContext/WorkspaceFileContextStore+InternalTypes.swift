@@ -391,6 +391,8 @@ extension WorkspaceFileContextStore {
         let lifetimeID: UUID
     }
 
+    typealias ShownRootsSubject = CurrentValueSubject<[WorkspaceRootRecord], Never>
+
     struct WatcherPublisherAttachment {
         let subscription: WorkspaceFileSystemIngressCoordinator.Subscription
         private let cancellable: AnyCancellable

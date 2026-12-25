@@ -290,7 +290,7 @@ extension WorkspaceFilesViewModel {
             setCurrentWorkspaceID(workspaceID)
         }
         if notifyRootChange {
-            publishRootShellProjectionsChanged()
+            publishRootFoldersChanged()
         }
         return RootShellAttachment(folder: rootFolderVM, didAppend: true)
     }
@@ -378,7 +378,7 @@ extension WorkspaceFilesViewModel {
         }
         invalidateStaticSnapshot(forRootFullPath: stdRoot)
         removeHierarchyGenerationEntry(forRootFullPath: stdRoot)
-        publishRootShellProjectionsChanged()
+        publishRootFoldersChanged()
         if rootFolders.isEmpty {
             allFoldersUnloadedPublisher.send(())
         }
@@ -394,7 +394,7 @@ extension WorkspaceFilesViewModel {
         fileHierarchyIndex.insertFolder(folder, rootKey: rootKey)
         registerExpansionTracking(for: folder)
         invalidateStaticSnapshot(forRootFullPath: folder.standardizedFullPath)
-        publishRootShellProjectionsChanged()
+        publishRootFoldersChanged()
     }
 
     /// When refreshRootFolderStateAfterLoad is false, the caller must perform a later
@@ -514,8 +514,6 @@ extension WorkspaceFilesViewModel {
                 #endif
                 let rootShellAttachment: RootShellAttachment
                 do {
-                    beginRootShellProjectionChangeBatch()
-                    defer { endRootShellProjectionChangeBatch() }
                     rootShellAttachment = try attachRootShellInternal(
                         for: workspaceRootRecord,
                         workspaceID: workspace.id,
@@ -525,6 +523,9 @@ extension WorkspaceFilesViewModel {
                     if rootKind == .user {
                         reorderRootFolders(to: workspace.repoPaths)
                     }
+                }
+                if rootKind == .user {
+                    await presentation.store.setRootOrder(workspace.repoPaths)
                 }
                 let rootFolderVM = rootShellAttachment.folder
                 attachedRootFolder = rootFolderVM
@@ -874,7 +875,7 @@ extension WorkspaceFilesViewModel {
         }
         invalidateStaticSnapshot(forRootFullPath: nil)
         if removedRootFolder {
-            publishRootShellProjectionsChanged()
+            publishRootFoldersChanged()
         }
     }
 
@@ -968,11 +969,12 @@ extension WorkspaceFilesViewModel {
 
         // Keep UI and internal order in sync with the workspace config.
         let didReorderRoots = reorderRootFolders(to: model.repoPaths)
+        await workspaceFileContextStore.setRootOrder(model.repoPaths)
 
         // If this refresh genuinely unloaded/reloaded roots, emit one final broad
         // invalidation after the in-place work settles. Pure soft refreshes and
         if didStructurallyRefreshRoots && !didReorderRoots {
-            publishRootShellProjectionsChanged()
+            publishRootFoldersChanged()
         }
         return didStructurallyRefreshRoots || didReorderRoots
     }

@@ -95,7 +95,7 @@ extension WorkspaceManagerViewModel {
                   let saved = await client.store.savedStateForTesting(ticket.workspaceID),
                   let model = workspace(withID: ticket.workspaceID) else { throw RootCheckpointFailureForTesting.unstable }
             let version = stateVersionByWorkspaceID[ticket.workspaceID, default: 0]
-            let shells = fileManager.visibleRootShellProjections
+            let shown = fileManager.workspaceFileContextStore.shownRoots
             let url = canonical.document.fileURL
             let diskBytes = try await Task.detached(priority: .utility) { try Data(contentsOf: url) }.value
             let observation = await fileManager.workspaceFileContextStore.primaryRootReadinessObservation(orderedPaths: expected.orderedPaths)
@@ -109,7 +109,7 @@ extension WorkspaceManagerViewModel {
                   canonical == canonicalAfter, saved == savedAfter, diskBytes == diskAfter,
                   observation == observationAfter, workspace(withID: ticket.workspaceID) == model,
                   stateVersionByWorkspaceID[ticket.workspaceID, default: 0] == version,
-                  fileManager.visibleRootShellProjections == shells else { throw RootCheckpointFailureForTesting.unstable }
+                  fileManager.workspaceFileContextStore.shownRoots == shown else { throw RootCheckpointFailureForTesting.unstable }
             guard saved.revision == canonical.revisions.savedRevision,
                   DomainContentDigest.sha256(diskBytes) == saved.digest else { throw RootCheckpointFailureForTesting.savedBytesUnverified }
             let disk = try JSONDecoder().decode(WorkspaceModel.self, from: diskBytes)
@@ -127,8 +127,8 @@ extension WorkspaceManagerViewModel {
                 storeMatchesExpected: observation.requestedRoots.map(\.standardizedFullPath) == expectedPaths &&
                     Set(observation.primaryRoots.map(\.standardizedFullPath)) == Set(expectedPaths) &&
                     observation.missingPaths.isEmpty && observation.wrongKindPaths.isEmpty && observation.nonqueryablePaths.isEmpty,
-                shellsMatchExpected: shells.map(\.standardizedFullPath) == expectedPaths,
-                exactIDsMatch: observation.requestedRoots == ready.roots && shells.map(\.id) == ready.roots.map(\.id),
+                shellsMatchExpected: shown.map(\.standardizedFullPath) == expectedPaths,
+                exactIDsMatch: observation.requestedRoots == ready.roots && shown.map(\.id) == ready.roots.map(\.id),
                 diskMatchesSaved: true
             )
         }
@@ -422,7 +422,8 @@ extension WorkspaceManagerViewModel {
                 if unload == .superseded { throw failure(.staleInvocation) }
             }
             let loaded = Set(observation.requestedRoots.map(\.standardizedFullPath))
-            let shells = Set(files.visibleRootShellProjections.map(\.fullPath))
+            // A shared store can hold a root that this window has not attached yet.
+            let shells = Set(files.visibleRootFolders.map(\.fullPath))
             for (index, path) in paths.enumerated() where !loaded.contains(path) || !shells.contains(path) {
                 _ = try dependencies()
                 #if DEBUG
@@ -444,6 +445,7 @@ extension WorkspaceManagerViewModel {
                 try await gate(.beforeReorder)
             #endif
             files.reorderRootFolders(to: paths)
+            await store.setRootOrder(paths)
             observation = await store.primaryRootReadinessObservation(orderedPaths: paths)
             _ = try dependencies()
         }

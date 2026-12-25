@@ -1,6 +1,6 @@
 @testable import RepoPromptApp
-import RepoPromptFileSystem
 import RepoPromptVCS
+import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor
@@ -56,13 +56,8 @@ final class GitViewModelPollingBackoffTests: XCTestCase {
         XCTAssertEqual(model.test_pendingWindowCloseTaskCount, 0)
     }
 
-    private func makeRoot(_ name: String) -> FolderViewModel {
+    private func makeRoot(_ name: String) -> WorkspaceRootRecord {
         // Model-only roots: no scratch directories or Git repositories are created.
-        let path = "/nonexistent/item4-polling/" + name
-        return FolderViewModel(
-            folder: Folder(name: name, path: path, modificationDate: .distantPast),
-            rootPath: path,
-            isExpanded: true
-        )
+        WorkspaceRootRecord(name: name, fullPath: "/nonexistent/item4-polling/" + name)
     }
 }

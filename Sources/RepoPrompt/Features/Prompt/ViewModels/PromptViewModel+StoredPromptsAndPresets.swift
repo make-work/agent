@@ -1223,16 +1223,8 @@ extension PromptViewModel {
         return packaged.message
     }
 
-    func getSystemPrompt() -> String {
-        if fileManager.visibleRootFolders.isEmpty {
-            return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). The app works best if the user selects a folder. Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. You may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-        }
-
-        return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. If file changes are needed, describe them in prose or Markdown code blocks rather than machine-readable edit blocks. You may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-    }
-
     func getChatPrompt() -> String {
-        Self.chatPrompt(hasRoots: !fileManager.visibleRootFolders.isEmpty)
+        Self.chatPrompt(hasRoots: !workspaceFileContextStore.shownRoots.isEmpty)
     }
 
     static func chatPrompt(hasRoots: Bool) -> String {
@@ -1257,14 +1249,6 @@ extension PromptViewModel {
 
         <chatName=\"Brief description of chat topic\"/>
         """
-    }
-
-    func getSystemPrompt(for model: AIModel) -> String {
-        if fileManager.visibleRootFolders.isEmpty {
-            return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). The app works best if the user selects a folder. Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. You may include one chat-name tag on its own line near the top: <chatName=\\\"Unique name describing user request\\\"/>"
-        }
-
-        return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. If file changes are needed, describe them in prose or Markdown code blocks rather than machine-readable edit blocks. You may include one chat-name tag on its own line near the top: <chatName=\\\"Unique name describing user request\\\"/>"
     }
 
     // MARK: - Model and Settings Management

@@ -61,7 +61,7 @@ final class AgentWorkspaceRootsSidebarStore: ObservableObject {
     /// Lets `AgentModeView` follow a switch between workspaces that share a label.
     @Published private(set) var activeWorkspaceID: UUID?
 
-    private let rootProjections: @MainActor () -> [WorkspaceRootShellProjection]
+    private let roots: @MainActor () -> [WorkspaceRootRecord]
     private let rootChanges: AnyPublisher<Void, Never>
     private let gitContextLookup: @MainActor (String) -> GitWorktreeContextSummary?
     private let gitContextChanges: AnyPublisher<Void, Never>
@@ -77,14 +77,14 @@ final class AgentWorkspaceRootsSidebarStore: ObservableObject {
     }
 
     init(
-        rootProjections: @escaping @MainActor () -> [WorkspaceRootShellProjection],
+        roots: @escaping @MainActor () -> [WorkspaceRootRecord],
         rootChanges: AnyPublisher<Void, Never>,
         gitContextLookup: @escaping @MainActor (String) -> GitWorktreeContextSummary? = { _ in nil },
         gitContextChanges: AnyPublisher<Void, Never> = Empty<Void, Never>().eraseToAnyPublisher(),
         workspaceManager: WorkspaceManagerViewModel,
         windowID: Int
     ) {
-        self.rootProjections = rootProjections
+        self.roots = roots
         self.rootChanges = rootChanges
         self.gitContextLookup = gitContextLookup
         self.gitContextChanges = gitContextChanges
@@ -102,20 +102,20 @@ final class AgentWorkspaceRootsSidebarStore: ObservableObject {
     }
 
     static func rows(
-        from projections: [WorkspaceRootShellProjection],
+        from roots: [WorkspaceRootRecord],
         gitContextLookup: (String) -> GitWorktreeContextSummary? = { _ in nil }
     ) -> [AgentWorkspaceRootRow] {
-        let rootCount = projections.count
-        return projections.enumerated().map { index, projection in
+        let rootCount = roots.count
+        return roots.enumerated().map { index, root in
             AgentWorkspaceRootRow(
-                id: projection.id,
-                name: projection.name,
-                fullPath: projection.fullPath,
-                standardizedFullPath: projection.standardizedFullPath,
+                id: root.id,
+                name: root.name,
+                fullPath: root.fullPath,
+                standardizedFullPath: root.standardizedFullPath,
                 isPrimary: rootCount > 1 && index == 0,
                 canMoveUp: rootCount > 1 && index > 0,
                 canMoveDown: rootCount > 1 && index < rootCount - 1,
-                gitContext: gitContextLookup(projection.standardizedFullPath)
+                gitContext: gitContextLookup(root.standardizedFullPath)
             )
         }
     }
@@ -133,18 +133,18 @@ final class AgentWorkspaceRootsSidebarStore: ObservableObject {
     }
 
     func removeRoot(rowID: UUID) {
-        guard let projection = currentProjection(for: rowID) else { return }
+        guard let root = currentRoot(for: rowID) else { return }
         Task { [workspaceManager] in
-            await workspaceManager.removeActiveWorkspaceRoot(path: projection.fullPath)
+            await workspaceManager.removeActiveWorkspaceRoot(path: root.fullPath)
         }
     }
 
     func moveRoot(rowID: UUID, direction: WorkspaceRootMoveDirection) {
-        guard let projection = currentProjection(for: rowID) else { return }
-        let visibleRootOrder = rootProjections().map(\.fullPath)
+        guard let root = currentRoot(for: rowID) else { return }
+        let visibleRootOrder = roots().map(\.fullPath)
         Task { [workspaceManager] in
             await workspaceManager.moveActiveWorkspaceRoot(
-                path: projection.fullPath,
+                path: root.fullPath,
                 direction: direction,
                 visibleRootOrder: visibleRootOrder
             )
@@ -201,7 +201,7 @@ final class AgentWorkspaceRootsSidebarStore: ObservableObject {
 
     private func resnapshotRootRows() {
         let nextRootRows = Self.rows(
-            from: rootProjections(),
+            from: roots(),
             gitContextLookup: gitContextLookup
         )
 
@@ -225,8 +225,8 @@ final class AgentWorkspaceRootsSidebarStore: ObservableObject {
         }
     }
 
-    private func currentProjection(for rowID: UUID) -> WorkspaceRootShellProjection? {
-        rootProjections().first { $0.id == rowID }
+    private func currentRoot(for rowID: UUID) -> WorkspaceRootRecord? {
+        roots().first { $0.id == rowID }
     }
 
     private static func workspaceLabel(for workspace: WorkspaceModel?) -> String {

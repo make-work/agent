@@ -231,13 +231,6 @@ extension PromptViewModel {
         let isUserEdited: Bool
     }
 
-    struct RootTokenBaselineKey: Equatable {
-        let id: UUID
-        let fullPath: String
-        let name: String
-        let isSystemRoot: Bool
-    }
-
     struct ChatContextTokenBaselineCacheKey: Equatable {
         let workspaceID: UUID?
         let selectedChatPresetID: UUID?
@@ -257,7 +250,7 @@ extension PromptViewModel {
         let hasManualChatPromptSelection: Bool
         let storedPrompts: [StoredPromptTokenBaselineKey]
         let hierarchyGenerationSignature: UInt64
-        let rootOrder: [RootTokenBaselineKey]
+        let rootOrder: [WorkspaceRootRecord]
         let selectionVersion: UInt64
         let slicesVersion: UInt64
         let fileSystemDeltaVersion: UInt64

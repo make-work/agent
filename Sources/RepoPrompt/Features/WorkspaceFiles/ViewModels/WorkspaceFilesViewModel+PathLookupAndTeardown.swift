@@ -466,7 +466,7 @@ extension WorkspaceFilesViewModel {
         if rootKeyHasOtherLifetime(rootKey, expectedRootID: expected.id) {
             // A replacement now owns the path-keyed slice and hierarchy state.
             if shell != nil {
-                publishRootShellProjectionsChanged()
+                publishRootFoldersChanged()
             }
         } else {
             finishRootReferenceTeardown(standardizedRootPath: standardizedRootPath, removedShell: shell != nil)
@@ -528,7 +528,7 @@ extension WorkspaceFilesViewModel {
     @MainActor
     private func finishRootReferenceTeardown(standardizedRootPath: String, removedShell: Bool) {
         if removedShell {
-            publishRootShellProjectionsChanged()
+            publishRootFoldersChanged()
         }
         if currentSlicesByRoot.removeValue(forKey: standardizedRootPath) != nil {
             requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
@@ -1170,6 +1170,6 @@ extension WorkspaceFilesViewModel {
         if hadRoots {
             allFoldersUnloadedPublisher.send(())
         }
-        publishRootShellProjectionsChanged()
+        publishRootFoldersChanged()
     }
 }

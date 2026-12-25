@@ -1278,11 +1278,10 @@ class PromptViewModel: ObservableObject {
             .store(in: &cancellables)
 
         // Update git view model when root folders change
-        fileManager.$rootFolders
+        fileManager.shownRootsPublisher
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] rootFolders in
-                let visibleRoots = rootFolders.filter { !$0.isSystemRoot }
-                self?.gitViewModel.updateRootFolders(visibleRoots)
+            .sink { [weak self] roots in
+                self?.gitViewModel.updateRootFolders(roots)
             }
             .store(in: &cancellables)
 
