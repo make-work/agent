@@ -77,10 +77,11 @@ extension AgentModeViewModel {
     }
 
     /// Keeps this workspace's unsent text and shows what was saved.
-    func openUnsentText(for owner: SessionIndexOwner) {
-        guard sessionIndexStore.isOwnerCurrent(owner) else { return }
+    @discardableResult
+    func openUnsentText(for owner: SessionIndexOwner) -> Task<Void, Never>? {
+        guard sessionIndexStore.isOwnerCurrent(owner) else { return nil }
         _ = persistenceRuntime
-        draftRuntime.openUnsentText(
+        let opened = draftRuntime.openUnsentText(
             in: owner.workspaceID,
             workflow: { [workflowStore] id in workflowStore.allWorkflows.first { $0.id == id } },
             locate: { @MainActor [weak scope = runtimeSessionStore] in
@@ -89,6 +90,13 @@ extension AgentModeViewModel {
                 return WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
             }
         )
+        return Task { [weak self] in
+            await opened?.value
+            // The tab on screen was selected before its text was read. One that was never sent has no session yet.
+            guard let self, sessionIndexStore.isOwnerCurrent(owner), let tabID = currentTabID,
+                  explicitActiveSessionID(for: tabID) == nil, draftRuntime.hasUnshownText(for: tabID) else { return }
+            onTabChanged(tabID)
+        }
     }
 
     func publishDraftRestoration(_ event: AgentComposerDraftRestorationEvent) {

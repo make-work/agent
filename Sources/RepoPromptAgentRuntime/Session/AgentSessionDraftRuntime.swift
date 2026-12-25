@@ -102,6 +102,17 @@ package final class AgentSessionDraftRuntime {
         }
     }
 
+    /// Whether a tab without a session needs one to show its saved text.
+    package func hasUnshownText(for tabID: UUID) -> Bool {
+        guard let workspaceID, let scope, scope.sessions[tabID] == nil else { return false }
+        var isUnshown = false
+        _ = unsentTextStore.claim(tabID, in: workspaceID, for: nil) { entry in
+            if entry.owner !== self, entry.owner?.shows(tabID) != true { isUnshown = true }
+            return false
+        }
+        return isUnshown
+    }
+
     /// Only a finished save lets the chat's own file replace this composer's entry. Until then a force-quit
     /// would lose what was typed next to a returned message.
     package func chatSaved(_ chat: AgentSession, for session: AgentTabSession) {

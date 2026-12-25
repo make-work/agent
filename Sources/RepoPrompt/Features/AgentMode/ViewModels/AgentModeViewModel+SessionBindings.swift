@@ -87,7 +87,7 @@ extension AgentModeViewModel {
             return
         }
 
-        guard let session = session(for: tabID, createIfNeeded: false) else {
+        guard let session = session(for: tabID, createIfNeeded: draftRuntime.hasUnshownText(for: tabID)) else {
             if workspaceSwitchInFlight,
                !allowDuringWorkspaceSwitch,
                workspaceManager?.composeTab(with: tabID) == nil
