@@ -1,0 +1,48 @@
+name: Build 17 signed launch
+
+# Temporary. Opens a build 73 profile with the signed app from a release run, before that run publishes it.
+# Set SIGNED_RUN, SIGNED_ATTEMPT and APP_COMMIT to the release run. Build 73's own release run is the rehearsal.
+on:
+  push:
+    branches: [ci/build17-launch]
+    paths: [.github/workflows/build17-signed.yml]
+
+concurrency:
+  group: build17-signed
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  SIGNED_RUN: '51674745960'
+  SIGNED_ATTEMPT: '1'
+  APP_COMMIT: 5dd87d7c2de415c7dd9c74699a8ad3e5856fc868
+
+jobs:
+  launch:
+    name: Open a build 73 profile with the signed app
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ci/build17-launch
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: MakeWork-UNVERIFIED-${{ env.SIGNED_RUN }}-${{ env.SIGNED_ATTEMPT }}
+          run-id: ${{ env.SIGNED_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/signed
+      - name: Start build 73, the signed app, and build 73 again
+        run: bash Scripts/build17_launch.sh "$RUNNER_TEMP/signed" "$RUNNER_TEMP/results"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: signed-results-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+          retention-days: 1

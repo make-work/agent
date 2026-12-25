@@ -4,6 +4,9 @@ Each app starts in a separate home folder, runs for 90 seconds, answers its comm
 to quit. The windows, workspaces, chats, queued messages, prompt text and settings must stay as build 73 left them.
 Two windows start minimised. The app under test opens one of them: first when macOS brings the windows back, and in
 a fourth launch when macOS doesn't and the app does it from its own list.
+
+Given a release run's files instead of our own unsigned package, it checks and starts the signed app unchanged, in the
+machine's own home folder and /Applications, with its login keychain. Build 73 then comes from its disk image.
 """
 import json
 import os
@@ -13,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -21,6 +25,13 @@ if os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONM
 
 OLD_URL = 'https://github.com/make-work/agent/releases/download/v1.10.0-b73-5dd87d7c/MakeWork-signed.zip'
 OLD_SHA256 = '0fc1d562b44d8e6ef8020173f33c6b3d5b258674c16649b8d9060bf64cacad49'
+OLD_IMAGE_URL = OLD_URL.replace('MakeWork-signed.zip', 'MakeWork-Agent-arm64.dmg')
+OLD_IMAGE_SHA256 = 'da8923227bf77b07ba5694aa90f557ca59ed1039fc1b85fa676a2291f9ce12ec'
+FEED = 'https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml'
+# Where an update would be downloaded from. The feed itself stays reachable, as it is for a user.
+DOWNLOAD_HOSTS = ('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com')
+SIGNATURE = ('anchor apple generic and identifier "dev.minibrain.agent" and certificate leaf[subject.OU] = "USTGZADT6L" '
+             'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
 BUNDLE = 'dev.minibrain.agent'
 EXECUTABLE = 'MinibrainAgent'
 SECONDS = 90
@@ -33,14 +44,17 @@ minimised = {3, 5}
 MAY_CHANGE = {'savedAt', 'agentModel', 'pendingComposerQueueRecovery'}
 SETTINGS = {'ui.show_tooltips': False, 'ui.appearance_mode': 'Dark'}
 
-NEW_ZIP, RESULTS = Path(sys.argv[1]), Path(sys.argv[2])
+NEW, RESULTS = Path(sys.argv[1]), Path(sys.argv[2])
+SIGNED = NEW.is_dir()
 WORK = Path(os.environ['RUNNER_TEMP']) / f'launch-{uuid.uuid4().hex[:8]}'
-HOME, TEMPORARY = WORK / 'home', WORK / 'tmp'
+HOME, TEMPORARY = (Path.home(), Path(tempfile.gettempdir())) if SIGNED else (WORK / 'home', WORK / 'tmp')
 # An update replaces the app where it is, so each version runs from the same place.
-INSTALLED = WORK / 'Applications/Minibrain Agent.app'
+INSTALLED = (Path('/') if SIGNED else WORK) / 'Applications/Minibrain Agent.app'
 STATE = HOME / 'Library/Application Support/Minibrain Agent'
-ENVIRONMENT = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', HOME=str(HOME), CFFIXED_USER_HOME=str(HOME), TMPDIR=f'{TEMPORARY}/',
+ENVIRONMENT = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', HOME=str(HOME), TMPDIR=f'{TEMPORARY}/',
                    USER=os.environ['USER'], LOGNAME=os.environ['USER'], LANG='C', LC_ALL='C')
+if not SIGNED:
+    ENVIRONMENT['CFFIXED_USER_HOME'] = str(HOME)
 REPORTS = [Path.home() / 'Library/Logs/DiagnosticReports', HOME / 'Library/Logs/DiagnosticReports', Path('/Library/Logs/DiagnosticReports')]
 failures = []
 
@@ -69,6 +83,9 @@ case "count":
         return window[kCGWindowOwnerPID as String] as? Int == Int(arguments[2]) && window[kCGWindowLayer as String] as? Int == 0
             && size["Width"] ?? 0 > 500 && size["Height"] ?? 0 > 400
     }.count)
+case "owners":
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    print(Set(windows.compactMap { $0[kCGWindowOwnerName as String] as? String }).sorted().joined(separator: ", "))
 default:
     let request = VNRecognizeTextRequest()
     request.usesLanguageCorrection = false
@@ -98,11 +115,77 @@ def new_id():
 
 # MARK: Apps
 
+def signed_app(app):
+    """Refuses an app that Make Work did not sign or Apple did not notarize."""
+    run('codesign', '--verify', '--deep', '--strict', app)
+    run('codesign', '--verify', '--strict', '-R=' + SIGNATURE, app)
+    run('xcrun', 'stapler', 'validate', app)
+    run('spctl', '-a', '-t', 'exec', '-vv', app)
+    info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+    print(f"note  {app.parent.name}: version {info['CFBundleShortVersionString']} build {info['CFBundleVersion']}", flush=True)
+    return app
+
+
+def prepare_signed_old():
+    """Installs build 73 as its users do, from the published disk image."""
+    image, volume, app = WORK / 'old.dmg', WORK / 'volume', WORK / 'old/Minibrain Agent.app'
+    run('curl', '-fsSL', '--retry', '3', '-o', image, OLD_IMAGE_URL)
+    if sha256(image) != OLD_IMAGE_SHA256:
+        sys.exit('Build 73 does not have the published checksum')
+    run('hdiutil', 'attach', '-quiet', '-nobrowse', '-readonly', '-mountpoint', volume, image)
+    try:
+        run('ditto', volume / app.name, app)
+    finally:
+        run('hdiutil', 'detach', '-quiet', volume)
+    return signed_app(app)
+
+
+def prepare_signed_new():
+    """Takes the archive that updates install, and changes nothing in it."""
+    run('shasum', '-a', '256', '-c', 'SHA256SUMS', cwd=NEW)
+    receipt = json.loads((NEW / 'receipt.json').read_text())
+    if receipt['commit'] != os.environ['APP_COMMIT']:
+        sys.exit(f"The release run built {receipt['commit']}, not {os.environ['APP_COMMIT']}")
+    if receipt['archive'] != sha256(NEW / 'MakeWork-signed.zip'):
+        sys.exit("The archive is not the one in the release run's receipt")
+    print(f"note  the release run built commit {receipt['commit']}; archive {receipt['archive']}")
+    run('ditto', '-x', '-k', NEW / 'MakeWork-signed.zip', WORK / 'new')
+    app = signed_app(WORK / 'new/Minibrain Agent.app')
+    run(sys.executable, '-B', Path(__file__).with_name('write_app_artifact_manifest.py'), 'verify', '--app', app,
+        '--manifest', NEW / 'RepoPrompt-artifact-manifest.json', '--expected-architectures', 'arm64')
+    return app
+
+
+def check_updates(moment):
+    """An update cannot be offered while the feed has nothing newer than build 73."""
+    feed = subprocess.check_output(['curl', '-fsSL', '--retry', '3', FEED], text=True)
+    builds = [int(build) for build in re.findall(r'<sparkle:version>(\d+)</sparkle:version>', feed)]
+    check(builds and max(builds) <= 73, f'{moment}: the update feed offers nothing newer than build 73 (offers {builds})')
+
+
+def block_downloads():
+    """The app only downloads an update when someone clicks. This machine could not fetch one even then."""
+    lines = ''.join(f'127.0.0.1 {host}\n::1 {host}\n' for host in DOWNLOAD_HOSTS)
+    run('sudo', '-n', 'tee', '-a', '/etc/hosts', input=lines, text=True, stdout=subprocess.DEVNULL)
+    run('sudo', '-n', 'dscacheutil', '-flushcache')
+    reached = subprocess.run(['curl', '-fsSLI', '--max-time', '10', OLD_URL], capture_output=True, check=False).returncode == 0
+    check(not reached, 'before: this machine cannot download an update')
+
+
+def keychain_items():
+    """Names of the app's saved secrets. Reads no secret, so macOS asks nothing."""
+    listing = subprocess.run(['security', 'dump-keychain'], text=True, capture_output=True, check=False).stdout
+    return sorted({name for name in re.findall(r'"svce"<blob>="([^"]*)"', listing) if re.search('minibrain|repoprompt', name, re.I)})
+
+
+def sha256(path):
+    return subprocess.check_output(['shasum', '-a', '256', str(path)], text=True).split()[0]
+
+
 def prepare_old():
     archive = WORK / 'old.zip'
     run('curl', '-fsSL', '--retry', '3', '-o', archive, OLD_URL)
-    digest = subprocess.check_output(['shasum', '-a', '256', str(archive)], text=True).split()[0]
-    if digest != OLD_SHA256:
+    if sha256(archive) != OLD_SHA256:
         sys.exit('Build 73 does not have the published checksum')
     run('ditto', '-x', '-k', archive, WORK / 'old')
     return next((WORK / 'old').glob('*.app'))
@@ -110,7 +193,7 @@ def prepare_old():
 
 def prepare_new():
     """Gives the unsigned package the name and number a signed release would have."""
-    run('ditto', '-x', '-k', NEW_ZIP, WORK / 'new')
+    run('ditto', '-x', '-k', NEW, WORK / 'new')
     app = WORK / 'new/Minibrain Agent.app'
     next((WORK / 'new').glob('*.app')).rename(app)
     path = app / 'Contents/Info.plist'
@@ -418,7 +501,7 @@ def shown_windows(reply):
 
 def visit(label, app, chats, changes_settings=False, macos_restores=True, opens=None, tab_chat=None):
     run('defaults', 'write', BUNDLE, 'NSQuitAlwaysKeepsWindows', '-bool', str(macos_restores).lower(), env=ENVIRONMENT)
-    remembered = [path for home in (HOME, Path.home()) if (path := home / f'Library/Saved Application State/{BUNDLE}.savedState').exists()]
+    remembered = [path for home in {HOME, Path.home()} if (path := home / f'Library/Saved Application State/{BUNDLE}.savedState').exists()]
     if not macos_restores:
         for path in remembered:
             shutil.rmtree(path)
@@ -444,6 +527,9 @@ def visit(label, app, chats, changes_settings=False, macos_restores=True, opens=
             launch.ask('workspaces', 'call manage_workspaces ' + json.dumps(dict(action='list')))
             launch.picture('screen')
             launch.check_on_screen()
+            owners = launch.tool('owners')
+            check('SecurityAgent' not in owners and 'CoreServicesUIAgent' not in owners,
+                  f'{label}: macOS asks for no password or permission to open it (on screen: {owners})')
             if opens is not None:
                 launch.open_window(opens, chats, tab_chat)
                 launch.check_on_screen()
@@ -458,6 +544,8 @@ def visit(label, app, chats, changes_settings=False, macos_restores=True, opens=
             launch.process.wait()
         launch.finish()
         INSTALLED.rename(app)
+    if SIGNED:
+        print(f'note  {label}: keychain items {keychain_items()}')
     lines = launch.startup_lines()
     first = {}
     for line in lines:
@@ -479,15 +567,28 @@ def visit(label, app, chats, changes_settings=False, macos_restores=True, opens=
 
 def main():
     RESULTS.mkdir(parents=True, exist_ok=True)
-    for folder in (HOME / 'Library/Keychains', HOME / 'Library/Preferences', TEMPORARY):
-        folder.mkdir(parents=True, mode=0o700)
-    WORK.chmod(0o700)
+    if SIGNED:
+        for path in (STATE, INSTALLED):
+            if path.exists():
+                sys.exit(f'{path} already exists')
+        WORK.mkdir(mode=0o700)
+    else:
+        for folder in (HOME / 'Library/Keychains', HOME / 'Library/Preferences', TEMPORARY):
+            folder.mkdir(parents=True, mode=0o700)
+        WORK.chmod(0o700)
     source = WORK / 'app-tool.swift'
     source.write_text(TOOL)
     run('swiftc', '-o', WORK / 'app-tool', source)
-    old, new = prepare_old(), prepare_new()
+    if SIGNED:
+        old, new = prepare_signed_old(), prepare_signed_new()
+        check_updates('before')
+        block_downloads()
+        subprocess.run(['security', 'default-keychain'], check=False)
+    else:
+        old, new = prepare_old(), prepare_new()
     chats, prompts, places = write_profile()
-    make_keychain()
+    if not SIGNED:
+        make_keychain()
     tab_chat = {number: next((workspace, chat) for chat, workspace in places if chats[chat]['name'] == f'Chat {number}x0 end')
                 for number in minimised}
     first = visit('1-build-73', old, chats, changes_settings=True)
@@ -501,6 +602,8 @@ def main():
         state = visit(label, app, chats, tab_chat=tab_chat, **options)
         check_saved(label, state, chats)
         compare(label, first, state)
+    if SIGNED:
+        check_updates('after')
     print(f'\n{len(failures)} failed')
     for text in failures:
         print(f'  {text}')
