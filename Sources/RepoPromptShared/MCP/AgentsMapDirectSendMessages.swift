@@ -87,19 +87,35 @@ public enum AgentsMapDirectSend {
         }
     }
 
-    public enum Request: Codable, Hashable, Sendable {
+    public enum Request: Hashable, Sendable {
         case resolve(Lookup)
         case submit(id: UUID, target: Target, text: String)
         case receipt(id: UUID, appEpoch: UUID)
 
+        package var isReceipt: Bool {
+            if case .receipt = self { return true }
+            return false
+        }
+    }
+
+    public enum Document: Codable, Hashable, Sendable {
+        case request(Request, bearerToken: String?)
+        case revoke(bearerToken: String)
+
         private enum Operation: String, Codable {
-            case resolve, submit, receipt
+            case resolve, submit, receipt, revoke
         }
 
         private enum Key: String, CodingKey, CaseIterable {
             case version, op, target, text
             case requestID = "request_id"
             case appEpoch = "app_epoch"
+            case bearerToken = "bearer_token"
+        }
+
+        package var refusalAcceptanceUnknown: Bool {
+            if case .request(.receipt, _) = self { return true }
+            return false
         }
 
         public static func decodeDocument(_ data: Data) throws -> Self {
@@ -114,11 +130,17 @@ public enum AgentsMapDirectSend {
             guard try box.decode(Int.self, forKey: .version) == 1 else {
                 throw ValidationError.unsupportedVersion
             }
-            let keys = Set(box.allKeys)
+            let bearerToken: String? = if box.contains(.bearerToken) {
+                try box.decode(String.self, forKey: .bearerToken)
+            } else {
+                nil
+            }
+            let allKeys = Set(box.allKeys)
+            let keys = allKeys.subtracting([.bearerToken])
             switch try box.decode(Operation.self, forKey: .op) {
             case .resolve:
                 guard keys == [.version, .op, .target] else { throw ValidationError.invalidRequest }
-                self = try .resolve(box.decode(Lookup.self, forKey: .target))
+                self = try .request(.resolve(box.decode(Lookup.self, forKey: .target)), bearerToken: bearerToken)
             case .submit:
                 guard keys == [.version, .op, .requestID, .target, .text] else {
                     throw ValidationError.invalidRequest
@@ -129,19 +151,30 @@ public enum AgentsMapDirectSend {
                 else {
                     throw ValidationError.invalidRequest
                 }
-                self = try .submit(
-                    id: box.decode(UUID.self, forKey: .requestID),
-                    target: box.decode(Target.self, forKey: .target),
-                    text: text
+                self = try .request(
+                    .submit(
+                        id: box.decode(UUID.self, forKey: .requestID),
+                        target: box.decode(Target.self, forKey: .target),
+                        text: text
+                    ),
+                    bearerToken: bearerToken
                 )
             case .receipt:
                 guard keys == [.version, .op, .requestID, .appEpoch] else {
                     throw ValidationError.invalidRequest
                 }
-                self = try .receipt(
-                    id: box.decode(UUID.self, forKey: .requestID),
-                    appEpoch: box.decode(UUID.self, forKey: .appEpoch)
+                self = try .request(
+                    .receipt(
+                        id: box.decode(UUID.self, forKey: .requestID),
+                        appEpoch: box.decode(UUID.self, forKey: .appEpoch)
+                    ),
+                    bearerToken: bearerToken
                 )
+            case .revoke:
+                guard allKeys == [.version, .op, .bearerToken], let bearerToken else {
+                    throw ValidationError.invalidRequest
+                }
+                self = .revoke(bearerToken: bearerToken)
             }
         }
 
@@ -149,18 +182,27 @@ public enum AgentsMapDirectSend {
             var box = encoder.container(keyedBy: Key.self)
             try box.encode(1, forKey: .version)
             switch self {
-            case let .resolve(target):
-                try box.encode(Operation.resolve, forKey: .op)
-                try box.encode(target, forKey: .target)
-            case let .submit(id, target, text):
-                try box.encode(Operation.submit, forKey: .op)
-                try box.encode(id, forKey: .requestID)
-                try box.encode(target, forKey: .target)
-                try box.encode(text, forKey: .text)
-            case let .receipt(id, epoch):
-                try box.encode(Operation.receipt, forKey: .op)
-                try box.encode(id, forKey: .requestID)
-                try box.encode(epoch, forKey: .appEpoch)
+            case let .request(request, bearerToken):
+                switch request {
+                case let .resolve(target):
+                    try box.encode(Operation.resolve, forKey: .op)
+                    try box.encode(target, forKey: .target)
+                case let .submit(id, target, text):
+                    try box.encode(Operation.submit, forKey: .op)
+                    try box.encode(id, forKey: .requestID)
+                    try box.encode(target, forKey: .target)
+                    try box.encode(text, forKey: .text)
+                case let .receipt(id, epoch):
+                    try box.encode(Operation.receipt, forKey: .op)
+                    try box.encode(id, forKey: .requestID)
+                    try box.encode(epoch, forKey: .appEpoch)
+                }
+                if let bearerToken {
+                    try box.encode(bearerToken, forKey: .bearerToken)
+                }
+            case let .revoke(bearerToken):
+                try box.encode(Operation.revoke, forKey: .op)
+                try box.encode(bearerToken, forKey: .bearerToken)
             }
         }
     }
@@ -303,7 +345,7 @@ extension Decoder {
 
 public extension AgentsMapDirectSend {
     enum Status: String, Codable, Hashable, Sendable {
-        case ready, sent, queued, busy, error
+        case ready, revoked, sent, queued, busy, error
         case needsApproval = "needs_approval"
         case closedOrMissing = "closed_or_missing"
     }
@@ -323,6 +365,7 @@ public extension AgentsMapDirectSend {
             case notSendable = "not_sendable"
             case ledgerFull = "ledger_full"
             case unauthorized
+            case invalidBearerToken = "invalid_bearer_token"
             case invalidRequest = "invalid_request"
             case unsupportedVersion = "unsupported_version"
             case appUnavailable = "app_unavailable"
@@ -379,7 +422,7 @@ public extension AgentsMapDirectSend {
             let target = try box.decode(Target?.self, forKey: .target)
             let reason = try box.decode(Reason?.self, forKey: .reason)
             if box.contains(.requestID) {
-                guard Set(box.allKeys) == Set(Key.allCases), status != .ready else {
+                guard Set(box.allKeys) == Set(Key.allCases), status != .ready, status != .revoked else {
                     throw ValidationError.invalidRequest
                 }
                 self = try .receipt(

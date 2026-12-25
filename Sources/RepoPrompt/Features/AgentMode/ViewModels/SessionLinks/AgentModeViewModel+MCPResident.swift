@@ -233,12 +233,15 @@ extension AgentModeViewModel {
         AgentMCPResidentTaskEnvelope.displayText(text, origin: origin, attribution: attribution)
     }
 
-    nonisolated static func externalClientMessageFrame(_ text: String, context: String?) -> String {
+    nonisolated static func externalClientMessageFrame(_ text: String, context: String?, connected: Bool = false) -> String {
         let body = AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(text))
         let contextFrame = if let context, !context.isEmpty {
             "<context>\n\(AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(context)))\n</context>\n"
         } else { "" }
-        return "<client_message source=\"local_client\" verified=\"false\">\n\(contextFrame)<message>\n\(body)\n</message>\n</client_message>"
+        let openingTag = connected
+            ? "<client_message source=\"agents_map\">"
+            : "<client_message source=\"local_client\" verified=\"false\">"
+        return "\(openingTag)\n\(contextFrame)<message>\n\(body)\n</message>\n</client_message>"
     }
 
     func agentsMapResidentWriter(_ target: MCPResidentTarget) -> AgentSessionRuntimeStore.Command? {

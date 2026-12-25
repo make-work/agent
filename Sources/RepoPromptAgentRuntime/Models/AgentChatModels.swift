@@ -661,7 +661,7 @@ public enum AgentUserInputOrigin: String, Codable, Sendable, Equatable {
 /// App-owned provenance for noncomposer local client input. Labels are display data, not caller identity.
 public struct AgentExternalInputMetadata: Codable, Sendable, Equatable, Hashable {
     public enum Origin: String, Codable, Sendable {
-        case externalClient, agentsMap, mcpResident, unknownExternal
+        case externalClient, agentsMap, connectedAgentsMap, mcpResident, unknownExternal
     }
 
     public let origin: Origin

@@ -144,6 +144,7 @@ final class AgentSessionLinkAttributionPersistenceTests: XCTestCase {
             (.init(origin: .externalClient, clientLabel: "Unverified label", context: "password=fixture ~/note"), .localClient, "password=[redacted] ~/note"),
             (.init(origin: .externalClient), .localClient, nil),
             (.init(origin: .agentsMap, clientLabel: "Agents Map"), .localClient, nil),
+            (.init(origin: .connectedAgentsMap, clientLabel: "Agents Map"), .localClient, nil),
             (.init(origin: .mcpResident, clientLabel: "MCP client"), .mcpClient, nil),
             (.init(origin: .unknownExternal), .externalClient, nil)
         ]

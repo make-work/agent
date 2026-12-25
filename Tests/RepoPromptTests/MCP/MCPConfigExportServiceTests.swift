@@ -1780,7 +1780,7 @@ final class MinibrainImportTransactionTests: XCTestCase {
         let state = fixture.ce.applicationSupportRoot
         let secret = Data("credential".utf8)
         for path in [
-            "MCP/discovery.json", "LaunchConfigs/a.json", "delegationScopes.json", "device-id", "Settings/securePermissions.json",
+            "MCP/discovery.json", "LaunchConfigs/a.json", "delegationScopes.json", "device-id", "agentsMapConnection.json", "Settings/securePermissions.json",
             "Workspaces/Workspace-Work-\(workspace.uuidString)/_git_data/x", "Workspaces/Workspace-Work-\(workspace.uuidString)/AgentSessions/AgentSessionIndex.json"
         ] {
             try fixture.write(secret, state.appendingPathComponent(path))
@@ -1811,7 +1811,7 @@ final class MinibrainImportTransactionTests: XCTestCase {
             XCTAssertEqual(attributes[.posixPermissions] as? Int, attributes[.type] as? FileAttributeType == .typeDirectory ? 0o700 : 0o600, path)
         }
         XCTAssertEqual(new.appendingPathComponent("SavedPrompts").path, fixture.minibrain.savedPromptsRoot.path)
-        for left in ["MCP", "LaunchConfigs", "delegationScopes.json", "device-id", "Settings/securePermissions.json", work + "_git_data"] {
+        for left in ["MCP", "LaunchConfigs", "delegationScopes.json", "device-id", "agentsMapConnection.json", "Settings/securePermissions.json", work + "_git_data"] {
             XCTAssertTrue(report.omissions.contains(.init(item: left, reason: .notTransferred)), left)
         }
         let windows = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: new.appendingPathComponent("windowSessions.json"))).windows

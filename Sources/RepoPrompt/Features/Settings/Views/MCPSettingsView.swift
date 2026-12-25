@@ -119,6 +119,8 @@ struct MCPSettingsView: View {
                 Divider()
                 cliSection
                 Divider()
+                AgentsMapConnectionSection()
+                Divider()
                 jsonConfigSection
             }
             .padding(20)

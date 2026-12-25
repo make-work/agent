@@ -97,7 +97,11 @@ struct AgentSessionResidentInput {
         writer: AgentSessionRuntimeStore.Command, externalInputMetadata: AgentExternalInputMetadata,
         context: Context, targetIsCurrent: @escaping @MainActor () -> Bool
     ) async -> AgentsMapDirectSend.Response {
-        let frame = AgentModeViewModel.externalClientMessageFrame(text, context: externalInputMetadata.context)
+        let frame = AgentModeViewModel.externalClientMessageFrame(
+            text,
+            context: externalInputMetadata.context,
+            connected: externalInputMetadata.origin == .connectedAgentsMap
+        )
         guard let receipt = AgentSessionRuntimeStore.WriterReceipt(writer) else {
             return AgentsMapDirectSendService.refusal(
                 .submit(id: requestID, target: incarnation, text: text), status: .closedOrMissing, code: .targetChanged

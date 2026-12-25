@@ -229,7 +229,9 @@ struct AgentMessageBubble: View {
 
     private func externalClientBadge(_ metadata: AgentExternalInputMetadata) -> some View {
         let label = metadata.clientLabel.map { "From \($0)" } ?? "Local client"
-        let tooltip = "Delivered by an external local client (caller unverified)."
+        let tooltip = metadata.origin == .connectedAgentsMap
+            ? "Delivered by Agents Map using its saved connection."
+            : "Delivered by an external local client (caller unverified)."
         return HStack(spacing: 4) {
             Image(systemName: "arrow.up.right.square")
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 10))

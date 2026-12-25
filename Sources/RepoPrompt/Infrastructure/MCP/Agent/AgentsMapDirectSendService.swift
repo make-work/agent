@@ -29,6 +29,7 @@ final class AgentsMapDirectSendService {
 
     let epoch: UUID
     private let now: () -> ContinuousClock.Instant
+    private let connection: AgentsMapConnection
     private let resolve: @MainActor (Wire.Lookup, UUID) async -> Wire.Response
     private let submit: @MainActor (UUID, Wire.Target, String, AgentExternalInputMetadata) async -> Wire.Response
     /// There is exactly one admitted namespace: the local app/user integration principal.
@@ -36,13 +37,40 @@ final class AgentsMapDirectSendService {
 
     init(
         epoch: UUID = UUID(), now: @escaping () -> ContinuousClock.Instant = { .now },
+        connection: AgentsMapConnection,
         resolve: @escaping @MainActor (Wire.Lookup, UUID) async -> Wire.Response,
         submit: @escaping @MainActor (UUID, Wire.Target, String, AgentExternalInputMetadata) async -> Wire.Response
     ) {
         self.epoch = epoch
         self.now = now
+        self.connection = connection
         self.resolve = resolve
         self.submit = submit
+    }
+
+    func handle(_ document: Wire.Document) async -> Wire.Response {
+        switch document {
+        case let .request(request, nil):
+            return await handle(request)
+        case let .request(request, token?):
+            guard await connection.accepts(token) else {
+                return Self.refusal(request, status: .error, code: .invalidBearerToken, unknown: request.isReceipt)
+            }
+            return await handle(
+                request,
+                channel: .agentsMap,
+                metadata: .init(origin: .connectedAgentsMap, clientLabel: "Agents Map")
+            )
+        case let .revoke(token):
+            do {
+                if try await connection.revoke(token) {
+                    return .resolve(status: .revoked, target: nil, reason: nil)
+                }
+                return .resolve(status: .error, target: nil, reason: .init(.invalidBearerToken))
+            } catch {
+                return .resolve(status: .error, target: nil, reason: .init(.persistenceFailed))
+            }
+        }
     }
 
     func handle(_ request: Wire.Request) async -> Wire.Response {
@@ -139,6 +167,7 @@ final class AgentsMapDirectSendService {
             target.persistentBindingGeneration.uuidString,
             target.bindingTransitionGeneration,
             text,
+            metadata.origin.rawValue,
             metadata.clientLabel,
             metadata.context
         ] as [String?] {
@@ -164,6 +193,17 @@ final class AgentsMapDirectSendService {
         switch entry.settlement {
         case .inFlight: Self.refusal(request, status: .error, code: .inProgress, unknown: true)
         case let .terminal(reply, _): reply
+        }
+    }
+
+    nonisolated static func refusal(
+        _ document: Wire.Document, status: Wire.Status, code: Wire.Reason.Code, unknown: Bool = false
+    ) -> Wire.Response {
+        switch document {
+        case let .request(request, _):
+            refusal(request, status: status, code: code, unknown: unknown)
+        case .revoke:
+            .resolve(status: status, target: nil, reason: .init(code, acceptanceUnknown: unknown))
         }
     }
 

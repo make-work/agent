@@ -46,7 +46,7 @@ package enum AgentSessionLinkTranscriptExternalSource: String, Equatable {
 
     package init(origin: AgentExternalInputMetadata.Origin) {
         switch origin {
-        case .externalClient, .agentsMap: self = .localClient
+        case .externalClient, .agentsMap, .connectedAgentsMap: self = .localClient
         case .mcpResident: self = .mcpClient
         case .unknownExternal: self = .externalClient
         }
