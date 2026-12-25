@@ -319,6 +319,29 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         }
     }
 
+    /// The chat can finish loading after the file was read, but before the task that asked for it goes on.
+    func testTextReadJustBeforeTheChatLoadsReturnsOnce() async throws {
+        let tabID = UUID()
+        try write([tabID: "Unsent"])
+        let window = Window(AgentUnsentTextStore())
+        let session = window.addSession(tabID, isBound: true, isLoaded: false)
+        window.drafts.unsentTextStore.open(workspaceID) { @MainActor [weak self] in self?.location }
+        await window.drafts.unsentTextStore.synchronize(workspaceID)
+
+        let load = open(window)
+        window.drafts.restore(tabID: tabID, text: "Queued", message: "", strategy: .prependAlways)
+        session.composerState.recoveredQueue = [.init(text: "Queued", tags: [], workflow: nil)]
+        window.finishLoading(session)
+        XCTAssertEqual(session.draftText, "Queued\nUnsent")
+        await load?.value
+        XCTAssertEqual(session.draftText, "Queued\nUnsent")
+        XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["Queued\nUnsent"])
+
+        window.drafts.chatSaved(payload(of: session), for: session)
+        await window.save()
+        XCTAssertEqual(try saved(), [:])
+    }
+
     func testTextTypedWhileTheChatLoadsJoinsTheSavedText() async throws {
         let tabID = UUID()
         try write([tabID: "Saved"])
