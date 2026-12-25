@@ -34,6 +34,7 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
             "closure (optional @MainActor @Sendable preflight proof)",
         "Sources/RepoPrompt/Features/Prompt/ViewModels/PromptViewModel.swift#stashedTabCleanupProof":
             "closure (optional @MainActor @Sendable stash-ownership proof)",
+        "Sources/RepoPrompt/Infrastructure/AI/ModelCatalog/Providers/ClaudeDiscoveredModelStore.swift#current": "final class",
         "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentManageMCPToolService.swift#beforeArchiveHeaderReadForTesting":
             "closure (optional @MainActor @Sendable function; DEBUG-only archive read hook)",
         "Sources/RepoPrompt/Infrastructure/MCP/MCPToolWorkCountDiagnostics.swift#currentGitCapture": "final class",
