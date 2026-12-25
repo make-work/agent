@@ -215,23 +215,12 @@ extension APISettingsViewModel {
         }
 
         turnOn(.openRouter, connecting: .openRouter)
-        do {
-            try await keyManager.saveAPIKey(trimmedKey, for: .openRouter)
-            await fetchOpenRouterModels()
-
-            if fetchedOpenRouterModels.isEmpty {
-                isOpenRouterKeyValid = false
-                try? await keyManager.deleteAPIKey(for: .openRouter)
-                return false
-            } else {
-                isOpenRouterKeyValid = true
-                return true
-            }
-        } catch {
-            isOpenRouterKeyValid = false
-            try? await keyManager.deleteAPIKey(for: .openRouter)
-            throw error
-        }
+        await fetchOpenRouterModels()
+        isOpenRouterKeyValid = false
+        guard !fetchedOpenRouterModels.isEmpty else { return false }
+        try await keyManager.saveAPIKey(trimmedKey, for: .openRouter)
+        isOpenRouterKeyValid = true
+        return true
     }
 
     /// Method to update OpenRouter configuration

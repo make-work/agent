@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 package protocol SecurePlainStringStoring {
     var persistsValuesAcrossLaunches: Bool { get }
@@ -26,8 +27,22 @@ package extension SecurePlainStringStoring {
     }
 }
 
+package extension Notification.Name {
+    /// A stored key was saved or deleted. The object is its `SecureStorageAccount`, never the key.
+    static let storedKeyDidChange = Notification.Name("storedKeyDidChange")
+}
+
 /// Secure key storage service backed by canonical Keychain/plain UTF-8 values.
 package final class SecureKeysService: Sendable {
+    /// How often a stored key was saved and deleted since the app started. A running process keeps the
+    /// key it was launched with, so it compares this to see whether that key may still be used.
+    package struct Changes: Equatable, Sendable {
+        package fileprivate(set) var saves = 0
+        package fileprivate(set) var deletions = 0
+    }
+
+    private static let changeCounts = OSAllocatedUnfairLock(initialState: [SecureStorageAccount: Changes]())
+
     private let secureStorage: SecureKeyValueStorageBackend
 
     package init(
@@ -38,12 +53,25 @@ package final class SecureKeysService: Sendable {
 
     // MARK: - API Key Storage
 
+    package static func changes(in account: SecureStorageAccount) -> Changes {
+        changeCounts.withLock { $0[account] ?? Changes() }
+    }
+
+    private static func recordChange(in account: SecureStorageAccount, isDeletion: Bool) {
+        changeCounts.withLock {
+            $0[account, default: Changes()].saves += isDeletion ? 0 : 1
+            $0[account, default: Changes()].deletions += isDeletion ? 1 : 0
+        }
+        NotificationCenter.default.post(name: .storedKeyDidChange, object: account)
+    }
+
     package func saveAPIKey(
         _ key: String,
         for account: SecureStorageAccount,
         accessMode: KeychainAccessMode = .interactive
     ) throws {
         try secureStorage.save(key, for: account.identifier, accessMode: accessMode)
+        Self.recordChange(in: account, isDeletion: key.isEmpty)
     }
 
     package func getAPIKey(
@@ -62,6 +90,7 @@ package final class SecureKeysService: Sendable {
         accessMode: KeychainAccessMode = .interactive
     ) throws {
         try secureStorage.delete(for: account.identifier, accessMode: accessMode)
+        Self.recordChange(in: account, isDeletion: true)
     }
 
     // MARK: - Plain String Storage

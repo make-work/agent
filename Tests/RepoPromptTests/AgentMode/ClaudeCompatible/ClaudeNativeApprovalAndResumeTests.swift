@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -400,12 +401,56 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         }
     }
 
-    private func applicationController() -> ClaudeNativeProcessSessionController {
+    private struct DeletableKeyResolver: ClaudeCodeLaunchEnvironmentResolving {
+        let deletions = OSAllocatedUnfairLock(initialState: 0)
+
+        func keyDeletions(for _: ClaudeCodeRuntimeVariant) -> Int {
+            deletions.withLock { $0 }
+        }
+
+        func resolve(variant _: ClaudeCodeRuntimeVariant, requestedModel: String?) async throws -> ClaudeCompatiblePluginLaunchEnvironment {
+            ClaudeCompatiblePluginLaunchEnvironment(effectiveModel: requestedModel, environmentOverrides: [:], backendID: nil)
+        }
+    }
+
+    func testProcessTakesNoInputAfterItsKeyIsDeleted() async throws {
+        let resolver = DeletableKeyResolver()
+        let controller = applicationController(resolver: resolver)
+        let writes = WrittenLines()
+        await controller.test_installConfigurationTransport(initialized: true, write: { writes.append($0) })
+        guard case let .applied(proof) = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        else { return XCTFail("The key is still there") }
+
+        resolver.deletions.withLock { $0 += 1 }
+        do {
+            _ = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+            XCTFail("The next turn must be refused")
+        } catch let failure as NativeAgentRuntimeConfigurationFailure {
+            // Not `liveModelSwitchRequiresRestart`: a new process could pair the new key with the old address.
+            guard case AIProviderError.invalidConfiguration = failure.underlyingError else {
+                return XCTFail("\(failure.underlyingError)")
+            }
+        }
+        // A steer that was already prepared, and a compaction or command.
+        do {
+            _ = try await controller.sendUserMessage("steer", configuration: proof)
+            XCTFail("The steer must be refused")
+        } catch NativeAgentRuntimeControllerError.configurationNotCurrent {}
+        do {
+            _ = try await controller.sendUserMessage("/compact")
+            XCTFail("The compaction must be refused")
+        } catch NativeAgentRuntimeControllerError.configurationNotCurrent {}
+        XCTAssertEqual(writes.count, 0)
+    }
+
+    private func applicationController(
+        resolver: any ClaudeCodeLaunchEnvironmentResolving = PassthroughResolver()
+    ) -> ClaudeNativeProcessSessionController {
         ClaudeNativeProcessSessionController(
             host: ClaudeNativeSessionAppHost(),
             runID: UUID(), tabID: UUID(), windowID: 1, workspacePath: nil,
             config: .discovery(commandName: "/usr/bin/false", runtimeVariant: .standard),
-            environmentResolver: PassthroughResolver()
+            environmentResolver: resolver
         )
     }
 

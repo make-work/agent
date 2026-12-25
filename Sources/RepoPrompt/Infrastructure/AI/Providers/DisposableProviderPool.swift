@@ -13,14 +13,8 @@ import RepoPromptHTTPProviders
 import RepoPromptSettingsCore
 
 actor DisposableProviderPool {
+    /// Read for every provider. A copy kept here would outlive a changed or deleted key.
     private let keyManager: KeyManager
-
-    /// Caches for fallback if KeyManager returns invalid/empty values.
-    /// Key-based providers (OpenAI, Anthropic, etc.) will store their key here.
-    private var cachedKeys: [AIProviderType: String] = [:]
-
-    /// Azure providers store their entire configuration so we can re-use them if fetching fails.
-    private var cachedAzureConfigs: [AIProviderType: AzureOpenAIConfiguration] = [:]
 
     init(keyManager: KeyManager) {
         self.keyManager = keyManager
@@ -98,47 +92,21 @@ actor DisposableProviderPool {
             )
         }
 
-        // Otherwise, try to retrieve from KeyManager
-        let freshKeyOrNil = try? await keyManager.getAPIKey(for: providerType)
-
-        if let freshJSON = freshKeyOrNil,
-           !freshJSON.isEmpty,
-           let data = freshJSON.data(using: .utf8)
-        {
+        // Endpoint and key are one stored value. Without it the factory makes a blank provider.
+        var config: AzureOpenAIConfiguration?
+        if let json = try? await keyManager.getAPIKey(for: providerType), !json.isEmpty {
             do {
-                let config = try JSONDecoder().decode(AzureOpenAIConfiguration.self, from: data)
-                cachedAzureConfigs[providerType] = config
-
-                return try await AIProviderFactory.createProvider(
-                    for: providerType,
-                    key: "",
-                    ollamaURL: ollamaURL,
-                    azureConfiguration: config
-                )
+                config = try JSONDecoder().decode(AzureOpenAIConfiguration.self, from: Data(json.utf8))
             } catch {
                 AzureOpenAIProvider.debug("Failed to decode Azure configuration: \(error)")
             }
         }
-
-        if let cachedConfig = cachedAzureConfigs[providerType] {
-            // Fall back to previously cached config if available
-            return try await AIProviderFactory.createProvider(
-                for: providerType,
-                key: "",
-                ollamaURL: ollamaURL,
-                // Cached configuration must not resurrect a revoked cleartext approval
-                // when secure storage is temporarily unavailable.
-                azureConfiguration: cachedConfig.revokingHTTPConsent()
-            )
-        } else {
-            // If everything fails, create a blank provider
-            return try await AIProviderFactory.createProvider(
-                for: providerType,
-                key: "",
-                ollamaURL: ollamaURL,
-                azureConfiguration: nil
-            )
-        }
+        return try await AIProviderFactory.createProvider(
+            for: providerType,
+            key: "",
+            ollamaURL: ollamaURL,
+            azureConfiguration: config
+        )
     }
 
     private func createStandardProvider(
@@ -148,26 +116,11 @@ actor DisposableProviderPool {
     ) async throws -> AIProvider {
         let providerType = model.providerType
 
-        // Try fetching a fresh key
-        let freshKeyOrNil = try? await keyManager.getAPIKey(for: providerType)
-
-        // Decide the final key
-        let finalKey: String
-        if let freshKey = freshKeyOrNil, !freshKey.isEmpty {
-            finalKey = freshKey
-            // Update our cache with the new fresh key
-            cachedKeys[providerType] = freshKey
-        } else if let cachedKey = cachedKeys[providerType], !cachedKey.isEmpty {
-            finalKey = cachedKey
-        } else {
-            // If we fail to get anything from KeyManager AND we have no cached fallback,
-            // fallback to empty string or handle error as you wish
-            finalKey = ""
-        }
-
+        // Without a readable key the provider gets none, never an earlier one.
+        let key = await (try? keyManager.getAPIKey(for: providerType)) ?? ""
         return try await AIProviderFactory.createProvider(
             for: providerType,
-            key: finalKey,
+            key: key,
             ollamaURL: ollamaURL,
             azureConfiguration: azureConfiguration,
             model: model.rawValue

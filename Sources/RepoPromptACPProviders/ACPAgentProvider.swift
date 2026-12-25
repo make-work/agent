@@ -338,6 +338,9 @@ package protocol ACPAgentProvider: Sendable {
     func cleanupLaunchArtifacts(for configuration: ACPLaunchConfiguration) async
     func normalizeError(_ error: Error) -> Error
 
+    /// Whether the stored key is still the one this provider launches with.
+    var launchKeyIsCurrent: Bool { get }
+
     /// Recognizes a provider-owned response ID only. After ordinary request correlation fails,
     /// the controller requires only a string `id` and no `method` before consulting this hook.
     /// Keep this synchronous and side-effect-free.
@@ -365,6 +368,10 @@ package protocol ACPAgentProvider: Sendable {
 }
 
 package extension ACPAgentProvider {
+    var launchKeyIsCurrent: Bool {
+        true
+    }
+
     func recognizesUnmatchedResponseID(_: String) -> Bool {
         false
     }

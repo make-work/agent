@@ -742,6 +742,7 @@ package actor ACPAgentSessionController {
             return runRequest.autoApproveAllToolPermissions == request.autoApproveAllToolPermissions
         }
         if provider.providerID == .grokBuild {
+            guard provider.launchKeyIsCurrent else { return false }
             // Grok full access is a launch flag and "default" sends no model RPC, so a live
             // process can never move between permission profiles or back to the provider
             // default: those transitions must build a fresh controller.

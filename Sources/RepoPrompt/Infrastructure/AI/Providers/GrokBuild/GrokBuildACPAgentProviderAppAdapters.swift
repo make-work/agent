@@ -5,13 +5,15 @@ extension GrokBuildACPAgentProvider {
     init(
         config: GrokBuildAgentConfig,
         repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration = .repoPrompt,
-        launchResolver: GrokBuildACPLaunchResolver = GrokBuildACPLaunchResolver()
+        launchResolver: GrokBuildACPLaunchResolver = GrokBuildACPLaunchResolver(),
+        keyIsCurrent: @escaping @Sendable () -> Bool = { true }
     ) {
         self.init(
             config: config,
             repoPromptMCPConfiguration: repoPromptMCPConfiguration,
             launchResolver: launchResolver,
-            toolNames: ACPAppToolNameResolution.current
+            toolNames: ACPAppToolNameResolution.current,
+            keyIsCurrent: keyIsCurrent
         )
     }
 }

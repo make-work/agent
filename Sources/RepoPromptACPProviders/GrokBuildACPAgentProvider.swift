@@ -8,6 +8,7 @@ package struct GrokBuildACPAgentProvider: ACPAgentProvider {
     private let repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration
     private let launchResolver: GrokBuildACPLaunchResolver
     private let toolNames: ACPToolNameResolution
+    private let keyIsCurrent: @Sendable () -> Bool
     let directEffortWireState = GrokBuildDirectEffortWireState()
 
     #if DEBUG
@@ -20,7 +21,8 @@ package struct GrokBuildACPAgentProvider: ACPAgentProvider {
         config: GrokBuildAgentConfig,
         repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration,
         launchResolver: GrokBuildACPLaunchResolver,
-        toolNames: ACPToolNameResolution
+        toolNames: ACPToolNameResolution,
+        keyIsCurrent: @escaping @Sendable () -> Bool = { true }
     ) {
         self.config = config
         self.repoPromptMCPConfiguration = RepoPromptMCPServerConfiguration(
@@ -31,10 +33,15 @@ package struct GrokBuildACPAgentProvider: ACPAgentProvider {
         )
         self.launchResolver = launchResolver
         self.toolNames = toolNames
+        self.keyIsCurrent = keyIsCurrent
     }
 
     package var providerID: ACPProviderID {
         .grokBuild
+    }
+
+    package var launchKeyIsCurrent: Bool {
+        keyIsCurrent()
     }
 
     package func recognizesUnmatchedResponseID(_ id: String) -> Bool {

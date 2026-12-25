@@ -591,10 +591,77 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertEqual(try CustomProviderConfiguration.load().url, new.url)
     }
 
+    // MARK: - Changed keys
+
+    func testDeletedKeyIsNotUsedForTheNextRequest() async throws {
+        let settings = try makeSettings(values: [.openAIAPI: "fixture-value"])
+        let pool = DisposableProviderPool(keyManager: settings.model.keyManager)
+        /// `nil` if the provider no longer keeps its key under this name.
+        func key(of provider: AIProvider) -> String? {
+            Mirror(reflecting: provider).children.first { $0.label == "cachedApiKey" }?.value as? String
+        }
+
+        let before = try await pool.createProvider(for: .gpt6Luna)
+        XCTAssertEqual(key(of: before), "fixture-value")
+        try await settings.model.keyManager.deleteAPIKey(for: .openAI)
+        let after = try await pool.createProvider(for: .gpt6Luna)
+        XCTAssertEqual(key(of: after), "")
+    }
+
+    func testAKeyChangeEndsTheUseOfTheGrokProcessStartedBeforeIt() async throws {
+        turn(.grokBuild, on: true)
+        let keys = SecureKeysService(secureStorage: TestSecureStorageBackend())
+        func launchedProvider() async throws -> any ACPAgentProvider {
+            let provider = try await ACPAgentProviderFactory.makeProvider(for: .grokBuild, modelString: nil) { "fixture-value" }
+            return try XCTUnwrap(provider)
+        }
+
+        let first = try await launchedProvider()
+        XCTAssertTrue(first.launchKeyIsCurrent)
+        try account.saveAPIKey("changed-value", for: .grokAPI)
+        XCTAssertFalse(first.launchKeyIsCurrent)
+
+        let second = try await launchedProvider()
+        XCTAssertTrue(second.launchKeyIsCurrent)
+        try account.deleteAPIKey(for: .grokAPI)
+        XCTAssertFalse(second.launchKeyIsCurrent)
+    }
+
+    func testChangedKeyReachesTheOtherWindows() async throws {
+        preserveDefaults(["customBaseURLOpenAI"])
+        let saving = try makeSettings(on: [.openRouter])
+        let keys = saving.model.keyManager
+        let other = try makeSettings(on: [.openRouter], keyManager: keys)
+
+        await expect(other.model.$openRouterApiKey, toBecome: "fixture-value") {
+            Task { try await keys.saveAPIKey("fixture-value", for: .openRouter) }
+        }
+        XCTAssertTrue(other.model.isOpenRouterKeyValid)
+        await expect(other.model.$openRouterApiKey, toBecome: "") {
+            Task { try await saving.model.deleteKey(for: .openRouter) }
+        }
+        XCTAssertFalse(other.model.isOpenRouterKeyValid)
+
+        // With a custom address only the deletion counts: the new key may belong to another address.
+        UserDefaults.standard.set("https://other.example", forKey: "customBaseURLOpenAI")
+        other.model.openAIApiKey = "old-value"
+        await expect(other.model.$openRouterApiKey, toBecome: "later-value") {
+            Task {
+                try await keys.saveAPIKey("new-value", for: .openAI)
+                try await keys.saveAPIKey("later-value", for: .openRouter)
+            }
+        }
+        XCTAssertEqual(other.model.openAIApiKey, "old-value")
+        await expect(other.model.$openAIApiKey, toBecome: "") {
+            Task { try await keys.deleteAPIKey(for: .openAI) }
+        }
+    }
+
     /// Every provider is switched off unless it is listed.
     private func makeSettings(
         on: Set<OptionalFeature> = [],
         values: [SecureStorageAccount: String] = [:],
+        keyManager: KeyManager? = nil,
         devinInstalled: @escaping @MainActor () -> Bool = { false }
     ) throws -> Settings {
         // Loading the Z.AI key updates GLM's flag. A saved custom endpoint would be contacted.
@@ -608,7 +675,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         let (store, cleanup) = try makeStore()
         store.setFeatures(everyProvider(false).merging(on.map { ($0, true) }) { $1 })
         let storage = TestSecureStorageBackend(values: values)
-        let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
+        let keys = keyManager ?? KeyManager(secureService: SecureKeysService(secureStorage: storage))
         let model = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keys),
             keyManager: keys,

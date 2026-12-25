@@ -407,6 +407,11 @@ extension APISettingsViewModel {
         // A switch flipped during the load was left for now.
         isLoadingStoredKeys = false
         applyProviderSwitches()
+        let changed = accountsChangedDuringLoad
+        accountsChangedDuringLoad = []
+        for account in changed {
+            reloadStoredKey(in: account)
+        }
     }
 
     /// Methods to save custom models explicitly
