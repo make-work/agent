@@ -33,6 +33,7 @@ extension MCPTabProviders {
         ) -> HeadlessAgentProvider)? = nil
     ) async throws {
         try await settings.awaitInitialCLIAvailability()
+        let resources = await AppSavedAgentSessionExecution.liveProviderResources()
         self.init(
             isAvailable: { settings.oracleModelIsAvailable($0) },
             runtime: OracleHeadlessRuntime(aiQueriesService: settings.aiQueriesService),
@@ -40,7 +41,7 @@ extension MCPTabProviders {
                 await settings.validateCachedContextBuilderProvidersIfNeeded()
                 return settings.isContextBuilderProviderValidationComplete ? settings.contextBuilderRestorationAvailabilityContext : nil
             },
-            agents: .init(resources: .live(), settings: settings),
+            agents: .init(resources: resources, settings: settings),
             makeDiscovery: makeDiscovery
         )
     }

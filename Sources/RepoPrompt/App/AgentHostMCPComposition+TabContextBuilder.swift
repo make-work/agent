@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -49,10 +50,9 @@ extension MCPBoundTab {
             worktreeBindingState: lookupSource.worktreeBindingState, explicitlyBound: false
         )
         // The helper can only ask the user something in a chat that is open.
-        var chat: AgentSessionRuntimeStore.Command?
-        if let id = lookupSource.activeAgentSessionID,
-           case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(workspaceID: workspace.id, sessionID: id),
-           writer.scope.installedInteractions != nil { chat = try? writer.admitCommand().get() }
+        let interactiveChat = await AgentRunHostAdmission.admittedInteractiveWriterIdentity(
+            workspaceID: workspace.id, sessionID: lookupSource.activeAgentSessionID
+        )
         let authority = try await ContextBuilderExecutionService.reportingModelErrors {
             try await ContextBuilderExecutionService.resolveAuthority(
                 identity: .init(workspaceID: workspace.id, tabID: tab.id), nestedTabContext: snapshot, workspaceContext: nil,
@@ -60,7 +60,7 @@ extension MCPBoundTab {
                 settingsManager: resources.settings,
                 validationComplete: agents != nil, availability: agents ?? AgentModelCatalog.AvailabilityContext.none,
                 reconciliationGuidance: resources.settings.effectiveAgentModelsProfile(workspaceID: workspace.id).oracleReconciliationGuidance,
-                targetIsActive: chat != nil, responseType: request.responseType?.rawValue, oraclePreset: request.oraclePreset, resolver: resolver
+                targetIsActive: interactiveChat != nil, responseType: request.responseType?.rawValue, oraclePreset: request.oraclePreset, resolver: resolver
             )
         }
         try await requireCurrent(captured.origin)
@@ -68,10 +68,13 @@ extension MCPBoundTab {
             throw MCPError.invalidRequest("Context Builder is already running for this tab")
         }
         let run = TabContextBuilderRun(
-            client: self, captured: captured, tab: tab, snapshot: snapshot, chat: chat, authority: authority, resources: resources
+            client: self, captured: captured, tab: tab, snapshot: snapshot, interactiveChat: interactiveChat, authority: authority, resources: resources
         )
         route.contextBuilderRuns[run.id] = run
-        defer { route.contextBuilderRuns.removeValue(forKey: run.id) }
+        defer {
+            run.markDiscoveryClosed()
+            route.contextBuilderRuns.removeValue(forKey: run.id)
+        }
         return try await MCPToolHeartbeat.runProgress(
             connectionID: connectionID, tool: MCPWindowToolName.contextBuilder, stage: "running",
             message: "Context Builder is running...", invocation: invocation
@@ -79,8 +82,18 @@ extension MCPBoundTab {
             try await run.perform(
                 request, destination: destination, contextSource: run.providerContextSource(), callBudget: invocation.budget,
                 makeProvider: { receipt, replacement in
-                    guard let start = providers.makeDiscovery else { return run.makeProvider(receipt, replacement: replacement) }
-                    return start(authority, receipt, replacement)
+                    guard let start = providers.makeDiscovery else {
+                        return run.makeProvider(receipt) { [weak run] in
+                            let next = try await replacement()
+                            run?.resetDiscoveryConnectionForReplacement()
+                            return next
+                        }
+                    }
+                    return start(authority, receipt) { [weak run] in
+                        let next = try await replacement()
+                        run?.resetDiscoveryConnectionForReplacement()
+                        return next
+                    }
                 },
                 commitCarrier: run.commitCarrier, validateCommit: { try await run.validateCommit(exact: $0) }
             ) { execution, mode, prompt in
@@ -94,24 +107,31 @@ extension MCPBoundTab {
 /// at the end.
 @MainActor
 final class TabContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistration {
-    let client: MCPBoundTab
+    nonisolated let client: MCPBoundTab
     private let captured: MCPBoundTab.Capture
     private let snapshot: MCPTabContextSnapshot
-    private let chat: AgentSessionRuntimeStore.Command?
+    private let interactiveChat: AgentSessionRuntimeStore.WriterIdentity?
     private let resources: MCPTabClientResources
+    private nonisolated let expectedContext: DomainContextIdentity
+    private nonisolated let sourceLease: AgentHostWorkspaceResources.Lease
+    private nonisolated let admissionMirror = W25DiscoveryAdmissionMirror()
+    private nonisolated let registeredRunIDLock: OSAllocatedUnfairLock<UUID>
     /// The tab's selection once the result was saved. It differs from the run's if the user changed it meanwhile.
     private var savedSelection: StoredSelection?
 
     init(
         client: MCPBoundTab, captured: MCPBoundTab.Capture, tab: ComposeTabState, snapshot: MCPTabContextSnapshot,
-        chat: AgentSessionRuntimeStore.Command?, authority: ContextBuilderResolvedRunAuthority, resources: MCPTabClientResources
+        interactiveChat: AgentSessionRuntimeStore.WriterIdentity?, authority: ContextBuilderResolvedRunAuthority, resources: MCPTabClientResources
     ) {
         self.client = client
         self.captured = captured
         self.snapshot = snapshot
-        self.chat = chat
+        self.interactiveChat = interactiveChat
         self.resources = resources
         let source = captured.origin
+        expectedContext = DomainContextIdentity(workspaceID: client.workspaceID, contextID: tab.id)
+        sourceLease = source.lease
+        registeredRunIDLock = OSAllocatedUnfairLock(initialState: UUID())
         super.init(
             copyContext: captured.settings, route: client.route, tab: tab, files: source.files, lookup: source.lookup,
             parentConnectionID: client.connectionID,
@@ -119,12 +139,55 @@ final class TabContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistratio
             requireCurrent: { try await client.requireCurrent(source) },
             reviewGitContext: captured.reviewGitContext, authority: authority
         )
+        registeredRunIDLock.withLock { $0 = id }
     }
 
     // MARK: The helper
 
+    func markDiscoveryClosed() {
+        admissionMirror.markClosed()
+    }
+
+    func resetDiscoveryConnectionForReplacement() {
+        admissionMirror.resetConnectionForReplacement()
+    }
+
+    override func didCommit(connectionID: UUID, receipt: MCPRunRoutingCleanupReceipt) {
+        super.didCommit(connectionID: connectionID, receipt: receipt)
+        admissionMirror.sync(
+            admittedConnectionID: admittedConnectionID,
+            detachedConnectionID: detachedConnectionID,
+            closedDiscovery: closedDiscovery
+        )
+    }
+
+    override func detach(
+        connectionID: UUID,
+        close: MCPConnectionCloseContext,
+        delivery: MCPResponseDeliverySnapshot?
+    ) -> Bool {
+        let detached = super.detach(connectionID: connectionID, close: close, delivery: delivery)
+        admissionMirror.sync(
+            admittedConnectionID: admittedConnectionID,
+            detachedConnectionID: detachedConnectionID,
+            closedDiscovery: closedDiscovery
+        )
+        return detached
+    }
+
+    private nonisolated func isAdmitted(_ connection: MCPHostRouteResources.FileReadConnection) -> Bool {
+        let runID = registeredRunIDLock.withLock { $0 }
+        return !Task.isCancelled
+            && client.route.contextBuilderRuns[runID] === self
+            && admissionMirror.admits(connection.connectionID)
+            && client.route.runRouteBindings.connectionIDByRunID[runID] == connection.connectionID
+            && sourceLease.rootsAreCurrent
+            && client.holdsTab
+            && connection.context == expectedContext
+    }
+
     func accepts(_ connection: MCPHostRouteResources.FileReadConnection) -> Bool {
-        admits(connection.connectionID) && connection.context == .init(workspaceID: client.workspaceID, contextID: tab.id)
+        isAdmitted(connection)
     }
 
     func blocksSettlement(of _: ObjectIdentifier) -> Bool {
@@ -148,8 +211,8 @@ final class TabContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistratio
         try await executeDiscoveryTool(name: name, args: args, invocation: invocation) {
             if name == MCPWindowToolName.askUser {
                 let timeout = authority.configuration.runBehavior.questionTimeoutSeconds
-                return try await route.askUser(args, invocation: invocation, defaultTimeout: timeout, comesFromItsRun: false) { [chat] in
-                    chat?.isCurrent == true ? chat : nil
+                return try await route.askUser(args, invocation: invocation, defaultTimeout: timeout, comesFromItsRun: false) { [interactiveChat] in
+                    await AgentRunHostAdmission.currentInteractiveCommand(for: interactiveChat)
                 }
             }
             let connection = try route.fileReadConnection(metadata: invocation.metadata)
@@ -170,7 +233,7 @@ final class TabContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistratio
 
     func stage(_ change: MCPTabFiles.SelectionChange, from helper: MCPBoundTab) async throws -> StoredSelection {
         try await requireCurrent()
-        guard helper.holdsTab, let helperConnection = helper.connection, accepts(helperConnection) else {
+        guard helper.holdsTab, let helperConnection = helper.connection, isAdmitted(helperConnection) else {
             throw MCPFileToolAuthorityFailure.superseded
         }
         tab.selection = change(tab.selection)
@@ -180,6 +243,7 @@ final class TabContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistratio
     // MARK: The result
 
     func commitCarrier() async throws {
+        admissionMirror.markClosed()
         try await requireCurrent()
         let chosen = tab.selection
         tab = try await client.content(resources).save(

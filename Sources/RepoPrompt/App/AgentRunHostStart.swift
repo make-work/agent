@@ -26,7 +26,7 @@ extension AgentRunHostAdmission {
                 }
             #endif
             let workspace = try await writableWorkspace()
-            let requestedTab = try MCPServerViewModel.resolveExplicitTabIDForAgentMode(
+            let requestedTab = try Self.resolveExplicitTabID(
                 rawTabID: AgentMCPToolHelpers.normalizedString(args["_tabID"]),
                 availableTabIDs: Set(workspace.composeTabs.map(\.id))
             )
@@ -136,6 +136,21 @@ extension AgentRunHostAdmission {
         }
     }
 
+    private static func resolveExplicitTabID(
+        rawTabID: String?,
+        availableTabIDs: Set<UUID>
+    ) throws -> UUID? {
+        let trimmed = rawTabID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return nil }
+        guard let tabID = UUID(uuidString: trimmed) else {
+            throw MCPError.invalidParams("Invalid _tabID '\(trimmed)'. Expected a UUID.")
+        }
+        guard availableTabIDs.contains(tabID) else {
+            throw MCPError.invalidParams("Tab not found for _tabID '\(tabID.uuidString)'.")
+        }
+        return tabID
+    }
+
     /// A parentless target can accept its first bound start. An existing child belongs to its spawn parent.
     static func allowsBoundStart(callerSessionID: UUID, parentSessionID: UUID?) -> Bool {
         parentSessionID.map { $0 == callerSessionID } ?? true
@@ -193,7 +208,7 @@ extension AgentRunHostAdmission {
 
         let stopFence = AgentRunStartStopFence(session: session)
         var expectedParent = session.parentSessionID
-        let wasResident = AgentModeViewModel.isMCPResidentAppOwned(session)
+        let wasResident = AgentSessionMCPRuntime.isMCPResidentAppOwned(session)
         func requireOwner() throws {
             try target.requireCurrent()
             guard sourceIsCurrent, stopFence.permitsStart(of: session),

@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptSettingsCore
 
 extension AgentRunHostAdmission {
     /// One read's exact target. Epochs can advance within the captured registration, but a
@@ -178,7 +179,7 @@ extension AgentRunHostAdmission {
         var residents: [UUID: AgentRunMCPSnapshot] = [:]
         var overseers: [UUID: Value] = [:]
         if poll {
-            for target in targets where AgentModeViewModel.isMCPResidentAppOwned(target.command.writer.session) {
+            for target in targets where AgentSessionMCPRuntime.isMCPResidentAppOwned(target.command.writer.session) {
                 let (snapshot, overseer) = try await residentPoll(target)
                 residents[target.sessionID] = snapshot
                 overseers[target.sessionID] = overseer
@@ -187,7 +188,8 @@ extension AgentRunHostAdmission {
         let read = readAccess(for: targets, operation: operation, residentSnapshots: residents)
         let tools = makeHostToolService(waitTargets: targets)
         let timeout = try poll ? 0 : AgentRunMCPToolService.resolvedWaitTimeoutSeconds(
-            args["timeout"], capturedDefaultWaitSeconds: AgentRunMCPToolService.capturedDefaultWaitTimeoutSeconds()
+            args["timeout"],
+            capturedDefaultWaitSeconds: TimeInterval(GlobalSettingsStore.sharedSessionSettings().subagentDefaultWaitSeconds)
         )
         let value: Value = if poll, usesArray {
             await tools.executeResolvedPollMany(sessionIDs: sessionIDs, read: read, overseers: overseers)
@@ -202,7 +204,7 @@ extension AgentRunHostAdmission {
                 sessionIDs: sessionIDs, read: read, metadata: invocation.metadata, timeoutSeconds: timeout
             )
         }
-        guard agent != nil else { return AgentInspectionPresence.project(value) }
+        guard agent != nil else { return await W25AppHostMainActorBridge.projectAgentInspectionPresence(value) }
         for target in expired {
             let current = try await captureExpiredRead(sessionID: target.entry.id, operation: operation)
             guard current.tab.id == target.tab.id, current.stashedTabID == target.stashedTabID,
@@ -224,7 +226,7 @@ extension AgentRunHostAdmission {
                 try authorizeExpiredRead(target, operation: operation)
             }
         }
-        return AgentInspectionPresence.project(value)
+        return await W25AppHostMainActorBridge.projectAgentInspectionPresence(value)
     }
 
     func executeControlCancellation(_ args: [String: Value]) async throws -> Value {
@@ -407,7 +409,7 @@ extension AgentRunHostAdmission {
             on: initial.command.writer.scope.executableHost?.effectiveWorkflowRouteToolSupport ?? .none,
             sessionPolicy: session.workflowSessionPolicy
         )
-        let resident = AgentModeViewModel.isMCPResidentAppOwned(session)
+        let resident = AgentSessionMCPRuntime.isMCPResidentAppOwned(session)
         if resident {
             let shouldWait = AgentMCPToolHelpers.parseBool(args["wait"]) ?? (args["timeout_seconds"] != nil)
             guard !shouldWait else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentWaitError) }
@@ -480,7 +482,7 @@ extension AgentRunHostAdmission {
         let scope = original.command.writer.scope
         let session = original.command.writer.session
         guard !session.runState.isActive, session.mcpControlContext == nil,
-              !AgentModeViewModel.isMCPResidentAppOwned(session),
+              !AgentSessionMCPRuntime.isMCPResidentAppOwned(session),
               let targetHost = scope.executableHost, let interactions = scope.installedInteractions
         else { throw MCPError.invalidParams("The requested agent run is active but is not controlled by this MCP handle.") }
         let context = try await original.runtime.activateControlContext(
@@ -517,17 +519,17 @@ extension AgentRunHostAdmission {
         else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError) }
         let hasLinks = await executor.agentSessionLinkHasActiveOutboundLink(endpoint)
         try await requireReadTargets([target], operation: .runPoll)
-        guard AgentModeViewModel.isMCPResidentAppOwned(session), executor.agentSessionLinkObserverEndpoint(tabID: session.tabID) == endpoint
+        guard AgentSessionMCPRuntime.isMCPResidentAppOwned(session), executor.agentSessionLinkObserverEndpoint(tabID: session.tabID) == endpoint
         else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError) }
         let counts = try executor.mcpResidentLaneStateCounts(
             for: endpoint, hasOutboundLinks: hasLinks, props: target.command.writer.scope.presentation.monitorProps(for: endpoint)
         )
-        return (residentStatusSnapshot(target), AgentModeViewModel.mcpResidentOverseerValue(session: session, endpoint: endpoint, counts: counts))
+        return (residentStatusSnapshot(target), AgentMCPCanonicalSessionResolver.residentOverseerValue(session: session, endpoint: endpoint, counts: counts))
     }
 
     private func residentStatusSnapshot(_ target: ReadTarget) -> AgentRunMCPSnapshot {
         let writer = target.command.writer
-        return AgentModeViewModel.mcpResidentStatusSnapshot(
+        return AgentMCPCanonicalSessionResolver.residentStatusSnapshot(
             writer.session,
             observation: writer.scope.observation,
             sessionID: target.sessionID,
