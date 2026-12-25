@@ -1254,7 +1254,8 @@ final class AgentModeRunService {
         // Direct sends wait for the visible queue to finish. Prepend them first so older
         // queued drafts end up above them in the restored composer text.
         let direct = session.takeDirectFollowUps().filter {
-            $0.crossSessionAttribution == nil && $0.externalInputMetadata?.origin == .agentsMap
+            $0.crossSessionAttribution == nil
+                && ($0.externalInputMetadata?.origin == .agentsMap || $0.externalInputMetadata?.origin == .connectedAgentsMap)
         }
         guard !direct.isEmpty else { return }
         let drafts = direct.map {

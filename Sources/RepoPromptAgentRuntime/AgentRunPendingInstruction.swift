@@ -107,7 +107,9 @@ extension CodexTurnRuntimeState.FallbackQueueEntry: AgentSteeringInput {}
 
 package extension AgentChatItem {
     var agentsMapDraft: AgentQueuedDraft? {
-        guard crossSessionAttribution == nil, externalInputMetadata?.origin == .agentsMap else { return nil }
+        guard crossSessionAttribution == nil,
+              externalInputMetadata?.origin == .agentsMap || externalInputMetadata?.origin == .connectedAgentsMap
+        else { return nil }
         var draft = AgentQueuedDraft(text: text, attachments: attachments, tags: taggedFileAttachments, workflow: nil, queuedID: id)
         draft.pendingAgentsMapMessage = true
         return draft

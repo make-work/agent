@@ -13,8 +13,10 @@ final class AgentHostSessionCreation {
         case directSend
 
         var usesDedicatedHost: Bool {
-            if case .oversightLane = self { return false }
-            return true
+            switch self {
+            case .child, .topLevel: true
+            case .oversightLane, .directSend: false
+            }
         }
 
         @MainActor
