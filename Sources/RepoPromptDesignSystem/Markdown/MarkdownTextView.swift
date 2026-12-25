@@ -638,6 +638,12 @@ package struct MarkdownTextView: View, Equatable {
     @State private var lastPublishedSignature: MarkdownRenderSignature?
     @State private var lastPublishedAt: Date?
     @State private var latestRequestID: Int = 0
+    /// Each version of a streaming text is shown once, so it stays out of the cache for finished texts.
+    @State private var streamed = StreamedText()
+
+    private final class StreamedText {
+        var latest: (signature: MarkdownRenderSignature, text: NSAttributedString)?
+    }
 
     package init(
         text: String,
@@ -763,12 +769,20 @@ package struct MarkdownTextView: View, Equatable {
         if lastPublishedSignature == signature, let compiled = attributedText {
             return compiled
         }
+        if let latest = streamed.latest, latest.signature == signature {
+            return latest.text
+        }
         if let cached = MarkdownCompiledAttributionCache.shared.lookup(signature) {
             return cached
         }
         if windowIsPresentationVisible, signature.text.utf8.count <= Self.inlineCompileMaxUTF8Bytes {
             let compiled = Self.compileAttributedStringOffMainActor(for: signature).value
-            MarkdownCompiledAttributionCache.shared.store(compiled, for: signature)
+            if renderCadence == .streamingCoalesced {
+                streamed.latest = (signature, compiled)
+            } else {
+                streamed.latest = nil
+                MarkdownCompiledAttributionCache.shared.store(compiled, for: signature)
+            }
             return compiled
         }
         if let compiled = attributedText, let lastPublishedSignature,
@@ -804,15 +818,18 @@ package struct MarkdownTextView: View, Equatable {
             return
         }
 
+        // `displayAttributedString` already compiled a small text. Changing `@State` here would
+        // cause a second layout pass.
+        guard context.signature.text.utf8.count > Self.inlineCompileMaxUTF8Bytes else {
+            if compileTask != nil { cancelPendingCompile() }
+            return
+        }
+
         if let cached = MarkdownCompiledAttributionCache.shared.lookup(context.signature) {
             if compileTask != nil {
                 cancelPendingCompile()
             }
-            // Small/cached chunks were already delivered synchronously by `displayAttributedString`;
-            // avoid mutating `@State` here so SwiftUI does not schedule a redundant second layout pass.
-            if context.signature.text.utf8.count > Self.inlineCompileMaxUTF8Bytes,
-               lastPublishedSignature != context.signature
-            {
+            if lastPublishedSignature != context.signature {
                 latestRequestedSignature = context.signature
                 attributedText = cached
                 lastPublishedSignature = context.signature
