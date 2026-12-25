@@ -705,7 +705,6 @@ class WorkspaceManagerViewModel: ObservableObject {
             let targetWorkspaceName: String
             let direction: String
             let operationID: UUID
-            let acceptedUptimeNanoseconds: UInt64?
             let switchStartMS: Double
             let expectedPrimaryRootCount: Int
 
@@ -724,7 +723,6 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         var currentWorkspaceOpenTrace: WorkspaceOpenTrace?
         var lastWorkspaceOpenTrace: WorkspaceOpenTrace?
-        var codemapFullLoadCorrelation: CodemapFullLoadCorrelation?
     #endif
 
     var workspaceDidSwitchListeners: [WorkspaceDidSwitchListener] = []

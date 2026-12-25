@@ -317,7 +317,6 @@ final class ContextBuilderOracleGroupStateTests: XCTestCase {
                         includeMetaPrompts: false,
                         includeFileTree: true,
                         fileTreeMode: .auto,
-                        codeMapUsage: .auto,
                         gitInclusion: .none,
                         storedPromptIds: []
                     ),
@@ -447,7 +446,6 @@ final class ContextBuilderOracleGroupStateTests: XCTestCase {
                         includeMetaPrompts: false,
                         includeFileTree: true,
                         fileTreeMode: .auto,
-                        codeMapUsage: .auto,
                         gitInclusion: .none,
                         storedPromptIds: preset.storedPromptIds
                     ),

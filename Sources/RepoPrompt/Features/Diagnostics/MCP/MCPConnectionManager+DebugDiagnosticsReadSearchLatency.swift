@@ -1134,7 +1134,6 @@ import RepoPromptShared
                 "content_invalidation_count": sample.contentInvalidationCount,
                 "distinct_content_key_count": sample.distinctContentKeyCount,
                 "decoded_cache_invalidation_request_count": sample.decodedCacheInvalidationRequestCount,
-                "codemap_invalidation_request_count": sample.codemapInvalidationRequestCount,
                 "applied_index_event_yield_count": sample.appliedIndexEventYieldCount
             ]
         }

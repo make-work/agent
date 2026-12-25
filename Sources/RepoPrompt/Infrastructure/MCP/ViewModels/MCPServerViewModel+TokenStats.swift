@@ -7,65 +7,11 @@ extension MCPServerViewModel {
     nonisolated static func makeTokenStats(
         filesTokens: Int,
         filesContentTokens: Int? = nil,
-        codemapsTokens: Int? = nil,
         breakdown: TokenComponentBreakdown
     ) -> ToolResultDTOs.TokenStats {
-        ToolResultDTOs.TokenStats.from(breakdown: breakdown, files: filesTokens, content: filesContentTokens, codemaps: codemapsTokens)
+        ToolResultDTOs.TokenStats.from(breakdown: breakdown, files: filesTokens, content: filesContentTokens, codemaps: nil)
     }
 
-    /// Computes workspace token stats (total breakdown including prompt, file tree, meta, git, etc.)
-    /// This is the shared helper used by both `workspace_context` and `manage_selection`
-    /// to ensure consistent token reporting.
-    ///
-    /// For virtual contexts (bound tabs), we compute totals from components since
-    /// TokenCalcService reflects the active tab, not necessarily the bound tab.
-    ///
-    /// - Parameters:
-    ///   - filesTokens: Token count from the current selection (tab-scoped, combined full+slices+codemaps)
-    ///   - filesContentTokens: Token count from full files and slices only (excludes codemaps)
-    ///   - codemapsTokens: Token count from codemaps only
-    ///   - promptTokensOverride: Override for prompt tokens (for virtual contexts)
-    ///   - fileTreeTokensOverride: Override for file tree tokens when freshly computed
-    ///   - metaTokensOverride: Override for stored prompts tokens (for virtual contexts)
-    ///   - gitTokensOverride: Override for git tokens (for virtual contexts)
-    ///   - otherTokensOverride: Override for other tokens (XML formatting + MCP metadata)
-    /// - Returns: Complete workspace token breakdown
-    @MainActor
-    func computeWorkspaceTokenStats(
-        filesTokens: Int,
-        filesContentTokens: Int? = nil,
-        codemapsTokens: Int? = nil,
-        promptTokensOverride: Int? = nil,
-        fileTreeTokensOverride: Int? = nil,
-        metaTokensOverride: Int? = nil,
-        gitTokensOverride: Int? = nil,
-        otherTokensOverride: Int? = nil
-    ) -> ToolResultDTOs.TokenStats {
-        // Get baseline from TokenCalcService (reflects active tab)
-        let breakdown = promptVM.tokenCountingViewModel.latestTokenBreakdown()
-
-        // Use overrides if provided (for virtual contexts), otherwise use breakdown
-        let promptTokens = promptTokensOverride ?? breakdown.prompt
-        let treeTokens = fileTreeTokensOverride ?? breakdown.fileTree
-        let metaTokens = metaTokensOverride ?? breakdown.meta
-        let gitTokens = gitTokensOverride ?? breakdown.git
-        // Note: Don't default to breakdown.other as it includes codemaps which are already in filesTokens
-        let otherTokens = otherTokensOverride ?? 0
-
-        return Self.makeTokenStats(
-            filesTokens: filesTokens,
-            filesContentTokens: filesContentTokens,
-            codemapsTokens: codemapsTokens,
-            breakdown: .init(
-                prompt: promptTokens,
-                duplicatePrompt: 0,
-                instructions: metaTokens,
-                fileTree: treeTokens,
-                gitDiff: gitTokens,
-                metadata: otherTokens
-            )
-        )
-    }
 }
 
 extension MCPServerViewModel {
@@ -80,13 +26,11 @@ extension MCPServerViewModel {
     ///
     /// - `published_snapshot`: the active tab's published token snapshot is stale/incomplete.
     /// - `files`: selected file content or per-file token inputs are missing.
-    /// - `codemap_presentation`: requested codemap presentation is pending or retryable.
     /// - `file_tree`: file-tree tokens require asynchronous virtual-context rendering.
     /// - `git`: git-review tokens require asynchronous virtual-context rendering.
     private static let tokenAccountingComponentOrder = [
         "published_snapshot",
         "files",
-        "codemap_presentation",
         "file_tree",
         "git"
     ]
@@ -125,9 +69,6 @@ extension MCPServerViewModel {
                 if incompleteComponents.contains("files") {
                     promptVM.tokenCountingViewModel.markDirty(.selection)
                 }
-                if incompleteComponents.contains("codemap_presentation") {
-                    promptVM.tokenCountingViewModel.markDirty(.codeMap)
-                }
                 if incompleteComponents.contains("published_snapshot") {
                     promptVM.tokenCountingViewModel.markDirty()
                 }
@@ -150,7 +91,7 @@ extension MCPServerViewModel {
                     instructions: published.breakdown.meta,
                     fileTree: published.breakdown.fileTree,
                     gitDiff: published.breakdown.git,
-                    metadata: max(published.breakdown.other - published.codeMapTokens, 0)
+                    metadata: published.breakdown.other
                 ),
                 tokenAccounting: .init(
                     status: status,
@@ -172,8 +113,7 @@ extension MCPServerViewModel {
             context: context,
             selection: effectiveSelection,
             resolvedContext: resolvedContext,
-            lookupContext: lookupContext,
-            codeMapUsage: collections.codeMapUsage
+            lookupContext: lookupContext
         )
         if allowVirtualTokenRefresh,
            let cachedSnapshot = mcpVirtualTokenSnapshotsByTabID[context.tabID]?[signature]
@@ -184,7 +124,7 @@ extension MCPServerViewModel {
             )
             let orderedIncomplete = Self.orderedIncompleteComponents(incompleteComponents)
             // The virtual-token signature intentionally captures logical selection and prompt
-            // shape, but not file-content, search-catalog, or codemap-authority generations.
+            // shape, but not file-content or search-catalog generations.
             // Treat every cache hit as a stale lower-bound and refresh in the background so
             // bound agent tabs cannot permanently report obsolete token totals as fresh.
             enqueueVirtualTokenRefresh(
@@ -307,23 +247,6 @@ extension MCPServerViewModel {
                 renderMode: renderMode,
                 displayTokens: displayTokens,
                 fullTokens: info.fullCount,
-                codemapTokens: info.codemapCount,
-                displayLineCount: existing?.displayLineCount
-            )
-            reliableFileIDs.insert(entry.file.id)
-        }
-        for entry in collections.codemap {
-            guard let info = promptVM.tokenCountingViewModel.latestPublishedTokenInfo(
-                forFullPath: entry.file.standardizedFullPath
-            ) else { continue }
-            let existing = entryResults[entry.file.id]
-            entryResults[entry.file.id] = .init(
-                fileID: entry.file.id,
-                renderedDisplayPath: existing?.renderedDisplayPath ?? entry.file.standardizedRelativePath,
-                renderMode: .codemap,
-                displayTokens: info.codemapCount,
-                fullTokens: info.fullCount,
-                codemapTokens: info.codemapCount,
                 displayLineCount: existing?.displayLineCount
             )
             reliableFileIDs.insert(entry.file.id)
@@ -332,16 +255,10 @@ extension MCPServerViewModel {
     }
 
     /// A published full count is measured only when its publication loaded the file, which full and
-    /// sliced renders record as a line count. Codemap renders never load content, and an unread full
-    /// render records no line count, so their published full counts are placeholders.
+    /// sliced renders record as a line count. An unread full render records no line count, so its published
+    /// full count is a placeholder.
     private static func publishedFullCountIsMeasured(_ metric: PromptContextEntryMetric?) -> Bool {
-        guard let metric else { return false }
-        switch metric.renderMode {
-        case .full, .slice:
-            return metric.includedLineCount != nil
-        case .codemap:
-            return false
-        }
+        metric?.includedLineCount != nil
     }
 
     private static func orderedIncompleteComponents(
@@ -360,24 +277,13 @@ extension MCPServerViewModel {
         }
     }
 
-    private static func hasPendingCodemapPresentationGaps(
-        collections: SelectionReplyAssembler.SelectionCollections
-    ) -> Bool {
-        SelectionReplyAssembler.hasPendingCodemapPresentationGaps(
-            for: SelectionReplyAssembler.codemapDiagnosticFiles(for: collections),
-            presentation: collections.codemapPresentation,
-            codeMapUsage: collections.codeMapUsage
-        )
-    }
-
     @MainActor
     private func cachedPromptEntriesEvaluation(
         collections: SelectionReplyAssembler.SelectionCollections
     ) async -> PromptEntriesEvaluation {
-        let entries = collections.selected.map(\.entry) + collections.codemap.map(\.entry)
+        let entries = collections.selected.map(\.entry)
         let snapshots = await PromptContextAccountingService().makePromptFileEntrySnapshots(
             from: entries,
-            codemapPresentation: collections.codemapPresentation,
             filePathDisplay: promptVM.filePathDisplayOption
         )
         return await TokenCalculationService().evaluatePromptEntries(snapshots)
@@ -388,8 +294,7 @@ extension MCPServerViewModel {
         context: MCPTabContextSnapshot,
         selection: StoredSelection,
         resolvedContext: PromptContextResolved,
-        lookupContext: WorkspaceLookupContext,
-        codeMapUsage: CodeMapUsage
+        lookupContext: WorkspaceLookupContext
     ) -> MCPVirtualTokenSignature {
         MCPVirtualTokenSignature(
             tabID: context.tabID,
@@ -397,7 +302,6 @@ extension MCPServerViewModel {
             selection: selection,
             promptText: context.promptText,
             selectedMetaPromptIDs: context.selectedMetaPromptIDs,
-            codeMapUsage: codeMapUsage.rawValue,
             includeUserPrompt: resolvedContext.includeUserPrompt,
             includeMetaPrompts: resolvedContext.includeMetaPrompts,
             rendersFileTree: resolvedContext.rendersFileTree,
@@ -431,17 +335,13 @@ extension MCPServerViewModel {
             #endif
             let evaluation = await evaluateVirtualPromptEntries(
                 for: effectiveSelection,
-                codeMapUsage: collections.codeMapUsage,
                 rootScope: lookupContext.rootScope
             )
             guard !Task.isCancelled else { return }
             let breakdown = await buildVirtualTokenBreakdown(
                 for: context,
                 resolvedContext: resolvedContext,
-                selectedFiles: collections.selected.map(\.file),
-                codemapFiles: collections.codemap.map(\.file),
-                lookupContext: lookupContext,
-                codemapPresentation: collections.codemapPresentation
+                lookupContext: lookupContext
             )
             guard !Task.isCancelled,
                   mcpVirtualTokenRefreshGenerationByTabID[context.tabID]?[signature] == generation
@@ -479,26 +379,22 @@ extension MCPServerViewModel {
         ) {
             incompleteComponents.insert("files")
         }
-        if hasPendingCodemapPresentationGaps(collections: collections) {
-            incompleteComponents.insert("codemap_presentation")
-        }
         return incompleteComponents
     }
 
     nonisolated static func publishedTokenStats(
         _ snapshot: TokenCountingViewModel.PublishedTokenSnapshot
     ) -> ToolResultDTOs.TokenStats {
-        let files = snapshot.filesContentTokens + snapshot.codeMapTokens
-        return .init(
+        .init(
             total: snapshot.breakdown.total,
-            files: files,
+            files: snapshot.filesContentTokens,
             prompt: snapshot.breakdown.prompt > 0 ? snapshot.breakdown.prompt : nil,
             fileTree: snapshot.breakdown.fileTree > 0 ? snapshot.breakdown.fileTree : nil,
             meta: snapshot.breakdown.meta > 0 ? snapshot.breakdown.meta : nil,
             git: snapshot.breakdown.git > 0 ? snapshot.breakdown.git : nil,
-            other: max(snapshot.breakdown.other - snapshot.codeMapTokens, 0),
+            other: snapshot.breakdown.other,
             filesContent: snapshot.filesContentTokens > 0 ? snapshot.filesContentTokens : nil,
-            codemaps: snapshot.codeMapTokens > 0 ? snapshot.codeMapTokens : nil
+            codemaps: nil
         )
     }
 }

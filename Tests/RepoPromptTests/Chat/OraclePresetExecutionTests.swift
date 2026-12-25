@@ -1276,7 +1276,7 @@ final class OracleSelectedFileContentRequirementTests: XCTestCase {
             chatPreset: ChatPreset.BuiltIn.chat, mode: .chat,
             promptContext: PromptContextResolved(
                 includeFiles: false, includeUserPrompt: true, includeMetaPrompts: false,
-                includeFileTree: false, fileTreeMode: .none, codeMapUsage: .none,
+                includeFileTree: false, fileTreeMode: .none,
                 gitInclusion: .none, storedPromptIds: []
             ),
             systemPrompt: "EXCLUDED_FILES_SYSTEM", metaInstructions: []

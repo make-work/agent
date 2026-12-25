@@ -1,7 +1,6 @@
 import Combine
 import Foundation
 import RepoPromptAIContracts
-import RepoPromptCodeMapCore
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
@@ -226,7 +225,6 @@ extension PromptViewModel {
         let mode: ChatPresetMode
         let modelPresetName: String?
         let fileTreeMode: FileTreeOption?
-        let codeMapUsage: CodeMapUsage?
         let gitInclusion: GitInclusion?
         let storedPromptIds: [UUID]
         let useStoredPromptsAsSystem: Bool
@@ -238,7 +236,6 @@ extension PromptViewModel {
         let includeMetaPrompts: Bool
         let includeFileTree: Bool
         let fileTreeMode: FileTreeOption
-        let codeMapUsage: CodeMapUsage
         let gitInclusion: GitInclusion
         let storedPromptIds: [UUID]
     }
@@ -263,9 +260,7 @@ extension PromptViewModel {
         let chatPreset: ChatPresetTokenBaselineKey
         let resolvedContext: PromptContextTokenBaselineKey
         let fileTreeOptionForChat: FileTreeOption
-        let codeMapUsageForChat: CodeMapUsage
         let gitDiffInclusionModeForChat: GitDiffInclusionMode
-        let codeMapsGloballyDisabled: Bool
         let filePathDisplayOption: FilePathDisplay
         let selectedFilesSortMethod: SortMethod
         let fileTreeSortMethod: SortMethod
@@ -281,8 +276,6 @@ extension PromptViewModel {
         let rootOrder: [RootTokenBaselineKey]
         let selectionVersion: UInt64
         let slicesVersion: UInt64
-        let autoCodemapVersion: UInt64
-        let codemapAuthorityVersion: UInt64
         let fileSystemDeltaVersion: UInt64
     }
 

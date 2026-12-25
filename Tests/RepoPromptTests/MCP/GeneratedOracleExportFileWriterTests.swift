@@ -297,7 +297,6 @@ final class GeneratedOracleExportFileWriterTests: XCTestCase {
                 filePathDisplay: .relative,
                 onlyIncludeRootsWithSelectedFiles: false,
                 includeLegend: false,
-                showCodeMapMarkers: false,
                 rootScope: .visibleWorkspace
             ),
             profile: .mcpRead

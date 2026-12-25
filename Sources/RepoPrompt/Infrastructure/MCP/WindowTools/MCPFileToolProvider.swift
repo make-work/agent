@@ -276,7 +276,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                 let worktreeScope = ToolResultDTOs.WorktreeScopeDTO.sessionBound(from: lookupContext.bindingProjection)
                 let snapshot = await authority.store.makeFileTreeSelectionSnapshot(
                     selection: StoredSelection(),
-                    request: WorkspaceFileTreeSnapshotRequest(mode: .full, filePathDisplay: filePathDisplay, onlyIncludeRootsWithSelectedFiles: false, includeLegend: false, showCodeMapMarkers: false, rootScope: lookupContext.rootScope),
+                    request: WorkspaceFileTreeSnapshotRequest(mode: .full, filePathDisplay: filePathDisplay, onlyIncludeRootsWithSelectedFiles: false, includeLegend: false, rootScope: lookupContext.rootScope),
                     profile: .mcpRead
                 )
                 try await authority.validate()

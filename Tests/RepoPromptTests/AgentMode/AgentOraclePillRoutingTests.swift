@@ -817,7 +817,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                     chatPreset: preset, mode: mode,
                     promptContext: PromptContextResolved(
                         includeFiles: false, includeUserPrompt: true, includeMetaPrompts: false,
-                        includeFileTree: false, fileTreeMode: .auto, codeMapUsage: .auto,
+                        includeFileTree: false, fileTreeMode: .auto,
                         gitInclusion: GitInclusion.none, storedPromptIds: []
                     ),
                     systemPrompt: "Identity capture test", metaInstructions: []

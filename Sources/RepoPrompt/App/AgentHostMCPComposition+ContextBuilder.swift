@@ -136,14 +136,11 @@ extension AgentSessionRuntimeHost.HostFileInvocation {
             preset,
             custom: workspace.copyCustomizations,
             fileTreeOption: (manual ? copy.manualFileTreeOption : nil) ?? copy.fileTreeOption,
-            codeMapUsage: (manual ? copy.manualCodeMapUsage : nil) ?? copy.codeMapUsage,
-            codeMapsGloballyDisabled: settings.globalCodeMapsDisabled(),
             gitMode: (manual ? copy.manualGitInclusion : nil) ?? copy.gitInclusion
         )
         let ids = Set(config.storedPromptIds?.isEmpty == false ? config.storedPromptIds! : config.includeMetaPrompts ? tab.selectedMetaPromptIDs : [])
         let prompts = try ids.isEmpty ? [] : OraclePromptPackaging.storedPrompts().filter { ids.contains($0.id) }
         return .init(
-            codeMapsGloballyDisabled: settings.globalCodeMapsDisabled(),
             config: config,
             metaText: prompts.map(\.content).joined(separator: "\n\n"),
             missingMeta: !ids.isSubset(of: Set(prompts.map(\.id))),

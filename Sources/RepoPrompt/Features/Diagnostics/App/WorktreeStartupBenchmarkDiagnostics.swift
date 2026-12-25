@@ -1764,14 +1764,12 @@ import RepoPromptWorkspaceContext
                 return [
                     "filesystem": ["available": false],
                     "content_read_admission": ["available": false],
-                    "codemap": ["available": false],
                     "planner": [:],
                     "mutation_lock": ["available": false],
                     "passive_tree": ["available": false],
                     "marker_publications": []
                 ]
             }
-            let codemapAvailable = metrics.codemapAttribution == .exact
             let planner = Dictionary(uniqueKeysWithValues: metrics.plannerPhases.map { phase, metric in
                 (
                     phase.rawValue,
@@ -1795,14 +1793,6 @@ import RepoPromptWorkspaceContext
                     "overload_count": metrics.contentReadOverloadCount,
                     "wait_us": metrics.contentReadWaitMicroseconds,
                     "execution_us": metrics.contentReadExecutionMicroseconds
-                ],
-                "codemap": [
-                    "available": codemapAvailable,
-                    "attribution": metrics.codemapAttribution.rawValue,
-                    "request_count": metrics.codemapRequestCount,
-                    "build_count": codemapAvailable ? metrics.codemapBuildCount as Any : NSNull(),
-                    "queue_us": codemapAvailable ? metrics.codemapQueueMicroseconds as Any : NSNull(),
-                    "permit_wait_us": codemapAvailable ? metrics.codemapPermitWaitMicroseconds as Any : NSNull()
                 ],
                 "planner": planner,
                 "mutation_lock": [

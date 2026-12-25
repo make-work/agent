@@ -15,7 +15,6 @@ package struct PromptContextAccountingRequest {
     package let selectedInstructionsText: String
     package let duplicateUserInstructionsAtTop: Bool
     package let fileTree: TokenCalculationFileTreeInput
-    package let codeMapUsage: CodeMapUsage
     package let filePathDisplay: FilePathDisplay
     package let rootScope: WorkspaceLookupRootScope
     package let pathLocateProfile: PathLocateProfile
@@ -26,7 +25,6 @@ package struct PromptContextAccountingRequest {
         selectedInstructionsText: String = "",
         duplicateUserInstructionsAtTop: Bool = false,
         fileTree: TokenCalculationFileTreeInput = .none,
-        codeMapUsage: CodeMapUsage = .auto,
         filePathDisplay: FilePathDisplay = .relative,
         rootScope: WorkspaceLookupRootScope = .allLoaded,
         pathLocateProfile: PathLocateProfile = .uiAssisted
@@ -36,7 +34,6 @@ package struct PromptContextAccountingRequest {
         self.selectedInstructionsText = selectedInstructionsText
         self.duplicateUserInstructionsAtTop = duplicateUserInstructionsAtTop
         self.fileTree = fileTree
-        self.codeMapUsage = codeMapUsage
         self.filePathDisplay = filePathDisplay
         self.rootScope = rootScope
         self.pathLocateProfile = pathLocateProfile
@@ -49,7 +46,6 @@ package struct PromptContextAccountingRequest {
             selectedInstructionsText: selectedInstructionsText,
             duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop,
             fileTree: fileTree,
-            codeMapUsage: codeMapUsage,
             filePathDisplay: filePathDisplay,
             rootScope: rootScope,
             pathLocateProfile: pathLocateProfile
@@ -65,15 +61,12 @@ package struct PromptContextAccountingResult {
     package let entryMetricsSnapshot: PromptContextEntryMetricsSnapshot
     package let missingPaths: [String]
     package let invalidPaths: [String]
-    package let codemapPresentation: WorkspaceCodemapOperationPresentation
-    package let codemapFileIDsUsed: Set<UUID>
 }
 
 package struct PromptContextEntryResolution {
     package let entries: [ResolvedPromptFileEntry]
     package let missingPaths: [String]
     package let invalidPaths: [String]
-    package let codemapPresentation: WorkspaceCodemapOperationPresentation
 }
 
 package enum PromptContextAccountingContentPolicy {
@@ -160,77 +153,64 @@ package actor PromptContextAccountingService {
     package func calculatePromptStats(
         request: PromptContextAccountingRequest,
         store: WorkspaceFileContextStore,
-        fileTreePresentationRequest: WorkspaceFileTreePresentationRequest
-    ) async -> PromptContextAccountingResult {
-        await calculatePromptStats(
-            request: request,
-            store: store,
-            frozenPresentation: nil,
-            codemapDisplayPathResolver: nil,
-            codemapLogicalRootDisplayNamesByRootID: [:],
-            fileTreePresentationRequest: fileTreePresentationRequest
-        )
-    }
-
-    package func calculatePromptStats(
-        request: PromptContextAccountingRequest,
-        store: WorkspaceFileContextStore,
-        codemapPresentation frozenPresentation: WorkspaceCodemapOperationPresentation? = nil,
-        codemapDisplayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil,
-        codemapLogicalRootDisplayNamesByRootID: [UUID: String] = [:]
-    ) async -> PromptContextAccountingResult {
-        await calculatePromptStats(
-            request: request,
-            store: store,
-            frozenPresentation: frozenPresentation,
-            codemapDisplayPathResolver: codemapDisplayPathResolver,
-            codemapLogicalRootDisplayNamesByRootID: codemapLogicalRootDisplayNamesByRootID,
-            fileTreePresentationRequest: nil
-        )
-    }
-
-    package func withPromptStats<Value>(
-        request: PromptContextAccountingRequest,
-        store: WorkspaceFileContextStore,
-        lookupContext: WorkspaceLookupContext,
+        lookupContext: WorkspaceLookupContext? = nil,
         fileTreePresentationRequest: WorkspaceFileTreePresentationRequest? = nil,
-        codemapDisplayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil,
-        operation: (PromptContextAccountingResult) async throws -> Value
-    ) async throws -> Value {
-        let plan = await WorkspaceCodemapPresentationIntentResolver.plan(
-            codeMapUsage: request.codeMapUsage,
+        displayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil
+    ) async -> PromptContextAccountingResult {
+        let resolution = await resolveEntries(
             selection: request.selection,
             store: store,
             rootScope: request.rootScope,
-            profile: request.pathLocateProfile
+            profile: request.pathLocateProfile,
+            contentPolicy: .loadContent
         )
-        let rootDisplayNames = await lookupContext.logicalRootDisplayNamesByRootID(store: store)
-        return try await WorkspaceCodemapPresentationCoordinator(store: store).withPresentation(
-            for: plan.intent,
-            rootScope: request.rootScope,
-            logicalRootDisplayNamesByRootID: rootDisplayNames
-        ) { presentation in
-            let result = await calculatePromptStats(
-                request: request,
-                store: store,
-                frozenPresentation: WorkspaceCodemapPresentationIntentResolver.merging(
-                    presentation,
-                    preflightIssues: plan.preflightIssues
-                ),
-                codemapDisplayPathResolver: codemapDisplayPathResolver,
-                codemapLogicalRootDisplayNamesByRootID: rootDisplayNames,
-                lookupContext: lookupContext,
-                fileTreePresentationRequest: fileTreePresentationRequest
+        let effectiveFileTree: TokenCalculationFileTreeInput
+        if let fileTreePresentationRequest {
+            let treeLookupContext = lookupContext ?? WorkspaceLookupContext(
+                rootScope: request.rootScope,
+                bindingProjection: nil
             )
-            try Task.checkCancellation()
-            return try await operation(result)
+            let presentation = await store.makeFileTreePresentation(
+                selection: request.selection,
+                request: fileTreePresentationRequest,
+                lookupContext: treeLookupContext,
+                profile: request.pathLocateProfile
+            )
+            effectiveFileTree = .rendered(presentation.content)
+        } else {
+            effectiveFileTree = request.fileTree
         }
+        let snapshots = makePromptFileEntrySnapshots(
+            from: resolution.entries,
+            filePathDisplay: request.filePathDisplay,
+            displayPathResolver: displayPathResolver
+        )
+        let calculationSnapshot = TokenCalculationSnapshot(
+            promptText: request.promptText,
+            selectedInstructionsText: request.selectedInstructionsText,
+            duplicateUserInstructionsAtTop: request.duplicateUserInstructionsAtTop,
+            promptEntries: snapshots,
+            fileTree: effectiveFileTree
+        )
+        let tokenResult = await tokenCalculationService.calculatePromptStats(snapshot: calculationSnapshot)
+        let entryMetricsSnapshot = makeEntryMetricsSnapshot(
+            from: resolution.entries,
+            tokenResult: tokenResult
+        )
+        return PromptContextAccountingResult(
+            tokenResult: tokenResult,
+            resolvedEntries: resolution.entries,
+            promptFileEntrySnapshots: snapshots,
+            tokenCalculationSnapshot: calculationSnapshot,
+            entryMetricsSnapshot: entryMetricsSnapshot,
+            missingPaths: resolution.missingPaths,
+            invalidPaths: resolution.invalidPaths
+        )
     }
 
     package func calculateEntryMetricsSnapshot(
         entries: [ResolvedPromptFileEntry],
         store: WorkspaceFileContextStore,
-        codemapPresentation: WorkspaceCodemapOperationPresentation,
         filePathDisplay: FilePathDisplay,
         displayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil
     ) async -> PromptContextEntryMetricsSnapshot {
@@ -240,7 +220,6 @@ package actor PromptContextAccountingService {
         let loadedEntries = await entriesLoadingContentIfNeeded(uniqueEntries, store: store)
         let snapshots = makePromptFileEntrySnapshots(
             from: loadedEntries,
-            codemapPresentation: codemapPresentation,
             filePathDisplay: filePathDisplay,
             displayPathResolver: displayPathResolver
         )
@@ -292,7 +271,6 @@ package actor PromptContextAccountingService {
         )
         let snapshots = makePromptFileEntrySnapshots(
             from: loadedEntries,
-            codemapPresentation: .empty,
             displayPathResolver: { displayPathsByFileID[$0.file.id] }
         )
         let calculationSnapshot = TokenCalculationSnapshot(
@@ -307,96 +285,19 @@ package actor PromptContextAccountingService {
         return makeEntryMetricsSnapshot(from: loadedEntries, tokenResult: tokenResult)
     }
 
-    private func calculatePromptStats(
-        request: PromptContextAccountingRequest,
-        store: WorkspaceFileContextStore,
-        frozenPresentation: WorkspaceCodemapOperationPresentation? = nil,
-        codemapDisplayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil,
-        codemapLogicalRootDisplayNamesByRootID: [UUID: String] = [:],
-        lookupContext: WorkspaceLookupContext? = nil,
-        fileTreePresentationRequest: WorkspaceFileTreePresentationRequest?
-    ) async -> PromptContextAccountingResult {
-        let resolution = await resolveEntries(
-            selection: request.selection,
-            store: store,
-            rootScope: request.rootScope,
-            profile: request.pathLocateProfile,
-            codeMapUsage: request.codeMapUsage,
-            codemapPresentation: frozenPresentation,
-            contentPolicy: .loadContent,
-            codemapLogicalRootDisplayNamesByRootID: codemapLogicalRootDisplayNamesByRootID
-        )
-        let effectiveFileTree: TokenCalculationFileTreeInput
-        if let fileTreePresentationRequest {
-            let treeLookupContext = lookupContext ?? WorkspaceLookupContext(
-                rootScope: request.rootScope,
-                bindingProjection: nil
-            )
-            let presentation = await store.makeFileTreePresentation(
-                selection: request.selection,
-                request: fileTreePresentationRequest,
-                lookupContext: treeLookupContext,
-                codemapPresentation: resolution.codemapPresentation,
-                profile: request.pathLocateProfile
-            )
-            effectiveFileTree = .rendered(presentation.content)
-        } else {
-            effectiveFileTree = request.fileTree
-        }
-        let snapshots = makePromptFileEntrySnapshots(
-            from: resolution.entries,
-            codemapPresentation: resolution.codemapPresentation,
-            filePathDisplay: request.filePathDisplay,
-            displayPathResolver: codemapDisplayPathResolver
-        )
-        let calculationSnapshot = TokenCalculationSnapshot(
-            promptText: request.promptText,
-            selectedInstructionsText: request.selectedInstructionsText,
-            duplicateUserInstructionsAtTop: request.duplicateUserInstructionsAtTop,
-            promptEntries: snapshots,
-            fileTree: effectiveFileTree
-        )
-        let tokenResult = await tokenCalculationService.calculatePromptStats(snapshot: calculationSnapshot)
-        let entryMetricsSnapshot = makeEntryMetricsSnapshot(
-            from: resolution.entries,
-            tokenResult: tokenResult
-        )
-        let usedCodemapFileIDs = Set(snapshots.compactMap { snapshot in
-            snapshot.isCodemapRequested && snapshot.codeMapContent != nil ? snapshot.fileID : nil
-        })
-        return PromptContextAccountingResult(
-            tokenResult: tokenResult,
-            resolvedEntries: resolution.entries,
-            promptFileEntrySnapshots: snapshots,
-            tokenCalculationSnapshot: calculationSnapshot,
-            entryMetricsSnapshot: entryMetricsSnapshot,
-            missingPaths: resolution.missingPaths,
-            invalidPaths: resolution.invalidPaths,
-            codemapPresentation: resolution.codemapPresentation,
-            codemapFileIDsUsed: usedCodemapFileIDs
-        )
-    }
-
     package func resolveEntries(
         selection: StoredSelection,
         store: WorkspaceFileContextStore,
         rootScope: WorkspaceLookupRootScope = .allLoaded,
         profile: PathLocateProfile = .uiAssisted,
-        codeMapUsage: CodeMapUsage = .auto,
-        codemapPresentation frozenPresentation: WorkspaceCodemapOperationPresentation? = nil,
-        contentPolicy: PromptContextAccountingContentPolicy = .loadContent,
-        codemapLogicalRootDisplayNamesByRootID: [UUID: String] = [:]
+        contentPolicy: PromptContextAccountingContentPolicy = .loadContent
     ) async -> PromptContextEntryResolution {
-        var codemapPresentation = frozenPresentation ?? .empty
         #if DEBUG
             let perfRecorder = store.restorePerfRecorder
             let resolveStartMS = perfRecorder.timestampMSIfEnabled()
-            var resolveBeginFields = WorkspaceSelectionDebugSignature.unprefixedFields(for: selection)
-            resolveBeginFields["codemapEntries"] = "\(codemapPresentation.orderedEntries.count)"
-            resolveBeginFields["codeMapUsage"] = "\(codeMapUsage)"
             perfRecorder.event(
                 "tokenRecount.accounting.resolveEntries.begin",
-                fields: resolveBeginFields
+                fields: WorkspaceSelectionDebugSignature.unprefixedFields(for: selection)
             )
         #endif
         var entries: [ResolvedPromptFileEntry] = []
@@ -440,7 +341,7 @@ package actor PromptContextAccountingService {
         }
         let selectedPathLookupResults = await store.lookupPaths(selectedPathLookupRequests)
         guard !Task.isCancelled else {
-            return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths, codemapPresentation: codemapPresentation)
+            return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths)
         }
         #if DEBUG
             selectedPathsDebugState.finishLookupBatch()
@@ -477,7 +378,7 @@ package actor PromptContextAccountingService {
         var selectedPathFallbackLookups = 0
         for (selectedPathIndex, path) in selection.selectedPaths.enumerated() {
             guard !Task.isCancelled else {
-                return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths, codemapPresentation: codemapPresentation)
+                return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths)
             }
             if let result = selectedPathLookupResults[path] {
                 selectedPathResultsByIndex[selectedPathIndex] = result
@@ -537,114 +438,10 @@ package actor PromptContextAccountingService {
             }
         }
 
-        var operationSourceFileIDs: [UUID] = []
-        var seenOperationSourceFileIDs = Set<UUID>()
-        func appendOperationSource(_ file: WorkspaceFileRecord) {
-            if seenOperationSourceFileIDs.insert(file.id).inserted {
-                operationSourceFileIDs.append(file.id)
-            }
-        }
-        for selectedPathIndex in selectedPathResultsByIndex.keys.sorted() {
-            guard let result = selectedPathResultsByIndex[selectedPathIndex] else { continue }
-            if let file = result.file {
-                appendOperationSource(file)
-            } else if let folder = result.folder {
-                let prefix = folder.standardizedRelativePath
-                let files = await store.files(inRoot: folder.rootID)
-                for file in files where prefix.isEmpty || file.standardizedRelativePath == prefix || file.standardizedRelativePath.hasPrefix(prefix + "/") {
-                    appendOperationSource(file)
-                }
-            }
-        }
-        for path in orderedSlicePaths {
-            if let file = slicePathResults[path]?.file {
-                appendOperationSource(file)
-            }
-        }
-        var manualCodemapFileIDs: [UUID] = []
-        if codeMapUsage == .selected || (codeMapUsage == .auto && !selection.codemapAutoEnabled) {
-            let manualRequests = selection.manualCodemapPaths.map {
-                WorkspacePathLookupRequest(userPath: $0, profile: profile, rootScope: rootScope)
-            }
-            let manualResults = await store.lookupPaths(manualRequests)
-            var seenManualIDs = Set<UUID>()
-            for path in selection.manualCodemapPaths {
-                if let file = manualResults[path]?.file, seenManualIDs.insert(file.id).inserted {
-                    manualCodemapFileIDs.append(file.id)
-                }
-            }
-        }
-        var completeCodemapFileIDs: [UUID] = []
-        if codeMapUsage == .complete {
-            for root in await store.rootRefs(scope: rootScope) {
-                for file in await store.files(inRoot: root.id) {
-                    let fileExtension = (file.name as NSString).pathExtension.lowercased()
-                    if !fileExtension.isEmpty,
-                       SyntaxManager.supportsCodeMap(fileExtension: fileExtension)
-                    {
-                        completeCodemapFileIDs.append(file.id)
-                    }
-                }
-            }
-        }
-        if frozenPresentation == nil {
-            let intent: WorkspaceCodemapOperationPresentationIntent = switch codeMapUsage {
-            case .none:
-                .none
-            case .selected:
-                .exact(
-                    fileIDs: operationSourceFileIDs + manualCodemapFileIDs.filter {
-                        !operationSourceFileIDs.contains($0)
-                    },
-                    completeRootSet: false
-                )
-            case .auto:
-                selection.codemapAutoEnabled
-                    ? .automatic(sourceFileIDs: operationSourceFileIDs)
-                    : .exact(fileIDs: manualCodemapFileIDs, completeRootSet: false)
-            case .complete:
-                .exact(fileIDs: completeCodemapFileIDs, completeRootSet: true)
-            }
-            let preflightIssues: [WorkspaceCodemapOperationIssue] = []
-            do {
-                let presentation = try await WorkspaceCodemapPresentationCoordinator(store: store)
-                    .presentation(
-                        for: intent,
-                        rootScope: rootScope,
-                        logicalRootDisplayNamesByRootID: codemapLogicalRootDisplayNamesByRootID
-                    )
-                codemapPresentation = WorkspaceCodemapPresentationIntentResolver.merging(
-                    presentation,
-                    preflightIssues: preflightIssues
-                )
-            } catch {
-                let issue: WorkspaceCodemapOperationIssue = if Task.isCancelled || error is CancellationError {
-                    .cancelled
-                } else {
-                    .coordinationUnavailable
-                }
-                codemapPresentation = WorkspaceCodemapOperationPresentation(
-                    orderedEntries: [],
-                    coverage: .unavailable([issue]),
-                    issues: [issue],
-                    publicationReceipt: nil
-                )
-                if issue == .cancelled {
-                    return PromptContextEntryResolution(
-                        entries: [],
-                        missingPaths: [],
-                        invalidPaths: [],
-                        codemapPresentation: codemapPresentation
-                    )
-                }
-            }
-        }
-
         var selectedFileReadRequests: [SelectedFileAccountingReadRequest] = []
-        var selectedCodemapReadSkips = 0
         for (selectedPathIndex, path) in selection.selectedPaths.enumerated() {
             guard !Task.isCancelled else {
-                return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths, codemapPresentation: codemapPresentation)
+                return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths)
             }
             #if DEBUG
                 selectedPathsDebugState.beginPath(index: selectedPathIndex, path: path)
@@ -673,18 +470,13 @@ package actor PromptContextAccountingService {
                 )
             #endif
             if let file = result.file {
-                let useSelectedCodemap = codeMapUsage == .selected && codemapPresentation.renderedEntriesByFileID[file.id] != nil
-                if useSelectedCodemap {
-                    selectedCodemapReadSkips += 1
-                } else {
-                    selectedFileReadRequests.append(
-                        SelectedFileAccountingReadRequest(
-                            selectedPathIndex: selectedPathIndex,
-                            selectedPath: path,
-                            file: file
-                        )
+                selectedFileReadRequests.append(
+                    SelectedFileAccountingReadRequest(
+                        selectedPathIndex: selectedPathIndex,
+                        selectedPath: path,
+                        file: file
                     )
-                }
+                )
             }
         }
 
@@ -698,9 +490,7 @@ package actor PromptContextAccountingService {
                 "tokenRecount.accounting.resolveEntries.selectedPaths.readBatch.begin",
                 fields: selectedPathsDebugState.snapshot().merging([
                     "scheduledReads": "\(selectedFileReadRequests.count)",
-                    "concurrencyLimit": "\(Self.selectedFileAccountingReadConcurrencyLimit)",
-                    "selectedFileResults": "\(selectedFileReadRequests.count + selectedCodemapReadSkips)",
-                    "skippedCodemapReads": "\(selectedCodemapReadSkips)"
+                    "concurrencyLimit": "\(Self.selectedFileAccountingReadConcurrencyLimit)"
                 ]) { current, _ in current }
             )
         #endif
@@ -794,7 +584,7 @@ package actor PromptContextAccountingService {
             return results
         }
         guard !Task.isCancelled else {
-            return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths, codemapPresentation: codemapPresentation)
+            return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths)
         }
         #if DEBUG
             let readBatchErrors = selectedFileReadResults.values.reduce(into: 0) { count, result in
@@ -816,7 +606,7 @@ package actor PromptContextAccountingService {
 
         for (selectedPathIndex, path) in selection.selectedPaths.enumerated() {
             guard !Task.isCancelled else {
-                return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths, codemapPresentation: codemapPresentation)
+                return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths)
             }
             guard let result = selectedPathResultsByIndex[selectedPathIndex] else {
                 #if DEBUG
@@ -838,21 +628,11 @@ package actor PromptContextAccountingService {
                 #endif
                 selectedFileIDs.insert(file.id)
                 let ranges = sliceRangesByFileID[file.id]
-                let useSelectedCodemap = codeMapUsage == .selected && codemapPresentation.renderedEntriesByFileID[file.id] != nil
-                let content = useSelectedCodemap ? nil : selectedFileReadResults[selectedPathIndex]?.content
-                if codeMapUsage == .selected,
-                   !useSelectedCodemap,
-                   case .loadContent = contentPolicy,
-                   content == nil
-                {
-                    missingPaths.append(file.standardizedRelativePath)
-                    continue
-                }
+                let content = selectedFileReadResults[selectedPathIndex]?.content
                 let entry = ResolvedPromptFileEntry(
                     file: file,
-                    isCodemap: useSelectedCodemap,
-                    lineRanges: useSelectedCodemap ? nil : ranges,
-                    mode: useSelectedCodemap ? .codemap : ((ranges?.isEmpty == false) ? .sliced : .fullFile),
+                    lineRanges: ranges,
+                    mode: ranges?.isEmpty == false ? .sliced : .fullFile,
                     loadedContent: content ?? nil,
                     rootFolderPath: result.location.rootPath
                 )
@@ -884,63 +664,48 @@ package actor PromptContextAccountingService {
                 #endif
                 for file in files where prefix.isEmpty || file.standardizedRelativePath == prefix || file.standardizedRelativePath.hasPrefix(prefix + "/") {
                     guard !Task.isCancelled else {
-                        return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths, codemapPresentation: codemapPresentation)
+                        return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths)
                     }
                     guard !directlySelectedFileIDs.contains(file.id) else { continue }
                     selectedFileIDs.insert(file.id)
                     let ranges = sliceRangesByFileID[file.id]
-                    let useSelectedCodemap = codeMapUsage == .selected && codemapPresentation.renderedEntriesByFileID[file.id] != nil
                     let content: String?
-                    if useSelectedCodemap {
-                        content = nil
-                    } else {
-                        #if DEBUG
-                            selectedPathsDebugState.beginRead(file: file)
-                        #endif
-                        do {
-                            content = switch contentPolicy {
-                            case .loadContent:
-                                try await store.readContent(
-                                    rootID: file.rootID,
-                                    relativePath: file.standardizedRelativePath,
-                                    workloadClass: .promptAccounting
-                                )
-                            case .cachedOnly:
-                                await store.cachedSearchContentSnapshot(for: file).content
-                            }
-                        } catch {
-                            content = nil
-                            #if DEBUG
-                                perfRecorder.event(
-                                    "tokenRecount.accounting.resolveEntries.selectedPath.read.error",
-                                    fields: selectedPathsDebugState.snapshot().merging(["error": String(String(describing: error).prefix(120))]) { current, _ in current }
-                                )
-                            #endif
+                    #if DEBUG
+                        selectedPathsDebugState.beginRead(file: file)
+                    #endif
+                    do {
+                        content = switch contentPolicy {
+                        case .loadContent:
+                            try await store.readContent(
+                                rootID: file.rootID,
+                                relativePath: file.standardizedRelativePath,
+                                workloadClass: .promptAccounting
+                            )
+                        case .cachedOnly:
+                            await store.cachedSearchContentSnapshot(for: file).content
                         }
+                    } catch {
+                        content = nil
                         #if DEBUG
-                            selectedPathsDebugState.finishRead()
-                            if selectedPathsDebugState.shouldLogReadProgress() {
-                                perfRecorder.event(
-                                    "tokenRecount.accounting.resolveEntries.selectedPaths.read.progress",
-                                    fields: selectedPathsDebugState.snapshot()
-                                )
-                            }
+                            perfRecorder.event(
+                                "tokenRecount.accounting.resolveEntries.selectedPath.read.error",
+                                fields: selectedPathsDebugState.snapshot().merging(["error": String(String(describing: error).prefix(120))]) { current, _ in current }
+                            )
                         #endif
                     }
-                    if codeMapUsage == .selected,
-                       !useSelectedCodemap,
-                       case .loadContent = contentPolicy,
-                       content == nil
-                    {
-                        // Folder descendants are derived context, so unreadable descendants stay
-                        // best-effort instead of being reported as missing explicit selections.
-                        continue
-                    }
+                    #if DEBUG
+                        selectedPathsDebugState.finishRead()
+                        if selectedPathsDebugState.shouldLogReadProgress() {
+                            perfRecorder.event(
+                                "tokenRecount.accounting.resolveEntries.selectedPaths.read.progress",
+                                fields: selectedPathsDebugState.snapshot()
+                            )
+                        }
+                    #endif
                     let entry = ResolvedPromptFileEntry(
                         file: file,
-                        isCodemap: useSelectedCodemap,
-                        lineRanges: useSelectedCodemap ? nil : ranges,
-                        mode: useSelectedCodemap ? .codemap : ((ranges?.isEmpty == false) ? .sliced : .fullFile),
+                        lineRanges: ranges,
+                        mode: ranges?.isEmpty == false ? .sliced : .fullFile,
                         loadedContent: content ?? nil,
                         rootFolderPath: result.location.rootPath
                     )
@@ -991,7 +756,7 @@ package actor PromptContextAccountingService {
         for path in orderedSlicePaths {
             guard selection.slices[path]?.isEmpty == false else { continue }
             guard !Task.isCancelled else {
-                return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths, codemapPresentation: codemapPresentation)
+                return PromptContextEntryResolution(entries: entries, missingPaths: missingPaths, invalidPaths: invalidPaths)
             }
             guard let result = slicePathResults[path] else {
                 missingPaths.append(path)
@@ -1015,16 +780,6 @@ package actor PromptContextAccountingService {
             case .cachedOnly:
                 await store.cachedSearchContentSnapshot(for: file).content
             }
-            let hasSelectedCodemap = codeMapUsage == .selected
-                && codemapPresentation.renderedEntriesByFileID[file.id] != nil
-            if codeMapUsage == .selected,
-               !hasSelectedCodemap,
-               case .loadContent = contentPolicy,
-               content == nil
-            {
-                missingPaths.append(file.standardizedRelativePath)
-                continue
-            }
             let entry = ResolvedPromptFileEntry(file: file, lineRanges: ranges, mode: .sliced, loadedContent: content ?? nil, rootFolderPath: result.location.rootPath)
             append(entry, to: &entries, seenAccountingIdentities: &seenAccountingIdentities)
         }
@@ -1041,35 +796,6 @@ package actor PromptContextAccountingService {
                 ]
             )
         #endif
-        if codeMapUsage == .auto || codeMapUsage == .complete {
-            let rootsByID = await Dictionary(uniqueKeysWithValues: store.rootRefs(scope: rootScope).map { ($0.id, $0) })
-            for rendered in codemapPresentation.orderedEntries {
-                guard !Task.isCancelled else {
-                    return PromptContextEntryResolution(
-                        entries: entries,
-                        missingPaths: missingPaths,
-                        invalidPaths: invalidPaths,
-                        codemapPresentation: codemapPresentation
-                    )
-                }
-                guard !selectedFileIDs.contains(rendered.fileID),
-                      let file = await store.file(
-                          rootID: rendered.rootEpoch.rootID,
-                          relativePath: rendered.logicalPath.standardizedRelativePath
-                      ),
-                      file.id == rendered.fileID
-                else { continue }
-                let entry = ResolvedPromptFileEntry(
-                    file: file,
-                    isCodemap: true,
-                    mode: .codemap,
-                    loadedContent: nil,
-                    rootFolderPath: rootsByID[file.rootID]?.fullPath
-                )
-                append(entry, to: &entries, seenAccountingIdentities: &seenAccountingIdentities)
-            }
-        }
-
         let uniqueMissingPaths = Array(Set(missingPaths)).sorted()
         let uniqueInvalidPaths = Array(Set(invalidPaths)).sorted()
         #if DEBUG
@@ -1084,7 +810,7 @@ package actor PromptContextAccountingService {
                 ]
             )
         #endif
-        return PromptContextEntryResolution(entries: entries, missingPaths: uniqueMissingPaths, invalidPaths: uniqueInvalidPaths, codemapPresentation: codemapPresentation)
+        return PromptContextEntryResolution(entries: entries, missingPaths: uniqueMissingPaths, invalidPaths: uniqueInvalidPaths)
     }
 
     private func entriesLoadingContentIfNeeded(
@@ -1092,7 +818,7 @@ package actor PromptContextAccountingService {
         store: WorkspaceFileContextStore
     ) async -> [ResolvedPromptFileEntry] {
         let readRequests = entries.enumerated().compactMap { index, entry -> ResolvedEntryAccountingReadRequest? in
-            guard !entry.isCodemap, entry.loadedContent == nil else { return nil }
+            guard entry.loadedContent == nil else { return nil }
             return ResolvedEntryAccountingReadRequest(entryIndex: index, entry: entry)
         }
         guard !readRequests.isEmpty else { return entries }
@@ -1149,7 +875,6 @@ package actor PromptContextAccountingService {
             guard let content = readResults[index]?.content else { return entry }
             return ResolvedPromptFileEntry(
                 file: entry.file,
-                isCodemap: entry.isCodemap,
                 lineRanges: entry.lineRanges,
                 mode: entry.mode,
                 loadedContent: content,
@@ -1163,7 +888,7 @@ package actor PromptContextAccountingService {
         from entries: [ResolvedPromptFileEntry],
         tokenResult: TokenCalculationResult
     ) -> PromptContextEntryMetricsSnapshot {
-        let denominator = tokenResult.totalTokenCountFilesOnly + tokenResult.codeMapTokenCount
+        let denominator = tokenResult.totalTokenCountFilesOnly
         let metrics = entries.compactMap { entry -> PromptContextEntryMetric? in
             guard let entryResult = tokenResult.entryResultsByFileID[entry.file.id] else { return nil }
             let percentage = denominator > 0 ? Double(entryResult.displayTokens) / Double(denominator) : 0
@@ -1182,7 +907,6 @@ package actor PromptContextAccountingService {
 
     package func makePromptFileEntrySnapshots(
         from entries: [ResolvedPromptFileEntry],
-        codemapPresentation: WorkspaceCodemapOperationPresentation,
         filePathDisplay: FilePathDisplay = .relative,
         displayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil
     ) -> [PromptFileEntrySnapshot] {
@@ -1190,26 +914,14 @@ package actor PromptContextAccountingService {
         return entries.map { entry in
             let renderedDisplayPath = displayPathResolver?(entry)
                 ?? selectedDisplayPath(for: entry, filePathDisplay: filePathDisplay, hasMultipleRoots: hasMultipleRoots)
-            let codeMapContent: String?
-            let availableCodeMapTokenCount: Int
-            if let rendered = codemapPresentation.renderedEntriesByFileID[entry.file.id] {
-                availableCodeMapTokenCount = rendered.tokenCount
-                codeMapContent = entry.isCodemap ? rendered.text : nil
-            } else {
-                availableCodeMapTokenCount = 0
-                codeMapContent = nil
-            }
             let cachedFullTokenCount = entry.loadedContent.map(TokenCalculationService.estimateTokens(for:))
             return PromptFileEntrySnapshot(
                 fileID: entry.file.id,
                 relativePath: entry.file.relativePath,
                 renderedDisplayPath: renderedDisplayPath,
-                isCodemapRequested: entry.isCodemap,
                 ranges: entry.lineRanges,
                 cachedFullTokenCount: cachedFullTokenCount,
-                loadedContent: entry.loadedContent,
-                codeMapContent: codeMapContent,
-                availableCodeMapTokenCount: availableCodeMapTokenCount
+                loadedContent: entry.loadedContent
             )
         }
     }

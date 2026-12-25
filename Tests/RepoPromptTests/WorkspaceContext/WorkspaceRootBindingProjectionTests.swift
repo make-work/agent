@@ -326,10 +326,7 @@ final class WorkspaceRootBindingProjectionTests: XCTestCase {
         XCTAssertNotEqual(firstLabel, secondLabel)
         XCTAssertEqual(priorGeneratedLabel, firstLabel)
         let logicalPaths = try [firstPhysical.id, secondPhysical.id].map { physicalRootID in
-            try XCTUnwrap(try WorkspaceCodemapLogicalPresentationPath(
-                rootDisplayName: XCTUnwrap(first[physicalRootID]),
-                standardizedRelativePath: "Sources/App.swift"
-            )).displayPath
+            try XCTUnwrap(first[physicalRootID]) + "/Sources/App.swift"
         }.sorted()
         XCTAssertEqual(
             logicalPaths,
@@ -624,7 +621,7 @@ final class WorkspaceRootBindingProjectionTests: XCTestCase {
         XCTAssertEqual(ownership.rootClaimCount, 0)
     }
 
-    func testMaterializerCommitsOwnershipWithoutCodemapDemandOrBuild() async throws {
+    func testMaterializerCommitsOwnership() async throws {
         let logicalRootURL = try makeTemporaryRoot(name: "ProjectionCommitLogical")
         let physicalRootURL = try makeTemporaryRoot(name: "ProjectionCommitPhysical")
         try write(SwiftFixtureSource.emptyStruct("CommitOnlyType"), to: physicalRootURL.appendingPathComponent("Sources/App.swift"))
@@ -644,11 +641,8 @@ final class WorkspaceRootBindingProjectionTests: XCTestCase {
         )
 
         let projection = try await materializer.commit(preparation)
-        let counts = await store.codemapPresentationOperationCountsForTesting()
 
         XCTAssertNotNil(projection)
-        XCTAssertEqual(counts.artifactDemandRequests, 0)
-        XCTAssertEqual(counts.presentationFreezeRequests, 0)
         await materializer.release(sessionID: sessionID)
         await store.unloadRoot(id: loadedLogicalRoot.id)
     }

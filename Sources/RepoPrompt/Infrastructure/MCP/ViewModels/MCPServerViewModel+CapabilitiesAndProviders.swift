@@ -869,7 +869,7 @@ extension MCPServerViewModel {
                     windowID: windowID
                 )
             },
-            buildTabSelectionReply: { [weak self] resultTab, resultWorkspaceID, includeBlocks, display, codeMapUsageOverride, lookupContextOverride, reviewGitContextOverride in
+            buildTabSelectionReply: { [weak self] resultTab, resultWorkspaceID, includeBlocks, display, lookupContextOverride, reviewGitContextOverride in
                 guard let self else { throw MCPError.internalError("Window deallocated while building context_builder selection reply") }
                 // The window token counter describes only the active compose tab. Any other result tab is
                 // accounted from its own prompt, stored prompts, and selection. Lookup and review-git
@@ -891,14 +891,13 @@ extension MCPServerViewModel {
                     from: resultTab.selection,
                     includeBlocks: includeBlocks,
                     display: display,
-                    codeMapUsageOverride: codeMapUsageOverride,
                     virtualContext: accountingContext,
                     lookupContextOverride: lookupContextOverride,
                     // Context Builder owns the selection authority before rendering: a completed run has
                     // already validated the exact committed snapshot revision, while a cancelled or failed
                     // pre-commit run deliberately reports its immutable captured initial snapshot as
                     // informational context. Joining later filesystem ingress cannot improve either
-                    // snapshot's authority. Codemap/token freshness remains explicit in the reply metadata.
+                    // snapshot's authority. Token freshness remains explicit in the reply metadata.
                     ingressPolicy: .alreadyAwaited,
                     reviewGitContextOverride: reviewGitContextOverride
                 )
@@ -1134,7 +1133,7 @@ extension MCPServerViewModel {
                     lookupContext: lookupContext
                 )
             },
-            buildSelectionPreviewReply: { [weak self] selection, includeBlocks, display, extraInvalid, viewMode, codeMapUsageOverride, lookupContext, virtualContext, reviewGitContext in
+            buildSelectionPreviewReply: { [weak self] selection, includeBlocks, display, extraInvalid, viewMode, lookupContext, virtualContext, reviewGitContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while building selection preview") }
                 return await buildSelectionPreviewReply(
                     selection: selection,
@@ -1142,13 +1141,12 @@ extension MCPServerViewModel {
                     display: display,
                     extraInvalid: extraInvalid,
                     viewMode: viewMode,
-                    codeMapUsageOverride: codeMapUsageOverride,
                     lookupContext: lookupContext,
                     virtualContext: virtualContext,
                     reviewGitContext: reviewGitContext
                 )
             },
-            buildSelectionMutationReply: { [weak self] selection, includeBlocks, display, extraInvalid, viewMode, codeMapUsageOverride, virtualContext, lookupContext, reviewGitContext in
+            buildSelectionMutationReply: { [weak self] selection, includeBlocks, display, extraInvalid, viewMode, virtualContext, lookupContext, reviewGitContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while building selection mutation reply") }
                 return await buildSelectionMutationReply(
                     from: selection,
@@ -1156,7 +1154,6 @@ extension MCPServerViewModel {
                     display: display,
                     extraInvalid: extraInvalid,
                     viewMode: viewMode,
-                    codeMapUsageOverride: codeMapUsageOverride,
                     virtualContext: virtualContext,
                     lookupContext: lookupContext,
                     reviewGitContext: reviewGitContext

@@ -506,12 +506,6 @@ import RepoPromptWorkspaceCore
             matchingPathStates(fullPath).forEach { $0.increment("compose_tabs_written", event: "tab_write") }
         }
 
-        static func recordCodemapRequest(rootID: UUID, fileID: UUID) {
-            matchingStates { $0.rootID == rootID && $0.fileID == fileID }.forEach {
-                $0.increment("codemap_requests", event: "codemap_request")
-            }
-        }
-
         private static func matchingPathStates(_ fullPath: String) -> [MCPApplyEditsRebaseProbeState] {
             matchingStates { $0.matchesRebasePath(fullPath) }
         }

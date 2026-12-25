@@ -420,7 +420,6 @@ final class OracleExecutionResolverTests: XCTestCase {
                         includeMetaPrompts: true,
                         includeFileTree: true,
                         fileTreeMode: .auto,
-                        codeMapUsage: .auto,
                         gitInclusion: GitInclusion.none,
                         storedPromptIds: preset.storedPromptIds
                     ),

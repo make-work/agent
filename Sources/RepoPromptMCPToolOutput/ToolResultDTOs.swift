@@ -663,7 +663,7 @@ package enum ToolResultDTOs {
         }
 
         package let status: Status
-        package let size: WorkspaceCodemapGraphOutputSize
+        package let size: String
         package let roots: [RootDTO]
         package let files: [FileDTO]
         package let summary: SummaryDTO
@@ -673,7 +673,7 @@ package enum ToolResultDTOs {
 
         package init(
             status: Status,
-            size: WorkspaceCodemapGraphOutputSize,
+            size: String,
             roots: [RootDTO],
             files: [FileDTO],
             summary: SummaryDTO,
@@ -1172,49 +1172,27 @@ package enum ToolResultDTOs {
     }
 }
 
-package extension ToolResultDTOs.SelectedFileInfo.CopyPresetProjection {
-    static func copyProjection(renderMode: String, usage: CodeMapUsage, codemapTokens: Int) -> Self? {
-        if renderMode == "codemap" {
-            return usage == .none || usage == .selected ? .init(tokens: 0, renderMode: "hidden", ranges: nil, codemapOrigin: nil) : nil
-        }
-        guard codemapTokens > 0, usage == .selected || usage == .complete else { return nil }
-        return .init(tokens: codemapTokens, renderMode: "codemap", ranges: nil, codemapOrigin: usage == .selected ? "selected_mode" : "complete_mode")
-    }
-}
-
 package extension ToolResultDTOs.SelectedFilesReply {
-    static func accounted(files: [ToolResultDTOs.SelectedFileInfo], slices: [ToolResultDTOs.FileSliceDTO], usage: CodeMapUsage, copyUsage: CodeMapUsage?) -> Self {
-        var full = (count: 0, tokens: 0), sliced = full, maps = full
-        var copyContent = 0, copyMaps = 0
-        for file in files {
-            switch file.renderMode {
-            case "codemap": maps.count += 1
-                maps.tokens += file.tokens
-            case "slice": sliced.count += 1
-                sliced.tokens += file.tokens
-            default: full.count += 1
-                full.tokens += file.tokens
-            }
-            let tokens = file.copyPreset?.tokens ?? file.tokens
-            switch file.copyPreset?.renderMode ?? file.renderMode {
-            case "codemap": copyMaps += tokens
-            case "hidden": break
-            default: copyContent += tokens
-            }
-        }
-        let summary = ToolResultDTOs.SelectionSummary(fullCount: full.count, sliceCount: sliced.count, codemapCount: maps.count, fullTokens: full.tokens, sliceTokens: sliced.tokens, codemapTokens: maps.tokens)
-        var reply = Self(files: files, totalTokens: full.tokens + sliced.tokens + maps.tokens, fileSlices: slices.isEmpty ? nil : slices, summary: summary)
-        if let copyUsage {
-            reply.userCopyCodeMapUsage = copyUsage.rawValue
-            reply.userCopyTokens = copyContent + copyMaps
-            reply.userCopyContentTokens = copyContent
-            reply.userCopyCodemapTokens = copyMaps
-        }
-        return reply
+    static func accounted(files: [ToolResultDTOs.SelectedFileInfo], slices: [ToolResultDTOs.FileSliceDTO]) -> Self {
+        let sliced = files.filter { $0.renderMode == "slice" }
+        let totalTokens = files.reduce(0) { $0 + $1.tokens }
+        let sliceTokens = sliced.reduce(0) { $0 + $1.tokens }
+        let summary = ToolResultDTOs.SelectionSummary(
+            fullCount: files.count - sliced.count,
+            sliceCount: sliced.count,
+            codemapCount: 0,
+            fullTokens: totalTokens - sliceTokens,
+            sliceTokens: sliceTokens,
+            codemapTokens: 0
+        )
+        return Self(files: files, totalTokens: totalTokens, fileSlices: slices.isEmpty ? nil : slices, summary: summary)
     }
 
-    mutating func projectCopyPreset(includeFiles: Bool, usage: CodeMapUsage) {
-        let projected = includeFiles ? userCopyTokens ?? totalTokens : usage == .none ? 0 : summary?.codemapTokens ?? 0
-        copyPresetProjection = .init(codeMapUsage: usage.rawValue, includesFiles: includeFiles, totalTokens: projected)
+    mutating func projectCopyPreset(includeFiles: Bool) {
+        copyPresetProjection = .init(
+            codeMapUsage: "none",
+            includesFiles: includeFiles,
+            totalTokens: includeFiles ? totalTokens : 0
+        )
     }
 }

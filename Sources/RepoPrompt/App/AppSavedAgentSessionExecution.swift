@@ -263,7 +263,7 @@ enum AppSavedAgentSessionExecution {
             attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
         )
         host.scope.persistence.composition = storage.persistenceComposition(scope: host.scope, canonicalStorage: canonicalStorage)
-        let registry = AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: domain, settingsStore: settings)
+        let registry = AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: domain)
         let resources = await AgentHostWorkspaceResources.attach(
             workspaceID: workspace.id, rootPaths: workspace.repoPaths, registry: registry, contexts: domain.contextStore
         )

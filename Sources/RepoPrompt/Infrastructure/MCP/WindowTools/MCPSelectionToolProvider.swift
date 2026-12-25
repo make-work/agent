@@ -154,13 +154,13 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         let vm = try dependencies.context.requirePromptVM()
         let computed = try await MCPSelectionArguments.applying(
             op: op, mode: mode, strict: strict, to: context.selection, inputs: parsedInputs, artifacts: artifactResolution,
-            lookup: lookupContext, service: .init(store: vm.workspaceFileContextStore, codemapsGloballyDisabled: true)
+            lookup: lookupContext, service: .init(store: vm.workspaceFileContextStore)
         ) { paths, operation in await dependencies.selection.makeSelectionHintError(paths, operation, lookupContext) }
         let extraInvalid = computed.invalid
         switch op {
         case "get":
             let ctx = resolvedContext.snapshot
-            selectionLog("[Virtual] manage_selection op=get tab=\(ctx.tabID) selected=\(ctx.selection.selectedPaths.count) manualCodemaps=\(ctx.selection.manualCodemapPaths.count) slices=\(ctx.selection.slices.count)")
+            selectionLog("[Virtual] manage_selection op=get tab=\(ctx.tabID) selected=\(ctx.selection.selectedPaths.count) slices=\(ctx.selection.slices.count)")
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionConstruction, transition: .completed)
             try Task.checkCancellation()
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionReplyConstruction)
@@ -169,7 +169,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
             try Task.checkCancellation()
             return reply
         case "preview":
-            let previewCodeMapOverride: CodeMapUsage? = context.runID != nil ? .auto : nil
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionConstruction, transition: .completed)
             try Task.checkCancellation()
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionReplyConstruction)
@@ -179,7 +178,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
                 display,
                 extraInvalid,
                 view,
-                previewCodeMapOverride,
                 lookupContext,
                 context,
                 frozenReviewContext
@@ -269,7 +267,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         }
         await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionPersistence, transition: .completed)
         try Task.checkCancellation()
-        let codeMapOverride: CodeMapUsage? = baseContext.runID != nil ? .auto : nil
         var replyContext = baseContext
         replyContext.selection = canonicalSelection
         await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionReplyConstruction)
@@ -279,7 +276,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
             display,
             extraInvalid,
             view,
-            codeMapOverride,
             replyContext,
             lookupContext,
             reviewGitContext

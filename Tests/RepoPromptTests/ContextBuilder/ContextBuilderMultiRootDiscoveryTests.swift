@@ -28,11 +28,9 @@ import XCTest
                 snapshot.selection = selection
                 let vm = driver.window.promptManager
                 let includes: Set = ["selection", "tokens", "files"]
-                var withoutMaps = BuiltInCopyPresets.standard
-                withoutMaps.codeMapUsage = CodeMapUsage.none
-                for preset in [BuiltInCopyPresets.standard, BuiltInCopyPresets.diffFollowUp, withoutMaps] {
+                for preset in [BuiltInCopyPresets.standard, BuiltInCopyPresets.diffFollowUp] {
                     let config = vm.resolvePromptContext(preset, custom: .init())
-                    let capture = CapturedSelectionContext(codeMapsGloballyDisabled: vm.codeMapsGloballyDisabled, config: config, metaText: "", missingMeta: false, duplicatePrompt: vm.duplicateUserInstructionsAtTop, onlyIncludeSelectedRoots: true)
+                    let capture = CapturedSelectionContext(config: config, metaText: "", missingMeta: false, duplicatePrompt: vm.duplicateUserInstructionsAtTop, onlyIncludeSelectedRoots: true)
                     let host = try await capture.render(selection: selection, prompt: snapshot.promptText, tabID: driver.tabID, files: store, lookup: context.lookupContext, reviewGitContext: context.reviewGitContext, include: includes, display: .relative)
                     func physical() async throws -> ToolResultDTOs.PromptContextDTO {
                         try await driver.window.mcpServer.buildTabWorkspaceContext(context: snapshot, include: includes, display: .relative, copyPresetOverride: preset)
@@ -81,7 +79,7 @@ import XCTest
                 let vm = driver.window.promptManager
                 var config = vm.resolvePromptContext(BuiltInCopyPresets.standard, custom: .init())
                 config.gitInclusion = .complete
-                let capture = CapturedSelectionContext(codeMapsGloballyDisabled: true, config: config, metaText: "", missingMeta: false, duplicatePrompt: false, onlyIncludeSelectedRoots: true)
+                let capture = CapturedSelectionContext(config: config, metaText: "", missingMeta: false, duplicatePrompt: false, onlyIncludeSelectedRoots: true)
                 let result = try await capture.render(
                     selection: snapshot.selection, prompt: snapshot.promptText, tabID: driver.tabID, files: store, lookup: context.lookupContext,
                     reviewGitContext: context.reviewGitContext, include: ["tokens"], display: .relative

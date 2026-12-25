@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -207,22 +206,6 @@ extension WorkspaceFileContextStore {
         WorkspaceCatalogScopePolicy.scopeDiscriminator(scope)
     }
 
-    func withCodemapPathLocalCatalogMutation<T>(
-        rootID: UUID,
-        _ body: () throws -> T
-    ) rethrows -> T {
-        codemapPathLocalCatalogMutationDepthByRootID[rootID, default: 0] += 1
-        defer {
-            let next = (codemapPathLocalCatalogMutationDepthByRootID[rootID] ?? 1) - 1
-            if next == 0 {
-                codemapPathLocalCatalogMutationDepthByRootID.removeValue(forKey: rootID)
-            } else {
-                codemapPathLocalCatalogMutationDepthByRootID[rootID] = next
-            }
-        }
-        return try body()
-    }
-
     func bumpCatalogGenerations(
         affectedRootKinds: Set<WorkspaceRootKind>,
         affectedRootIDs: Set<UUID>
@@ -247,21 +230,6 @@ extension WorkspaceFileContextStore {
                     extensions: Set(state.fileExtensionCounts.keys)
                 )
             }
-        }
-        let rootIDsRequiringAuthorityFence = rootIDsToAdvance.filter {
-            codemapPathLocalCatalogMutationDepthByRootID[$0] == nil
-        }
-        let rootEpochsRequiringAuthorityFence = Set(codemapSessionsByRootEpoch.keys)
-            .union(codemapGraphIndexBuildLaunchesByRootEpoch.keys)
-            .union(codemapEligibilityFlightsByRootEpoch.keys)
-            .union(codemapCompletedEligibilityByRootEpoch.keys)
-            .union(codemapGraphIndexBuildRetriesByRootEpoch.keys)
-            .filter { rootIDsRequiringAuthorityFence.contains($0.rootID) }
-        for rootEpoch in rootEpochsRequiringAuthorityFence {
-            _ = detachCodemapSession(
-                rootEpoch: rootEpoch,
-                invalidationCommands: [.catalogAdvanced]
-            )
         }
     }
 
@@ -838,12 +806,6 @@ extension WorkspaceFileContextStore {
         }
     }
 
-    func yieldCodemapMarkerReadiness(_ event: WorkspaceCodemapMarkerReadinessEvent) {
-        for continuation in codemapMarkerReadinessContinuations.values {
-            continuation.yield(event)
-        }
-    }
-
     func isRootLifetimeCurrent(rootID: UUID, expectedLifetimeID: UUID?) -> Bool {
         guard let state = rootStatesByID[rootID] else { return false }
         guard let expectedLifetimeID else { return true }
@@ -874,7 +836,6 @@ extension WorkspaceFileContextStore {
         rootStandardizedPath: String,
         state: RootState,
         visited: inout Set<UUID>,
-        renderableCodemapFileIDs: Set<UUID>,
         explicitlyIncludedManagedOnlyFileIDs: Set<UUID> = [],
         explicitlyIncludedManagedOnlyFolderIDs: Set<UUID> = [],
         allowedFolderIDs: Set<UUID>? = nil,
@@ -920,7 +881,6 @@ extension WorkspaceFileContextStore {
                 rootStandardizedPath: rootStandardizedPath,
                 state: state,
                 visited: &visited,
-                renderableCodemapFileIDs: renderableCodemapFileIDs,
                 explicitlyIncludedManagedOnlyFileIDs: explicitlyIncludedManagedOnlyFileIDs,
                 explicitlyIncludedManagedOnlyFolderIDs: explicitlyIncludedManagedOnlyFolderIDs,
                 allowedFolderIDs: allowedFolderIDs,
@@ -934,8 +894,7 @@ extension WorkspaceFileContextStore {
             children.append(.file(FileTreeFileSnapshot(
                 id: file.id,
                 name: file.name,
-                fileExtension: (file.name as NSString).pathExtension.isEmpty ? nil : (file.name as NSString).pathExtension,
-                hasCodeMap: renderableCodemapFileIDs.contains(file.id)
+                fileExtension: (file.name as NSString).pathExtension.isEmpty ? nil : (file.name as NSString).pathExtension
             )))
         }
 

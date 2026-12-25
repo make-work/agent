@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -374,27 +373,23 @@ extension WorkspaceFileContextStore {
             correlation: lifecycleCorrelation,
             EditFlowPerf.Dimensions(
                 runPurpose: "explicitMaterialization",
-                status: "codemapRootFenceBegan",
+                status: "rootMutationBegan",
                 rootToken: currentState.service.diagnosticRootToken.uuidString
             )
         )
-        let codemapFence = await beginCodemapRootMutationFence(
-            rootID: candidate.rootID,
-            command: .catalogAdvanced,
-            cancelCleanupWaitWithCaller: true
-        )
+        let mutation = await beginRootMutation(rootID: candidate.rootID)
         EditFlowPerf.lifecycleEvent(
             EditFlowPerf.Lifecycle.WorkspaceExactResolution.checkpoint,
             correlation: lifecycleCorrelation,
             EditFlowPerf.Dimensions(
                 runPurpose: "explicitMaterialization",
-                status: "codemapRootFenceEnded",
-                outcome: codemapFence == nil ? "unavailable" : "acquired",
+                status: "rootMutationEnded",
+                outcome: mutation == nil ? "unavailable" : "acquired",
                 rootToken: rootStatesByID[candidate.rootID]?.service.diagnosticRootToken.uuidString
             )
         )
         if Task.isCancelled {
-            finishCodemapRootMutationFence(codemapFence, didCommitMutation: false)
+            finishRootMutation(mutation)
             if let pendingRegistrationToken {
                 _ = await candidate.service.rollbackExplicitlyManagedRegularFileRegistration(
                     pendingRegistrationToken
@@ -402,14 +397,14 @@ extension WorkspaceFileContextStore {
             }
             throw CancellationError()
         }
-        guard let codemapFence,
-              codemapFence.rootEpoch.rootLifetimeID == candidate.lifetimeID,
+        guard let mutation,
+              mutation.rootEpoch.rootLifetimeID == candidate.lifetimeID,
               let fencedState = rootStatesByID[candidate.rootID],
               fencedState.lifetimeID == candidate.lifetimeID,
               fencedState.service === candidate.service,
               file(rootID: candidate.rootID, relativePath: candidate.relativePath) == nil
         else {
-            finishCodemapRootMutationFence(codemapFence, didCommitMutation: false)
+            finishRootMutation(mutation)
             if let pendingRegistrationToken {
                 _ = await candidate.service.rollbackExplicitlyManagedRegularFileRegistration(
                     pendingRegistrationToken
@@ -418,16 +413,10 @@ extension WorkspaceFileContextStore {
             setTerminalOutcome("unavailable")
             return .unavailable
         }
-        var didCommitCatalogMutation = false
-        defer {
-            finishCodemapRootMutationFence(
-                codemapFence,
-                didCommitMutation: didCommitCatalogMutation
-            )
-        }
+        defer { finishRootMutation(mutation) }
         do {
             #if DEBUG
-                if let handler = explicitMaterializationDidAcquireCodemapFenceHandler {
+                if let handler = explicitMaterializationDidAcquireRootMutationTokenHandler {
                     await handler(candidate.service)
                 }
             #endif
@@ -484,30 +473,18 @@ extension WorkspaceFileContextStore {
                 managedOnly: managedOnly,
                 physicalPresenceValidated: true
             )
-            didCommitCatalogMutation = true
             if let registrationToken = pendingRegistrationToken {
                 _ = await candidate.service.commitExplicitlyManagedRegularFileRegistration(
                     registrationToken
                 )
                 pendingRegistrationToken = nil
             }
-            EditFlowPerf.lifecycleEvent(
-                EditFlowPerf.Lifecycle.WorkspaceExactResolution.checkpoint,
-                correlation: lifecycleCorrelation,
-                EditFlowPerf.Dimensions(
-                    runPurpose: "explicitMaterialization",
-                    status: "codemapCleanupFlightsBegan",
-                    rootToken: diagnosticRootToken?.uuidString
-                )
-            )
             #if DEBUG
                 await awaitExactFileSuspensionGateForTesting(
-                    point: .codemapCleanupWait,
+                    point: .explicitMaterializationDidCommit,
                     rootID: candidate.rootID
                 )
             #endif
-            try Task.checkCancellation()
-            try await awaitCodemapCleanupForExactMaterialization(rootEpoch: codemapFence.rootEpoch)
             try Task.checkCancellation()
             let currentMaterializedRecord = file(
                 rootID: candidate.rootID,
@@ -518,16 +495,6 @@ extension WorkspaceFileContextStore {
                     state.service === candidate.service
             } == true && currentMaterializedRecord?.id == materialized.id &&
                 currentMaterializedRecord?.standardizedFullPath == materialized.standardizedFullPath
-            EditFlowPerf.lifecycleEvent(
-                EditFlowPerf.Lifecycle.WorkspaceExactResolution.checkpoint,
-                correlation: lifecycleCorrelation,
-                EditFlowPerf.Dimensions(
-                    runPurpose: "explicitMaterialization",
-                    status: "codemapCleanupFlightsEnded",
-                    outcome: materializedIsCurrent ? "completed" : "unavailable",
-                    rootToken: diagnosticRootToken?.uuidString
-                )
-            )
             guard materializedIsCurrent else {
                 setTerminalOutcome("unavailable")
                 return .unavailable
@@ -597,8 +564,7 @@ extension WorkspaceFileContextStore {
     @discardableResult
     func materializeCatalogFileAfterDiskWrite(
         rootID: UUID,
-        relativePath: String,
-        codemapPathLocalMutation: Bool = false
+        relativePath: String
     ) async throws -> WorkspaceFileCatalogMaterializationResult {
         let standardizedRelativePath = StandardizedPath.relative(relativePath)
         let registered = try await registerPostWriteFileForCurrentService(
@@ -613,19 +579,11 @@ extension WorkspaceFileContextStore {
             /// admission. Do not re-check cancellation here: once registration
             /// has been installed, the post-write public call must settle it.
             func materialize(managedOnly: Bool) throws -> WorkspaceFileCatalogMaterializationResult {
-                let perform = {
-                    try self.materializeCatalogRegularFile(
-                        rootID: rootID,
-                        relativePath: standardizedRelativePath,
-                        managedOnly: managedOnly
-                    )
-                }
-                let file = if codemapPathLocalMutation {
-                    try withCodemapPathLocalCatalogMutation(rootID: rootID, perform)
-                } else {
-                    try perform()
-                }
-                return .materialized(file)
+                try .materialized(materializeCatalogRegularFile(
+                    rootID: rootID,
+                    relativePath: standardizedRelativePath,
+                    managedOnly: managedOnly
+                ))
             }
 
             let result: WorkspaceFileCatalogMaterializationResult
@@ -675,17 +633,8 @@ extension WorkspaceFileContextStore {
             return staleRootResult()
         }
         let expectedBatchLifetimeID = initialState.lifetimeID
-        guard let codemapFence = await beginCodemapRootMutationFence(
-            rootID: request.root.id,
-            command: .catalogAdvanced
-        ) else { return staleRootResult() }
-        var didPublishCatalogMutation = false
-        defer {
-            finishCodemapRootMutationFence(
-                codemapFence,
-                didCommitMutation: didPublishCatalogMutation
-            )
-        }
+        guard let mutation = await beginRootMutation(rootID: request.root.id) else { return staleRootResult() }
+        defer { finishRootMutation(mutation) }
         guard let fencedState = exactRootState(
             expectedRoot: request.root,
             expectedKind: .workspaceGitData
@@ -802,7 +751,6 @@ extension WorkspaceFileContextStore {
                     relativePath: relativePath,
                     managedOnly: managedOnly
                 )
-                didPublishCatalogMutation = true
                 if let token = pendingRegistrationToken {
                     _ = await state.service.commitExplicitlyManagedRegularFileRegistration(token)
                     pendingRegistrationToken = nil
@@ -829,7 +777,6 @@ extension WorkspaceFileContextStore {
         ), finalState.lifetimeID == expectedBatchLifetimeID else {
             return staleRootResult()
         }
-        await awaitCodemapCleanupFlights(rootIDs: [request.root.id])
         return WorkspacePublishedGitArtifactIngressResult(outcomes: outcomes)
     }
 
@@ -1003,24 +950,14 @@ extension WorkspaceFileContextStore {
         if let expectedFileID, capturedFile?.id != expectedFileID { return false }
         if requireCatalogFileAbsent, capturedFile != nil { return false }
 
-        let token: CodemapPathFenceToken?
+        let token: PathMutationToken?
         if capturedFile != nil {
-            guard let acquired = await fenceCodemapPaths(
-                rootID: rootID,
-                commands: [.deleted([path])],
-                cancelWaitWithCaller: true
-            ) else {
-                try Task.checkCancellation()
-                return false
-            }
-            token = acquired
+            try Task.checkCancellation()
+            token = beginPathMutation(rootID: rootID, relativePaths: [path])
         } else {
             token = nil
         }
-        var didCommitMutation = false
-        defer {
-            releaseCodemapPathFence(token, didCommitMutation: didCommitMutation)
-        }
+        defer { finishPathMutation(token) }
         #if DEBUG
             if token != nil {
                 await awaitExactFileSuspensionGateForTesting(
@@ -1057,14 +994,11 @@ extension WorkspaceFileContextStore {
         else { return false }
 
         guard capturedFile != nil else { return true }
-        let didPrune = withCodemapPathLocalCatalogMutation(rootID: rootID) {
-            pruneCatalogFileMissingOnDisk(
-                rootID: rootID,
-                relativePath: path,
-                publishDelta: publishDelta
-            )
-        }
-        didCommitMutation = didPrune
+        pruneCatalogFileMissingOnDisk(
+            rootID: rootID,
+            relativePath: path,
+            publishDelta: publishDelta
+        )
         return true
     }
 
@@ -1119,8 +1053,6 @@ extension WorkspaceFileContextStore {
             expectedLifetimeID: UUID? = nil,
             watcherAcceptedWatermark: FileSystemWatcherIngressMailbox.Watermark?,
             servicePublicationSequence: UInt64?,
-            publicationCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
-            diagnosticRootToken: UUID? = nil,
             requiresFullResync: Bool = false
         ) async {
             guard let servicePublicationSequence else {
@@ -1128,8 +1060,6 @@ extension WorkspaceFileContextStore {
                     rootID: rootID,
                     deltas: deltas,
                     expectedLifetimeID: expectedLifetimeID,
-                    publicationCorrelation: publicationCorrelation,
-                    diagnosticRootToken: diagnosticRootToken,
                     requiresFullResync: requiresFullResync
                 )
                 return
@@ -1138,9 +1068,6 @@ extension WorkspaceFileContextStore {
                 rootID: rootID,
                 deltas: deltas,
                 expectedLifetimeID: expectedLifetimeID,
-                servicePublicationSequence: servicePublicationSequence,
-                publicationCorrelation: publicationCorrelation,
-                diagnosticRootToken: diagnosticRootToken,
                 requiresFullResync: requiresFullResync
             )
             guard isRootLifetimeCurrent(rootID: rootID, expectedLifetimeID: expectedLifetimeID) else { return }
@@ -1156,9 +1083,6 @@ extension WorkspaceFileContextStore {
             rootID: UUID,
             deltas: [PreparedFileSystemDelta],
             expectedLifetimeID: UUID? = nil,
-            servicePublicationSequence: UInt64? = nil,
-            publicationCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
-            diagnosticRootToken: UUID? = nil,
             requiresFullResync: Bool = false
         ) async -> PublicationInvalidationRecorder {
             let recorder = PublicationInvalidationRecorder(preparedDeltaCount: deltas.count)
@@ -1167,9 +1091,6 @@ extension WorkspaceFileContextStore {
                     rootID: rootID,
                     deltas: deltas,
                     expectedLifetimeID: expectedLifetimeID,
-                    servicePublicationSequence: servicePublicationSequence,
-                    publicationCorrelation: publicationCorrelation,
-                    diagnosticRootToken: diagnosticRootToken,
                     requiresFullResync: requiresFullResync
                 )
             }
@@ -1180,198 +1101,49 @@ extension WorkspaceFileContextStore {
             rootID: UUID,
             deltas: [PreparedFileSystemDelta],
             expectedLifetimeID: UUID? = nil,
-            servicePublicationSequence: UInt64? = nil,
-            publicationCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
-            diagnosticRootToken: UUID? = nil,
             requiresFullResync: Bool = false
         ) async {
             await applyPreparedIndexDeltasBody(
                 rootID: rootID,
                 deltas: deltas,
                 expectedLifetimeID: expectedLifetimeID,
-                servicePublicationSequence: servicePublicationSequence,
-                publicationCorrelation: publicationCorrelation,
-                diagnosticRootToken: diagnosticRootToken,
                 requiresFullResync: requiresFullResync
             )
         }
     #endif
 
-    func codemapWatcherInvalidationCommands(
-        rootID: UUID,
-        deltas: [PreparedFileSystemDelta],
-        requiresFullResync: Bool
-    ) -> (rootCommand: CodemapInvalidationCommand?, pathCommands: [CodemapInvalidationCommand]) {
-        if requiresFullResync {
-            return (.watcherGap, [])
-        }
-        var commands: [CodemapInvalidationCommand] = []
-        for prepared in deltas {
-            switch prepared.delta {
-            case .fileAdded:
-                commands.append(.modified([prepared.relativePath]))
-            case .fileModified:
-                commands.append(.modified([prepared.relativePath]))
-            case .fileRemoved:
-                commands.append(.deleted([prepared.relativePath]))
-            case .folderRemoved:
-                let folderPath = StandardizedPath.relative(prepared.relativePath)
-                let descendantPaths = Set(
-                    rootStatesByID[rootID]?.fileIDsByRelativePath.keys.filter {
-                        $0 == folderPath || $0.hasPrefix(folderPath + "/")
-                    } ?? []
-                )
-                if !descendantPaths.isEmpty {
-                    commands.append(.deleted(descendantPaths))
-                }
-            case .folderAdded, .folderModified:
-                break
-            }
-        }
-        return (nil, commands)
-    }
-
     func applyPreparedIndexDeltasBody(
         rootID: UUID,
         deltas: [PreparedFileSystemDelta],
         expectedLifetimeID: UUID? = nil,
-        servicePublicationSequence: UInt64? = nil,
-        publicationCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
-        diagnosticRootToken: UUID? = nil,
         requiresFullResync: Bool = false
     ) async {
         guard isRootLifetimeCurrent(rootID: rootID, expectedLifetimeID: expectedLifetimeID) else { return }
-        var didCommitRepositoryMutation = false
-        let repositoryMutationFence = await beginCodemapRepositoryAuthorityMutationIfNeeded(
-            rootID: rootID,
-            deltas: deltas,
-            requiresFullResync: requiresFullResync
-        )
-        defer {
-            finishCodemapRootMutationFence(
-                repositoryMutationFence,
-                didCommitMutation: didCommitRepositoryMutation
-            )
+        let repositoryMutation: RootMutationToken? = if changesRepositoryLayout(deltas) {
+            await beginRootMutation(rootID: rootID)
+        } else {
+            nil
         }
+        defer { finishRootMutation(repositoryMutation) }
         let applicableDeltas = await preflightPreparedIndexDeltas(
             rootID: rootID,
             deltas: deltas,
             expectedLifetimeID: expectedLifetimeID
         )
         guard isRootLifetimeCurrent(rootID: rootID, expectedLifetimeID: expectedLifetimeID) else { return }
-        let invalidation = codemapWatcherInvalidationCommands(
+        applyPreparedIndexDeltaMutations(
             rootID: rootID,
             deltas: applicableDeltas,
             requiresFullResync: requiresFullResync
         )
-        if let rootCommand = invalidation.rootCommand {
-            // Same ownership rule as the repository-authority route above: the recovery that
-            // produced these deltas already holds this epoch, so it neither re-fences it nor waits
-            // on cleanup flights for it.
-            let recoveryOwnsApplication = codemapRecoveryOwnsCatalogApplication(rootID: rootID)
-            if repositoryMutationFence == nil, !recoveryOwnsApplication {
-                await fenceCodemapRootAuthority(rootIDs: [rootID], command: rootCommand)
-            }
-            guard isRootLifetimeCurrent(rootID: rootID, expectedLifetimeID: expectedLifetimeID) else { return }
-            applyPreparedIndexDeltaMutations(
-                rootID: rootID,
-                deltas: applicableDeltas,
-                requiresFullResync: requiresFullResync
-            )
-            didCommitRepositoryMutation = repositoryMutationFence != nil
-            // Publisher application has already revoked the old root codemap authority. Keep the
-            // derived cleanup flight retained/fenced, but do not hold the basic catalog publication
-            // open on its completion. Direct codemap-sensitive callers retain the synchronous fence.
-            if servicePublicationSequence == nil, !recoveryOwnsApplication {
-                await awaitCodemapCleanupFlights(rootIDs: [rootID])
-            }
-            if repositoryMutationFence == nil, let current = rootStatesByID[rootID] {
-                scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: WorkspaceCodemapRootEpoch(
-                    rootID: rootID,
-                    rootLifetimeID: current.lifetimeID
-                ))
-            }
-            return
-        }
-
-        if repositoryMutationFence != nil {
-            guard isRootLifetimeCurrent(rootID: rootID, expectedLifetimeID: expectedLifetimeID) else { return }
-            applyPreparedIndexDeltaMutations(
-                rootID: rootID,
-                deltas: applicableDeltas,
-                requiresFullResync: requiresFullResync
-            )
-            didCommitRepositoryMutation = true
-            return
-        }
-
-        let token: CodemapPathFenceToken? = if let servicePublicationSequence {
-            beginCodemapPathInvalidation(
-                rootID: rootID,
-                commands: invalidation.pathCommands,
-                publicationCorrelation: publicationCorrelation,
-                diagnosticRootToken: diagnosticRootToken,
-                servicePublicationSequence: servicePublicationSequence
-            ).token
-        } else {
-            await fenceCodemapPaths(
-                rootID: rootID,
-                commands: invalidation.pathCommands
-            )
-        }
-        var didCommitPathMutation = false
-        defer {
-            releaseCodemapPathFence(token, didCommitMutation: didCommitPathMutation)
-        }
-        guard isRootLifetimeCurrent(rootID: rootID, expectedLifetimeID: expectedLifetimeID) else { return }
-        withCodemapPathLocalCatalogMutation(rootID: rootID) {
-            applyPreparedIndexDeltaMutations(
-                rootID: rootID,
-                deltas: applicableDeltas,
-                requiresFullResync: requiresFullResync
-            )
-        }
-        #if DEBUG
-            if let recorder = Self.activePublicationInvalidationRecorder,
-               recorder.topologyInvalidationCount == 0
-            {
-                recorder.codemapInvalidationRequestCount += token?.standardizedRelativePaths.count ?? 0
-            }
-        #endif
-        didCommitPathMutation = true
     }
 
-    func beginCodemapRepositoryAuthorityMutationIfNeeded(
-        rootID: UUID,
-        deltas: [PreparedFileSystemDelta],
-        requiresFullResync: Bool
-    ) async -> CodemapRootMutationFenceToken? {
-        guard let state = rootStatesByID[rootID] else { return nil }
-        let rootEpoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
-        if requiresFullResync {
-            filesystemCodemapEvidenceByRootEpoch.removeValue(forKey: rootEpoch)
-        }
-        // Control-entry deltas produced by this root's own authority recovery stay under that
-        // recovery's barrier; detaching its owner again would deadlock it against the cleanup the
-        // detach creates.
-        guard !codemapRecoveryOwnsCatalogApplication(rootID: rootID) else { return nil }
-        let repositoryLayoutMayHaveChanged = deltas.contains { prepared in
+    private func changesRepositoryLayout(_ deltas: [PreparedFileSystemDelta]) -> Bool {
+        deltas.contains { prepared in
             let path = prepared.relativePath
             return path == ".git" || path.hasPrefix(".git/") || path == "HEAD" ||
                 path == "objects" || path.hasPrefix("objects/") || path == "refs" || path.hasPrefix("refs/")
         }
-        guard repositoryLayoutMayHaveChanged else { return nil }
-
-        filesystemCodemapEvidenceByRootEpoch.removeValue(forKey: rootEpoch)
-        recordCodemapGraphIndexBuildStoreEvent(
-            .repositoryAuthorityDetached,
-            rootEpoch: rootEpoch,
-            phase: .superseded
-        )
-        return await beginCodemapRootMutationFence(
-            rootID: rootID,
-            command: .repositoryAuthority
-        )
     }
 
     func preflightPreparedIndexDeltas(

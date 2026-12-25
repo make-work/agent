@@ -365,36 +365,6 @@ import XCTest
             XCTAssertEqual(Set([firstPair, secondPair]).count, 2)
         }
 
-        func testUnchangedCodemapPublicationDoesNotExhaustAdmissionSavePreparation() async throws {
-            let fixture = try await DurableAgentAdmissionFixture.make()
-            trackCleanup { await fixture.cleanup() }
-            let files = fixture.window.workspaceFilesViewModel
-            XCTAssertTrue(files.autoCodemapFiles.isEmpty)
-            var preparations = 0
-            fixture.window.workspaceManager.setWorkspaceSavePreparationDidFinishHandlerForTesting { @MainActor _, _, _ in
-                preparations += 1
-                // The root/selection reconciler can republish an unchanged empty list
-                // while off-main document preparation is suspended. Exercise the real
-                // Combine subscriber and drain its scheduled dirty-state callback.
-                files.setAutoCodemapFilesForTesting([])
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.main.async { continuation.resume() }
-                }
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.main.async { continuation.resume() }
-                }
-            }
-            defer { fixture.window.workspaceManager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil) }
-            let recorder = AdmissionProviderRecorder(expectedCount: 1, blockProviders: false)
-            _ = try await makeAgentRunStartService(window: fixture.window, recorder: recorder).execute(args: [
-                "op": .string("start"), "message": .string("unchanged selection must not veto admission"),
-                "detach": .bool(true), "timeout": .int(0)
-            ])
-            let count = await recorder.count()
-            XCTAssertEqual(count, 1)
-            XCTAssertEqual(preparations, 1, "No real workspace mutation occurred; the two-attempt retry budget must remain unused")
-        }
-
         func testUnchangedGitModePublicationDoesNotExhaustAdmissionSavePreparation() async throws {
             try await assertGitModePublicationDuringAdmissionSave(changesMode: false)
         }

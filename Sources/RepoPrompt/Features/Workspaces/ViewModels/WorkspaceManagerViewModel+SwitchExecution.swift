@@ -659,7 +659,7 @@ extension WorkspaceManagerViewModel {
         #endif
 
         // Finish primary root catalog/search hydration. Root shells attach as catalogs complete;
-        // watchers, slices and codemap scans are post-catalog work.
+        // watchers and slices are post-catalog work.
         overlayVisibilityGate.markRestoreStateReady()
         advanceWorkspaceSwitchOperation(operationID, to: .hydratingRoots)
         let hydrationJoinSpan = StartupPhaseLog.begin(.switchHydrationJoin, window: promptViewModel.windowID)

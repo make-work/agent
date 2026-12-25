@@ -509,9 +509,7 @@ final class WorkspaceRootCatalogCompactionTests: XCTestCase {
         await fixture.store.unloadRoot(id: fixture.root.id)
         XCTAssertFalse(held.lifetimeIsCurrent())
         let restarted = WorkspaceFileContextStore(
-            enableCatalogShardShadowValidation: false,
-            codeMapsGloballyDisabled: true,
-            codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
+            enableCatalogShardShadowValidation: false
         )
         addTeardownBlock {
             for root in await restarted.roots() {
@@ -625,12 +623,10 @@ final class WorkspaceRootCatalogCompactionTests: XCTestCase {
                 let files = await fixture.store.files(inRoot: fixture.root.id)
                 XCTAssertEqual(Set(files.map(\.id)), Set(snapshot.files.map(\.id)))
                 let folderRecords = await fixture.store.folders(inRoot: fixture.root.id)
-                let projectionValue = await fixture.store.catalogProjectionForTesting(rootID: fixture.root.id)
+                let projectionValue = await fixture.store.publishedCatalogForTesting(rootID: fixture.root.id)
                 let projection = try XCTUnwrap(projectionValue)
                 XCTAssertEqual(Set(folderRecords), Set(projection.folders))
                 XCTAssertEqual(projection.files, snapshot.files)
-                XCTAssertEqual(projection.languages.map { Optional($0) }, Array(repeating: SyntaxManager.shared.language(forFileExtension: "swift"), count: snapshot.files.count))
-                XCTAssertEqual(projection.indexByID, Dictionary(uniqueKeysWithValues: snapshot.files.enumerated().map { ($0.element.id, $0.offset) }))
                 assertParity(index, entries: snapshot.entries)
             }
             let after = await fixture.store.storeWorkDiagnosticsSnapshot()
@@ -686,7 +682,7 @@ final class WorkspaceRootCatalogCompactionTests: XCTestCase {
         let accepted = await fixture.store.publisherIngressDebugSnapshotForTesting(rootID: fixture.root.id)
         XCTAssertGreaterThan(accepted.acceptedServicePublicationSequence, stream.acceptedServicePublicationSequence)
         await fixture.store.waitUntilPublisherIngressAppliedForTesting(rootID: fixture.root.id, servicePublicationSequence: accepted.acceptedServicePublicationSequence)
-        let projection = await fixture.store.catalogProjectionForTesting(rootID: fixture.root.id)
+        let projection = await fixture.store.publishedCatalogForTesting(rootID: fixture.root.id)
         XCTAssertEqual(projection?.files.count, 7)
         let completed = await fixture.store.publisherIngressDebugSnapshotForTesting(rootID: fixture.root.id)
         XCTAssertEqual(completed.acceptedAppliedSequenceGap, 0)
@@ -751,9 +747,7 @@ final class WorkspaceRootCatalogCompactionTests: XCTestCase {
         }
         let store = WorkspaceFileContextStore(
             enableCatalogShardShadowValidation: false,
-            pathSearchCompactionPolicyForTesting: policy,
-            codeMapsGloballyDisabled: true,
-            codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
+            pathSearchCompactionPolicyForTesting: policy
         )
         addTeardownBlock {
             for root in await store.roots() {
@@ -851,5 +845,11 @@ final class WorkspaceRootCatalogCompactionTests: XCTestCase {
                 assertCandidates(index.search(query, limit: limit), fresh.search(query, limit: limit), file: file, line: line)
             }
         }
+    }
+}
+
+private extension WorkspaceFileContextStore {
+    func publishedCatalogForTesting(rootID: UUID) -> (files: [WorkspaceFileRecord], folders: [WorkspaceFolderRecord])? {
+        publishedRootCatalogShardsByRootID[rootID].map { ($0.files, $0.folders) }
     }
 }

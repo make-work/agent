@@ -45,14 +45,6 @@ extension WorkspaceManagerViewModel {
         if let deletionToken {
             deletionCancellationTokenByWorkspaceSwitchOperationID[operationID] = deletionToken
         }
-        #if DEBUG
-            if let newWorkspace {
-                debugRecordCodemapFullLoadAccepted(
-                    operationID: operationID,
-                    targetWorkspaceID: newWorkspace.id
-                )
-            }
-        #endif
         return operationID
     }
 
@@ -187,9 +179,6 @@ extension WorkspaceManagerViewModel {
                 "Workspace switch to \"\(targetName)\" was cancelled because deletion teardown timed out."
             )
             invalidateWorkspaceSearchReadiness()
-            #if DEBUG
-                debugRecordCodemapFullLoadCompletion(operationID: operationID, result: finalResult)
-            #endif
             finishWorkspaceSwitchOperation(operationID)
             return finalResult
         }
@@ -224,9 +213,6 @@ extension WorkspaceManagerViewModel {
         if finalResult.didSwitch, committedWorkspaceSwitchOperationID == operationID {
             clearWorkspaceSwitchBlockedNotice(blockedBy: operationID)
         }
-        #if DEBUG
-            debugRecordCodemapFullLoadCompletion(operationID: operationID, result: finalResult)
-        #endif
         finishWorkspaceSwitchOperation(operationID)
         return finalResult
     }

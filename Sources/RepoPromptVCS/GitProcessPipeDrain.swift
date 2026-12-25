@@ -11,7 +11,6 @@ package enum GitProcessRepositoryBinding {
     /// Deliberate app discovery only; MCP root grants use scoped layout resolution.
     case discovery
     case inferred
-    case exactObjectRead(GitRepositoryLayout)
     case exactWorktree(GitRepositoryLayout)
 }
 

@@ -790,7 +790,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("host-root-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let files = WorkspaceFileContextStore()
         let root = try await files.loadRoot(path: directory.path)
         addTeardownBlock { await files.unloadRoot(id: root.id) }
         var workspace = WorkspaceModel(name: "Host context", repoPaths: [directory.path])

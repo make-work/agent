@@ -699,15 +699,7 @@ import XCTest
                     )
                 }
             )
-            return WorkspaceFileContextStore(
-                host: host,
-                codemapRuntimeProvider: {
-                    throw WorkspaceFileContextStoreTestSupportError.codemapRuntimeDisabledInNonGitTestHost
-                },
-                codemapGitEligibilityProbe: WorkspaceFileContextStoreTestSupport.makeNonGitEligibilityProbe(),
-                codeMapsGloballyDisabled: true,
-                codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
-            )
+            return WorkspaceFileContextStore(host: host)
         }
 
         private struct DirectoryIdentity: Hashable {

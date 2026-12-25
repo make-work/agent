@@ -1,7 +1,6 @@
 import Combine
 import Foundation
 import RepoPromptAIContracts
-import RepoPromptCodeMapCore
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
@@ -126,28 +125,8 @@ extension PromptViewModel {
         tokenCountingViewModel.fileTokenInfo
     }
 
-    var codeMapFileCount: Int {
-        tokenCountingViewModel.codeMapFileCount
-    }
-
-    var codeMapTokenCount: Int {
-        tokenCountingViewModel.codeMapTokenCount
-    }
-
     var fileTreeContent: String {
         tokenCountingViewModel.fileTreeContent
-    }
-
-    var codeMapContent: String {
-        tokenCountingViewModel.codeMapContent
-    }
-
-    var scannedLanguages: Set<LanguageType> {
-        tokenCountingViewModel.scannedLanguages
-    }
-
-    var combinedTreeAndCodeMapContent: String {
-        tokenCountingViewModel.combinedTreeAndCodeMapContent
     }
 
     var tokenCalculationCompletedPublisher: PassthroughSubject<Void, Never> {
@@ -174,8 +153,6 @@ extension PromptViewModel {
         tokenCountingViewModel.tokenBreakdownDescription
     }
 
-    // Codemap coverage meta-injection removed; handled by the Discover system prompt.
-
     // MARK: - Token Calculation Methods (Delegates to TokenCountingViewModel)
 
     func startTokenCountUpdateTimer() {
@@ -196,22 +173,18 @@ extension PromptViewModel {
                 guard let self else {
                     return TokenCountingViewModel.TokenCalculationSettings(
                         fileTreeOption: .auto,
-                        codeMapUsage: .none,
                         filePathDisplayOption: .full,
                         includeFilesInClipboard: true,
                         duplicateUserInstructionsAtTop: false,
-                        onlyIncludeRootsWithSelectedFiles: true,
-                        codeMapsGloballyDisabled: true
+                        onlyIncludeRootsWithSelectedFiles: true
                     )
                 }
                 return TokenCountingViewModel.TokenCalculationSettings(
                     fileTreeOption: fileTreeOption,
-                    codeMapUsage: effectiveCopyCodeMapUsage(),
                     filePathDisplayOption: filePathDisplayOption,
                     includeFilesInClipboard: includeFilesInClipboard,
                     duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop,
-                    onlyIncludeRootsWithSelectedFiles: onlyIncludeRootsWithSelectedFiles,
-                    codeMapsGloballyDisabled: codeMapsGloballyDisabled
+                    onlyIncludeRootsWithSelectedFiles: onlyIncludeRootsWithSelectedFiles
                 )
             },
             getCopyContext: { [weak self] in
@@ -275,7 +248,6 @@ extension PromptViewModel {
             includeMetaPrompts: resolved.includeMetaPrompts,
             includeFileTree: resolved.rendersFileTree,
             fileTreeMode: effectiveTreeMode,
-            codeMapUsage: resolved.codeMapUsage,
             gitInclusion: resolved.gitInclusion,
             duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop
         )
@@ -396,7 +368,6 @@ extension PromptViewModel {
                             includeFiles: includeFiles,
                             includeUserPrompt: includeUserPrompt,
                             filePathDisplay: filePathDisplayOption,
-                            codemapPresentation: preAssembly.codemapPresentation,
                             includeDatetimeInUserInstructions: includeDatetime,
                             promptSectionsOrder: promptSectionsOrder,
                             disabledPromptSections: disabledPromptSections,
@@ -986,14 +957,9 @@ extension PromptViewModel {
             // Apply file tree setting
             fileTreeOption = cfg.fileTreeMode
 
-            // Apply raw preset codemap setting. A global override affects effective output only.
-            codeMapUsage = Self.resolveCopyCodeMapUsage(
-                isManualPreset: false,
-                customCodeMapUsage: nil,
-                presetCodeMapUsage: preset.codeMapUsage,
-                uiCodeMapUsage: codeMapUsage,
-                globallyDisabled: false
-            )
+            if let usage = preset.codeMapUsage {
+                codeMapUsage = usage
+            }
 
             // Apply git inclusion setting (3-way mapping)
             let gitMode: GitDiffInclusionMode = switch cfg.gitInclusion {
@@ -1215,8 +1181,7 @@ extension PromptViewModel {
         guard let resolved = resolvedPromptContext(from: chatPreset) else {
             throw ChatToolError.invalidParams("Chat Preset '\(chatPreset.name)' has no resolvable prompt context.")
         }
-        let activeConfig = applyingGlobalCodeMapOverride(resolved)
-        return OraclePromptConfiguration.capture(chatPreset: chatPreset, mode: mode, activeConfig: activeConfig, storedPrompts: storedPrompts, planningPrompt: customPlanningPrompt.isEmpty ? architectPrompt.content : customPlanningPrompt, chatPrompt: getChatPrompt(), metaInstructionsForChat: metaInstructionsForChat)
+        return OraclePromptConfiguration.capture(chatPreset: chatPreset, mode: mode, activeConfig: resolved, storedPrompts: storedPrompts, planningPrompt: customPlanningPrompt.isEmpty ? architectPrompt.content : customPlanningPrompt, chatPrompt: getChatPrompt(), metaInstructionsForChat: metaInstructionsForChat)
     }
 
     func packagePrompt(
@@ -1248,9 +1213,7 @@ extension PromptViewModel {
         if let gitInclusionOverride {
             resolvedConfig.gitInclusion = gitInclusionOverride
         }
-        let activeConfig = oraclePromptConfiguration == nil
-            ? applyingGlobalCodeMapOverride(resolvedConfig)
-            : resolvedConfig
+        let activeConfig = resolvedConfig
         let logicalSelection = selectionOverride ?? activeComposeTabStoredSelectionForPromptPackaging()
         let lookupContext = lookupContextOverride ?? allLoadedWorkspaceLookupContext()
 
@@ -1601,15 +1564,6 @@ extension PromptViewModel {
         // Check if the model's provider has an API key configured
         // This is more stable than array membership which can fail when enum definitions change
         return isProviderConfigured(for: model)
-    }
-
-    // MARK: - Code Map Methods
-
-    func handleCodeMapsGloballyDisabledChanged(_ disabled: Bool) {
-        guard codeMapsGloballyDisabled != disabled else { return }
-        setCodeMapsGloballyDisabled(disabled)
-        tokenCountingViewModel.markDirty(.codeMap.union(.fileTree))
-        isDirty = true
     }
 
     // MARK: - Utility

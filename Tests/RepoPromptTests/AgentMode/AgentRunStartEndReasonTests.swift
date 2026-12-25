@@ -22,7 +22,7 @@ final class AgentRunStartEndReasonTests: XCTestCase {
         for (change, reason) in expected {
             let (harness, session) = try makeBoundSession()
             let source = AgentSessionProviderInputRuntime.WorkspaceSource(
-                store: WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled), lookupSource: nil,
+                store: WorkspaceFileContextStore(), lookupSource: nil,
                 validation: .captured(isCurrent: { true }, validate: {
                     guard change == "stop during the input check" else { return change != "input" }
                     session.stopState.invalidateScheduledStarts()

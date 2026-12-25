@@ -1349,28 +1349,6 @@ extension WorkspaceFilesViewModel {
         return nil
     }
 
-    func bindGlobalCodeMapsSetting(_ settings: GlobalSettingsStore) {
-        globalCodeMapsSettingCancellable = settings.$codeMapsGloballyDisabled
-            .removeDuplicates()
-            .sink { [weak self] disabled in
-                guard let self else { return }
-                let revision = settings.codeMapSettingsSnapshot().globalSettingRevision
-                let store = workspaceFileContextStore
-                Task { await store.setCodeMapsGloballyDisabled(disabled, settingsRevision: revision) }
-            }
-    }
-
-    func bindNonGitCodeMapsSetting(_ settings: GlobalSettingsStore) {
-        nonGitCodeMapsSettingCancellable = settings.$nonGitCodeMapsEnabled
-            .removeDuplicates()
-            .sink { [weak self] enabled in
-                guard let self else { return }
-                let revision = settings.codeMapSettingsSnapshot().nonGitSettingRevision
-                let store = workspaceFileContextStore
-                Task { await store.setNonGitCodeMapsEnabled(enabled, settingsRevision: revision) }
-            }
-    }
-
     func subscribeToFileSystemPreferenceChanges() {
         fileSystemSettingsCancellable = NotificationCenter.default
             .publisher(for: .appSettingsFileSystemPreferencesDidChange)

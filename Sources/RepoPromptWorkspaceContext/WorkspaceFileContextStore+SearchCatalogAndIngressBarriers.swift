@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -1200,13 +1199,6 @@ extension WorkspaceFileContextStore {
             return LoadedRootCatalogReconciliation(succeeded: false, deltas: deltas)
         }
         return LoadedRootCatalogReconciliation(succeeded: true, deltas: deltas)
-    }
-
-    func loadedRoot(containing fullPath: String) -> WorkspaceRootRecord? {
-        rootStatesByID.values
-            .map(\.root)
-            .filter { fullPath == $0.standardizedFullPath || fullPath.hasPrefix($0.standardizedFullPath + "/") }
-            .max { $0.standardizedFullPath.count < $1.standardizedFullPath.count }
     }
 
     func relativePath(for fullPath: String, rootPath: String) -> String {

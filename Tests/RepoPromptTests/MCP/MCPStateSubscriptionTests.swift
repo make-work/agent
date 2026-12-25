@@ -562,7 +562,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
             worktreeIdentity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: physical))
             XCTAssertFalse(try XCTUnwrap(worktreeIdentity).isMain)
         }
-        let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let files = WorkspaceFileContextStore()
         let root = try await files.loadRoot(path: base.path)
         var workspace = WorkspaceModel(name: "Canonical tree", repoPaths: [base.path])
         var tab = ComposeTabState()

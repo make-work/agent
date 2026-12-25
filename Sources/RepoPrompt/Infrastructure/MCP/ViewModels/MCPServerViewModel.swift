@@ -388,7 +388,6 @@ final class MCPServerViewModel: ObservableObject {
         let selection: StoredSelection
         let promptText: String
         let selectedMetaPromptIDs: [UUID]
-        let codeMapUsage: String
         let includeUserPrompt: Bool
         let includeMetaPrompts: Bool
         let rendersFileTree: Bool

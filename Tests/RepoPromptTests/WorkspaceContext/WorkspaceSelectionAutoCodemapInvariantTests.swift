@@ -29,8 +29,7 @@ final class WorkspaceSelectionAutoCodemapInvariantTests: XCTestCase {
         let added = await service.addPaths(
             existing: initial,
             paths: [selectedB.path],
-            rawPaths: [selectedB.path],
-            mode: "full"
+            rawPaths: [selectedB.path]
         )
         XCTAssertEqual(added.selection.selectedPaths, [selectedA.path, selectedB.path])
         XCTAssertEqual(added.selection.manualCodemapPaths, [manual.path])
@@ -55,8 +54,7 @@ final class WorkspaceSelectionAutoCodemapInvariantTests: XCTestCase {
         let removed = await service.removePaths(
             existing: sliced.selection,
             paths: [selectedA.path],
-            rawPaths: [selectedA.path],
-            mode: "full"
+            rawPaths: [selectedA.path]
         )
         XCTAssertEqual(removed.selection.selectedPaths, [selectedB.path])
         XCTAssertEqual(removed.selection.manualCodemapPaths, [manual.path])
@@ -153,42 +151,6 @@ final class WorkspaceSelectionAutoCodemapInvariantTests: XCTestCase {
         let manualEncoded = try JSONEncoder().encode(currentManual)
         let legacyManual = try JSONDecoder().decode(LegacyStoredSelection.self, from: manualEncoded)
         XCTAssertTrue(legacyManual.autoCodemapPaths.isEmpty)
-    }
-
-    func testSelectionProductionPathContainsNoLegacyRelationshipCalls() throws {
-        let repoRoot = try RepoRoot.url()
-        let sourceDirectories = [
-            "Sources/RepoPromptWorkspaceContext/Selection",
-            "Sources/RepoPrompt/Features/WorkspaceFiles"
-        ]
-        let forbiddenCalls = [
-            "codemapFileAPIAggregate(",
-            "CodeMapExtractor.resolveReferencedFilePaths(",
-            "CodeMapExtractor.getAutoReferencedAPIs("
-        ]
-        var violations: [String] = []
-
-        for directory in sourceDirectories {
-            let directoryURL = repoRoot.appendingPathComponent(directory, isDirectory: true)
-            let enumerator = try XCTUnwrap(
-                FileManager.default.enumerator(
-                    at: directoryURL,
-                    includingPropertiesForKeys: [.isRegularFileKey],
-                    options: [.skipsHiddenFiles]
-                )
-            )
-            for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
-                let contents = try String(contentsOf: fileURL, encoding: .utf8)
-                for call in forbiddenCalls where contents.contains(call) {
-                    violations.append("\(RepoRoot.relativePath(for: fileURL, relativeTo: repoRoot)): \(call)")
-                }
-            }
-        }
-
-        XCTAssertTrue(
-            violations.isEmpty,
-            "Selection production paths must not call legacy codemap relationship APIs:\n\(violations.joined(separator: "\n"))"
-        )
     }
 
     private func makeRoot(named name: String) throws -> URL {

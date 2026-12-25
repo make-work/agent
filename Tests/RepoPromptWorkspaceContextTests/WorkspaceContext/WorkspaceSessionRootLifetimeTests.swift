@@ -246,7 +246,7 @@ final class WorkspaceSessionRootLifetimeTests: XCTestCase {
         do {
             let url = try makeRoot(name: "Teardown", marker: "TD")
             var store: WorkspaceFileContextStore? = WorkspaceFileContextStore(
-                codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
+
             )
             weak var weakStore = store
             let (cleanupTasks, continuation) = AsyncStream<Task<Void, Never>>.makeStream(

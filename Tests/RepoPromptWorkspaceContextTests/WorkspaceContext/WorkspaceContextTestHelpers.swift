@@ -41,9 +41,7 @@ extension XCTestCase {
             debugNowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
             unloadTerminationPolicy: WorkspaceRootUnloadTerminationPolicy = .production,
             enableCatalogShardShadowValidation: Bool = true,
-            pathSearchCompactionPolicyForTesting: WorkspacePathSearchCompactionPolicy = .production,
-            codeMapsGloballyDisabled: Bool = true,
-            codemapGraphIndexBuildLaunchPolicyForTesting: CodemapGraphIndexBuildLaunchPolicyForTesting = .disabled
+            pathSearchCompactionPolicyForTesting: WorkspacePathSearchCompactionPolicy = .production
         ) {
             self.init(
                 host: WorkspaceFileContextStoreTestSupport.makeNonGitHost(),
@@ -51,13 +49,7 @@ extension XCTestCase {
                 debugNowNanoseconds: debugNowNanoseconds,
                 unloadTerminationPolicy: unloadTerminationPolicy,
                 enableCatalogShardShadowValidation: enableCatalogShardShadowValidation,
-                pathSearchCompactionPolicyForTesting: pathSearchCompactionPolicyForTesting,
-                codemapRuntimeProvider: {
-                    throw WorkspaceFileContextStoreTestSupportError.codemapRuntimeDisabledInNonGitTestHost
-                },
-                codemapGitEligibilityProbe: WorkspaceFileContextStoreTestSupport.makeNonGitEligibilityProbe(),
-                codeMapsGloballyDisabled: codeMapsGloballyDisabled,
-                codemapGraphIndexBuildLaunchPolicyForTesting: codemapGraphIndexBuildLaunchPolicyForTesting
+                pathSearchCompactionPolicyForTesting: pathSearchCompactionPolicyForTesting
             )
         }
     }

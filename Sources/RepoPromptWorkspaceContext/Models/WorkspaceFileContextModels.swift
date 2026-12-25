@@ -457,13 +457,6 @@ struct WorkspaceResolvedCandidates: Equatable {
     let invalidPaths: [String]
 }
 
-struct WorkspaceCodemapOnlyCandidates: Equatable {
-    let candidates: [WorkspaceFileRecord]
-    let resolvedMap: [String: String]
-    let invalidPaths: [String]
-    let codemapUnavailable: [String]
-}
-
 package struct WorkspaceRootRecord: Identifiable, Equatable, Hashable {
     package let id: UUID
     package let name: String
@@ -669,7 +662,6 @@ struct ResolvedWorkspaceSelection: Equatable {
 package struct ResolvedPromptFileEntry: Identifiable, Equatable {
     package let id: ResolvedPromptFileEntryID
     package let file: WorkspaceFileRecord
-    package let isCodemap: Bool
     package let lineRanges: [LineRange]?
     package let mode: PromptFileEntryMode
     package let loadedContent: String?
@@ -678,7 +670,6 @@ package struct ResolvedPromptFileEntry: Identifiable, Equatable {
 
     package init(
         file: WorkspaceFileRecord,
-        isCodemap: Bool = false,
         lineRanges: [LineRange]? = nil,
         mode: PromptFileEntryMode = .fullFile,
         loadedContent: String? = nil,
@@ -687,7 +678,6 @@ package struct ResolvedPromptFileEntry: Identifiable, Equatable {
     ) {
         id = ResolvedPromptFileEntryID(fileID: file.id, mode: mode, lineRanges: lineRanges)
         self.file = file
-        self.isCodemap = isCodemap
         self.lineRanges = lineRanges
         self.mode = mode
         self.loadedContent = loadedContent
@@ -705,17 +695,14 @@ package struct ResolvedPromptFileBlockRecord: Equatable {
     package let entry: ResolvedPromptFileEntry
     package let file: WorkspaceFileRecord
     package let text: String
-    package let isCodemap: Bool
     package init(
         entry: ResolvedPromptFileEntry,
         file: WorkspaceFileRecord,
-        text: String,
-        isCodemap: Bool
+        text: String
     ) {
         self.entry = entry
         self.file = file
         self.text = text
-        self.isCodemap = isCodemap
     }
 }
 
@@ -734,7 +721,6 @@ package struct ResolvedPromptFileEntryID: Hashable {
 package enum PromptFileEntryMode: Hashable {
     case fullFile
     case sliced
-    case codemap
 }
 
 package struct WorkspaceExternalReadableFile: Equatable, Hashable {
