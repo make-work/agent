@@ -1381,4 +1381,80 @@ final class AgentSessionLinkStatusPillSyncScopeTests: XCTestCase {
         bridge.freezeForTermination()
         XCTAssertTrue(bridge.presentation.linkSnapshot.isFrozenForTermination)
     }
+
+    func testMCPResidentOverseerValueReadsPublishedPassiveAttentionWithoutBridge() throws {
+        let fixture = try makeFixture()
+        let queueEpoch = UUID()
+        let targetEndpoint = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID())
+        let reference = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        let attention = AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest(
+            occurrence: .init(queueEpoch: queueEpoch, reference: reference, attentionSequence: 1),
+            targetEndpoint: targetEndpoint,
+            targetSessionID: targetEndpoint.sessionID,
+            requestedAt: Date(timeIntervalSince1970: 100),
+            displayName: "Worker",
+            status: .running
+        )
+        let snapshot = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: fixture.endpoint,
+            queueEpoch: queueEpoch,
+            queueRevision: 1,
+            linkSetRevision: 1,
+            isEnabled: true,
+            isDeliverable: true,
+            entries: [],
+            attentionRequests: [attention],
+            unacknowledgedOverflowCount: 0,
+            overflowProduced: 0,
+            autoWakeLanes: []
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: fixture.endpoint)
+
+        let counts = (idle: 1, running: 0, awaitingUser: 1, unavailable: 0)
+        let value = AgentModeViewModel.mcpResidentOverseerValue(
+            session: fixture.session,
+            endpoint: fixture.endpoint,
+            counts: counts
+        )
+        XCTAssertEqual(value.objectValue?["pending_attention"]?.intValue, 1)
+        XCTAssertEqual(value.objectValue?["lane_count"]?.intValue, 2)
+
+        // A mismatched endpoint incarnation must fail closed to 0 rather than borrowing the published queue.
+        let staleEndpoint = DomainAgentSessionLinkEndpointIdentity(
+            windowID: fixture.endpoint.windowID,
+            workspaceID: fixture.endpoint.workspaceID,
+            tabID: fixture.endpoint.tabID,
+            sessionID: fixture.endpoint.sessionID,
+            persistentBindingGeneration: UUID(),
+            bindingTransitionGeneration: fixture.endpoint.bindingTransitionGeneration
+        )
+        let staleValue = AgentModeViewModel.mcpResidentOverseerValue(
+            session: fixture.session,
+            endpoint: staleEndpoint,
+            counts: counts
+        )
+        XCTAssertEqual(staleValue.objectValue?["pending_attention"]?.intValue, 0)
+    }
+
+    func testResolveSidebarTargetCandidateAwaitsBridgeAndMapsAlreadyLinked() async throws {
+        WindowStatesManager.shared.attachAgentSessionLinkBridge()
+        let fixture = try makeFixture()
+        let published = props(endpoint: fixture.endpoint, outboundCount: 1)
+        let existingTargetID = try XCTUnwrap(published.outbound.first?.targetSessionID)
+        fixture.viewModel.agentSessionLinkPublishProjection(published, to: fixture.endpoint)
+
+        let alreadyLinked = await fixture.viewModel.resolveSidebarTargetCandidate(
+            rawSessionID: existingTargetID.uuidString,
+            observerEndpoint: fixture.endpoint
+        )
+        XCTAssertEqual(alreadyLinked, .success(.alreadyLinked))
+
+        let malformed = await fixture.viewModel.resolveSidebarTargetCandidate(
+            rawSessionID: "not-a-uuid",
+            observerEndpoint: fixture.endpoint
+        )
+        guard case .failure = malformed else {
+            return XCTFail("Expected malformed target ID to fail, got \(malformed)")
+        }
+    }
 }

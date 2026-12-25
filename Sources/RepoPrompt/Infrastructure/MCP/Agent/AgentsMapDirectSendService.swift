@@ -4,8 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
 
-@MainActor
-protocol AgentsMapDirectSendBackend {
+protocol AgentsMapDirectSendBackend: Sendable {
     func resolve(_ lookup: AgentsMapDirectSend.Lookup, epoch: UUID) async -> AgentsMapDirectSend.Response
     func pending(_ target: AgentsMapDirectSend.PendingTarget, epoch: UUID) async -> AgentsMapDirectSend.Response
     func submit(
@@ -31,11 +30,10 @@ protocol AgentsMapDirectSendBackend {
     ) async -> AgentsMapDirectSend.Response
 }
 
-@MainActor
-final class AgentsMapDirectSendService {
+actor AgentsMapDirectSendService {
     typealias Wire = AgentsMapDirectSend
-    typealias ResolveHandler = @MainActor (Wire.Lookup, UUID) async -> Wire.Response
-    typealias LegacySubmitHandler = @MainActor (UUID, Wire.Target, String, AgentExternalInputMetadata) async -> Wire.Response
+    typealias ResolveHandler = @Sendable (Wire.Lookup, UUID) async -> Wire.Response
+    typealias LegacySubmitHandler = @Sendable (UUID, Wire.Target, String, AgentExternalInputMetadata) async -> Wire.Response
 
     private struct LegacyBackend: AgentsMapDirectSendBackend {
         let resolveHandler: ResolveHandler
@@ -92,7 +90,7 @@ final class AgentsMapDirectSendService {
     }
 
     let epoch: UUID
-    private let now: () -> ContinuousClock.Instant
+    private let now: @Sendable () -> ContinuousClock.Instant
     private let connection: AgentsMapConnection
     private let backend: any AgentsMapDirectSendBackend
     /// There is exactly one admitted namespace: the local app/user integration principal.
@@ -100,7 +98,7 @@ final class AgentsMapDirectSendService {
 
     init(
         epoch: UUID = UUID(),
-        now: @escaping () -> ContinuousClock.Instant = { .now },
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
         connection: AgentsMapConnection,
         backend: any AgentsMapDirectSendBackend = AgentsMapDirectSendRoutingBackend()
     ) {
@@ -110,9 +108,9 @@ final class AgentsMapDirectSendService {
         self.backend = backend
     }
 
-    convenience init(
+    init(
         epoch: UUID = UUID(),
-        now: @escaping () -> ContinuousClock.Instant = { .now },
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
         connection: AgentsMapConnection,
         resolve: @escaping ResolveHandler,
         submit: @escaping LegacySubmitHandler
@@ -257,7 +255,7 @@ final class AgentsMapDirectSendService {
         target: Wire.Target?,
         digest: SHA256.Digest,
         request: Wire.Request,
-        operation: @escaping @MainActor () async -> Wire.Response
+        operation: @escaping @Sendable () async -> Wire.Response
     ) async -> Wire.Response {
         if let entry = retainedEntry(id) {
             guard entry.channel == channel, entry.target == target, entry.digest == digest else {
@@ -281,10 +279,7 @@ final class AgentsMapDirectSendService {
         let reservation = UUID()
         let task = Task {
             let reply = await operation()
-            let waiter = entries[id]?.waiter
-            entries[id]?.waiter = nil
-            entries[id]?.settlement = .terminal(reply, expires: now().advanced(by: Self.ttl))
-            waiter?.resume(returning: reply)
+            await self.finishReservation(id: id, reservation: reservation, reply: reply)
         }
         entries[id] = Entry(channel: channel, target: target, digest: digest, reservation: reservation, settlement: .inFlight(task))
         let pending = Self.refusal(request, status: .error, code: .inProgress, unknown: true)
@@ -299,13 +294,25 @@ final class AgentsMapDirectSendService {
                 }
             }
         } onCancel: {
-            Task { @MainActor in
-                guard self.entries[id]?.reservation == reservation else { return }
-                let waiter = self.entries[id]?.waiter
-                self.entries[id]?.waiter = nil
-                waiter?.resume(returning: pending)
+            Task {
+                await self.cancelWaiter(id: id, reservation: reservation, pending: pending)
             }
         }
+    }
+
+    private func finishReservation(id: UUID, reservation: UUID, reply: Wire.Response) {
+        guard entries[id]?.reservation == reservation else { return }
+        let waiter = entries[id]?.waiter
+        entries[id]?.waiter = nil
+        entries[id]?.settlement = .terminal(reply, expires: now().advanced(by: Self.ttl))
+        waiter?.resume(returning: reply)
+    }
+
+    private func cancelWaiter(id: UUID, reservation: UUID, pending: Wire.Response) {
+        guard entries[id]?.reservation == reservation else { return }
+        let waiter = entries[id]?.waiter
+        entries[id]?.waiter = nil
+        waiter?.resume(returning: pending)
     }
 
     private static func answerDigestFields(_ answer: Wire.RespondAnswer) -> [String?] {

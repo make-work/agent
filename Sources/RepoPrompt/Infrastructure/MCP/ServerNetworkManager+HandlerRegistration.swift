@@ -144,11 +144,7 @@ extension ServerNetworkManager {
     func admittedDirectSendService(connectionID: UUID, clientName: String) async -> AgentsMapDirectSendService? {
         guard await agentsMapConnectionIsAdmitted(connectionID, clientName: clientName) else { return nil }
         if let existing = agentsMapDirectSendService { return existing }
-        let created = await AppDomainRuntimeComposition.makeAgentsMapDirectSendService()
-        // Creation crosses to MainActor. A disconnected or replaced peer cannot use
-        // the newly materialized ledger to reserve a request or read a receipt.
-        guard await agentsMapConnectionIsAdmitted(connectionID, clientName: clientName) else { return nil }
-        if let existing = agentsMapDirectSendService { return existing }
+        let created = AppDomainRuntimeComposition.makeAgentsMapDirectSendService()
         agentsMapDirectSendService = created
         return created
     }

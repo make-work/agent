@@ -52,7 +52,7 @@ final class AppOversightConfirmation: ObservableObject {
     private let resolve: (Set<UUID>, Bool) -> [UUID: [Candidate]]
     private let workspaceName: (Candidate) -> String?
     private let authority: DomainAgentSessionLinkAuthority
-    private let bridge: AgentSessionLinkRuntimeBridge
+    private let bridge: AgentSessionLinkRuntimeBridge?
     private lazy var panel: NSPanel = makePanel()
     private var pendingPreview: (operations: [Operation], showPanel: Bool)?
 
@@ -64,7 +64,7 @@ final class AppOversightConfirmation: ObservableObject {
                     .workspaceManager.workspace(withID: candidate.workspaceID)?.name
             },
             authority: AgentSessionLinkRuntimeBridge.sharedLinkAuthority,
-            bridge: AgentSessionLinkRuntimeBridge.shared
+            bridge: nil
         )
     }
 
@@ -72,7 +72,7 @@ final class AppOversightConfirmation: ObservableObject {
         resolve: @escaping (Set<UUID>, Bool) -> [UUID: [Candidate]],
         workspaceName: @escaping (Candidate) -> String? = { _ in nil },
         authority: DomainAgentSessionLinkAuthority,
-        bridge: AgentSessionLinkRuntimeBridge
+        bridge: AgentSessionLinkRuntimeBridge? = nil
     ) {
         self.resolve = resolve
         self.workspaceName = workspaceName
@@ -183,16 +183,21 @@ final class AppOversightConfirmation: ObservableObject {
             return issue
         }
         guard current == row.reference else { return "The link changed. Open the request again." }
+        let activeBridge: AgentSessionLinkRuntimeBridge = if let bridge {
+            bridge
+        } else {
+            await AgentSessionLinkRuntimeBridge.shared
+        }
         switch row.operation.action {
         case .link:
-            let result = await bridge.addMonitorLink(observerEndpoint: observer, targetEndpoint: target)
+            let result = await activeBridge.addMonitorLink(observerEndpoint: observer, targetEndpoint: target)
             if case .alreadyLinked = result {
                 return "Already linked."
             }
             return result.failureMessage ?? "Linked."
         case .unlink:
             guard let current else { return "Not linked." }
-            let result = await bridge.stopMonitorLink(
+            let result = await activeBridge.stopMonitorLink(
                 observerEndpoint: observer, targetEndpoint: target, expectedReference: current
             )
             return result.failureMessage ?? (result == .stopped ? "Unlinked." : "Not linked.")

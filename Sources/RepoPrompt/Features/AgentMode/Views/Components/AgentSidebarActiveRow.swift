@@ -315,7 +315,7 @@ struct AgentSidebarActiveRow: View, Equatable {
             guard let endpoint = resolveTargetEndpoint?(), let agentModeVM = actions.agentModeVM else {
                 return .failure(AgentOversightResolutionMessage(message: AgentOversightUICopy.staleSelectionMessage))
             }
-            return agentModeVM.resolveSidebarTargetCandidate(rawSessionID: raw, observerEndpoint: endpoint)
+            return await agentModeVM.resolveSidebarTargetCandidate(rawSessionID: raw, observerEndpoint: endpoint)
         }
 
         AgentSessionRow(

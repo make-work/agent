@@ -87,7 +87,7 @@ enum AgentOversightLinkConfirmation {
         _ alert: NSAlert,
         windowID: Int?
     ) async -> NSApplication.ModalResponse {
-        let window = AgentSessionLinkRuntimeBridge.shared
+        let window = await AgentSessionLinkRuntimeBridge.shared
             .agentSessionLinkSheetWindow(windowID: windowID)
         guard let window, !window.isSheet, window.attachedSheet == nil else {
             return alert.runModal()

@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import os
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
@@ -3370,11 +3371,10 @@ final class AgentRunStartBudgetTests: XCTestCase {
 final class AgentsMapDirectSendTests: XCTestCase {
     private typealias Wire = AgentsMapDirectSend
 
-    @MainActor
-    private final class Gate {
-        var waiting: CheckedContinuation<Void, Never>?
-        var entered: CheckedContinuation<Void, Never>?
-        var calls = 0
+    private actor Gate {
+        private var waiting: CheckedContinuation<Void, Never>?
+        private var entered: CheckedContinuation<Void, Never>?
+        private(set) var calls = 0
 
         func hold() async {
             calls += 1
@@ -3409,8 +3409,8 @@ final class AgentsMapDirectSendTests: XCTestCase {
 
     func testDisconnectDoesNotReleaseReservationOrRepeatTheWrite() async throws {
         let gate = Gate()
-        var instant = ContinuousClock.now
-        let service = AgentsMapDirectSendService(now: { instant }, connection: makeTestConnection(), resolve: AgentsMapDirectSendRouting.resolve, submit: { id, target, _, _ in
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let service = AgentsMapDirectSendService(now: { clock.withLock { $0 } }, connection: makeTestConnection(), resolve: AgentsMapDirectSendRouting.resolve, submit: { id, target, _, _ in
             await gate.hold()
             return .receipt(
                 id: id, status: .sent, accepted: true, persisted: false, dispatched: true,
@@ -3424,7 +3424,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
         let disconnected = Task { await service.handle(request) }
         await gate.waitForAdmission()
         disconnected.cancel()
-        instant = instant.advanced(by: .seconds(24 * 3600))
+        clock.withLock { $0 = $0.advanced(by: .seconds(24 * 3600)) }
 
         let duplicate = await service.handle(request)
         XCTAssertEqual(reason(duplicate), .init(.inProgress, acceptanceUnknown: true))
@@ -3439,7 +3439,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
 
         let cancelledWait = await disconnected.value
         XCTAssertEqual(reason(cancelledWait), .init(.inProgress, acceptanceUnknown: true))
-        gate.release()
+        await gate.release()
         try await AsyncTestWait.waitUntil("detached Agents Map settlement") {
             let response = await service.handle(lookup)
             if case .receipt(_, .sent, _, _, _, _, _, _) = response { return true }
@@ -3448,21 +3448,22 @@ final class AgentsMapDirectSendTests: XCTestCase {
         let reply = await service.handle(lookup)
         let repeated = await service.handle(request)
         XCTAssertEqual(repeated, reply)
-        XCTAssertEqual(gate.calls, 1)
+        let totalCalls = await gate.calls
+        XCTAssertEqual(totalCalls, 1)
 
-        instant = instant.advanced(by: .seconds(899))
+        clock.withLock { $0 = $0.advanced(by: .seconds(899)) }
         let notExpired = await service.handle(lookup)
         XCTAssertEqual(notExpired, reply)
-        instant = instant.advanced(by: .seconds(1))
+        clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
         let expired = await service.handle(lookup)
         XCTAssertEqual(reason(expired), .init(.receiptUnavailable, acceptanceUnknown: true))
     }
 
     func testFullLedgerDoesNotEvictAndExpiredEntriesArePrunedOnNewSubmit() async throws {
-        var instant = ContinuousClock.now
-        var calls = 0
-        let service = AgentsMapDirectSendService(now: { instant }, connection: makeTestConnection(), resolve: AgentsMapDirectSendRouting.resolve, submit: { id, target, text, _ in
-            calls += 1
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let service = AgentsMapDirectSendService(now: { clock.withLock { $0 } }, connection: makeTestConnection(), resolve: AgentsMapDirectSendRouting.resolve, submit: { id, target, text, _ in
+            calls.withLock { $0 += 1 }
             return AgentsMapDirectSendService.refusal(.submit(id: id, target: target, text: text), status: .busy, code: .notSendable)
         })
         let target = try target(epoch: service.epoch)
@@ -3476,17 +3477,17 @@ final class AgentsMapDirectSendTests: XCTestCase {
         XCTAssertEqual(reason(full), .init(.ledgerFull))
         let retained = await service.handle(.receipt(id: firstID, appEpoch: service.epoch))
         XCTAssertEqual(retained, first)
-        XCTAssertEqual(calls, 512)
-        instant = instant.advanced(by: .seconds(900))
+        XCTAssertEqual(calls.withLock { $0 }, 512)
+        clock.withLock { $0 = $0.advanced(by: .seconds(900)) }
         let afterExpiry = await service.handle(overflow)
         XCTAssertEqual(reason(afterExpiry), .init(.notSendable))
-        XCTAssertEqual(calls, 513)
+        XCTAssertEqual(calls.withLock { $0 }, 513)
     }
 
     func testExternalClientSharesCapacityButNotReceiptOrIdempotencyDomain() async throws {
-        var calls = 0
+        let calls = OSAllocatedUnfairLock(initialState: 0)
         let service = AgentsMapDirectSendService(connection: makeTestConnection(), resolve: AgentsMapDirectSendRouting.resolve, submit: { id, target, text, _ in
-            calls += 1
+            calls.withLock { $0 += 1 }
             return AgentsMapDirectSendService.refusal(.submit(id: id, target: target, text: text), status: .busy, code: .notSendable)
         })
         let target = try target(epoch: service.epoch)
@@ -3511,7 +3512,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
         XCTAssertEqual(reason(externalReceipt), .init(.receiptUnavailable, acceptanceUnknown: true))
         let externalSubmit = await service.handleExternalClient(.submit(id: legacyID, target: target, message: "legacy", clientLabel: nil, context: nil))
         XCTAssertEqual(reason(externalSubmit), .init(.keyConflict))
-        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(calls.withLock { $0 }, 2)
     }
 
     func testPriorEpochCannotAdmitAndLookupCannotDisproveAnEarlierSend() async throws {
@@ -3559,12 +3560,12 @@ final class AgentsMapDirectSendTests: XCTestCase {
         let recordURL = dir.appendingPathComponent(AgentsMapConnection.recordFileName)
         let connection = AgentsMapConnection(recordURL: recordURL)
 
-        var recordedMetadata: [AgentExternalInputMetadata] = []
-        var resolveCalls = 0
+        let recordedMetadata = OSAllocatedUnfairLock(initialState: [AgentExternalInputMetadata]())
+        let resolveCalls = OSAllocatedUnfairLock(initialState: 0)
         let service = AgentsMapDirectSendService(
             connection: connection,
             resolve: { _, epoch in
-                resolveCalls += 1
+                resolveCalls.withLock { $0 += 1 }
                 let resolvedTarget = try! Wire.Target(
                     windowID: 4, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
                     appEpoch: epoch, persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
@@ -3572,7 +3573,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
                 return .resolve(status: .ready, target: resolvedTarget, reason: nil)
             },
             submit: { id, target, _, metadata in
-                recordedMetadata.append(metadata)
+                recordedMetadata.withLock { $0.append(metadata) }
                 return .receipt(
                     id: id, status: .sent, accepted: true, persisted: true, dispatched: true,
                     transcriptItemID: UUID().uuidString, target: target, reason: nil
@@ -3591,7 +3592,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
         guard case .receipt(legacyID, .sent, true, true, true, _, target, nil) = legacyReply else {
             return XCTFail("Expected legacy delivery, got \(legacyReply)")
         }
-        XCTAssertEqual(recordedMetadata.last?.origin, .agentsMap)
+        XCTAssertEqual(recordedMetadata.withLock { $0.last }?.origin, .agentsMap)
         XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
 
         // Connect and verify trusted token vs omitted token while connected.
@@ -3602,7 +3603,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
         guard case .receipt(_, .sent, true, true, true, _, target, nil) = unverifiedWhileConnected else {
             return XCTFail("Expected unverified bridge delivery while connected")
         }
-        XCTAssertEqual(recordedMetadata.last?.origin, .agentsMap)
+        XCTAssertEqual(recordedMetadata.withLock { $0.last }?.origin, .agentsMap)
 
         let trustedID = UUID()
         let trustedReply = await service.handle(
@@ -3611,8 +3612,8 @@ final class AgentsMapDirectSendTests: XCTestCase {
         guard case .receipt(trustedID, .sent, true, true, true, _, target, nil) = trustedReply else {
             return XCTFail("Expected trusted delivery, got \(trustedReply)")
         }
-        XCTAssertEqual(recordedMetadata.last?.origin, .connectedAgentsMap)
-        XCTAssertEqual(recordedMetadata.last?.clientLabel, "Agents Map")
+        XCTAssertEqual(recordedMetadata.withLock { $0.last }?.origin, .connectedAgentsMap)
+        XCTAssertEqual(recordedMetadata.withLock { $0.last }?.clientLabel, "Agents Map")
 
         // Same request ID with vs without token -> key_conflict.
         let originConflict1 = await service.handle(
@@ -3625,21 +3626,21 @@ final class AgentsMapDirectSendTests: XCTestCase {
         XCTAssertEqual(reason(originConflict2), .init(.keyConflict))
 
         // Bad token on lookup, submit, and receipt: invalid_bearer_token, acceptance_unknown true only for receipt.
-        let countBeforeBad = recordedMetadata.count
-        let resolveBeforeBad = resolveCalls
+        let countBeforeBad = recordedMetadata.withLock { $0.count }
+        let resolveBeforeBad = resolveCalls.withLock { $0 }
         let badLookup = await service.handle(.request(.resolve(lookup), bearerToken: "wrong"))
         guard case let .resolve(.error, nil, badLookupReason?) = badLookup else {
             return XCTFail("Expected lookup refusal, got \(badLookup)")
         }
         XCTAssertEqual(badLookupReason, .init(.invalidBearerToken, acceptanceUnknown: false))
-        XCTAssertEqual(resolveCalls, resolveBeforeBad)
+        XCTAssertEqual(resolveCalls.withLock { $0 }, resolveBeforeBad)
 
         let retryAfterBadID = UUID()
         let badSubmit = await service.handle(
             .request(.submit(id: retryAfterBadID, target: target, text: "retry"), bearerToken: "wrong")
         )
         XCTAssertEqual(reason(badSubmit), .init(.invalidBearerToken, acceptanceUnknown: false))
-        XCTAssertEqual(recordedMetadata.count, countBeforeBad)
+        XCTAssertEqual(recordedMetadata.withLock { $0.count }, countBeforeBad)
 
         let badReceipt = await service.handle(
             .request(.receipt(id: trustedID, appEpoch: service.epoch), bearerToken: "wrong")
@@ -3664,7 +3665,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
         guard case .receipt(retryAfterBadID, .sent, true, true, true, _, target, nil) = afterBadReply else {
             return XCTFail("Expected retry with valid token to succeed, got \(afterBadReply)")
         }
-        XCTAssertEqual(recordedMetadata.count, countBeforeBad + 1)
+        XCTAssertEqual(recordedMetadata.withLock { $0.count }, countBeforeBad + 1)
 
         // Reconnect: retry same request ID replays original receipt with one dispatch; receipt works with no token and new token, fails with old token.
         let token2 = try await connectToken(connection)
@@ -3672,7 +3673,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
             .request(.submit(id: trustedID, target: target, text: "owner"), bearerToken: token2)
         )
         XCTAssertEqual(replayAfterReconnect, trustedReply)
-        XCTAssertEqual(recordedMetadata.count, countBeforeBad + 1)
+        XCTAssertEqual(recordedMetadata.withLock { $0.count }, countBeforeBad + 1)
         let receiptNoToken = await service.handle(.request(.receipt(id: trustedID, appEpoch: service.epoch), bearerToken: nil))
         XCTAssertEqual(receiptNoToken, trustedReply)
         let receiptNewToken = await service.handle(.request(.receipt(id: trustedID, appEpoch: service.epoch), bearerToken: token2))
@@ -3739,7 +3740,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
     }
 
     func testV11OpsAuthBoundariesIdempotencyAndConflicts() async throws {
-        final class MockBackend: AgentsMapDirectSendBackend {
+        actor MockBackend: AgentsMapDirectSendBackend {
             var pendingCalls = 0
             var respondCalls = 0
             var stopCalls = 0
@@ -3828,7 +3829,8 @@ final class AgentsMapDirectSendTests: XCTestCase {
         guard case .pending(.none, _?, nil, nil) = readOnlyPending else {
             return XCTFail("Expected read-only pending without token, got \(readOnlyPending)")
         }
-        XCTAssertEqual(backend.pendingCalls, 1)
+        let pendingCount1 = await backend.pendingCalls
+        XCTAssertEqual(pendingCount1, 1)
         let badPending = await service.handle(.request(.pending(.lookup(lookup)), bearerToken: "wrong"))
         guard case let .pending(.error, nil, nil, badPendingReason?) = badPending else {
             return XCTFail("Expected invalid_bearer_token on pending, got \(badPending)")
@@ -3839,7 +3841,8 @@ final class AgentsMapDirectSendTests: XCTestCase {
             return XCTFail("Expected epoch_mismatch on stale pending target, got \(stalePending)")
         }
         XCTAssertEqual(stalePendingReason, .init(.epochMismatch, acceptanceUnknown: false))
-        XCTAssertEqual(backend.pendingCalls, 1)
+        let pendingCount2 = await backend.pendingCalls
+        XCTAssertEqual(pendingCount2, 1)
 
         // respond, stop, create MUST require a valid bearer_token (omitted and wrong both fail with invalid_bearer_token).
         let respondReq = Wire.Request.respond(id: UUID(), target: target, interactionID: interactionID, answer: .question(options: ["Yes"], text: nil))
@@ -3851,15 +3854,19 @@ final class AgentsMapDirectSendTests: XCTestCase {
                 XCTAssertEqual(reason(refused), .init(.invalidBearerToken, acceptanceUnknown: false))
             }
         }
-        XCTAssertEqual(backend.respondCalls, 0)
-        XCTAssertEqual(backend.stopCalls, 0)
-        XCTAssertEqual(backend.createCalls, 0)
+        let respondCount0 = await backend.respondCalls
+        let stopCount0 = await backend.stopCalls
+        let createCount0 = await backend.createCalls
+        XCTAssertEqual(respondCount0, 0)
+        XCTAssertEqual(stopCount0, 0)
+        XCTAssertEqual(createCount0, 0)
 
         // Valid bearer_token executes each op idempotently and replays receipts.
         let r1 = await service.handle(.request(respondReq, bearerToken: token))
         let r2 = await service.handle(.request(respondReq, bearerToken: token))
         XCTAssertEqual(r1, r2)
-        XCTAssertEqual(backend.respondCalls, 1)
+        let respondCount1 = await backend.respondCalls
+        XCTAssertEqual(respondCount1, 1)
         if case let .respond(rid, _, _, _) = respondReq {
             let conflict = await service.handle(.request(
                 .respond(id: rid, target: target, interactionID: interactionID, answer: .question(options: ["No"], text: nil)),
@@ -3873,7 +3880,8 @@ final class AgentsMapDirectSendTests: XCTestCase {
         let s1 = await service.handle(.request(stopReq, bearerToken: token))
         let s2 = await service.handle(.request(stopReq, bearerToken: token))
         XCTAssertEqual(s1, s2)
-        XCTAssertEqual(backend.stopCalls, 1)
+        let stopCount1 = await backend.stopCalls
+        XCTAssertEqual(stopCount1, 1)
         if case let .stop(sid, _, _) = stopReq {
             let conflict = await service.handle(.request(.stop(id: sid, target: target, turnID: UUID()), bearerToken: token))
             XCTAssertEqual(reason(conflict), .init(.keyConflict))
@@ -3882,10 +3890,12 @@ final class AgentsMapDirectSendTests: XCTestCase {
         let c1 = await service.handle(.request(createReq, bearerToken: token))
         let c2 = await service.handle(.request(createReq, bearerToken: token))
         XCTAssertEqual(c1, c2)
-        XCTAssertEqual(backend.createCalls, 1)
+        let createCount1 = await backend.createCalls
+        XCTAssertEqual(createCount1, 1)
         if case let .create(cid, _, _) = createReq {
-            XCTAssertEqual(backend.createMetadata.first?.requestId, cid)
-            XCTAssertEqual(backend.createMetadata.first?.origin, .connectedAgentsMap)
+            let createMeta = await backend.createMetadata
+            XCTAssertEqual(createMeta.first?.requestId, cid)
+            XCTAssertEqual(createMeta.first?.origin, .connectedAgentsMap)
             let conflict = await service.handle(.request(.create(id: cid, workspaceID: workspaceID, text: "Different"), bearerToken: token))
             XCTAssertEqual(reason(conflict), .init(.keyConflict))
         }
@@ -3896,10 +3906,63 @@ final class AgentsMapDirectSendTests: XCTestCase {
         guard case .receipt(afterTurnID, .queued, true, true, false, _, target, nil) = queued else {
             return XCTFail("Expected queued receipt, got \(queued)")
         }
-        XCTAssertEqual(backend.submitWhens, [.afterTurn])
-        XCTAssertEqual(backend.submitMetadata.first?.requestId, afterTurnID)
+        let submitWhens = await backend.submitWhens
+        let submitMeta = await backend.submitMetadata
+        XCTAssertEqual(submitWhens, [.afterTurn])
+        XCTAssertEqual(submitMeta.first?.requestId, afterTurnID)
         let whenConflict = await service.handle(.request(.submit(id: afterTurnID, target: target, text: "queued", when: nil), bearerToken: token))
         XCTAssertEqual(reason(whenConflict), .init(.keyConflict))
+    }
+
+    /// Proves the direct-send service actor reserves a request ID, starts its submission, rejects
+    /// concurrent duplicates, and settles receipts without touching the main actor.
+    func testLedgerReservesAndCompletesSubmissionWhileMainActorIsBlocked() async throws {
+        let gate = Gate()
+        let service = AgentsMapDirectSendService(
+            connection: makeTestConnection(),
+            resolve: { _, epoch in
+                let t = try! Wire.Target(
+                    windowID: 7, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                    appEpoch: epoch, persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+                )
+                return .resolve(status: .ready, target: t, reason: nil)
+            },
+            submit: { id, target, _, _ in
+                await gate.hold()
+                return .receipt(
+                    id: id, status: .sent, accepted: true, persisted: false, dispatched: true,
+                    transcriptItemID: "off-main-row", target: target, reason: nil
+                )
+            }
+        )
+        let id = UUID()
+        let target = try target(epoch: service.epoch)
+        let request = Wire.Request.submit(id: id, target: target, text: "off-main")
+        let receiptLookup = Wire.Request.receipt(id: id, appEpoch: service.epoch)
+
+        let finished = DispatchSemaphore(value: 0)
+        let offMain = Task.detached { () -> (Wire.Response, Wire.Response, Wire.Response, Int) in
+            defer { finished.signal() }
+            let first = Task { await service.handle(request) }
+            await gate.waitForAdmission()
+            let inFlightDuplicate = await service.handle(request)
+            await gate.release()
+            let settled = await first.value
+            let replayed = await service.handle(receiptLookup)
+            let totalCalls = await gate.calls
+            return (inFlightDuplicate, settled, replayed, totalCalls)
+        }
+        XCTAssertEqual(
+            finished.wait(timeout: .now() + 5), .success,
+            "AgentsMapDirectSendService must reserve and settle requests while MainActor is blocked"
+        )
+        let (inFlightDuplicate, settled, replayed, totalCalls) = await offMain.value
+        XCTAssertEqual(reason(inFlightDuplicate), .init(.inProgress, acceptanceUnknown: true))
+        guard case .receipt(id, .sent, true, false, true, "off-main-row", target, nil) = settled else {
+            return XCTFail("Expected off-main settled receipt, got \(settled)")
+        }
+        XCTAssertEqual(replayed, settled)
+        XCTAssertEqual(totalCalls, 1)
     }
 
     private func makeTestConnection() -> AgentsMapConnection {
@@ -5349,6 +5412,52 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 XCTAssertEqual(session.activeRunOwnership, claim == .duringDispatch ? nil : ownership, "\(claim)")
                 XCTAssertEqual(session.draftText, "", "A refused send never becomes the user's draft")
             }
+        }
+
+        /// W4-gated blocked-main direct-send test (`RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+        /// Verifies the single windowless resolver resolves and delivers a direct send on a
+        /// detached host while the main actor is blocked on a barrier.
+        func testWindowlessDirectSendCompletesWhileMainActorIsBlocked() async throws {
+            try XCTSkipUnless(
+                ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+                "Enabled at W4 when session actors move off MainActor (RPCE_RUN_OFF_MAIN_SESSION_TESTS=1)."
+            )
+            let fixture = try await makeFixture()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let waiting = try await waitForInstruction(fixture)
+            defer { withExtendedLifetime(waiting) {} }
+            await close(window)
+            XCTAssertTrue(MCPRoutingInventory.shared.snapshot.windows.isEmpty)
+
+            let lookup = try fixture.lookup()
+            let service = fixture.service
+            let expectedRouteID = try fixture.liveHost().routeID
+            let requestID = UUID()
+            let finished = DispatchSemaphore(value: 0)
+            let offMain = Task.detached { () -> (Wire.Response, Wire.Response?) in
+                defer { finished.signal() }
+                let resolved = await service.handle(.resolve(lookup))
+                guard case let .resolve(.ready, target?, nil) = resolved else {
+                    return (resolved, nil)
+                }
+                let submitted = await service.handle(.submit(id: requestID, target: target, text: "blocked-main send"))
+                return (resolved, submitted)
+            }
+            guard finished.wait(timeout: .now() + 5) == .success else {
+                offMain.cancel()
+                return XCTFail("Windowless Agents Map resolve/submit stalled while MainActor was blocked")
+            }
+            let (resolved, submitted) = await offMain.value
+            guard case let .resolve(.ready, target?, nil) = resolved else {
+                return XCTFail("Expected ready windowless target, got \(resolved)")
+            }
+            XCTAssertEqual(target.windowID, expectedRouteID)
+            guard case .receipt(requestID, .sent, true, false, true, _?, target, nil) = submitted else {
+                return XCTFail("Expected sent receipt while main was blocked, got \(String(describing: submitted))")
+            }
+            let instruction = try await waiting.value
+            XCTAssertTrue(instruction.text?.contains("blocked-main send") == true)
         }
 
         // MARK: - Fixture

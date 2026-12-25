@@ -34,7 +34,6 @@ private enum AppDomainRuntimeMetrics {
 final class AppDomainRuntimeComposition: Sendable {
     static let shared = AppDomainRuntimeComposition()
 
-    @MainActor
     static func makeAgentsMapDirectSendService(
         connection: AgentsMapConnection = .shared
     ) -> AgentsMapDirectSendService {
@@ -151,7 +150,7 @@ final class AppDomainRuntimeComposition: Sendable {
             // their fallback references cannot accidentally retain the first fixture's runtime.
             let network = ServerNetworkManager.shared
             _ = AppGlobalMCPServiceComposition.shared
-            _ = AgentSessionLinkRuntimeBridge.shared
+            _ = await AgentSessionLinkRuntimeBridge.shared
             guard await !(network.isRunning()),
                   !WindowStatesManager.shared.allWindows.contains(where: \.mcpServer.windowToolsEnabled)
             else { throw RuntimeScopeError.ownersActive }

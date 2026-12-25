@@ -788,11 +788,16 @@ extension AgentModeViewModel {
 
     func pauseAgentSessionLinksForWorkspaceSwitch(routeID: Int, workspaceID: UUID) async {
         #if DEBUG
-            let bridge = test_workspaceSwitchOversightBridge ?? AgentSessionLinkRuntimeBridge.shared
-        #else
-            let bridge = AgentSessionLinkRuntimeBridge.shared
+            if let bridge = test_workspaceSwitchOversightBridge {
+                await bridge.pauseOversightForWorkspaceSwitch(
+                    presentationWindowID: windowID,
+                    routeID: routeID,
+                    workspaceID: workspaceID
+                )
+                return
+            }
         #endif
-        await bridge.pauseOversightForWorkspaceSwitch(
+        await AgentSessionLinkRuntimeBridge.shared.pauseOversightForWorkspaceSwitch(
             presentationWindowID: windowID,
             routeID: routeID,
             workspaceID: workspaceID
@@ -1035,13 +1040,13 @@ extension AgentModeViewModel {
     func resolveSidebarTargetCandidate(
         rawSessionID: String,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Result<AgentOversightSessionIDResolution, AgentOversightResolutionMessage> {
+    ) async -> Result<AgentOversightSessionIDResolution, AgentOversightResolutionMessage> {
         let existingTargetIDs = Set(
             (monitorPillProps(for: observerEndpoint)?.outbound ?? [])
                 .filter { $0.level == .manage }
                 .map(\.targetSessionID)
         )
-        switch AgentSessionLinkRuntimeBridge.shared
+        switch await AgentSessionLinkRuntimeBridge.shared
             .resolveTargetCandidate(
                 observerSessionID: observerEndpoint.sessionID,
                 rawTargetSessionID: rawSessionID,
@@ -1167,7 +1172,9 @@ extension AgentModeViewModel {
         guard !closedTabIDs.isEmpty else { return }
         // sessions.removeValue/removeAll have already committed in this didSet. Retire the
         // presentation census before pruning can repaint rows or bindingEnded can suspend.
-        AgentSessionLinkRuntimeBridge.shared.noteCandidateReadinessChanged()
+        Task {
+            await AgentSessionLinkRuntimeBridge.shared.noteCandidateReadinessChanged()
+        }
         agentSessionLinkPruneProjections()
         for tabID in closedTabIDs {
             AgentSessionLinkInvalidationSink.bindingEnded(
