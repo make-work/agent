@@ -11,7 +11,7 @@ protocol AgentRunInteractionStateObserving: AnyObject {
     func runInteractionStateChanged(for session: AgentTabSession, reason: AgentRunInteractionStateChangeReason)
 }
 
-enum AgentRunInteractionStateChangeReason: String, Equatable {
+enum AgentRunInteractionStateChangeReason: String, Equatable, Sendable {
     case userInputResponseSubmitted
     case pendingQuestionCancelled
     case pendingApprovalCancelled
@@ -27,6 +27,9 @@ final class AgentSessionInteractionRuntime {
     private(set) weak var scope: AgentSessionRuntimeStore.Scope?
     private(set) weak var claudeCommands: ClaudeAgentModeCoordinator?
     var codexHookApprovalSettings: (any CodexHookApprovalSettingsProviding)?
+    /// Any-thread value reader for Codex hook strict-mode policy so hook review checks do not
+    /// require synchronous `@MainActor` settings access once session runtimes move off main.
+    var codexHookApprovalStrictModeReader: (@Sendable (UUID?) -> Bool)?
 
     func installClaudeCancellationCommands(_ claude: ClaudeAgentModeCoordinator) {
         precondition(claudeCommands == nil || claudeCommands === claude)

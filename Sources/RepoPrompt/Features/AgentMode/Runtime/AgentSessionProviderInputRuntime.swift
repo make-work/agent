@@ -10,13 +10,13 @@ import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-struct AgentSlashSkillToken: Equatable {
+struct AgentSlashSkillToken: Equatable, Sendable {
     let name: String
     let tokenRange: NSRange
     let argumentsRange: NSRange
 }
 
-struct AgentResolvedSlashSkillInvocation: Equatable {
+struct AgentResolvedSlashSkillInvocation: Equatable, Sendable {
     let definition: AgentSkillDefinition
     let token: AgentSlashSkillToken
 }
@@ -25,6 +25,8 @@ struct AgentResolvedSlashSkillInvocation: Equatable {
 /// supplied explicitly by composition; this service never selects a window or an active tab.
 @MainActor
 final class AgentSessionProviderInputRuntime {
+    typealias TaggedFileFailuresHandler = @MainActor ([ExplicitFileFailure]) -> Void
+
     let skillCatalog: AgentSkillCatalog
     private let perfRecorder: any AgentModePerfRecording
     #if DEBUG
@@ -53,7 +55,7 @@ final class AgentSessionProviderInputRuntime {
         handoff: AgentSessionHandoffRuntime,
         ignoresPendingHandoff: Bool,
         isCurrent: @MainActor () -> Bool,
-        onTaggedFileFailures: ([ExplicitFileFailure]) -> Void = { _ in }
+        onTaggedFileFailures: TaggedFileFailuresHandler = { _ in }
     ) async -> String {
         let tagged = await Self.prepareTaggedFileContents(
             text, taggedFileAttachments: taggedFileAttachments, context: context, inferredPaths: inferredPaths
@@ -68,17 +70,17 @@ final class AgentSessionProviderInputRuntime {
         return rendered
     }
 
-    private static let taggedFileTrailingTrimSet = CharacterSet(charactersIn: ").,;:!?]}")
-    private static let taggedFileTerminatingScalars = CharacterSet.whitespacesAndNewlines
+    private nonisolated static let taggedFileTrailingTrimSet = CharacterSet(charactersIn: ").,;:!?]}")
+    private nonisolated static let taggedFileTerminatingScalars = CharacterSet.whitespacesAndNewlines
     nonisolated static let taggedFileContentsTokenBudget = 12000
     nonisolated static let taggedFileContentsMaxFiles = 5
-    private static let slashSkillNameScalars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+    private nonisolated static let slashSkillNameScalars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
 
     func resolvedSlashSkillInvocations(in text: String, agentKind: AgentProviderKind) -> [AgentResolvedSlashSkillInvocation] {
         resolvedSlashSkillInvocations(tokens: Self.localSlashSkillTokens(in: text, agentKind: agentKind))
     }
 
-    private static func localSlashSkillTokens(in text: String, agentKind: AgentProviderKind) -> [AgentSlashSkillToken] {
+    private nonisolated static func localSlashSkillTokens(in text: String, agentKind: AgentProviderKind) -> [AgentSlashSkillToken] {
         extractSlashSkillTokens(from: text).filter { token in
             // Claude's native /compact remains distinct from an explicit /skill:compact.
             agentKind != .claudeCode || token.name.lowercased() != AgentProviderControlCommand.Kind.compact.rawValue
@@ -103,7 +105,7 @@ final class AgentSessionProviderInputRuntime {
         }
     }
 
-    static func nativeCodexCommand(
+    nonisolated static func nativeCodexCommand(
         in text: String, provider: AgentProviderKind
     ) -> (command: CodexNativeSlashCommand, token: AgentSlashSkillToken)? {
         guard provider == .codexExec,
@@ -116,7 +118,7 @@ final class AgentSessionProviderInputRuntime {
 
     /// Extract a slash-skill token only when `/` is the first non-whitespace character in the text.
     /// This allows literal slashes deeper in the input (e.g. file paths) without triggering skill expansion.
-    static func extractSlashSkillTokens(from text: String) -> [AgentSlashSkillToken] {
+    nonisolated static func extractSlashSkillTokens(from text: String) -> [AgentSlashSkillToken] {
         guard !text.isEmpty else { return [] }
         let fullText = text as NSString
         let length = fullText.length
@@ -174,7 +176,7 @@ final class AgentSessionProviderInputRuntime {
         return [AgentSlashSkillToken(name: name, tokenRange: tokenRange, argumentsRange: argumentsRange)]
     }
 
-    static func renderProviderMessage(
+    nonisolated static func renderProviderMessage(
         text: String,
         attachments: [AgentFileAttachment],
         agent: AgentProviderKind
@@ -190,10 +192,10 @@ final class AgentSessionProviderInputRuntime {
         }
     }
 
-    static let attachmentPathNoteHeader =
+    nonisolated static let attachmentPathNoteHeader =
         "Attached files (to share one with the Oracle, pass its path in ask_oracle `attachments`):"
 
-    private static func renderAttachmentPathNote(text: String, attachments: [AgentFileAttachment]) -> String {
+    private nonisolated static func renderAttachmentPathNote(text: String, attachments: [AgentFileAttachment]) -> String {
         let paths = attachments.compactMap { attachment -> String? in
             guard case let .localFile(path) = attachment.source else { return nil }
             let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -204,7 +206,7 @@ final class AgentSessionProviderInputRuntime {
         return text.isEmpty ? note : text + "\n\n" + note
     }
 
-    private static func renderAtPathAttachmentMessage(text: String, attachments: [AgentFileAttachment]) -> String {
+    private nonisolated static func renderAtPathAttachmentMessage(text: String, attachments: [AgentFileAttachment]) -> String {
         var lines: [String] = []
         for attachment in attachments {
             switch attachment.source {
@@ -240,7 +242,7 @@ final class AgentSessionProviderInputRuntime {
         return escaped
     }
 
-    static func extractTaggedPaths(from text: String) -> [String] {
+    nonisolated static func extractTaggedPaths(from text: String) -> [String] {
         guard !text.isEmpty else { return [] }
         let scalars = Array(text.unicodeScalars)
         var ordered: [String] = []
@@ -305,7 +307,7 @@ final class AgentSessionProviderInputRuntime {
         return ordered
     }
 
-    static func unescapeTaggedPath(_ value: String) -> String {
+    nonisolated static func unescapeTaggedPath(_ value: String) -> String {
         guard value.contains("\\") else {
             return value.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -357,7 +359,6 @@ final class AgentSessionProviderInputRuntime {
         """
     }
 
-    @MainActor
     func expandSlashSkillInvocationIfNeeded(
         _ text: String,
         agentKind: AgentProviderKind,
@@ -459,7 +460,7 @@ final class AgentSessionProviderInputRuntime {
         return sections.joined(separator: "\n\n")
     }
 
-    private static func escapePromptXMLAttribute(_ text: String) -> String {
+    private nonisolated static func escapePromptXMLAttribute(_ text: String) -> String {
         text
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "\"", with: "&quot;")
@@ -467,7 +468,6 @@ final class AgentSessionProviderInputRuntime {
             .replacingOccurrences(of: ">", with: "&gt;")
     }
 
-    @MainActor
     static func augmentUserMessageWithTaggedFileContents(
         _ text: String,
         taggedFileAttachments: [AgentTaggedFileAttachment] = [],

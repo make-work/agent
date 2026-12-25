@@ -31,7 +31,7 @@ extension AgentSessionMCPRuntime {
         taskLabelKind: AgentModelCatalog.TaskLabelKind?, startPending: Bool,
         markSessionAsMCPOriginated: Bool, requireInactiveRunState: Bool,
         resources: ControlActivationResources,
-        revalidateAdmission: (ControlActivationOwnership) throws -> Void
+        revalidateAdmission: OwnershipAdmissionValidator
     ) async throws -> AgentMCPControlContext {
         let writer = activationCommand.writer
         let session = writer.session

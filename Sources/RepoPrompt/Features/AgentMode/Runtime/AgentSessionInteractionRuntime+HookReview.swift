@@ -55,8 +55,15 @@ extension AgentSessionInteractionRuntime {
         }
     }
 
+    var hasCodexHookApprovalStrictModePolicy: Bool {
+        codexHookApprovalStrictModeReader != nil || codexHookApprovalSettings != nil
+    }
+
     func isCodexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
-        codexHookApprovalSettings?.codexHookApprovalStrictModeEnabled(workspaceID: workspaceID) ?? true
+        if let codexHookApprovalStrictModeReader {
+            return codexHookApprovalStrictModeReader(workspaceID)
+        }
+        return codexHookApprovalSettings?.codexHookApprovalStrictModeEnabled(workspaceID: workspaceID) ?? true
     }
 
     func isCodexHookApprovalStrictModeEnabled(for session: AgentTabSession) -> Bool {
