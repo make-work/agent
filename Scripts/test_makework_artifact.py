@@ -118,6 +118,13 @@ class DistributionNameTests(unittest.TestCase):
         self.assertEqual((mw.EXECUTABLE, mw.HELPER, mw.PRODUCT, mw.FINAL), ('MinibrainAgent', 'repoprompt-mcp', 'Minibrain Agent', 'Minibrain Agent.app'))
         self.assertEqual(mw.CANDIDATE_BUNDLE, 'dev.minibrain.agent.candidate')
         self.assertIn('BUNDLE_ID="$BUNDLE_ID.candidate"', (mw.SCRIPTS / 'package_app.sh').read_text())
+        self.assertIn('install_product_app_icon', (mw.SCRIPTS / 'package_app.sh').read_text())
+        self.assertEqual(mw.product_identity.IDENTITIES[mw.product_identity.MINIBRAIN_AGENT, 'release'].icon_source,
+                         'AppBundle/AppIconMinibrainAgent.icns')
+        self.assertEqual(mw.product_identity.IDENTITIES[mw.product_identity.MINIBRAIN_AGENT, 'debug'].icon_source,
+                         'AppBundle/AppIconMinibrainAgentDebug.icns')
+        for icon in ('AppIconMinibrainAgent.icns', 'AppIconMinibrainAgentDebug.icns'):
+            self.assertEqual((mw.ROOT / 'AppBundle' / icon).read_bytes()[:4], b'icns')
         self.assertIn('BUNDLE_ID="$IDENTITY_BUNDLE_ID.candidate"', (mw.SCRIPTS / 'validate_staged_release.sh').read_text())
         self.assertIn(f'APP_EXECUTABLE={mw.EXECUTABLE}\n', (mw.SCRIPTS / 'sign_staged_release.sh').read_text())
         self.assertEqual((mw.ZIP, mw.DMG, mw.DMG_ID), ('MakeWork-signed.zip', 'MakeWork-Agent-arm64.dmg', 'dev.minibrain.agent.dmg'))

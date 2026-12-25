@@ -389,6 +389,12 @@ run python3 "$CODEX_ARTIFACT_TOOL" --manifest "$CODEX_MANIFEST" stage-bundle \
 if (( ! IS_RELEASE )); then
     run cp "$ROOT_DIR/AppBundle/AppIconDebug.icns" "$APP_BUNDLE/Contents/Resources/AppIconDebug.icns"
 fi
+install_product_app_icon(){
+    [[ -n "${IDENTITY_ICON_SOURCE:-}" ]] || return 0
+    [[ -f "$ROOT_DIR/$IDENTITY_ICON_SOURCE" ]] || fail "Missing product app icon: $ROOT_DIR/$IDENTITY_ICON_SOURCE"
+    run cp "$ROOT_DIR/$IDENTITY_ICON_SOURCE" "$APP_BUNDLE/Contents/Resources/$ICON_NAME.icns"
+}
+install_product_app_icon
 shopt -s nullglob
 for bundle in "$BUILD_DIR"/*.bundle; do run cp -R "$bundle" "$APP_BUNDLE/Contents/Resources/"; done
 shopt -u nullglob
