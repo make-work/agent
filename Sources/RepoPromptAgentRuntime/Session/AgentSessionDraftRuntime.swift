@@ -557,10 +557,20 @@ package extension AgentTabSession {
     func withdrawUnsentRows(_ ids: Set<UUID>) -> Bool {
         let rows = items.indices.filter { ids.contains(items[$0].id) && items[$0].kind == .user && !items[$0].hasNonLocalProvenance }
         guard !rows.isEmpty else { return false }
+        dropUnsentTurns(Set(rows.map { items[$0].id }))
         rows.reversed().forEach { _ = removeItem(at: $0) }
         pendingTurnRuntimeAnchors.removeAll { ids.contains($0.userItemID) }
         isDirty = true
         return true
+    }
+
+    /// Call before removing the row of a message taken back. A rebuild keeps a full-detail turn that
+    /// no row covers, so the chat and its file would still show the message as sent.
+    func dropUnsentTurns(_ ids: Set<UUID>) {
+        let kept = transcript.turns.filter { turn in
+            !(turn.request.map { ids.contains($0.id) } == true && turn.hasOnlyItsRequest)
+        }
+        if kept.count < transcript.turns.count { transcript.turns = kept }
     }
 }
 

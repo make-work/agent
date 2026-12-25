@@ -672,7 +672,31 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     func testWindowCloseJoinsGatedFollowUpWithoutLaunchingAfterRetirement() async throws {
+        try await checkWindowClose(tags: [])
+    }
+
+    func testWindowCloseAfterMixedBatchReturnedTaggedDraft() async throws {
+        try await checkWindowClose(tags: [AgentTaggedFileAttachment(relativePath: "Keep.swift", displayName: "Keep.swift")])
+    }
+
+    private func checkWindowClose(tags: [AgentTaggedFileAttachment]) async throws {
         let fixture = try await makeFixture()
+        let tabID = fixture.session.tabID
+        let sessionID = try XCTUnwrap(fixture.session.activeAgentSessionID)
+        let workspace = WorkspaceModel(
+            id: try XCTUnwrap(fixture.manager.activeWorkspaceID), name: "Reopened", repoPaths: [],
+            customStoragePath: fixture.directory.appendingPathComponent("saved")
+        )
+        let location = WorkspaceSessionLocation(workspace, root: fixture.directory)
+        try FileManager.default.createDirectory(at: location.directory, withIntermediateDirectories: true)
+        let copies = AgentUnsentTextStore()
+        let drafts = fixture.viewModel.draftRuntime
+        drafts.unsentTextStore = copies
+        await drafts.openUnsentText(in: workspace.id, workflow: { _ in nil }, locate: { location })?.value
+        let service = AgentSessionDataService()
+        fixture.viewModel.test_setAgentSessionSaver { chat, _, count in
+            try await service.saveAgentSession(chat, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+        }
         await fixture.viewModel.runService.test_publishNaturalCompletion(fixture.session)
         let entered = AgentSessionLinkStopSignal<Void>()
         let release = AgentSessionLinkStopSignal<Void>()
@@ -689,11 +713,20 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
         let row = AgentChatItem.user("typed local draft", sequenceIndex: fixture.session.nextSequenceIndex)
         fixture.session.appendItem(row)
-        let (batch, sink) = mixedSteeringBatch(fixture, localRowID: row.id)
+        drafts.keepCopy(.init(text: row.text, tags: tags, workflow: nil, queuedID: row.id), for: fixture.session)
+        await copies.flushAll()
+        let file = location.directory.appendingPathComponent(AgentUnsentTextStore.filename)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        let (batch, sink) = mixedSteeringBatch(fixture, tags: tags, localRowID: row.id)
         fixture.viewModel.test_requeueDequeuedACPSteeringAfterStop(
             batch, session: fixture.session, stopFence: .init(session: fixture.session)
         )
         await entered.value()
+        // Let the window finish showing the waiting row before closing it.
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: fixture.session, reason: .liveMutation)
+        XCTAssertEqual(fixture.session.transcript.hasRequest(row.id), tags.isEmpty)
+        // A managed prompt must not pick up local files. In this case the draft is already back before closing.
+        XCTAssertEqual(fixture.session.draftText, tags.isEmpty ? "" : "typed local draft")
         XCTAssertEqual(sink.outcome, .delivered(.queuedFollowUp))
         let closing = AgentSessionLinkStopSignal<Void>()
         var closed = false
@@ -717,11 +750,43 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         var chat = AgentSession(name: "Chat")
         AgentSessionPayloadBuilder.refreshCreationConfiguration(from: fixture.session, name: chat.name, payload: &chat)
         XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.text), ["typed local draft"])
-        XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.queuedID), [row.id])
+        let expectedIDs: [UUID?] = [tags.isEmpty ? row.id : nil]
+        XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.queuedID), expectedIDs)
         XCTAssertFalse(fixture.session.items.contains { $0.id == row.id })
         let draft = fixture.viewModel.draftRuntime.text(for: fixture.session.tabID)
-        XCTAssertFalse(draft.contains("typed local draft"), "It would come back twice")
+        XCTAssertEqual(draft, tags.isEmpty ? "" : "typed local draft")
         XCTAssertFalse(draft.contains("managed scheduled direction"))
+
+        // The fixture uses a private scope. Join its required final save as a retiring host does.
+        try await fixture.viewModel.runtimeSessionStore.persistence.flushSaveRequired(for: tabID, workspaceID: workspace.id).get()
+        await copies.flushAll()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "A second copy survived a successful save")
+        let prepared = try await service.preparePersistedHydration(.init(
+            workspace: workspace, tabID: tabID, sessionID: sessionID, resolvedDisplayName: "Reopened",
+            hasPendingQuestionUI: false, isCompressedHistoryRevealed: false, initialPerformanceSnapshot: .empty
+        ))
+        let payload = try XCTUnwrap(prepared)
+        XCTAssertEqual(payload.persistedSession.pendingComposerQueueRecovery?.map(\.queuedID), expectedIDs)
+        XCTAssertFalse(payload.persistedSession.transcript?.hasRequest(row.id) == true, "The disk transcript still has the unsent message")
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let reopened = scope.makeSession(tabID: tabID)
+        reopened.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspace.id))
+        scope.installSession(reopened)
+        scope.drafts.unsentTextStore = copies
+        await scope.drafts.openUnsentText(in: workspace.id, workflow: { _ in nil }, locate: { location })?.value
+        let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+            reopened, in: scope, transition: reopened.persistentBindingTransitionToken()
+        ))
+        let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+            payload, attempt: attempt,
+            selection: AgentSessionHydrationRuntime.selection(for: payload, availability: .current, codexDynamicModels: nil),
+            codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil), indexedPlacement: nil, usage: scope.usage
+        ))
+        XCTAssertTrue(applied.commitReadiness())
+        XCTAssertEqual(reopened.draftText, "typed local draft")
+        XCTAssertEqual(reopened.pendingTaggedFileAttachments, tags)
+        XCTAssertTrue(reopened.pendingInstructions.isEmpty)
+        XCTAssertFalse(reopened.items.contains { $0.id == row.id })
     }
 
     func testTerminalBarrierFollowUpStopRestoresTypedLocalDraft() async throws {

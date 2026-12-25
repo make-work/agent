@@ -294,6 +294,37 @@
             XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: f.session))
         }
 
+        func testWithdrawingAnAlreadyProjectedRequestRemovesItFromTheNextSave() {
+            let fixture = makeFixture()
+            let chat = fixture.twin
+            let question = AgentChatItem.user("Earlier")
+            let waiting = AgentChatItem.user("Never delivered", sequenceIndex: 2)
+            append([question, .assistant("Answer", sequenceIndex: 1), waiting], to: chat)
+            rebuildDirectly(chat)
+            XCTAssertTrue(chat.transcript.hasRequest(waiting.id))
+            XCTAssertTrue(chat.withdrawUnsentRows([waiting.id]))
+            XCTAssertEqual(chat.items.map(\.text), ["Earlier", "Answer"])
+
+            let snapshot = AgentSessionTranscriptRefreshRuntime.persistableTranscriptSnapshot(
+                for: chat, workingItems: chat.items, existingTranscript: chat.transcript, importPolicy: .canonical
+            )
+            XCTAssertEqual(snapshot.transcript.turns.compactMap { $0.request?.id }, [question.id])
+            rebuildDirectly(chat)
+            XCTAssertEqual(chat.transcript.turns.compactMap { $0.request?.id }, [question.id])
+        }
+
+        func testWithdrawingARequestKeepsATurnWithActivity() {
+            let chat = makeFixture().twin
+            let request = AgentChatItem.user("Reached the agent")
+            append([request, .assistant("Working on it")], to: chat)
+            rebuildDirectly(chat)
+            let turns = chat.transcript.turns
+            XCTAssertEqual(turns.map(\.hasOnlyItsRequest), [false])
+
+            chat.dropUnsentTurns([request.id])
+            XCTAssertEqual(chat.transcript.turns, turns)
+        }
+
         func testRefusedMessageDoesNotReturnWithALateResult() async {
             let f = makeFixture()
             let output = AgentChatItem.assistant("Second")

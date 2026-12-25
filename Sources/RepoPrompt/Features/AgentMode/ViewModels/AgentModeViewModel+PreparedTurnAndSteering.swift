@@ -676,6 +676,7 @@ extension AgentModeViewModel {
                   preparedTurnIsCurrent()
             else { return }
             if let index = session.items.firstIndex(where: { $0.id == userItem.id }) {
+                session.dropUnsentTurns([userItem.id])
                 _ = session.removeItem(at: index)
             }
             guard preparedTurnIsCurrent() else { return }
