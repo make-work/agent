@@ -69,7 +69,7 @@ func displayOperatorPresence(
     defaults.set(announcesAway, forKey: OperatorPresencePreferences.announcesAwayKey)
     defaults.set(mode.map { [endpoint.sessionID.uuidString: $0] }, forKey: OperatorPresencePreferences.sessionModesKey)
     let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
-    let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: endpoint.workspaceID, activationEpoch: 1)
+    let indexOwner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: endpoint.workspaceID, activationEpoch: 1)
     let carrier = OperatorPresenceCoordinator.Carrier(
         writer: .init(scopeID: UUID(), incarnationID: UUID(), workspaceID: endpoint.workspaceID, restoration: .init(
             bindingIdentity: binding, bindingTransitionGeneration: session.bindingTransitionGeneration
@@ -81,8 +81,8 @@ func displayOperatorPresence(
     index.start(in: owner)
     let presence = WindowOperatorPresence(index: index)
     presence.install(windowID: endpoint.windowID, pane: .init(
-        owner: .owner(owner), tabID: endpoint.tabID, sessionActivationGeneration: 1, scope: .init(
-            owner: owner, tabID: endpoint.tabID, sessionIdentity: ObjectIdentifier(session), binding: binding,
+        owner: .owner(indexOwner), tabID: endpoint.tabID, sessionActivationGeneration: 1, scope: .init(
+            owner: indexOwner, tabID: endpoint.tabID, sessionIdentity: ObjectIdentifier(session), binding: binding,
             bindingTransitionGeneration: session.bindingTransitionGeneration
         )
     ))

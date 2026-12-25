@@ -1049,7 +1049,8 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         let creation: AgentSessionCreationHandle?
 
         /// Windows look up owners in the shared store; other tests keep a private one.
-        init(fresh: Bool = false, canonicalOnly: Bool = false, store: AgentSessionRuntimeStore = AgentSessionRuntimeStore()) throws {
+        init(fresh: Bool = false, canonicalOnly: Bool = false, store: AgentSessionRuntimeStore? = nil) throws {
+            let store = store ?? AgentSessionRuntimeStore()
             self.store = store
             root = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: directory)
             let workspace = WorkspaceModel(name: "Headless persistence", repoPaths: [], customStoragePath: root)
