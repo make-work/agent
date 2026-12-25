@@ -818,6 +818,46 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         XCTAssertEqual(drain.sessionOutcomes[cleanSibling.tabID]?.outcome, .released, "Recovery preserves the original exact sibling acknowledgement")
     }
 
+    func testQuitWaitsForASlowSaveButNotForAHangingProvider() async throws {
+        for hasUnsavedMessages in [true, false] {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            f.session.isDirty = hasUnsavedMessages
+            var writes = 0
+            f.scope.persistence.saver = { payload, workspace, count in
+                writes += 1
+                try await Task.sleep(for: .seconds(3))
+                return try await AgentSessionDataService.shared.saveAgentSession(
+                    payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                )
+            }
+            let provider = AgentSessionLinkStopSignal<Void>()
+            let drain = AgentSessionHostDrainRuntime.begin(scope: f.scope, owner: NSObject(), adapters: .init(
+                managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
+                finishProvider: { _ in await provider.value() }, probe: { _, current in current() }
+            ))
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: f.root.appendingPathComponent("windows.json"), agentRuntimeStore: f.store
+            )
+            let start = ContinuousClock.now
+
+            await manager.shutdownAllAgentSessions(oracleInvocations: OracleBackgroundInvocationRegistry())
+
+            let elapsed = start.duration(to: .now)
+            XCTAssertNil(drain.outcome, "The provider is still hanging")
+            XCTAssertEqual(writes, hasUnsavedMessages ? 1 : 0)
+            XCTAssertLessThan(elapsed, .seconds(hasUnsavedMessages ? 8 : 4))
+            if hasUnsavedMessages {
+                try await f.assertSaved(
+                    name: f.placement.tabName, messages: ["Persist me without a window", "A real saved response"]
+                )
+            }
+            provider.finish(())
+            let settled = await drain.wait(until: .now.advanced(by: .seconds(5)))
+            XCTAssertEqual(settled, .released)
+        }
+    }
+
     func testAdmissionRefusalLeavesDirtyWithoutStartingIO() async throws {
         let f = try Fixture(canonicalOnly: true)
         defer { f.cleanUp() }
