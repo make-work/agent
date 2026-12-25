@@ -188,7 +188,7 @@ extension ACPAgentSessionController {
             for storageKey in candidateStorageKeys(for: id) {
                 if retiredPromptRequestKeys.remove(storageKey) != nil { return }
                 guard let pendingRequest = pendingRequests.removeValue(forKey: storageKey) else { continue }
-                if supersededPromptRequestKey == storageKey { supersededPromptRequestKey = nil }
+                supersededPromptRequestKeys.removeValue(forKey: storageKey)
                 if activePromptRequestKey == storageKey { activePromptRequestKey = nil }
                 pendingRequest.timeoutTask?.cancel()
                 if let result = json["result"] as? [String: Any] {
@@ -1083,13 +1083,14 @@ extension ACPAgentSessionController {
             if dispatch.overlaps {
                 guard let activePromptRequestKey, pendingRequests[activePromptRequestKey] != nil,
                       let activePromptTurnID,
-                      state == .promptRunning, supersededPromptTurnID == nil
+                      state == .promptRunning,
+                      supersededPromptTurnIDs.count + retiredPromptRequestKeys.count < 64
                 else {
                     throw ControllerError.invalidState(expected: "pending Antigravity prompt", actual: state)
                 }
                 // Transfer stream ownership only once the pipe write is attempted.
-                supersededPromptRequestKey = activePromptRequestKey
-                supersededPromptTurnID = activePromptTurnID
+                supersededPromptTurnIDs.insert(activePromptTurnID)
+                supersededPromptRequestKeys[activePromptRequestKey] = activePromptTurnID
                 self.activePromptTurnID = dispatch.turnID
             } else if activePromptTurnID != dispatch.turnID {
                 throw ControllerError.invalidState(expected: "current Antigravity prompt", actual: state)
@@ -1129,7 +1130,7 @@ extension ACPAgentSessionController {
 
     func failPendingRequests(with error: Error) {
         activePromptRequestKey = nil
-        supersededPromptRequestKey = nil
+        supersededPromptRequestKeys.removeAll()
         retiredPromptRequestKeys.removeAll()
         let permissions = pendingPermissionRequests.values
         pendingPermissionRequests.removeAll()

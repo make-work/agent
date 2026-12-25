@@ -131,14 +131,14 @@ extension ACPAgentSessionController {
                 }
             #endif
             let ownsPrompt = activePromptTurnID == promptTurnID
-            let wasSuperseded = supersededPromptTurnID == promptTurnID
+            let wasSuperseded = supersededPromptTurnIDs.contains(promptTurnID)
             settlePromptTurn(promptTurnID, result: .failure(error))
             if error is SupersededPromptFailure { throw error }
             if !ownsPrompt, steersWithoutCancellingPrompt {
                 if !wasSuperseded { throw error }
                 throw SupersededPromptFailure.unsettled(underlying: error)
             }
-            retireSupersededPromptRequest(with: .unsettled(underlying: nil))
+            retireSupersededPromptRequests(with: .unsettled(underlying: nil))
             // Latched when the response arrived; only the preserved branch below sets it again.
             lastPromptFailurePreservedSession = false
             // Local admission refused before construction or transport; the connection is intact.
@@ -224,7 +224,7 @@ extension ACPAgentSessionController {
             #endif
             emit(.stream(AIStreamResult(type: "final_content", text: diagnosticMessage)))
         }
-        retireSupersededPromptRequest(with: .acknowledgedSuccessor)
+        retireSupersededPromptRequests(with: .acknowledgedSuccessor)
         var stop = messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)
         if antigravityIdleStartTurnID == promptTurnID, stopReason == "end_turn",
            antigravityOpenToolIDs.isEmpty, !antigravityToolInventoryUncertain
@@ -1159,6 +1159,7 @@ extension ACPAgentSessionController {
 
     func failAllPromptSettlementWaiters(with error: Error) {
         activePromptTurnID = nil
+        supersededPromptTurnIDs.removeAll()
         let waiters = promptSettlementWaitersByTurnID.values.flatMap(\.self)
         promptSettlementWaitersByTurnID.removeAll()
         for waiter in waiters {
@@ -1166,21 +1167,23 @@ extension ACPAgentSessionController {
         }
     }
 
-    func retireSupersededPromptRequest(with disposition: SupersededPromptFailure) {
-        // A live provider may never settle the earlier prompt. Release its caller at
-        // the successor's terminal, but still recognize a late reply by its exact RPC ID.
-        guard let key = supersededPromptRequestKey else { return }
-        supersededPromptRequestKey = nil
-        guard let request = pendingRequests.removeValue(forKey: key) else { return }
-        retiredPromptRequestKeys.insert(key)
-        request.timeoutTask?.cancel()
-        request.continuation.resume(throwing: disposition)
+    func retireSupersededPromptRequests(with disposition: SupersededPromptFailure) {
+        // A live provider may never settle earlier prompts. Release their callers at
+        // the successor's terminal, while still recognizing late replies by exact RPC ID.
+        guard !supersededPromptRequestKeys.isEmpty else { return }
+        let keys = Array(supersededPromptRequestKeys.keys)
+        supersededPromptRequestKeys.removeAll()
+        for key in keys {
+            guard let request = pendingRequests.removeValue(forKey: key) else { continue }
+            retiredPromptRequestKeys.insert(key)
+            request.timeoutTask?.cancel()
+            request.continuation.resume(throwing: disposition)
+        }
     }
 
     func settlePromptTurn(_ turnID: UUID, result: Result<Void, Error>) {
-        if supersededPromptTurnID == turnID {
-            supersededPromptTurnID = nil
-            supersededPromptRequestKey = nil
+        if supersededPromptTurnIDs.remove(turnID) != nil {
+            supersededPromptRequestKeys = supersededPromptRequestKeys.filter { $0.value != turnID }
         }
         if activePromptTurnID == turnID {
             activePromptTurnID = nil

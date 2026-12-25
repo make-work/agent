@@ -976,12 +976,19 @@ final class ACPIntegratedAgentModeRunner {
             let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
             let maximumTextBytes = runRequest.agentKind == .antigravity && released?.claim?.overseerMessage != nil
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
-            try await controller.prompt(
-                oracle?.decorating(outbound) ?? outbound, request: runRequest,
-                writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes, steeringActivePrompt: steersWithoutCancel,
-                replacementToken: replacementToken,
-                acknowledgeBeforeTerminal: acknowledge
-            )
+            do {
+                try await controller.prompt(
+                    oracle?.decorating(outbound) ?? outbound, request: runRequest,
+                    writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes, steeringActivePrompt: steersWithoutCancel,
+                    replacementToken: replacementToken,
+                    acknowledgeBeforeTerminal: acknowledge
+                )
+            } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
+                // The successor's acceptance settles this written steering prompt even without its
+                // own response. Publish its captured wake placement through the same acceptance seam.
+                acknowledge?()
+                log("active steering session/prompt written and superseded by acknowledged Antigravity steering attempt=\(runAttemptID)", runID: runID)
+            }
             session.oracleBackgroundAwareness.accept(oracle)
             acceptPromptInput(session: session, monitoring: acknowledge == nil ? monitoring : nil, claim: released?.claim, carry: carry)
             log("active steering session/prompt completed attempt=\(runAttemptID)", runID: runID)

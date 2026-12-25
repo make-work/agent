@@ -468,7 +468,7 @@ package actor ACPAgentSessionController {
     }
 
     package func claimIdleRetirement() -> IdleRetirementClaim? {
-        guard !hasExecutionInFlight, heldSteeringReplacement == nil, supersededPromptTurnID == nil,
+        guard !hasExecutionInFlight, heldSteeringReplacement == nil, supersededPromptTurnIDs.isEmpty,
               pendingPermissionRequests.isEmpty, antigravityOpenToolIDs.isEmpty,
               !antigravityToolInventoryUncertain, admitUnlessRetiring() else { return nil }
         let claim = IdleRetirementClaim()
@@ -539,8 +539,8 @@ package actor ACPAgentSessionController {
 
     var antigravityIdleStartTurnID: UUID?
     var activePromptRequestKey: String?
-    var supersededPromptTurnID: UUID?
-    var supersededPromptRequestKey: String?
+    var supersededPromptTurnIDs: Set<UUID> = []
+    var supersededPromptRequestKeys: [String: UUID] = [:]
     var retiredPromptRequestKeys: Set<String> = []
     var activePromptOpenCodeStderrError: String?
     #if DEBUG
@@ -1235,8 +1235,7 @@ package actor ACPAgentSessionController {
             try Task.checkCancellation()
             guard steersWithoutCancellingPrompt, state == .promptRunning,
                   activePromptTurnID != nil, activePromptRequestKey != nil,
-                  supersededPromptTurnID == nil,
-                  retiredPromptRequestKeys.count < 64
+                  supersededPromptTurnIDs.count + retiredPromptRequestKeys.count < 64
             else {
                 throw ControllerError.invalidState(expected: "active Antigravity prompt", actual: state)
             }

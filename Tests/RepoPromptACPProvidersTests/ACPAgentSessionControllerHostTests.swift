@@ -447,6 +447,157 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         try await exerciseAntigravitySteering(stop: false, exitDuringAcknowledgment: true)
     }
 
+    func testAntigravityMultipleOverlappingSteersRetireAllSupersededPromptsOnFinalCompletion() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AntigravityMultiSteer-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("agy-multisteer-fixture")
+        try #"""
+        #!/usr/bin/python3
+        import json, sys
+        prompts = []
+        def send(**frame):
+            print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+        def update(kind, **fields):
+            send(method="session/update", params={"sessionId": "fixture", "update": {"sessionUpdate": kind, **fields}})
+        for line in sys.stdin:
+            request = json.loads(line)
+            method = request.get("method")
+            request_id = request.get("id")
+            if method == "session/new":
+                send(id=request_id, result={"sessionId": "fixture"})
+            elif method == "session/prompt":
+                prompts.append(request_id)
+                ordinal = len(prompts)
+                if ordinal == 1:
+                    update("tool_call", toolCallId="timer", name="schedule", title="Timer", status="in_progress")
+                elif ordinal == 2:
+                    update("agent_message_chunk", content={"type": "text", "text": "ACK1"})
+                elif ordinal == 3:
+                    update("agent_message_chunk", content={"type": "text", "text": "ACK2"})
+                elif ordinal == 4:
+                    update("agent_message_chunk", content={"type": "text", "text": "ACK3"})
+                    update("tool_call_update", toolCallId="timer", name="schedule", status="completed", rawOutput="DONE")
+                    update("agent_message_chunk", content={"type": "text", "text": "DONE"})
+                    # Reply only to the final prompt; earlier prompts 1-3 remain un-replied.
+                    send(id=request_id, result={"stopReason": "end_turn"})
+            elif request_id is not None:
+                send(id=request_id, result={})
+        """#.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let provider = AntigravityACPAgentProvider(
+            executablePath: script.path, harnessPath: nil, installedRuntime: { nil }, prepareSessionHome: { directory },
+            toolNames: ACPToolNameResolution(
+                isRepoPromptServerIdentifier: { _ in false },
+                canonicalRepoPromptToolName: { _ in nil },
+                isRepoPromptToolNameWithServerPrefix: { _ in false }
+            ), includeRepoPromptMCPServer: false
+        )
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let firstEvent = XCTestExpectation(description: "Initial prompt started")
+            let terminal = XCTestExpectation(description: "Final prompt terminal")
+            let finalAck = XCTestExpectation(description: "Final prompt acknowledged before terminal")
+            let events = await collectACPEvents(controller.currentEventsStream(), firstEvent: firstEvent, terminal: terminal)
+
+            let first = Task {
+                try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "Start timer"))
+            }
+            guard await XCTWaiter.fulfillment(of: [firstEvent], timeout: 15) == .completed else {
+                XCTFail("Initial prompt did not emit tool call")
+                await controller.shutdown()
+                return
+            }
+
+            let steer1Written = XCTestExpectation(description: "Steer 1 written")
+            let receipt1 = ACPAgentSessionController.PromptWriteReceipt { steer1Written.fulfill() }
+            let second = Task {
+                try await controller.prompt(
+                    AgentMessage(systemPrompt: "", userMessage: "Steer 1"),
+                    writeReceipt: receipt1, steeringActivePrompt: true
+                )
+            }
+            guard await XCTWaiter.fulfillment(of: [steer1Written], timeout: 15) == .completed else {
+                XCTFail("Steer 1 did not write")
+                await controller.shutdown()
+                return
+            }
+
+            let steer2Written = XCTestExpectation(description: "Steer 2 written")
+            let receipt2 = ACPAgentSessionController.PromptWriteReceipt { steer2Written.fulfill() }
+            let third = Task {
+                try await controller.prompt(
+                    AgentMessage(systemPrompt: "", userMessage: "Steer 2"),
+                    writeReceipt: receipt2, steeringActivePrompt: true
+                )
+            }
+            guard await XCTWaiter.fulfillment(of: [steer2Written], timeout: 15) == .completed else {
+                XCTFail("Steer 2 did not write")
+                await controller.shutdown()
+                return
+            }
+
+            let receipt3 = ACPAgentSessionController.PromptWriteReceipt()
+            let fourth = Task {
+                try await controller.prompt(
+                    AgentMessage(systemPrompt: "", userMessage: "Steer 3"),
+                    writeReceipt: receipt3, steeringActivePrompt: true,
+                    acknowledgeBeforeTerminal: { finalAck.fulfill() }
+                )
+            }
+
+            let ordered = await XCTWaiter.fulfillment(of: [finalAck, terminal], timeout: 15, enforceOrder: true)
+            XCTAssertEqual(ordered, .completed)
+
+            try await fourth.value
+            for superseded in [first, second, third] {
+                do {
+                    try await superseded.value
+                    XCTFail("Un-replied superseded prompt must settle via acknowledgedSuccessor")
+                } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {}
+            }
+            XCTAssertTrue(receipt1.wasWritten)
+            XCTAssertTrue(receipt2.wasWritten)
+            XCTAssertTrue(receipt3.wasWritten)
+
+            // Every superseded turn ID must be cleared so idle retirement can succeed once the turn settles.
+            let retirement = await controller.claimIdleRetirement()
+            XCTAssertNotNil(retirement, "Superseded turn IDs must drain cleanly after terminal completion")
+
+            await controller.shutdown()
+            let captured = await events.value.filter {
+                if case let .stream(result) = $0 { return result.type != "event" }
+                return true
+            }
+            let timerID = ACPRuntimeEventParsing.stableInvocationUUID(rawValue: "timer")
+            var observed: [String] = []
+            for event in captured.dropFirst() {
+                switch event {
+                case let .stream(result):
+                    if result.type == "tool_result", result.toolInvocationID == timerID {
+                        observed.append("timer completed")
+                    }
+                    if let text = result.text, result.type == "content" {
+                        observed.append(text)
+                    }
+                    if result.type == "message_stop" {
+                        observed.append("message_stop")
+                    }
+                case let .terminal(state, _):
+                    XCTAssertEqual(state, .completed)
+                    observed.append("terminal")
+                default: break
+                }
+            }
+            XCTAssertEqual(observed, ["ACK1", "ACK2", "ACK3", "timer completed", "DONE", "message_stop", "terminal"])
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
     func testOpenCodeTransportExitDuringAcknowledgmentLeavesControllerFailed() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPResponseExit-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
