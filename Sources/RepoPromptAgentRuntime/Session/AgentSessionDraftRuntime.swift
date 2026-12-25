@@ -579,6 +579,7 @@ package extension AgentTabSession {
         } else {
             transcript.turns.remove(at: slot)
         }
+        transcriptProjectionsAreStale = true
     }
 
     private func leadingResponse(excluding id: UUID) -> AgentChatItem? {

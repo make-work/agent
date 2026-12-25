@@ -329,7 +329,40 @@
             )
         }
 
-        /// Compares the message and output texts of each turn, in the next save and after the next rebuild.
+        func testOutputBelowAWithdrawnRequestIsShownOnceAfterAFinishedTurn() {
+            let waiting = AgentChatItem.user("Never delivered")
+            assertWithdrawing(
+                waiting, from: [
+                    .user("Finished"), .assistant("Done"),
+                    .user("Earlier"), .assistant("First"), waiting, .assistant("Second")
+                ],
+                leaves: [["Finished", "Done"], ["Earlier", "First", "Second"]]
+            )
+        }
+
+        func testWithdrawnRequestLeavesTheScreenOfACompactedChat() {
+            let chat = makeFixture().twin
+            let waiting = AgentChatItem.user("Never delivered")
+            append(finishedTurns(60) + [waiting], to: chat)
+            rebuildDirectly(chat)
+            func shownMessages() -> [AgentChatItem] {
+                chat.workingTranscriptProjection.workingRows.filter { $0.kind == .user || $0.kind == .assistant }
+            }
+            XCTAssertTrue(Self.hasCompactedTurn(chat.transcript), "precondition: old turns are compacted")
+            XCTAssertEqual(shownMessages().last?.id, waiting.id)
+
+            XCTAssertTrue(chat.withdrawUnsentRows([waiting.id]))
+            rebuildDirectly(chat)
+            XCTAssertEqual(shownMessages().last?.text, "Completed turn 59.")
+            chat.appendItem(.assistant("New output"))
+            rebuildDirectly(chat)
+            XCTAssertEqual(shownMessages().last?.text, "New output")
+            XCTAssertFalse(shownMessages().contains { $0.id == waiting.id })
+            XCTAssertEqual(Set(shownMessages().map(\.id)).count, shownMessages().count, "Nothing is shown twice")
+        }
+
+        /// Compares the message and output texts of each turn, in the next save and after the next rebuild,
+        /// and the visible rows with a chat that never had the request.
         private func assertWithdrawing(
             _ request: AgentChatItem, from items: [AgentChatItem], leaves expected: [[String]],
             file: StaticString = #filePath, line: UInt = #line
@@ -339,9 +372,12 @@
                     (turn.request.map { [$0.text] } ?? []) + turn.allActivities.map(\.text)
                 }
             }
-            let chat = makeFixture().twin
+            let fixture = makeFixture()
+            let chat = fixture.twin
             append(items, to: chat)
             rebuildDirectly(chat)
+            append(items.filter { $0.id != request.id }, to: fixture.session)
+            rebuildDirectly(fixture.session)
             XCTAssertTrue(chat.transcript.hasRequest(request.id), file: file, line: line)
             XCTAssertTrue(chat.transcript.turns.allSatisfy { $0.retentionTier == .full }, file: file, line: line)
 
@@ -352,6 +388,14 @@
             XCTAssertEqual(texts(saved.transcript), expected, file: file, line: line)
             rebuildDirectly(chat)
             XCTAssertEqual(texts(chat.transcript), expected, file: file, line: line)
+            XCTAssertEqual(
+                chat.workingTranscriptProjection.workingRows.map(\.id),
+                fixture.session.workingTranscriptProjection.workingRows.map(\.id), file: file, line: line
+            )
+            XCTAssertEqual(
+                chat.transcriptAnalyticsSnapshot.transcriptCharacterCount,
+                fixture.session.transcriptAnalyticsSnapshot.transcriptCharacterCount, file: file, line: line
+            )
         }
 
         func testRefusedMessageDoesNotReturnWithALateResult() async {

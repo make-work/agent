@@ -19,6 +19,8 @@ package struct AgentTabSessionUIState {
     package var fullTranscriptProjection: AgentTranscriptProjection = .empty
     package var workingTranscriptProjection: AgentTranscriptProjection = .empty
     package var transcriptProjection: AgentTranscriptProjection = .empty
+    /// A turn left the transcript after these were built. They stay on screen, but the next build must not reuse them.
+    package var transcriptProjectionsAreStale = false
     package var turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:]
     package var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot = .empty {
         didSet {
@@ -194,6 +196,11 @@ package extension AgentTabSession {
     var derivedTranscriptRefreshGeneration: UInt64 {
         get { uiState.derivedTranscriptRefreshGeneration }
         set { uiState.derivedTranscriptRefreshGeneration = newValue }
+    }
+
+    var transcriptProjectionsAreStale: Bool {
+        get { uiState.transcriptProjectionsAreStale }
+        set { uiState.transcriptProjectionsAreStale = newValue }
     }
 
     var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState? {

@@ -196,6 +196,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let trackedLocalInputIDs: Set<UUID>
         let transcript: AgentTranscript
         let transcriptMutationRevision: UInt64
+        let projectionsAreStale: Bool
         let baseProjection: AgentTranscriptProjection
         let workingProjection: AgentTranscriptProjection
         let archivedSnapshot: AgentArchivedTranscriptSnapshot
@@ -260,6 +261,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             trackedLocalInputIDs: Set(session.localInputIndex.records.map(\.itemID)),
             transcript: session.transcript,
             transcriptMutationRevision: session.remoteTranscriptMutationRevision,
+            projectionsAreStale: session.transcriptProjectionsAreStale,
             baseProjection: session.baseTranscriptProjection,
             workingProjection: session.workingTranscriptProjection,
             archivedSnapshot: session.archivedTranscriptSnapshot,
@@ -487,7 +489,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
             selectedAgent: input.syncState.selectedAgent,
             previousPerformanceSnapshot: previousPerformanceSnapshotForBuild,
             trackedLocalInputIDs: input.trackedLocalInputIDs,
-            previousSanitizedTranscript: existingTranscript,
+            // Without it the builder reuses no projection, archive or analytics.
+            previousSanitizedTranscript: input.projectionsAreStale ? nil : existingTranscript,
             previousBaseProjection: input.baseProjection,
             previousWorkingProjection: input.workingProjection,
             previousArchivedSnapshot: input.archivedSnapshot,
@@ -953,7 +956,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             selectedAgent: session.selectedAgent,
             previousPerformanceSnapshot: session.transcriptPerformanceSnapshot,
             trackedLocalInputIDs: Set(session.localInputIndex.records.map(\.itemID)),
-            previousSanitizedTranscript: session.transcript,
+            previousSanitizedTranscript: session.transcriptProjectionsAreStale ? nil : session.transcript,
             previousBaseProjection: session.baseTranscriptProjection,
             previousTurnProjectionCaches: session.turnProjectionCaches,
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
