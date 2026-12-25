@@ -902,7 +902,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    // Direct sends need the originating window's live authority and a fresh idle submission.
+    // Direct sends need the original writer, a live tab and a fresh idle submission.
     // PendingInstruction cannot retain that proof and may be consumed by a running agent.
     package typealias DirectFollowUp = @Sendable () async -> Void
     private var directFollowUps: [DirectFollowUp] = []

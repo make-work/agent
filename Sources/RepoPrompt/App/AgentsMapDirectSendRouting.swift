@@ -152,9 +152,7 @@ enum AgentsMapDirectSendRouting {
             return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .targetChanged)
         }
         let capturedEndpoint = captured.resident.endpoint
-        return await model.agentsMapSubmitResidentTask(
-            captured.resident, incarnation: expected, requestID: id, text: text, writer: captured.writer, externalInputMetadata: metadata
-        ) { [weak window, weak model, weak workspaceManager, weak session] in
+        let windowIsCurrent = { [weak window, weak model, weak workspaceManager, weak session] in
             guard let window, let model, let workspaceManager, let session else { return false }
             return windows.agentsMapVisualWindow(withID: expected.windowID) === window && window.mcpServer.windowToolsEnabled
                 && model.workspaceManager === workspaceManager && ownsOpenTab(expected, in: workspaceManager)
@@ -167,11 +165,30 @@ enum AgentsMapDirectSendRouting {
                 && !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: expected.sessionID)
                 && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: expected.sessionID)
         }
+        // Prove the visual route at acceptance. Only queued input outlives that route, and
+        // the host will read the canonical tab again before any provider write.
+        let executor = model.linkExecutionRuntime
+        let route = executor.agentSessionLinkManagedSteerRoute(for: session)
+        if route == .acpQueued || route == .claudeInterrupt || session.hasDirectFollowUps {
+            guard windowIsCurrent(), let host = captured.writer.writer.currentCanonicalHost,
+                  host === model.runtimeHost, host.scope.linkExecution === executor else {
+                return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .targetChanged)
+            }
+            let capture = HostCapture(
+                target: expected, session: session, host: host, executor: executor, endpoint: capturedEndpoint,
+                writer: captured.writer, workspaceRevision: workspaceManager.domainWorkspaceRevisionsByID[expected.workspaceID]?.workingRevision ?? 0
+            )
+            return await submitOnHost(capture, id: id, text: text, metadata: metadata)
+        }
+        return await model.agentsMapSubmitResidentTask(
+            captured.resident, incarnation: expected, requestID: id, text: text, writer: captured.writer,
+            externalInputMetadata: metadata, windowIsCurrent: windowIsCurrent
+        )
     }
 
-    // MARK: - Loaded project without a window
+    // MARK: - Host delivery
 
-    private struct DetachedCapture {
+    private struct HostCapture {
         let target: Wire.Target
         let session: AgentTabSession
         let host: AgentSessionRuntimeHost
@@ -183,7 +200,7 @@ enum AgentsMapDirectSendRouting {
 
     private static func captureDetached(
         sessionID: UUID, workspaceID: UUID?, tabID: UUID?, epoch: UUID
-    ) async -> Result<DetachedCapture, CaptureFailure> {
+    ) async -> Result<HostCapture, CaptureFailure> {
         guard !WindowStatesManager.shared.isTerminating else { return .failure(.init(.targetUnavailable)) }
         let host: AgentSessionRuntimeHost
         let session: AgentTabSession
@@ -219,10 +236,10 @@ enum AgentsMapDirectSendRouting {
         ), carrier.placement != .absent else { return .failure(.init(.targetChanged)) }
         guard carrier.placement == .openTab else { return .failure(.init(.ambiguousTarget)) }
         // The canonical read suspended, so the live target must still be the one it described.
-        guard writer.isCurrent, detachedTargetIsCurrent(
+        guard writer.isCurrent, hostTargetIsCurrent(
             target, endpoint: endpoint, session: session, host: host, workspaceRevision: carrier.workspaceRevision
         ) else { return .failure(.init(.targetChanged)) }
-        return .success(DetachedCapture(
+        return .success(HostCapture(
             target: target, session: session, host: host, executor: executor, endpoint: endpoint,
             writer: writer, workspaceRevision: carrier.workspaceRevision
         ))
@@ -250,7 +267,7 @@ enum AgentsMapDirectSendRouting {
 
     /// Final synchronous fence. The admitted writer keeps its host when a window opens on it
     /// mid-send, so a new presenter alone does not withdraw an accepted message.
-    private static func detachedTargetIsCurrent(
+    private static func hostTargetIsCurrent(
         _ target: Wire.Target, endpoint: DomainAgentSessionLinkEndpointIdentity, session: AgentTabSession,
         host: AgentSessionRuntimeHost, workspaceRevision: UInt64
     ) -> Bool {
@@ -259,6 +276,9 @@ enum AgentsMapDirectSendRouting {
                   sessionID: target.sessionID, expectedWorkspaceID: target.workspaceID
               ), writer.session === session, writer.currentCanonicalHost === host
         else { return false }
+        // A presenter can see a tab close before the canonical document is published.
+        if let window = WindowStatesManager.shared.agentsMapVisualWindow(withID: target.windowID),
+           window.agentModeViewModel.runtimeHost === host, !ownsOpenTab(target, in: window.workspaceManager) { return false }
         return toolsEnabled(on: host)
             && host.workspaceActivation?.stillCarriesOpenTab(
                 tabID: target.tabID, sessionID: target.sessionID, provenAt: workspaceRevision
@@ -275,7 +295,7 @@ enum AgentsMapDirectSendRouting {
         id: UUID, expected: Wire.Target, text: String, metadata: AgentExternalInputMetadata
     ) async -> Wire.Response {
         let request = Wire.Request.submit(id: id, target: expected, text: text)
-        let captured: DetachedCapture
+        let captured: HostCapture
         switch await captureDetached(
             sessionID: expected.sessionID, workspaceID: expected.workspaceID, tabID: expected.tabID, epoch: expected.appEpoch
         ) {
@@ -286,6 +306,13 @@ enum AgentsMapDirectSendRouting {
         guard captured.target == expected else {
             return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .targetChanged)
         }
+        return await submitOnHost(captured, id: id, text: text, metadata: metadata)
+    }
+
+    private static func submitOnHost(
+        _ captured: HostCapture, id: UUID, text: String, metadata: AgentExternalInputMetadata
+    ) async -> Wire.Response {
+        let expected = captured.target
         let endpoint = captured.endpoint
         let workspaceRevision = captured.workspaceRevision
         let context = AgentSessionResidentInput.Context(
@@ -311,7 +338,7 @@ enum AgentsMapDirectSendRouting {
             writer: captured.writer, externalInputMetadata: metadata, context: context
         ) { [weak host = captured.host, weak session = captured.session] in
             guard let host, let session else { return false }
-            return detachedTargetIsCurrent(
+            return hostTargetIsCurrent(
                 expected, endpoint: endpoint, session: session, host: host, workspaceRevision: workspaceRevision
             )
         }

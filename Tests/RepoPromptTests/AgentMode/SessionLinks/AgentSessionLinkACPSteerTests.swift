@@ -1769,18 +1769,23 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
     }
 
-    func testQueuedDirectSendWithdrawnWhenWindowCloses() async throws {
+    func testQueuedDirectSendWithdrawnWhenTargetChangesDuringSave() async throws {
         let fixture = try await makeRealFixture(providerID: .antigravity)
         let session = fixture.session
         fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
-        var open = true
-        try await queueDirectSend("Do not send", in: fixture) { open }
-        open = false
+        var current = true
+        let directory = fixture.directory
+        fixture.viewModel.test_setAgentSessionSaver { saved, _, _ in
+            if saved.toLiveItems().contains(where: { $0.text == "Do not send" }) { current = false }
+            return directory.appendingPathComponent("\(UUID()).json")
+        }
+        try await queueDirectSend("Do not send", in: fixture) { current }
         fixture.scheduler.complete(1, stopReason: "end_turn")
-        try await AsyncTestWait.waitUntil("Closed target withdrawn", timeout: 4) {
+        try await AsyncTestWait.waitUntil("Saved row withdrawn", timeout: 4) {
             session.runState == .completed && !session.hasDirectFollowUps
         }
+        XCTAssertFalse(current, "The follow-up reached persistence before its target changed")
         XCTAssertFalse(fixture.scheduler.hasPrompt(2))
         XCTAssertFalse(session.items.contains { $0.text == "Do not send" })
     }

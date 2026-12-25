@@ -304,6 +304,15 @@ struct AgentSessionResidentInput {
                 )
                 return AgentSessionLinkDeliveryReadiness.failure(snapshot: drainingDirectSend ? readiness.forDirectFollowUp : readiness) == nil
             }
+            // A queued follow-up has already returned its receipt. If the tab closed during
+            // the save, nobody else will settle the row. Preserve any uncertain write.
+            if drainingDirectSend, case let .delivered(delivery) = outcome,
+               delivery.deliveryState == .persisted || delivery.physicalDispatch == .notAttempted,
+               originatingCommand?.writer.ownsPersistentClaim == true,
+               session.withdrawUnsentRows([delivery.targetItemID], includingNonLocal: true) {
+                runtime.scheduleSave(for: session)
+                runtime.requestUIRefresh(tabID: session.tabID, urgent: true)
+            }
             return .idle(outcome, itemID: itemID)
         }
     }
