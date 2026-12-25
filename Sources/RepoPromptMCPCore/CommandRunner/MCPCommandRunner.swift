@@ -193,18 +193,6 @@ actor MCPCommandRunner {
             // Exit is handled by the caller
             throw ExitCommandException()
 
-        case .history:
-            await output("Command history is not available.", isError: false)
-
-        case .showSettings:
-            await printSettings()
-
-        case .setSetting:
-            await output("Settings are fixed for each invocation; use command-line flags.", isError: false)
-
-        case .clearScreen:
-            await output("\u{001B}[2J\u{001B}[H", isError: false)
-
         case .status:
             await printStatus()
 
@@ -529,13 +517,6 @@ actor MCPCommandRunner {
         await output("  Settings:   \(flags.joined(separator: ", "))", isError: false)
 
         await output("──────────────", isError: false)
-    }
-
-    private func printSettings() async {
-        await output("\nCurrent Settings:", isError: false)
-        await output("  pretty   = \(settings.prettyJSON ? "on" : "off")    (JSON formatting)", isError: false)
-        await output("  colors   = \(settings.colors ? "on" : "off")    (ANSI colors)", isError: false)
-        await output("  verbose  = \(settings.verbose ? "on" : "off")    (Extra output)", isError: false)
     }
 
     private func printHelp() async {

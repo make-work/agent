@@ -174,12 +174,6 @@ package extension GitService {
                 }
                 environment.merge(env) { _, new in new }
             }
-        case let .exactObjectRead(layout):
-            environment.merge(env) { _, new in new }
-            environment = Self.capabilityBoundObjectReadEnvironment(
-                baseEnvironment: environment,
-                layout: layout
-            )
         case let .exactWorktree(layout):
             environment.merge(env) { _, new in new }
             environment = Self.exactWorktreeEnvironment(
@@ -193,8 +187,6 @@ package extension GitService {
         case .discovery, .inferred:
             getLayout(for: budgetURL)?.commonDir.standardizedFileURL.path
                 ?? budgetURL.standardizedFileURL.path
-        case let .exactObjectRead(layout):
-            layout.commonDir.standardizedFileURL.path
         case let .exactWorktree(layout):
             layout.commonDir.standardizedFileURL.path
         }
@@ -732,7 +724,7 @@ package extension GitService {
         }
         do {
             return try await HostResourceBudget.shared.acquire(
-                .subprocess, background: priority == .background || priority == .codemapDemand,
+                .subprocess, background: priority == .background,
                 deadline: hostDeadline
             )
         } catch is MCPDomainAdmissionDeadline.Expired {

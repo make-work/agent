@@ -168,7 +168,6 @@ struct PromptContextResolved {
     var includeFileTree: Bool
 
     var fileTreeMode: FileTreeOption
-    var codeMapUsage: CodeMapUsage
     var gitInclusion: GitInclusion
 
     var storedPromptIds: [UUID]? // IDs of stored prompts to include

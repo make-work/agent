@@ -23,12 +23,12 @@ import XCTest
             try await super.setUp()
             originalMCPAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-            originalStoragePath = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
+            originalStoragePath = UserDefaults.standard.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             storageRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("WorkspaceEphemeralPersistenceTests-\(UUID().uuidString)", isDirectory: true)
             storageRoot = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: storageRoot)
             try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
-            UserDefaults.standard.set(storageRoot.path, forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.set(storageRoot.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             fixtureStorage = WorkspaceFixtureStorage(root: storageRoot)
             await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
         }
@@ -41,9 +41,9 @@ import XCTest
             fixtureStorage = nil
             try? FileManager.default.removeItem(at: storageRoot)
             if let originalStoragePath {
-                UserDefaults.standard.set(originalStoragePath, forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.set(originalStoragePath, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
             GlobalSettingsStore.shared.setMCPAutoStart(originalMCPAutoStart, commit: false)
             try await super.tearDown()

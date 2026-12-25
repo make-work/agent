@@ -14,7 +14,7 @@ Curated summary of durable maintainership principles established during project 
 | Balance cost and quality in defaults | Model-routing review (2026-07) | New or expensive reasoning tiers do not automatically become defaults; make the smallest justified change. |
 | Measure end-to-end latency | `#contributors` performance review (2026-07) | Measure production queueing, contention, and tool latency—not isolated helpers alone. |
 | Prefer incremental deltas & coalescing | `#contributors` UI/index review (2026-07) | Use deltas, caches, explicit sync points, and coalesced UI publications. |
-| Scope subsystem swaps by responsibility | CodeMap / structural-core review (2026-07) | Extract clean seams (such as `RepoPromptCodeMapCore`) independently from swapping engines; spike before replacing. |
+| Scope subsystem swaps by responsibility | CodeMap / structural-core review (2026-07) | Extract clean seams independently from swapping engines; spike before replacing. |
 | Split mixed issues & label hypotheses | Agent triage review (2026-07) | Separate deterministic triggers, races, and static leads; never treat leads as confirmed bugs. |
 | Match validation depth to change size | `#contributors` review (2026-06) | Strong design does not reduce validation requirements for large changes. |
 | Treat dev tooling as product infrastructure | Conductor & packaging review (2026-07) | Keep coordinated, agent-usable workflows fast, safe, and maintainable. |

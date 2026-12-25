@@ -902,6 +902,11 @@ public struct AgentTranscript: Codable, Sendable, Equatable {
 
     public static let empty = AgentTranscript()
 
+    /// Every user row starts a turn, so this finds any message that was sent.
+    package func hasRequest(_ rowID: UUID) -> Bool {
+        turns.contains { $0.request?.id == rowID }
+    }
+
     public var allActivities: [AgentTranscriptActivity] {
         turns.flatMap(\.allActivities).sorted { lhs, rhs in
             if lhs.sequenceIndex == rhs.sequenceIndex {

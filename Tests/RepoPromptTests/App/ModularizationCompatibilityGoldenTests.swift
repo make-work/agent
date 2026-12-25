@@ -27,7 +27,14 @@ final class ModularizationCompatibilityGoldenTests: XCTestCase {
     /// Darwin notifications cross process boundaries between running app instances.
     @MainActor
     func testFontScaleDarwinNotificationNameIsPinned() {
-        XCTAssertEqual(FontScaleManager.externalChangeNotificationRawName, "com.repoprompt.fontScaleDidChange")
+        #if MINIBRAIN_AGENT && DEBUG
+            let name = "dev.minibrain.agent.debug.fontScaleDidChange"
+        #elseif MINIBRAIN_AGENT
+            let name = "dev.minibrain.agent.fontScaleDidChange"
+        #else
+            let name = "com.repoprompt.fontScaleDidChange"
+        #endif
+        XCTAssertEqual(FontScaleManager.externalChangeNotificationRawName, name)
     }
 
     // MARK: - Persisted settings document keys

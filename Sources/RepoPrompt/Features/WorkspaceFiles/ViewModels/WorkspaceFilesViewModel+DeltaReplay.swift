@@ -1450,7 +1450,7 @@ extension WorkspaceFilesViewModel {
     }
 
     @MainActor
-    func pruneRemovedFilesFromSelectionAndCodemap(_ files: [FileViewModel]) {
+    func pruneRemovedFilesFromSelection(_ files: [FileViewModel]) {
         guard !files.isEmpty else { return }
         var uniqueFilesByID: [UUID: FileViewModel] = [:]
         for file in files {
@@ -1459,10 +1459,6 @@ extension WorkspaceFilesViewModel {
         let uniqueFiles = Array(uniqueFilesByID.values)
         let fileIDs = Set(uniqueFiles.map(\.id))
         var shouldRebuildSelectionSliceSnapshot = removeSelectedIDs(fileIDs)
-        if !fileIDs.isDisjoint(with: autoCodemapFileIDs) {
-            autoCodemapFileIDs.subtract(fileIDs)
-            removeAutoCodemapFiles { fileIDs.contains($0.id) }
-        }
         for file in uniqueFiles {
             if removeSelectionSlices(forFileID: file.id) != nil {
                 shouldRebuildSelectionSliceSnapshot = true
@@ -1531,7 +1527,7 @@ extension WorkspaceFilesViewModel {
             let indexedFileViewModels = indexedDescendants.filePaths.compactMap {
                 fileHierarchyIndex.filesByFullPath[$0]
             }
-            pruneRemovedFilesFromSelectionAndCodemap(snapshotFileViewModels + indexedFileViewModels)
+            pruneRemovedFilesFromSelection(snapshotFileViewModels + indexedFileViewModels)
             return IncrementalRemovedSubtreeCleanupOutcome(
                 succeeded: false,
                 removedFolderCount: max(snapshotFolderPaths.count, indexedDescendants.folderPaths.count),
@@ -1540,7 +1536,7 @@ extension WorkspaceFilesViewModel {
                 descendantLookupCount: indexedDescendants.scanInvocationCount
             )
         }
-        pruneRemovedFilesFromSelectionAndCodemap(snapshotFileViewModels)
+        pruneRemovedFilesFromSelection(snapshotFileViewModels)
         fileHierarchyIndex.removeSubtreeEntries(
             forRootKey: rootKey,
             folderPaths: snapshotFolderPaths,

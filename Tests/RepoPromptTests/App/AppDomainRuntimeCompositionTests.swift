@@ -355,7 +355,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let keys = KeyManager()
         let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false)
         let resources = AgentHostWorkspaceResources(
-            files: WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled), contexts: runtime.contextStore
+            files: WorkspaceFileContextStore(), contexts: runtime.contextStore
         )
         var candidate: AgentSessionRuntimeHost?
         var candidateRootLease: AgentHostWorkspaceResources.Lease?
@@ -1991,7 +1991,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let apiSettings = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
         )
-        let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let files = WorkspaceFileContextStore()
         let resources = AgentHostWorkspaceResources(files: files, contexts: coldRuntime.contextStore)
         let mcpService = MCPService(
             hostBootstrapOperation: {}, controllerStartOperation: {}, controllerFullShutdownOperation: {}
@@ -2095,7 +2095,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let apiSettings = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keys, sendPromptOverride: oracle.map { probe in { @Sendable in await probe.send($0, model: $1) } }), keyManager: keys, loadStoredDataOnInit: false
         )
-        let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let files = WorkspaceFileContextStore()
         let resources = AgentHostWorkspaceResources(files: files, contexts: runtime.contextStore)
         let mcpService = MCPService(
             hostBootstrapOperation: {}, controllerStartOperation: {}, controllerFullShutdownOperation: {}
@@ -3467,13 +3467,9 @@ final class DebugSessionStorageLocationsTests: XCTestCase {
         XCTAssertEqual(WindowSessionStore.sessionFileURL().deletingLastPathComponent(), locations.applicationSupportRoot)
         XCTAssertEqual(PresetFileStore.appSupportDirectoryName, locations.identity.applicationStateDirectoryName)
         XCTAssertEqual(GlobalSettingsFileStore.appSupportDirectoryName, locations.identity.applicationStateDirectoryName)
-        XCTAssertEqual(locations.identity.applicationSupportDirectoryName, "RepoPrompt CE")
-        if locations.identity.buildFlavor == .debug {
-            XCTAssertEqual(locations.applicationSupportRoot.lastPathComponent, "RepoPrompt CE Debug")
-            XCTAssertEqual(WorkspaceStoragePaths.userDataBackupDirectoryName, "RepoPrompt-Debug-Backup")
-        } else {
-            XCTAssertEqual(WorkspaceStoragePaths.userDataBackupDirectoryName, "RepoPrompt-Backup")
-        }
+        XCTAssertEqual(locations.identity, .current)
+        XCTAssertEqual(locations.applicationSupportRoot.lastPathComponent, locations.identity.applicationStateDirectoryName)
+        XCTAssertEqual(WorkspaceStoragePaths.userDataBackupDirectoryName, locations.identity.userDataBackupDirectoryName)
     }
 
     func testTwoFlavorsWithSameRepositoryWorkspaceAndTabCannotOverwriteSelections() async throws {

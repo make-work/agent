@@ -12,7 +12,7 @@ package actor AgentUnsentTextStore {
 
     /// One composer's input. A tab can have several: another window's, or text no composer has shown yet.
     package struct Entry {
-        package let draft: AgentQueuedDraft
+        package fileprivate(set) var draft: AgentQueuedDraft
         /// Attached files whose copies are gone. They are no longer part of `draft`.
         package var missingFiles = 0
         package weak var owner: AgentSessionDraftRuntime?
@@ -41,6 +41,10 @@ package actor AgentUnsentTextStore {
         workspaces.withLockUnchecked { $0[workspaceID, default: Workspace(locate: locate)].locate = locate }
     }
 
+    package nonisolated func isRead(_ workspaceID: UUID) -> Bool {
+        workspaces.withLockUnchecked { $0[workspaceID]?.isRead == true }
+    }
+
     /// Gives `owner` the tab's input that is free to take. The result still names the previous owners.
     package nonisolated func claim(
         _ tabID: UUID, in workspaceID: UUID, for owner: AgentSessionDraftRuntime?, where isFree: (Entry) -> Bool
@@ -53,6 +57,8 @@ package actor AgentUnsentTextStore {
                 claimed.append(entry)
                 var entry = entry
                 entry.owner = owner
+                // A composer that takes a queued message's copy owns it as ordinary text.
+                if owner != nil { entry.draft.queuedID = nil }
                 return entry
             }
             return claimed
@@ -60,18 +66,24 @@ package actor AgentUnsentTextStore {
     }
 
     /// Replaces what `owner` had in this tab, and nothing else; `nil` removes it. Only the file write waits.
-    package nonisolated func record(_ draft: AgentQueuedDraft?, for tabID: UUID, in workspaceID: UUID, by owner: AgentSessionDraftRuntime) {
+    /// A queued message's copy is added instead. It stays until `drop`, or until it `isReturned` and cleared.
+    package nonisolated func record(
+        _ draft: AgentQueuedDraft?, for tabID: UUID, in workspaceID: UUID, by owner: AgentSessionDraftRuntime,
+        replacing isReturned: (UUID) -> Bool = { _ in false }
+    ) {
         let delay = workspaces.withLockUnchecked { workspaces -> Duration? in
             guard var workspace = workspaces[workspaceID] else { return nil }
             let entries = workspace.tabs[tabID] ?? []
-            var kept = entries.filter { $0.owner !== owner }
+            var kept = entries.filter { entry in
+                entry.owner !== owner || draft?.queuedID != nil || entry.draft.queuedID.map { !isReturned($0) } == true
+            }
             if let draft {
                 kept.append(Entry(draft: draft, owner: owner))
             } else if kept.count == entries.count {
                 return nil
             }
             // Sent text must not wait: a force-quit would bring it back.
-            let delay: Duration? = draft == nil ? .zero : workspace.isWriteScheduled ? nil : writeDelay
+            let delay: Duration? = draft == nil || draft?.queuedID != nil ? .zero : workspace.isWriteScheduled ? nil : writeDelay
             workspace.tabs[tabID] = kept.isEmpty ? nil : kept
             workspace.isChanged = true
             workspace.isWriteScheduled = true
@@ -83,6 +95,19 @@ package actor AgentUnsentTextStore {
             try? await Task.sleep(for: delay)
             await synchronize(workspaceID)
         }
+    }
+
+    /// Removes copies the chat's own file has replaced.
+    package nonisolated func drop(_ tabID: UUID, in workspaceID: UUID, where isReplaced: (Entry) -> Bool) {
+        let didDrop = workspaces.withLockUnchecked { workspaces in
+            let entries = workspaces[workspaceID]?.tabs[tabID] ?? []
+            let kept = entries.filter { !isReplaced($0) }
+            guard kept.count < entries.count else { return false }
+            workspaces[workspaceID]?.tabs[tabID] = kept.isEmpty ? nil : kept
+            workspaces[workspaceID]?.isChanged = true
+            return true
+        }
+        if didDrop { Task(priority: .utility) { await synchronize(workspaceID) } }
     }
 
     /// For a deleted tab or chat.

@@ -131,7 +131,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         await open(second)?.value
         XCTAssertEqual([shown.draftText, other.draftText], ["Draft", ""], "Only one window shows it")
 
-        first.drafts.store(tabID: tabID, text: "")
+        first.clearShownText(in: tabID)
         second.drafts.store(tabID: tabID, text: "Second")
         first.drafts.store(tabID: tabID, text: "First")
         await second.save()
@@ -156,18 +156,75 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         let window = Window(AgentUnsentTextStore())
         let session = window.addSession(UUID(), isBound: true)
         await open(window)?.value
-        let fence = AgentRunStartStopFence(
-            binding: session.persistentSessionBindingIdentity, cancellationGeneration: UUID(),
-            cancellationCount: 0, explicitStopGeneration: UUID()
-        )
-        session.pendingInstructions = [.init(
-            providerText: "Queued", localDraftText: "Queued", stopFence: fence,
-            queuedTurn: .init(displayText: "Queued", tags: [], workflow: nil, workflowGeneration: 0)
-        )]
+        queue("Queued", in: session)
         window.drafts.store(tabID: session.tabID, text: "Meanwhile")
         await window.save()
         XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session)?.map(\.text), ["Queued"])
         XCTAssertEqual(try saved()[session.tabID], ["Meanwhile"])
+    }
+
+    func testAQueuedMessagesCopyStaysUntilASaveHasItOrItWasSent() async throws {
+        let window = Window(AgentUnsentTextStore())
+        let session = window.addSession(UUID(), isBound: true)
+        await open(window)?.value
+        let queued = queue("yes", in: session)
+        window.drafts.keepQueued(queued, for: session)
+        window.drafts.store(tabID: session.tabID, text: "yes")
+        await window.save()
+        XCTAssertEqual(try saved()[session.tabID], ["yes", "yes"], "Equal text typed next is a second message")
+
+        // Reading the text again must not return a message that is still waiting.
+        window.drafts.takeUnsentText(for: session)
+        XCTAssertEqual(session.draftText, "yes")
+        window.drafts.store(tabID: session.tabID, text: "")
+
+        let chat = payload(of: session)
+        session.pendingInstructions = []
+        var sent = payload(of: session)
+        window.drafts.chatSaved(sent, for: session)
+        await window.save()
+        XCTAssertEqual(try saved()[session.tabID], ["yes"], "That save has neither the waiting message nor its row")
+        let row = try AgentChatItem.user("yes", id: XCTUnwrap(queued.queuedTurn).id)
+        sent.transcript = .init(turns: [.init(request: .init(from: row), startedAt: row.timestamp)])
+        window.drafts.chatSaved(sent, for: session)
+        await window.save()
+        XCTAssertEqual(try saved(), [:], "It was sent")
+
+        session.pendingInstructions = [queued]
+        window.drafts.keepQueued(queued, for: session)
+        session.pendingInstructions = []
+        window.returnMessage("yes", to: session)
+        await window.save()
+        XCTAssertEqual(try saved()[session.tabID], ["yes"], "The chat is not saved yet, so the copy stays")
+        window.clearShownText(in: session.tabID)
+        await window.save()
+        XCTAssertEqual(try saved(), [:], "The user cleared it")
+
+        session.pendingInstructions = [queued]
+        window.drafts.keepQueued(queued, for: session)
+        window.drafts.chatSaved(chat, for: session)
+        await window.save()
+        XCTAssertEqual(try saved(), [:], "The chat's own file has it")
+    }
+
+    /// A crash between the two writes leaves both files with the message.
+    func testAMessageInBothFilesReturnsOnce() async throws {
+        let sender = Window(AgentUnsentTextStore()).addSession(UUID(), isBound: true)
+        let copy = try XCTUnwrap(AgentQueuedDraft(queue("Queued", in: sender)))
+        let chat = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(payload(of: sender)))
+        for readsChatFirst in [true, false] {
+            let tabID = UUID()
+            try write([tabID: copy])
+            let window = Window(AgentUnsentTextStore())
+            let session = window.addSession(tabID, isBound: true, isLoaded: false)
+            if !readsChatFirst { await open(window)?.value }
+            let load = readsChatFirst ? open(window) : nil
+            window.drafts.restore(tabID: tabID, text: "Queued", message: "", strategy: .prependAlways)
+            session.composerState.recoveredQueue = try XCTUnwrap(chat.pendingComposerQueueRecovery)
+            window.finishLoading(session)
+            await load?.value
+            XCTAssertEqual(session.draftText, "Queued")
+        }
     }
 
     func testASlowReadKeepsBothTextsButNothingSentOrDeletedMeanwhile() async throws {
@@ -209,7 +266,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertEqual(try saved(), [:])
 
         // Once that is sent or cleared, ordinary text is saved here again.
-        window.drafts.store(tabID: session.tabID, text: "")
+        window.clearShownText(in: session.tabID)
         window.drafts.store(tabID: session.tabID, text: "Next")
         await window.save()
         XCTAssertEqual(try saved()[session.tabID], ["Next"])
@@ -382,6 +439,12 @@ final class AgentUnsentTextStoreTests: XCTestCase {
             drafts.restore(tabID: session.tabID, text: text, message: "", strategy: .prependAlways)
         }
 
+        /// The composer says which restored text it has shown. Without that, the text returns above new input.
+        func clearShownText(in tabID: UUID) {
+            let shown = drafts.loadSnapshot(tabID: tabID)
+            drafts.store(tabID: tabID, text: "", acknowledgingThrough: shown.restorationSequence)
+        }
+
         /// What the delayed write does, without the wait.
         func save() async {
             await drafts.unsentTextStore.flushAll()
@@ -390,6 +453,20 @@ final class AgentUnsentTextStoreTests: XCTestCase {
 
     private func open(_ window: Window) -> Task<Void, Never>? {
         window.drafts.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: { @MainActor [weak self] in self?.location })
+    }
+
+    @discardableResult
+    private func queue(_ text: String, in session: AgentTabSession) -> AgentRunPendingInstruction {
+        let instruction = AgentRunPendingInstruction(
+            providerText: text, localDraftText: text,
+            stopFence: .init(
+                binding: session.persistentSessionBindingIdentity, cancellationGeneration: UUID(),
+                cancellationCount: 0, explicitStopGeneration: UUID()
+            ),
+            queuedTurn: .init(displayText: text, tags: [], workflow: nil, workflowGeneration: 0)
+        )
+        session.pendingInstructions = [instruction]
+        return instruction
     }
 
     private func payload(of session: AgentTabSession) -> AgentSession {

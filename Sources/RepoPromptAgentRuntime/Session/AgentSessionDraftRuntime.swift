@@ -13,6 +13,7 @@ package final class AgentSessionDraftRuntime {
 
     package var unsentTextStore = AgentUnsentTextStore.shared
     private var workspaceID: UUID?
+    private var isReturning = false
     private var workflow: (String) -> AgentWorkflowDefinition? = { _ in nil }
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
@@ -34,7 +35,9 @@ package final class AgentSessionDraftRuntime {
         }
         for (tabID, text) in pendingTabDrafts {
             // A retried switch copies the text of the chats it closed. That is saved already, with its files.
-            let saved = unsentTextStore.claim(tabID, in: workspaceID, for: self) { $0.owner === self && $0.draft.text == text }
+            let saved = unsentTextStore.claim(tabID, in: workspaceID, for: self) {
+                $0.owner === self && $0.draft.queuedID == nil && $0.draft.text == text
+            }
             guard saved.isEmpty else { continue }
             pendingTabDrafts[tabID] = nil
             setPendingDraft(text, tabID: tabID)
@@ -57,7 +60,9 @@ package final class AgentSessionDraftRuntime {
         guard let workspaceID, let scope, !scope.isRetiring, scope.sessions[session.tabID] === session else { return }
         let draft = session.composerState.unsentDraft
         guard draft.map({ chatKeeps($0, of: session) }) != true else { return }
-        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self)
+        // Files return before their text, so only a cleared composer ends a returned message's copy.
+        let isCleared = draft == nil && !isReturning
+        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self) { isCleared && !Self.isInChat($0, session) }
     }
 
     /// Shows a tab's saved text once its chat has loaded, except what another window still shows.
@@ -67,14 +72,18 @@ package final class AgentSessionDraftRuntime {
             if !session.composerState.hasDraft { releaseUnsentText(session.tabID, in: workspaceID) }
             return
         }
+        // The chat's own file already returned these. Taking text drops their IDs, so the copies must be known by then.
+        let returned = session.composerState.recoveredQueue.compactMap(\.queuedID)
+        guard returned.isEmpty || unsentTextStore.isRead(workspaceID) else { return }
+        unsentTextStore.drop(session.tabID, in: workspaceID) { $0.draft.queuedID.map(returned.contains) == true }
         let entries = unsentTextStore.claim(session.tabID, in: workspaceID, for: self) {
-            $0.owner === self || $0.owner?.shows(session.tabID) != true
+            $0.draft.queuedID.map { Self.isInChat($0, session) } != true && ($0.owner === self || $0.owner?.shows(session.tabID) != true)
         }
         guard !entries.isEmpty else { return }
         let existing = session.draftText
         let workflow = session.selectedWorkflow ?? entries.lazy.compactMap { $0.draft.workflowID.flatMap(self.workflow) }.first
         // Equal text from anywhere else can be a second message.
-        let text = entries.filter { $0.owner !== self || $0.draft.text != existing }
+        let text = entries.filter { $0.owner !== self || $0.draft.queuedID != nil || $0.draft.text != existing }
             .map { $0.draft.reviewText(selecting: workflow?.id) }.filter { !$0.isEmpty }.joined(separator: "\n")
         if !text.isEmpty {
             // It is older than what was typed here since, but newer than messages the chat's own file returned.
@@ -113,14 +122,31 @@ package final class AgentSessionDraftRuntime {
         return isUnshown
     }
 
+    /// Queuing empties the composer. This copy stays until a finished save has the message.
+    package func keepQueued(_ instruction: AgentRunPendingInstruction, for session: AgentTabSession) {
+        guard let workspaceID, let draft = AgentQueuedDraft(instruction) else { return }
+        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self)
+    }
+
+    /// Waiting, on its way out, or sent. Otherwise a queued message went back to the composer.
+    private static func isInChat(_ id: UUID, _ session: AgentTabSession) -> Bool {
+        (session.pendingInstructions + session.composerState.dispatching).contains { $0.queuedTurn?.id == id }
+            || session.items.contains { $0.id == id }
+    }
+
     /// Only a finished save lets the chat's own file replace this composer's entry. Until then a force-quit
-    /// would lose what was typed next to a returned message.
+    /// would lose a queued message, or what was typed next to a returned one.
     package func chatSaved(_ chat: AgentSession, for session: AgentTabSession) {
+        guard let workspaceID else { return }
+        unsentTextStore.drop(session.tabID, in: workspaceID) { entry in
+            guard let id = entry.draft.queuedID else { return false }
+            return chat.pendingComposerQueueRecovery?.contains { $0.queuedID == id } == true || chat.transcript?.hasRequest(id) == true
+        }
         // A closed chat's last save must not remove what its tab holds by now.
-        guard let workspaceID, (scope?.sessions[session.tabID] ?? session) === session, pendingTabDrafts[session.tabID] == nil,
+        guard (scope?.sessions[session.tabID] ?? session) === session, pendingTabDrafts[session.tabID] == nil,
               let draft = session.composerState.unsentDraft, chatKeeps(draft, of: session),
               chat.pendingComposerQueueRecovery?.contains(draft) == true else { return }
-        unsentTextStore.record(nil, for: session.tabID, in: workspaceID, by: self)
+        unsentTextStore.record(nil, for: session.tabID, in: workspaceID, by: self) { !Self.isInChat($0, session) }
     }
 
     /// Text typed before the tab has a session.
@@ -163,6 +189,13 @@ package final class AgentSessionDraftRuntime {
         session.composerState.recoveredQueue.insert(draft, at: 0)
         session.isDirty = true
         return true
+    }
+
+    /// The composer can still be empty here. That is not the user clearing it.
+    private func expectReturnedText(in session: AgentTabSession) {
+        isReturning = true
+        defer { isReturning = false }
+        Self.preserveQueuedEditor(session)
     }
 
     /// Save the merged editor only when it contains input returned from the queue.
@@ -243,7 +276,7 @@ package final class AgentSessionDraftRuntime {
         }
         if keptClosedWindowText {
             // The caller's restore updates this saved editor.
-            Self.preserveQueuedEditor(session)
+            expectReturnedText(in: session)
             scope?.persistence.scheduleSave(for: session)
         }
         return local.reversed()
@@ -290,6 +323,7 @@ package final class AgentSessionDraftRuntime {
             session.isDirty = true
         }
         let local = pending.filter { !$0.restorableDrafts.isEmpty }
+        session.withdrawUnsentRows(Set(local.compactMap(\.rowID)))
         if local.count == 1, all.count(where: { !$0.restorableDrafts.isEmpty }) == 1, let turn = turns.first,
            session.selectedWorkflow == nil, session.userWorkflowSelectionMutationGeneration == turn.workflowGeneration
         {
@@ -426,7 +460,7 @@ package final class AgentSessionDraftRuntime {
            !restoredText.isEmpty || receivingSession.composerState.hasDraft
         {
             // Before the text changes, or the entry would briefly hold the returned message as well.
-            Self.preserveQueuedEditor(receivingSession)
+            expectReturnedText(in: receivingSession)
             scope.persistence.scheduleSave(for: receivingSession)
         }
         write(tabID: tabID, text: restoredText)
@@ -473,26 +507,33 @@ package final class AgentSessionDraftRuntime {
               session.items[(index + 1)...].allSatisfy({ $0.kind == .error || context.returnedRows.contains($0.id) }),
               !item.hasNonLocalProvenance
         else { return false }
-        // It goes above any newer draft: a row left here would look sent. Its workflow is named in
-        // the text, as a returned queue does, except a slash skill, which the text already calls.
-        let text = item.workflow?.displayName.hasPrefix("/") == true
-            ? item.text
-            : AgentQueuedDraft(text: item.text, tags: [], workflow: item.workflow).reviewText(selecting: nil)
-        guard session.removeItem(at: index) != nil else { return false }
-        session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == userItemID }
-        session.isDirty = true
+        guard session.withdrawUnsentRows([userItemID]) else { return false }
         if Self.restoreAttachments(
             session: session, attachments: item.attachments, taggedFiles: item.taggedFileAttachments
         ) {
             scope.presentation.bindingChanged(session)
         }
-        for text in takeLocalDrafts([(draft: text, peer: context.peer)], for: session)
+        // It goes above any newer draft.
+        for text in takeLocalDrafts([(draft: item.returnedText(typed: context.typedText), peer: context.peer)], for: session)
             where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             restore(tabID: session.tabID, text: text, message: message, strategy: .prependAlways)
         }
         scope.presentation.requestUIRefresh(for: session, urgent: true)
         scope.persistence.scheduleSave(for: session)
+        return true
+    }
+}
+
+package extension AgentTabSession {
+    /// Removes the rows of messages that go back to the composer. Left here they would look sent.
+    @discardableResult
+    func withdrawUnsentRows(_ ids: Set<UUID>) -> Bool {
+        let rows = items.indices.filter { ids.contains(items[$0].id) && items[$0].kind == .user && !items[$0].hasNonLocalProvenance }
+        guard !rows.isEmpty else { return false }
+        rows.reversed().forEach { _ = removeItem(at: $0) }
+        pendingTurnRuntimeAnchors.removeAll { ids.contains($0.userItemID) }
+        isDirty = true
         return true
     }
 }

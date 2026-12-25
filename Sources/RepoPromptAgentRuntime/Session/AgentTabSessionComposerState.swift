@@ -73,8 +73,17 @@ package struct AgentTabSessionComposerState {
         }
     }
 
-    /// The barrier popped this turn but the provider has not yet reserved its files.
-    package var dispatchingFiles: [UUID: [AgentFileAttachment]] = [:]
+    /// Queued messages on their way out. They have left the queue, and their row may not be there yet.
+    package var dispatching: [AgentRunPendingInstruction] = []
+    /// The provider has not yet reserved these.
+    package var dispatchingFiles: [AgentFileAttachment] {
+        dispatching.flatMap { $0.queuedTurn?.attachments ?? [] }
+    }
+
+    package mutating func endDispatch(_ id: UUID) {
+        dispatching.removeAll { $0.queuedTurn?.id == id }
+    }
+
     package var attachmentsPendingProviderConsumptionCleanup: [AgentFileAttachment] = []
     package var attachmentTurnState: AgentAttachmentTurnState = .idle
     /// `AgentSessions/attachments` of the workspace this turn was sent from, captured when its

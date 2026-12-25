@@ -52,11 +52,6 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
         XCTAssertEqual(afterEmpty.filesBase, before.filesBase, "Empty event must reuse files buffer via COW")
         XCTAssertEqual(afterEmpty.foldersBase, before.foldersBase, "Empty event must reuse folders buffer via COW")
         XCTAssertEqual(afterEmpty.entriesBase, before.entriesBase, "Empty event must reuse entries buffer via COW")
-        XCTAssertEqual(
-            afterEmpty.projectionFilesBase,
-            before.projectionFilesBase,
-            "Empty event must reuse projectionFiles buffer via COW"
-        )
         XCTAssertEqual(afterEmpty.appliedIndexGeneration, emptyGen)
 
         // 2) Byte-identical upserted file (logicalMutationCount == 0 after byte-identical filtering).
@@ -92,11 +87,6 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
             afterByteIdentical.entriesBase,
             before.entriesBase,
             "Byte-identical event must reuse entries buffer via COW"
-        )
-        XCTAssertEqual(
-            afterByteIdentical.projectionFilesBase,
-            before.projectionFilesBase,
-            "Byte-identical event must reuse projectionFiles buffer via COW"
         )
         XCTAssertEqual(afterByteIdentical.appliedIndexGeneration, byteIdenticalGen)
     }
@@ -162,7 +152,7 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
         XCTAssertEqual(cachedCount, 0, "Partially ephemeral snapshot must not be cached while a root is capped")
     }
 
-    func testShardPromotionReusesProjectionFilesBuffer() async throws {
+    func testShardPromotionReusesFileAndEntryBuffers() async throws {
         let rootURL = try makeRootDirectory(name: "PromotionReuse")
         try write("struct One {}", to: rootURL.appendingPathComponent("One.swift"))
         try write("struct Two {}", to: rootURL.appendingPathComponent("Two.swift"))
@@ -179,91 +169,8 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
         let promotedRaw = await store.debugShardBufferAddresses(rootID: root.id)
         let promoted = try XCTUnwrap(promotedRaw)
         XCTAssertTrue(promoted.hasPathSearchIndex)
-        XCTAssertEqual(
-            promoted.projectionFilesBase,
-            recordsOnly.projectionFilesBase,
-            "Promoting .recordsOnly to .recordsAndPathIndexes must reuse precomputed projectionFiles"
-        )
         XCTAssertEqual(promoted.filesBase, recordsOnly.filesBase)
         XCTAssertEqual(promoted.entriesBase, recordsOnly.entriesBase)
-    }
-
-    func testCodemapGraphIndexCatalogShardPreAdmitsAndCoalescesConcurrentBuilds() async throws {
-        let rootURL = try makeRootDirectory(name: "CodemapShardCoalesce")
-        try write("struct Entry {}", to: rootURL.appendingPathComponent("Entry.swift"))
-
-        let store = WorkspaceFileContextStore()
-        let root = try await store.loadRoot(path: rootURL.path)
-        let authorityRaw = await store.debugInstallCodemapRootAuthority(rootID: root.id)
-        let authority = try XCTUnwrap(authorityRaw)
-
-        // 1) Concurrent calls coalesce into a single detached shard build.
-        let gate = BuildGate()
-        await store.setCodemapGraphIndexCatalogBuildHandlerForTesting { _ in
-            await gate.recordAndWait()
-        }
-        defer {
-            Task {
-                await store.setCodemapGraphIndexCatalogBuildHandlerForTesting(nil)
-            }
-        }
-
-        let results = await withTaskGroup(of: Bool.self) { group in
-            for _ in 0 ..< 4 {
-                group.addTask {
-                    await store.debugEnsureCodemapGraphIndexCatalogShard(authority: authority)
-                }
-            }
-            let deadline = ContinuousClock.now + .seconds(5)
-            var waiterCount = await store.debugCodemapGraphIndexCatalogWaiterCount()
-            while waiterCount < 4, ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(5))
-                waiterCount = await store.debugCodemapGraphIndexCatalogWaiterCount()
-            }
-            XCTAssertEqual(waiterCount, 4)
-            let snapshots = await store.codemapGraphIndexCatalogBuildSnapshotCountForTesting
-            XCTAssertEqual(snapshots, 1, "Joining a build must reuse the leader's full-root snapshot")
-            await gate.release()
-            var outcomes: [Bool] = []
-            for await outcome in group {
-                outcomes.append(outcome)
-            }
-            return outcomes
-        }
-        XCTAssertEqual(results, [true, true, true, true])
-        let buildCount = await gate.invocationCount()
-        XCTAssertEqual(buildCount, 1, "Concurrent ensureCodemapGraphIndexCatalogShard callers must coalesce into one build")
-
-        // 2) Pre-admission rejects before building when root is at the 8-shard retention cap.
-        var pins: [WorkspaceSearchCatalogSnapshot] = []
-        for index in 0 ..< WorkspaceFileContextStore.maxLiveRootCatalogShardGenerationsPerRoot {
-            _ = try await store.createFile(
-                rootID: root.id,
-                relativePath: "Pin\(index).swift",
-                content: "let p = \(index)"
-            )
-            await pins.append(store.searchCatalogSnapshot(rootScope: .visibleWorkspace, requirement: .recordsOnly))
-        }
-        await store.evictPublishedRootCatalogShardForTesting(rootID: root.id)
-        let cappedAuthorityRaw = await store.debugInstallCodemapRootAuthority(rootID: root.id)
-        let cappedAuthority = try XCTUnwrap(cappedAuthorityRaw)
-
-        let cappedGate = BuildGate()
-        await store.setCodemapGraphIndexCatalogBuildHandlerForTesting { _ in
-            await cappedGate.recordWithoutWaiting()
-        }
-        let cappedOutcome = await store.debugEnsureCodemapGraphIndexCatalogShard(authority: cappedAuthority)
-        withExtendedLifetime(pins) {
-            XCTAssertFalse(cappedOutcome)
-        }
-        let cappedBuildCount = await cappedGate.invocationCount()
-        let totalSnapshots = await store.codemapGraphIndexCatalogBuildSnapshotCountForTesting
-        XCTAssertEqual(totalSnapshots, 1, "Pre-admission must reject before allocating full-root records")
-        XCTAssertEqual(
-            cappedBuildCount,
-            0,
-            "Retention-capped root must fail pre-admission without spawning a wasted detached build"
-        )
     }
 
     func testUnloadCleansWeakRefsAndSessionGenerationCacheIsBounded() async throws {
@@ -362,43 +269,11 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
     }
 }
 
-private actor BuildGate {
-    private var count = 0
-    private var releaseContinuations: [CheckedContinuation<Void, Never>] = []
-    private var released = false
-
-    func recordAndWait() async {
-        count += 1
-        guard !released else { return }
-        await withCheckedContinuation { continuation in
-            releaseContinuations.append(continuation)
-        }
-    }
-
-    func recordWithoutWaiting() {
-        count += 1
-    }
-
-    func release() {
-        released = true
-        let waiters = releaseContinuations
-        releaseContinuations.removeAll()
-        for waiter in waiters {
-            waiter.resume()
-        }
-    }
-
-    func invocationCount() -> Int {
-        count
-    }
-}
-
 private struct DebugShardBufferAddresses {
     let shardIdentity: ObjectIdentifier
     let filesBase: UInt
     let foldersBase: UInt
     let entriesBase: UInt
-    let projectionFilesBase: UInt
     let hasPathSearchIndex: Bool
     let appliedIndexGeneration: UInt64
 }
@@ -409,13 +284,11 @@ private extension WorkspaceFileContextStore {
         let filesBase = shard.files.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
         let foldersBase = shard.folders.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
         let entriesBase = shard.entries.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
-        let projectionFilesBase = shard.projectionFiles.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
         return DebugShardBufferAddresses(
             shardIdentity: ObjectIdentifier(shard),
             filesBase: filesBase,
             foldersBase: foldersBase,
             entriesBase: entriesBase,
-            projectionFilesBase: projectionFilesBase,
             hasPathSearchIndex: shard.pathSearchIndex != nil,
             appliedIndexGeneration: shard.appliedIndexGeneration
         )
@@ -440,27 +313,6 @@ private extension WorkspaceFileContextStore {
 
     func debugFirstFileRecord(rootID: UUID) -> WorkspaceFileRecord? {
         publishedRootCatalogShardsByRootID[rootID]?.files.first
-    }
-
-    func debugInstallCodemapRootAuthority(rootID: UUID) -> CodemapRootAuthority? {
-        guard let state = rootStatesByID[rootID] else { return nil }
-        let rootEpoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
-        let authority = CodemapRootAuthority(
-            rootEpoch: rootEpoch,
-            standardizedRootPath: state.root.standardizedFullPath,
-            catalogGeneration: catalogGenerationsByRootID[rootID] ?? 0,
-            ingressGeneration: appliedIndexGenerationsByRootID[rootID] ?? 0
-        )
-        codemapSessionsByRootEpoch[rootEpoch] = CodemapRootSession(authority: authority)
-        return authority
-    }
-
-    func debugEnsureCodemapGraphIndexCatalogShard(authority: CodemapRootAuthority) async -> Bool {
-        await ensureCodemapGraphIndexCatalogShard(authority: authority)
-    }
-
-    func debugCodemapGraphIndexCatalogWaiterCount() -> Int {
-        inFlightCodemapGraphIndexCatalogShardBuilds.values.reduce(0) { $0 + $1.waiterIDs.count }
     }
 
     func debugHasWeakShardEntry(rootID: UUID) -> Bool {

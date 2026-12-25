@@ -1,7 +1,6 @@
 import Combine
 import Foundation
 import RepoPromptAIContracts
-import RepoPromptCodeMapCore
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
@@ -1084,7 +1083,7 @@ extension PromptViewModel {
         }
 
         // The visible badge shows the number of selected files. We keep this
-        // in sync by watching the underlying selected/auto-codemap paths.
+        // in sync by watching the underlying selected paths.
         if lhs.selection.selectedPaths != rhs.selection.selectedPaths {
             return true
         }

@@ -26,10 +26,6 @@ enum InteractiveCommand {
     case refresh
     case exit
     // Session management
-    case history
-    case showSettings
-    case setSetting(name: String, value: String?)
-    case clearScreen
     case status
     case pwd
     case cd(path: String)
@@ -427,7 +423,7 @@ enum MCPCommandParser {
     static let allCommands = [
         // Shell-like commands
         "help", "tools", "list", "describe", "desc", "call", "windows", "use", "window",
-        "snapshot", "refresh", "exit", "quit", "history", "set", "clear", "status",
+        "snapshot", "refresh", "exit", "quit", "status",
         "pwd", "cd", "read", "cat", "search", "grep", "find", "tree",
         "context", "ctx", "select", "sel", "state", "prompt",
         "chat", "newchat", "plan", "review", "oracle", "chats", "models", "workspace", "ws", "tabs", "builder", "git",
@@ -525,21 +521,6 @@ enum MCPCommandParser {
 
         case "exit", "quit", "q":
             return .exit
-
-        // History and settings
-        case "history", "hist":
-            return .history
-
-        case "set":
-            if parts.count < 2 {
-                return .showSettings
-            }
-            let setting = parts[1].lowercased()
-            let value = parts.count >= 3 ? parts[2].lowercased() : nil
-            return .setSetting(name: setting, value: value)
-
-        case "clear", "cls":
-            return .clearScreen
 
         case "status", "st":
             return .status
@@ -705,7 +686,7 @@ enum MCPCommandParser {
         case "context", "ctx":
             let remaining = Array(parts.dropFirst())
             let flags = parseFlagArgs(remaining)
-            var include: [String] = ["prompt", "selection", "code", "tokens"]
+            var include: [String] = ["prompt", "selection", "tokens"]
             var pathDisplay: String? = nil
 
             if let includeStr = flags["include"] ?? flags["includes"] {
@@ -714,7 +695,7 @@ enum MCPCommandParser {
                 }
             }
             if flags["all"] != nil || flags["a"] != nil {
-                include = ["prompt", "selection", "code", "files", "tree", "tokens"]
+                include = ["prompt", "selection", "files", "tree", "tokens"]
             }
             if flags["tree"] != nil || flags["t"] != nil {
                 include.append("tree")

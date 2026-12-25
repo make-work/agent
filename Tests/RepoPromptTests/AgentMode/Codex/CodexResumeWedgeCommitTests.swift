@@ -1523,12 +1523,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
         let cases: [(String?, String, Bool, Bool)] = [
-            ("RepoPromptCE", "apply_edits", true, true),
+            (MCPIntegrationHelper.repoPromptMCPServerName, "apply_edits", true, true),
             ("computer-use", "apply_edits", true, true),
             ("computer-use", "apply_edits", false, false),
-            ("NotRepoPromptCE", "mcp__RepoPromptCE__apply_edits", false, true),
+            ("Not\(MCPIntegrationHelper.repoPromptMCPServerName)", "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__apply_edits", false, true),
             (nil, "apply_edits", false, true),
-            ("RepoPromptCE", "mcp__OtherServer__apply_edits", false, true)
+            (MCPIntegrationHelper.repoPromptMCPServerName, "mcp__OtherServer__apply_edits", false, true)
         ]
         for (server, tool, autoApproved, fullAccess) in cases {
             let fixture = makeFixture([])
@@ -1877,6 +1877,55 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             XCTAssertEqual(fixture.factory.computerUseEnabledFlags, [armed])
             XCTAssertEqual(session.isCodexComputerUseArmed, armed)
             XCTAssertEqual(controller.startedTurnCount, 1)
+        }
+    }
+
+    /// A paid steer waiting its turn behind another Codex message goes no further once its link is removed.
+    func testRemovingLinkWhileACodexSteerWaitsItsTurnSendsNothing() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(5, commit: false)
+        defer { settings.setAutomaticLinkTurnLimit(previousLimit, commit: false) }
+
+        for removesLink in [false, true] {
+            let observer = makeFixture(restored: true, [], windowID: 2)
+            let fixture = try makeSubmissionFixture()
+            let session = fixture.session
+            _ = try installRestoredBinding(fixture)
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "start working", tabID: session.tabID), .submitted)
+            try await AsyncTestWait.waitUntil("initial turn reaches fake provider", timeout: 4) {
+                fixture.factory.controllers.first?.startedTurnCount == 1
+            }
+            let controller = try XCTUnwrap(fixture.factory.controllers.first)
+            await fixture.coordinator.test_handleCodexNativeEvent(
+                .turnStarted(turnID: "running-turn"), session: session, sourceController: controller
+            )
+            let linked = try await LiveWindowEndpointHost.link(
+                observer: (observer.viewModel, observer.session.tabID),
+                target: (fixture.viewModel, session.tabID),
+                operation: .monitorSteer
+            )
+            let turn = session.codexDispatchSerialGate.issueTicket()
+            defer { session.codexDispatchSerialGate.finish(turn) }
+            let ownsTurn = await session.codexDispatchSerialGate.awaitTurn(turn)
+            XCTAssertTrue(ownsTurn)
+            let steer = Task { @MainActor in
+                await linked.bridge.steer(target: linked.target, message: "change course", idempotencyKey: "waiting")
+            }
+            try await AsyncTestWait.waitUntil("steer waits for its turn", timeout: 4) {
+                session.items.contains { $0.text == "change course" }
+            }
+
+            if removesLink { await linked.removeLink() }
+            session.codexDispatchSerialGate.finish(turn)
+            let outcome = await steer.value
+
+            if removesLink {
+                XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
+                XCTAssertFalse(session.items.contains { $0.text == "change course" })
+            }
+            XCTAssertEqual(controller.steeredTexts.count, removesLink ? 0 : 1)
+            XCTAssertEqual(controller.startedTurnCount, 1, "The running turn is left alone")
         }
     }
 
@@ -4640,7 +4689,7 @@ extension CodexResumeWedgeCommitTests {
                     await f.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "request-turn"), session: f.session, sourceController: current)
                     if scope != "no-request" {
                         var params: [String: CodexJSONValue] = [
-                            "serverName": .string("RepoPromptCE"), "toolName": .string("apply_edits"),
+                            "serverName": .string(MCPIntegrationHelper.repoPromptMCPServerName), "toolName": .string("apply_edits"),
                             "threadId": .string(scope.hasPrefix("foreign-thread") ? "other-thread" : Self.oldThreadID),
                             "turnId": .string(scope == "foreign-turn" ? "other-turn" : "request-turn"),
                             "itemId": .string("permission-item"), "cwd": .string("/tmp"),
@@ -5273,7 +5322,7 @@ extension CodexResumeWedgeCommitTests {
         let itemID = "mcp-conflicting-completion"
         let scope: [String: CodexJSONValue] = ["threadId": .string(Self.oldThreadID), "turnId": .string("progress-turn")]
         let successful: [String: CodexJSONValue] = [
-            "id": .string(itemID), "type": .string("mcpToolCall"), "server": .string("RepoPromptCE"),
+            "id": .string(itemID), "type": .string("mcpToolCall"), "server": .string(MCPIntegrationHelper.repoPromptMCPServerName),
             "tool": .string("read_file"), "arguments": .object([:]), "status": .string("completed"),
             "result": .object(["content": .array([])])
         ]
@@ -5285,7 +5334,7 @@ extension CodexResumeWedgeCommitTests {
         await controller.test_handleNotification(method: "codex/event/mcp_tool_call_end", params: scope.merging([
             "msg": .object([
                 "call_id": .string(itemID),
-                "invocation": .object(["server": .string("RepoPromptCE"), "tool": .string("read_file"), "arguments": .object([:])]),
+                "invocation": .object(["server": .string(MCPIntegrationHelper.repoPromptMCPServerName), "tool": .string("read_file"), "arguments": .object([:])]),
                 "result": .object(["Err": .string("conflicting failure")])
             ])
         ]) { _, value in value })

@@ -9,6 +9,7 @@ import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptPersistence
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptTestSupport
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
@@ -1136,9 +1137,9 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
             // A test process is isolated from the user's real overseer state, never the app's path.
             XCTAssertTrue(locations.legacyDirectory.lastPathComponent.hasPrefix("RepoPromptCE-XCTest-Overseer-"))
             XCTAssertTrue(locations.databaseURL.path.hasPrefix(FileManager.default.temporaryDirectory.path))
-            XCTAssertFalse(locations.databaseURL.path.contains("RepoPrompt CE Debug"))
+            XCTAssertFalse(locations.databaseURL.path.contains(MCPFilesystemIdentity.current.applicationStateDirectoryName))
         #else
-            XCTAssertEqual(locations.legacyDirectory.lastPathComponent, "RepoPrompt CE")
+            XCTAssertEqual(locations.legacyDirectory.lastPathComponent, MCPFilesystemIdentity.current.applicationStateDirectoryName)
         #endif
         let legacyGrant = try grantScope(DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in }), to: UUID())
         let original = try JSONEncoder().encode(DelegationScopeDocument(scopes: [legacyGrant.grant]))
@@ -5602,7 +5603,8 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         var stoppedLinkIDs: [UUID] = []
         /// Links whose stop fails (and stays live), for partial-commit witnesses.
         var failingLinkIDs: Set<UUID> = []
-        var failureMessage = "injected stop failure"
+        var failure = AgentMonitorStopOutcome.failed(message: "injected stop failure")
+        var unsaved: [AgentSessionOversightIntent] = []
         /// Runs after each stop completes (the stop's suspension), before the next step.
         var afterStop: (@MainActor (DomainAgentSessionLinkInventoryItem) -> Void)?
 
@@ -5618,12 +5620,16 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             (live, persisted)
         }
 
+        func unsavedRemovals(touching sessionID: UUID) async -> [AgentSessionOversightIntent] {
+            unsaved.filter { $0.touches(sessionID: sessionID) }
+        }
+
         func stopLink(
             _ item: DomainAgentSessionLinkInventoryItem,
             isStillAuthorized: @escaping @MainActor () -> Bool
         ) async -> AgentMonitorStopOutcome {
             guard isStillAuthorized() else { return .failed(message: "authority ended") }
-            if failingLinkIDs.contains(item.linkID) { return .failed(message: failureMessage) }
+            if failingLinkIDs.contains(item.linkID) { return failure }
             stoppedLinkIDs.append(item.linkID)
             live.removeAll { $0.linkID == item.linkID }
             persisted.removeAll { $0.observerSessionID == item.observerSessionID && $0.targetSessionID == item.targetSessionID }
@@ -7343,7 +7349,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             fixture.links.link(fixture.member("Peer"), lane)
             let failingLink = try XCTUnwrap(fixture.links.live.single?.linkID)
             fixture.links.failingLinkIDs = [failingLink]
-            if unsaved { fixture.links.failureMessage = AgentSessionOversightPersistenceCopy.stopWriteFailed }
+            if unsaved { fixture.links.failure = .stoppedNotSaved }
             let committed = !alreadyArchived || unsaved
             try fixture.grant([.observe, .organize, .restructure])
             let args: [String: Value] = [
@@ -7485,6 +7491,27 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         let finished = try await fixture.call(fresh)
         XCTAssertEqual(items(finished)[a.uuidString], "changed")
         XCTAssertTrue(fixture.links.live.isEmpty)
+    }
+
+    /// The first release ended the link, so a second one finds nothing live. It must still not claim
+    /// success while the removal is unsaved.
+    func testRepeatedReleaseReportsFailureUntilTheRemovalIsSaved() async throws {
+        let fixture = Fixture()
+        let a = fixture.member("A")
+        let b = fixture.member("B")
+        fixture.links.unsaved = [AgentSessionOversightIntent(observerSessionID: b, targetSessionID: a)]
+        try fixture.grant([.observe, .organize, .restructure])
+        var args: [String: Value] = [
+            "op": .string("release"), "session_id": .string(a.uuidString), "idempotency_key": .string("release-unsaved")
+        ]
+
+        let whileUnsaved = try await fixture.call(args)
+        XCTAssertEqual(items(whileUnsaved)[a.uuidString], "failed")
+
+        fixture.links.unsaved = []
+        args["idempotency_key"] = .string("release-saved")
+        let afterSave = try await fixture.call(args)
+        XCTAssertEqual(items(afterSave)[a.uuidString], "unchanged")
     }
 
     func testReleaseUnlinksOnlyAmongMembersAndRetireReportsRunningWithoutControl() async throws {

@@ -554,10 +554,12 @@ package struct AgentRefusedOpeningContext {
     package var peer: AgentPeerInputOrigin?
     /// Rows of the messages behind it that have already been returned.
     package var returnedRows: Set<UUID>
+    package var typedText: String?
 
-    package init(peer: AgentPeerInputOrigin? = nil, returnedRows: Set<UUID> = []) {
+    package init(peer: AgentPeerInputOrigin? = nil, returnedRows: Set<UUID> = [], typedText: String? = nil) {
         self.peer = peer
         self.returnedRows = returnedRows
+        self.typedText = typedText
     }
 }
 

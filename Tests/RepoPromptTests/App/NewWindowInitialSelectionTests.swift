@@ -317,7 +317,7 @@ import XCTest
                 ("ephemeral", { $0.isEphemeral = true }),
                 ("explicitly unsaved", { $0.isSavedWorkspace = false }),
                 ("legacy temporary root", { $0.repoPaths = ["/tmp/project"] }),
-                ("legacy RepoPrompt worktree", { $0.repoPaths = ["/Users/test/.repoprompt-worktrees/project"] }),
+                ("legacy managed worktree", { $0.repoPaths = ["/Users/test/\(MCPFilesystemIdentity.current.worktreeContainerDirectoryName)/project"] }),
                 ("legacy Codex worktree", { $0.repoPaths = ["/Users/test/.codex/worktrees/project"] }),
                 ("system", { $0.isSystemWorkspace = true }),
                 ("hidden", { $0.isHiddenInMenus = true }),
@@ -519,7 +519,7 @@ import XCTest
             defer { opener.resetForTesting() }
             var opens = 0
             opener.install { _ in opens += 1 }
-            registry.pendingURLs = try [XCTUnwrap(URL(string: "repoprompt-ce://workspace/open?workspace_id=\(UUID())"))]
+            registry.pendingURLs = try [XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://workspace/open?workspace_id=\(UUID())"))]
             if !AppLaunchConfiguration.current.suppressesWindowRestore { opener.requestWindowForQueuedURLs(in: registry) }
             registry.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
             opener.requestWindowForQueuedURLs(in: registry)
@@ -544,7 +544,7 @@ import XCTest
             XCTAssertEqual(opens, 0)
             registry.restoreCoordinator.finishLoading(entries: [])
             XCTAssertTrue(opener.requestFirstMainWindow(in: registry))
-            registry.pendingURLs = try [XCTUnwrap(URL(string: "repoprompt-ce://workspace/open?workspace_id=\(UUID())"))]
+            registry.pendingURLs = try [XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://workspace/open?workspace_id=\(UUID())"))]
             opener.requestWindowForQueuedURLs(in: registry)
             XCTAssertEqual(opens, 1, "A queued link and an approval need only one window")
         }
@@ -694,7 +694,7 @@ import XCTest
                     registry.loadWindowRestoreSessionIfNeeded()
                     let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
                     let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
-                    let url = try XCTUnwrap(URL(string: "repoprompt-ce://\(endpoint)?workspace_id=\(Fixture.requestedID)&session_id=\(UUID())"))
+                    let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://\(endpoint)?workspace_id=\(Fixture.requestedID)&session_id=\(UUID())"))
                     f.startRuntime()
                     await window.workspaceManager.awaitInitialized()
                     let route = f.startOwned { await router.route(url: url) }
@@ -739,7 +739,7 @@ import XCTest
                 }
                 vm.onTabChanged(tabs[0].id)
                 let prior = try XCTUnwrap(vm.ui.composer.props.submitTarget)
-                let base = "repoprompt-ce://workspace/open?workspace_id=\(model.id)"
+                let base = "\(AppDeepLinkURLScheme.canonical)://workspace/open?workspace_id=\(model.id)"
                 let registry = WindowStatesManager.makeForTesting(
                     windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("reveal-\(UUID()).json")
                 )
@@ -1069,7 +1069,7 @@ import XCTest
                 let payload = AgentSession(id: sessionID, workspaceID: active.id, composeTabID: tabs[1].id, name: "Saved", agentKind: AgentProviderKind.claudeCode.rawValue)
                 _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: active)
                 func url(_ endpoint: String, workspaceID: UUID, sessionID: UUID) throws -> URL {
-                    try XCTUnwrap(URL(string: "repoprompt-ce://\(endpoint)?workspace_id=\(workspaceID)&session_id=\(sessionID)"))
+                    try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://\(endpoint)?workspace_id=\(workspaceID)&session_id=\(sessionID)"))
                 }
                 try await router.route(url: url("agent/session", workspaceID: active.id, sessionID: UUID()))
                 try await router.route(url: url("agent/session", workspaceID: defaultWorkspace.id, sessionID: sessionID))
@@ -1124,7 +1124,7 @@ import XCTest
                 }
                 registry.loadWindowRestoreSessionIfNeeded()
                 let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
-                let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(saved.id)&session_id=\(session.id)&window_id=\(window.windowID)"))
+                let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(saved.id)&session_id=\(session.id)&window_id=\(window.windowID)"))
                 await router.route(url: url)
                 XCTAssertEqual(window.workspaceManager.activeWorkspaceID, original.id)
                 XCTAssertEqual(window.promptManager.activeComposeTabID, oldTabID)
@@ -1164,7 +1164,7 @@ import XCTest
                 defer { registry.unregisterWindowState(window) }
                 registry.loadWindowRestoreSessionIfNeeded()
                 let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
-                let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(active.id)&session_id=\(sessionID)"))
+                let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(active.id)&session_id=\(sessionID)"))
                 let originalStash = try XCTUnwrap(active.stashedTabs.first)
                 await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
                     if id == sessionID { throw CancellationError() }
@@ -1260,7 +1260,7 @@ import XCTest
                     let sessionID = try XCTUnwrap(tab.activeAgentSessionID)
                     let link = namesTab ? "workspace/open?tab_id=\(tab.id)&" : "agent/session?"
                     try await router.route(url: XCTUnwrap(URL(
-                        string: "repoprompt-ce://\(link)workspace_id=\(active.id)&session_id=\(sessionID)"
+                        string: "\(AppDeepLinkURLScheme.canonical)://\(link)workspace_id=\(active.id)&session_id=\(sessionID)"
                     )))
                 }
 
@@ -1420,7 +1420,7 @@ import XCTest
                     XCTAssertTrue(manager.hasPreparedRuntime(sessionID), label)
                     let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
                     let link = namesTab ? "workspace/open?tab_id=\(tab.id)&" : "agent/session?"
-                    let url = try XCTUnwrap(URL(string: "repoprompt-ce://\(link)workspace_id=\(active.id)&session_id=\(sessionID)"))
+                    let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://\(link)workspace_id=\(active.id)&session_id=\(sessionID)"))
                     let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == active.id })
                     let resolver = vm.ui.sharedSession.resolveActions
                     defer { vm.ui.sharedSession.resolveActions = resolver }
@@ -1525,7 +1525,7 @@ import XCTest
                 let session = AgentSession(id: sessionID, workspaceID: active.id, composeTabID: tab.id, name: "Saved", agentKind: AgentProviderKind.claudeCode.rawValue)
                 _ = try await AgentSessionDataService.shared.saveAgentSession(session, for: active)
                 let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
-                let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(workspace.id)&session_id=\(sessionID)&window_id=\(first.windowID)"))
+                let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(workspace.id)&session_id=\(sessionID)&window_id=\(first.windowID)"))
 
                 for window in [first, second] {
                     await window.workspaceManager.awaitOwnSavesForWindowClose()
@@ -10285,10 +10285,10 @@ import XCTest
                 throw Failure.isolation("sidecar storage outside sandbox")
             }
             try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
-            previousStoragePreference = UserDefaults.standard.object(forKey: "GlobalCustomStorageURL")
+            previousStoragePreference = UserDefaults.standard.object(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             previousOnboardingPreference = UserDefaults.standard.object(forKey: "agentOnboardingHasSeen")
             changedDefaults = true
-            UserDefaults.standard.set(storage.path, forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.set(storage.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             // Keep route evaluation off the process-wide onboarding presentation slot.
             UserDefaults.standard.set(true, forKey: "agentOnboardingHasSeen")
             networkWasRunning = await ServerNetworkManager.shared.isRunning()
@@ -10997,7 +10997,7 @@ import XCTest
             }
             await WorkspaceDiskWriterComposition.processWriter.flush(url: indexURL)
             if changedDefaults {
-                restore(previousStoragePreference, forKey: "GlobalCustomStorageURL")
+                restore(previousStoragePreference, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 restore(previousOnboardingPreference, forKey: "agentOnboardingHasSeen")
             }
             guard canRemoveStorage else { return }

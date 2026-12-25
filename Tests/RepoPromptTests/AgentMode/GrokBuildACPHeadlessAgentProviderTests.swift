@@ -423,7 +423,7 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
             try await controller.prompt(AgentMessage(userMessage: "must not send"), request: request)
             XCTFail("Expected an unopened session to refuse the prompt")
         } catch {
-            XCTAssertEqual(error.localizedDescription, "ACP controller expected sessionOpen or promptRunning, but was openingSession.")
+            XCTAssertEqual(error.localizedDescription, "ACP controller expected sessionOpen or promptRunning, but was failed.")
         }
         XCTAssertEqual(harness.recordedMethods("session/new").count, 1)
         XCTAssertTrue(harness.recordedMethods("session/prompt").isEmpty)
@@ -487,7 +487,7 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
             let servers = try XCTUnwrap(session["mcpServers"] as? [[String: Any]])
             XCTAssertEqual(servers.count, 1)
             let server = try XCTUnwrap(servers.first)
-            XCTAssertEqual(server["name"] as? String, "RepoPromptCEGrokRuntime")
+            XCTAssertEqual(server["name"] as? String, RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)
             XCTAssertEqual(server["command"] as? String, mcp.command)
             XCTAssertEqual(server["args"] as? [String], mcp.args)
             XCTAssertEqual(server["env"] as? [[String: String]], mcp.env.map(\.acpJSONObject))

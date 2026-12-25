@@ -42,7 +42,7 @@ final class GrokBuildPermissionAndIdentityTests: XCTestCase {
         let entries = try XCTUnwrap(explicit.acpJSONObject["env"] as? [[String: String]])
         XCTAssertEqual(entries, [["name": "FIRST", "value": "1"], ["name": "SECOND", "value": "2"]])
         XCTAssertThrowsError(try RepoPromptMCPServerConfiguration(command: "").validateACPLaunchCommand()) { error in
-            XCTAssertEqual(error as? RepoPromptMCPServerConfiguration.ACPCommandValidationError, .emptyCommand(serverName: "RepoPromptCE"))
+            XCTAssertEqual(error as? RepoPromptMCPServerConfiguration.ACPCommandValidationError, .emptyCommand(serverName: RepoPromptMCPServerConfiguration.defaultServerName))
         }
     }
 
@@ -54,20 +54,20 @@ final class GrokBuildPermissionAndIdentityTests: XCTestCase {
     }
 
     func testRuntimeClientHintAndToolTitlesUseIsolatedServerName() {
-        XCTAssertEqual(AgentProviderKind.grokBuild.mcpClientNameHint, "grok-shell-RepoPromptCEGrokRuntime")
-        XCTAssertEqual(RepoPromptMCPServerConfiguration.repoPrompt.name, "RepoPromptCE", "Other providers keep the shared name")
+        XCTAssertEqual(AgentProviderKind.grokBuild.mcpClientNameHint, "grok-shell-\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)")
+        XCTAssertEqual(RepoPromptMCPServerConfiguration.repoPrompt.name, RepoPromptMCPServerConfiguration.defaultServerName, "Other providers keep the shared name")
         for tool in ["read_file", "ask_user"] {
-            let qualified = "RepoPromptCEGrokRuntime__\(tool)"
+            let qualified = "\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)__\(tool)"
             XCTAssertEqual(MCPIntegrationHelper.canonicalRepoPromptToolName(qualified), tool)
             XCTAssertEqual(
                 ACPRuntimeEventParsing.normalizedToolName(from: ["title": qualified]),
-                "mcp__RepoPromptCE__\(tool)"
+                "mcp__\(RepoPromptMCPServerConfiguration.defaultServerName)__\(tool)"
             )
             XCTAssertEqual(
                 MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(requestToolName: qualified, requestPayload: [:])?.normalizedToolName,
                 tool
             )
-            XCTAssertFalse(MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix("RepoPromptCEGrokRuntimeOther__\(tool)"))
+            XCTAssertFalse(MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix("\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)Other__\(tool)"))
         }
     }
 
@@ -101,12 +101,12 @@ final class GrokBuildPermissionAndIdentityTests: XCTestCase {
 
         for name in [
             "agent_self",
-            "mcp__RepoPromptCE__agent_self",
-            "functions.functions.RepoPromptCEGrokRuntime__agent_self",
+            "mcp__\(RepoPromptMCPServerConfiguration.defaultServerName)__agent_self",
+            "functions.functions.\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)__agent_self",
             "not_a_public_tool",
-            "RepoPromptCE__not_a_public_tool",
+            "\(RepoPromptMCPServerConfiguration.defaultServerName)__not_a_public_tool",
             "mcp__OtherServer__manage_worktree",
-            "RepoPromptCEGrokRuntimeOther__self_compact"
+            "\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)Other__self_compact"
         ] {
             XCTAssertNil(MCPIntegrationHelper.canonicalRepoPromptToolName(name), name)
             XCTAssertFalse(MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix(name), name)

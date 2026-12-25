@@ -33,7 +33,7 @@ Produce concise, reproducible, privacy-clean issues for `repoprompt/repoprompt-c
 | App lifecycle, launch, composition | `Sources/RepoPrompt/App` |
 | App-owned infrastructure | `Sources/RepoPrompt/Infrastructure/<Area>` |
 | Shared UI / Design System | `Sources/RepoPromptDesignSystem` |
-| Headless workspace / context / CodeMap / runtime / settings / VCS / FS | `Sources/RepoPromptWorkspaceCore`, `RepoPromptWorkspaceContext`, `RepoPromptCodeMapCore`, `RepoPromptDomainRuntime`, `RepoPromptSettingsCore`, `RepoPromptVCS`, `RepoPromptFileSystem`, `RepoPromptFoundation` |
+| Headless workspace / context / runtime / settings / VCS / FS | `Sources/RepoPromptWorkspaceCore`, `RepoPromptWorkspaceContext`, `RepoPromptDomainRuntime`, `RepoPromptSettingsCore`, `RepoPromptVCS`, `RepoPromptFileSystem`, `RepoPromptFoundation` |
 | MCP CLI & server / wire protocol | `Sources/RepoPromptMCP` (entry shell), `Sources/RepoPromptMCPCore`, `Sources/RepoPromptMCPServer`, `Sources/RepoPromptShared/MCP` |
 | Agent providers | Root adapters (`Sources/RepoPrompt*Provider*`) or nested `Packages/RepoPromptAgentProviders` |
 

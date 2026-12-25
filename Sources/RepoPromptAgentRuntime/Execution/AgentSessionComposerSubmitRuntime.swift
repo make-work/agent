@@ -33,6 +33,12 @@ package extension AgentTabSession {
         return start.peerInput.map { AgentPeerInputOrigin(input: $0) }
     }
 
+    /// What was typed for this row. The row can show less or more than that. Valid as long as `peerOrigin`.
+    func typedText(ofRow id: UUID) -> String? {
+        guard let start = composerStartCancellation, start.optimisticUserItemID == id else { return nil }
+        return start.typedText
+    }
+
     /// The approvals on screen when the send that published this row was claimed. Valid as long as `peerOrigin`.
     func approvalsAtSend(ofRow id: UUID) -> Set<AgentApprovalRequestID>? {
         guard let start = composerStartCancellation, start.optimisticUserItemID == id else { return nil }
@@ -465,6 +471,7 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
     package var modelAtSend: AgentComposerModelSelection?
     private var stopFence: AgentRunStartStopFence
     package private(set) var optimisticUserItemID: UUID?
+    fileprivate var typedText: String?
     private var executorEntered: Bool
     private var executionClaimed = false
     private var releaseRequested = false
@@ -605,9 +612,10 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
         return stopFence
     }
 
-    package func recordOptimisticInput(_ itemID: UUID, on session: AgentTabSession) {
+    package func recordOptimisticInput(_ itemID: UUID, typedText: String? = nil, on session: AgentTabSession) {
         guard session === runTarget, !isWithdrawn else { return }
         optimisticUserItemID = itemID
+        self.typedText = typedText
     }
 
     package func ownsInitialPreparation(on session: AgentTabSession) {

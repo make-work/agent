@@ -1042,13 +1042,6 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
         return ext.isEmpty ? nil : ext
     }
 
-    /// Returns true if this file's extension supports codemap extraction.
-    /// Use this to filter files when adding to codemap-only selections.
-    var supportsCodeMap: Bool {
-        guard let ext = fileExtension?.lowercased() else { return false }
-        return SyntaxManager.supportsCodeMap(fileExtension: ext)
-    }
-
     // MARK: - Helpers
 
     private struct PreviewTruncation {

@@ -561,87 +561,6 @@ extension WorkspaceManagerViewModel {
     }
 
     #if DEBUG
-        func debugArmCodemapFullLoad(
-            targetWorkspaceName: String,
-            pollIntervalMilliseconds: Int,
-            timeoutMilliseconds: Int
-        ) -> Result<CodemapFullLoadCorrelation, CodemapFullLoadArmError> {
-            let matches = workspaces.filter { $0.name == targetWorkspaceName }
-            guard !matches.isEmpty else { return .failure(.targetNotFound) }
-            guard matches.count == 1, let target = matches.first else {
-                return .failure(.targetAmbiguous)
-            }
-            guard activeWorkspaceID != target.id else {
-                return .failure(.targetAlreadyActive)
-            }
-            let correlation = CodemapFullLoadCorrelation(
-                armID: UUID(),
-                targetWorkspaceID: target.id,
-                targetWorkspaceName: target.name,
-                pollIntervalMilliseconds: pollIntervalMilliseconds,
-                timeoutMilliseconds: timeoutMilliseconds,
-                armedUptimeNanoseconds: DispatchTime.now().uptimeNanoseconds,
-                operationID: nil,
-                acceptedUptimeNanoseconds: nil,
-                switchResult: .pending,
-                invalidReason: nil
-            )
-            codemapFullLoadCorrelation = correlation
-            return .success(correlation)
-        }
-
-        @discardableResult
-        func debugClearCodemapFullLoad(armID: UUID? = nil) -> Bool {
-            guard let correlation = codemapFullLoadCorrelation,
-                  armID == nil || correlation.armID == armID
-            else { return false }
-            codemapFullLoadCorrelation = nil
-            return true
-        }
-
-        func debugCodemapFullLoadCorrelationSnapshot(
-            armID: UUID? = nil
-        ) -> CodemapFullLoadCorrelation? {
-            guard let correlation = codemapFullLoadCorrelation,
-                  armID == nil || correlation.armID == armID
-            else { return nil }
-            return correlation
-        }
-
-        func debugInvalidateCodemapFullLoad(armID: UUID, reason: String) {
-            guard var correlation = codemapFullLoadCorrelation,
-                  correlation.armID == armID
-            else { return }
-            correlation.invalidReason = reason
-            codemapFullLoadCorrelation = correlation
-        }
-
-        func debugRecordCodemapFullLoadAccepted(
-            operationID: UUID,
-            targetWorkspaceID: UUID
-        ) {
-            guard var correlation = codemapFullLoadCorrelation else { return }
-            if correlation.operationID != nil || correlation.targetWorkspaceID != targetWorkspaceID {
-                correlation.invalidReason = "switch_operation_superseded_or_wrong_target"
-            } else {
-                _ = correlation.recordAccepted(
-                    operationID: operationID,
-                    targetWorkspaceID: targetWorkspaceID,
-                    uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds
-                )
-            }
-            codemapFullLoadCorrelation = correlation
-        }
-
-        func debugRecordCodemapFullLoadCompletion(
-            operationID: UUID,
-            result: WorkspaceSwitchResult
-        ) {
-            guard var correlation = codemapFullLoadCorrelation else { return }
-            _ = correlation.recordCompletion(operationID: operationID, result: result)
-            codemapFullLoadCorrelation = correlation
-        }
-
         func debugStartWorkspaceOpenTrace(
             targetWorkspace: WorkspaceModel,
             previousWorkspace: WorkspaceModel?,
@@ -661,9 +580,6 @@ extension WorkspaceManagerViewModel {
                 targetWorkspaceName: targetWorkspace.name,
                 direction: "\(previousName)->\(targetWorkspace.name)",
                 operationID: operationID,
-                acceptedUptimeNanoseconds: codemapFullLoadCorrelation.flatMap {
-                    $0.operationID == operationID ? $0.acceptedUptimeNanoseconds : nil
-                },
                 switchStartMS: switchStartMS,
                 expectedPrimaryRootCount: expectedPrimaryRootCount
             )
@@ -985,7 +901,6 @@ extension WorkspaceManagerViewModel {
                     "workspace_switch_id": trace.id.uuidString,
                     "direction": trace.direction,
                     "operation_id": trace.operationID.uuidString,
-                    "accepted_uptime_ns": optionalValue(trace.acceptedUptimeNanoseconds),
                     "previous_workspace_id": optionalValue(trace.previousWorkspaceID?.uuidString),
                     "previous_workspace_name": trace.previousWorkspaceName,
                     "target_workspace_id": trace.targetWorkspaceID.uuidString,

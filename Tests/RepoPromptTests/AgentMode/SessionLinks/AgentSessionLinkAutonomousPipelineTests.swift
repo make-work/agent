@@ -255,6 +255,47 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
         }
     }
 
+    /// A removal that lands while the accepted message is being saved keeps the message and starts
+    /// nothing. A steer has no save between its last check and its submission.
+    func testRemovingLinkDuringTheSaveKeepsTheMessageAndStartsNothing() async throws {
+        for operation in [DomainAgentSessionTargetOperation.monitorSend, .monitorCompact] {
+            let pipeline = try makePipeline()
+            let bridge = pipeline.bridge
+            let session = pipeline.targetTwo.session
+            session.providerSessionID = "autonomous-pipeline-stub"
+            let link = try await addDirectGrant(pipeline, to: pipeline.targetTwo)
+            let authorization = try await bridge.authorizeTarget(
+                operation: operation,
+                observerEndpoint: endpoint(pipeline.observer),
+                targetSessionID: pipeline.targetTwo.sessionID
+            )
+            let target = try XCTUnwrap(authorization.success)
+            let rowCount = session.items.count
+            var removed = false
+            pipeline.targetTwo.viewModel.test_setAgentSessionSaver { [weak bridge, weak session] _, _, _ in
+                if !removed, let session, session.items.count > rowCount {
+                    removed = true
+                    await bridge?.revokeLink(linkID: link.linkID, generation: link.generation)
+                }
+                return URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("\(UUID().uuidString).json")
+            }
+
+            let outcome = operation == .monitorCompact
+                ? await bridge.compact(target: target, idempotencyKey: "removed")
+                : await bridge.send(target: target, message: "Start work.", idempotencyKey: "removed", workflowReference: nil)
+
+            XCTAssertTrue(removed, "\(operation) must reach the save")
+            guard case let .receipt(receipt) = outcome else {
+                XCTFail("\(operation) must keep its saved message: \(outcome)")
+                continue
+            }
+            XCTAssertEqual(receipt.deliveryState, .persisted, "\(operation)")
+            XCTAssertEqual(session.items.count, rowCount + 1, "\(operation)")
+            XCTAssertNil(session.activeComposerSubmitAttempt, "\(operation) must free the composer")
+            XCTAssertNil(session.agentTask, "\(operation) must start no run")
+        }
+    }
+
     // MARK: - Pipeline steps
 
     /// Drives one target through a real run/completion cycle and settles the bridge either side.
@@ -642,6 +683,52 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
 @MainActor
 final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
     private var viewModelsByWindowID: [Int: AgentModeViewModel] = [:]
+
+    struct LinkedChats {
+        /// Retained because the bridge holds its host weakly.
+        let host: LiveWindowEndpointHost
+        let bridge: AgentSessionLinkRuntimeBridge
+        let target: AgentSessionLinkRuntimeBridge.AuthorizedTarget
+
+        @MainActor
+        func removeLink() async {
+            await bridge.revokeLink(linkID: target.lease.linkID, generation: target.lease.linkGeneration)
+        }
+    }
+
+    private struct NotLinked: Error {
+        let outcome: String
+    }
+
+    /// Links two live chats through a real bridge and authorizes one operation on the target.
+    static func link(
+        observer: (viewModel: AgentModeViewModel, tabID: UUID),
+        target: (viewModel: AgentModeViewModel, tabID: UUID),
+        operation: DomainAgentSessionTargetOperation
+    ) async throws -> LinkedChats {
+        let observerEndpoint = try AgentSessionLinkEndpointTestSupport.endpoint(observer.viewModel, tabID: observer.tabID)
+        let targetEndpoint = try AgentSessionLinkEndpointTestSupport.endpoint(target.viewModel, tabID: target.tabID)
+        XCTAssertNotEqual(observerEndpoint.windowID, targetEndpoint.windowID)
+        let host = LiveWindowEndpointHost()
+        host.register(observer.viewModel, windowID: observerEndpoint.windowID)
+        host.register(target.viewModel, windowID: targetEndpoint.windowID)
+        let bridge = AgentSessionLinkRuntimeBridge(
+            authority: DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
+            )),
+            host: host,
+            toolAdvertisementInvalidator: { _ in }
+        )
+        bridge.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+        let added = await bridge.addMonitorLink(
+            observerSessionID: observerEndpoint.sessionID, rawTargetSessionID: targetEndpoint.sessionID.uuidString
+        )
+        guard case .added = added else { throw NotLinked(outcome: String(describing: added)) }
+        let authorized = try await bridge.authorizeTarget(
+            operation: operation, observerEndpoint: observerEndpoint, targetSessionID: targetEndpoint.sessionID
+        ).get()
+        return LinkedChats(host: host, bridge: bridge, target: authorized)
+    }
 
     func register(_ viewModel: AgentModeViewModel, windowID: Int) {
         viewModelsByWindowID[windowID] = viewModel

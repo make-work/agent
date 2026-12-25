@@ -12,6 +12,8 @@ protocol AgentSessionLinkReleasing: AnyObject {
         live: [DomainAgentSessionLinkInventoryItem],
         persisted: [AgentSessionOversightIntent]
     )
+    /// Links of this session that have ended although their removal is not saved.
+    func unsavedRemovals(touching sessionID: UUID) async -> [AgentSessionOversightIntent]
     func stopLink(_ item: DomainAgentSessionLinkInventoryItem, isStillAuthorized: @escaping @MainActor () -> Bool) async -> AgentMonitorStopOutcome
 }
 
@@ -22,6 +24,10 @@ final class BridgeAgentSessionLinkReleaser: AgentSessionLinkReleasing {
         persisted: [AgentSessionOversightIntent]
     ) {
         await AgentSessionLinkRuntimeBridge.shared.oversightInventory()
+    }
+
+    func unsavedRemovals(touching sessionID: UUID) async -> [AgentSessionOversightIntent] {
+        await AgentSessionLinkRuntimeBridge.shared.unsavedRemovals(touching: sessionID)
     }
 
     func stopLink(_ item: DomainAgentSessionLinkInventoryItem, isStillAuthorized: @escaping @MainActor () -> Bool) async -> AgentMonitorStopOutcome {
@@ -158,6 +164,8 @@ final class AgentSessionReleaseOperationHandler: AgentSessionAdministrationOpera
                 }
             }
 
+            // A link that already ended is not in the inventory, but its removal may be unsaved.
+            let unsaved = await links.unsavedRemovals(touching: target)
             // Fresh inventory per target: an earlier Stop may have retired shared links.
             let inventory = await links.oversightInventory()
             if let refusal = releasePhaseRefusal(target, detail: detail) {
@@ -166,7 +174,9 @@ final class AgentSessionReleaseOperationHandler: AgentSessionAdministrationOpera
             }
             var unlinked = 0
             var outsideScope = 0
-            var failures: [String] = []
+            var failures: [String] = unsaved.contains {
+                isMember($0.observerSessionID == target ? $0.targetSessionID : $0.observerSessionID, batch.scope)
+            } ? [AgentSessionOversightPersistenceCopy.stopWriteFailed] : []
             var refusedOnAuthority = false
             var refusedOnRunState = false
             for item in inventory.live where item.observerSessionID == target || item.targetSessionID == target {
@@ -196,11 +206,12 @@ final class AgentSessionReleaseOperationHandler: AgentSessionAdministrationOpera
                     released.insert(item.linkID)
                 case .alreadyStopped:
                     released.insert(item.linkID)
+                case .stoppedNotSaved:
+                    // The live link has ended, so a retry with this key must replay the receipt.
+                    failures.append(AgentSessionOversightPersistenceCopy.stopWriteFailed)
+                    committed = true
                 case let .failed(message):
                     failures.append(message)
-                    // The live link has ended although its save has not, so a retry must replay this
-                    // receipt: a fresh run would find no link and report success.
-                    if message == AgentSessionOversightPersistenceCopy.stopWriteFailed { committed = true }
                 }
             }
             let liveTouching = Set(

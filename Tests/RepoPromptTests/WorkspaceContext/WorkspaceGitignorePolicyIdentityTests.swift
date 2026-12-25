@@ -53,13 +53,10 @@ final class WorkspaceGitignorePolicyIdentityTests: XCTestCase {
                 respectGitignore: { respectGitignore }
             )
             let store = WorkspaceFileContextStore(
-                host: .app(ignoreRulesManager: manager),
-                codemapRuntimeProvider: { throw CancellationError() },
-                codemapGitEligibilityProbe: .production(),
-                nonGitCodeMapsEnabled: false
+                host: .app(ignoreRulesManager: manager)
             )
             let root = try await store.loadRoot(path: url.path)
-            let tree = await store.makeCurrentSnapshotFileTreePresentation(
+            let tree = await store.makeFileTreePresentation(
                 selection: StoredSelection(),
                 request: .init(mode: .full, filePathDisplay: .relative, onlyIncludeRootsWithSelectedFiles: false, includeLegend: false),
                 lookupContext: .visibleWorkspace,
@@ -141,7 +138,7 @@ final class WorkspaceRepositoryExcludeTests: XCTestCase {
         XCTAssertNotEqual(linkedLayout.gitDir, linkedLayout.commonDir)
         try fixture.write("/LocalCheckouts/\n", to: "info/exclude", at: primaryLayout.commonDir)
 
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         for rootURL in [primary, linked] {
             try fixture.write("struct Excluded {}\n", to: "LocalCheckouts/Nested/Excluded.swift", at: rootURL)
             try fixture.write("struct Kept {}\n", to: "Sources/Kept.swift", at: rootURL)
@@ -176,7 +173,7 @@ final class WorkspaceRepositoryExcludeTests: XCTestCase {
             try fixture.write("struct Fixture {}\n", to: path, at: rootURL)
         }
 
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: rootURL.path)
         let paths = await sourcePaths(in: store, rootID: root.id)
         XCTAssertEqual(paths, ["RootAllowed.swift", "Nested/RootAllowed.swift", "Nested/NestedAllowed.swift"])
@@ -200,7 +197,7 @@ final class WorkspaceRepositoryExcludeTests: XCTestCase {
             try fixture.write("struct Fixture {}\n", to: path, at: repository)
         }
         let loadedURL = repository.appendingPathComponent("Project", isDirectory: true)
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: loadedURL.path)
         let paths = await sourcePaths(in: store, rootID: root.id)
         XCTAssertEqual(paths, ["OnlyAtRepositoryRoot.swift", "Kept.swift", "Nested/Kept.swift"])
@@ -223,7 +220,7 @@ final class WorkspaceRepositoryExcludeTests: XCTestCase {
                 try fixture.write("struct Fixture {}\n", to: path, at: rootURL)
             }
         }
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let primaryRoot = try await store.loadRoot(path: primary.path)
         let linkedRoot = try await store.loadRoot(path: linked.path)
         let rootIDs = [primaryRoot.id, linkedRoot.id]
@@ -319,7 +316,7 @@ final class WorkspaceRepositoryExcludeTests: XCTestCase {
             try fixture.write("struct Fixture {}\n", to: path, at: loadedURL)
         }
 
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: loadedURL.path)
         let initialPaths = await sourcePaths(in: store, rootID: root.id)
         XCTAssertEqual(initialPaths, ["Second.swift", "Kept.swift"])
@@ -362,7 +359,7 @@ final class WorkspaceRepositoryExcludeTests: XCTestCase {
         for path in ["First.swift", "Second.swift", "Third.swift", "Kept.swift"] {
             try fixture.write("struct Fixture {}\n", to: path, at: rootURL)
         }
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: rootURL.path)
         let rootID = root.id
         let initialPaths = await sourcePaths(in: store, rootID: rootID)
@@ -418,7 +415,7 @@ final class WorkspaceRepositoryExcludeTests: XCTestCase {
         for path in ["First.swift", "Second.swift", "Kept.swift"] {
             try fixture.write("struct Fixture {}\n", to: path, at: rootURL)
         }
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: rootURL.path)
         let refs = await store.rootRefs(scope: .visibleWorkspace)
         let scope = WorkspaceLookupRootScope.validatedSessionBoundWorkspace(canonicalRoots: Set(refs), physicalRoots: [])
@@ -483,7 +480,7 @@ final class WorkspaceRepositoryExcludeTests: XCTestCase {
         for path in ["First.swift", "Second.swift", ".private/kept.swift"] {
             try fixture.write("struct Fixture {}\n", to: path, at: rootURL)
         }
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: rootURL.path)
         let materialized = try await store.materializeExplicitlyRequestedFile(rootURL.appendingPathComponent(".private/kept.swift").path)
         guard case let .materialized(managedFile) = materialized else {

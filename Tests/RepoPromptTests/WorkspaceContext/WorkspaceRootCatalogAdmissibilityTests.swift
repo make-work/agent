@@ -34,7 +34,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testNewLoadCancelsTheOlderDeferredUnloadIntent() async throws {
         let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let flight = await holdRootFlight(store, path: path, at: .flightCleanup)
         await flight.load.release()
         let rootID = try await store.loadRoot(path: path).id
@@ -78,7 +78,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testGitDataRootJoinsInFlightAndLoadedPresentationWithDifferentSettings() async throws {
         let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let flight = await holdRootFlight(store, path: path, at: .flightCleanup)
         await flight.settlement.release()
         await store.setRootLoadDidJoinInFlightHandler { _ in await flight.load.release() }
@@ -109,7 +109,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testGitDataJoinReclaimsAbandonedPresentationAfterPublication() async throws {
         let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let flight = await holdRootFlight(store, path: path, at: .flightCleanup)
         await flight.load.release()
         let window = try await store.loadRootForPresentation(
@@ -143,7 +143,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testCancelledGitDataJoinLeavesWindowLoadRunning() async throws {
         let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let flight = await holdRootFlight(store, path: path, at: .flightCleanup)
         let presentation = Task {
             try await store.loadRootForPresentation(
@@ -179,7 +179,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testGitDataRootRejectsInFlightAndLoadedPrimaryRoot() async throws {
         let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let flight = await holdRootFlight(store, path: path, at: .flightCleanup)
         await flight.settlement.release()
         await store.setRootLoadDidJoinInFlightHandler { _ in await flight.load.release() }
@@ -209,7 +209,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testLoadOrJoinPrimaryRootJoinsExistingRootLoadedWithNonDefaultFileSystemSettings() async throws {
         let path = try directory()
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let nonDefault = FileSystemSettingsSnapshot(
             respectRepoIgnore: false,
             respectCursorignore: false,
@@ -246,7 +246,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testLoadOrJoinPrimaryRootLoadsAbsentRootWithProvidedFileSystemSettings() async throws {
         let path = try directory()
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let nonDefault = FileSystemSettingsSnapshot(
             respectRepoIgnore: false,
             respectCursorignore: false,
@@ -271,7 +271,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         let path = parent.appendingPathComponent("worktree ", isDirectory: true)
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
         let physicalPath = StandardizedPath.absolute(path.path)
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let ownerID = UUID()
         addTeardownBlock { await store.releaseSessionWorktreeOwnership(ownerID: ownerID) }
 
@@ -288,7 +288,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
     func testLoadOrJoinPrimaryRootFailsClosedOnSessionWorktreeAndGitDataKinds() async throws {
         let worktreePath = try directory()
         let gitDataPath = try directory()
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let settings = FileSystemSettingsSnapshot(
             respectRepoIgnore: true,
             respectCursorignore: true,
@@ -327,7 +327,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         let inFlightKindCanonical = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(inFlightKindPath.path))
         let inFlightConfigCanonical = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(inFlightConfigPath.path))
 
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let nonDefault = FileSystemSettingsSnapshot(
             respectRepoIgnore: false,
             respectCursorignore: false,
@@ -495,7 +495,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
     func testLoadOrJoinPrimaryRootNonOwningCancellationDoesNotCancelSharedInFlightLoad() async throws {
         let path = try directory()
         let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(path.path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let nonDefault = FileSystemSettingsSnapshot(
             respectRepoIgnore: false,
             respectCursorignore: false,
@@ -638,11 +638,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
             }
         )
         let store = WorkspaceFileContextStore(
-            host: host,
-            codemapRuntimeProvider: { throw CancellationError() },
-            codemapGitEligibilityProbe: .production(),
-            nonGitCodeMapsEnabled: false,
-            codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
+            host: host
         )
         let waiterBarrier = RootLoadWaiterBarrier()
         await store.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
@@ -765,7 +761,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
         let path = try directory()
         let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(path.path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let settings = FileSystemSettingsSnapshot(
             respectRepoIgnore: true,
             respectCursorignore: true,
@@ -844,7 +840,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         }
 
         let dir = try directory()
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let filesVM = WorkspaceFilesViewModel(workspaceFileContextStore: store)
         let workspace = WorkspaceModel(name: "LoadFolderRetention", repoPaths: [dir.path])
 
@@ -935,7 +931,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         }
 
         let dir = try directory()
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let filesVM = WorkspaceFilesViewModel(workspaceFileContextStore: store)
         let workspaceA = WorkspaceModel(name: "LoadFolderOwnerA", repoPaths: [dir.path])
         let workspaceB = WorkspaceModel(name: "LoadFolderOwnerB", repoPaths: [dir.path])
@@ -1012,7 +1008,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
         let dir = try directory()
         let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let filesVM = WorkspaceFilesViewModel(workspaceFileContextStore: store)
         let workspace = WorkspaceModel(name: "RejectedLoadFolder", repoPaths: [dir.path])
         let gate = IncumbentLoadGate()
@@ -1088,7 +1084,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         // Part 1: Co-waiting owning caller completes cleanly when the first owner cancels and calls cancelRootLoad(ownerID:).
         let path1 = try directory()
         let canonicalPath1 = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(path1.path))
-        let store1 = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store1 = WorkspaceFileContextStore()
         let settings = FileSystemSettingsSnapshot(
             respectRepoIgnore: true,
             respectCursorignore: true,
@@ -1217,11 +1213,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
             }
         )
         let store2 = WorkspaceFileContextStore(
-            host: host,
-            codemapRuntimeProvider: { throw CancellationError() },
-            codemapGitEligibilityProbe: .production(),
-            nonGitCodeMapsEnabled: false,
-            codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
+            host: host
         )
         let waiterBarrier2 = RootLoadWaiterBarrier()
         await store2.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
@@ -1279,7 +1271,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testLateFlightCleanupKeepsSuccessfulCoOwnerVisible() async throws {
         let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let flight = await holdRootFlight(store, path: path, at: .flightCleanup)
 
         let cancelled = Task { try await store.loadRoot(path: path, cancelUnderlyingLoadOnCallerCancellation: true) }
@@ -1307,7 +1299,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testSharedWaiterCancelledBeforeDeliveryPrunesAlreadySettledRoot() async throws {
         let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let flight = await holdRootFlight(store, path: path, at: .sharedDelivery)
 
         let owner = Task { try await store.loadRoot(path: path, cancelUnderlyingLoadOnCallerCancellation: true) }
@@ -1342,7 +1334,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testPresentationAbandonmentPreservesPendingSharedDelivery() async throws {
         let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let settings = FileSystemSettingsSnapshot(
             respectRepoIgnore: true,
             respectCursorignore: true,
@@ -1390,7 +1382,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testFinalAbandonedHandoffSettlesDetachOfAnAttachedSuccessor() async throws {
         let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         func loadPresentation() async throws -> WorkspaceFileContextStore.RootPresentationHandoff {
             try await store.loadRootForPresentation(
                 path: path,
@@ -1456,7 +1448,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
     func testDepartedPresentationOwnerDefersVisibilityUntilBothReservedConsumersRelease() async throws {
         let dir = try directory()
         let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let settings = FileSystemSettingsSnapshot(
             respectRepoIgnore: true,
             respectCursorignore: true,
@@ -1529,7 +1521,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         let visiblePath = try directory()
         let retainedPath = try directory()
         let unretainedPath = try directory()
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
 
         let visibleRoot = try await store.loadRoot(path: visiblePath.path)
         let retainedRoot = try await store.loadRoot(path: retainedPath.path)
@@ -1556,7 +1548,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
     func testSharedWaiterCancellationAtDeliveryPrunesUnretainedDeferredRoot() async throws {
         let dir = try directory()
         let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let settings = FileSystemSettingsSnapshot(
             respectRepoIgnore: true,
             respectCursorignore: true,
@@ -1659,7 +1651,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
                 || created.disposition == .deduplicated
         )
 
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let settingsStore = GlobalSettingsStore.shared
         let keyManager = KeyManager(
             secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
@@ -1740,7 +1732,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
     func testProvisionalPublicationBeforeObserveRepositoryExcludesRejectsPrematureRetentionAndJoinsActiveFlight() async throws {
         let dir = try directory()
         let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let settings = FileSystemSettingsSnapshot(
             respectRepoIgnore: true,
             respectCursorignore: true,
@@ -1820,7 +1812,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     func testPreloadedRootIsProtectedFromPresentationDetach() async throws {
         let dir = try directory()
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let filesVM = WorkspaceFilesViewModel(workspaceFileContextStore: store)
         let preloadedRecord = try await store.loadRoot(path: dir.path)
         addTeardownBlock { await store.unloadRoot(id: preloadedRecord.id) }
@@ -1836,7 +1828,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
     func testSharedFlightStartedBeforeDepartingPresentationOwnerPreservesDeferredVisibilityAndAutoUnloads() async throws {
         let dir = try directory()
         let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let settings = FileSystemSettingsSnapshot(
             respectRepoIgnore: true,
             respectCursorignore: true,
@@ -1956,7 +1948,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         XCTAssertEqual(userMetadata.canonicalLoadableRepoPaths, [canonicalDir])
         XCTAssertEqual(userMetadata.canonicalLoadableRepoPathSet, [canonicalDir])
 
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let settings = FileSystemSettingsSnapshot(
             respectRepoIgnore: false,
             respectCursorignore: true,
@@ -1992,7 +1984,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         settingsStore.setEnableHierarchicalIgnores(false, commit: false)
         settingsStore.setSkipSymlinks(false, commit: false)
 
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let filesVM = WorkspaceFilesViewModel(workspaceFileContextStore: store, settingsStore: settingsStore)
         XCTAssertFalse(filesVM.respectRepoIgnore)
         XCTAssertFalse(filesVM.respectCursorignore)
@@ -2002,7 +1994,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
     private func fixture() async throws -> (WorkspaceFileContextStore, UUID) {
         let path = try directory()
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: path.path)
         addTeardownBlock { await store.unloadRoot(id: root.id) }
         return (store, root.id)
@@ -2118,7 +2110,7 @@ final class WorkspaceRootAvailabilityErrorTaxonomyTests: XCTestCase {
             XCTAssertNotNil(error.errorDescription)
         }
 
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         do {
             _ = try await store.loadRoot(path: missingURL.path)
             XCTFail("store.loadRoot must propagate missingRootDirectory")
@@ -2205,7 +2197,7 @@ final class WorkspaceRootAvailabilityErrorTaxonomyTests: XCTestCase {
             XCTAssertNotNil(error.errorDescription)
         }
 
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         do {
             _ = try await store.loadRoot(path: unreadableURL.path)
             XCTFail("store.loadRoot must propagate unreadableRootDirectory")
@@ -2295,10 +2287,23 @@ final class WorkspaceContextCompositionTests: XCTestCase {
         XCTAssertFalse(client.isGitProcessError(NSError(domain: "GitService.GitError", code: 1)))
     }
 
+    private final class LockedPaths: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [String] = []
+
+        var values: [String] {
+            lock.withLock { storage }
+        }
+
+        func append(_ path: String) {
+            lock.withLock { storage.append(path) }
+        }
+    }
+
     func testRequiredHostDoesNotBypassRefusingFileSystemFactory() async throws {
         let root = try makeTestDirectory(name: #function)
         let original = WorkspaceFileContextHost.app()
-        let paths = CodemapLockedValues<String>()
+        let paths = LockedPaths()
         let host = WorkspaceFileContextHost(
             rootReusableSnapshotCoordinator: original.rootReusableSnapshotCoordinator,
             rootMaterializationHintEvaluator: original.rootMaterializationHintEvaluator,
@@ -2311,10 +2316,7 @@ final class WorkspaceContextCompositionTests: XCTestCase {
             }
         )
         let store = WorkspaceFileContextStore(
-            host: host,
-            codemapRuntimeProvider: { throw CancellationError() },
-            codemapGitEligibilityProbe: .production(),
-            nonGitCodeMapsEnabled: false
+            host: host
         )
         do {
             _ = try await store.loadRoot(path: root.path)
@@ -2354,37 +2356,6 @@ final class WorkspaceContextCompositionTests: XCTestCase {
             XCTAssertFalse(RepoFileReplayPerf.isEnabled)
         }
     #endif
-}
-
-final class WorkspaceCodemapStructureQueryExecutorTests: XCTestCase {
-    @MainActor
-    func testEmptyRequestedFilesStopBeforeGraphButEmptySelectionContinuesWithoutPresentation() async throws {
-        let store = WorkspaceFileContextStore()
-        let executor = WorkspaceCodemapStructureQueryExecutor(store: store)
-        let request = WorkspaceCodemapStructureRequest(
-            direction: nil, maximumDepth: 1, includesSignatures: false, size: .medium,
-            budget: WorkspaceCodemapGraphQueryBudget(
-                maximumTokenCount: 6000, maximumNodeCount: 120, maximumEdgeCount: 1000,
-                maximumGraphByteCount: 100_000, graphEvidenceTokenCount: 1500, renderTokenCount: 4500
-            )
-        )
-        let phases = CodemapLockedValues<WorkspaceCodemapStructureExecutionPhase>()
-        let starts = CodemapLockedValues<Bool>()
-        let missing = try await executor.execute(
-            files: [], request: request, includePathNotFoundIssue: true, rootScope: .allLoaded,
-            boundLogicalNames: [:], presentationWillStart: { starts.append(true) }, phaseDidChange: { phases.append($0) }
-        )
-        guard case .noRequestedFiles = missing else { return XCTFail("Requested empty inputs must report no files") }
-        XCTAssertTrue(phases.values.isEmpty)
-        let selection = try await executor.execute(
-            files: [], request: request, includePathNotFoundIssue: false, rootScope: .allLoaded,
-            boundLogicalNames: [:], presentationWillStart: { starts.append(true) }, phaseDidChange: { phases.append($0) }
-        )
-        guard case let .completed(_, presentation, _) = selection else { return XCTFail("Empty selection must execute") }
-        XCTAssertNil(presentation)
-        XCTAssertTrue(starts.values.isEmpty)
-        XCTAssertEqual(phases.values, [.graphSnapshot, .graphTraversal, .graphRevalidation, .assembly])
-    }
 }
 
 final class WorkspaceRootCatalogAdmissibilityTests: XCTestCase {
@@ -2485,11 +2456,10 @@ final class WorkspaceRootCatalogAdmissibilityTests: XCTestCase {
                 )
                 let store = if let policy = testCase.policy {
                     WorkspaceFileContextStore(
-                        startupFeatureFlags: policy,
-                        codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
+                        startupFeatureFlags: policy
                     )
                 } else {
-                    WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+                    WorkspaceFileContextStore()
                 }
                 let root = try await store.loadRoot(path: rootURL.path, kind: .sessionWorktree)
                 let result = await store.automaticReusableSnapshotAdmissionResultForTesting(rootID: root.id)
@@ -2565,7 +2535,7 @@ final class WorkspaceContextRootSnapshotTests: XCTestCase {
         let url = try makeRoot(fileName: "Teardown.swift")
         defer { try? FileManager.default.removeItem(at: url) }
         var store: WorkspaceFileContextStore? = WorkspaceFileContextStore(
-            codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
+
         )
         weak var weakStore = store
         do {
@@ -2881,7 +2851,7 @@ final class WorkspaceRootCatalogRetentionTests: XCTestCase {
 
     private func makeFixture(rootCount: Int = 4) async throws -> Fixture {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         var urls: [URL] = []
         var roots: [WorkspaceRootRecord] = []
         addTeardownBlock {
@@ -2977,8 +2947,6 @@ final class WorkspaceRootCatalogRetentionTests: XCTestCase {
             let projected = WorkspaceFileContextStore.RootCatalogShardComparisonView(
                 lifetimeID: old.lifetimeID, topologyGeneration: old.topologyGeneration, root: old.root,
                 files: old.files, folders: old.folders, entries: old.entries,
-                projectionFiles: old.projectionFiles, projectionLanguages: old.projectionLanguages,
-                projectionFileIndexByID: old.projectionFileIndexByID,
                 pathSearchIndex: projectedIndex, appliedIndexGeneration: old.appliedIndexGeneration
             )
             let heldBytes = old.files.map(catalogFileBytes)
@@ -3022,7 +2990,7 @@ final class WorkspaceRootCatalogRetentionTests: XCTestCase {
             try FileManager.default.createDirectory(at: b, withIntermediateDirectories: true)
             try "value".write(to: a.appendingPathComponent("Sources/Old.swift"), atomically: false, encoding: .utf8)
             try "other".write(to: b.appendingPathComponent("Other.md"), atomically: false, encoding: .utf8)
-            let store = WorkspaceFileContextStore(enableCatalogShardShadowValidation: false, codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+            let store = WorkspaceFileContextStore(enableCatalogShardShadowValidation: false)
             addTeardownBlock {
                 for root in await store.roots() {
                     await store.unloadRoot(id: root.id)
@@ -3219,7 +3187,7 @@ final class WorkspaceRootCatalogRetentionTests: XCTestCase {
             ]
             for indexed in [false, true] {
                 for testCase in cases {
-                    let store = WorkspaceFileContextStore(enableCatalogShardShadowValidation: false, codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+                    let store = WorkspaceFileContextStore(enableCatalogShardShadowValidation: false)
                     let root = try await store.loadRoot(path: directory.path)
                     _ = await store.searchCatalogSnapshot(requirement: indexed ? .recordsAndPathIndexes : .recordsOnly)
                     let originalValue = await store.rootCatalogShardComparisonViewForTesting(rootID: root.id)
@@ -3533,12 +3501,6 @@ final class WorkspaceRootCatalogRetentionTests: XCTestCase {
         for (lhs, rhs) in zip(actual.entries, expected.entries) {
             XCTAssertEqual(catalogEntryBytes(lhs), catalogEntryBytes(rhs), file: file, line: line)
         }
-        XCTAssertEqual(actual.projectionFiles.count, expected.projectionFiles.count, file: file, line: line)
-        for (lhs, rhs) in zip(actual.projectionFiles, expected.projectionFiles) {
-            XCTAssertEqual(catalogFileBytes(lhs), catalogFileBytes(rhs), file: file, line: line)
-        }
-        XCTAssertEqual(actual.projectionLanguages.map { Array($0.utf8) }, expected.projectionLanguages.map { Array($0.utf8) }, file: file, line: line)
-        XCTAssertEqual(actual.projectionFileIndexByID, expected.projectionFileIndexByID, file: file, line: line)
         XCTAssertEqual(actual.appliedIndexGeneration, expected.appliedIndexGeneration, file: file, line: line)
         for query in ["File", "Sources File", "caf\u{00E9}", "cafe\u{0301}", "*.swift", "New", "Overlay", "Match", "Gone", "/catalog-delta/Sources", "missing", ""] {
             for limit in [0, 1, 7, actual.files.count + 1] {
@@ -3662,7 +3624,7 @@ final class WorkspaceRootCatalogNoOpTests: XCTestCase {
         let before = try XCTUnwrap(beforeValue?.catalog.rootPathIndexes.first)
         let expected = before.entries.map { Array($0.standardizedRelativePath.utf8) }
         await fixture.store.unloadRoot(id: fixture.root.id)
-        let restarted = WorkspaceFileContextStore(codeMapsGloballyDisabled: true, codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let restarted = WorkspaceFileContextStore()
         let root = try await restarted.loadRoot(path: fixture.directory.path)
         let reloadedValue = await restarted.rootContextSnapshot()
         let reloaded = try XCTUnwrap(reloadedValue?.catalog.rootPathIndexes.first)
@@ -3705,7 +3667,7 @@ final class WorkspaceRootCatalogNoOpTests: XCTestCase {
         for path in ["old.swift", "parent/old.swift"] {
             try Data().write(to: directory.appendingPathComponent(path))
         }
-        let store = WorkspaceFileContextStore(enableCatalogShardShadowValidation: shadowValidation, codeMapsGloballyDisabled: true, codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore(enableCatalogShardShadowValidation: shadowValidation)
         let root = try await store.loadRoot(path: directory.path)
         _ = await store.rootContextSnapshot()
         return Fixture(directory: directory, store: store, root: root)
@@ -3720,20 +3682,18 @@ final class WorkspaceRootCatalogNoOpTests: XCTestCase {
     private func assertAuthoritativeParity(_ fixture: Fixture, file: StaticString = #filePath, line: UInt = #line) async throws {
         let priorValue = await fixture.store.rootContextSnapshot()
         let prior = try XCTUnwrap(priorValue?.catalog.rootPathIndexes.first)
-        let projectionValue = await fixture.store.catalogProjectionForTesting(rootID: fixture.root.id)
-        let projection = try XCTUnwrap(projectionValue)
+        let published = await fixture.store.publishedCatalogForTesting(rootID: fixture.root.id)
         let canonicalValue = await fixture.store.appliedIndexRootSnapshot(rootID: fixture.root.id)
         let canonical = try XCTUnwrap(canonicalValue)
         let lifetime = try await fixture.store.rootLifetimeIDForTesting(rootID: fixture.root.id)
         await fixture.store.applyAppliedIndexEventToRootCatalogShardForTesting(.init(rootID: fixture.root.id, rootPath: fixture.root.fullPath, generation: canonical.generation, rootLifetimeID: lifetime, requiresFullResync: true))
         let rebuiltValue = await fixture.store.rootContextSnapshot()
         let rebuilt = try XCTUnwrap(rebuiltValue?.catalog.rootPathIndexes.first)
-        let authoritativeValue = await fixture.store.catalogProjectionForTesting(rootID: fixture.root.id)
-        let authoritative = try XCTUnwrap(authoritativeValue)
-        XCTAssertTrue(projection.files.elementsEqual(authoritative.files, by: { $0.isByteIdentical(to: $1) }), file: file, line: line)
-        XCTAssertTrue(projection.folders.elementsEqual(authoritative.folders, by: { $0.isByteIdentical(to: $1) }), file: file, line: line)
-        XCTAssertEqual(projection.languages, authoritative.languages, file: file, line: line)
-        XCTAssertEqual(projection.indexByID, authoritative.indexByID, file: file, line: line)
+        let authoritative = await fixture.store.publishedCatalogForTesting(rootID: fixture.root.id)
+        let publishedFiles = try XCTUnwrap(published?.files), authoritativeFiles = try XCTUnwrap(authoritative?.files)
+        XCTAssertTrue(publishedFiles.elementsEqual(authoritativeFiles, by: { $0.isByteIdentical(to: $1) }), file: file, line: line)
+        let publishedFolders = try XCTUnwrap(published?.folders), authoritativeFolders = try XCTUnwrap(authoritative?.folders)
+        XCTAssertTrue(publishedFolders.elementsEqual(authoritativeFolders, by: { $0.isByteIdentical(to: $1) }), file: file, line: line)
         XCTAssertEqual(prior.entries.count, rebuilt.entries.count, file: file, line: line)
         for (actual, expected) in zip(prior.entries, rebuilt.entries) {
             XCTAssertTrue(actual.isByteIdentical(to: expected), file: file, line: line)
@@ -3741,5 +3701,11 @@ final class WorkspaceRootCatalogNoOpTests: XCTestCase {
         for query in ["", "new", "swift", "old"] {
             XCTAssertEqual(prior.search(query, limit: 1024).map(\.entry.id), rebuilt.search(query, limit: 1024).map(\.entry.id), file: file, line: line)
         }
+    }
+}
+
+private extension WorkspaceFileContextStore {
+    func publishedCatalogForTesting(rootID: UUID) -> (files: [WorkspaceFileRecord], folders: [WorkspaceFolderRecord])? {
+        publishedRootCatalogShardsByRootID[rootID].map { ($0.files, $0.folders) }
     }
 }

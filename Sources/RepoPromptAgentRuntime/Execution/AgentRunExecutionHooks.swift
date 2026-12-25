@@ -425,7 +425,8 @@ package extension AgentRunCoreHooks {
         guard let index = session.items.firstIndex(where: { $0.id == opening.rowID }) else { return false }
         let waitedBehind = session.items[(index + 1)...].filter { $0.kind == .user }.map(\.id)
         queuedWorkRecovery.restoreRouteRefusedUnsentTurn(
-            session, opening.rowID, message, .init(peer: opening.peer, returnedRows: Set(waitedBehind))
+            session, opening.rowID, message,
+            .init(peer: opening.peer, returnedRows: Set(waitedBehind), typedText: opening.typedText)
         )
         guard session.items.contains(where: { $0.id == opening.rowID }) else { return true }
         if showsReasonIfKept {

@@ -4,13 +4,21 @@ import MCP
 import XCTest
 
 final class WorktreeCreationToolContractTests: XCTestCase {
+    #if MINIBRAIN_AGENT && DEBUG
+        private let container = ".minibrain-debug-worktrees"
+    #elseif MINIBRAIN_AGENT
+        private let container = ".minibrain-worktrees"
+    #else
+        private let container = ".repoprompt-worktrees"
+    #endif
+
     func testCanonicalCreationToolsExposeManagedDefaultWithoutPromptHistory() throws {
         // This is the catalog consumed by both app bindings and direct tools/list,
         // not legacy provider prose or a conversation's system-prompt fragment.
         for (name, pathKey) in [("manage_worktree", "path"), ("agent_run", "worktree_path")] {
             let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
             let firstLine = try XCTUnwrap(definition.description.components(separatedBy: "\n").first)
-            XCTAssertTrue(firstLine.contains(".repoprompt-worktrees"), name)
+            XCTAssertTrue(firstLine.contains(container), name)
             XCTAssertTrue(firstLine.contains("omit"), name)
             XCTAssertTrue(definition.description.contains("unless the user explicitly requests that location"), name)
             for location in ["`/tmp`", "`/private/tmp`", "`/var/tmp`", "`$TMPDIR`", "`/var/folders`", "symlink aliases"] {
@@ -21,7 +29,7 @@ final class WorktreeCreationToolContractTests: XCTestCase {
             let properties = try XCTUnwrap(schema["properties"]?.objectValue)
             let path = try XCTUnwrap(properties[pathKey]?.objectValue)
             let help = try XCTUnwrap(path["description"]?.stringValue, name)
-            XCTAssertTrue(help.contains(".repoprompt-worktrees"), name)
+            XCTAssertTrue(help.contains(container), name)
             XCTAssertTrue(help.lowercased().contains("omit"), name)
             XCTAssertFalse(schema["required"]?.arrayValue?.contains(.string(pathKey)) ?? false, name)
             XCTAssertNil(path["default"], "The app computes the destination; do not advertise a literal relative path")

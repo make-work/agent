@@ -1937,9 +1937,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let childPrompt = try XCTUnwrap(childPromptContext)
                     XCTAssertTrue(childPrompt.sessionPolicy.isParented)
                     if manuallyAddedWorktree != nil { XCTAssertEqual(childPrompt.sessionPolicy.role, .direct) }
-                    XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == "rp-build" })
-                    XCTAssertFalse(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == "rp-refactor" })
-                    XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: "rp-refactor", arguments: nil, agent: childPrompt))
+                    XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == RepoPromptWorkflowID.build.commandName })
+                    XCTAssertFalse(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == RepoPromptWorkflowID.refactor.commandName })
+                    XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.refactor.commandName, arguments: nil, agent: childPrompt))
                     let reference = Value.string(launchedID.uuidString)
                     let polled = try await invoke(MCPWindowToolName.agentRun, ["op": .string("poll"), "session_id": reference])
                     XCTAssertEqual(polled.objectValue?["session_id"], reference)

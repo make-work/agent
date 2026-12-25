@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -544,8 +543,6 @@ extension WorkspaceFileContextStore {
                 key: candidate.shard.key,
                 root: candidate.shard.root,
                 files: candidate.shard.files,
-                precomputedProjectionFiles: candidate.shard.projectionFiles,
-                precomputedProjectionFileIndexByID: candidate.shard.projectionFileIndexByID,
                 folders: candidate.shard.folders,
                 entries: candidate.shard.entries,
                 pathSearchIndex: makeRootPathSearchIndex(
@@ -576,8 +573,6 @@ extension WorkspaceFileContextStore {
                 key: candidate.shard.key,
                 root: candidate.shard.root,
                 files: candidate.shard.files,
-                precomputedProjectionFiles: candidate.shard.projectionFiles,
-                precomputedProjectionFileIndexByID: candidate.shard.projectionFileIndexByID,
                 folders: candidate.shard.folders,
                 entries: candidate.shard.entries,
                 pathSearchIndex: makeRootPathSearchIndex(
@@ -1260,13 +1255,6 @@ extension WorkspaceFileContextStore {
             key: key,
             root: root,
             files: builderOutput.files,
-            precomputedProjectionFiles: builderOutput.files.compactMap { file in
-                let fileExtension = (file.name as NSString).pathExtension
-                guard SyntaxManager.supportsCodeMap(fileExtension: fileExtension),
-                      let language = SyntaxManager.shared.language(forFileExtension: fileExtension)
-                else { return nil }
-                return RootCatalogProjectionFile(file: file, language: language)
-            },
             folders: builderOutput.folders,
             entries: patchedEntries,
             pathSearchIndex: patchedPathSearchIndex,

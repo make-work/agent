@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
@@ -6,49 +5,6 @@ import RepoPromptPersistence
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
-
-extension CodeMapArtifactRuntime {
-    static let processWideProvider: CodeMapArtifactRuntimeProvider = {
-        let identity = WorkspaceContextFilesystemIdentity.identity
-        return makeProcessWideProvider(
-            identity: identity,
-            applicationSupportRootURL: identity.applicationSupportRootURL(),
-            postSuccessfulInitialization: {
-                #if !DEBUG
-                    // Only RepoPrompt CE ever wrote a V6 cache.
-                    switch identity.product {
-                    case .repoPromptCE: CodeMapV6CacheDeletionScheduler.schedule()
-                    case .minibrainAgent: break
-                    }
-                #endif
-            },
-            globalCodeMapsDisabled: {
-                await MainActor.run { GlobalSettingsStore.shared.globalCodeMapsDisabled() }
-            },
-            bindingEngineDidInitialize: { engine in
-                Task { @MainActor in
-                    CodeMapGlobalDisableObservation.processWide = CodeMapGlobalDisableObservation(engine: engine)
-                    await engine.refreshGlobalCodeMapsDisabled()
-                }
-            }
-        )
-    }()
-}
-
-/// Production composition retains settings observation; isolated runtimes have no user-settings dependency.
-@MainActor
-final class CodeMapGlobalDisableObservation {
-    static var processWide: CodeMapGlobalDisableObservation?
-    private var subscription: AnyCancellable?
-
-    init(engine: WorkspaceCodemapBindingEngine) {
-        subscription = GlobalSettingsStore.shared.$codeMapsGloballyDisabled
-            .removeDuplicates()
-            .sink { [weak engine] _ in
-                Task { await engine?.refreshGlobalCodeMapsDisabled() }
-            }
-    }
-}
 
 @MainActor
 struct WindowStateComposition {
@@ -279,7 +235,7 @@ enum WindowStateCompositionFactory {
         #endif
         // 1) Workspace file context store + visible file-tree UI adapter
         let workspaceResources = AgentHostWorkspaceResources(
-            files: injectedWorkspaceFileContextStore ?? AgentHostWorkspaceResources.makeFiles(settingsStore: settingsStore),
+            files: injectedWorkspaceFileContextStore ?? AgentHostWorkspaceResources.makeFiles(),
             contexts: domainRuntime?.contextStore
         )
         let workspaceFileContextStore = workspaceResources.files
@@ -289,10 +245,6 @@ enum WindowStateCompositionFactory {
             settingsStore: settingsStore,
             restorePerfRecorder: AppWorkspaceRestorePerfRecorder()
         )
-        if injectedWorkspaceFileContextStore == nil {
-            workspaceFilesViewModel.bindNonGitCodeMapsSetting(settingsStore)
-            workspaceFilesViewModel.bindGlobalCodeMapsSetting(settingsStore)
-        }
 
         // 2) AI queries
         let keyManager = injectedKeyManager ?? KeyManager()
@@ -330,7 +282,7 @@ enum WindowStateCompositionFactory {
         }
         workspaceCatalogStore?.start()
         let workspaceRuntimeRegistry = domainRuntime.map {
-            AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: $0, settingsStore: settingsStore)
+            AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: $0)
         }
         let domainWorkspaceClient = domainRuntime.map {
             DomainWorkspaceAuthorityClient(store: $0.workspaceStore, windowID: windowID, metadataPathPolicy: $0.configuration.metadataPathPolicy)

@@ -279,6 +279,7 @@ extension AgentModeViewModel {
         providerSwitchClaim: AgentComposerSubmitClaim? = nil,
         preparedTaggedInput: String? = nil,
         consumesComposerState: Bool = true,
+        rowID: UUID? = nil,
         mayStillSend: (@MainActor () -> Bool)? = nil,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil,
         waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil
@@ -494,7 +495,8 @@ extension AgentModeViewModel {
                         managedTurn: managedTurn, stopFence: capturedStop, isLocalComposerInput: isLocalComposerInput,
                         remoteInterviewFirst: remoteInterviewFirst,
                         providerSwitchPreparation: preparation, providerSwitchClaim: claim,
-                        preparedTaggedInput: preparedInput, consumesComposerState: consumesComposerState, mayStillSend: mayStillSend
+                        preparedTaggedInput: preparedInput, consumesComposerState: consumesComposerState,
+                        rowID: rowID, mayStillSend: mayStillSend
                     )
                     if result == .submitted, ownsClaim, isLocalComposerInput { clearComposerDraftIfUnchanged(for: claim) }
                     return result
@@ -552,6 +554,7 @@ extension AgentModeViewModel {
 
         var userItem = AgentChatItem.user(
             bubbleText,
+            id: rowID ?? UUID(),
             attachments: attachmentsToSend,
             taggedFileAttachments: taggedFilesToSend,
             sequenceIndex: session.nextSequenceIndex,
@@ -582,7 +585,7 @@ extension AgentModeViewModel {
                 .init(
                     row: userItem, message: wrappedText, providerTaggedFiles: providerTaggedFiles,
                     restorationDraftText: restorationDraftText,
-                    followUpDraftText: preparedTaggedInput == nil ? wrappedText : restorationDraftText,
+                    followUpDraftText: userItem.returnedText(typed: restorationDraftText),
                     steeringDraftText: trimmedText,
                     workflow: restorationSelectedWorkflow, workflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
                     steeringMessage: steeringMessage, skipsSlashExpansion: providerSkipsSlashExpansion,
@@ -623,7 +626,7 @@ extension AgentModeViewModel {
         let turnRuntimeAnchorRollback = recordAgentTurnUserAnchor(for: session, userItem: userItem)
         session.appendItem(userItem)
         if isLocalComposerInput, managedTurn == nil, codexAttemptID == nil {
-            session.composerStartCancellation?.recordOptimisticInput(userItem.id, on: session)
+            session.composerStartCancellation?.recordOptimisticInput(userItem.id, typedText: restorationDraftText, on: session)
         }
         let localComposerCandidate: UUID? = if registersLocalComposerOrigin, let index = session.items.indices.last {
             session.registerLocalComposerCandidate(itemID: userItem.id, at: index)
@@ -1058,12 +1061,14 @@ extension AgentModeViewModel {
             let followUpStopFence = stopFence
                 ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
-            session.pendingInstructions.append(.init(
+            var followUp = AgentRunPendingInstruction(
                 providerText: wrappedText,
-                localDraftText: managedTurn == nil ? (preparedTaggedInput == nil ? wrappedText : restorationDraftText) : nil,
+                localDraftText: managedTurn == nil ? userItem.returnedText(typed: restorationDraftText) : nil,
                 stopFence: followUpStopFence,
                 skipsSlashExpansion: providerSkipsSlashExpansion
-            ))
+            )
+            followUp.rowID = userItem.id
+            session.pendingInstructions.append(followUp)
             // Accepted retained follow-up ownership: later Stop/provider failure restores drafts,
             // not this local user row. This is not the optimistic append boundary.
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)

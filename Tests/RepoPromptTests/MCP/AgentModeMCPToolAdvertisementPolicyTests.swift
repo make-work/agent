@@ -630,14 +630,14 @@ final class AgentWorktreePlacementPolicyTests: XCTestCase {
                 let tools = await driver.window.mcpServer.windowMCPTools
                 for (name, pathKey) in [("manage_worktree", "path"), ("agent_run", "worktree_path")] {
                     let tool = try XCTUnwrap(tools.first { $0.name == name })
-                    XCTAssertTrue(tool.description.components(separatedBy: "\n")[0].contains(".repoprompt-worktrees"), name)
+                    XCTAssertTrue(tool.description.components(separatedBy: "\n")[0].contains(MCPFilesystemIdentity.current.worktreeContainerDirectoryName), name)
                     XCTAssertTrue(tool.description.contains("unless the user explicitly requests that location"), name)
                     // Inspect the actual advertised schema, not domainBinding(),
                     // which would look up the canonical definition again.
                     let schema = try JSONDecoder().decode(Value.self, from: JSONEncoder().encode(tool.inputSchema))
                     let properties = try XCTUnwrap(schema.objectValue?["properties"]?.objectValue)
                     let help = try XCTUnwrap(properties[pathKey]?.objectValue?["description"]?.stringValue)
-                    XCTAssertTrue(help.contains(".repoprompt-worktrees"), name)
+                    XCTAssertTrue(help.contains(MCPFilesystemIdentity.current.worktreeContainerDirectoryName), name)
                     XCTAssertTrue(help.contains("omit"), name)
                 }
             }
@@ -670,11 +670,11 @@ final class AgentWorktreePlacementPolicyTests: XCTestCase {
                     XCTAssertFalse(prompt.contains("oracle_export_path"), context)
                 } else {
                     XCTAssertTrue(AgentModeMCPToolAdvertisementPolicy.shouldAdvertise(toolName: "manage_worktree", taskLabelKind: role), context)
-                    XCTAssertTrue(prompt.contains("omit `path` to use the app-managed `.repoprompt-worktrees` container"), context)
+                    XCTAssertTrue(prompt.contains("omit `path` to use the app-managed `\(MCPFilesystemIdentity.current.worktreeContainerDirectoryName)` container"), context)
                     XCTAssertTrue(prompt.contains("omit `worktree_path`"), context)
                     XCTAssertTrue(prompt.contains("only for a user-requested location"), context)
                     if provider == .codexExec {
-                        XCTAssertTrue(prompt.contains("`mcp__RepoPromptCE__manage_worktree`"), context)
+                        XCTAssertTrue(prompt.contains("`mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__manage_worktree`"), context)
                         XCTAssertFalse(prompt.contains("`mcp__RepoPrompt__manage_worktree`"), context)
                         XCTAssertFalse(prompt.contains("`manage_worktree`"), context)
                     } else {
@@ -689,7 +689,7 @@ final class AgentWorktreePlacementPolicyTests: XCTestCase {
         // A persistent synthetic root avoids making a temporary test fixture look like
         // evidence that production defaults are temporary. Planning creates no files.
         let repository = URL(fileURLWithPath: "/Users/worktree-policy-fixture/projects/repo", isDirectory: true)
-        let container = "/Users/worktree-policy-fixture/projects/.repoprompt-worktrees/repo"
+        let container = "/Users/worktree-policy-fixture/projects/\(MCPFilesystemIdentity.current.worktreeContainerDirectoryName)/repo"
         let purposes: [GitWorktreeDefaultPathPlanner.Purpose] = [
             .standaloneCreate(now: Date(timeIntervalSince1970: 0)),
             .agentStart(sessionID: "placement-policy")

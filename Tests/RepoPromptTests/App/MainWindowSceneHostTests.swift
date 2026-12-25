@@ -1156,7 +1156,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             try WindowActivationCell.requireLab()
             guard rp_test_sandbox_preflight_passed(),
                   rp_test_is_isolated_defaults(Unmanaged.passUnretained(UserDefaults.standard).toOpaque()),
-                  UserDefaults.standard.object(forKey: "GlobalCustomStorageURL") == nil else { throw WindowActivationFailure.isolation }
+                  UserDefaults.standard.object(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey) == nil else { throw WindowActivationFailure.isolation }
             let sandbox = try WorkspaceTestProcessSandbox.validate()
             let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             let isolated = AppProfileLocations(

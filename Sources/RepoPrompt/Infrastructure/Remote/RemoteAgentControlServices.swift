@@ -1097,7 +1097,6 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             if !openWindows.isEmpty {
                 let census = AgentSessionCarrierResolver.capture(windows: openWindows, sessionIDs: [sessionID])
                 guard !census.ambiguousSessionIDs.contains(sessionID),
-                      !census.replicatedSessionIDs.contains(sessionID),
                       census.affectedWorkspaceIDs(for: sessionID).allSatisfy({ $0 == writer.identity.workspaceID })
                 else { return false }
             }

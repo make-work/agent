@@ -58,7 +58,6 @@ enum OraclePromptPackaging {
             includeMetaPrompts: true,
             includeFileTree: true,
             fileTreeMode: preset.fileTreeMode ?? tree,
-            codeMapUsage: .none,
             gitInclusion: preset.gitInclusion ?? git,
             storedPromptIds: preset.storedPromptIds
         )
@@ -68,23 +67,18 @@ enum OraclePromptPackaging {
         let (_, codeEntries) = PromptPackagingService.partitionPromptEntriesForGitDiff(
             preAssembly.entries
         )
-        let partitionedBlocks = PromptPackagingService.generatePartitionedFileBlocks(
+        let fileContents = PromptPackagingService.generateFileContents(
             codeEntries,
             filePathDisplay: filePathDisplay,
-            codemapPresentation: preAssembly.codemapPresentation,
             displayPathResolver: { entry in
                 preAssembly.displayPath(for: entry)
             }
         )
-        let fileTreeString = PromptPackagingService.combinedFileMapContent(
-            fileTreeContent: preAssembly.fileTreeContent,
-            codemapBlocks: partitionedBlocks.codemapBlocks
-        ) ?? ""
         return PromptPackagingService.buildAIMessage(
             systemPrompt: systemPrompt,
             metaInstructions: metaInstructions,
-            fileTree: fileTreeString,
-            fileContents: partitionedBlocks.contentBlocks,
+            fileTree: preAssembly.fileTreeContent ?? "",
+            fileContents: fileContents,
             gitDiff: preAssembly.gitDiff,
             conversation: conversation,
             temperature: temperature,
@@ -140,7 +134,7 @@ enum OraclePromptPackaging {
         let request = PromptContextPreAssemblyRequest(
             cfg: config, selection: source.selection, store: store, lookupContext: lookup,
             filePathDisplay: display, onlyIncludeRootsWithSelectedFiles: UserDefaults.standard.object(forKey: "onlyIncludeRootsWithSelectedFiles") as? Bool ?? true,
-            showCodeMapMarkers: !settings.globalCodeMapsDisabled(), selectedGitDiffFolderPolicy: .expandFolders,
+            selectedGitDiffFolderPolicy: .expandFolders,
             reviewGitContext: source.reviewGitContext, sourceTabID: source.sourceTabID, finalReviewAuthorization: finalReviewAuthorization,
             selectedGitDiffProvider: { await git.resolve($0) }, completeGitDiffProvider: {
                 guard let root = source.reviewGitContext.completeDiffRootPath,

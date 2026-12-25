@@ -308,7 +308,11 @@ package actor DomainDirectSettingsStore {
                 guard document.profileIdentifier == profileIdentifier else { throw DomainDirectSettingsError.wrongProfile }
                 var loadedValues: [String: DomainSettingValue] = [:]
                 for (key, value) in document.values {
-                    guard let descriptor = DomainAppSettingsCatalog.descriptor(for: key) else { continue }
+                    guard let descriptor = DomainAppSettingsCatalog.descriptor(for: key) else {
+                        // Saved by another build. Only `set` sees it, and writes it back unchanged.
+                        loadedValues[key] = value
+                        continue
+                    }
                     if key == OracleRosterContract.additionalSettingKey,
                        case let .stringArray(raws) = value
                     {

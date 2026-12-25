@@ -699,7 +699,6 @@ extension MCPServerViewModel {
                     existing: ctx.selection,
                     paths: normalizedPaths,
                     rawPaths: normalizedPaths,
-                    mode: "full",
                     lookupRootScope: lookupRootScope
                 )
             }
@@ -1424,7 +1423,6 @@ extension MCPServerViewModel {
                 existing: selection,
                 paths: batch.fullPaths,
                 rawPaths: batch.fullPaths,
-                mode: "full",
                 lookupRootScope: lookupRootScope
             )
             selection = addResult.selection

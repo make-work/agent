@@ -976,6 +976,22 @@ package actor AgentSessionOversightIntentStore {
         }
     }
 
+    /// Links of this session that have ended although their removal is not saved, whether it still
+    /// waits for a retry or was rejected.
+    package func unsavedRemovals(touching sessionID: UUID) async -> [AgentSessionOversightIntent] {
+        await saving?.value
+        var ended = Set(pending.flatMap(\.transitions).filter { $0.after == nil }.map(\.pair))
+        for key in conflictedPairs {
+            ended.insert(.init(observerSessionID: key.lowID, targetSessionID: key.highID))
+            ended.insert(.init(observerSessionID: key.highID, targetSessionID: key.lowID))
+        }
+        var unsaved: [AgentSessionOversightIntent] = []
+        for pair in ended where !pair.isMessages && pair.touches(sessionID: sessionID) {
+            if await !removalIsSaved(of: [pair]) { unsaved.append(pair) }
+        }
+        return unsaved
+    }
+
     #if DEBUG
         /// Read-only test observation seam: the store's own task currently responsible for queued
         /// operations — the in-flight drain, or, while operations remain queued after a retryable

@@ -107,8 +107,6 @@ final class OptionalToolbarSettingsTests: XCTestCase {
             ))
 
             let store = GlobalSettingsStore(fileStore: fileStore)
-            XCTAssertTrue(store.codeMapsGloballyDisabled)
-            XCTAssertFalse(store.nonGitCodeMapsEnabled)
             store.setOptionalToolbarButton(.interview, shown: false)
 
             let saved = try fileStore.load()

@@ -670,44 +670,6 @@ extension WorkspaceFilesViewModel {
         fileHierarchyIndex.filesByID[id]
     }
 
-    func codemapPreview(for fileID: UUID) async -> WorkspaceCodemapUIPreviewDisposition {
-        guard let file = fileHierarchyIndex.filesByID[fileID] else { return .revoked }
-        let selectionRevision = selectionStateRevision
-        let hierarchyRevision = hierarchyGenerationSignature
-        let presentation: WorkspaceCodemapOperationPresentation
-        do {
-            let rootDisplayNames = await WorkspaceLookupContext(
-                rootScope: .allLoaded,
-                bindingProjection: nil
-            ).logicalRootDisplayNamesByRootID(store: workspaceFileContextStore)
-            presentation = try await WorkspaceCodemapPresentationCoordinator(
-                store: workspaceFileContextStore
-            ).presentation(
-                for: .exact(fileIDs: [fileID], completeRootSet: false),
-                rootScope: .allLoaded,
-                logicalRootDisplayNamesByRootID: rootDisplayNames
-            )
-        } catch {
-            if Task.isCancelled || error is CancellationError {
-                return .revoked
-            }
-            let issue = WorkspaceCodemapOperationIssue.coordinationUnavailable
-            return .unavailable(coverage: .unavailable([issue]), issues: [issue])
-        }
-
-        guard !Task.isCancelled,
-              selectionStateRevision == selectionRevision,
-              hierarchyGenerationSignature == hierarchyRevision,
-              fileHierarchyIndex.filesByID[fileID] === file
-        else { return .revoked }
-
-        let snapshot = WorkspaceCodemapUIPresentationSnapshot(presentation)
-        if let entry = snapshot.entriesByFileID[fileID] {
-            return .ready(entry)
-        }
-        return .unavailable(coverage: snapshot.coverage, issues: snapshot.issues)
-    }
-
     /// Recursively collect all FileViewModels from all root folders.
     func getAllFileViewModels() -> [FileViewModel] {
         var allFiles: [FileViewModel] = []
@@ -1158,7 +1120,7 @@ extension WorkspaceFilesViewModel {
         }
 
         // Detach visible UI roots and clear UI-owned state before slow actor-store
-        // teardown (watcher stop, index/codemap unload). This avoids the window where
+        // teardown (watcher stop, index unload). This avoids the window where
         // rootFolders still reference roots whose store records are already gone.
         workspaceFileContextRootsByRootKey.removeAll()
         preloadedWorkspaceFileContextRootsByRootKey.removeAll()
@@ -1171,9 +1133,6 @@ extension WorkspaceFilesViewModel {
         fileHierarchyIndex.clearAll()
         fileHierarchyIndex = FileHierarchyIndex()
         appliedIndexProjectionHandledGenerationByRootID.removeAll(keepingCapacity: true)
-        autoCodemapSyncTask?.cancel()
-        autoCodemapSyncTask = nil
-        resetAutoCodemapFiles([])
         savedCodemapPaths = []
         rootShellLoadedPaths.removeAll()
         rootHierarchyGenerations.removeAll()

@@ -33,28 +33,6 @@ extension WorkspaceFilesViewModel {
         }
     }
 
-    func subscribeToCodemapMarkerReadinessUpdates() {
-        let store = workspaceFileContextStore
-        codemapMarkerReadinessTask = Task { [weak self, store] in
-            let stream = await store.codemapMarkerReadinessUpdates()
-            for await event in stream {
-                guard let self, !Task.isCancelled, workspaceFileContextStore === store else { return }
-                handleCodemapMarkerReadiness(event)
-            }
-        }
-    }
-
-    func subscribeToCodemapRootStatusUpdates() {
-        let store = workspaceFileContextStore
-        codemapRootStatusTask = Task { [weak self, store] in
-            let stream = await store.codemapRootStatusUpdates()
-            for await update in stream {
-                guard let self, !Task.isCancelled, workspaceFileContextStore === store else { return }
-                handleCodemapRootStatus(update)
-            }
-        }
-    }
-
     struct WorkspaceAppliedIndexModificationTargets {
         let filesByID: [UUID: FileViewModel]
         let foldersByID: [UUID: FolderViewModel]
@@ -1062,53 +1040,6 @@ extension WorkspaceFilesViewModel {
             if folder == nil { appliedIndexProjectionDirectIDLookupMissCount += 1 }
         #endif
         return folder
-    }
-
-    @MainActor
-    func handleCodemapMarkerReadiness(
-        _ event: WorkspaceCodemapMarkerReadinessEvent
-    ) {
-        guard visibleRootFolders.contains(where: { $0.id == event.rootEpoch.rootID }) else { return }
-        incrementCodemapMarkerReadinessRevision()
-        guard codemapAutoEnabled, autoCodemapReadinessRetryPending,
-              event.changes.contains(where: { change in
-                  change.state == .ready && autoCodemapPendingMarkers.contains(
-                      AutomaticCodemapPendingMarker(
-                          rootEpoch: event.rootEpoch,
-                          fileID: change.fileID,
-                          requestGeneration: change.requestGeneration
-                      )
-                  ) && change.pathGeneration == change.requestGeneration
-              })
-        else { return }
-        scheduleAutoCodemapSync(readinessTriggered: true)
-    }
-
-    @MainActor
-    func handleCodemapRootStatus(_ update: WorkspaceCodemapRootStatusUpdate) {
-        if let acceptedCodemapRootStatusRevision,
-           update.revision <= acceptedCodemapRootStatusRevision
-        {
-            return
-        }
-        acceptedCodemapRootStatusRevision = update.revision
-        let next = Dictionary(uniqueKeysWithValues: update.roots.map {
-            ($0.rootEpoch.rootID, $0)
-        })
-        guard next != codemapRootStatusesByRootID else { return }
-        codemapRootStatusesByRootID = next
-        codemapRootStatusesChangedSubject.send(())
-        if codemapAutoEnabled, autoCodemapReadinessRetryPending,
-           update.roots.contains(where: { root in
-               visibleRootFolders.contains(where: { $0.id == root.rootEpoch.rootID }) &&
-                   (
-                       root.availability == .ready || root.availability == .updating ||
-                           root.availability == .reconciling
-                   )
-           })
-        {
-            scheduleAutoCodemapSync(readinessTriggered: true)
-        }
     }
 
     func cancelAllLoadingTasks() {

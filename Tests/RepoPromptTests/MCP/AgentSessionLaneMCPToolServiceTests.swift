@@ -28,7 +28,7 @@ final class AgentSessionLaneMCPToolServiceTests: XCTestCase {
         XCTAssertEqual(payload?["duplicate"], .bool(true))
         XCTAssertNil(payload?["link_reason"])
         XCTAssertEqual(payload?["workspace"]?.stringValue, "Café \"QA\"")
-        XCTAssertEqual(payload?["deep_link"], .string("repoprompt-ce://agent/session?workspace_id=\(workspaceID)&session_id=\(sessionID)"))
+        XCTAssertEqual(payload?["deep_link"], .string("\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(workspaceID)&session_id=\(sessionID)"))
         receipt.targetWorkspaceID = nil
         XCTAssertNil(AgentSessionLaneMCPToolService.render(receipt).objectValue?["deep_link"])
 

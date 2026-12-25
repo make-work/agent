@@ -221,7 +221,10 @@ extension AgentComposerSubmissionAttemptTests {
         let first = session.beginRunAttempt(source: "codex-first-turn")
         session.runState = .running
 
-        let image = FileManager.default.temporaryDirectory.appendingPathComponent("queued-\(UUID().uuidString).png")
+        // A queued file must still be in the app's own attachment folder when its turn starts.
+        let attachments = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
+        try FileManager.default.createDirectory(at: attachments, withIntermediateDirectories: true)
+        let image = attachments.appendingPathComponent("queued-\(UUID().uuidString).png")
         try Data("queued image".utf8).write(to: image)
         defer { try? FileManager.default.removeItem(at: image) }
         let file = AgentFileAttachment(source: .localFile(path: image.path))
@@ -1653,7 +1656,85 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, bootstrapReady: false, fromQueue: true)
     }
 
-    /// Queuing empties the composer, so from then on only the chat's file can bring the message back.
+    /// Queuing empties the composer, but the chat's file has the message only after a later save.
+    func testAQueuedMessageSurvivesAForceQuitWhileItsChatIsNotSaved() async throws {
+        for earlierSaveIsHeld in [true, false] {
+            let fixture = try await makeCanonicalSession()
+            let (agent, session) = (fixture.agent, fixture.session)
+            let workspace = try XCTUnwrap(agent.workspaceManager?.activeWorkspace)
+            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("QueuedText-\(UUID())")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let unsentID = UUID()
+            let locate: AgentUnsentTextStore.Locate = {
+                WorkspaceSessionLocation(
+                    AgentSessionWorkspaceDescriptor(id: unsentID, name: "Queued", customStoragePath: folder), root: folder
+                )
+            }
+            let drafts = agent.draftRuntime
+            drafts.unsentTextStore = AgentUnsentTextStore()
+            await drafts.openUnsentText(in: unsentID, workflow: { _ in nil }, locate: locate)?.value
+            session.selectedAgent = .claudeCode
+            session.installRunID(UUID())
+            let ownership = session.beginRunAttempt(source: "queued-force-quit")
+            session.runState = .running
+            defer {
+                session.runState = .idle
+                _ = session.endRunAttempt(ifCurrent: ownership, source: "queued-force-quit")
+            }
+
+            agent.persistenceRuntime.debounce = { try await Task.sleep(for: .seconds(60)) }
+            var release: CheckedContinuation<Void, Never>?
+            var failures = 0
+            agent.persistenceRuntime.saver = { payload, workspace, count in
+                if earlierSaveIsHeld, payload.pendingComposerQueueRecovery == nil {
+                    await withCheckedContinuation { release = $0 }
+                } else if !earlierSaveIsHeld, failures == 0, payload.pendingComposerQueueRecovery != nil {
+                    failures += 1
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+                return try await AgentSessionDataService.shared.saveAgentSession(
+                    payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                )
+            }
+            if earlierSaveIsHeld {
+                session.isDirty = true
+                Task { await agent.persistenceRuntime.flushSave(for: session.tabID) }
+                try await AsyncTestWait.waitUntil("an earlier save is being written") { release != nil }
+            }
+            agent.storeDraftText(for: session.tabID, "Do this next")
+            XCTAssertEqual(agent.enqueueComposerMessage(tabID: session.tabID), .queued)
+            if !earlierSaveIsHeld {
+                try await AsyncTestWait.waitUntil("the save fails") { failures == 1 }
+                await agent.persistenceRuntime.waitForInFlightSave(sessionID: sessionID)
+            }
+            await drafts.unsentTextStore.flushAll()
+
+            // The process ends here. Only the two files are left.
+            let interrupted = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
+            XCTAssertNil(interrupted?.pendingComposerQueueRecovery)
+            let relaunched = AgentSessionRuntimeStore().makeScope()
+            relaunched.drafts.unsentTextStore = AgentUnsentTextStore(writeDelay: .seconds(60))
+            let reopened = relaunched.makeSession(tabID: session.tabID)
+            relaunched.installSession(reopened)
+            await relaunched.drafts.openUnsentText(in: unsentID, workflow: { _ in nil }, locate: locate)?.value
+            XCTAssertEqual(reopened.draftText, "Do this next", "held: \(earlierSaveIsHeld)")
+
+            // Had it lived on, the next finished save would have replaced the copy.
+            if let release {
+                release.resume()
+            } else {
+                await agent.persistenceRuntime.flushSave(for: session.tabID)
+            }
+            try await AsyncTestWait.waitUntil("the chat's file has replaced the copy") {
+                drafts.unsentTextStore.claim(session.tabID, in: unsentID, for: nil) { _ in true }.isEmpty
+            }
+            let saved = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
+            XCTAssertEqual(saved?.pendingComposerQueueRecovery?.map(\.text), ["Do this next"])
+        }
+    }
+
     func testAQueuedMessageIsSavedAtOnceAndOnlyInItsChat() async throws {
         let fixture = try await makeCanonicalSession()
         let (agent, session) = (fixture.agent, fixture.session)
@@ -1676,6 +1757,87 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         XCTAssertEqual(saved?.pendingComposerQueueRecovery?.map(\.text), ["Do this next"])
         let unsent = agent.draftRuntime.unsentTextStore.claim(session.tabID, in: workspace.id, for: nil) { _ in true }
         XCTAssertEqual(unsent.map(\.draft.text), [], "It would return twice")
+    }
+
+    /// While its file is read, a message has left the queue and has no row yet.
+    func testAForceQuitDuringOrAfterSendingAQueuedMessageKeepsItOnce() async throws {
+        for isRefused in [true, false] {
+            let path = "QueuedNote.swift"
+            let fixture = try await makeCanonicalSession(repoFiles: [path: "let queuedMarker = 1"])
+            let (agent, session) = (fixture.agent, fixture.session)
+            let workspace = try XCTUnwrap(agent.workspaceManager?.activeWorkspace)
+            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SendingText-\(UUID())")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let unsentID = UUID()
+            let locate: AgentUnsentTextStore.Locate = {
+                WorkspaceSessionLocation(
+                    AgentSessionWorkspaceDescriptor(id: unsentID, name: "Sending", customStoragePath: folder), root: folder
+                )
+            }
+            let drafts = agent.draftRuntime
+            drafts.unsentTextStore = AgentUnsentTextStore()
+            await drafts.openUnsentText(in: unsentID, workflow: { _ in nil }, locate: locate)?.value
+            agent.persistenceRuntime.debounce = { try await Task.sleep(for: .seconds(60)) }
+            session.selectedAgent = .claudeCode
+            session.installRunID(UUID())
+            let ownership = session.beginRunAttempt(source: "queued-send")
+            session.runState = .waitingForApproval
+            defer {
+                session.runState = .idle
+                _ = session.endRunAttempt(ifCurrent: ownership, source: "queued-send")
+            }
+
+            /// Saves the chat, then reads both files as a restarted app would.
+            func restart() async throws -> (unsent: [AgentQueuedDraft], rows: Int) {
+                session.isDirty = true
+                await agent.persistenceRuntime.flushSave(for: session.tabID)
+                await drafts.unsentTextStore.flushAll()
+                let saved = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
+                let chat = try XCTUnwrap(saved)
+                let store = AgentUnsentTextStore()
+                store.open(unsentID, locate: locate)
+                await store.synchronize(unsentID)
+                let entries = store.claim(session.tabID, in: unsentID, for: nil) { _ in true }.map(\.draft)
+                return (
+                    (chat.pendingComposerQueueRecovery ?? []) + entries,
+                    (chat.transcript?.turns ?? []).filter { $0.request?.text == "read this" }.count
+                )
+            }
+
+            agent.addPendingTaggedFile(tabID: session.tabID, relativePath: path)
+            let tags = session.pendingTaggedFileAttachments
+            XCTAssertEqual(
+                agent.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "read this", delivery: .steerWhenReady), .queued
+            )
+            let id = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn?.id)
+            try await AsyncTestWait.waitUntil("the queued message is saved", timeout: 5) { !session.isDirty }
+            await agent.persistenceRuntime.waitForInFlightSave(sessionID: sessionID)
+
+            var whileWaiting: Result<(unsent: [AgentQueuedDraft], rows: Int), Error>?
+            agent.test_afterExplicitTaggedFilePreparation = { session in
+                do { whileWaiting = try await .success(restart()) } catch { whileWaiting = .failure(error) }
+                if isRefused { session.runState = .waitingForApproval }
+            }
+            defer { agent.test_afterExplicitTaggedFilePreparation = nil }
+            // Holds the steering drain, so an accepted message stays with its row.
+            session.isMCPInstructionDispatchInProgress = true
+            session.runState = .running
+            XCTAssertEqual(agent.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: id), .submitted)
+            try await AsyncTestWait.waitUntil("the send is settled", timeout: 5) {
+                session.composerState.dispatching.isEmpty && session.activeComposerSubmitAttempt == nil
+            }
+
+            let waiting = try XCTUnwrap(whileWaiting).get()
+            XCTAssertEqual(waiting.unsent.map(\.text), ["read this"], "refused: \(isRefused)")
+            XCTAssertEqual(waiting.unsent.flatMap(\.tags), tags)
+            XCTAssertEqual(waiting.rows, 0)
+            let settled = try await restart()
+            XCTAssertEqual(settled.unsent.map(\.text), isRefused ? ["read this"] : [], "refused: \(isRefused)")
+            XCTAssertEqual(settled.unsent.flatMap(\.tags), isRefused ? tags : [])
+            XCTAssertEqual(settled.rows, isRefused ? 0 : 1)
+        }
     }
 
     func testRefusedQueuedMessageReturnsItsTextAndFilesOnce() async throws {

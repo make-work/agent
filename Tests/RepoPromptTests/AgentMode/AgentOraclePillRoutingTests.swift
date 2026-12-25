@@ -817,7 +817,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                     chatPreset: preset, mode: mode,
                     promptContext: PromptContextResolved(
                         includeFiles: false, includeUserPrompt: true, includeMetaPrompts: false,
-                        includeFileTree: false, fileTreeMode: .auto, codeMapUsage: .auto,
+                        includeFileTree: false, fileTreeMode: .auto,
                         gitInclusion: GitInclusion.none, storedPromptIds: []
                     ),
                     systemPrompt: "Identity capture test", metaInstructions: []
@@ -3087,6 +3087,27 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: source), bytes)
             XCTAssertTrue(session.pendingInstructions.isEmpty)
             XCTAssertTrue(session.items.isEmpty)
+        }
+    }
+
+    /// The message is back in the composer, so a row left behind would show it twice once it is sent again.
+    func testStopTakesTheRowOfAMessageItReturns() {
+        for agent in [AgentProviderKind.openCode, .claudeCode] {
+            let viewModel = makeViewModel()
+            let tabID = UUID()
+            let session = viewModel.session(for: tabID)
+            session.selectedAgent = agent
+            _ = session.beginRunAttempt(source: "test.stop.deferred")
+            session.runState = .running
+            // Holds the steering drain, so Claude does not get the message before Stop.
+            session.isMCPInstructionDispatchInProgress = true
+            session.appendItem(.user("Already sent", sequenceIndex: session.nextSequenceIndex))
+            XCTAssertEqual(viewModel.submitUserTurn(text: "Do this next", tabID: tabID), .submitted)
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Already sent", "Do this next"], "\(agent)")
+
+            viewModel.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
+            XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), "Do this next", "\(agent)")
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Already sent"], "\(agent)")
         }
     }
 

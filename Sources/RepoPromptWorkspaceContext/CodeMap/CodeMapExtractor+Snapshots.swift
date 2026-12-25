@@ -63,8 +63,7 @@ enum WorkspaceFileTreePresentationRenderer {
                     tokenBudget: remaining,
                     selectedFileIDs: snapshot.selectedFileIDs,
                     selectedFolderIDs: selectedFolderIDs(),
-                    siblingCap: siblingCap,
-                    showCodeMapMarkers: snapshot.showCodeMapMarkers
+                    siblingCap: siblingCap
                 )
 
                 if !text.isEmpty {
@@ -105,8 +104,7 @@ enum WorkspaceFileTreePresentationRenderer {
             return finalizeSnapshotTree(
                 tree: built.tree,
                 includeLegend: snapshot.includeLegend,
-                usedSelectedMarker: built.usedSelectedMarker,
-                usedCodeMapMarker: snapshot.showCodeMapMarkers && built.tree.contains(snapshotCodeMapMark)
+                usedSelectedMarker: built.usedSelectedMarker
             )
         }
 
@@ -144,17 +142,15 @@ enum WorkspaceFileTreePresentationRenderer {
             guard !built.truncated else { continue }
 
             var text = built.tree
-            let usedCodeMapMarker = snapshot.showCodeMapMarkers && text.contains(snapshotCodeMapMark)
             if TokenCalculationService.estimateTokens(for: text) <= snapshotAutoTokenBudget {
                 text = finalizeSnapshotTree(
                     tree: text,
                     includeLegend: snapshot.includeLegend,
-                    usedSelectedMarker: built.usedSelectedMarker,
-                    usedCodeMapMarker: usedCodeMapMarker
+                    usedSelectedMarker: built.usedSelectedMarker
                 )
                 if snapshot.includeLegend, !noteParts.isEmpty {
                     let noteLine = "Config: " + noteParts.joined(separator: "; ") + "."
-                    let spacer = (built.usedSelectedMarker || usedCodeMapMarker) ? "\n" : "\n\n"
+                    let spacer = built.usedSelectedMarker ? "\n" : "\n\n"
                     text += spacer + noteLine
                 }
                 return text
@@ -173,9 +169,7 @@ private let snapshotBadDirs: Set<String> = ["build", "deriveddata", "node_module
 private let snapshotAutoTokenBudget = 6000
 private let snapshotMaxChildrenPerFolderAutoCap = 100
 private let snapshotSelectedMark = " *"
-private let snapshotCodeMapMark = " +"
 private let snapshotSelectedLegend = "(* denotes selected files)"
-private let snapshotCodeMapLegend = "(+ denotes code-map available)"
 
 private struct SnapshotStringBuilder {
     private(set) var estimatedTokens: Int = 0
@@ -201,16 +195,10 @@ private struct SnapshotStringBuilder {
 private func finalizeSnapshotTree(
     tree: String,
     includeLegend: Bool,
-    usedSelectedMarker: Bool,
-    usedCodeMapMarker: Bool
+    usedSelectedMarker: Bool
 ) -> String {
-    guard includeLegend else { return tree }
-    guard usedSelectedMarker || usedCodeMapMarker else { return tree }
-
-    var legends: [String] = []
-    if usedSelectedMarker { legends.append(snapshotSelectedLegend) }
-    if usedCodeMapMarker { legends.append(snapshotCodeMapLegend) }
-    return tree + "\n\n" + legends.joined(separator: "\n")
+    guard includeLegend, usedSelectedMarker else { return tree }
+    return tree + "\n\n" + snapshotSelectedLegend
 }
 
 private func snapshotNodeSort(_ lhs: FileTreeNodeSnapshot, _ rhs: FileTreeNodeSnapshot) -> Bool {
@@ -397,11 +385,9 @@ private func generateFileTreeSnapshotWithDepth(
     tokenBudget: Int?,
     selectedFileIDs: Set<UUID>,
     selectedFolderIDs: Set<UUID>,
-    siblingCap: Int?,
-    showCodeMapMarkers: Bool
+    siblingCap: Int?
 ) -> (String, Bool, Bool) {
     var usedSelectedMarker = false
-    let codeMapIDs = showCodeMapMarkers ? collectCodeMapIDs(from: [rootFolder]) : []
     let normalizedMode = mode.lowercased()
 
     func emitSelectedOnly(
@@ -418,8 +404,7 @@ private func generateFileTreeSnapshotWithDepth(
         case let .file(file):
             let marked = selectedFileIDs.contains(file.id)
             if marked { usedSelectedMarker = true }
-            let hasCodeMap = showCodeMapMarkers && codeMapIDs.contains(file.id)
-            builder.appendLine("\(basePrefix)\(isLast ? "└── " : "├── ")\(file.name)\(marked ? snapshotSelectedMark : "")\(hasCodeMap ? snapshotCodeMapMark : "")")
+            builder.appendLine("\(basePrefix)\(isLast ? "└── " : "├── ")\(file.name)\(marked ? snapshotSelectedMark : "")")
             return false
         case let .folder(folder):
             guard visited.insert(folder.id).inserted else { return false }
@@ -534,8 +519,7 @@ private func generateFileTreeSnapshotWithDepth(
                 if let tokenBudget, builder.estimatedTokens >= tokenBudget { return true }
                 let marked = selectedFileIDs.contains(file.id)
                 if marked { usedSelectedMarker = true }
-                let hasCodeMap = showCodeMapMarkers && codeMapIDs.contains(file.id)
-                builder.appendLine("\(childPrefixBase)\(childIsLast ? "└── " : "├── ")\(file.name)\(marked ? snapshotSelectedMark : "")\(hasCodeMap ? snapshotCodeMapMark : "")")
+                builder.appendLine("\(childPrefixBase)\(childIsLast ? "└── " : "├── ")\(file.name)\(marked ? snapshotSelectedMark : "")")
             }
         }
         return false
@@ -554,31 +538,6 @@ private func generateFileTreeSnapshotWithDepth(
     )
 
     return (builder.result, usedSelectedMarker, truncated)
-}
-
-private func collectCodeMapIDs(from roots: [FileTreeFolderSnapshot]) -> Set<UUID> {
-    var ids = Set<UUID>()
-    var visited = Set<UUID>()
-    var stack = roots
-
-    while let folder = stack.popLast() {
-        if Task.isCancelled { break }
-        guard visited.insert(folder.id).inserted else { continue }
-
-        for child in folder.children {
-            if Task.isCancelled { break }
-            switch child {
-            case let .file(file):
-                if file.hasCodeMap {
-                    ids.insert(file.id)
-                }
-            case let .folder(subfolder):
-                stack.append(subfolder)
-            }
-        }
-    }
-
-    return ids
 }
 
 private func contextualRootLabel(

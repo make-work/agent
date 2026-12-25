@@ -58,7 +58,7 @@ final class HiddenSessionAppliedIndexHotPathTests: XCTestCase {
     func testIrrelevantEventsDoNotEnumerateRootRecords() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let ordinary = try await store.loadRoot(path: directory.path)
         let hiddenDirectory = directory.appendingPathComponent("hidden")
         try FileManager.default.createDirectory(at: hiddenDirectory, withIntermediateDirectories: true)
@@ -211,7 +211,7 @@ final class RemovedFolderIndexRebuildTests: XCTestCase {
             root.setChildren([.folder(last), .folder(first), .folder(first)])
             XCTAssertEqual(root.children.map(\.id), [first.id, first.id, last.id])
 
-            let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+            let store = WorkspaceFileContextStore()
             let viewModel = WorkspaceFilesViewModel(workspaceFileContextStore: store)
             for _ in 0 ..< 2 {
                 viewModel.registerRootFolderForTesting(root)

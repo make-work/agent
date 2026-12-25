@@ -1007,6 +1007,8 @@ extension AgentModeViewModel {
             .changed
         case .alreadyStopped:
             .alreadyInRequestedState
+        case .stoppedNotSaved:
+            .failed(message: AgentSessionOversightPersistenceCopy.stopWriteFailed)
         case let .failed(message):
             .failed(message: message)
         }

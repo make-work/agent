@@ -1152,6 +1152,8 @@ final class AgentModeRunService {
         // that never crossed that boundary and whose original writer still owns cleanup.
         let unsent = instructions.filter { $0.id != attemptedID && $0.runtimeInputAdmission?.ownsCleanup() != false }
         if !unsent.isEmpty, session.holdWaitingMessages() { hooks.presentation.requestUIRefresh(session, true) }
+        let returned = unsent.filter { !$0.draftText.isEmpty || !$0.attachments.isEmpty || !$0.taggedFileAttachments.isEmpty }
+        session.withdrawUnsentRows(Set(returned.compactMap(\.optimisticUserItemID)))
         restoreQueuedFiles(session: session, attachments: unsent.flatMap(\.attachments), tags: unsent.flatMap(\.taggedFileAttachments))
         let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, unsent.map { (draft: $0.draftText, peer: $0.peerOrigin) })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1273,7 +1275,7 @@ final class AgentModeRunService {
         restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
         session.pendingClaudeSteeringInstructions.removeAll()
         let allUnwrittenACP = unwrittenInFlightACP + session.pendingACPSteeringInstructions
-        restoreLocalACPSteeringDrafts(allUnwrittenACP, tabID: tabID, session: session)
+        restoreLocalACPSteeringDrafts(allUnwrittenACP, tabID: tabID, session: session, removeUnsentRows: true)
         withdrawManagedACPSteering(allUnwrittenACP, session: session)
         session.pendingACPSteeringInstructions.removeAll()
 
@@ -1292,6 +1294,7 @@ final class AgentModeRunService {
             }
             let current = allScheduled.filter { $0.stopFence.binding == session.persistentSessionBindingIdentity }
             let local = current.flatMap(\.instruction.localACPSegments)
+            session.withdrawUnsentRows(Set(local.compactMap(\.optimisticUserItemID) + current.compactMap(\.instruction.rowID)))
             if AgentSessionDraftRuntime.restoreAttachments(
                 session: session, attachments: local.flatMap(\.attachments), taggedFiles: local.flatMap(\.taggedFileAttachments)
             ) {

@@ -5,6 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptMCPServer
 import RepoPromptSettingsCore
+import RepoPromptShared
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -1386,14 +1387,14 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             temporaryDirectory: root.appendingPathComponent("tmp", isDirectory: true),
             externalReloadInterval: nil
         ))
-        let previousStorage = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
-        UserDefaults.standard.set(workspaceRoot.path, forKey: "GlobalCustomStorageURL")
+        let previousStorage = UserDefaults.standard.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
+        UserDefaults.standard.set(workspaceRoot.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
         addTeardownBlock { @MainActor in
             _ = await runtime.shutdown()
             if let previousStorage {
-                UserDefaults.standard.set(previousStorage, forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.set(previousStorage, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
             try FileManager.default.removeItem(at: root)
         }

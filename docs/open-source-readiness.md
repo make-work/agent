@@ -49,13 +49,10 @@ The root [`Package.swift`](../Package.swift) uses exact versions or fixed revisi
 | Dependency | Current manifest form | Current `Package.resolved` state | Readiness note |
 | --- | --- | --- | --- |
 | `https://github.com/repoprompt/swift-sdk.git` | `revision` | `1b8ca21c560e7678023e524d9a666220e7d7194c` | Pinned. |
-| `https://github.com/repoprompt/swift-tree-sitter.git` | `revision` | `a778ef4fb7f0d3ad00185f42ce83c688373c4361` | Customized wrapper fork pinned to one remote authority. |
 | `https://github.com/jamesrochabrun/SwiftAnthropic` | `revision` | `b7d030cd7453f314c780f5492385f73d704cbd5d` | Pinned. |
 | `https://github.com/repoprompt/SwiftOpenAI` | `revision` | `1211782eb337e7968124448a20d9260df1952012` | Pinned. |
 
-Released, buildable Tree-sitter grammar packages use source-preserving exact semantic-version requirements, while committed `Package.resolved` revisions continue to define the precise resolved snapshots and CodeMap cache identity. The customized `SwiftTreeSitter` wrapper is pinned directly to the RepoPrompt fork revision `a778ef4fb7f0d3ad00185f42ce83c688373c4361`. The curated [`ThirdPartyLicenses/tree-sitter/`](../ThirdPartyLicenses/tree-sitter/) bundle maps that wrapper revision, the grammar requirements and revisions, its resolved Tree-sitter 0.25.10 runtime, and the runtime's ICU subset notice. `Package.resolved` should stay committed so local and CI resolutions match unless maintainers intentionally update dependency versions.
-
-The upgraded JavaScript and Python manifests list their external scanners, but their manifest-time `FileManager` source probes evaluate false in the root package graph. A clean coordinated link without the shim fails on the two external-scanner ABI symbol families. CE therefore retains the narrow internal [`Sources/TreeSitterScannerSupport`](../Sources/TreeSitterScannerSupport/) compatibility target with byte-for-byte copies from the newly pinned snapshots. [`ThirdPartyLicenses/tree-sitter/scanner-support.sha256`](../ThirdPartyLicenses/tree-sitter/scanner-support.sha256) records those exact files. Remove the target, guardrails, checksums, and documentation exception together only after a future clean link proves the upstream products compile their scanners.
+`Package.resolved` should stay committed so local and CI resolutions match unless maintainers intentionally update dependency versions.
 
 The in-repo provider package at [`Packages/RepoPromptAgentProviders`](../Packages/RepoPromptAgentProviders) is intentional: it is a path dependency used by the root app while provider code is staged for a future external package split.
 
@@ -70,8 +67,7 @@ Contributor-visible license expectations before public distribution:
 | PCRE2 | `Sources/CSwiftPCRE2/src` | License header is copied to `ThirdPartyLicenses/pcre2/LICENSE.txt`. | Included in packaged legal files. |
 | SLJIT | `Sources/CSwiftPCRE2/deps/sljit` | License is copied to `ThirdPartyLicenses/sljit/LICENSE`. | Included in packaged legal files. |
 | wildmatch / OpenBSD-derived fnmatch material | `Sources/RepoPromptC/src/wildmatch/wildmatch.c`, `Sources/RepoPromptC/include/wildmatch.h` | Both checked-in files contain BSD-style notice blocks; `wildmatch.h` includes its existing advertising acknowledgement condition. | Source headers remain preserved. Their full checked-in notice text is reproduced in root `THIRD_PARTY_NOTICES.md` and bundled under `Contents/Resources/Legal` during app packaging. |
-| Tree-sitter grammar packages, `SwiftTreeSitter`, resolved runtime, and runtime ICU subset | `Package.swift`, `Package.resolved`, [`ThirdPartyLicenses/tree-sitter/`](../ThirdPartyLicenses/tree-sitter/) | The curated Tree-sitter README maps the fixed wrapper revision and exact grammar/runtime pins to full copied license files, including the runtime's ICU subset notice. | Included under `Contents/Resources/Legal/ThirdPartyLicenses/tree-sitter/` during app packaging. |
-| Resolved SwiftPM dependency graph | `Package.resolved`, [`ThirdPartyLicenses/swiftpm/`](../ThirdPartyLicenses/swiftpm/) | The machine-checkable inventory maps every remote resolved package to copied upstream license and notice files or to the separately curated Tree-sitter bundle. Checksums protect every copied file. | Included under `Contents/Resources/Legal/ThirdPartyLicenses/swiftpm/` during app packaging. |
+| Resolved SwiftPM dependency graph | `Package.resolved`, [`ThirdPartyLicenses/swiftpm/`](../ThirdPartyLicenses/swiftpm/) | The machine-checkable inventory maps every remote resolved package to copied upstream license and notice files. Checksums protect every copied file. | Included under `Contents/Resources/Legal/ThirdPartyLicenses/swiftpm/` during app packaging. |
 
 The root [`LICENSE`](../LICENSE) provides the Apache License, Version 2.0 for
 original RepoPrompt CE code. The root
@@ -79,8 +75,7 @@ original RepoPrompt CE code. The root
 attribution material and points to copied legal files. The
 [`Scripts/swiftpm_notice_guardrails.sh`](../Scripts/swiftpm_notice_guardrails.sh)
 guardrail keeps the resolved SwiftPM inventory aligned with `Package.resolved`
-and verifies the copied notice checksums, including the complete curated
-Tree-sitter bundle.
+and verifies the copied notice checksums.
 
 ## Public release readiness status
 

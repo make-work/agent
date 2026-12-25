@@ -13,6 +13,8 @@ package struct AgentSessionSaveCommitToken: Equatable {
     package let sourceItemsRevision: Int
     package let persistenceMutationGeneration: UInt64
     package let saveRequestGeneration: UInt64
+    /// Periodic and quit saves write their snapshot even if newer content arrives before the write.
+    package let allowsNewerContent: Bool
 
     package init(
         tabID: UUID,
@@ -23,7 +25,8 @@ package struct AgentSessionSaveCommitToken: Equatable {
         bindingTransitionGeneration: UInt64,
         sourceItemsRevision: Int,
         persistenceMutationGeneration: UInt64,
-        saveRequestGeneration: UInt64
+        saveRequestGeneration: UInt64,
+        allowsNewerContent: Bool = false
     ) {
         self.tabID = tabID
         self.sessionIdentity = sessionIdentity
@@ -34,18 +37,22 @@ package struct AgentSessionSaveCommitToken: Equatable {
         self.sourceItemsRevision = sourceItemsRevision
         self.persistenceMutationGeneration = persistenceMutationGeneration
         self.saveRequestGeneration = saveRequestGeneration
+        self.allowsNewerContent = allowsNewerContent
     }
 
+    /// Only a match after the write may mark the chat as saved, so only `beforeWrite` can skip the content.
     @MainActor
-    package func matches(_ session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil) -> Bool {
+    package func matches(
+        _ session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil, beforeWrite: Bool = false
+    ) -> Bool {
         ObjectIdentifier(session) == sessionIdentity
             && session.tabID == tabID
             && session.persistentSessionBindingIdentity == binding
             && session.bindingTransitionGeneration == bindingTransitionGeneration
             && !session.bindingTransitionInProgress
-            && session.sourceItemsRevision == sourceItemsRevision
-            && session.persistenceMutationGeneration == persistenceMutationGeneration
-            && session.saveRequestGeneration == saveRequestGeneration
+            && (beforeWrite && allowsNewerContent || session.sourceItemsRevision == sourceItemsRevision
+                && session.persistenceMutationGeneration == persistenceMutationGeneration
+                && session.saveRequestGeneration == saveRequestGeneration)
             // A transient refusal of new operations does not revoke an admitted writer's IO.
             // Binding/revision/claim/storage fences still qualify this exact originating save.
             && (session.qualifiedRestorationReadiness.permitsBoundOperationAndSave || creationHandle.map { session.creationHandleIsCurrent($0) } == true)
@@ -97,10 +104,10 @@ package enum AgentSessionPayloadWriter {
               ).standardizedFileURL.path,
               token.binding == writer.binding,
               writer.isCurrent,
-              token.matches(writer.session, creationHandle: creationHandle)
+              token.matches(writer.session, creationHandle: creationHandle, beforeWrite: true)
         else { return .rejectedBeforeWrite }
         guard await storageIsCurrent(), writer.isCurrent,
-              token.matches(writer.session, creationHandle: creationHandle)
+              token.matches(writer.session, creationHandle: creationHandle, beforeWrite: true)
         else { return .rejectedBeforeWrite }
 
         observingPhase?(.writeMayHaveCommitted)

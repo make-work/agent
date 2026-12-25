@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -782,9 +781,7 @@ extension WorkspaceFileContextStore {
                 deltas: preparedDeltas,
                 expectedLifetimeID: state.lifetimeID,
                 watcherAcceptedWatermark: nil,
-                servicePublicationSequence: servicePublicationSequence,
-                publicationCorrelation: nil,
-                diagnosticRootToken: state.service.diagnosticRootToken
+                servicePublicationSequence: servicePublicationSequence
             )
         }
 
@@ -869,11 +866,6 @@ extension WorkspaceFileContextStore {
             )
         }
 
-        func catalogProjectionForTesting(rootID: UUID) -> (files: [WorkspaceFileRecord], folders: [WorkspaceFolderRecord], languages: [LanguageType], indexByID: [UUID: Int])? {
-            guard let shard = publishedRootCatalogShardsByRootID[rootID] else { return nil }
-            return (shard.projectionFiles.map(\.file), shard.folders, shard.projectionFiles.map(\.language), shard.projectionFileIndexByID)
-        }
-
         func installProjectedPathSearchIndexForTesting(
             rootID: UUID,
             snapshot: WorkspaceRootReusableSnapshot,
@@ -903,7 +895,7 @@ extension WorkspaceFileContextStore {
             else { return false }
             let replacement = RootCatalogShard(
                 key: source.key, root: source.root, files: source.files,
-                precomputedProjectionFiles: source.projectionFiles, folders: source.folders,
+                folders: source.folders,
                 entries: source.entries, pathSearchIndex: index,
                 appliedIndexGeneration: source.appliedIndexGeneration
             )
@@ -924,9 +916,6 @@ extension WorkspaceFileContextStore {
             let files: [WorkspaceFileRecord]
             let folders: [WorkspaceFolderRecord]
             let entries: [WorkspaceSearchCatalogEntry]
-            let projectionFiles: [WorkspaceFileRecord]
-            let projectionLanguages: [String]
-            let projectionFileIndexByID: [UUID: Int]
             let pathSearchIndex: WorkspaceSearchRootPathIndex?
             let appliedIndexGeneration: UInt64
         }
@@ -939,9 +928,6 @@ extension WorkspaceFileContextStore {
                 files: shard.files,
                 folders: shard.folders,
                 entries: shard.entries,
-                projectionFiles: shard.projectionFiles.map(\.file),
-                projectionLanguages: shard.projectionFiles.map(\.language.rawValue),
-                projectionFileIndexByID: shard.projectionFileIndexByID,
                 pathSearchIndex: shard.pathSearchIndex,
                 appliedIndexGeneration: shard.appliedIndexGeneration
             )
@@ -1155,8 +1141,6 @@ extension WorkspaceFileContextStore {
                 expectedLifetimeID: expectedLifetimeID,
                 watcherAcceptedWatermark: watcherAcceptedWatermark,
                 servicePublicationSequence: servicePublicationSequence,
-                publicationCorrelation: publicationCorrelation,
-                diagnosticRootToken: diagnosticRootToken,
                 requiresFullResync: requiresFullResync
             )
         #else
@@ -1164,9 +1148,6 @@ extension WorkspaceFileContextStore {
                 rootID: root.id,
                 deltas: preparedDeltas,
                 expectedLifetimeID: expectedLifetimeID,
-                servicePublicationSequence: servicePublicationSequence,
-                publicationCorrelation: publicationCorrelation,
-                diagnosticRootToken: diagnosticRootToken,
                 requiresFullResync: requiresFullResync
             )
         #endif

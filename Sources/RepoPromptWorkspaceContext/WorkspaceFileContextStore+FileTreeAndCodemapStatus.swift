@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -19,26 +18,6 @@ extension WorkspaceFileContextStore {
         selection: StoredSelection,
         request: WorkspaceFileTreePresentationRequest,
         lookupContext: WorkspaceLookupContext,
-        codemapPresentation: WorkspaceCodemapOperationPresentation,
-        profile: PathLocateProfile = .uiAssisted
-    ) async -> WorkspaceFileTreePresentation {
-        await makeFileTreePresentation(
-            selection: selection,
-            request: request,
-            lookupContext: lookupContext,
-            renderableCodemapFileIDs: Set(codemapPresentation.renderedEntriesByFileID.keys),
-            codemapCoverage: codemapPresentation.coverage,
-            codemapIssues: codemapPresentation.issues,
-            profile: profile
-        )
-    }
-
-    /// Renders file-tree codemap markers from the actor's current ready snapshot only.
-    /// This path intentionally performs no artifact demand, readiness wait, or presentation freeze.
-    package func makeCurrentSnapshotFileTreePresentation(
-        selection: StoredSelection,
-        request: WorkspaceFileTreePresentationRequest,
-        lookupContext: WorkspaceLookupContext,
         profile: PathLocateProfile = .uiAssisted
     ) async -> WorkspaceFileTreePresentation {
         #if DEBUG
@@ -52,21 +31,12 @@ extension WorkspaceFileContextStore {
                 )
             }
         #endif
-        let unmarkedSnapshot = await makeFileTreeSelectionSnapshot(
+        let snapshot = await makeFileTreeSelectionSnapshot(
             selection: request.mode == .none ? StoredSelection() : selection,
             request: request,
-            renderableCodemapFileIDs: [],
             profile: profile
         )
         let rootDisplayNames = await lookupContext.logicalRootDisplayNamesByRootID(store: self)
-        let renderableCodemapFileIDs = request.showCodeMapMarkers && !Task.isCancelled
-            ? currentRenderableCodemapFileIDs(rootScope: request.rootScope)
-            : Set<UUID>()
-        let snapshot = fileTreeSnapshot(
-            unmarkedSnapshot,
-            renderableCodemapFileIDs: renderableCodemapFileIDs,
-            showCodeMapMarkers: request.showCodeMapMarkers
-        )
         let logicalSnapshot = snapshot.logicalized(
             roots: rootRefs(scope: request.rootScope),
             rootDisplayNamesByRootID: rootDisplayNames
@@ -74,140 +44,13 @@ extension WorkspaceFileContextStore {
         return WorkspaceFileTreePresentation(
             content: WorkspaceFileTreePresentationRenderer.render(logicalSnapshot),
             rootCount: logicalSnapshot.candidateRootCount,
-            usesLegend: logicalSnapshot.includeLegend,
-            codemapCoverage: .complete,
-            codemapIssues: []
-        )
-    }
-
-    func makeFileTreePresentation(
-        selection: StoredSelection,
-        request: WorkspaceFileTreePresentationRequest,
-        lookupContext: WorkspaceLookupContext,
-        renderableCodemapFileIDs: Set<UUID>,
-        codemapCoverage: WorkspaceCodemapOperationPresentationCoverage,
-        codemapIssues: [WorkspaceCodemapOperationIssue],
-        profile: PathLocateProfile
-    ) async -> WorkspaceFileTreePresentation {
-        let snapshot = await makeFileTreeSelectionSnapshot(
-            selection: request.mode == .none ? StoredSelection() : selection,
-            request: request,
-            renderableCodemapFileIDs: renderableCodemapFileIDs,
-            profile: profile
-        )
-        let roots = rootRefs(scope: request.rootScope)
-        let rootDisplayNames = await lookupContext.logicalRootDisplayNamesByRootID(store: self)
-        let logicalSnapshot = snapshot.logicalized(
-            roots: roots,
-            rootDisplayNamesByRootID: rootDisplayNames
-        )
-        return WorkspaceFileTreePresentation(
-            content: WorkspaceFileTreePresentationRenderer.render(logicalSnapshot),
-            rootCount: logicalSnapshot.candidateRootCount,
-            usesLegend: logicalSnapshot.includeLegend,
-            codemapCoverage: codemapCoverage,
-            codemapIssues: codemapIssues
-        )
-    }
-
-    func currentRenderableCodemapFileIDs(
-        rootScope: WorkspaceLookupRootScope
-    ) -> Set<UUID> {
-        var fileIDs = Set<UUID>()
-        for root in rootRefs(scope: rootScope) {
-            guard let state = rootStatesByID[root.id] else { continue }
-            let rootEpoch = WorkspaceCodemapRootEpoch(
-                rootID: root.id,
-                rootLifetimeID: state.lifetimeID
-            )
-            guard let session = codemapSessionsByRootEpoch[rootEpoch],
-                  codemapAuthorityIsCurrent(session.authority)
-            else { continue }
-            fileIDs.formUnion(session.markerReadinessByFileID.keys)
-        }
-        return fileIDs
-    }
-
-    func fileTreeSnapshot(
-        _ snapshot: FileTreeSelectionSnapshot,
-        renderableCodemapFileIDs: Set<UUID>,
-        showCodeMapMarkers: Bool
-    ) -> FileTreeSelectionSnapshot {
-        let roots: [FileTreeFolderSnapshot] = if Task.isCancelled {
-            []
-        } else {
-            snapshot.roots.compactMap {
-                fileTreeFolderSnapshot($0, renderableCodemapFileIDs: renderableCodemapFileIDs)
-            }
-        }
-        // A later root can be interrupted after earlier roots were mapped.
-        let isCancelled = Task.isCancelled
-        return FileTreeSelectionSnapshot(
-            roots: isCancelled ? [] : roots,
-            selectedFileIDs: isCancelled ? [] : snapshot.selectedFileIDs,
-            mode: snapshot.mode,
-            showFullPaths: snapshot.showFullPaths,
-            onlyIncludeRootsWithSelectedFiles: snapshot.onlyIncludeRootsWithSelectedFiles,
-            includeLegend: snapshot.includeLegend,
-            showCodeMapMarkers: showCodeMapMarkers,
-            maxDepth: snapshot.maxDepth,
-            candidateRootCount: isCancelled ? 0 : snapshot.candidateRootCount
-        )
-    }
-
-    func fileTreeFolderSnapshot(
-        _ folder: FileTreeFolderSnapshot,
-        renderableCodemapFileIDs: Set<UUID>
-    ) -> FileTreeFolderSnapshot? {
-        guard !Task.isCancelled else { return nil }
-        var mappedChildren: [FileTreeNodeSnapshot] = []
-        mappedChildren.reserveCapacity(folder.children.count)
-        for child in folder.children {
-            guard !Task.isCancelled else { return nil }
-            switch child {
-            case let .folder(childFolder):
-                guard let mappedFolder = fileTreeFolderSnapshot(
-                    childFolder,
-                    renderableCodemapFileIDs: renderableCodemapFileIDs
-                ) else { return nil }
-                mappedChildren.append(.folder(mappedFolder))
-            case let .file(file):
-                mappedChildren.append(.file(FileTreeFileSnapshot(
-                    id: file.id,
-                    name: file.name,
-                    fileExtension: file.fileExtension,
-                    hasCodeMap: renderableCodemapFileIDs.contains(file.id)
-                )))
-            }
-        }
-        return FileTreeFolderSnapshot(
-            id: folder.id,
-            name: folder.name,
-            fullPath: folder.fullPath,
-            standardizedFullPath: folder.standardizedFullPath,
-            standardizedRootPath: folder.standardizedRootPath,
-            children: mappedChildren
+            usesLegend: logicalSnapshot.includeLegend
         )
     }
 
     package func makeFileTreeSelectionSnapshot(
         selection: StoredSelection,
         request: WorkspaceFileTreeSnapshotRequest,
-        profile: PathLocateProfile = .uiAssisted
-    ) async -> FileTreeSelectionSnapshot {
-        let renderableCodemapFileIDs = Set<UUID>()
-        return await makeFileTreeSelectionSnapshot(
-            selection: selection,
-            request: request,
-            renderableCodemapFileIDs: renderableCodemapFileIDs,
-            profile: profile
-        )
-    }
-
-    package func makeFileTreeSelectionSnapshot(
-        selection: StoredSelection,
-        request: WorkspaceFileTreeSnapshotRequest,
-        renderableCodemapFileIDs: Set<UUID>,
         profile: PathLocateProfile = .uiAssisted
     ) async -> FileTreeSelectionSnapshot {
         var selectedStoreFileIDs = Set<UUID>()
@@ -234,7 +77,6 @@ extension WorkspaceFileContextStore {
         return await makeFileTreeSelectionSnapshot(
             request,
             selectedStoreFileIDs: selectedStoreFileIDs,
-            renderableCodemapFileIDs: renderableCodemapFileIDs,
             profile: profile
         )
     }
@@ -335,20 +177,6 @@ extension WorkspaceFileContextStore {
     func makeFileTreeSelectionSnapshot(
         _ request: WorkspaceFileTreeSnapshotRequest,
         selectedStoreFileIDs: Set<UUID>,
-        renderableCodemapFileIDs: Set<UUID>
-    ) -> FileTreeSelectionSnapshot {
-        makeFileTreeSelectionSnapshot(
-            request,
-            selectedStoreFileIDs: selectedStoreFileIDs,
-            renderableCodemapFileIDs: renderableCodemapFileIDs,
-            startFolder: nil
-        )
-    }
-
-    func makeFileTreeSelectionSnapshot(
-        _ request: WorkspaceFileTreeSnapshotRequest,
-        selectedStoreFileIDs: Set<UUID>,
-        renderableCodemapFileIDs: Set<UUID>,
         profile: PathLocateProfile
     ) async -> FileTreeSelectionSnapshot {
         if Task.isCancelled { return cancelledFileTreeSnapshot(for: request) }
@@ -357,7 +185,6 @@ extension WorkspaceFileContextStore {
             return makeFileTreeSelectionSnapshot(
                 request,
                 selectedStoreFileIDs: selectedStoreFileIDs,
-                renderableCodemapFileIDs: renderableCodemapFileIDs,
                 startFolder: nil
             )
         }
@@ -369,7 +196,6 @@ extension WorkspaceFileContextStore {
         return makeFileTreeSelectionSnapshot(
             request,
             selectedStoreFileIDs: selectedStoreFileIDs,
-            renderableCodemapFileIDs: renderableCodemapFileIDs,
             startFolder: startFolder
         )
     }
@@ -394,7 +220,6 @@ extension WorkspaceFileContextStore {
     func makeFileTreeSelectionSnapshot(
         _ request: WorkspaceFileTreeSnapshotRequest,
         selectedStoreFileIDs: Set<UUID>,
-        renderableCodemapFileIDs: Set<UUID>,
         startFolder: WorkspaceFolderRecord?
     ) -> FileTreeSelectionSnapshot {
         if Task.isCancelled { return cancelledFileTreeSnapshot(for: request) }
@@ -435,7 +260,6 @@ extension WorkspaceFileContextStore {
                     rootStandardizedPath: root.standardizedFullPath,
                     state: state,
                     visited: &visited,
-                    renderableCodemapFileIDs: renderableCodemapFileIDs,
                     explicitlyIncludedManagedOnlyFileIDs: explicitlyIncludedManagedOnlyFileIDs,
                     explicitlyIncludedManagedOnlyFolderIDs: explicitlyIncludedManagedOnlyFolderIDs,
                     allowedFolderIDs: allowedFolderIDs,
@@ -471,7 +295,6 @@ extension WorkspaceFileContextStore {
                         rootStandardizedPath: candidate.root.standardizedFullPath,
                         state: candidate.state,
                         visited: &visited,
-                        renderableCodemapFileIDs: renderableCodemapFileIDs,
                         explicitlyIncludedManagedOnlyFileIDs: explicitlyIncludedManagedOnlyFileIDs,
                         explicitlyIncludedManagedOnlyFolderIDs: explicitlyIncludedManagedOnlyFolderIDs,
                         allowedFolderIDs: allowedFolderIDs,
@@ -492,7 +315,6 @@ extension WorkspaceFileContextStore {
             showFullPaths: request.filePathDisplay == .full,
             onlyIncludeRootsWithSelectedFiles: request.onlyIncludeRootsWithSelectedFiles,
             includeLegend: request.includeLegend,
-            showCodeMapMarkers: request.showCodeMapMarkers,
             maxDepth: request.maxDepth,
             candidateRootCount: candidateRootCount
         )
@@ -506,7 +328,6 @@ extension WorkspaceFileContextStore {
             showFullPaths: request.filePathDisplay == .full,
             onlyIncludeRootsWithSelectedFiles: request.onlyIncludeRootsWithSelectedFiles,
             includeLegend: request.includeLegend,
-            showCodeMapMarkers: request.showCodeMapMarkers,
             maxDepth: request.maxDepth,
             candidateRootCount: 0
         )
@@ -536,398 +357,4 @@ extension WorkspaceFileContextStore {
         }
         return ancestorFolderIDs
     }
-
-    package func codemapMarkerReadinessUpdates() -> AsyncStream<WorkspaceCodemapMarkerReadinessEvent> {
-        let id = UUID()
-        return AsyncStream { continuation in
-            codemapMarkerReadinessContinuations[id] = continuation
-            continuation.onTermination = { _ in
-                Task { await self.removeCodemapMarkerReadinessContinuation(id) }
-            }
-        }
-    }
-
-    func removeCodemapMarkerReadinessContinuation(_ id: UUID) {
-        codemapMarkerReadinessContinuations.removeValue(forKey: id)
-    }
-
-    package func codemapRootStatusUpdates() -> AsyncStream<WorkspaceCodemapRootStatusUpdate> {
-        let id = UUID()
-        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            codemapRootStatusContinuations[id] = continuation
-            continuation.yield(currentCodemapRootStatusUpdate())
-            continuation.onTermination = { _ in
-                Task { await self.removeCodemapRootStatusContinuation(id) }
-            }
-        }
-    }
-
-    func codemapRootStatusSnapshot(rootID: UUID) -> WorkspaceCodemapRootStatusSnapshot? {
-        guard let state = rootStatesByID[rootID] else { return nil }
-        return makeCodemapRootStatusSnapshot(
-            rootEpoch: WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
-        )
-    }
-
-    package func setCodemapGenerationSuspended(
-        rootID: UUID,
-        suspended: Bool
-    ) async -> WorkspaceCodemapRootSuspensionUpdateResult {
-        guard let state = rootStatesByID[rootID] else { return .rootUnavailable }
-        let rootEpoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
-
-        restoreCodemapPausePolicyIfNeeded(rootEpoch: rootEpoch)
-        if suspended {
-            let cancelledResume = codemapResumeTransitionIDsByRootEpoch.removeValue(forKey: rootEpoch) != nil
-            let inserted = codemapSuspendedRootEpochs.insert(rootEpoch).inserted
-            codemapRootPausePolicy.setPaused(true, rootPath: state.root.standardizedFullPath)
-            guard inserted || cancelledResume else { return .unchanged }
-            codemapGraphIndexBuildReschedulePendingRootEpochs.remove(rootEpoch)
-            publishCodemapRootStatusesIfChanged()
-            if inserted {
-                let engine = codemapSessionsByRootEpoch[rootEpoch]?.engine
-                _ = detachCodemapSession(rootEpoch: rootEpoch)
-                if let engine {
-                    await engine.cancelGraphIndex(rootEpoch: rootEpoch)
-                }
-            }
-            return .changed
-        }
-
-        guard codemapSuspendedRootEpochs.contains(rootEpoch),
-              codemapResumeTransitionIDsByRootEpoch[rootEpoch] == nil
-        else { return .unchanged }
-        let resumeID = UUID()
-        codemapResumeTransitionIDsByRootEpoch[rootEpoch] = resumeID
-        if let cleanup = codemapCleanupFlightsByRootID[rootID] {
-            await cleanup.task.value
-        }
-        guard rootStatesByID[rootID]?.lifetimeID == rootEpoch.rootLifetimeID else {
-            if codemapResumeTransitionIDsByRootEpoch[rootEpoch] == resumeID {
-                codemapResumeTransitionIDsByRootEpoch.removeValue(forKey: rootEpoch)
-            }
-            return .rootUnavailable
-        }
-        guard codemapResumeTransitionIDsByRootEpoch[rootEpoch] == resumeID,
-              codemapSuspendedRootEpochs.remove(rootEpoch) != nil
-        else { return .unchanged }
-        codemapResumeTransitionIDsByRootEpoch.removeValue(forKey: rootEpoch)
-        codemapRootPausePolicy.setPaused(false, rootPath: state.root.standardizedFullPath)
-        // The suspension detached this root's authority recovery, but not the requirement it ran
-        // for. Restart it before scheduling anything: the schedule below is a no-op while that
-        // requirement is registered, and the recovery reschedules the build itself once its scan
-        // has actually reconciled the replacement inventory.
-        restartCodemapCatalogRecoveryIfPending(rootEpoch: rootEpoch)
-        scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: rootEpoch)
-        publishCodemapRootStatusesIfChanged()
-        return .changed
-    }
-
-    package func prioritizeCodemapGraphIndexNow(
-        rootID: UUID
-    ) async -> WorkspaceCodemapGraphIndexPrioritizeDisposition {
-        guard let state = rootStatesByID[rootID] else { return .unavailable }
-        let rootEpoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
-        guard !codemapGenerationIsSuspended(rootEpoch: rootEpoch) else { return .unavailable }
-        codemapGraphIndexRetryExhaustionByRootEpoch.removeValue(forKey: rootEpoch)
-        codemapGraphIndexBuildRetriesByRootEpoch.removeValue(forKey: rootEpoch)?.task.cancel()
-        recordCodemapGraphIndexBuildStoreEvent(
-            .prioritizeNow,
-            rootEpoch: rootEpoch,
-            phase: codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch]?.phase ?? .notScheduled
-        )
-        if codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch]?.retryExhausted == true {
-            // Retry the catalog scan, not the graph: the retained requirement keeps every
-            // admission route fenced until reconciliation actually succeeds.
-            restartCodemapCatalogRecoveryIfPending(rootEpoch: rootEpoch)
-            return codemapRootAuthorityRecoveryFlightsByRootEpoch[rootEpoch] == nil
-                ? .unavailable : .scheduled
-        }
-        if let engine = codemapSessionsByRootEpoch[rootEpoch]?.engine {
-            // Only the execution stream may clear a terminal state. A worker can publish a
-            // newer terminal result while this actor is suspended in the prioritize call.
-            return await engine.prioritizeGraphIndexNow(rootEpoch: rootEpoch)
-        }
-        if let launch = codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch] {
-            switch launch.phase {
-            case .transientRetry, .retryExhausted, .cancelled, .superseded:
-                codemapGraphIndexBuildLaunchesByRootEpoch.removeValue(forKey: rootEpoch)
-            case .notScheduled, .eligibilityQueued, .setupJoining, .engineScheduling,
-                 .handedOff, .terminalUnavailable:
-                return .promoted
-            }
-        }
-        scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: rootEpoch)
-        publishCodemapRootStatusesIfChanged()
-        return codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch] == nil ? .unavailable : .scheduled
-    }
-
-    func removeCodemapRootStatusContinuation(_ id: UUID) {
-        codemapRootStatusContinuations.removeValue(forKey: id)
-    }
-
-    /// Changing the opt-in revokes prior filesystem capabilities before admitting new work.
-    /// Git-root sessions are not affected by this compatibility setting.
-    package func setNonGitCodeMapsEnabled(_ enabled: Bool, settingsRevision: UInt64? = nil) async {
-        if let settingsRevision {
-            guard settingsRevision > nonGitSettingRevision else { return }
-            nonGitSettingRevision = settingsRevision
-        }
-        guard nonGitCodeMapsEnabled != enabled else { return }
-        nonGitCodeMapsEnabled = enabled
-        var affectedRootIDs: [UUID] = []
-        for (rootID, state) in rootStatesByID {
-            guard case .nonGitRoot = state.service.ignoreRulePolicy,
-                  rootStatesByID[rootID]?.lifetimeID == state.lifetimeID,
-                  nonGitCodeMapsEnabled == enabled
-            else { continue }
-            let rootEpoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
-            _ = detachCodemapSession(rootEpoch: rootEpoch)
-            filesystemCodemapEvidenceByRootEpoch.removeValue(forKey: rootEpoch)
-            affectedRootIDs.append(rootID)
-        }
-        // Policy-only changes must reach the sidebar even when no index job is admitted.
-        publishCodemapRootStatusesIfChanged()
-        await awaitCodemapCleanupFlights(rootIDs: Set(affectedRootIDs))
-        guard nonGitCodeMapsEnabled == enabled else { return }
-        if enabled {
-            for rootID in affectedRootIDs {
-                guard let state = rootStatesByID[rootID] else { continue }
-                scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: WorkspaceCodemapRootEpoch(
-                    rootID: rootID,
-                    rootLifetimeID: state.lifetimeID
-                ))
-            }
-        }
-        publishCodemapRootStatusesIfChanged()
-    }
-
-    /// Global suspension is independent of user-paused roots, so OFF never resumes a manual pause.
-    package func setCodeMapsGloballyDisabled(_ disabled: Bool, settingsRevision: UInt64? = nil) async {
-        if let settingsRevision {
-            guard settingsRevision > codeMapsGlobalSettingRevision else { return }
-            codeMapsGlobalSettingRevision = settingsRevision
-        }
-        // An OFF delivery can overtake ON in this store while the process-wide engine
-        // already cancelled its graph. Even an unchanged enabled flag must resume work.
-        guard codeMapsGloballyDisabled != disabled || !disabled else { return }
-        codeMapsGloballyDisabled = disabled
-        let transitionID = UUID()
-        codeMapsGlobalTransitionID = transitionID
-        let epochs = rootStatesByID.map { rootID, state in
-            WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
-        }
-        // Retire stale handed-off launches on OFF too: the engine's independent ON
-        // observer may have cancelled them without this store ever receiving ON.
-        for rootEpoch in epochs {
-            codemapResumeTransitionIDsByRootEpoch.removeValue(forKey: rootEpoch)
-            codemapGraphIndexBuildReschedulePendingRootEpochs.remove(rootEpoch)
-            _ = detachCodemapSession(rootEpoch: rootEpoch)
-            filesystemCodemapEvidenceByRootEpoch.removeValue(forKey: rootEpoch)
-        }
-        publishCodemapRootStatusesIfChanged()
-        await awaitCodemapCleanupFlights(rootIDs: Set(epochs.map(\.rootID)))
-        guard codeMapsGlobalTransitionID == transitionID, !codeMapsGloballyDisabled else { return }
-        // Re-enable the shared engine from the live setting before admitting setup;
-        // its subscription may deliver OFF after this window's subscription does.
-        if !epochs.isEmpty, let engine = try? codemapRuntimeProvider().bindingEngine() {
-            await engine.refreshGlobalCodeMapsDisabled()
-        }
-        guard codeMapsGlobalTransitionID == transitionID, !codeMapsGloballyDisabled else { return }
-        for rootEpoch in epochs {
-            guard rootStatesByID[rootEpoch.rootID]?.lifetimeID == rootEpoch.rootLifetimeID else { continue }
-            restartCodemapCatalogRecoveryIfPending(rootEpoch: rootEpoch)
-            scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: rootEpoch)
-        }
-        publishCodemapRootStatusesIfChanged()
-    }
-
-    func restoreCodemapPausePolicyIfNeeded(rootEpoch: WorkspaceCodemapRootEpoch) {
-        guard let state = rootStatesByID[rootEpoch.rootID],
-              state.lifetimeID == rootEpoch.rootLifetimeID,
-              codemapPauseRestoredRootEpochs.insert(rootEpoch).inserted
-        else { return }
-        if codemapRootPausePolicy.isPaused(rootPath: state.root.standardizedFullPath) {
-            codemapSuspendedRootEpochs.insert(rootEpoch)
-        }
-    }
-
-    func codemapGenerationIsSuspended(rootEpoch: WorkspaceCodemapRootEpoch) -> Bool {
-        restoreCodemapPausePolicyIfNeeded(rootEpoch: rootEpoch)
-        return codeMapsGloballyDisabled || codemapSuspendedRootEpochs.contains(rootEpoch) ||
-            repositoryExcludeObservations[rootEpoch.rootID]?.isBlocked == true
-    }
-
-    /// True when the deltas being applied on *this* call chain are the ones produced by the root's
-    /// own authority recovery.
-    ///
-    /// Those deltas belong to the recovery that already owns this epoch: its session is revoked and
-    /// every admission entrance is fenced by `codemapRootWorkIsFenced`. Applying them must therefore
-    /// stay inside that barrier instead of opening a second root-authority detach or waiting on a
-    /// cleanup flight — either would make the recovery wait on work that is waiting for it.
-    ///
-    /// Provenance comes from the task local, so ingress that merely runs concurrently keeps its
-    /// normal fencing. Currency requires the same loaded lifetime and rejects an application whose
-    /// epoch has since been taken over by a different recovery flight.
-    func codemapRecoveryOwnsCatalogApplication(rootID: UUID) -> Bool {
-        guard let application = Self.activeCodemapRecoveryApplication,
-              application.rootEpoch.rootID == rootID,
-              rootStatesByID[rootID]?.lifetimeID == application.rootEpoch.rootLifetimeID
-        else { return false }
-        guard let flight = codemapRootAuthorityRecoveryFlightsByRootEpoch[application.rootEpoch]
-        else { return true }
-        return flight.id == application.flightID
-    }
-
-    /// Root-level fence shared by every codemap admission entrance: setup, interactive demand and
-    /// each graph-build launch route.
-    ///
-    /// Cleanup, a root mutation fence, a running authority recovery and an outstanding catalog
-    /// recovery requirement all mean the root's session or catalog is mid-transition. Admitting
-    /// work during any of them would run against a retired inventory, so they are checked in one
-    /// place rather than repeated per entrance. The last one is what survives a non-terminal detach
-    /// that cancels the recovery task, so cancelling recovery can never open this barrier.
-    func codemapRootWorkIsFenced(rootEpoch: WorkspaceCodemapRootEpoch) -> Bool {
-        codemapCleanupFlightsByRootID[rootEpoch.rootID] != nil ||
-            codemapRootMutationFenceTokensByRootEpoch[rootEpoch] != nil ||
-            codemapRootAuthorityRecoveryFlightsByRootEpoch[rootEpoch] != nil ||
-            codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch] != nil
-    }
-
-    package func currentCodemapRootStatusUpdate() -> WorkspaceCodemapRootStatusUpdate {
-        WorkspaceCodemapRootStatusUpdate(
-            revision: codemapRootStatusRevision,
-            roots: currentCodemapRootStatusSnapshots()
-        )
-    }
-
-    func currentCodemapRootStatusSnapshots() -> [WorkspaceCodemapRootStatusSnapshot] {
-        rootLoadOrder.compactMap { rootID in
-            guard let state = rootStatesByID[rootID] else { return nil }
-            return makeCodemapRootStatusSnapshot(
-                rootEpoch: WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
-            )
-        }
-    }
-
-    func codemapNonGitPolicyIsDisabled(rootEpoch: WorkspaceCodemapRootEpoch) -> Bool {
-        guard !nonGitCodeMapsEnabled,
-              let state = rootStatesByID[rootEpoch.rootID],
-              state.lifetimeID == rootEpoch.rootLifetimeID,
-              case .nonGitRoot = state.service.ignoreRulePolicy
-        else { return false }
-        return true
-    }
-
-    func makeCodemapRootStatusSnapshot(
-        rootEpoch: WorkspaceCodemapRootEpoch
-    ) -> WorkspaceCodemapRootStatusSnapshot {
-        let suspended = codemapGenerationIsSuspended(rootEpoch: rootEpoch)
-        let accounting = codemapGraphAccountingByRootEpoch[rootEpoch]
-        let launchPhase = codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch]?.phase
-        let executionState = codemapGraphIndexExecutionStatesByRootEpoch[rootEpoch]
-        let unavailableReason: WorkspaceCodemapRootStatusUnavailableReason? = if codemapCatalogRecoveryRequirementsByRootEpoch[rootEpoch]?.retryExhausted == true {
-            .retryExhausted
-        } else if executionState == .retryExhausted {
-            .retryExhausted
-        } else if executionState == .exhausted {
-            .workerRecoveryExhausted
-        } else if executionState?.budget != nil {
-            .budgetLimited
-        } else {
-            switch launchPhase {
-            case .terminalUnavailable: .sourceRootUnavailable
-            case .retryExhausted: .retryExhausted
-            default: nil
-            }
-        }
-        let availability: WorkspaceCodemapRootAvailability = if accounting?.revocationReason != nil {
-            .revoked
-        } else if unavailableReason != nil {
-            .unavailable
-        } else if accounting == nil || accounting?.graphRevision == 0 {
-            switch launchPhase {
-            case .eligibilityQueued, .setupJoining, .engineScheduling, .handedOff, .transientRetry:
-                .indexing
-            case .terminalUnavailable, .retryExhausted:
-                .unavailable
-            case .notScheduled, .cancelled, .superseded, nil:
-                .notInitialized
-            }
-        } else if accounting?.reconciling == true {
-            .reconciling
-        } else if accounting?.coverage?.isComplete != true {
-            .indexing
-        } else if accounting?.activeApply == true || accounting?.updatesPending == true {
-            .updating
-        } else {
-            .ready
-        }
-        let zeroGeneration = WorkspaceCodemapSelectionGraphContributionGeneration(rawValue: 0)
-        return WorkspaceCodemapRootStatusSnapshot(
-            rootEpoch: rootEpoch,
-            availability: availability,
-            isGenerationSuspended: suspended,
-            isNonGitCodeMapsPolicyDisabled: codemapNonGitPolicyIsDisabled(rootEpoch: rootEpoch),
-            coverage: accounting?.coverage,
-            graphRevision: accounting.flatMap { $0.graphRevision == 0 ? nil : $0.graphRevision },
-            appliedGeneration: accounting?.appliedGeneration ?? zeroGeneration,
-            observedGeneration: accounting?.observedGeneration ?? zeroGeneration,
-            updatesPending: accounting?.updatesPending ?? false,
-            reconciliationAttempt: accounting?.reconciliationAttempt,
-            reconciliationDeadlineUptimeNanoseconds: accounting?.reconciliationDeadlineUptimeNanoseconds,
-            commitCadence: WorkspaceCodemapGraphCommitCadence(
-                successfulCommitCount: accounting?.successfulCommitCount ?? 0,
-                resyncCommitCount: accounting?.resyncCommitCount ?? 0,
-                lastCommittedUptimeNanoseconds: accounting?.lastCommittedUptimeNanoseconds,
-                lastCommitIntervalMilliseconds: accounting?.lastCommitIntervalMilliseconds
-            ),
-            diagnostics: WorkspaceCodemapGraphRootDiagnostics(
-                rejectedApplyCount: accounting?.rejectedApplyCount ?? 0,
-                fencedFileCount: accounting?.fencedFileCount ?? 0,
-                activeApply: accounting?.activeApply ?? false,
-                safetyCounter: accounting?.safetyCounter ?? 0,
-                revocationReason: accounting?.revocationReason,
-                diffPullCount: accounting?.diffPullCount ?? 0,
-                resyncPullCount: accounting?.resyncPullCount ?? 0,
-                revokedPullCount: accounting?.revokedPullCount ?? 0,
-                lastChangedFileCount: accounting?.lastChangedFileCount ?? 0,
-                lastAffectedSourceCount: accounting?.lastAffectedSourceCount ?? 0,
-                totalChangedFileCount: accounting?.totalChangedFileCount ?? 0,
-                totalAffectedSourceCount: accounting?.totalAffectedSourceCount ?? 0,
-                currentQueryCount: accounting?.currentQueryCount ?? 0,
-                pendingQueryCount: accounting?.pendingQueryCount ?? 0,
-                partialCoverageQueryCount: accounting?.partialCoverageQueryCount ?? 0,
-                reconciliationStartedCount: accounting?.reconciliationStartedCount ?? 0,
-                reconciliationCoalescedCount: accounting?.reconciliationCoalescedCount ?? 0,
-                reconciliationCommittedCount: accounting?.reconciliationCommittedCount ?? 0,
-                reconciliationRetryCount: accounting?.reconciliationRetryCount ?? 0,
-                reconciliationRevokedCount: accounting?.reconciliationRevokedCount ?? 0,
-                receiptValidationCount: accounting?.receiptValidationCount ?? 0,
-                receiptRejectionCount: accounting?.receiptRejectionCount ?? 0,
-                lastApplyDurationMilliseconds: accounting?.lastApplyDurationMilliseconds,
-                maximumApplyDurationMilliseconds: accounting?.maximumApplyDurationMilliseconds,
-                highFanoutApplyCount: accounting?.highFanoutApplyCount ?? 0,
-                observedToAppliedGenerationLag: accounting?.observedToAppliedGenerationLag ?? 0
-            ),
-            unavailableReason: unavailableReason,
-            graphIndexBudget: executionState?.budget
-        )
-    }
-
-    func publishCodemapRootStatusesIfChanged() {
-        let roots = currentCodemapRootStatusSnapshots()
-        guard roots != lastPublishedCodemapRootStatuses else { return }
-        lastPublishedCodemapRootStatuses = roots
-        codemapRootStatusRevision &+= 1
-        let update = WorkspaceCodemapRootStatusUpdate(revision: codemapRootStatusRevision, roots: roots)
-        for continuation in codemapRootStatusContinuations.values {
-            continuation.yield(update)
-        }
-    }
-
-    // Non-presentation primary-root join/load for independent Agent host retention.
-    // Enforces `.primaryWorkspace` kind isolation fail-closed, joins already-loaded or in-flight
-    // primary roots without reattaching detached presentations (`deferredRootUnloads` stays intact),
-    // and loads absent roots using the caller's authoritative file-system settings.
 }

@@ -12,6 +12,8 @@ import RepoPromptSettingsCore
 import XCTest
 
 final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
+    private let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
+
     func testCLIUsageConfigurationDoesNotDisableItsOwnStatusLine() throws {
         let data = try ClaudeCLIUsageSource.collectionSettings(collector: "/fixture/collector --private-output")
         let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -1061,14 +1063,14 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
     func testRepoPromptPermissionAutoApprovalAndAllowPayloadPreserveToolUseID() throws {
         let repoPromptPayload: [String: Any] = [
-            "tool_name": "mcp__RepoPromptCE__read_file",
+            "tool_name": "mcp__\(ownServer)__read_file",
             "tool_use_id": "toolu_read_1",
             "input": ["path": "Sources/App.swift"],
-            "permission_suggestions": [["type": "tool", "name": "mcp__RepoPromptCE__read_file"]]
+            "permission_suggestions": [["type": "tool", "name": "mcp__\(ownServer)__read_file"]]
         ]
 
         let match = try XCTUnwrap(ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
-            toolName: "mcp__RepoPromptCE__read_file",
+            toolName: "mcp__\(ownServer)__read_file",
             requestPayload: repoPromptPayload
         ))
         XCTAssertEqual(match.source, MCPIntegrationHelper.RepoPromptPermissionAutoApprovalMatch.Source.topLevelToolName.rawValue)
@@ -1084,7 +1086,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertNil(ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
             toolName: "Bash",
             requestPayload: [
-                "permission_suggestions": [["rules": [["toolName": "mcp__RepoPromptCE__read_file"]]]]
+                "permission_suggestions": [["rules": [["toolName": "mcp__\(ownServer)__read_file"]]]]
             ]
         ))
 
@@ -1094,7 +1096,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             ("manage_worktree", "list")
         ] {
             let toolUseID = "toolu_\(tool)"
-            let qualifiedTool = "mcp__RepoPromptCE__\(tool)"
+            let qualifiedTool = "mcp__\(ownServer)__\(tool)"
             let payload: [String: Any] = [
                 "tool_name": qualifiedTool,
                 "tool_use_id": toolUseID,
@@ -1120,10 +1122,10 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
         let metadataMatch = ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
             toolName: "",
-            requestPayload: ["server_name": "RepoPromptCE"]
+            requestPayload: ["server_name": ownServer]
         )
         XCTAssertEqual(metadataMatch?.source, MCPIntegrationHelper.RepoPromptPermissionAutoApprovalMatch.Source.serverIdentifier.rawValue)
-        XCTAssertEqual(metadataMatch?.serverIdentifier, "RepoPromptCE")
+        XCTAssertEqual(metadataMatch?.serverIdentifier, ownServer)
         XCTAssertNil(metadataMatch?.normalizedToolName)
 
         XCTAssertNil(ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
@@ -1146,7 +1148,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
                 ["serverName": "OtherServer", "request": ["_meta": ["tool_title": tool]]],
                 ["server_name": "OtherServer", "name": tool],
                 ["request": ["_meta": ["connector_name": "OtherServer", "tool_title": tool]]],
-                ["serverName": "OtherServer", "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__\(tool)"]]],
+                ["serverName": "OtherServer", "request": ["_meta": ["tool_title": "mcp__\(ownServer)__\(tool)"]]],
                 ["serverName": "OtherServer", "tool_name": tool]
             ]
             for payload in foreignPayloads {
@@ -1168,37 +1170,37 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             // Free-text descriptions are not tool-name candidates.
             XCTAssertNil(MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["request": ["_meta": ["tool_description": "mcp__RepoPromptCE__\(tool)"]]]
+                requestPayload: ["request": ["_meta": ["tool_description": "mcp__\(ownServer)__\(tool)"]]]
             ), tool)
 
             // Positive controls: RepoPrompt server identifier or a server-prefixed name.
             let serverMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["serverName": "RepoPromptCE", "request": ["_meta": ["tool_title": tool]]]
+                requestPayload: ["serverName": ownServer, "request": ["_meta": ["tool_title": tool]]]
             )
             XCTAssertEqual(serverMatch?.source, .nestedToolName, tool)
             XCTAssertEqual(serverMatch?.normalizedToolName, tool, tool)
 
             let connectorMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["request": ["_meta": ["connector_name": "RepoPromptCE", "tool_title": tool]]]
+                requestPayload: ["request": ["_meta": ["connector_name": ownServer, "tool_title": tool]]]
             )
             XCTAssertEqual(connectorMatch?.normalizedToolName, tool, tool)
 
             let prefixedMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["request": ["_meta": ["tool_title": "mcp__RepoPromptCE__\(tool)"]]]
+                requestPayload: ["request": ["_meta": ["tool_title": "mcp__\(ownServer)__\(tool)"]]]
             )
             XCTAssertEqual(prefixedMatch?.source, .nestedToolName, tool)
 
             let grokMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["serverName": "RepoPromptCEGrokRuntime", "name": tool]
+                requestPayload: ["serverName": RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName, "name": tool]
             )
             XCTAssertNotNil(grokMatch, tool)
 
             // Look-alike server names that merely contain the RepoPrompt server name are foreign.
-            for lookAlike in ["NotRepoPromptCE", "RepoPromptCE-evil", "evil.repopromptce", "RepoPromptCEX"] {
+            for lookAlike in ["Not\(ownServer)", "\(ownServer)-evil", "evil.\(ownServer.lowercased())", "\(ownServer)X"] {
                 XCTAssertNil(MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                     requestToolName: nil,
                     requestPayload: ["serverName": lookAlike, "request": ["_meta": ["tool_title": tool]]]
@@ -1206,10 +1208,10 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             }
         }
 
-        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier(" repopromptce "))
-        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier("RepoPromptCEGrokRuntime"))
-        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("NotRepoPromptCE"))
-        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("RepoPromptCE MCP Server"))
+        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier(" \(ownServer.lowercased()) "))
+        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName))
+        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("Not\(ownServer)"))
+        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("\(ownServer) MCP Server"))
     }
 
     /// Issue #1243 review follow-ups: display labels, permission suggestions, foreign qualified
@@ -1221,38 +1223,38 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
         // Unanchored / look-alike labels.
         for title in [
-            "RepoPromptCE-evil: git",
-            "RepoPromptCE anything: manage_worktree",
-            "Other RepoPromptCE MCP Server: git",
-            "Unrelated operation (RepoPromptCE MCP Server)",
-            "printf '(RepoPromptCE MCP Server)'"
+            "\(ownServer)-evil: git",
+            "\(ownServer) anything: manage_worktree",
+            "Other \(ownServer) MCP Server: git",
+            "Unrelated operation (\(ownServer) MCP Server)",
+            "printf '(\(ownServer) MCP Server)'"
         ] {
             XCTAssertNil(match(title, ["toolCall": ["title": title, "kind": "execute"], "title": title]), title)
         }
 
         // Anchored labels naming a catalog tool still match.
-        XCTAssertEqual(match("read_file (RepoPromptCE MCP Server)", [:])?.normalizedToolName, "read_file")
-        XCTAssertEqual(match("RepoPromptCE: git", [:])?.normalizedToolName, "git")
-        XCTAssertEqual(match("RepoPromptCE MCP Server: git", [:])?.normalizedToolName, "git")
+        XCTAssertEqual(match("read_file (\(ownServer) MCP Server)", [:])?.normalizedToolName, "read_file")
+        XCTAssertEqual(match("\(ownServer): git", [:])?.normalizedToolName, "git")
+        XCTAssertEqual(match("\(ownServer) MCP Server: git", [:])?.normalizedToolName, "git")
 
         // Foreign qualified actual tool cannot borrow a RepoPrompt suggestion or nested name.
         XCTAssertNil(match("mcp__OtherServer__delete_files", [
             "tool_name": "mcp__OtherServer__delete_files",
-            "permission_suggestions": [["rules": [["toolName": "mcp__RepoPromptCE__git"]]]]
+            "permission_suggestions": [["rules": [["toolName": "mcp__\(ownServer)__git"]]]]
         ]))
         XCTAssertNil(match("mcp__OtherServer__delete_files", [
-            "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__git"]]
+            "request": ["_meta": ["tool_title": "mcp__\(ownServer)__git"]]
         ]))
         XCTAssertNil(match(nil, [
             "name": "mcp__OtherServer__git",
-            "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__git"]]
+            "request": ["_meta": ["tool_title": "mcp__\(ownServer)__git"]]
         ]))
 
         // Server-field aliases recognized by the Codex parser also veto.
         for key in ["mcpServerName", "mcp_server_name"] {
-            XCTAssertNil(match(nil, [key: "OtherServer", "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__git"]]]), key)
-            XCTAssertNil(match(nil, ["request": [key: "OtherServer", "_meta": ["tool_title": "mcp__RepoPromptCE__git"]]]), key)
-            XCTAssertNotNil(match(nil, [key: "RepoPromptCE", "request": ["_meta": ["tool_title": "git"]]]), key)
+            XCTAssertNil(match(nil, [key: "OtherServer", "request": ["_meta": ["tool_title": "mcp__\(ownServer)__git"]]]), key)
+            XCTAssertNil(match(nil, ["request": [key: "OtherServer", "_meta": ["tool_title": "mcp__\(ownServer)__git"]]]), key)
+            XCTAssertNotNil(match(nil, [key: ownServer, "request": ["_meta": ["tool_title": "git"]]]), key)
         }
     }
 
@@ -1272,11 +1274,11 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         ]))
         // Genuine RepoPrompt elicitation still auto-accepts.
         XCTAssertTrue(CodexNativeSessionController.isRepoPromptMCPElicitationRequest(params: [
-            "serverName": "RepoPromptCE",
+            "serverName": ownServer,
             "request": ["_meta": ["tool_title": "manage_worktree"]]
         ]))
         XCTAssertTrue(CodexNativeSessionController.isRepoPromptMCPElicitationRequest(params: [
-            "serverName": "RepoPromptCE",
+            "serverName": ownServer,
             "message": "Approve?"
         ]))
     }
@@ -2065,6 +2067,13 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testQueuedSteerBeforeReplacementRegistrationCannotRestoreProviderCancellation() async throws {
+        for heldWhileQueued in [true, false] {
+            try await assertRefusedSteerReleasesOnlyItsReplacement(heldWhileQueued: heldWhileQueued)
+        }
+    }
+
+    /// C is refused by its route wait while still queued, or later at its send.
+    private func assertRefusedSteerReleasesOnlyItsReplacement(heldWhileQueued: Bool) async throws {
         let (h, session, controller, _) = try await spyFixture()
         let row = AgentChatItem.user("host A", sequenceIndex: session.nextSequenceIndex)
         session.appendItem(row)
@@ -2088,12 +2097,18 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertTrue(acceptedB)
         await until("B send is held before registration") { sendGate.isWaiting }
         let preparationGate = Gate()
-        h.host.test_beforeACPToolIdleWait = { await preparationGate.wait() }
+        if !heldWhileQueued { h.host.test_beforeACPToolIdleWait = { await preparationGate.wait() } }
         defer { h.host.test_beforeACPToolIdleWait = nil }
         h.host.claudeCoordinator.installHostCapabilities(.init(
             isSessionCurrent: { $0 === session }, requestUIRefresh: { _, _ in }, scheduleSave: { _ in },
             stageClaudeResumeRecoveryHandoff: { _ in true }, prependPendingHandoff: { text, _ in text },
-            qualifyAgentSessionLinkProviderInputRoute: { _, _ in .unavailable },
+            qualifyAgentSessionLinkProviderInputRoute: { _, routeWait in
+                // Only the queued step may wait for a route.
+                guard routeWait != nil else { return .unavailable }
+                guard heldWhileQueued else { return .notRequired }
+                await preparationGate.wait()
+                return .unavailable
+            },
             hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in false },
             decorateAgentSessionLinkPrompt: { text, _, _ in .init(text: text, claim: nil, mustAbortDispatch: false) },
             acquireAgentSessionLinkPhysicalDispatch: { _, _ in true }, recordAgentSessionLinkPhysicalDispatchNotAttempted: { _, _ in },
@@ -3329,6 +3344,46 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
+    func testProcessExitReturnsAWaitingSteerOnceWithItsFiles() async throws {
+        for cooperative in [false, true] {
+            let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: cooperative)
+            let route = try SteerRoute(host: h.host, tabID: session.tabID)
+            try await assertProcessExitReturnsAWaitingSteer(h, session, controller, route)
+        }
+        // A turn the process began by itself ends on a path that also retires its controller.
+        let (h, session, controller, _, route) = try await unroutedSteerFixture()
+        try await assertProcessExitReturnsAWaitingSteer(h, session, controller, route)
+    }
+
+    private func assertProcessExitReturnsAWaitingSteer(
+        _ h: AgentSessionLinkRunnerHarness, _ session: AgentTabSession,
+        _ controller: MonitorFakeNativeController, _ route: SteerRoute
+    ) async throws {
+        let turnID = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
+        let sentBefore = await controller.sentCount
+        let held = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        XCTAssertTrue(queueProductionClaudeSteer("waiting steer", in: session, harness: h, files: [held]))
+        await until("the steer waits for its route") { route.checks >= 3 }
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+        session.draftText = "newer typing"
+
+        // What a dead process reports: the error, its failed turn, then the end of its events.
+        await controller.exitProcess()
+        await controller.emit(.error("Claude process exited unexpectedly."))
+        await controller.emit(.turnCompleted(turnID: turnID, status: .failed))
+        await controller.shutdown()
+        await until("the run fails") { session.runState == .failed && session.agentTask == nil }
+        await flush.task.value
+
+        XCTAssertEqual(session.draftText, "waiting steer\nnewer typing")
+        XCTAssertEqual(session.pendingFileAttachments, [held])
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "the next start has nothing left to send")
+        XCTAssertNil(session.claudeSteeringFlushTask)
+        let sentAfter = await controller.sentCount
+        XCTAssertEqual(sentAfter, sentBefore)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     func testSteerWhoseRouteNeverArrivesIsReturnedOnceWithItsFiles() async throws {
         let (h, session, controller, service, route) = try await unroutedSteerFixture()
         h.host.claudeCoordinator.test_setProviderInputRouteWaitBudget(perWaitSeconds: 0.3, totalSeconds: 0.3)
@@ -3383,14 +3438,17 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testDefinitivelyUnsentSteerReleasesCompletedProviderWork() async throws {
-        try await assertUnsentSteerRecovery(superseded: false)
+        try await assertUnsentSteerRecovery(superseded: false, heldWhileQueued: true)
+        try await assertUnsentSteerRecovery(superseded: false, heldWhileQueued: false)
     }
 
     func testSupersededSteerRestoresDequeuedFileAndDraftExactlyOnce() async throws {
-        try await assertUnsentSteerRecovery(superseded: true)
+        try await assertUnsentSteerRecovery(superseded: true, heldWhileQueued: true)
+        try await assertUnsentSteerRecovery(superseded: true, heldWhileQueued: false)
     }
 
-    private func assertUnsentSteerRecovery(superseded: Bool) async throws {
+    /// The answer finishes while the steer waits for its route in the queue, or later at its send.
+    private func assertUnsentSteerRecovery(superseded: Bool, heldWhileQueued: Bool) async throws {
         let (h, session, controller, _) = try await spyFixture()
         let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
         let providerID = UUID()
@@ -3402,7 +3460,11 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         h.host.claudeCoordinator.installHostCapabilities(.init(
             isSessionCurrent: { $0 === session }, requestUIRefresh: { _, _ in }, scheduleSave: { _ in },
             stageClaudeResumeRecoveryHandoff: { _ in true }, prependPendingHandoff: { text, _ in text },
-            qualifyAgentSessionLinkProviderInputRoute: { _, _ in await gate.wait()
+            qualifyAgentSessionLinkProviderInputRoute: { _, routeWait in
+                // Only the queued step may wait for a route.
+                let isQueued = routeWait != nil
+                if isQueued == heldWhileQueued { await gate.wait() }
+                if isQueued, !heldWhileQueued { return .notRequired }
                 return superseded ? .superseded : .unavailable
             },
             hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in false },
@@ -3418,7 +3480,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await controller.emit(.turnsCompleted(turnIDs: [providerID], status: .completed))
         await until("protected answer is consumed") { session.claudeExpectedTurnIDs.isEmpty }
         XCTAssertEqual(session.runState, .running)
-        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+        XCTAssertEqual(session.pendingClaudeSteeringInstructions.map(\.draftText), heldWhileQueued ? ["never sent"] : [])
         session.draftText = "new typing"
         session.pendingFileAttachments = [newer]
         gate.open()
@@ -3427,6 +3489,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(count, 0)
         XCTAssertEqual(session.pendingFileAttachments, [held, newer])
         XCTAssertEqual(session.draftText, "never sent\nnew typing")
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
@@ -4512,8 +4575,10 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         )
     }
 
+    /// Holds a steer at its route wait while still queued, or later at its send.
     private func installCooperativePreparationGate(
         _ gate: Gate,
+        heldWhileQueued: Bool,
         for session: AgentTabSession,
         harness: AgentSessionLinkRunnerHarness
     ) {
@@ -4523,9 +4588,11 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             scheduleSave: { _ in },
             stageClaudeResumeRecoveryHandoff: { _ in true },
             prependPendingHandoff: { text, _ in text },
-            qualifyAgentSessionLinkProviderInputRoute: { _, _ in
-                await gate.wait()
-                return .notRequired
+            qualifyAgentSessionLinkProviderInputRoute: { _, routeWait in
+                // Only the queued step may wait for a route, and only for a steer that is still wanted.
+                guard routeWait?.isCurrent() != false else { return .superseded }
+                if heldWhileQueued == (routeWait != nil) { await gate.wait() }
+                return routeWait?.isCurrent() == false ? .superseded : .notRequired
             },
             hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in true },
             decorateAgentSessionLinkPrompt: { text, _, _ in .init(text: text, claim: nil, mustAbortDispatch: false) },
@@ -4759,6 +4826,42 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         }
     }
 
+    func testStopDuringAStartReturnsOnlyAMessageClaudeNeverGot() async throws {
+        for isSent in [false, true] {
+            let (h, session, controller, _) = try await spyFixture(mcp: true)
+            let file = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+            let row = AgentChatItem.user("host A", attachments: [file], sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(row)
+            let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+            var stop: Task<Void, Never>?
+            func pressStop() {
+                stop = Task { await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted) }
+            }
+            service.testAtClaudeStartupBoundary = { if !isSent, $0 == .toolTrackingCompleted { pressStop() } }
+            try await h.host.test_composeRunService(service).startRun(
+                tabID: session.tabID, session: session, origin: h.startCommand(for: session), initialUserMessage: row.text,
+                initialMessageForRun: row.text, attachments: [file], initialUserItemID: row.id
+            )
+            if isSent {
+                await until("Claude has the message") { !session.claudeExpectedTurnIDs.isEmpty }
+                pressStop()
+            }
+            await until("the run is stopped") { session.runState == .cancelled && session.activeRunOwnership == nil }
+            await stop?.value
+            await session.agentTask?.value
+            if !isSent {
+                await until("the message is back") { !session.items.contains { $0.id == row.id } }
+            }
+
+            let sent = await controller.sentCount
+            XCTAssertEqual(sent, isSent ? 1 : 0)
+            XCTAssertEqual(session.items.contains { $0.id == row.id }, isSent)
+            XCTAssertEqual(h.host.draftRuntime.text(for: session.tabID), isSent ? "" : "host A")
+            XCTAssertEqual(session.pendingFileAttachments, isSent ? [] : [file])
+            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        }
+    }
+
     func testStopReturnsMessagesHeldForAPermissionChange() async throws {
         let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
@@ -4830,11 +4933,11 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testCooperativeSteerRecoversDequeuedDraftOnlyForTheOwnerAfterPredecessorCompletes() async throws {
-        for ownsCleanup in [true, false] {
+        for (ownsCleanup, heldWhileQueued) in [(true, true), (true, false), (false, true), (false, false)] {
             let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
             await controller.setTurnInFlight(true)
             let gate = Gate()
-            installCooperativePreparationGate(gate, for: session, harness: h)
+            installCooperativePreparationGate(gate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
             let original = AgentFileAttachment(source: .url("https://example.invalid/original.png"))
             let newer = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
             var current = true
@@ -4842,8 +4945,8 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                 "never sent", in: session, harness: h, files: [original],
                 inputAdmission: .init(isCurrent: { current }, ownsCleanup: { ownsCleanup })
             ))
-            await until("B leaves the queue and suspends in route preparation") { gate.isWaiting }
-            XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+            await until("B suspends in route preparation") { gate.isWaiting }
+            XCTAssertEqual(session.pendingClaudeSteeringInstructions.map(\.draftText), heldWhileQueued ? ["never sent"] : [])
             await controller.emit(.turnsCompleted(turnIDs: [hostA], status: .completed))
             await until("A completes with B still held") { !session.claudeExpectedTurnIDs.contains(hostA) }
             XCTAssertTrue(session.hasActiveClaudeCooperativeSettlementHolds())
@@ -4864,10 +4967,15 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testCooperativeSteerDefersSettlementWhenACompletesDuringSuspendedBPreparation() async throws {
+        try await assertCooperativeSteerDefersSettlement(heldWhileQueued: true)
+        try await assertCooperativeSteerDefersSettlement(heldWhileQueued: false)
+    }
+
+    private func assertCooperativeSteerDefersSettlement(heldWhileQueued: Bool) async throws {
         let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
         let prepGate = Gate()
-        installCooperativePreparationGate(prepGate, for: session, harness: h)
+        installCooperativePreparationGate(prepGate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
 
         XCTAssertTrue(queueProductionClaudeSteer("coop B", in: session, harness: h))
         XCTAssertTrue(session.claudeSupersedingProtectedTurnIDs.isEmpty, "Cooperative steering must not claim superseding protection")
@@ -4898,10 +5006,15 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testCooperativeSteerPreservesPredecessorFailureWhenBSucceeds() async throws {
+        try await assertCooperativeSteerPreservesPredecessorFailure(heldWhileQueued: true)
+        try await assertCooperativeSteerPreservesPredecessorFailure(heldWhileQueued: false)
+    }
+
+    private func assertCooperativeSteerPreservesPredecessorFailure(heldWhileQueued: Bool) async throws {
         let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
         let prepGate = Gate()
-        installCooperativePreparationGate(prepGate, for: session, harness: h)
+        installCooperativePreparationGate(prepGate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
 
         XCTAssertTrue(queueProductionClaudeSteer("coop B", in: session, harness: h))
         // Suspended in preparation BEFORE beginInputHandoff, so A's failure is consumed immediately.
@@ -4921,15 +5034,22 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await until("aggregate outcome settles as failed") { session.runState == .failed && session.agentTask == nil }
 
         XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .failed)
+        let sent = await controller.sentMessages
+        XCTAssertEqual(sent.count { $0.contains("coop B") }, 1)
+        XCTAssertEqual(session.draftText, "", "a delivered steer is not also returned")
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
     func testCooperativeTwoHoldsWithdrawingOneKeepsRunActiveUntilSecondSettles() async throws {
-        for predecessorStatus in [NativeAgentRuntimeTurnStatus.completed, .failed] {
+        let cases: [(NativeAgentRuntimeTurnStatus, Bool)] = [
+            (.completed, true), (.completed, false), (.failed, true), (.failed, false)
+        ]
+        for (predecessorStatus, heldWhileQueued) in cases {
             let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
             await controller.setTurnInFlight(true)
             let prepGate = Gate()
-            installCooperativePreparationGate(prepGate, for: session, harness: h)
+            installCooperativePreparationGate(prepGate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
 
             let b1Current = false
             var b2Current = true

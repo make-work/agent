@@ -6,10 +6,12 @@ import XCTest
 
 /// User-home compatibility bridges share this file to avoid growing the app-test import footprint.
 final class CodexUserMCPImportTests: XCTestCase {
+    private let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
+
     func testImportsOnlyMCPDefinitionsAndPreservesManagedAndReservedServers() throws {
         let source = """
         model = "not-imported"
-        [mcp_servers.RepoPromptCE]
+        [mcp_servers.\(ownServer)]
         command = "not-imported"
         [mcp_servers.existing]
         command = "not-imported"
@@ -24,7 +26,7 @@ final class CodexUserMCPImportTests: XCTestCase {
         """
         let destination = """
         model = "managed"
-        [mcp_servers.RepoPromptCE]
+        [mcp_servers.\(ownServer)]
         command = "managed-rpce"
         [mcp_servers.existing]
         command = "managed-existing"
@@ -82,15 +84,17 @@ final class CodexUserMCPImportTests: XCTestCase {
     }
 
     func testUnicodeEscapedAliasesCannotModifyProtectedOrExistingServers() throws {
+        let scalar = try XCTUnwrap(ownServer.unicodeScalars.first)
+        let escapedOwnServer = #"\U"# + String(format: "%08X", scalar.value) + ownServer.dropFirst()
         let source = #"""
-        [mcp_servers."\U00000052epoPromptCE".env]
+        [mcp_servers."\#(escapedOwnServer)".env]
         FIXTURE_INJECTION = "not-imported"
         [mcp_servers."\u0065xisting"]
         command = "not-imported"
         [mcp_servers."\u0065xisting".env]
         FIXTURE_INJECTION = "not-imported"
         """#
-        let destination = "[mcp_servers.RepoPromptCE]\ncommand = 'managed'\n[mcp_servers.existing]\ncommand = 'existing'\n"
+        let destination = "[mcp_servers.\(ownServer)]\ncommand = 'managed'\n[mcp_servers.existing]\ncommand = 'existing'\n"
         let result = try CodexUserMCPImport.merge(source: source, destination: destination)
         XCTAssertEqual(result.importedCount, 0)
         XCTAssertEqual(result.content, destination)
@@ -110,7 +114,7 @@ final class CodexUserMCPImportTests: XCTestCase {
 
     func testReservedAndCaseInsensitiveExistingNamesAreNeverImported() throws {
         let source = """
-        [mcp_servers.repopromptce]
+        [mcp_servers.\(ownServer.lowercased())]
         command = "untrusted"
         [mcp_servers."\(MCPIntegrationHelper.computerUseMCPServerName)"]
         command = "untrusted"
@@ -228,14 +232,14 @@ final class CodexUserMCPImportTests: XCTestCase {
     }
 
     func testReservedAliasesAndControlCharacterNamesAreNotImported() throws {
-        for name in ["RepoPromptCEGrokRuntime", "REPOPROMPTCE", "computer_use", "Computer-Use", #"bad\bname"#, #"bad\fname"#, #"bad\u0001name"#, #"bad\u007Fname"#] {
+        for name in ["\(ownServer)GrokRuntime", ownServer.uppercased(), "computer_use", "Computer-Use", #"bad\bname"#, #"bad\fname"#, #"bad\u0001name"#, #"bad\u007Fname"#] {
             let source = "[mcp_servers.\"\(name)\"]\ncommand = 'untrusted'\n"
             let result = try CodexUserMCPImport.merge(source: source, destination: "")
             XCTAssertEqual(result.importedCount, 0, name)
         }
         XCTAssertTrue(MCPIntegrationHelper.isReservedMCPServerIdentifier("computer_use"))
-        XCTAssertTrue(MCPIntegrationHelper.isReservedMCPServerIdentifier("RepoPromptCEGrokRuntime"))
-        XCTAssertFalse(MCPIntegrationHelper.isReservedMCPServerIdentifier("not-RepoPromptCE"))
+        XCTAssertTrue(MCPIntegrationHelper.isReservedMCPServerIdentifier("\(ownServer)GrokRuntime"))
+        XCTAssertFalse(MCPIntegrationHelper.isReservedMCPServerIdentifier("not-\(ownServer)"))
     }
 
     func testSourceSymlinkAndCodexHomeAndStalePermissionReset() throws {

@@ -17,7 +17,6 @@ included:
   - Sources/RepoPromptMCPToolOutput
   - Tests/RepoPromptMCPToolOutputTests
   - Sources/RepoPromptShared
-  - Sources/RepoPromptCodeMapCore/Public
   - Sources/RepoPromptRegexCore/Public
   - Sources/RepoPromptFileSystem
   - Sources/RepoPromptVCS
@@ -42,7 +41,6 @@ included:
   - Tests/RepoPromptHTTPProvidersTests
   - Tests/RepoPromptCodexProviderTests
   - Tests/RepoPromptTests
-  - Tests/RepoPromptCodeMapPublicAPITests
   - Tests/RepoPromptRegexPublicAPITests
   - Tests/RepoPromptMCPCoreTests
   - Tests/RepoPromptTestSupport

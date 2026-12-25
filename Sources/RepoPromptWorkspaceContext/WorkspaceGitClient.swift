@@ -43,7 +43,6 @@ package protocol WorkspaceGitClient: Sendable {
     func recapturePublishedInitializationAuthorityFence(
         replacing fence: GitWorkspacePendingInitializationAuthorityFence
     ) async throws -> GitWorkspacePendingInitializationAuthorityFence
-    func resolveGitBlobRepository(containing workspaceRoot: URL) async throws -> GitRepositoryLayout?
     func spoolLoadedRootTreeInventory(
         _ treeOID: GitObjectID,
         in layout: GitRepositoryLayout,
@@ -104,12 +103,4 @@ package protocol WorkspaceGitClient: Sendable {
         priority: GitProcessAdmissionPriority,
         cacheMode: GitPrefixControlEvidenceCacheMode
     ) async throws -> (metadata: GitWorkspaceAuthorityMetadata, snapshot: GitWorkspaceAuthoritySnapshot)
-    func gitBlobObjectFormat(at repositoryRoot: URL) async throws -> GitObjectFormat
-    func gitBlobObjectSize(in layout: GitRepositoryLayout, oid: GitBlobOID) async throws -> UInt64
-    func gitBlobObjectBytes(in layout: GitRepositoryLayout, oid: GitBlobOID, expectedByteCount: Int) async throws -> Data
-    func gitBlobIndexEntries(at repositoryRoot: URL, repositoryRelativePaths: [String]) async throws -> [GitBlobIndexEntry]
-    func gitBlobStatusRecords(at repositoryRoot: URL, repositoryRelativePaths: [String]) async throws -> [GitPorcelainV2PathRecord]
-    func gitBlobAttributes(at repositoryRoot: URL, repositoryRelativePaths: [String]) async throws -> [String: GitBlobPathAttributes]
-    func gitBlobCheckoutConfiguration(at repositoryRoot: URL) async throws -> GitBlobCheckoutConfiguration
-    func gitCodemapAuthorityConfiguration(at repositoryRoot: URL) async throws -> GitCodemapAuthorityConfiguration
 }

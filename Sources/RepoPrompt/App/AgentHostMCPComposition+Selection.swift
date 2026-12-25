@@ -77,7 +77,7 @@ extension AgentSessionRuntimeHost {
         } else { artifacts = nil }
         let selection = try await MCPSelectionArguments.applying(
             op: op, mode: mode, strict: args["strict"]?.boolValue == true, to: physical, inputs: input,
-            artifacts: artifacts, lookup: lookup, service: .init(store: store, codemapsGloballyDisabled: true)
+            artifacts: artifacts, lookup: lookup, service: .init(store: store)
         ) { paths, _ in "No selection inputs resolved: " + paths.joined(separator: ", ") }
         let validatesOrigin: @MainActor @Sendable () async -> Bool = {
             if let fence = artifacts?.fence {

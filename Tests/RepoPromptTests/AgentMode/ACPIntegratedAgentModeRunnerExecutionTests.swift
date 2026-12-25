@@ -317,13 +317,13 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
     }
 
     func testOnlyAntigravityQualifiesNativeMCPCallsAndUpdates() throws {
-        let name = "mcp_RepoPromptCE_read_file"
+        let name = "mcp_\(MCPIntegrationHelper.repoPromptMCPServerName)_read_file"
         for update in ["tool_call", "tool_call_update"] {
             let payload = ["sessionUpdate": update, "toolCallId": "native", "toolName": name, "status": "completed"]
             for provider in [ACPProviderID.antigravity, .devin] {
                 let events = ACPDefaultSessionUpdateNormalizer.normalize(payload, providerID: provider)
                 guard case let .stream(result) = try XCTUnwrap(events.first) else { return XCTFail("Expected a tool event") }
-                XCTAssertEqual(result.toolName, provider == .antigravity ? "mcp__RepoPromptCE__read_file" : name)
+                XCTAssertEqual(result.toolName, provider == .antigravity ? "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file" : name)
             }
         }
     }
@@ -331,7 +331,7 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
     func testAntigravityNativeProviderFailureRemainsVisibleWithoutTracker() throws {
         let (harness, session, runner) = fixture(agent: .antigravity)
         defer { withExtendedLifetime(harness) {} }
-        try deliverAntigravity("failed-native", status: "pending", name: "mcp_RepoPromptCE_read_file", runner: runner, session: session)
+        try deliverAntigravity("failed-native", status: "pending", name: "mcp_\(MCPIntegrationHelper.repoPromptMCPServerName)_read_file", runner: runner, session: session)
         try deliverAntigravity("failed-native", status: "failed", runner: runner, session: session)
         XCTAssertEqual(session.items.map(\.toolName), ["read_file"])
         XCTAssertEqual(session.items.first?.toolIsError, true)
@@ -340,7 +340,7 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
     func testAntigravityLookalikeServerNameDoesNotCorrelateWithRepoPrompt() throws {
         let (harness, session, runner) = fixture(agent: .antigravity)
         defer { withExtendedLifetime(harness) {} }
-        let name = "mcp_RepoPromptCE_other_read_file"
+        let name = "mcp_\(MCPIntegrationHelper.repoPromptMCPServerName)_other_read_file"
         let event = try antigravityEvent("lookalike", status: "pending", name: name)
         guard case let .toolCall(call) = event else { return XCTFail("Expected a tool call") }
         XCTAssertEqual(call.toolName, name)

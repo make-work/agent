@@ -6,8 +6,8 @@ Reverify manifest settings and target lists against `Package.swift` and `Scripts
 
 - Root `Package.swift` and `Packages/RepoPromptAgentProviders/Package.swift` both declare `swift-tools-version: 6.2` with package-level default `swiftLanguageModes: [.v5]`.
 - Target-level `.swiftLanguageMode(.v6)` (`swift6LanguageMode`) is already active on leaf and core targets:
-  - Production: `RepoPromptShared`, `RepoPromptRegexCore`, `RepoPromptCodeMapCore`, `RepoPromptDomainRuntime`, `RepoPromptProviderQuota`
-  - Tests: `RepoPromptProviderQuotaTests`, `RepoPromptDomainRuntimeTests`, `RepoPromptRegexCoreTests`, `RepoPromptRegexPublicAPITests`, `RepoPromptCodeMapCoreTests`, `RepoPromptCodeMapPublicAPITests`
+  - Production: `RepoPromptShared`, `RepoPromptRegexCore`, `RepoPromptDomainRuntime`, `RepoPromptProviderQuota`
+  - Tests: `RepoPromptProviderQuotaTests`, `RepoPromptDomainRuntimeTests`, `RepoPromptRegexCoreTests`, `RepoPromptRegexPublicAPITests`
 - Remaining targets (including `RepoPromptApp`, `RepoPromptWorkspaceCore`, `RepoPromptWorkspaceContext`, `RepoPromptMCPCore`, `RepoPromptMCPServer`, `RepoPromptDesignSystem`, provider adapters, and `Packages/RepoPromptAgentProviders`) remain on `.v5` until migrated.
 - No manifest enables package-wide default `MainActor` isolation, `NonisolatedNonsendingByDefault`, or `InferIsolatedConformances`.
 
@@ -15,7 +15,7 @@ Reverify manifest settings and target lists against `Package.swift` and `Scripts
 
 The repository spans distinct isolation domains—do not apply one default-isolation policy across them:
 
-- **Headless / leaf libraries:** `RepoPromptFoundation`, `RepoPromptShared`, `RepoPromptRegexCore`, `RepoPromptCodeMapCore`, `RepoPromptWorkspaceCore`, `RepoPromptPersistence`, `RepoPromptProcess`, `RepoPromptVCS`, `RepoPromptFileSystem`, `RepoPromptSecureStorage`, `RepoPromptSettingsCore`, `RepoPromptInstrumentation`, `RepoPromptDomainRuntime`, `RepoPromptProviderQuota`.
+- **Headless / leaf libraries:** `RepoPromptFoundation`, `RepoPromptShared`, `RepoPromptRegexCore`, `RepoPromptWorkspaceCore`, `RepoPromptPersistence`, `RepoPromptProcess`, `RepoPromptVCS`, `RepoPromptFileSystem`, `RepoPromptSecureStorage`, `RepoPromptSettingsCore`, `RepoPromptInstrumentation`, `RepoPromptDomainRuntime`, `RepoPromptProviderQuota`.
 - **MCP & CLI:** `RepoPromptMCP` (entry shell), `RepoPromptMCPCore`, `RepoPromptMCPServer`.
 - **Agent providers:** Root provider adapters (`RepoPromptAIContracts`, `RepoPromptAgentProviderContracts`, `RepoPromptAgentRuntime`, `RepoPromptClaudeProvider`, `RepoPromptCodexProvider`, `RepoPromptACPProviders`, `RepoPromptHTTPProviders`) plus the separate package `Packages/RepoPromptAgentProviders`.
 - **App & UI:** `RepoPrompt` (one-file executable shell), `RepoPromptApp` (composition, features, runtime), `RepoPromptWorkspaceContext`, `RepoPromptDesignSystem`.

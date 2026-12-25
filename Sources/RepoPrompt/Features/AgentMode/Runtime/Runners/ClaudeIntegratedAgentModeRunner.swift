@@ -303,12 +303,19 @@ final class ClaudeIntegratedAgentModeRunner {
         let opening = recordsHandoff ? openingInput : nil
         let providerLaunchInput = providerLaunchInput?.retainingOpening(opening)
         let queuedDelivery = startOutcome?.installQueuedClaudeDelivery()
+        // Stop must not remove the files of a message it may give back.
+        let settleFiles = opening == nil || queuedDelivery != nil ? nil : attachmentReservationID.flatMap {
+            origin.writer.scope.appHooks.protectQueuedFiles(session, $0)
+        }
         let allowsStartup = startOutcome?.allowsPostStartDispatch
         session.claudeOpeningInputAttemptID = runAttemptID
         let openingInputSettled = onOpeningInputSettled
         session.agentTask = Task { [weak self, weak session, weak startOutcome, hooks] in
             var attempted = false
-            defer { queuedDelivery?(attempted) }
+            defer {
+                queuedDelivery?(attempted)
+                settleFiles?(attempted)
+            }
             let dispatchObservation = providerLaunchInput?.dispatchObservation
             defer { dispatchObservation?.finish() }
             guard let session else { return }
@@ -332,6 +339,11 @@ final class ClaudeIntegratedAgentModeRunner {
             }
             guard let self else { listener.close(subscription, returningTail: false)
                 return
+            }
+            defer {
+                if Task.isCancelled, !attempted, let opening {
+                    Task { await self.returnStoppedOpening(opening, session: session, receipt: receipt, ownership: ownership) }
+                }
             }
             defer {
                 listener.close(subscription, returningTail: Self.ownsStartupTail(session, receipt: receipt, ownership: ownership, runID: runID))
@@ -483,7 +495,9 @@ final class ClaudeIntegratedAgentModeRunner {
                         return .superseded
                     }
 
-                    if queuedDelivery == nil {
+                    if let settleFiles {
+                        settleFiles(true)
+                    } else if queuedDelivery == nil {
                         self.hooks.attachments.stageConsumedAttachmentFilesForDeferredCleanup(attachments, session)
                         self.hooks.attachments.markAttachmentsConsumed(session, attachmentReservationID)
                     }
@@ -1096,6 +1110,16 @@ final class ClaudeIntegratedAgentModeRunner {
         // Never re-resolve the controller or revoke its policy after an awaited terminal commit.
         if acquired { await lease.releaseGateForDeferredRouting() }
         return false
+    }
+
+    /// Whoever stopped the run also ends it. After that, a message Claude certainly never got goes back.
+    private func returnStoppedOpening(
+        _ opening: AgentRunOpeningInput, session: AgentTabSession,
+        receipt: AgentSessionRuntimeStore.WriterReceipt, ownership: AgentRunOwnership
+    ) async {
+        await terminalCommitBarrier.awaitTerminalPublication(for: ownership, lifecycle: session.runLifecycle)
+        guard session.lastTerminalCommitRevision?.ownership == ownership, receipt.disposition(for: session) == .current else { return }
+        hooks.core.returnOpening(opening, session: session, message: "Stopped before it was sent. Your message was restored.")
     }
 
     private func handleAcquireFailure(

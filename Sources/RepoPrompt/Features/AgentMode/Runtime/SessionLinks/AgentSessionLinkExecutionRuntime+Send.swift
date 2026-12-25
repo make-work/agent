@@ -688,7 +688,8 @@ extension AgentSessionLinkExecutionRuntime {
                   self.composerSubmitClaimIsCurrent(claim),
                   stopFence.permitsStart(of: liveSession),
                   self.commands.workspaceID(liveSession) == candidate.workspaceID,
-                  immutableBudgetGuard()
+                  immutableBudgetGuard(),
+                  AgentSessionLinkTurnBudgetWiring.linkIsHeld(dispatchID: request.turnBudgetDispatchID)
             else { return false }
             return AgentSessionLinkDeliveryReadiness.failure(
                 snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(

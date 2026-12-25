@@ -36,7 +36,7 @@ extension HostContextBuilderRun {
             }
             value = try await Value(render(
                 selection: tab.selection,
-                include: Set(args["include"]?.arrayValue?.compactMap(\.stringValue) ?? ["prompt", "selection", "code", "tokens"]),
+                include: Set(args["include"]?.arrayValue?.compactMap(\.stringValue) ?? ["prompt", "selection", "tokens"]),
                 display: args["path_display"]?.stringValue == "full" ? .full : .relative
             ))
         default: value = try await executeHostTool()

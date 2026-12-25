@@ -89,6 +89,8 @@ enum AgentSessionLinkTurnBudgetWiring {
                 return .turnBudgetUnavailable
             }
         }
+        // The charge suspended, so a link removed during it is refused here for every caller.
+        guard linkIsHeld(dispatchID: dispatchID) else { return .linkRevoked }
         commitFence?.didCommit()
         return .committed
     }
@@ -114,6 +116,13 @@ enum AgentSessionLinkTurnBudgetWiring {
         paidDirectTransactionIDs.remove(dispatchID)
     }
 
+    /// `false` once the link behind an unfinished direct transaction has been removed. Ask again after
+    /// every suspension, paid or not.
+    static func linkIsHeld(dispatchID: String?) -> Bool {
+        guard let linkProof = dispatchID.flatMap({ linkProofs[$0] }) else { return true }
+        return (try? linkProof.withAuthorization { true }) == true
+    }
+
     /// Synchronous local-release guard bound to one exact reservation / logical dispatch ID.
     /// Prevents an input admitted while the limit was off from slipping through after a limit is
     /// enabled mid-flight, even if another transaction on the same link paid. A debit already
@@ -135,11 +144,7 @@ enum AgentSessionLinkTurnBudgetWiring {
         dispatchID: String?,
         pair: DomainAgentSessionLinkPairKey? = nil
     ) -> AgentSessionLinkSendFailure? {
-        if let linkProof = dispatchID.flatMap({ linkProofs[$0] }),
-           (try? linkProof.withAuthorization { true }) != true
-        {
-            return .linkRevoked
-        }
+        guard linkIsHeld(dispatchID: dispatchID) else { return .linkRevoked }
         guard !permitsDirectLocalRelease(dispatchID: dispatchID) else { return nil }
         let budget = AgentSessionLinkRuntimeBridge.shared.turnBudget
         if budget.isStorageUnavailable {
@@ -153,14 +158,17 @@ enum AgentSessionLinkTurnBudgetWiring {
 
     /// Captures an immutable payment/policy guard for direct transactions whose async startup or
     /// provider delivery may outlive the outer bridge `await`:
-    /// - If `dispatchID` already paid, it stays permitted permanently (even after `unregister`).
+    /// - If `dispatchID` already paid, it stays permitted (even after `unregister`).
     /// - If it was unpaid (admitted while `automaticLinkTurnLimit == 0`), it remains permitted
     ///   ONLY while the effective limit stays `0`.
+    /// - Either way, removing the link ends it. A closed window or a workspace switch does not: a
+    ///   steer already reported as queued still goes out.
     static func immutableDirectReleaseGuard(dispatchID: String?) -> @Sendable () -> Bool {
         let wasPaid = dispatchID.map { paidDirectTransactionIDs.contains($0) } ?? false
-        if wasPaid { return { true } }
+        let linkProof = dispatchID.flatMap { linkProofs[$0] }
         return {
-            MainActor.assumeIsolated {
+            guard linkProof?.linkWasRemoved != true else { return false }
+            return wasPaid || MainActor.assumeIsolated {
                 AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() == 0
             }
         }
