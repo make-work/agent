@@ -220,16 +220,13 @@ package final class AgentSessionComposerSubmitRuntime {
         clearSubmittedDraft(claim)
     }
 
-    /// Record this claim's own draft consumption before publishing the empty composer. Later
-    /// rejection can distinguish that mutation from unrelated user typing without a new ledger.
+    /// Record the text this claim owes back before publishing the empty composer.
     @discardableResult
     package func clearSubmittedDraft(_ claim: AgentSessionComposerSubmitClaim) -> Bool {
         guard claim.attempt.draftOrigin == .session, let scope, isCurrent(claim), claim.scope === scope,
               claim.sourceSession.draftMutationGeneration == claim.draftMutationGeneration,
               claim.sourceSession.draftText == claim.attempt.rawDraftSnapshot else { return false }
         claim.cancellation.oweDraftRestoration(claim.attempt.rawDraftSnapshot)
-        claim.cancellation.ownedDraftClearGeneration = claim.sourceSession.draftMutationGeneration
-            &+ (claim.sourceSession.draftText.isEmpty ? 0 : 1)
         scope.drafts.write(tabID: claim.sourceSession.tabID, text: "")
         return true
     }
@@ -446,7 +443,6 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
     package private(set) var didLaunch = false
     package private(set) var hasAdmittedProducer = false
     package private(set) var didRestoreDraft = false
-    package fileprivate(set) var ownedDraftClearGeneration: UInt64?
     package private(set) var isFinalized = false
     package let finalized = AgentSessionLinkStopSignal<Void>()
 

@@ -3144,6 +3144,37 @@ extension AgentTranscriptRestorationLifecycleTests {
         }
     }
 
+    /// A chat that was never sent has no session after a restart until its tab shows the saved text.
+    func testSelectingAChatThatWasNeverSentShowsItsSavedText() async throws {
+        let other = ComposeTabState(name: "Other new chat")
+        try await withSavedSelectedTab(bound: false, additionalTabs: [other]) { fixture in
+            let viewModel = fixture.viewModel
+            let folder = try WorkspaceTestProcessSandbox.validate().appendingPathComponent("unsent-\(UUID())", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            var workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+            workspace.customStoragePath = folder
+            fixture.manager.workspaces = [workspace]
+            fixture.manager.activeWorkspace = workspace
+            let saved = [
+                fixture.tabID.uuidString: [AgentQueuedDraft(text: "Never sent", tags: [], workflow: nil)],
+                other.id.uuidString: [AgentQueuedDraft(text: "Not sent either", tags: [], workflow: nil)]
+            ]
+            try JSONEncoder().encode(saved).write(to: folder.appendingPathComponent(AgentUnsentTextStore.filename))
+            viewModel.draftRuntime.unsentTextStore = AgentUnsentTextStore()
+            viewModel.setAgentModeActive(true)
+            XCTAssertNil(viewModel.sessions[fixture.tabID], "precondition: selected before its text is read")
+
+            let owner = try XCTUnwrap(viewModel.sessionIndexOwner)
+            await viewModel.openUnsentText(for: owner)?.value
+            XCTAssertEqual(viewModel.draftRuntime.text(for: fixture.tabID), "Never sent")
+            XCTAssertNil(viewModel.sessions[other.id], "Only the tab on screen needs a session")
+
+            viewModel.onTabChanged(other.id)
+            XCTAssertEqual(viewModel.draftRuntime.text(for: other.id), "Not sent either")
+        }
+    }
+
     func testClosedTabsLoseTheirUnsentTextAndStashedTabsKeepIt() async throws {
         let cases: [(PromptViewModel.ComposeTabRemovalReason, Bool, Bool)] = [
             (.close, true, false), (.close, false, false), (.stash, true, true)
@@ -3800,6 +3831,33 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
 
 @MainActor
 extension AgentTranscriptRestorationLifecycleTests {
+    /// The tab's editor is cleared for the next chat, so the old chat's file must have the message by then.
+    func testAReturnedMessageIsSavedBeforeItsTabShowsAnotherChat() async throws {
+        try await withSavedSelectedTab { fixture in
+            let viewModel = fixture.viewModel
+            let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+            let incomingID = UUID()
+            for id in [fixture.sessionID, incomingID] {
+                var chat = AgentSession(id: id, name: "Chat", savedAt: Date())
+                chat.composeTabID = fixture.tabID
+                chat.items = [AgentChatItemPersist(from: AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "Sent"))]
+                _ = try await AgentSessionDataService.shared.saveAgentSession(chat, for: workspace)
+            }
+            await fixture.gate.open()
+            let session = await viewModel.ensureSessionReady(tabID: fixture.tabID)
+            XCTAssertTrue(session.permitsBoundOperationAndSave, "precondition: the first chat is loaded")
+            viewModel.persistenceRuntime.debounce = { try await Task.sleep(for: .seconds(60)) }
+            viewModel.draftRuntime.restore(tabID: fixture.tabID, text: "Returned", message: "", strategy: .prependAlways)
+            XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["Returned"])
+
+            let result = await viewModel.activateRoutedAgentSession(tabID: fixture.tabID, sessionID: incomingID, workspace: workspace)
+            XCTAssertEqual(result, .ready)
+            XCTAssertEqual(viewModel.draftRuntime.text(for: fixture.tabID), "", "The message belongs to the other chat")
+            let first = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: workspace)
+            XCTAssertEqual(first?.pendingComposerQueueRecovery?.map(\.text), ["Returned"])
+        }
+    }
+
     func testRejectedMCPRebindPreservesTranscriptAndPendingApproval() async throws {
         try await withSavedSelectedTab { fixture in
             let vm = fixture.viewModel

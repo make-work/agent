@@ -174,6 +174,10 @@ extension AgentModeViewModel {
             storeDraftText(for: tabID, "")
         }
         publishQueueChange(session)
+        if let workspaceID = persistenceRuntime.composition?.workspaceID {
+            // The unsent-text file just let go of this message, so the chat's file must not wait for a pause.
+            Task { [persistenceRuntime] in _ = await persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: workspaceID) }
+        }
         if isReturn {
             // The user just asked to steer, so this may interrupt.
             sendReadyMessages(in: session, mayInterrupt: true)

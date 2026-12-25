@@ -339,6 +339,9 @@ package final class AgentSessionPersistenceRuntime {
             perfRecorder.event("save.schedule", tabID: tabID, fields: ["replaced": String(replacedPendingSave), "dirty": String(session.isDirty)])
         #endif
         session.saveDebounceTask?.cancel()
+        // Constant agent output must not put a save off for good. Queued and returned messages wait for it.
+        let deadline = session.saveDeadline ?? ContinuousClock.now + .seconds(5)
+        session.saveDeadline = deadline
         let capturedScope = scope
         let binding = session.persistentSessionBindingIdentity
         let transition = session.bindingTransitionGeneration
@@ -351,9 +354,12 @@ package final class AgentSessionPersistenceRuntime {
                     session.saveDebounceTask = nil
                 }
             }
-            do { try await debounce() } catch { return }
+            do {
+                if ContinuousClock.now < deadline { try await debounce() }
+            } catch { return }
             guard !Task.isCancelled, capturedScope?.sessions[tabID] === session,
                   !session.isInstallingHandoffWorktreeBindings else { return }
+            session.saveDeadline = nil
             guard session.persistentSessionBindingIdentity == binding,
                   session.bindingTransitionGeneration == transition
             else {

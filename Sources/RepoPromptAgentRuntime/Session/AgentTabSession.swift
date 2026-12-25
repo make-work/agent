@@ -2115,6 +2115,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var saveDebounceTask: Task<Void, Never>?
     /// Identifies a pending timer independently of the payload/save revision.
     package var saveDebounceRequestID: UUID?
+    /// When the pending save stops waiting for a pause in the changes.
+    package var saveDeadline: ContinuousClock.Instant?
     package var isDirty: Bool = false {
         didSet {
             if isDirty {

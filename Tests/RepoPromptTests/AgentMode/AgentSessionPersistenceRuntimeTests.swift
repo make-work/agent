@@ -74,6 +74,31 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
     }
 
+    /// Output that never pauses must not keep a returned message out of the chat's file.
+    func testConstantOutputCannotPostponeASaveForever() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        var written: [AgentSession] = []
+        f.session.hasLoadedPersistedState = true
+        f.session.runState = .running
+        f.scope.observation.install(on: f.session)
+        f.scope.persistence.debounce = { try await Task.sleep(for: .seconds(60)) }
+        f.scope.persistence.saver = { payload, workspace, count in
+            written.append(payload)
+            return try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+        }
+        f.scope.drafts.restore(tabID: f.session.tabID, text: "Returned", message: "", strategy: .prependAlways)
+        let deadline = try XCTUnwrap(f.session.saveDeadline)
+        f.session.appendItem(.init(kind: .assistant, text: "More output", sequenceIndex: 2))
+        XCTAssertEqual(f.session.saveDeadline, deadline, "New output must not move the deadline")
+
+        f.session.saveDeadline = .now
+        f.session.appendItem(.init(kind: .assistant, text: "Even more output", sequenceIndex: 3))
+        await f.session.saveDebounceTask?.value
+        XCTAssertEqual(written.map { $0.pendingComposerQueueRecovery?.map(\.text) }, [["Returned"]])
+        XCTAssertNil(f.session.saveDeadline, "The next change starts a new wait")
+    }
+
     func testRunHookPersistsWithoutPresentationAndRetainsScopeUntilDebounceSettles() async throws {
         var fixture: Fixture? = try Fixture()
         let root = try XCTUnwrap(fixture?.root)

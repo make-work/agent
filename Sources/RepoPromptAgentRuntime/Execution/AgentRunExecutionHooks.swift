@@ -336,9 +336,11 @@ package struct AgentRunCoreHooks {
         self.terminalSettlement = terminalSettlement
         self.continuation = continuation
     }
+}
 
-    @MainActor
-    package func prepareNonCodexTurnInputs(
+@MainActor
+package extension AgentRunCoreHooks {
+    func prepareNonCodexTurnInputs(
         session: AgentTabSession,
         attachments turnAttachments: [AgentFileAttachment],
         initialUserMessage: String,
@@ -355,8 +357,7 @@ package struct AgentRunCoreHooks {
         return reservationID
     }
 
-    @MainActor
-    package func commitAcquireFailure(
+    func commitAcquireFailure(
         session: AgentTabSession,
         outcome: MCPBootstrapLeaseAcquireFailureOutcome,
         runID: UUID,
@@ -388,9 +389,8 @@ package struct AgentRunCoreHooks {
     /// Ends a run that wrote nothing. Its first message then goes back instead of staying in the
     /// history as if it was sent. A run that Stop is ending keeps its row.
     /// - Returns: whether the message went back.
-    @MainActor
     @discardableResult
-    package func commitUnsent(
+    func commitUnsent(
         _ request: AgentRunTerminalCommitBarrier.Request,
         session: AgentTabSession,
         barrier: AgentRunTerminalCommitBarrier,
@@ -402,23 +402,44 @@ package struct AgentRunCoreHooks {
         // Its files stay with the row until it goes back.
         if opening != nil, request.attachmentReservationID != nil { request.attachmentDisposition = .keepFiles }
         guard await barrier.commit(request) != nil, let opening else { return false }
+        return returnOpening(
+            opening, session: session,
+            message: "The agent did not start. Your message was restored.",
+            returnWaiting: returnWaiting
+        )
+    }
+
+    /// Gives back the first message of an ended run that wrote nothing.
+    /// - Parameter showsReasonIfKept: adds `message` as an error when the row has to stay, for a run that ended without one.
+    /// - Returns: whether the message went back.
+    @discardableResult
+    func returnOpening(
+        _ opening: AgentRunOpeningInput,
+        session: AgentTabSession,
+        message: String,
+        showsReasonIfKept: Bool = false,
+        returnWaiting: @MainActor () -> Void = {}
+    ) -> Bool {
         // Every return goes on top of the last, so what waited behind this message goes back first.
         returnWaiting()
         guard let index = session.items.firstIndex(where: { $0.id == opening.rowID }) else { return false }
         let waitedBehind = session.items[(index + 1)...].filter { $0.kind == .user }.map(\.id)
         queuedWorkRecovery.restoreRouteRefusedUnsentTurn(
-            session, opening.rowID,
-            "The agent did not start. Your message was restored.",
-            .init(peer: opening.peer, returnedRows: Set(waitedBehind))
+            session, opening.rowID, message, .init(peer: opening.peer, returnedRows: Set(waitedBehind))
         )
-        return !session.items.contains { $0.id == opening.rowID }
+        guard session.items.contains(where: { $0.id == opening.rowID }) else { return true }
+        if showsReasonIfKept {
+            session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
+            session.isDirty = true
+            persistence.scheduleSave(session)
+        }
+        return false
     }
 
     /// Binds the terminal settlement surface to the exact originating object.
     ///
     /// The returned value retains that object directly and never re-resolves it through the tab dictionary.
-    @MainActor
-    package func bindTerminalSession(
+    func bindTerminalSession(
         _ session: AgentTabSession
     ) -> AgentRunTerminalSessionBinding {
         let tabID = session.tabID
