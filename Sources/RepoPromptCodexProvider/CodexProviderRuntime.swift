@@ -1,9 +1,13 @@
 import Foundation
+import RepoPromptShared
 
 package enum CodexProviderRuntime {
+    /// Starts every message about a runtime that could not launch. Callers recognize the failure by it.
+    package static let launchFailurePrefix = "\(MCPFilesystemIdentity.current.shortDisplayName) could not start Codex:"
+
     package static func isCodexExecutableUnavailableMessage(_ message: String) -> Bool {
         message.trimmingCharacters(in: .whitespacesAndNewlines)
-            .hasPrefix("RepoPrompt could not start Codex:")
+            .hasPrefix(launchFailurePrefix)
     }
 
     package enum Source: Equatable {

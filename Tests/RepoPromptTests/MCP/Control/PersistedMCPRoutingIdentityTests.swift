@@ -560,10 +560,9 @@ import RepoPromptSettingsCore
         /// Runs the real tools, so the answers must match what the window shows.
         @MainActor
         func testBindingAndTabsAreListedWhileMainThreadIsBlocked() async throws {
-            // Presence reads the displayed chat, so listing waits for the main thread while it is on.
             let settings = GlobalSettingsStore.shared
             let hadPresence = settings.optionalFeatures().isOn(.operatorPresence)
-            settings.setFeatures([.operatorPresence: false])
+            settings.setFeatures([.operatorPresence: true])
             defer { settings.setFeatures([.operatorPresence: hadPresence]) }
             let window = try await makeSoleRoutableWindow()
             let connection = try await makeProductionMCPConnection(
