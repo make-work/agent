@@ -17,20 +17,3 @@ extension FileTreeOption {
         }
     }
 }
-
-// MARK: - CodeMapUsage Caption Extension
-
-extension CodeMapUsage {
-    var caption: String {
-        switch self {
-        case .none:
-            "No code structure extraction"
-        case .selected:
-            "Replaces full file contents with codemaps"
-        case .auto:
-            "Automatically extract for supported languages"
-        case .complete:
-            "Extract complete structure from all files"
-        }
-    }
-}

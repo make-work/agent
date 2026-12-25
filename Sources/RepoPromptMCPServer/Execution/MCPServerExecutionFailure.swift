@@ -63,7 +63,7 @@ package struct MCPServerExecutionFailure {
             let abandoned = busyContext.reason == .abandoned
             if limitReached {
                 limitReachedWindowID = windowID
-                message = "Window \(windowID) reached its limit of one released cancellation-ignoring structure provider. Wait for it to settle or restart RepoPrompt CE."
+                message = "Window \(windowID) reached its limit of one released operation that ignored cancellation. Wait for it to settle or restart RepoPrompt CE."
             } else if abandoned {
                 message = "A prior canceled MCP operation for window \(windowID) is still settling. Retry after the bounded recovery wait."
             } else {

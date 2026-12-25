@@ -3118,7 +3118,7 @@ func printUsage() {
           app_settings op=set key=<k> value=<v>        Write; use JSON for fractions/null
           app_settings op=options key=<k> [agent=<a>]  Candidate values for keys that advertise options_available
           Operations: list, get, set, options
-          Groups: ui, prompt_packaging, editing, models, context_builder, mcp
+          Groups: ui, prompt_packaging, models, context_builder, mcp, file_system, agent_mode, notifications
 
         apply_edits - Find/replace in files (JSON args required)
           __RPCE_CLI__ -c apply_edits -j '{"path":"f.ts","search":"old","replace":"new"}'
@@ -3503,16 +3503,6 @@ func printVersion() {
                 result["command"] = "refresh"
             case .exit:
                 result["command"] = "exit"
-            case .history:
-                result["command"] = "history"
-            case .showSettings:
-                result["command"] = "showSettings"
-            case let .setSetting(name, value):
-                result["command"] = "setSetting"
-                result["name"] = name
-                result["value"] = value as Any
-            case .clearScreen:
-                result["command"] = "clearScreen"
             case .status:
                 result["command"] = "status"
             case .pwd:

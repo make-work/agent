@@ -101,7 +101,7 @@ struct WorkflowPresetsSettingsView: View {
                 .font(.title2)
                 .fontWeight(.semibold)
 
-            Text("Reusable presets for the copy-to-paste and built-in chat workflows. Each preset bundles a system prompt (where applicable), code-map / file-tree / git-diff options, and stored prompts. These don't affect Agent Mode.")
+            Text("Reusable presets for the copy-to-paste and built-in chat workflows. Each preset bundles a system prompt (where applicable), file-tree / git-diff options, and stored prompts. These don't affect Agent Mode.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
