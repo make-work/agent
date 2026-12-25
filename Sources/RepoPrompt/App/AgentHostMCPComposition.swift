@@ -45,9 +45,15 @@ extension MCPHostRouteResources {
         else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
+        let routeToolSupport: MCPRouteToolSupport = tabClients == nil
+            ? MCPIndependentHostCapabilities.independentRouteToolSupport
+            : .unrestricted
         if usesHostCapabilities, let existing = catalogHandle, await hasActiveCatalog() {
             guard hasHostTransport(service) else { throw RegistrationFailure.differentCatalog }
             return existing
+        }
+        if let reusable = reusableHostCatalog(for: service, routeToolSupport: routeToolSupport) {
+            return try await registerCatalog(reusable)
         }
         let fileTools = MCPIndependentHostCapabilities.fileTools
         let binder = makeToolBinder(
@@ -176,9 +182,6 @@ extension MCPHostRouteResources {
                 await MCPAskUserPresentationCoordinator.shared.cancel(requestID: requestID)
             }
         )
-        let routeToolSupport: MCPRouteToolSupport = tabClients == nil
-            ? MCPIndependentHostCapabilities.independentRouteToolSupport
-            : .unrestricted
         do {
             return try await registerCatalog(MCPAppToolCatalogRegistration(
                 windowID: identity.routeID, routeToolSupport: routeToolSupport, providers: [], sharedBindings: bindings, runtime: binder,
@@ -187,10 +190,13 @@ extension MCPHostRouteResources {
                 }
             ))
         } catch RegistrationFailure.differentCatalog {
-            guard usesHostCapabilities, let existing = catalogHandle, await hasActiveCatalog(), hasHostTransport(service) else {
-                throw RegistrationFailure.differentCatalog
+            if usesHostCapabilities, let existing = catalogHandle, await hasActiveCatalog(), hasHostTransport(service) {
+                return existing
             }
-            return existing
+            if let reusable = reusableHostCatalog(for: service, routeToolSupport: routeToolSupport) {
+                return try await registerCatalog(reusable)
+            }
+            throw RegistrationFailure.differentCatalog
         }
     }
 

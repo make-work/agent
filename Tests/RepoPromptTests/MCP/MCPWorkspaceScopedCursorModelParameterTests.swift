@@ -1254,11 +1254,12 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         window: WindowState,
         openCodeOneShotObservationProvider: AgentMCPModelParameterSupport.OneShotObservationProvider? = nil
     ) -> AgentManageMCPToolService {
-        AgentManageMCPToolService(
+        let connectionID = UUID()
+        return AgentManageMCPToolService(
             toolName: MCPWindowToolName.agentManage,
             captureRequestMetadata: {
                 MCPServerViewModel.RequestMetadata(
-                    connectionID: UUID(),
+                    connectionID: connectionID,
                     clientName: "release-gated-cursor-model-parameters",
                     windowID: window.windowID
                 )
@@ -1281,11 +1282,12 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         successfulStart: Bool = false,
         observeSuccessfulStart: (([ACPModelParameterSelection]) -> Void)? = nil
     ) -> AgentRunMCPToolService {
+        let connectionID = UUID()
         var service = AgentRunMCPToolService(
             toolName: MCPWindowToolName.agentRun,
             captureRequestMetadata: {
                 MCPServerViewModel.RequestMetadata(
-                    connectionID: UUID(),
+                    connectionID: connectionID,
                     clientName: "release-gated-cursor-model-parameters",
                     windowID: window.windowID
                 )

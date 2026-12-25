@@ -954,6 +954,20 @@ final class MCPHostRouteResources {
         routeState.withLockUnchecked { $0.installedCatalog?.hostTransport === candidate }
     }
 
+    nonisolated func reusableHostCatalog(
+        for service: MCPService,
+        routeToolSupport: MCPRouteToolSupport
+    ) -> MCPAppToolCatalogRegistration? {
+        routeState.withLockUnchecked { state in
+            guard let installed = state.installedCatalog,
+                  installed.ownsHostInteractions,
+                  installed.hostTransport === service,
+                  installed.routeToolSupport == routeToolSupport
+            else { return nil }
+            return installed.registration
+        }
+    }
+
     /// Resolve only through the installed catalog's canonical execution adapter. The caller
     /// still checks the returned writer against the connection's immutable binding receipt.
     func resolveHostModelEndpoint(_ metadata: MCPRequestMetadata) -> ModelEndpoint? {
