@@ -114,7 +114,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         private var configurationTestControlRequest: (@Sendable ([String: Any]) async throws -> [String: Any])?
         private var configurationTestWrite: (@Sendable (Data) throws -> Void)?
         private var configurationTestInputClosed = false
-        private var configurationTestBeforeApplicationErrorReturn: (@Sendable () async -> Void)?
         private var configurationTestBeforeProofSend: (@Sendable () async -> Void)?
         private var configurationTestBeforeShutdownCompletion: (@Sendable () async -> Void)?
     #endif
@@ -521,9 +520,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                   intentGeneration == latestFlagSettingsIntentGeneration,
                   requestGeneration == flagSettingsRequestGeneration
             else { return .superseded }
-            #if DEBUG
-                await configurationTestBeforeApplicationErrorReturn?()
-            #endif
             throw NativeAgentRuntimeConfigurationFailure(underlyingError: error)
         }
     }
@@ -2437,10 +2433,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         /// Hold the actual shutdown producer before its final PID/configuration/event cleanup.
         package func test_setBeforeShutdownCompletion(_ action: @escaping @Sendable () async -> Void) {
             configurationTestBeforeShutdownCompletion = action
-        }
-
-        package func test_setBeforeApplicationErrorReturn(_ action: @escaping @Sendable () async -> Void) {
-            configurationTestBeforeApplicationErrorReturn = action
         }
 
         /// Pauses at controller entry, before the non-suspending proof-check/write segment.
