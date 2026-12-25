@@ -5469,6 +5469,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.awaitPendingClaudeResumeTransferIfNeeded(for: session)
 
         XCTAssertFalse(session.draftText.contains("uncertain coop B"))
+        XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == "uncertain coop B" }), 1)
         XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .failed)
         let sentCount = await controller.sentCount
         XCTAssertEqual(sentCount, 2, "Uncertain cooperative write must never auto-resend or fall back to a standard send")

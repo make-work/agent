@@ -371,7 +371,10 @@
             XCTAssertFalse(chat.items.contains { $0.id == id })
             older.request = nil
 
-            XCTAssertTrue(chat.withdrawUnsentRows([id, waiting.id]))
+            XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: chat))
+            XCTAssertTrue(chat.withdrawUnsentRows([id]))
+            XCTAssertFalse(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: chat))
+            XCTAssertTrue(chat.withdrawUnsentRows([waiting.id]))
             let saved = AgentSessionTranscriptRefreshRuntime.persistableTranscriptSnapshot(
                 for: chat, workingItems: chat.items, existingTranscript: chat.transcript, importPolicy: .canonical
             )

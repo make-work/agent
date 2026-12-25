@@ -557,9 +557,9 @@ package extension AgentTabSession {
     func withdrawUnsentRows(_ ids: Set<UUID>, includingNonLocal: Bool = false) -> Bool {
         guard !ids.isEmpty else { return false }
         var rows = items.filter { ids.contains($0.id) && $0.kind == .user && (includingNonLocal || !$0.hasNonLocalProvenance) }.map(\.id)
-        if rows.count < ids.count {
+        let missing = ids.subtracting(liveItemIDs)
+        if !missing.isEmpty {
             // Older requests may already live only in the compacted transcript.
-            let missing = ids.subtracting(items.map(\.id))
             rows += transcript.turns.compactMap { turn in
                 guard let request = turn.request, missing.contains(request.id),
                       includingNonLocal || !request.hasNonLocalProvenance else { return nil }
@@ -570,8 +570,12 @@ package extension AgentTabSession {
         for id in rows.reversed() {
             retireRequestTurn(id)
             // Each removal can rebuild the chat at once and trim older rows, which moves the others.
-            guard let index = items.lastIndex(where: { $0.id == id }) else { continue }
-            _ = removeItem(at: index)
+            if let index = items.lastIndex(where: { $0.id == id }) {
+                _ = removeItem(at: index)
+            } else {
+                // No live row removal will invalidate the cached presentation for this request.
+                finishIncrementalSourceItemsMutation(.structural)
+            }
         }
         let withdrawn = Set(rows)
         pendingTurnRuntimeAnchors.removeAll { withdrawn.contains($0.userItemID) }
