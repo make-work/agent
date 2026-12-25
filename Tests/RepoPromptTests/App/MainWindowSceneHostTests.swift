@@ -732,7 +732,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             try await open(workspace, tabID: tab.id, in: state)
 
             window.deminiaturize(nil)
-            func composer() -> AttachmentAwareTextView? {
+            @MainActor func composer() -> AttachmentAwareTextView? {
                 view.layoutSubtreeIfNeeded()
                 return descendants(view).lazy.compactMap { $0 as? AttachmentAwareTextView }.first
             }
