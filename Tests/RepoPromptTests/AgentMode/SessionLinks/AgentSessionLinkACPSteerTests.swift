@@ -1927,6 +1927,33 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Original", "First"])
     }
 
+    func testCheckoutChangeLeavesQueuedDirectSendVisibleWithoutSendingIt() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let text = "Only for the original checkout"
+        try await queueDirectSend(text, in: fixture)
+
+        // An execution-location change holds the queue until the old run ends and the new binding is published.
+        session.isChangingExecutionLocation = true
+        session.stopState.invalidateScheduledStarts()
+        fixture.scheduler.complete(1)
+        try await AsyncTestWait.waitUntil("old run settled") {
+            !session.runState.isActive && session.activeRunOwnership == nil
+        }
+        XCTAssertTrue(session.hasDirectFollowUps)
+        session.worktreeBindings = [.init(
+            id: "binding", repositoryID: "repo", repoKey: "repo", logicalRootPath: fixture.directory.path,
+            worktreeID: "other", worktreeRootPath: fixture.directory.appendingPathComponent("other").path, source: "test"
+        )]
+        session.isChangingExecutionLocation = false
+        try await AsyncTestWait.waitUntil("checkout refusal settled") { !session.hasDirectFollowUps }
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == text })
+        XCTAssertEqual(session.items.count(where: { $0.kind == .system && $0.text.contains("checkout changed") && $0.text.contains(text) }), 1)
+    }
+
     func testStopWithdrawsQueuedDirectSend() async throws {
         let fixture = try await makeRealFixture(providerID: .antigravity)
         let session = fixture.session

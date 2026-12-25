@@ -229,6 +229,8 @@ struct AgentSessionResidentInput {
                 guard let writer = AgentSessionRuntimeStore.WriterReceipt(originatingCommand) else { return busy }
                 let stop = AgentRunStartStopFence(session: session)
                 let provider = session.selectedAgent
+                // A checkout switch cancels the run without replacing the writer or stopping its queue.
+                let checkout = session.worktreeBindings
                 let queued = session.enqueueDirectFollowUp { @MainActor [weak runtime = runtime, weak session] in
                     guard await context.revalidate?() ?? true else { return }
                     guard let runtime, let session, session.selectedAgent == provider,
@@ -236,12 +238,28 @@ struct AgentSessionResidentInput {
                           writer.disposition(for: session) == .current,
                           let command = runtime.admit(endpoint: endpoint),
                           command.writer.session === session else { return }
-                    _ = await Self(runtime: runtime).submit(
+                    let outcome = await Self(runtime: runtime).submit(
                         session: session, endpoint: endpoint, displayText: displayText, frame: frame,
                         workflow: workflow, attachments: attachments, externalInputMetadata: externalInputMetadata,
-                        originatingCommand: command, context: context, drainingDirectSend: true,
-                        targetIsCurrent: targetIsCurrent
-                    )
+                        originatingCommand: command, context: context, drainingDirectSend: true
+                    ) { [weak session] in
+                        targetIsCurrent() && session?.worktreeBindings == checkout
+                    }
+                    guard session.worktreeBindings != checkout, command.isCurrent, targetIsCurrent(),
+                          stop.permitsQueuedDelivery(to: session) else { return }
+                    // The checkout can also change while saving. Never label a possible write as refused.
+                    switch outcome {
+                    case .active, .idle(.blocked(.persistenceIndeterminate), _): return
+                    case let .idle(.delivered(delivery), _):
+                        guard delivery.deliveryState == .persisted || delivery.physicalDispatch == .notAttempted else { return }
+                    case .refused, .idle(.blocked, _): break
+                    }
+                    session.appendItem(.system(
+                        "Queued message not delivered because the checkout changed.\n\n\(displayText)",
+                        sequenceIndex: session.nextSequenceIndex
+                    ))
+                    runtime.scheduleSave(for: session)
+                    runtime.requestUIRefresh(tabID: session.tabID, urgent: true)
                 }
                 guard queued else { return busy }
                 return .active(.acpQueued, .delivered(.queuedFollowUp), itemID: nil)
