@@ -379,8 +379,8 @@ extension WorkspaceFilesViewModel {
                             expectedCurrent: [request.relativePath: commit.expectedStoredSlices]
                         ) != nil else {
                             if await isSliceMoveAlreadySaved(
-                                commit.ranges, scope: commit.scope, rootPath: request.physicalRootPath,
-                                relativePath: request.relativePath, modificationTime: loadedSnapshot.modificationTime
+                                commit, rootPath: request.physicalRootPath, relativePath: request.relativePath,
+                                modificationTime: loadedSnapshot.modificationTime
                             ) { continue }
                             return
                         }
