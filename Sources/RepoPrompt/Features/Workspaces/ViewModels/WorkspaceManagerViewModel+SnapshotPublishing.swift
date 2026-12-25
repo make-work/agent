@@ -993,37 +993,6 @@ extension WorkspaceManagerViewModel {
         return true
     }
 
-    nonisolated static func rebasedStoredSelectionSlices(
-        _ selection: StoredSelection,
-        for fullPath: String,
-        transform: ([LineRange]) -> [LineRange]
-    ) -> StoredSelection? {
-        guard let standardizedFullPath = StoredSelectionPathNormalization.standardizedPath(fullPath) else {
-            return nil
-        }
-
-        let normalizedSlices = StoredSelectionPathNormalization.standardizedSlices(selection.slices)
-        guard let existingRanges = normalizedSlices[standardizedFullPath] else {
-            return nil
-        }
-
-        let nextRanges = SliceRangeMath.normalize(transform(existingRanges))
-        var nextSlices = normalizedSlices
-        if nextRanges.isEmpty {
-            nextSlices.removeValue(forKey: standardizedFullPath)
-        } else {
-            nextSlices[standardizedFullPath] = nextRanges
-        }
-
-        guard nextSlices != selection.slices else { return nil }
-        return StoredSelection(
-            selectedPaths: selection.selectedPaths,
-            manualCodemapPaths: selection.manualCodemapPaths,
-            slices: nextSlices,
-            codemapAutoEnabled: selection.codemapAutoEnabled
-        )
-    }
-
     nonisolated static func normalizedPresetPath(_ rawPath: String) -> String? {
         WorkspacePresetSelectionComparison.normalizedLegacyComparisonPath(rawPath)
     }
@@ -1039,41 +1008,9 @@ extension WorkspaceManagerViewModel {
     }
 
     @MainActor
-    func dropSlicesForFileAcrossTabs(fullPath: String) {
-        rebaseSlicesForFileAcrossTabs(fullPath: fullPath) { _ in [] }
-    }
-
-    @MainActor
     func rebaseSlicesForFileAcrossTabs(
         fullPath: String,
-        transform: ([LineRange]) -> [LineRange]
-    ) {
-        guard let workspaceID = activeWorkspaceID,
-              let wi = workspaces.firstIndex(where: { $0.id == workspaceID }) else { return }
-
-        let tabs = workspaces[wi].composeTabs
-        guard !tabs.isEmpty else { return }
-
-        for var tab in tabs {
-            #if DEBUG
-                MCPApplyEditsRebaseProbeRecorder.recordTabInspection(fullPath: fullPath)
-            #endif
-            guard !tab.selection.slices.isEmpty,
-                  let nextSelection = Self.rebasedStoredSelectionSlices(tab.selection, for: fullPath, transform: transform)
-            else { continue }
-
-            tab.selection = nextSelection
-            tab.lastModified = Date()
-            #if DEBUG
-                MCPApplyEditsRebaseProbeRecorder.recordTabWrite(fullPath: fullPath)
-            #endif
-            updateComposeTabStoredOnly(tab)
-        }
-    }
-
-    @MainActor
-    func rebaseSlicesForFileAcrossTabs(
-        fullPath: String,
+        change: SavedLineRangeChange,
         asyncTransform: @Sendable (UUID, [LineRange]) async -> [LineRange]
     ) async {
         guard let standardizedFullPath = StoredSelectionPathNormalization.standardizedPath(fullPath),
@@ -1082,14 +1019,26 @@ extension WorkspaceManagerViewModel {
         let targets = workspace.composeTabs.map {
             (identity: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: $0.id), fullPath: standardizedFullPath)
         }
-        await rebaseSlicesForFilesAcrossTabs(targets: targets) { identity, _, ranges in
+        await rebaseSlicesForFilesAcrossTabs(targets: targets, change: change) { identity, _, ranges in
             await asyncTransform(identity.tabID, ranges)
         }
     }
 
+    /// The two versions of a file, by modification time, that a range move goes between.
+    struct SavedLineRangeChange {
+        let filePath: String
+        let source: Double
+        let loaded: Double
+    }
+
+    /// The file version each tab's ranges were last moved to, shared by every window because
+    /// each of them handles the same file change.
+    @MainActor private static var savedLineRangeVersions: [String: Double] = [:]
+
     @MainActor
     func rebaseSlicesForFilesAcrossTabs(
         targets: [(identity: WorkspaceSelectionIdentity, fullPath: String)],
+        change: SavedLineRangeChange,
         asyncTransform: @Sendable (WorkspaceSelectionIdentity, String, [LineRange]) async -> [LineRange]
     ) async {
         var seen = Set<String>()
@@ -1099,10 +1048,14 @@ extension WorkspaceManagerViewModel {
             }
             let dedupeKey = "\(target.identity.workspaceID.uuidString):\(target.identity.tabID.uuidString):\(standardizedFullPath)"
             guard seen.insert(dedupeKey).inserted else { continue }
+            let versionKey = "\(dedupeKey):\(change.filePath)"
             #if DEBUG
                 MCPApplyEditsRebaseProbeRecorder.recordTabInspection(fullPath: standardizedFullPath)
             #endif
             for _ in 0 ..< 3 {
+                // Another window already moved these ranges to this version or past the old one.
+                let previousVersion = Self.savedLineRangeVersions[versionKey]
+                if let previousVersion, previousVersion == change.loaded || previousVersion > change.source { break }
                 guard let currentTab = composeTab(for: target.identity),
                       !currentTab.selection.slices.isEmpty
                 else { break }
@@ -1125,6 +1078,8 @@ extension WorkspaceManagerViewModel {
                 }
                 guard nextSlices != latestTab.selection.slices else { break }
 
+                // Claimed before the write suspends, so no other window can start from its result.
+                Self.savedLineRangeVersions[versionKey] = change.loaded
                 let expectedSelection = latestTab.selection
                 let nextSelection = StoredSelection(
                     selectedPaths: expectedSelection.selectedPaths,
@@ -1149,7 +1104,10 @@ extension WorkspaceManagerViewModel {
                         inWorkspaceID: target.identity.workspaceID
                     ) ? nextSelection : expectedSelection
                 }
-                guard persistedSelection == nextSelection else { continue }
+                guard persistedSelection == nextSelection else {
+                    Self.savedLineRangeVersions[versionKey] = previousVersion
+                    continue
+                }
                 #if DEBUG
                     MCPApplyEditsRebaseProbeRecorder.recordTabWrite(fullPath: standardizedFullPath)
                 #endif

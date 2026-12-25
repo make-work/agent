@@ -400,6 +400,10 @@ extension WorkspaceFilesViewModel {
                             mode: .setPaths,
                             expectedCurrent: [request.relativePath: commit.expectedStoredSlices]
                         ) != nil else {
+                            if await isSliceMoveAlreadySaved(
+                                commit, rootPath: request.physicalRootPath, relativePath: request.relativePath,
+                                modificationTime: loadedSnapshot.modificationTime
+                            ) { continue }
                             return
                         }
                     } catch {
@@ -414,6 +418,9 @@ extension WorkspaceFilesViewModel {
                 let targets = stillCurrentTargets.map { (identity: $0.identity, fullPath: $0.logicalFullPath) }
                 await workspaceManager?.rebaseSlicesForFilesAcrossTabs(
                     targets: targets,
+                    change: .init(
+                        filePath: fullPath, source: sourceSnapshot.modificationTime, loaded: loadedSnapshot.modificationTime
+                    ),
                     asyncTransform: { identity, logicalFullPath, currentRanges in
                         if let commit = partitionCommits.first(where: { commit in
                             guard let target = commit.hiddenSessionTarget else { return false }
