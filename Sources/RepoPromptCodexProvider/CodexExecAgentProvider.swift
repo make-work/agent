@@ -4,6 +4,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptProcess
+import RepoPromptShared
 
 package final class CodexExecAgentProvider: HeadlessAgentProvider {
     private enum StreamRetryAction {
@@ -964,7 +965,7 @@ package final class CodexExecAgentProvider: HeadlessAgentProvider {
         let lower = stderr.lowercased()
         if lower.contains("command not found") || lower.contains("no such file") {
             return AIProviderError.invalidConfiguration(
-                detail: "The selected Codex runtime could not be started. Reinstall RepoPrompt CE or configure a valid explicit override."
+                detail: "The selected Codex runtime could not be started. Reinstall \(MCPFilesystemIdentity.current.productDisplayName) or configure a valid explicit override."
             )
         }
         if lower.contains("not authenticated") || lower.contains("unauthorized") {

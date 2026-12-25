@@ -61,7 +61,7 @@ package actor CodexAppServerClient {
             else {
                 return message
             }
-            return "\(message) The active Codex runtime rejected RepoPrompt's required \(method) request shape. Reinstall or update RepoPrompt CE; if a local Codex executable is configured, update it or switch back to the bundled runtime."
+            return "\(message) The active Codex runtime rejected \(MCPFilesystemIdentity.current.shortDisplayName)'s required \(method) request shape. Reinstall or update \(MCPFilesystemIdentity.current.productDisplayName); if a local Codex executable is configured, update it or switch back to the bundled runtime."
         }
     }
 
@@ -1628,11 +1628,11 @@ package actor CodexAppServerClient {
         return switch failure.code {
         case Int(ENOENT):
             .executableUnavailable(
-                "RepoPrompt could not start Codex: the selected runtime could not be started. Reinstall RepoPrompt CE or configure a valid explicit override."
+                "RepoPrompt could not start Codex: the selected runtime could not be started. Reinstall \(MCPFilesystemIdentity.current.productDisplayName) or configure a valid explicit override."
             )
         case Int(EACCES):
             .executableUnavailable(
-                "RepoPrompt could not start Codex: permission was denied when starting the selected runtime. Reinstall RepoPrompt CE or configure a valid explicit override."
+                "RepoPrompt could not start Codex: permission was denied when starting the selected runtime. Reinstall \(MCPFilesystemIdentity.current.productDisplayName) or configure a valid explicit override."
             )
         default:
             nil
