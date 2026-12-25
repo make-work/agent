@@ -163,7 +163,7 @@ import RepoPromptAgentRuntime
             XCTAssertFalse(Admission.hard("needs review").isAdmissible(forcing: true))
         }
 
-        @MainActor
+        @AgentSessionActor
         func testExpiredPreviewCannotPublishDiscoveredSkillsButOrdinaryRefreshStillCan() async throws {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             let commands = root.appendingPathComponent(".claude/commands")
@@ -273,7 +273,7 @@ import RepoPromptAgentRuntime
             }
         }
 
-        @MainActor
+        @AgentSessionActor
         func testReadyCutoffExcludesOnlyExactCurrentInputAndOwnNotices() {
             let session = AgentTabSession(tabID: UUID())
             let cutoff = AgentChatItem.user("earlier input", sequenceIndex: 0)
@@ -524,7 +524,7 @@ import RepoPromptAgentRuntime
         }
 
         @MainActor
-        func testHandoverOffersTheHistoryToolOnlyWhileItIsOn() {
+        func testHandoverOffersTheHistoryToolOnlyWhileItIsOn() async {
             let settings = GlobalSettingsStore.shared
             defer { settings.setFeatures([.history: false]) }
             let viewModel = AgentModeViewModel(
@@ -536,12 +536,14 @@ import RepoPromptAgentRuntime
                 connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
                 mcpServerEnabler: { true }
             )
-            let session = viewModel.session(for: UUID())
+            await viewModel.test_ensureRuntimeBootstrapped()
+            let session = await viewModel.session(for: UUID())
             for isOn in [true, false, true] {
                 settings.setFeatures([.history: isOn])
-                XCTAssertEqual(
-                    viewModel.linkExecutionRuntime.providerSwitchHistoryToolAllowed(session, destination: .codexExec), isOn
-                )
+                let allowed = await AgentSessionActor.run {
+                    viewModel.test_linkExecution.providerSwitchHistoryToolAllowed(session, destination: .codexExec)
+                }
+                XCTAssertEqual(allowed, isOn)
             }
         }
 
@@ -959,7 +961,7 @@ import RepoPromptAgentRuntime
             }
         }
 
-        @MainActor
+        @AgentSessionActor
         func testBannerProjectionAndActionTargetUsePlainValuesWithoutLiveSessionExposure() throws {
             let scope = AgentSessionRuntimeStore().makeScope()
             let runtime = scope.handoff
@@ -1046,7 +1048,7 @@ import RepoPromptAgentRuntime
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     final class AgentSkillCatalogStartupBenchmarkTests: XCTestCase {
         func testDirectScanContentAndProviderPrecedence() async throws {
             let fixture = try SkillScanFixture()
@@ -1073,7 +1075,7 @@ import RepoPromptAgentRuntime
             let catalog = fixture.catalog()
             let winner = try XCTUnwrap(fixture.expected().first { $0.name == "shared-startup" })
             let updatedTemplate = winner.template + "\nReplacement generation"
-            catalog.test_beforeSecondRoot = { @MainActor in
+            catalog.test_beforeSecondRoot = { @AgentSessionActor in
                 catalog.test_beforeSecondRoot = nil
                 do {
                     try updatedTemplate.write(to: winner.fileURL, atomically: true, encoding: .utf8)
@@ -1106,7 +1108,7 @@ import RepoPromptAgentRuntime
             defer { fixture.remove() }
             let catalog = fixture.catalog()
             var caller: Task<Void, Never>?
-            catalog.test_beforeSecondRoot = { @MainActor in
+            catalog.test_beforeSecondRoot = { @AgentSessionActor in
                 caller?.cancel()
             }
             caller = Task {
@@ -1163,7 +1165,7 @@ import RepoPromptAgentRuntime
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     private final class SkillScanFixture {
         let root: URL
         let workspace: URL
