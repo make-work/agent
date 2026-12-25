@@ -367,8 +367,6 @@ extension MCPServerViewModel {
                         tokens: tokenCount,
                         renderMode: autoRenderMode,
                         ranges: rangesDTOs,
-                        isAuto: false,
-                        codemapOrigin: nil,
                         copyPreset: nil,
                         rootPath: metadata.rootPath,
                         pathWithinRoot: metadata.pathWithinRoot
@@ -445,14 +443,10 @@ extension MCPServerViewModel {
                 status: status,
                 invalidPaths: invalid.isEmpty ? nil : invalid,
                 blocks: blocks,
-                codeStructure: nil,
                 fileSlices: filesReply.fileSlices,
                 summary: filesReply.summary,
-                userCopyCodeMapUsage: filesReply.userCopyCodeMapUsage,
-                userChatCodeMapUsage: filesReply.userChatCodeMapUsage,
                 userCopyTokens: filesReply.userCopyTokens,
                 userChatTokens: filesReply.userChatTokens,
-                normalizedCodeMapUsage: filesReply.normalizedCodeMapUsage,
                 tokenStats: tokenStats,
                 tokenAccounting: tokenAccounting,
                 copyPresetProjection: filesReply.copyPresetProjection

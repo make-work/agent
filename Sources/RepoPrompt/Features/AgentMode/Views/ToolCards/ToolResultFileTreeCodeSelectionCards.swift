@@ -246,8 +246,7 @@ struct ManageSelectionResultCard: View {
         guard let summary = dto?.summary else { return nil }
         let parts = [
             "\(summary.fullCount) full",
-            "\(summary.sliceCount) sliced",
-            "\(summary.codemapCount) codemap"
+            "\(summary.sliceCount) sliced"
         ]
         return parts.joined(separator: " • ")
     }
@@ -316,7 +315,6 @@ struct WorkspaceContextResultCard: View {
         if !dto.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { sections.append("prompt") }
         if dto.selection != nil { sections.append("selection") }
         if dto.fileTree != nil { sections.append("file tree") }
-        if dto.codeStructure != nil { sections.append("code structure") }
         if dto.fileBlocks?.isEmpty == false { sections.append("file blocks") }
         if dto.copyPreset != nil { sections.append("copy preset") }
         if dto.copyPresets?.isEmpty == false { sections.append("presets") }

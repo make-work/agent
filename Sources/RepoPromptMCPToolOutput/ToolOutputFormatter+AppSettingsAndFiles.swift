@@ -1552,18 +1552,12 @@ package extension ToolOutputFormatter {
                 }
                 out.append("")
 
-                // Selection section (files + codemaps)
-                let hasFilesBreakdown = (ts.filesContent != nil && ts.filesContent! > 0) || (ts.codemaps != nil && ts.codemaps! > 0)
+                // Selection section
                 if selectionPending {
                     out.append("- **Selection**: pending")
-                } else if hasFilesBreakdown {
+                } else if let filesContent = ts.filesContent, filesContent > 0 {
                     out.append("- **Selection**: \(formatTokenCount(ts.files))")
-                    if let filesContent = ts.filesContent, filesContent > 0 {
-                        out.append("  - Files: \(formatTokenCount(filesContent))")
-                    }
-                    if let codemaps = ts.codemaps, codemaps > 0 {
-                        out.append("  - Codemaps: \(formatTokenCount(codemaps))")
-                    }
+                    out.append("  - Files: \(formatTokenCount(filesContent))")
                 } else if ts.files > 0 {
                     out.append("- **Selection**: \(formatTokenCount(ts.files))")
                 }
@@ -1588,7 +1582,7 @@ package extension ToolOutputFormatter {
             }
             if let sel = ctx.selection {
                 if let summary = sel.summary {
-                    let totalCount = summary.fullCount + summary.sliceCount + summary.codemapCount
+                    let totalCount = summary.fullCount + summary.sliceCount
                     let countBreakdown = selectionCountBreakdownText(summary)
                     if totalCount > 0 {
                         if countBreakdown.isEmpty {

@@ -65,8 +65,6 @@ struct CapturedSelectionContext {
                     tokens: metric?.displayTokens ?? 0,
                     renderMode: mode,
                     ranges: entry.lineRanges?.map(ToolResultDTOs.LineRangeDTO.init(range:)),
-                    isAuto: false,
-                    codemapOrigin: nil,
                     copyPreset: nil
                 )
             }
@@ -94,14 +92,13 @@ struct CapturedSelectionContext {
             if !incomplete.isEmpty { notes.append("Partial token estimate for " + incomplete.joined(separator: ", ")) }
             let contentTokens = (selected.summary?.fullTokens ?? 0) + (selected.summary?.sliceTokens ?? 0)
             func stats(_ files: Int, _ content: Int?) -> ToolResultDTOs.TokenStats {
-                .from(breakdown: components, files: files, content: content.flatMap { $0 > 0 ? $0 : nil }, codemaps: nil)
+                .from(breakdown: components, files: files, content: content.flatMap { $0 > 0 ? $0 : nil })
             }
             let scope = ToolResultDTOs.WorktreeScopeDTO.sessionBound(from: lookup.bindingProjection)
             return .init(
                 prompt: include.contains("prompt") ? prompt : "",
                 selection: include.contains("selection") ? selected : nil,
                 fileBlocks: include.contains("files") ? content : nil,
-                codeStructure: nil,
                 fileTree: include.contains("tree") ? .init(rootsCount: assembly.roots.count, usesLegend: true, tree: assembly.fileTreeContent ?? "", note: nil, worktreeScope: scope) : nil,
                 tokenStats: include.contains("tokens") ? stats(selectedTokens, contentTokens) : nil,
                 userTokenStats: nil,
@@ -123,11 +120,8 @@ extension ToolResultDTOs.PromptContextDTO {
             status: status,
             invalidPaths: diagnostics.isEmpty ? nil : diagnostics,
             blocks: fileBlocks,
-            codeStructure: codeStructure,
             fileSlices: selection?.fileSlices,
             summary: selection?.summary,
-            codeMapUsage: selection?.codeMapUsage,
-            userCopyCodeMapUsage: selection?.userCopyCodeMapUsage,
             userCopyTokens: selection?.userCopyTokens,
             tokenStats: tokenStats,
             tokenAccounting: tokenAccounting,

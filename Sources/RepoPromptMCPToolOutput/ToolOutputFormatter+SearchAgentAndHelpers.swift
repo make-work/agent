@@ -1064,7 +1064,6 @@ package extension ToolOutputFormatter {
     private static let selectionSectionOrder: [(key: String, title: String)] = [
         ("full", "Full Files"),
         ("slice", "Slice Files"),
-        ("codemap", "Codemap Files"),
         ("other", "Other Files")
     ]
 
@@ -1081,7 +1080,6 @@ package extension ToolOutputFormatter {
         var parts: [String] = []
         if summary.fullCount > 0 { parts.append("\(summary.fullCount) full") }
         if summary.sliceCount > 0 { parts.append("\(summary.sliceCount) slice") }
-        if summary.codemapCount > 0 { parts.append("\(summary.codemapCount) codemap") }
         return parts.joined(separator: ", ")
     }
 
@@ -1089,7 +1087,6 @@ package extension ToolOutputFormatter {
         var parts: [String] = []
         if summary.fullTokens > 0 { parts.append("full \(summary.fullTokens)") }
         if summary.sliceTokens > 0 { parts.append("slice \(summary.sliceTokens)") }
-        if summary.codemapTokens > 0 { parts.append("codemap \(summary.codemapTokens)") }
         return parts.joined(separator: ", ")
     }
 
@@ -1098,7 +1095,6 @@ package extension ToolOutputFormatter {
             switch info.renderMode {
             case "full": "full"
             case "slice": "slice"
-            case "codemap": "codemap"
             default: "other"
             }
         }
@@ -1110,30 +1106,9 @@ package extension ToolOutputFormatter {
             "[FULL]"
         case "slice":
             "[SLICE]"
-        case "codemap":
-            info.isAuto ? "[CODEMAP auto]" : "[CODEMAP]"
         default:
             "[\(info.renderMode.uppercased())]"
         }
-    }
-
-    /// Returns a concise origin suffix for codemap files, empty for non-codemaps
-    private static func codemapOriginSuffix(for info: ToolResultDTOs.SelectedFileInfo) -> String {
-        guard info.renderMode == "codemap" else { return "" }
-        if let origin = info.codemapOrigin {
-            switch origin {
-            case "auto":
-                return " (auto)"
-            case "manual":
-                return " (manual)"
-            case "selected_mode":
-                return " (selected)"
-            default:
-                return " (\(origin))"
-            }
-        }
-        // Fallback to isAuto if codemapOrigin not set
-        return info.isAuto ? " (auto)" : ""
     }
 
     static func formatRanges(_ ranges: [ToolResultDTOs.LineRangeDTO]) -> String {
@@ -1149,9 +1124,9 @@ package extension ToolOutputFormatter {
 
     /// Style for selection file listing output
     enum SelectionListStyle {
-        /// Path, line ranges, tokens, codemap origin (for power users / manage_selection)
+        /// Path, line ranges, tokens (for power users / manage_selection)
         case detailed
-        /// Path + line ranges only, minimal codemap labels (for workspace_context, embedded summaries)
+        /// Path + line ranges only (for workspace_context, embedded summaries)
         case compact
     }
 
@@ -1201,10 +1176,6 @@ package extension ToolOutputFormatter {
                             parts.append("lines \(formatted)")
                         }
                         parts.append("\(info.tokens) tokens")
-                        let originSuffix = codemapOriginSuffix(for: info)
-                        if !originSuffix.isEmpty {
-                            parts.append(originSuffix.trimmingCharacters(in: .whitespaces))
-                        }
                         let details = parts.joined(separator: " — ")
                         lines.append("• `\(displayPath)` — \(details)")
 
@@ -1212,10 +1183,6 @@ package extension ToolOutputFormatter {
                         if let ranges, !ranges.isEmpty {
                             let formatted = formatRanges(ranges)
                             lines.append("• `\(displayPath)` — lines \(formatted)")
-                        } else if info.renderMode == "codemap" {
-                            let originSuffix = codemapOriginSuffix(for: info)
-                            let codemapLabel = originSuffix.isEmpty ? "codemap" : "codemap\(originSuffix)"
-                            lines.append("• `\(displayPath)` — \(codemapLabel)")
                         } else {
                             // Full file, no slice info; keep it very short
                             lines.append("• `\(displayPath)`")

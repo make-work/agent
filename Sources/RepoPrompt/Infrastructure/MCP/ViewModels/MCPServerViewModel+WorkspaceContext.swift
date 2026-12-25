@@ -143,7 +143,6 @@ extension MCPServerViewModel {
             prompt: prompt,
             selection: selectionDTO,
             fileBlocks: fileBlocks,
-            codeStructure: nil,
             fileTree: fileTreeDTO,
             tokenStats: tokenStatsDTO,
             userTokenStats: nil,

@@ -105,7 +105,7 @@ package struct AgentToolCardRenderSummary: Codable, Equatable {
     }
 
     private static let manageSelectionDetailRegex = try! NSRegularExpression(
-        pattern: #"^[0-9]+ full • [0-9]+ sliced • [0-9]+ codemap(?: • code structure)?$"#
+        pattern: #"^[0-9]+ full • [0-9]+ sliced(?: • [0-9]+ codemap)?(?: • code structure)?$"#
     )
     private static let codeStructureSubtitleRegex = try! NSRegularExpression(
         pattern: #"^(?:[0-9]+ files(?: • [0-9]+ omitted)?(?: • [0-9]+ unmapped)?|selected|[0-9]+ paths?)$"#
@@ -490,9 +490,12 @@ package enum AgentToolCardRenderSummaryBuilder {
         if summary != nil {
             detailParts.append(contentsOf: [
                 "\(AgentToolResultProcessingContext.intValue(summary, keys: ["full_count", "fullCount"]) ?? 0) full",
-                "\(AgentToolResultProcessingContext.intValue(summary, keys: ["slice_count", "sliceCount"]) ?? 0) sliced",
-                "\(AgentToolResultProcessingContext.intValue(summary, keys: ["codemap_count", "codemapCount"]) ?? 0) codemap"
+                "\(AgentToolResultProcessingContext.intValue(summary, keys: ["slice_count", "sliceCount"]) ?? 0) sliced"
             ])
+            // Only results saved before code maps were removed carry this count.
+            if let codemaps = AgentToolResultProcessingContext.intValue(summary, keys: ["codemap_count", "codemapCount"]), codemaps > 0 {
+                detailParts.append("\(codemaps) codemap")
+            }
         }
         if hasNestedCodeStructureObject(rawObject) {
             detailParts.append("code structure")

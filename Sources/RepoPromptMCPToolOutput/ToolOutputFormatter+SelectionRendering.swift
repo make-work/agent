@@ -275,8 +275,7 @@ package extension ToolOutputFormatter {
                 if copyPreset.renderMode == "hidden" {
                     line += " \u{2192} copy: hidden"
                 } else {
-                    let copyDesc = copyPreset.renderMode == "codemap" ? "codemap" : copyPreset.renderMode
-                    line += " \u{2192} copy: \(formatTokenCount(copyPreset.tokens)) (\(copyDesc))"
+                    line += " \u{2192} copy: \(formatTokenCount(copyPreset.tokens)) (\(copyPreset.renderMode))"
                 }
             }
             return line
@@ -310,14 +309,14 @@ package extension ToolOutputFormatter {
         return lines
     }
 
-    /// Builds folder-grouped file listing lines with tree structure, split into Selected Files and Codemaps sections
+    /// Builds folder-grouped file listing lines with tree structure
     static func selectionFolderGroupedLines(
         files: [ToolResultDTOs.SelectedFileInfo],
         rangeLookup: [String: [ToolResultDTOs.LineRangeDTO]] = [:]
     ) -> [String] {
         guard !files.isEmpty else { return [] }
 
-        // For very large selections, avoid building a deep tree (expensive with lots of codemaps).
+        // For very large selections, avoid building a deep tree.
         // Fall back to the simpler sectioned list.
         let maxTreeFiles = 300
         if files.count > maxTreeFiles {
@@ -330,41 +329,7 @@ package extension ToolOutputFormatter {
             )
         }
 
-        // Partition in one pass (avoids two full filters)
-        var selectedFiles: [ToolResultDTOs.SelectedFileInfo] = []
-        var codemapFiles: [ToolResultDTOs.SelectedFileInfo] = []
-        selectedFiles.reserveCapacity(files.count)
-        codemapFiles.reserveCapacity(min(files.count, 64))
-        for f in files {
-            switch f.renderMode {
-            case "full", "slice":
-                selectedFiles.append(f)
-            case "codemap":
-                codemapFiles.append(f)
-            default:
-                // Keep "other" with selected to avoid hiding information
-                selectedFiles.append(f)
-            }
-        }
-
-        var lines: [String] = []
-
-        // Selected Files section
-        if !selectedFiles.isEmpty {
-            lines.append("### Selected Files")
-            lines.append(contentsOf: selectionMarkdownTreeLines(files: selectedFiles, rangeLookup: rangeLookup))
-        }
-
-        // Codemaps section
-        if !codemapFiles.isEmpty {
-            if !selectedFiles.isEmpty {
-                lines.append("") // Blank line between sections
-            }
-            lines.append("### Codemaps")
-            lines.append(contentsOf: selectionMarkdownTreeLines(files: codemapFiles, rangeLookup: rangeLookup))
-        }
-
-        return lines
+        return ["### Selected Files"] + selectionMarkdownTreeLines(files: files, rangeLookup: rangeLookup)
     }
 
     static func formatManageWorkspaces(args: [String: Value], value: Value) -> [MCP.Tool.Content] {

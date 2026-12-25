@@ -414,20 +414,6 @@ package enum ToolOutputFormatter {
         return out.joined(separator: "\n")
     }
 
-    // MARK: - Selected Code Structure
-
-    package static func selectedCodeStructure(fileCount: Int, content: String) -> String {
-        var out: [String] = []
-        out.reserveCapacity(6 + (content.isEmpty ? 0 : content.split(separator: "\n").count + 4))
-        out.append("## Selected Code Structure \(statusIcon(success: fileCount > 0))")
-        out.append("- **Files**: \(fileCount)")
-        if !content.isEmpty {
-            out.append("")
-            out.append("```text\n\(content)\n```")
-        }
-        return out.joined(separator: "\n")
-    }
-
     // MARK: - Read File
 
     package static func readFile(
@@ -457,7 +443,6 @@ package enum ToolOutputFormatter {
         total: Int,
         files: Int,
         filesContent: Int? = nil,
-        codemaps: Int? = nil,
         prompt: Int? = nil,
         fileTree: Int? = nil,
         meta: Int? = nil,
@@ -467,15 +452,8 @@ package enum ToolOutputFormatter {
         var out: [String] = []
         out.append("## Token Statistics \(statusIcon(success: true))")
         out.append("- **Total tokens**: \(total)")
-        // Show files and codemaps separately if either is present
-        let hasBreakdown = (filesContent != nil && filesContent! > 0) || (codemaps != nil && codemaps! > 0)
-        if hasBreakdown {
-            if let filesContent, filesContent > 0 {
-                out.append("- Files tokens: \(filesContent)")
-            }
-            if let codemaps, codemaps > 0 {
-                out.append("- Codemaps tokens: \(codemaps)")
-            }
+        if let filesContent, filesContent > 0 {
+            out.append("- Files tokens: \(filesContent)")
         } else {
             out.append("- Files tokens: \(files)")
         }
