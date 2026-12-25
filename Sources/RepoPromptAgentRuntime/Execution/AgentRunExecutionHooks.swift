@@ -408,7 +408,7 @@ package struct AgentRunCoreHooks {
         let waitedBehind = session.items[(index + 1)...].filter { $0.kind == .user }.map(\.id)
         queuedWorkRecovery.restoreRouteRefusedUnsentTurn(
             session, opening.rowID,
-            "\(session.selectedAgent.displayName) did not start. Your message was restored.",
+            "The agent did not start. Your message was restored.",
             .init(peer: opening.peer, returnedRows: Set(waitedBehind))
         )
         return !session.items.contains { $0.id == opening.rowID }
