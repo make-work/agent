@@ -334,13 +334,19 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         return root
     }
 
+    /// Starting a run checks the same saved version many times, so it shares the windows' decode of it.
     static func sessionWorkspace(from document: DomainWorkspaceDocument) throws -> Self {
+        let decode = {
+            try WorkspaceFileDecodeCache.decodeWorkspace(
+                documentBytes: document.documentBytes, digest: document.contentDigest
+            ).workspace
+        }
         #if DEBUG
-            let workspace = try WorkspaceProjectionDecodeDiagnostics.measure(inputBytes: document.documentBytes.count) {
-                try JSONDecoder().decode(Self.self, from: document.documentBytes)
-            }
+            let workspace = try WorkspaceProjectionDecodeDiagnostics.measure(
+                inputBytes: document.documentBytes.count, operation: decode
+            )
         #else
-            let workspace = try JSONDecoder().decode(Self.self, from: document.documentBytes)
+            let workspace = try decode()
         #endif
         guard workspace.id == document.workspaceID else { throw CocoaError(.fileReadCorruptFile) }
         return workspace.registered(at: document.fileURL)
