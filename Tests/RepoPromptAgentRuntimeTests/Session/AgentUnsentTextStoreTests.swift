@@ -207,6 +207,29 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertEqual(try saved(), [:], "The chat's own file has it")
     }
 
+    func testQuittingKeepsTextThatEqualsAParkedMessage() async throws {
+        let tabID = UUID()
+        let window = Window(AgentUnsentTextStore())
+        let session = window.addSession(tabID, isBound: true)
+        await open(window)?.value
+        window.drafts.keepQueued(queue("continue", in: session), for: session)
+        window.drafts.store(tabID: tabID, text: "continue")
+        window.scope.beginRetirement()
+        let chat = payload(of: session)
+        window.drafts.chatSaved(chat, for: session)
+        await window.save()
+        XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.text), ["continue"])
+        XCTAssertEqual(try saved()[tabID], ["continue"], "The chat's file has only the parked message")
+
+        let next = Window(AgentUnsentTextStore())
+        let reopened = next.addSession(tabID, isBound: true, isLoaded: false)
+        await open(next)?.value
+        next.returnMessage("continue", to: reopened)
+        reopened.composerState.recoveredQueue = try XCTUnwrap(chat.pendingComposerQueueRecovery)
+        next.finishLoading(reopened)
+        XCTAssertEqual(reopened.draftText, "continue\ncontinue")
+    }
+
     /// A crash between the two writes leaves both files with the message.
     func testAMessageInBothFilesReturnsOnce() async throws {
         let sender = Window(AgentUnsentTextStore()).addSession(UUID(), isBound: true)

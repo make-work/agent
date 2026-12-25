@@ -1166,13 +1166,13 @@ final class AgentModeRunService {
     /// Local steers that left the composer but never reached the provider, in the order sent.
     private func unsentLocalSteers(_ session: AgentTabSession) -> [AgentQueuedDraft] {
         let claude = session.pendingClaudeSteeringInstructions.filter { $0.runtimeInputAdmission?.ownsCleanup() != false }
-            .map { AgentQueuedDraft(text: $0.draftText, attachments: $0.attachments, tags: $0.taggedFileAttachments, workflow: nil) }
+            .map { AgentQueuedDraft(text: $0.draftText, attachments: $0.attachments, tags: $0.taggedFileAttachments, workflow: nil, queuedID: UUID()) }
         let rolledOver = session.pendingInstructions
             .filter { $0.stopFence?.binding == session.persistentSessionBindingIdentity }.flatMap(\.localACPSegments)
         let acp = session.pendingACPSteeringInstructions
             .filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
         return (claude + (rolledOver + acp).map {
-            AgentQueuedDraft(text: $0.draftText, attachments: $0.attachments, tags: $0.taggedFileAttachments, workflow: nil)
+            AgentQueuedDraft(text: $0.draftText, attachments: $0.attachments, tags: $0.taggedFileAttachments, workflow: nil, queuedID: UUID())
         }).filter { !$0.text.isEmpty || !$0.attachments.isEmpty || !$0.tags.isEmpty }
     }
 

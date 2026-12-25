@@ -9,6 +9,7 @@ package struct AgentQueuedDraft: Codable, Equatable {
     package let workflowID: String?
     package let workflowName: String?
     /// The queued turn this is a copy of. The chat's file and the unsent-text file can both hold one.
+    /// Without it, this is what the composer itself holds.
     package var queuedID: UUID?
 
     /// The same input, whichever file it came from.
@@ -17,7 +18,11 @@ package struct AgentQueuedDraft: Codable, Equatable {
             && lhs.workflowID == rhs.workflowID && lhs.workflowName == rhs.workflowName
     }
 
-    package init(text: String, attachments: [AgentFileAttachment] = [], tags: [AgentTaggedFileAttachment], workflow: AgentWorkflowDefinition?) {
+    package init(
+        text: String, attachments: [AgentFileAttachment] = [], tags: [AgentTaggedFileAttachment],
+        workflow: AgentWorkflowDefinition?, queuedID: UUID? = nil
+    ) {
+        self.queuedID = queuedID
         self.text = text
         self.attachments = attachments
         self.tags = tags
