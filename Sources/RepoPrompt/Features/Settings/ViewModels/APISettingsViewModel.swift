@@ -328,8 +328,7 @@ public class APISettingsViewModel: ObservableObject {
         }
         let standaloneOverride = antigravityCLIInstalledProvider?()
         let runtimeOverride = antigravityRuntimeInstalledProvider?()
-        let checksDevin = featureSettings.storedFeatureChoice(.devin) != false
-        let devinOverride = checksDevin ? devinRuntimeInstalledProvider?() : false
+        let devinOverride = isOn(.devin) ? devinRuntimeInstalledProvider?() : false
         let task = Task { [weak self] in
             guard !Task.isCancelled, self?.hasPreparedForWindowClose == false else {
                 self?.cliAvailabilityRefresh = nil
@@ -375,11 +374,6 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func applyCLIAvailability(standalone antigravityCLIInstalled: Bool, runtime antigravityInstalled: Bool, devin devinInstalled: Bool) {
-        if devinInstalled {
-            // Installed is in use. Whoever asked discovers the models, so this is not a flipped switch.
-            featureSettings.recordEvidence([.devin: true])
-            appliedProviders.insert(.devin)
-        }
         if isAntigravityCLIInstalled != antigravityCLIInstalled {
             isAntigravityCLIInstalled = antigravityCLIInstalled
         }
@@ -651,7 +645,6 @@ public class APISettingsViewModel: ObservableObject {
 
     func refreshClaudeCodeGLMAvailability() {
         ClaudeCodeGLMIntegration.setConfigured(hasStoredZAIKey)
-        recordProviderEvidence()
         compatibleBackendSecretPresence[.glmZAI] = hasStoredZAIKey
         refreshAgentAvailability()
     }
@@ -702,13 +695,12 @@ public class APISettingsViewModel: ObservableObject {
         self.codexExecutablePreflight = codexExecutablePreflight
         self.storedDataLoadBoundary = storedDataLoadBoundary
         self.contextBuilderProviderValidationWillBegin = contextBuilderProviderValidationWillBegin
-        recordProviderEvidence()
         appliedProviders = providersOn
         installCLIConnectionObservers()
         installProviderSwitchObserver()
         if antigravityCLIInstalledProvider != nil || antigravityRuntimeInstalledProvider != nil || devinRuntimeInstalledProvider != nil {
             let standalone = antigravityCLIInstalledProvider?() ?? false
-            let devin = featureSettings.storedFeatureChoice(.devin) != false && devinRuntimeInstalledProvider?() ?? false
+            let devin = isOn(.devin) && devinRuntimeInstalledProvider?() ?? false
             applyCLIAvailability(standalone: standalone, runtime: antigravityRuntimeInstalledProvider?() ?? standalone, devin: devin)
             if standalone || devin { rebuildAvailableModels() }
         }

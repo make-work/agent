@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptShared
 
@@ -886,6 +887,9 @@ package final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
                 ui[keyPath: button.preference] = false
             }
             preferences.ui = ui
+            preferences.features = Dictionary(
+                uniqueKeysWithValues: OptionalFeature.allCases.filter(\.isProvider).map { ($0.rawValue, false) }
+            )
         }
         return GlobalSettingsDocument(
             schemaVersion: GlobalSettingsDocument.baselineSchemaVersion,

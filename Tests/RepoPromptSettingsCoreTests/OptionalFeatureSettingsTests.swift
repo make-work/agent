@@ -26,19 +26,30 @@ final class OptionalFeatureSettingsTests: XCTestCase {
         try FileManager.default.removeItem(at: root)
     }
 
-    func testUntouchedFileUsesDefaultsAndStoresNothing() throws {
+    func testExistingProfileKeepsEveryProviderOnAndStoresNothing() throws {
         try writeSettings(features: nil)
         let store = makeStore()
-        let snapshot = store.optionalFeatures()
-        XCTAssertTrue(snapshot.isOn(.contextBuilder))
-        XCTAssertTrue(snapshot.isOn(.operatorPresence))
-        XCTAssertFalse(snapshot.isOn(.mobileRemote))
-        XCTAssertFalse(snapshot.isOn(.openRouter))
+        XCTAssertEqual(providersOn(store), providers)
+        XCTAssertTrue(store.optionalFeatures().isOn(.operatorPresence))
+        XCTAssertFalse(store.optionalFeatures().isOn(.mobileRemote))
 
         store.setMCPAutoStart(false)
         XCTAssertNil(try savedFeatures())
-        XCTAssertNil(store.storedFeatureChoice(.operatorPresence))
-        XCTAssertNil(store.storedFeatureChoice(.openRouter))
+        XCTAssertEqual(providersOn(makeStore()), providers)
+    }
+
+    func testNewProfileKeepsItsProvidersOffAfterOtherChanges() throws {
+        let store = makeStore()
+        XCTAssertEqual(providersOn(store), [])
+        XCTAssertTrue(store.optionalFeatures().isOn(.contextBuilder))
+
+        store.setMCPAutoStart(false)
+        let restarted = makeStore()
+        XCTAssertEqual(providersOn(restarted), [])
+        XCTAssertEqual(try savedFeatures(), Dictionary(uniqueKeysWithValues: providers.map { ($0, false) }))
+
+        restarted.setFeatures([.cursor: true])
+        XCTAssertEqual(providersOn(makeStore()), ["cursor"])
     }
 
     func testPresenceStaysOffForUsersWhoTurnedItOff() throws {
@@ -50,7 +61,7 @@ final class OptionalFeatureSettingsTests: XCTestCase {
         store.setFeatures([.operatorPresence: true])
         XCTAssertTrue(store.optionalFeatures().isOn(.operatorPresence))
         XCTAssertEqual(defaults.object(forKey: key) as? Bool, true)
-        XCTAssertNil(try savedFeatures(), "The value must stay in one place, where older builds read it")
+        XCTAssertNil(try savedFeatures()?["operatorPresence"], "The value must stay in one place, where older builds read it")
     }
 
     func testRemoteKeepsItsLegacyValueAndKey() throws {
@@ -63,29 +74,8 @@ final class OptionalFeatureSettingsTests: XCTestCase {
         store.setFeatures([.mobileRemote: false])
         XCTAssertFalse(store.optionalFeatures().isOn(.mobileRemote))
         XCTAssertEqual(defaults.object(forKey: key) as? Bool, false)
-        XCTAssertNil(try savedFeatures())
+        XCTAssertNil(try savedFeatures()?["mobileRemote"])
         XCTAssertFalse(makeStore().optionalFeatures().isOn(.mobileRemote))
-    }
-
-    func testStoredChoiceBeatsEvidenceAfterRestart() {
-        makeStore().setFeatures([.openRouter: false])
-        let restarted = makeStore()
-        restarted.recordEvidence([.openRouter: true, .azure: true])
-        XCTAssertFalse(restarted.optionalFeatures().isOn(.openRouter))
-        XCTAssertTrue(restarted.optionalFeatures().isOn(.azure))
-    }
-
-    func testEvidenceSurvivesReloadButIsNeverSaved() throws {
-        let store = makeStore()
-        store.recordEvidence([.cursor: true])
-        store.recordEvidence([.devin: true])
-        XCTAssertTrue(store.reloadFromDisk())
-        XCTAssertTrue(store.optionalFeatures().isOn(.cursor))
-        XCTAssertTrue(store.optionalFeatures().isOn(.devin))
-
-        store.setMCPAutoStart(false)
-        XCTAssertNil(try savedFeatures())
-        XCTAssertFalse(makeStore().optionalFeatures().isOn(.cursor))
     }
 
     func testReloadAppliesChoicesSavedElsewhere() {
@@ -127,12 +117,8 @@ final class OptionalFeatureSettingsTests: XCTestCase {
         store.setFeatures([.contextBuilder: true])
         XCTAssertEqual(writes, 2, "Confirming a default is still saved")
         store.setMCPAutoStart(false)
-        store.recordEvidence([.azure: false])
         XCTAssertEqual(published, [initial + 1])
-
-        store.recordEvidence([.azure: true])
-        XCTAssertEqual(published, [initial + 1, initial + 2])
-        XCTAssertEqual(store.optionalFeatures().revision, initial + 2)
+        XCTAssertEqual(store.optionalFeatures().revision, initial + 1)
     }
 
     func testBlockedPersistenceKeepsAnswersForThisProcessAndLeavesTheFileAlone() throws {
@@ -141,13 +127,21 @@ final class OptionalFeatureSettingsTests: XCTestCase {
         let store = makeStore()
         XCTAssertNotNil(store.persistenceBlockReason)
 
-        store.recordEvidence([.openRouter: true])
-        store.setFeatures([.spotlight: false, .azure: true])
-        XCTAssertTrue(store.optionalFeatures().isOn(.openRouter))
+        XCTAssertEqual(providersOn(store), providers)
+        store.setFeatures([.spotlight: false, .azure: false])
         XCTAssertFalse(store.optionalFeatures().isOn(.spotlight))
-        XCTAssertTrue(store.optionalFeatures().isOn(.azure))
+        XCTAssertFalse(store.optionalFeatures().isOn(.azure))
         XCTAssertNotNil(store.persistenceBlockReason)
         XCTAssertEqual(try Data(contentsOf: fileURL), original)
+    }
+
+    private let providers: Set = [
+        "openCode", "cursor", "devin", "grokBuild", "compatibleBackends", "openRouter", "customEndpoint", "azure", "otherHTTP"
+    ]
+
+    private func providersOn(_ store: GlobalSettingsStore) -> Set<String> {
+        let features = store.optionalFeatures()
+        return providers.filter { features.isOn(.init(rawValue: $0)!) }
     }
 
     private func makeStore(_ fileStore: GlobalSettingsFileStore? = nil) -> GlobalSettingsStore {

@@ -3,38 +3,20 @@ import RepoPromptDomainRuntime
 import XCTest
 
 final class OptionalFeatureTests: XCTestCase {
-    func testUntouchedProfileStartsOnlyTheAgreedFeatures() {
+    func testWithoutSavedChoicesOnlyNewFeaturesAreOff() {
         let snapshot = OptionalFeatureSnapshot()
-        let on = Set(OptionalFeature.allCases.filter { snapshot.isOn($0) })
-        XCTAssertEqual(on, [.contextBuilder, .spotlight, .operatorPresence, .history])
-    }
-
-    func testStoredChoiceBeatsEvidenceAndEvidenceBeatsDefault() {
-        let snapshot = OptionalFeatureSnapshot(
-            stored: [.openCode: false, .cursor: true],
-            evidence: [.openCode: true, .cursor: false, .devin: true]
-        )
-        XCTAssertFalse(snapshot.isOn(.openCode))
-        XCTAssertTrue(snapshot.isOn(.cursor))
-        XCTAssertTrue(snapshot.isOn(.devin))
-        XCTAssertFalse(snapshot.isOn(.grokBuild))
-    }
-
-    func testEvidenceNeverChangesCoreFeatures() {
-        let snapshot = OptionalFeatureSnapshot(evidence: [.mobileRemote: true, .spotlight: false])
-        XCTAssertFalse(snapshot.isOn(.mobileRemote))
-        XCTAssertTrue(snapshot.isOn(.spotlight))
+        XCTAssertEqual(OptionalFeature.allCases.filter { !snapshot.isOn($0) }, [.mobileRemote, .branchSwitcher])
     }
 
     func testRevisionChangesOnlyWhenAnAnswerChanges() {
         let initial = OptionalFeatureSnapshot()
-        let confirmedDefaults = initial.updated(stored: [.spotlight: true, .azure: false], evidence: [:])
+        let confirmedDefaults = initial.updated(stored: [.spotlight: true, .azure: true])
         XCTAssertEqual(confirmedDefaults, initial)
 
-        let changed = initial.updated(stored: [.spotlight: false], evidence: [.azure: true])
+        let changed = initial.updated(stored: [.spotlight: false, .mobileRemote: true])
         XCTAssertEqual(changed.revision, initial.revision + 1)
         XCTAssertFalse(changed.isOn(.spotlight))
-        XCTAssertTrue(changed.isOn(.azure))
+        XCTAssertTrue(changed.isOn(.mobileRemote))
     }
 
     func testOnlyToolsOfSwitchedOffFeaturesAreSuppressed() {
@@ -47,7 +29,7 @@ final class OptionalFeatureTests: XCTestCase {
     }
 
     func testRefusalNamesTheFeatureAndWhereToTurnItOn() throws {
-        let snapshot = OptionalFeatureSnapshot(stored: [.history: false, .cursor: true])
+        let snapshot = OptionalFeatureSnapshot(stored: [.history: false, .openRouter: false])
         XCTAssertNil(snapshot.refusal(for: .cursor))
         XCTAssertEqual(
             snapshot.refusal(for: .history),
