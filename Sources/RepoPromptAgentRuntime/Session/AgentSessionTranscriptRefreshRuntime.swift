@@ -235,7 +235,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let fullDetailTurnEnvelopeChanged: Bool
         let containsExcludedLegacyItems: Bool
         /// A turn left full detail, so its rows must leave `session.items` in the same step.
-        /// Kept rows would return as a repeated turn at the next full rebuild.
+        /// Kept rows would return as a repeated turn at the next full rebuild. When newer output
+        /// has arrived since the copy, `itemsWithoutMovedTurns` finds the rows to keep.
         let movesTurnsOutOfFullDetail: Bool
     }
 
@@ -247,7 +248,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
     ) {
         retireScheduledRefresh(for: session)
         let input = copyRebuildInput(for: session, reason: reason)
-        applyRebuild(buildTranscript(from: input), from: input, newerOutput: nil, to: session)
+        applyRebuild(buildTranscript(from: input), from: input, newerOutput: nil, trimmedItems: nil, to: session)
     }
 
     /// Leaves the pending change summary in place: until a result is applied, the summary must
@@ -564,16 +565,20 @@ package enum AgentSessionTranscriptRefreshRuntime {
 
     /// Whether a background result still belongs on the session. `newerOutput` holds what changed
     /// since the copy; added or updated output is fine, because the next rebuild covers it.
+    /// A retry also accepts messages and inserted or removed rows, which a running agent can cause
+    /// faster than a long chat is built. The next rebuild is then a full one.
     /// Scrolling may have moved projection protection to another turn; the caller then rebuilds once more.
     static func canApplyRebuild(
         from input: RebuildInput,
         newerOutput: AgentPendingSourceItemsMutationSummary?,
+        isRetry: Bool,
         to session: AgentTabSession
     ) -> Bool {
         let copied = input.syncState
-        let onlyOutputChanged = newerOutput?.allowsIncrementalFinalTurnRebuild
-            ?? (session.sourceItemsRevision == copied.sourceItemsRevision)
-        guard onlyOutputChanged,
+        let rowChangesAllowResult = newerOutput.map {
+            $0.allowsIncrementalFinalTurnRebuild || (isRetry && !$0.containsReplaceAll)
+        } ?? (session.sourceItemsRevision == copied.sourceItemsRevision)
+        guard rowChangesAllowResult,
               session.remoteTranscriptMutationRevision == input.transcriptMutationRevision,
               session.currentRestorationBindingToken == input.binding,
               session.selectedAgent == copied.selectedAgent,
@@ -586,15 +591,38 @@ package enum AgentSessionTranscriptRefreshRuntime {
         // Turn caches do not record quiet certificates, so an old result could keep hiding a row
         // that has since lost its certificate.
         let firstChanged = newerOutput.earliestChangedIndex
-        return session.items.count >= input.items.count
-            && zip(input.items.dropFirst(firstChanged), session.items.dropFirst(firstChanged))
-            .allSatisfy { $0.quietCheckInWakeID == $1.quietCheckInWakeID }
+        let certificates = Dictionary(
+            session.items.dropFirst(firstChanged).compactMap { item in item.quietCheckInWakeID.map { (item.id, $0) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return input.items.dropFirst(firstChanged).allSatisfy { $0.quietCheckInWakeID == certificates[$0.id] }
+    }
+
+    /// The session's rows once the turns that left full detail are trimmed, for a result that is older
+    /// than its newest rows. The turns after the last trimmed one keep their rows as they are now; the
+    /// turns before them take their rebuilt rows. Nil if one of those earlier rows has changed since the copy.
+    static func itemsWithoutMovedTurns(
+        _ output: RebuildOutput,
+        from input: RebuildInput,
+        in session: AgentTabSession
+    ) -> [AgentChatItem]? {
+        var earlier = output.presentation.transcript
+        let kept = earlier.turns.reversed().prefix { $0.retentionTier == .full }
+        guard let firstKept = kept.last,
+              let start = firstKept.request?.sequenceIndex ?? firstKept.allActivities.first?.sequenceIndex,
+              input.items.lazy.filter({ $0.sequenceIndex < start })
+              .elementsEqual(session.items.lazy.filter { $0.sequenceIndex < start })
+        else { return nil }
+        earlier.turns.removeLast(kept.count)
+        return AgentTranscriptIO.workingSourceItems(from: earlier, preservingLiveInputFrom: input.items)
+            + session.items.filter { $0.sequenceIndex >= start }
     }
 
     static func applyRebuild(
         _ output: RebuildOutput,
         from input: RebuildInput,
         newerOutput: AgentPendingSourceItemsMutationSummary?,
+        trimmedItems: [AgentChatItem]?,
         to session: AgentTabSession
     ) {
         let workingItemsSnapshot = input.items
@@ -617,6 +645,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         #if DEBUG || EDIT_FLOW_PERF
             let livePerformanceSnapshot = session.transcriptPerformanceSnapshot
         #endif
+        let localInputs = (index: session.localInputIndex, isPending: session.localInputCanonicalCommitPending)
         applyBuiltTranscriptPresentation(
             builtPresentation,
             reconcilesQuietSourceRetirement: pendingMutationSummary?.containsStructuralMutation != false
@@ -625,6 +654,19 @@ package enum AgentSessionTranscriptRefreshRuntime {
             syncState: input.syncState,
             to: session
         )
+        if newerOutput?.allowsIncrementalFinalTurnRebuild == false {
+            // This result does not know the newest messages, so it must not mark them as deleted.
+            session.localInputIndex = localInputs.index
+            session.localInputCanonicalCommitPending = localInputs.isPending
+        }
+        if let trimmedItems {
+            let removedCount = session.items.count - trimmedItems.count
+            session.setItemsSilentlyForRetentionCompaction(trimmedItems)
+            // Trimming clears the pending changes, but the next rebuild still needs them.
+            remainingChanges?.shiftTowardsStart(by: removedCount)
+            session.pendingSourceItemsMutationSummary = remainingChanges
+            session.pendingDerivedTranscriptRefreshReason = .liveMutation
+        }
         let hasCompactedTranscriptPrefix = builtPresentation.transcript.compactionFrontier != nil
             || builtPresentation.transcript.turns.contains { $0.retentionTier != .full }
         let canReconcileForStandardRetention = (!session.runState.isActive || hasCompactedTranscriptPrefix)

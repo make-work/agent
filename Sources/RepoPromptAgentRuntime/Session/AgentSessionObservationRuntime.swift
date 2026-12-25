@@ -98,6 +98,12 @@ package struct AgentPendingSourceItemsMutationSummary: Equatable {
         return summary
     }
 
+    /// Follows rows that were removed before the changed ones.
+    mutating func shiftTowardsStart(by count: Int) {
+        earliestChangedIndex = max(0, earliestChangedIndex - count)
+        latestChangedIndex = max(0, latestChangedIndex - count)
+    }
+
     package var allowsIncrementalFinalTurnRebuild: Bool {
         !containsRemoval
             && !containsReplaceAll
@@ -366,6 +372,14 @@ package final class AgentSessionObservationRuntime {
         return session.derivedTranscriptRefreshTask
     }
 
+    /// Lets a caller that needs the newest rows wait for them instead of building on the main actor.
+    /// The second round covers a result that was dropped or that newer rows followed.
+    package func waitForBackgroundRefresh(of session: AgentTabSession) async {
+        for _ in 0 ..< 2 where !AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: session) {
+            _ = await backgroundRefresh(for: session)?.value
+        }
+    }
+
     /// Only coalesce background updates behind a delay while the current provider run is streaming.
     /// A completed turn is refreshed without a delay; readers that need it at once catch up first.
     private func delaysForBackground(_ session: AgentTabSession, owner: AgentSessionRuntimeStore.Scope) -> Bool {
@@ -432,24 +446,18 @@ package final class AgentSessionObservationRuntime {
         finish(build)
         guard isCurrent() else { return }
         session.derivedTranscriptRefreshTask = nil
-        guard Refresh.canApplyRebuild(from: input, newerOutput: changes, to: session) else {
-            // Drop the result. A structural change makes the next rebuild a full one.
+        let trimsBesideNewerRows = changes != nil && output.movesTurnsOutOfFullDetail
+        let trimmedItems = trimsBesideNewerRows ? Refresh.itemsWithoutMovedTurns(output, from: input, in: session) : nil
+        guard Refresh.canApplyRebuild(from: input, newerOutput: changes, isRetry: isRetry, to: session),
+              !trimsBesideNewerRows || trimmedItems != nil
+        else {
+            // Drop the result. A structural change makes the next rebuild a full one. Steady output
+            // cannot drop that one too: only single events such as a stop or another agent can.
             session.pendingSourceItemsMutationSummary = .adding(.structural, to: session.pendingSourceItemsMutationSummary)
-            if isRetry {
-                // Steady changes could make every background result late.
-                refreshDerivedTranscriptState(for: session, reason: .liveMutation)
-            } else {
-                startRefreshTask(for: session, owner: owner, delayed: false, isRetry: true)
-            }
+            startRefreshTask(for: session, owner: owner, delayed: false, isRetry: true)
             return
         }
-        if changes != nil, output.movesTurnsOutOfFullDetail {
-            // Those turns' items must be trimmed in the same step, which newer output prevents.
-            // Rebuild directly, because steady output could make every background result late.
-            refreshDerivedTranscriptState(for: session, reason: .liveMutation)
-            return
-        }
-        Refresh.applyRebuild(output, from: input, newerOutput: changes, to: session)
+        Refresh.applyRebuild(output, from: input, newerOutput: changes, trimmedItems: trimmedItems, to: session)
         // Scrolling to a turn that must keep its detail also needs another rebuild, but never holds back this one.
         if changes != nil || Refresh.transcriptProjectionProtection(for: session) != input.syncState.projectionProtection {
             startRefreshTask(for: session, owner: owner, delayed: delaysForBackground(session, owner: owner))

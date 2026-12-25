@@ -83,6 +83,8 @@ extension AgentSessionLinkExecutionRuntime {
                 }, isCurrent: inputIsCurrent
             )
         } catch { return .failure(.targetStopped) }
+        // The handover names turns by position, which the checks below compare with the newest transcript.
+        await owner.observation.waitForBackgroundRefresh(of: session)
         for source in inputSources {
             guard inputIsCurrent(), await source.validate(), inputIsCurrent() else { return .failure(.targetStopped) }
         }
