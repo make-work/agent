@@ -308,6 +308,65 @@ class DebugPackagingIdentityTests(unittest.TestCase):
         self.assertTrue((ROOT_DIR / "AppBundle" / "AppIconDebug.icns").is_file())
         self.assertIn('if (( ! IS_RELEASE )); then\n    run cp "$ROOT_DIR/AppBundle/AppIconDebug.icns"', source)
 
+    def test_minibrain_agent_icon_assets_and_packaging_swap(self) -> None:
+        release_icon = ROOT_DIR / "AppBundle" / "AppIconMinibrainAgent.icns"
+        debug_icon = ROOT_DIR / "AppBundle" / "AppIconMinibrainAgentDebug.icns"
+        ce_release_icon = ROOT_DIR / "AppResources" / "AppIcon.icns"
+        ce_debug_icon = ROOT_DIR / "AppBundle" / "AppIconDebug.icns"
+
+        for icon in (release_icon, debug_icon, ce_release_icon, ce_debug_icon):
+            self.assertTrue(icon.is_file(), f"Missing icon asset: {icon}")
+            self.assertEqual(icon.read_bytes()[:4], b"icns", f"Invalid ICNS header: {icon}")
+        self.assertNotEqual(release_icon.read_bytes(), ce_release_icon.read_bytes())
+        self.assertNotEqual(debug_icon.read_bytes(), ce_debug_icon.read_bytes())
+        self.assertNotEqual(release_icon.read_bytes(), debug_icon.read_bytes())
+
+        package = (SCRIPT_DIR / "package_app.sh").read_text(encoding="utf-8")
+        function = "install_product_app_icon(){" + package.split("install_product_app_icon(){", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        self.assertLess(
+            package.index('run cp "$ROOT_DIR/AppBundle/AppIconDebug.icns"'),
+            package.index("\ninstall_product_app_icon\n"),
+        )
+        self.assertLess(
+            package.index("\ninstall_product_app_icon\n"),
+            package.index('phase "Writing Info.plist"'),
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "AppBundle").mkdir()
+            (root / "AppBundle/AppIconMinibrainAgent.icns").write_bytes(b"icns-mba-release")
+            (root / "AppBundle/AppIconMinibrainAgentDebug.icns").write_bytes(b"icns-mba-debug")
+            body = (
+                function
+                + 'run() { "$@"; }\n'
+                + 'fail() { echo "$*" >&2; exit 3; }\n'
+                + 'eval "$(python3 -B "$5" "$4" --product "$3")"\n'
+                + 'ICON_NAME="AppIcon"; [[ "$4" == debug ]] && ICON_NAME="AppIconDebug"\n'
+                + 'ROOT_DIR="$1" APP_BUNDLE="$2"\n'
+                + "install_product_app_icon\n"
+            )
+            cases = [
+                ("minibrain-agent", "release", b"icns-mba-release", b"icns-ce-debug"),
+                ("minibrain-agent", "debug", b"icns-ce-release", b"icns-mba-debug"),
+                ("repoprompt-ce", "release", b"icns-ce-release", b"icns-ce-debug"),
+                ("repoprompt-ce", "debug", b"icns-ce-release", b"icns-ce-debug"),
+            ]
+            for product, configuration, expected_release, expected_debug in cases:
+                with self.subTest(product=product, configuration=configuration):
+                    bundle = root / f"{product}-{configuration}.app"
+                    resources = bundle / "Contents/Resources"
+                    resources.mkdir(parents=True)
+                    (resources / "AppIcon.icns").write_bytes(b"icns-ce-release")
+                    (resources / "AppIconDebug.icns").write_bytes(b"icns-ce-debug")
+                    result = subprocess.run(
+                        ["bash", "-euc", body, "package", str(root), str(bundle), product, configuration, str(SCRIPT_DIR / "product_identity.py")],
+                        text=True, capture_output=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((resources / "AppIcon.icns").read_bytes(), expected_release)
+                    self.assertEqual((resources / "AppIconDebug.icns").read_bytes(), expected_debug)
+
     def test_staged_release_validator_substitutes_every_template_placeholder(self) -> None:
         template = (ROOT_DIR / "AppBundle" / "Info.plist.template").read_text(encoding="utf-8")
         validator = (SCRIPT_DIR / "validate_staged_release.sh").read_text(encoding="utf-8")
