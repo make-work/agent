@@ -71,6 +71,7 @@ package enum AgentTranscriptIO {
         compact: Bool = true,
         protection: AgentTranscriptProjectionProtection = .none,
         quietLocalBaselines: [UUID: AgentTranscriptQuietLocalTurn] = [:],
+        unchangedActivities: [UUID: AgentTranscriptActivity] = [:],
         includeSummaries: Bool = true
     ) -> AgentTranscript {
         let transcript = importLegacyItems(
@@ -78,6 +79,7 @@ package enum AgentTranscriptIO {
             terminalState: terminalState,
             nextSequenceIndex: nextSequenceIndex,
             quietLocalBaselines: quietLocalBaselines,
+            unchangedActivities: unchangedActivities,
             includeSummaries: includeSummaries
         )
         return compact ? AgentTranscriptCompactor.compact(transcript, protection: protection) : transcript
@@ -538,6 +540,15 @@ package enum AgentTranscriptIO {
             return nil
         }
         let suffixItems = Array(items[finalTurnStartIndex...])
+        // Rows before the first change are already in the turn. Reading a tool result again is the
+        // expensive part of an import, and a running turn can hold hundreds of them.
+        var unchangedActivities: [UUID: AgentTranscriptActivity] = [:]
+        if items.indices.contains(earliestChangedIndex), let existingFinalTurn = existingTranscript.turns.last {
+            let firstChanged = items[earliestChangedIndex].sequenceIndex
+            for activity in existingFinalTurn.responseSpans.flatMap(\.activities) where activity.sequenceIndex < firstChanged {
+                unchangedActivities[activity.id] = activity
+            }
+        }
         let rebuiltSuffixTranscript = buildTranscript(
             from: suffixItems,
             terminalState: terminalState,
@@ -546,6 +557,7 @@ package enum AgentTranscriptIO {
             compact: false,
             protection: protection,
             quietLocalBaselines: existingTranscript.turns.last.map { quietLocalBaselines(in: .init(turns: [$0])) } ?? [:],
+            unchangedActivities: unchangedActivities,
             includeSummaries: false
         )
         guard rebuiltSuffixTranscript.turns.count == 1,
@@ -815,6 +827,7 @@ package enum AgentTranscriptIO {
         terminalState: AgentSessionRunState? = nil,
         nextSequenceIndex: Int? = nil,
         quietLocalBaselines: [UUID: AgentTranscriptQuietLocalTurn] = [:],
+        unchangedActivities: [UUID: AgentTranscriptActivity] = [:],
         includeSummaries: Bool = true
     ) -> AgentTranscript {
         guard !items.isEmpty else {
@@ -918,7 +931,10 @@ package enum AgentTranscriptIO {
             }
             ensureCurrentTurn(for: item)
             guard currentSpan != nil else { continue }
-            var toolExecution = AgentTranscriptToolNormalizer.toolExecution(for: item, context: processingContext)
+            let unchanged = unchangedActivities[item.id]
+            var toolExecution = unchanged != nil
+                ? unchanged?.toolExecution
+                : AgentTranscriptToolNormalizer.toolExecution(for: item, context: processingContext)
             if var resolvedToolExecution = toolExecution {
                 let normalizedToolName = AgentTranscriptToolNormalizer.normalizedToolName(item.toolName) ?? ""
                 if item.toolInvocationID == nil, !normalizedToolName.isEmpty {
@@ -936,7 +952,7 @@ package enum AgentTranscriptIO {
                 }
                 toolExecution = resolvedToolExecution
             }
-            let activity = AgentTranscriptActivity(
+            let activity = unchanged ?? AgentTranscriptActivity(
                 from: item,
                 toolExecution: toolExecution,
                 role: AgentTranscriptActivity.defaultRole(for: item),
