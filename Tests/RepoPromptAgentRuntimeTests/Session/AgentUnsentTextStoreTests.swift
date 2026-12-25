@@ -205,6 +205,42 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertEqual(try saved(), [:], "The chat's own file has it")
     }
 
+    func testDirectSendBackupReturnsOnlyUnsentInputAfterACrash() async throws {
+        let waiting = UUID(), sent = UUID()
+        let file = AgentFileAttachment(source: .url("https://example.invalid/review.png"))
+        let message = AgentChatItem.user(
+            "Review this", attachments: [file], externalInputMetadata: .init(origin: .agentsMap, clientLabel: "Agents Map")
+        )
+        let delivered = AgentChatItem.user("Already sent", externalInputMetadata: message.externalInputMetadata)
+        do {
+            let window = Window(AgentUnsentTextStore())
+            await open(window)?.value
+            for (tab, row) in [(waiting, message), (sent, delivered)] {
+                let session = window.addSession(tab, isBound: true)
+                session.runState = .running
+                XCTAssertTrue(session.enqueueDirectFollowUp(row) { XCTFail("Still busy") })
+                let copy = try XCTUnwrap(payload(of: session).pendingComposerQueueRecovery?.first)
+                XCTAssertEqual(copy.queuedID, row.id)
+                window.drafts.keepCopy(copy, for: session)
+            }
+            await waitForSavedTabs([waiting, sent])
+        }
+
+        // The second chat saved its row, but the process died before it could remove either backup.
+        let next = Window(AgentUnsentTextStore())
+        let first = next.addSession(waiting, isBound: true)
+        let second = next.addSession(sent, isBound: true)
+        second.appendItem(delivered)
+        await open(next)?.value
+        next.drafts.takeUnsentText(for: first)
+        XCTAssertEqual(first.draftText, message.text)
+        XCTAssertEqual(first.pendingFileAttachments, [file])
+        XCTAssertEqual(first.items.filter { $0.kind == .system && $0.text.contains("from Agents Map was not sent") }.count, 1)
+        XCTAssertFalse(first.hasDirectFollowUps)
+        XCTAssertTrue(second.draftText.isEmpty)
+        XCTAssertEqual(second.items.map(\.id), [delivered.id])
+    }
+
     func testQuittingKeepsTextThatEqualsAParkedMessage() async throws {
         let tabID = UUID()
         let window = Window(AgentUnsentTextStore())
