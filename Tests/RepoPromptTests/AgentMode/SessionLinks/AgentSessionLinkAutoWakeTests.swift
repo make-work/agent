@@ -3101,7 +3101,6 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let roles = agent.agentSessionLinkOversightRoles(expectedSessionIDs: [tab.id: sessionID, siblingTab.id: observerID])
             XCTAssertEqual(roles[tab.id]?.isOverseen, true)
             XCTAssertEqual(roles[siblingTab.id]?.overseeingCount, 1)
-            XCTAssertTrue(agent.sidebarLiveOverseerRelations().contains(.init(overseerSessionID: observerID, overseenSessionID: sessionID)))
             let enableOutcome = await bridge.setAutoWakeOnOversightUpdates(true, observerEndpoint: observer)
             XCTAssertEqual(enableOutcome, .changed(enabled: true, activeLinkCount: 1))
             XCTAssertTrue(agent.currentMonitorPillProps(tabID: siblingTab.id).autoWakeOnUpdatesEnabled)

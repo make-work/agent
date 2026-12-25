@@ -342,7 +342,7 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
 
         fixture.ui.sessionSidebar.toggleGroupCollapsed("Group")
         XCTAssertEqual(redraws.sidebar, 1)
-        fixture.ui.sessionSidebar.setSidebarTab(.pinned)
+        fixture.ui.sessionSidebar.setThreadCollapsed(true, for: .tab(fixture.tabID))
         XCTAssertEqual(redraws.sidebar, 2)
     }
 

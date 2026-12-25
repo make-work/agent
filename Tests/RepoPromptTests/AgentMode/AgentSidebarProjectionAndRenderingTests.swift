@@ -609,24 +609,19 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         XCTAssertEqual(AgentModeViewModel.sidebarDisplayOrder(result.pagedSessions, collapsedGroups: ["Team"]).map(\.tabID), [id(3), id(1)])
     }
 
-    func testPinnedSectionLeadsActiveAndPinnedTabs() {
+    func testPinnedSectionLeadsUnifiedSidebar() {
         let viewModel = makeViewModel()
         let tabs = [
             ComposeTabState(id: id(1), name: "Ordinary"),
             ComposeTabState(id: id(2), name: "Important", isPinned: true)
         ]
         let store = viewModel.ui.sessionSidebar
-        store.markRunStateAttention(tabID: id(1), state: .failed)
-        store.markRunStateAttention(tabID: id(2), state: .failed)
-        for tab in [AgentSidebarTab.active, .pinned] {
-            store.setSidebarTab(tab)
-            let rows = projection(viewModel, tabs: tabs, snapshot: store.snapshot).pagedSessions
-            let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
-                for: rows, collapsedGroups: [], now: tabs[0].lastModified
-            )
-            XCTAssertEqual(rendered.filter(\.showsHeader).map(\.headerTitle), tab == .active ? ["Pinned", "Today"] : ["Pinned"])
-            XCTAssertEqual(rendered.first?.session.tabID, id(2))
-        }
+        let rows = projection(viewModel, tabs: tabs, snapshot: store.snapshot).pagedSessions
+        let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
+            for: rows, collapsedGroups: [], now: tabs[0].lastModified
+        )
+        XCTAssertEqual(rendered.filter(\.showsHeader).map(\.headerTitle), ["Pinned", "Today"])
+        XCTAssertEqual(rendered.first?.session.tabID, id(2))
     }
 
     func testSelectionOrderFollowsGroupedVisibleRowsAndSkipsCollapsedGroups() {
@@ -736,15 +731,15 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
 /// process can render rows without delivering even a stationary control tap.
 @MainActor
 final class AgentSidebarRunningTapTests: XCTestCase {
-    func testFilterStripPreservesTopInsetAtEveryFontSize() {
+    func testSearchFieldPreservesTopInsetAtEveryFontSize() {
         for preset in FontScalePreset.allCases {
             let metrics = AgentSidebarMetrics(preset: preset)
             let host = NSHostingView(
-                rootView: AgentSidebarTabStrip(selection: .all, metrics: metrics, onSelect: { _ in })
+                rootView: AgentSidebarSearchField(text: .constant(""), placeholder: "Search sessions\u{2026}", metrics: metrics)
                     .padding(.top, metrics.topInset)
                     .frame(width: AgentSidebarSizing.minWidth(for: preset) - 2 * metrics.gutter)
             )
-            XCTAssertGreaterThanOrEqual(host.fittingSize.height, metrics.trackHeight + metrics.trackInset, "\(preset)")
+            XCTAssertGreaterThanOrEqual(host.fittingSize.height, metrics.searchHeight + metrics.topInset, "\(preset)")
         }
     }
 
@@ -1534,7 +1529,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         AgentSidebarRowRenderProbe.onTitlebarToolbarBody = { toolbarBodies += 1 }
 
         fixture.state.promptManager.promptText = "unrelated draft text"
-        fixture.vm.ui.sessionSidebar.setSidebarTab(.overseers)
+        fixture.vm.setSessionSidebarSearchText("filter")
         await render(fixture, currentTabID: fixture.tabs[0].id)
         await fixture.state.promptManager.switchComposeTab(fixture.tabs[1].id)
         await render(fixture, currentTabID: fixture.tabs[1].id)
@@ -1548,11 +1543,9 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
 
     func testCollapseAllButtonFollowsItsOwnStateButNotUnrelatedPublishes() async throws {
         let fixture = try await makeFixture()
-        var renderedTabs: [AgentSidebarTab] = []
-        var renderedState: AgentModeViewModel.SidebarCollapseAllState?
-        AgentSidebarRowRenderProbe.onCollapseAllButtonBody = { tab, state in
-            renderedTabs.append(tab)
-            renderedState = state
+        var renderedStates: [AgentModeViewModel.SidebarCollapseAllState] = []
+        AgentSidebarRowRenderProbe.onCollapseAllButtonBody = { state in
+            renderedStates.append(state)
         }
         let host = NSHostingView(rootView: AgentSidebarCollapseAllControl(
             agentModeVM: fixture.vm, sidebarUI: fixture.vm.ui.sessionSidebar, promptManager: fixture.state.promptManager
@@ -1560,7 +1553,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         host.frame = NSRect(x: 0, y: 0, width: 60, height: 40)
         fixture.window.contentView = host
         host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(renderedTabs.last, fixture.vm.ui.sessionSidebar.snapshot.sidebarTab)
+        XCTAssertEqual(renderedStates.last, .unavailable)
 
         func settleButton() async {
             for _ in 0 ..< 3 {
@@ -1570,42 +1563,29 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             }
         }
         await settleButton()
-        renderedTabs = []
+        renderedStates = []
         fixture.state.promptManager.promptText = "unrelated draft text"
         await settleButton()
-        XCTAssertEqual(renderedTabs, [], "Typing must not redraw the collapse button")
+        XCTAssertEqual(renderedStates, [], "Typing must not redraw the collapse button")
 
-        fixture.vm.ui.sessionSidebar.setSidebarTab(.overseers)
+        let parentID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
+        let childSession = try XCTUnwrap(fixture.vm.sessions[fixture.tabs[1].id])
+        childSession.parentSessionID = parentID
+        fixture.vm.ui.sessionSidebar.refresh()
         await settleButton()
-        XCTAssertEqual(renderedTabs.last, .overseers, "The button must follow the selected tab by itself")
-        XCTAssertEqual(renderedState, .unavailable, "Unlinked chats have no groups to fold")
-
-        // Links live outside both observed stores; the tab stays the same throughout.
-        let observerID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
-        let targetID = try XCTUnwrap(fixture.tabs[1].activeAgentSessionID)
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        let outcome = await bridge.addMonitorLink(observerSessionID: observerID, rawTargetSessionID: targetID.uuidString)
-        guard case .added = outcome else { return XCTFail("Real bridge grant failed: \(outcome)") }
-        await bridge.test_settleProjections()
-        await settleButton()
-        XCTAssertEqual(renderedState, .canCollapse, "The first link must enable the button")
+        XCTAssertEqual(renderedStates.last, .canCollapse, "A sub-agent thread must enable the button")
 
         let shownTabs = fixture.state.promptManager.currentComposeTabs
         fixture.state.promptManager.setCurrentComposeTabs([])
         await settleButton()
-        XCTAssertEqual(renderedState, .unavailable, "Without chats there is nothing to fold")
+        XCTAssertEqual(renderedStates.last, .unavailable, "Without chats there is nothing to fold")
         fixture.state.promptManager.setCurrentComposeTabs(shownTabs)
         await settleButton()
-        XCTAssertEqual(renderedState, .canCollapse, "The button must follow the open chats by itself")
+        XCTAssertEqual(renderedStates.last, .canCollapse, "The button must follow the open chats by itself")
 
-        let link = try XCTUnwrap(fixture.vm.monitorPillPropsByEndpoint.values.flatMap(\.outbound).first)
-        let stopped = await bridge.stopMonitorLink(
-            observerSessionID: observerID, targetSessionID: targetID, linkID: link.linkID, generation: link.generation
-        )
-        XCTAssertEqual(stopped, .stopped)
-        await bridge.test_settleProjections()
+        fixture.vm.collapseAllSidebarThreads(for: shownTabs, currentTabID: nil)
         await settleButton()
-        XCTAssertEqual(renderedState, .unavailable, "Removing the last link must disable the button")
+        XCTAssertEqual(renderedStates.last, .canExpand, "Collapsing all threads must flip the button to expand")
     }
 
     /// These notices don't follow their whole model, so each must still appear and clear by itself.

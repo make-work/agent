@@ -1876,8 +1876,9 @@ import XCTest
                         )
                     }
                     viewModel.syncSidebarUIState(refresh: true)
-                    sidebarUI.setSidebarTab(.active)
-                    XCTAssertFalse(projection().filteredSessions.contains { $0.tabID == lane.id })
+                    let idleProjection = projection()
+                    let idleRow = try XCTUnwrap(idleProjection.filteredSessions.first { $0.tabID == lane.id })
+                    XCTAssertEqual(viewModel.sidebarRunState(for: idleRow, in: idleProjection), .idle)
                     let beforeRun = sidebarUI.snapshot.revision
                     writer.session.isPreparingInitialWorktree = true
                     XCTAssertFalse(viewModel.presentRunningSessionTranscript(tabID: lane.id, expectedSessionID: sessionID, in: active))
