@@ -36,29 +36,26 @@ extension AgentModeViewModel {
         deactivateLiveControlContext: Bool = true,
         publishDetachedControlChange: Bool = true
     ) async {
-        codexCoordinator.handleMCPControlReset(
+        _ = mcpRuntime
+        await runtimeHost.w25_teardownMCPControl(
             for: session,
-            reason: "Codex queued follow-up was cancelled because MCP control was torn down."
-        )
-        // Detach local state before awaiting external teardown so a new activation is not cleared.
-        let context = AgentSessionComposerSubmitRuntime.detachMCPControlState(for: session) {
-            if publishChanges, session.tabID == currentTabID { updatePermissionBindingState(from: session) }
-        }
-        if let context {
-            if deactivateLiveControlContext {
-                await mcpRuntime.deactivateControlContext(
-                    session: session, expectedContext: context,
-                    approvalStore: applyEditsApprovalStore, cleanupRegistration: cleanupSessionStore,
-                    publishChanges: publishDetachedControlChange
-                )
-            } else if cleanupSessionStore {
-                await AgentRunSessionStore.cleanup(registration: context.registration)
+            cleanupSessionStore: cleanupSessionStore,
+            publishChanges: publishChanges,
+            deactivateLiveControlContext: deactivateLiveControlContext,
+            publishDetachedControlChange: publishDetachedControlChange,
+            approvalStore: applyEditsApprovalStore,
+            onPermissionReset: { [weak self] tabID in
+                guard let self, publishChanges, tabID == currentTabID,
+                      let liveSession = sessions[tabID]
+                else { return }
+                updatePermissionBindingState(from: liveSession)
             }
-        }
+        )
     }
 
     func publishMCPStateChange(for session: TabSession) {
-        mcpRuntime.handleObservedMCPStateChange(for: session)
+        _ = mcpRuntime
+        runtimeHost.w25_publishMCPStateChange(for: session)
     }
 
     func wakeCurrentMCPWaitersForSteeringRequestFireAndForget(
@@ -67,59 +64,16 @@ extension AgentModeViewModel {
         source: String,
         scope: AgentSessionRuntimeStore.Scope? = nil
     ) {
-        let originalScope = scope ?? runtimeSessionStore
-        guard let snapshot = originalScope.mcp.mcpSnapshot(for: session),
-              let context = session.mcpControlContext
-        else {
-            Self.steeringDebugLog("[AgentRunSteeringWake] skip fire wake: missing snapshot/control context source=\(source) tab=\(session.tabID) runState=\(session.runState.rawValue)")
-            return
-        }
-        let tabID = session.tabID
-        let steeringOriginIdentity = activeRunSteeringOriginIdentity(for: session)
-        Task { @MainActor [weak self, weak session] in
-            guard let self,
-                  let session,
-                  originalScope.mcp.mcpControlContextMatches(
-                      tabID: tabID,
-                      sessionID: snapshot.sessionID,
-                      activationID: context.activationID,
-                      registration: context.registration
-                  )
-            else {
-                Self.steeringDebugLog("[AgentRunSteeringWake] skip fire wake: control context mismatch source=\(source) sessionID=\(snapshot.sessionID) tab=\(tabID)")
-                return
-            }
-            let originRunID = steeringOriginIdentity.flatMap {
-                self.validatedSteeringOriginRunID($0, session: session, in: originalScope)
-            }
-            Self.steeringDebugLog("[AgentRunSteeringWake] fire wake current waiters source=\(source) sessionID=\(snapshot.sessionID) tab=\(tabID) status=\(snapshot.status.rawValue)")
-            await AgentRunSessionStore.wakeCurrentWaiters(
-                snapshot,
-                cursor: .init(registration: context.registration, epoch: context.currentEpoch),
-                reason: .steeringRequested,
+        let host = runtimeHost
+        Task { @MainActor [weak host, weak session, scope] in
+            guard let host, let session else { return }
+            await host.w25_wakeCurrentMCPWaitersForSteeringRequest(
+                for: session,
                 steeringMessage: steeringMessage,
-                steeringOriginRunID: originRunID
+                source: source,
+                targetScope: scope
             )
-            await Task.yield()
-            Self.steeringDebugLog("[AgentRunSteeringWake] fire wake yielded source=\(source) sessionID=\(snapshot.sessionID) tab=\(tabID)")
         }
-    }
-
-    private func wakeCurrentMCPWaitersForSteeringRequest(
-        for session: TabSession,
-        steeringMessage: String?,
-        steeringOriginRunID: UUID?,
-        mcp: AgentSessionMCPRuntime
-    ) async {
-        guard let (snapshot, context) = mcp.currentSteeringSnapshot(for: session, operation: "wake") else { return }
-        Self.steeringDebugLog("[AgentRunSteeringWake] waking current agent_run waiters reason=steering_requested sessionID=\(snapshot.sessionID) tab=\(session.tabID) status=\(snapshot.status.rawValue) runState=\(session.runState.rawValue)")
-        await AgentRunSessionStore.wakeCurrentWaiters(
-            snapshot,
-            cursor: .init(registration: context.registration, epoch: context.currentEpoch),
-            reason: .steeringRequested,
-            steeringMessage: steeringMessage,
-            steeringOriginRunID: steeringOriginRunID
-        )
     }
 
     /// Whether the given tab is currently MCP-controlled (reactive via `mcpControlledTabIDs`).
@@ -140,28 +94,15 @@ extension AgentModeViewModel {
     }
 
     func mcpSnapshot(sessionID: UUID) -> AgentRunMCPSnapshot? {
-        guard let session = mcpRuntime.controlRead(sessionID: sessionID).session else { return nil }
-        return mcpRuntime.mcpReadSnapshot(for: session)
+        runtimeHost.w25_mcpSnapshot(sessionID: sessionID)
     }
 
     func mcpSnapshot(registration: AgentRunSessionStore.Registration) -> AgentRunMCPSnapshot? {
-        guard let cursor = mcpRuntime.waitCursor(sessionID: registration.sessionID),
-              cursor.registration == registration
-        else {
-            return nil
-        }
-        return mcpSnapshot(cursor: cursor)
+        runtimeHost.w25_mcpSnapshot(registration: registration)
     }
 
     func mcpSnapshot(cursor: AgentRunSessionStore.WaitCursor) -> AgentRunMCPSnapshot? {
-        guard let session = mcpRuntime.controlRead(sessionID: cursor.registration.sessionID, registration: cursor.registration).session,
-              let context = session.mcpControlContext,
-              context.registration == cursor.registration,
-              context.currentEpoch == cursor.epoch
-        else {
-            return nil
-        }
-        return mcpRuntime.mcpReadSnapshot(for: session)
+        runtimeHost.w25_mcpSnapshot(cursor: cursor)
     }
 
     /// Resolves a session reference (UUID string only) against live sessions first,
@@ -174,18 +115,20 @@ extension AgentModeViewModel {
         guard !trimmed.isEmpty else { return nil }
         guard let parsedUUID = UUID(uuidString: trimmed) else { return nil }
 
-        // Check live sessions
-        if let liveSession = sessions.values.first(where: { $0.activeAgentSessionID == parsedUUID }) {
-            if liveSession.mcpControlContext?.sessionID == parsedUUID
-                || workspace.composeTabs.contains(where: {
-                    $0.id == liveSession.tabID && $0.activeAgentSessionID == parsedUUID
-                })
-            {
-                return parsedUUID
+        let matchingWorkspaceTabIDs = Set(
+            workspace.composeTabs.compactMap { tab in
+                tab.activeAgentSessionID == parsedUUID ? tab.id : nil
             }
+        )
+        // Check live sessions
+        if await runtimeHost.w25_hasLiveMCPSession(
+            parsedUUID: parsedUUID,
+            workspaceMatchingTabIDs: matchingWorkspaceTabIDs
+        ) {
+            return parsedUUID
         }
         // Check workspace compose tabs
-        if workspace.composeTabs.contains(where: { $0.activeAgentSessionID == parsedUUID }) {
+        if !matchingWorkspaceTabIDs.isEmpty {
             return parsedUUID
         }
         // Check session index
@@ -216,36 +159,28 @@ extension AgentModeViewModel {
         allowMatchingControlledSession: Bool = false
     ) throws {
         guard workspaceManager?.activeWorkspaceID == expectedWorkspaceID,
-              let sessionID = target.sessionID,
-              let session = sessions[target.tabID],
-              session.activeAgentSessionID == sessionID
+              let sessionID = target.sessionID
         else {
             throw MCPError.invalidParams(
                 "The active workspace or Agent session target changed before the operation completed."
             )
         }
-        if let handle = target.creationHandle {
-            guard handle.session === session, freshSessionCreationIsCurrent(handle) else {
-                throw PersistentBindingMutationError.staleTransition
-            }
-        } else if let message = session.operationAdmissionFailureMessage {
-            throw MCPError.invalidParams(message)
-        }
-        if allowMatchingControlledSession,
-           session.mcpControlContext?.sessionID == sessionID
-        {
-            return
-        }
-        guard workspaceManager?.workspaces.first(where: {
+        let workspaceOwnsTarget = workspaceManager?.workspaces.first(where: {
             $0.id == expectedWorkspaceID
         })?.composeTabs.contains(where: {
             $0.id == target.tabID && $0.activeAgentSessionID == sessionID
-        }) == true else {
-            throw MCPError.invalidParams(
-                "The Agent session target is no longer owned by the expected workspace."
-            )
+        }) == true
+        let result = try runtimeHost.w25_checkCurrentMCPWorkspaceTarget(
+            tabID: target.tabID,
+            sessionID: sessionID,
+            creationHandle: target.creationHandle,
+            allowMatchingControlledSession: allowMatchingControlledSession,
+            workspaceOwnsTarget: workspaceOwnsTarget,
+            isCreationCurrent: { self.freshSessionCreationIsCurrent($0) }
+        )
+        if result == .requiresLifecycleAdmission {
+            try requireCurrentAgentSessionLifecycleAdmission(target)
         }
-        try requireCurrentAgentSessionLifecycleAdmission(target)
     }
 
     struct MCPWorkspaceTargetAuthority {
@@ -258,31 +193,14 @@ extension AgentModeViewModel {
         sourceTabID: UUID?,
         isExploreOnly: Bool = false
     ) throws {
-        guard let sourceTabID, let sourceSession = sessions[sourceTabID] else { return }
-        if let message = sourceSession.operationAdmissionFailureMessage {
-            throw MCPError.invalidParams(message)
-        }
-        guard let controlContext = sourceSession.mcpControlContext else { return }
-        if isExploreOnly, controlContext.taskLabelKind == .explore {
-            throw MCPError.invalidParams("Explore agents cannot start additional explore agents.")
-        }
-        // Top-level MCP sessions (no parent) may spawn sub-agents.
-        guard sourceSession.parentSessionID != nil else {
-            return
-        }
-        if isExploreOnly {
-            return
-        }
-        throw MCPError.invalidParams(
-            "Sub-agents cannot start additional agent runs. Only top-level MCP-started agent sessions may spawn sub-agents; sub-agents with an engineer, pair, or design task role may start read-only explore children with agent_explore."
+        try runtimeHost.w25_validateAgentRunSpawnAllowed(
+            sourceTabID: sourceTabID,
+            isExploreOnly: isExploreOnly
         )
     }
 
     func mcpSpawnParentSessionID(sourceTabID: UUID?) -> UUID? {
-        guard let sourceTabID, let sourceSession = sessions[sourceTabID],
-              sourceSession.qualifiedRestorationReadiness.isAuthoritative,
-              sourceSession.operationAdmissionFailureMessage == nil else { return nil }
-        return sourceSession.activeAgentSessionID
+        runtimeHost.w25_mcpSpawnParentSessionID(sourceTabID: sourceTabID)
     }
 
     func mcpReconcileRoutedSpawnWorktreeBindings(
@@ -290,49 +208,17 @@ extension AgentModeViewModel {
         expectedParentSessionID: UUID,
         target: MCPSessionTarget
     ) throws -> [AgentSessionWorktreeBinding] {
-        guard let sourceSession = sessions[sourceTabID] else {
-            throw MCPError.invalidParams(
-                "agent_run.start could not find the routed source Agent session for worktree inheritance."
-            )
-        }
-        guard sourceSession.activeAgentSessionID == expectedParentSessionID else {
-            throw MCPError.invalidParams(
-                "agent_run.start routed source Agent session identity changed before worktree inheritance."
-            )
-        }
-        let expectedBindings = sourceSession.worktreeBindings
-        if !expectedBindings.isEmpty,
-           let controlContext = sourceSession.mcpControlContext
-        {
-            guard controlContext.sessionID == expectedParentSessionID else {
-                throw MCPError.invalidParams(
-                    "agent_run.start routed source MCP control context changed before worktree inheritance."
-                )
+        try runtimeHost.w25_mcpReconcileRoutedSpawnWorktreeBindings(
+            sourceTabID: sourceTabID,
+            expectedParentSessionID: expectedParentSessionID,
+            targetTabID: target.tabID,
+            targetSessionID: target.sessionID,
+            commitBindings: { [self] tabID, bindings in
+                if let targetSession = self.sessions[tabID] {
+                    _ = self.commitWorktreeBindings(bindings, to: targetSession)
+                }
             }
-        }
-        guard sourceSession.hasLoadedPersistedState else {
-            throw MCPError.invalidParams(
-                "agent_run.start cannot inherit worktree bindings before the routed source Agent session is hydrated."
-            )
-        }
-        guard let targetSessionID = target.sessionID,
-              let targetSession = sessions[target.tabID],
-              targetSession.activeAgentSessionID == targetSessionID,
-              targetSession.parentSessionID == expectedParentSessionID
-        else {
-            throw MCPError.invalidParams(
-                "agent_run.start could not validate the routed child Agent session for worktree inheritance."
-            )
-        }
-
-        if targetSession.worktreeBindings.isEmpty {
-            _ = commitWorktreeBindings(expectedBindings, to: targetSession)
-        } else if targetSession.worktreeBindings != expectedBindings {
-            throw MCPError.invalidParams(
-                "agent_run.start child worktree bindings conflict with the routed source session."
-            )
-        }
-        return expectedBindings
+        )
     }
 
     func mcpRequireRoutedSpawnWorktreeBindings(
@@ -340,16 +226,12 @@ extension AgentModeViewModel {
         expectedParentSessionID: UUID,
         target: MCPSessionTarget
     ) throws {
-        guard let targetSessionID = target.sessionID,
-              let targetSession = sessions[target.tabID],
-              targetSession.activeAgentSessionID == targetSessionID,
-              targetSession.parentSessionID == expectedParentSessionID,
-              targetSession.worktreeBindings == expectedBindings
-        else {
-            throw MCPError.invalidParams(
-                "agent_run.start child worktree bindings changed before provider startup."
-            )
-        }
+        try runtimeHost.w25_mcpRequireRoutedSpawnWorktreeBindings(
+            expectedBindings,
+            expectedParentSessionID: expectedParentSessionID,
+            targetTabID: target.tabID,
+            targetSessionID: target.sessionID
+        )
     }
 
     func mcpReconcileExplicitTabSpawnWorktreeBindings(
@@ -358,40 +240,18 @@ extension AgentModeViewModel {
         expectedBindings: [AgentSessionWorktreeBinding],
         target: MCPSessionTarget
     ) throws {
-        guard let sourceSession = sessions[sourceTabID],
-              sourceSession.activeAgentSessionID == expectedSourceSessionID
-        else {
-            throw MCPError.invalidParams(
-                "agent_run.start could not validate the explicit-tab source Agent session for worktree inheritance."
-            )
-        }
-        guard sourceSession.hasLoadedPersistedState else {
-            throw MCPError.invalidParams(
-                "agent_run.start cannot inherit worktree bindings before the explicit-tab source Agent session is hydrated."
-            )
-        }
-        guard sourceSession.worktreeBindings == expectedBindings else {
-            throw MCPError.invalidParams(
-                "agent_run.start explicit-tab source worktree bindings changed after launch capture."
-            )
-        }
-        guard let targetSessionID = target.sessionID,
-              let targetSession = sessions[target.tabID],
-              targetSession.activeAgentSessionID == targetSessionID,
-              targetSession.parentSessionID == nil
-        else {
-            throw MCPError.invalidParams(
-                "agent_run.start could not validate the top-level target Agent session for explicit-tab worktree inheritance."
-            )
-        }
-
-        if targetSession.worktreeBindings.isEmpty {
-            _ = commitWorktreeBindings(expectedBindings, to: targetSession)
-        } else if targetSession.worktreeBindings != expectedBindings {
-            throw MCPError.invalidParams(
-                "agent_run.start target worktree bindings conflict with the explicit-tab source session."
-            )
-        }
+        try runtimeHost.w25_mcpReconcileExplicitTabSpawnWorktreeBindings(
+            sourceTabID: sourceTabID,
+            expectedSourceSessionID: expectedSourceSessionID,
+            expectedBindings: expectedBindings,
+            targetTabID: target.tabID,
+            targetSessionID: target.sessionID,
+            commitBindings: { [self] tabID, bindings in
+                if let targetSession = self.sessions[tabID] {
+                    _ = self.commitWorktreeBindings(bindings, to: targetSession)
+                }
+            }
+        )
     }
 
     func mcpRequireExplicitTabSpawnWorktreeBindings(
@@ -400,109 +260,85 @@ extension AgentModeViewModel {
         expectedBindings: [AgentSessionWorktreeBinding],
         target: MCPSessionTarget
     ) throws {
-        guard let sourceSession = sessions[sourceTabID],
-              sourceSession.activeAgentSessionID == expectedSourceSessionID,
-              sourceSession.hasLoadedPersistedState,
-              sourceSession.worktreeBindings == expectedBindings
-        else {
-            throw MCPError.invalidParams(
-                "agent_run.start explicit-tab source Agent session or worktree bindings changed before provider startup."
-            )
-        }
-        guard let targetSessionID = target.sessionID,
-              let targetSession = sessions[target.tabID],
-              targetSession.activeAgentSessionID == targetSessionID,
-              targetSession.parentSessionID == nil,
-              targetSession.worktreeBindings == expectedBindings
-        else {
-            throw MCPError.invalidParams(
-                "agent_run.start top-level target worktree bindings changed before provider startup."
-            )
-        }
+        try runtimeHost.w25_mcpRequireExplicitTabSpawnWorktreeBindings(
+            sourceTabID: sourceTabID,
+            expectedSourceSessionID: expectedSourceSessionID,
+            expectedBindings: expectedBindings,
+            targetTabID: target.tabID,
+            targetSessionID: target.sessionID
+        )
     }
 
     func applySpawnParentSessionID(
         _ parentSessionID: UUID?,
-        to session: TabSession,
+        tabID: UUID,
         inheritWorktreeBindings: Bool = true,
         creationHandle: AgentSessionCreationHandle? = nil
-    ) {
-        guard (try? requireSessionConfigurationAdmission(session, creationHandle: creationHandle)) != nil,
-              let parentSessionID,
-              let sessionID = session.activeAgentSessionID
-        else {
-            return
-        }
-        let assignedParent: Bool
-        let effectiveParentSessionID: UUID
-        if let existingParentSessionID = session.parentSessionID {
-            effectiveParentSessionID = existingParentSessionID
-            assignedParent = false
-        } else {
-            guard sessionID != parentSessionID else { return }
-            AgentSessionComposerSubmitRuntime.assignSpawnParent(parentSessionID, to: session)
-            effectiveParentSessionID = parentSessionID
-            assignedParent = true
-        }
-        guard sessionID != effectiveParentSessionID else { return }
+    ) async {
+        guard let parentSessionID,
+              let session = sessions[tabID],
+              (try? requireSessionConfigurationAdmission(session, creationHandle: creationHandle)) != nil
+        else { return }
+        _ = persistenceRuntime
+        let authoritativeParentTabID: UUID? = {
+            guard case let .unique(parentTabID) = persistentBindingResolution(
+                for: parentSessionID,
+                using: makePersistentBindingResolutionSnapshot(for: [parentSessionID])
+            ) else { return nil }
+            return parentTabID
+        }()
+        let host = runtimeHost
+        let sessionObjectID = ObjectIdentifier(session)
+        guard let outcome = await host.w25_applySpawnParentSessionID(
+            parentSessionID,
+            tabID: tabID,
+            expectedSessionObjectID: sessionObjectID,
+            authoritativeParentTabID: authoritativeParentTabID,
+            inheritWorktreeBindings: inheritWorktreeBindings
+        ), runtimeHost === host else { return }
+
         repairSpawnParentSessionIndex(
-            for: session,
-            sessionID: sessionID,
-            parentSessionID: effectiveParentSessionID
+            tabID: tabID,
+            sessionID: outcome.sessionID,
+            parentSessionID: outcome.effectiveParentSessionID,
+            snapshot: outcome.indexSnapshot
         )
         rebuildAgentSessionLinkSubagentCensus()
-        let didCopyParentWorktreeBindings = assignedParent
-            && inheritWorktreeBindings
-            && copyParentWorktreeBindingsIfNeeded(parentSessionID: effectiveParentSessionID, to: session)
-        let didRefreshMCPPermissionProfile = assignedParent
-            && refreshMCPPermissionProfileIfNeeded(for: session)
+        if outcome.didCopyParentWorktreeBindings, let liveSession = sessions[tabID] {
+            updateWorktreeBindingSummariesInIndex(for: liveSession)
+        }
         #if DEBUG
-            perfRecorder.event("mcp.routing.applySpawnParentSessionID", tabID: session.tabID, fields: [
-                "sessionID": sessionID.uuidString,
-                "parentSessionID": effectiveParentSessionID.uuidString,
-                "assignedParent": String(assignedParent),
+            perfRecorder.event("mcp.routing.applySpawnParentSessionID", tabID: tabID, fields: [
+                "sessionID": outcome.sessionID.uuidString,
+                "parentSessionID": outcome.effectiveParentSessionID.uuidString,
+                "assignedParent": String(outcome.assignedParent),
                 "inheritWorktreeBindings": String(inheritWorktreeBindings),
-                "copiedWorktreeBindings": String(didCopyParentWorktreeBindings),
-                "refreshedPermissionProfile": String(didRefreshMCPPermissionProfile),
-                "taskLabel": session.mcpControlContext?.taskLabelKind?.rawValue ?? "nil",
-                "originatingConnectionID": session.mcpControlContext?.originatingConnectionID?.uuidString ?? "nil"
+                "copiedWorktreeBindings": String(outcome.didCopyParentWorktreeBindings),
+                "refreshedPermissionProfile": String(outcome.didRefreshMCPPermissionProfile),
+                "taskLabel": outcome.taskLabelRaw ?? "nil",
+                "originatingConnectionID": outcome.originatingConnectionID?.uuidString ?? "nil"
             ])
         #endif
-        if session.tabID == currentTabID {
-            updatePermissionBindingState(from: session)
+        if tabID == currentTabID, let liveSession = sessions[tabID] {
+            updatePermissionBindingState(from: liveSession)
         }
-        if didCopyParentWorktreeBindings {
-            syncComposerUIState(tabID: session.tabID)
+        if outcome.didCopyParentWorktreeBindings {
+            syncComposerUIState(tabID: tabID)
             ui.statusPills.update(makeStatusPillsSnapshot())
         }
         syncSidebarUIState(refresh: true, reason: .parentRepair)
-        if assignedParent || didCopyParentWorktreeBindings || didRefreshMCPPermissionProfile {
-            persistenceRuntime.scheduleSave(for: session.tabID)
-        }
-    }
-
-    @discardableResult
-    private func copyParentWorktreeBindingsIfNeeded(parentSessionID: UUID, to session: TabSession) -> Bool {
-        guard session.worktreeBindings.isEmpty,
-              let parentSession = try? authoritativeLiveSession(for: parentSessionID),
-              !parentSession.worktreeBindings.isEmpty
-        else {
-            return false
-        }
-        AgentSessionComposerSubmitRuntime.inheritWorktreeBindings(from: parentSession, to: session)
-        updateWorktreeBindingSummariesInIndex(for: session)
-        return true
     }
 
     private func repairSpawnParentSessionIndex(
-        for session: TabSession,
+        tabID: UUID,
         sessionID: UUID,
-        parentSessionID: UUID
+        parentSessionID: UUID,
+        snapshot: AgentSessionRuntimeHost.W25SpawnParentIndexSnapshot
     ) {
         if let existingEntry = ownerValidatedSessionIndex[sessionID] {
             let repairedEntry = AgentSessionIndexEntry(
                 id: existingEntry.id,
-                tabID: session.tabID,
+                tabID: tabID,
                 name: existingEntry.name,
                 lastUserMessageAt: existingEntry.lastUserMessageAt,
                 savedAt: existingEntry.savedAt,
@@ -524,7 +360,7 @@ extension AgentModeViewModel {
                 organizationalParentID: existingEntry.organizationalParentID,
                 delegationScopeID: existingEntry.delegationScopeID,
                 hasUnknownConversationContent: existingEntry.hasUnknownConversationContent,
-                isMCPOriginated: existingEntry.isMCPOriginated || session.isMCPOriginated,
+                isMCPOriginated: existingEntry.isMCPOriginated || snapshot.isMCPOriginated,
                 worktreeBindingSummaries: existingEntry.worktreeBindingSummaries,
                 activeWorktreeMergeSummaries: existingEntry.activeWorktreeMergeSummaries,
                 originWorkflowID: existingEntry.originWorkflowID,
@@ -537,24 +373,24 @@ extension AgentModeViewModel {
         }
         upsertSessionIndex(
             sessionID: sessionID,
-            tabID: session.tabID,
-            name: resolvedSessionDisplayName(for: session.tabID),
-            lastUserMessageAt: session.lastUserMessageAt,
-            savedAt: session.lastActivityAt,
-            lastRunStateRaw: session.runState.rawValue,
-            itemCount: max(session.transcriptCanonicalVisibleRowCount, session.items.count),
-            agentKindRaw: session.selectedAgent.rawValue,
-            agentModelRaw: session.selectedModelRaw,
-            agentReasoningEffortRaw: session.persistedReasoningEffortRaw,
-            autoEditEnabled: session.autoEditEnabled,
-            autoWakeOnOversightUpdates: session.oversight.autoWakeOnUpdates,
-            agentSessionLinkAutoWakeTargetSessionIDs: session.oversight.autoWakeTargetSessionIDs,
-            routineWakeIntervalEnabled: session.oversight.routineWakeIntervalEnabled,
-            routineWakeIntervalSeconds: session.oversight.routineWakeIntervalSeconds,
-            periodicIdleWakeEnabled: session.oversight.periodicIdleWakeEnabled,
-            periodicIdleWakeIntervalSeconds: session.oversight.periodicIdleWakeIntervalSeconds,
+            tabID: tabID,
+            name: resolvedSessionDisplayName(for: tabID),
+            lastUserMessageAt: snapshot.lastUserMessageAt,
+            savedAt: snapshot.lastActivityAt,
+            lastRunStateRaw: snapshot.lastRunStateRaw,
+            itemCount: snapshot.itemCount,
+            agentKindRaw: snapshot.agentKindRaw,
+            agentModelRaw: snapshot.agentModelRaw,
+            agentReasoningEffortRaw: snapshot.persistedReasoningEffortRaw,
+            autoEditEnabled: snapshot.autoEditEnabled,
+            autoWakeOnOversightUpdates: snapshot.autoWakeOnUpdates,
+            agentSessionLinkAutoWakeTargetSessionIDs: snapshot.autoWakeTargetSessionIDs,
+            routineWakeIntervalEnabled: snapshot.routineWakeIntervalEnabled,
+            routineWakeIntervalSeconds: snapshot.routineWakeIntervalSeconds,
+            periodicIdleWakeEnabled: snapshot.periodicIdleWakeEnabled,
+            periodicIdleWakeIntervalSeconds: snapshot.periodicIdleWakeIntervalSeconds,
             parentSessionID: parentSessionID,
-            isMCPOriginated: session.isMCPOriginated
+            isMCPOriginated: snapshot.isMCPOriginated
         )
     }
 
@@ -574,95 +410,75 @@ extension AgentModeViewModel {
             throw MCPError.invalidParams("The agent session binding changed before model configuration.")
         }
         let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: creationHandle == nil)
-        let expectedSessionID = session.activeAgentSessionID
-        let configurationBindingToken = session.currentRestorationBindingToken
-        func requireConfigurationAdmission() throws {
-            try validateDispatch?()
-            try requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
-            guard sessions[tabID] === session,
-                  session.currentRestorationBindingToken == configurationBindingToken
-            else {
-                throw MCPError.invalidParams("The Agent session changed during model configuration.")
-            }
-            guard requireInactiveRunState || !modelParameterSelections.isEmpty else { return }
-            guard sessions[tabID] === session,
-                  session.activeAgentSessionID == expectedSessionID,
-                  !session.bindingTransitionInProgress,
-                  expectedTarget.map(persistentBindingTransitionIsCurrent) ?? true
-            else {
-                throw MCPError.invalidParams("The agent session binding changed before model configuration.")
-            }
-            guard !session.runState.isActive else {
-                throw MCPError.invalidParams("Cannot change model settings while this session is actively running.")
-            }
-        }
-        func requireConfigurationAuthority() throws {
-            try requireConfigurationAdmission()
-            if let workspaceAuthority {
-                try requireCurrentMCPWorkspaceTarget(
-                    workspaceAuthority.target,
-                    expectedWorkspaceID: workspaceAuthority.expectedWorkspaceID,
-                    allowMatchingControlledSession: workspaceAuthority.allowMatchingControlledSession
+        _ = persistenceRuntime
+        _ = mcpRuntime
+        let host = runtimeHost
+        let sessionObjectID = ObjectIdentifier(session)
+        let outcome = try await host.w25_mcpConfigureSession(
+            tabID: tabID,
+            expectedSessionObjectID: sessionObjectID,
+            agentRaw: agentRaw,
+            modelRaw: modelRaw,
+            reasoningEffortRaw: reasoningEffortRaw,
+            modelParameterSelections: modelParameterSelections,
+            requireInactiveRunState: requireInactiveRunState,
+            creationHandle: creationHandle,
+            normalizeSelection: { [weak self] selectedAgentRaw, selectedModelRaw in
+                guard let self else {
+                    return AgentModelCatalog.NormalizedAgentSelection(
+                        agent: AgentProviderKind(rawValue: selectedAgentRaw) ?? .claudeCode,
+                        modelRaw: selectedModelRaw
+                    )
+                }
+                return normalizedSelection(
+                    agentRaw: selectedAgentRaw,
+                    modelRaw: selectedModelRaw,
+                    preserveUnavailableAgent: true
                 )
+            },
+            beforeCommit: {
+                #if DEBUG
+                    return test_beforeMCPSelectionCommit
+                #else
+                    return nil
+                #endif
+            }(),
+            requireMainActorAuthority: { [weak self] in
+                guard let self, let liveSession = sessions[tabID],
+                      ObjectIdentifier(liveSession) == sessionObjectID
+                else {
+                    throw MCPError.invalidParams("The Agent session changed during model configuration.")
+                }
+                try validateDispatch?()
+                try requireSessionConfigurationAdmission(liveSession, creationHandle: creationHandle)
+                if requireInactiveRunState || !modelParameterSelections.isEmpty,
+                   let expectedTarget, !persistentBindingTransitionIsCurrent(expectedTarget)
+                {
+                    throw MCPError.invalidParams("The agent session binding changed before model configuration.")
+                }
+                if let workspaceAuthority {
+                    try requireCurrentMCPWorkspaceTarget(
+                        workspaceAuthority.target,
+                        expectedWorkspaceID: workspaceAuthority.expectedWorkspaceID,
+                        allowMatchingControlledSession: workspaceAuthority.allowMatchingControlledSession
+                    )
+                }
             }
-        }
-        try requireConfigurationAuthority()
-        let normalized = normalizedSelection(
-            agentRaw: agentRaw ?? session.selectedAgent.rawValue,
-            modelRaw: modelRaw ?? session.selectedModelRaw,
-            preserveUnavailableAgent: true
         )
-        let beforeCommit: (() async -> Void)?
-        #if DEBUG
-            beforeCommit = test_beforeMCPSelectionCommit
-        #else
-            beforeCommit = nil
-        #endif
-        let previousPermissionProfile = session.permissionProfile
-        let previousParameters = session.acpModelParameterSelections
-        try await runtimeHost.configureMCPModel(
-            for: session, selection: normalized, reasoningEffortRaw: reasoningEffortRaw,
-            parameters: modelParameterSelections, beforeCommit: beforeCommit,
-            requireAdmission: requireConfigurationAuthority
-        )
-        if tabID == currentTabID {
-            if session.permissionProfile != previousPermissionProfile {
-                updatePermissionBindingState(from: session)
+        if tabID == currentTabID, let liveSession = sessions[tabID] {
+            if outcome.permissionProfileChanged {
+                updatePermissionBindingState(from: liveSession)
             }
-            if session.acpModelParameterSelections != previousParameters {
+            if outcome.parametersChanged {
                 syncComposerUIState()
                 syncRunInteractionUIState()
             }
+            applySessionToBindings(liveSession)
         }
-        if tabID == currentTabID {
-            applySessionToBindings(session)
-        }
-        if session.activeAgentSessionID != nil {
-            persistenceRuntime.scheduleSave(for: tabID)
-        }
-        mcpRuntime.handleObservedMCPStateChange(for: session)
     }
 
     func usesSubagentPermissionPolicy(_ session: TabSession) -> Bool {
-        session.parentSessionID != nil || session.mcpControlContext != nil || session.isMCPOriginated
-    }
-
-    private func permissionProfileForMCPActivation(session: TabSession) -> AgentPermissionProfile {
-        providerBindingService.permissionProfileForMCPActivation(
-            isSubagent: usesSubagentPermissionPolicy(session),
-            provider: session.selectedAgent.providerBindingID
-        )
-    }
-
-    @discardableResult
-    private func refreshMCPPermissionProfileIfNeeded(for session: TabSession) -> Bool {
-        guard session.mcpControlContext != nil else { return false }
-        let nextProfile = permissionProfileForMCPActivation(session: session)
-        guard AgentSessionComposerSubmitRuntime.refreshMCPPermissionProfile(nextProfile, for: session) else { return false }
-        if session.tabID == currentTabID {
-            updatePermissionBindingState(from: session)
-        }
-        return true
+        runtimeHost.w25_usesSubagentPermissionPolicy(for: session)
     }
 
     /// Stages a launching tab's immutable review snapshot for the exact current child activation.
@@ -674,30 +490,31 @@ extension AgentModeViewModel {
         targetSessionID: UUID,
         expectedParentSessionID: UUID?
     ) throws {
-        guard let session = sessions[targetTabID],
-              session.activeAgentSessionID == targetSessionID,
-              session.mcpControlContext?.sessionID == targetSessionID
-        else {
-            throw AgentRunOracleReviewUnavailableReason.targetActivationMismatch
-        }
         guard let targetWorkspaceID = workspaceManager?.activeWorkspace?.id else {
             throw AgentRunOracleReviewUnavailableReason.targetWorkspaceMismatch
         }
-
-        try mcpRuntime.stageAgentRunOracleReviewSource(
-            source, session: session, sessionID: targetSessionID,
-            workspaceID: targetWorkspaceID, expectedParentSessionID: expectedParentSessionID
+        try runtimeHost.w25_stageAgentRunOracleReviewSource(
+            source,
+            targetTabID: targetTabID,
+            targetSessionID: targetSessionID,
+            targetWorkspaceID: targetWorkspaceID,
+            expectedParentSessionID: expectedParentSessionID
         )
     }
 
     func mcpDelegatedAgentRunOracleReviewContext(
         tabID: UUID, workspaceID: UUID, sessionID: UUID, runID: UUID
     ) throws -> DelegatedAgentRunOracleReviewContext? {
-        try mcpRuntime.mcpDelegatedAgentRunOracleReviewContext(tabID: tabID, workspaceID: workspaceID, sessionID: sessionID, runID: runID)
+        try runtimeHost.w25_mcpDelegatedAgentRunOracleReviewContext(
+            tabID: tabID,
+            workspaceID: workspaceID,
+            sessionID: sessionID,
+            runID: runID
+        )
     }
 
     func mcpHasAgentRunOracleReviewContextExpectation(tabID: UUID) -> Bool {
-        mcpRuntime.mcpHasAgentRunOracleReviewContextExpectation(tabID: tabID)
+        runtimeHost.w25_mcpHasAgentRunOracleReviewContextExpectation(tabID: tabID)
     }
 
     @discardableResult
@@ -717,102 +534,58 @@ extension AgentModeViewModel {
             residentActivationTarget = try await mcpPreflightResidentActivation(sessionID: sessionID, admittedWindow: admittedWindow)
         }
         let session = await ensureSessionReady(tabID: tabID)
-        guard sessions[tabID] === session,
-              session.activeAgentSessionID == sessionID,
-              !session.bindingTransitionInProgress
-        else {
-            throw MCPError.invalidParams("The requested agent session binding changed before MCP control activation.")
-        }
-        try requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
-        guard let activationCommand = try runtimeCommand(
-            sessionID: sessionID, requirement: creationHandle.map { .creation($0) } ?? .restored
-        ), activationCommand.writer.session === session else {
-            throw PersistentBindingMutationError.staleTransition
-        }
-        let activationWriter = activationCommand.writer
-        if requireInactiveRunState, session.runState.isActive {
-            throw MCPError.invalidParams(
-                "The requested agent session is already running and cannot be reactivated for inactive MCP control."
-            )
-        }
+        _ = mcpRuntime
+        _ = linkExecutionRuntime
         if let residentActivationTarget {
             try mcpRequireResidentActivationFence(residentActivationTarget)
         }
-        if creationHandle == nil, residentActivationTarget == nil, Self.isMCPResidentAppOwned(session) {
-            residentActivationTarget = try await mcpPreflightResidentActivation(sessionID: sessionID, admittedWindow: admittedWindow)
-            guard residentActivationTarget?.session === session else {
-                throw MCPError.invalidParams(Self.mcpResidentTargetError)
-            }
-        }
-        let activationBindingToken = session.currentRestorationBindingToken
-        func requireActivationOwner() throws {
-            guard activationCommand.isCurrent else {
-                throw MCPError.invalidParams("The requested agent session writer changed during MCP control activation.")
-            }
-            guard sessions[tabID] === session,
-                  session.currentRestorationBindingToken == activationBindingToken
-            else {
-                throw MCPError.invalidParams(Self.mcpResidentTargetError)
-            }
-            try requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
-            if creationHandle == nil {
-                try mcpRequireActivationOwnerFence(
-                    residentActivationTarget, session: session, ownership: .resident
-                )
-            }
-        }
-        try requireActivationOwner()
-        // A new control activation owns a new launch lifecycle. Never retain review state from a
-        // prior activation, including direct/source-equals-target starts that do not stage anew.
-        mcpRuntime.mcpRemoveAgentRunOracleReviewContexts(sessionID: sessionID)
-        let existingContext = session.mcpControlContext
-        let activationID = UUID()
-        if existingContext != nil {
-            codexCoordinator.handleMCPControlReset(
-                for: session,
-                reason: "Codex queued follow-up was cancelled because MCP control was replaced."
-            )
-        }
-        if let existingSessionID = existingContext?.sessionID,
-           existingSessionID != sessionID
-        {
-            await mcpDeactivateControlContext(
-                sessionID: existingSessionID,
-                cleanupSessionStore: true
-            )
-        }
-        try requireActivationOwner()
-        let controlGenerationBeforeRetirement = session.mcpControlActivationGeneration
-        await codexCoordinator.awaitCodexComputerUseRetirement(for: session.tabID)
-        guard sessions[tabID] === session,
-              session.activeAgentSessionID == sessionID,
-              !session.bindingTransitionInProgress,
-              session.mcpControlActivationGeneration == controlGenerationBeforeRetirement
-        else {
-            throw MCPError.invalidParams("The requested agent session binding changed before MCP control activation.")
-        }
-        if requireInactiveRunState, session.runState.isActive {
-            throw MCPError.invalidParams(
-                "The requested agent session became active before MCP control activation."
-            )
-        }
-        try requireActivationOwner()
-        return try await activationWriter.scope.mcp.activateControlContext(
-            command: activationCommand, activationID: activationID,
-            originatingConnectionID: originatingConnectionID, taskLabelKind: taskLabelKind,
-            startPending: startPending, markSessionAsMCPOriginated: markSessionAsMCPOriginated,
+        let host = runtimeHost
+        let sessionObjectID = ObjectIdentifier(session)
+        return try await host.w25_mcpActivateControlContext(
+            forTabID: tabID,
+            expectedSessionObjectID: sessionObjectID,
+            sessionID: sessionID,
+            originatingConnectionID: originatingConnectionID,
+            taskLabelKind: taskLabelKind,
+            startPending: startPending,
+            markSessionAsMCPOriginated: markSessionAsMCPOriginated,
             requireInactiveRunState: requireInactiveRunState,
-            resources: .init(
-                approvalStore: applyEditsApprovalStore,
-                approvalScope: applyEditsScope(for: tabID),
-                providerBindings: providerBindingService,
-                perfRecorder: perfRecorder
-            ),
-            revalidateAdmission: { ownership in
-                try self.requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
-                if creationHandle == nil {
-                    try self.mcpRequireActivationOwnerFence(residentActivationTarget, session: session, ownership: ownership)
+            creationHandle: creationHandle,
+            initialResidentEndpoint: residentActivationTarget?.endpoint,
+            approvalStore: applyEditsApprovalStore,
+            approvalScope: applyEditsScope(for: tabID),
+            perfRecorder: perfRecorder,
+            preflightLateResidentTarget: { [weak self] in
+                guard let self, let liveSession = sessions[tabID],
+                      ObjectIdentifier(liveSession) == sessionObjectID
+                else { return nil }
+                residentActivationTarget = try await mcpPreflightResidentActivation(
+                    sessionID: sessionID,
+                    admittedWindow: admittedWindow
+                )
+                guard residentActivationTarget?.session === liveSession else { return nil }
+                return residentActivationTarget?.endpoint
+            },
+            validateMainActorOwner: { [weak self] ownership in
+                guard let self, let liveSession = sessions[tabID],
+                      ObjectIdentifier(liveSession) == sessionObjectID
+                else {
+                    throw MCPError.invalidParams(Self.mcpResidentTargetError)
                 }
+                try requireSessionConfigurationAdmission(liveSession, creationHandle: creationHandle)
+                if creationHandle == nil {
+                    try mcpRequireActivationOwnerFence(
+                        residentActivationTarget,
+                        session: liveSession,
+                        ownership: ownership
+                    )
+                }
+            },
+            deactivateExistingSession: { [weak self] existingSessionID in
+                await self?.mcpDeactivateControlContext(
+                    sessionID: existingSessionID,
+                    cleanupSessionStore: true
+                )
             }
         )
     }
@@ -821,17 +594,11 @@ extension AgentModeViewModel {
         sessionID: UUID,
         cleanupSessionStore: Bool = false
     ) async {
-        mcpRuntime.mcpRemoveAgentRunOracleReviewContexts(sessionID: sessionID)
-        guard let session = mcpRuntime.controlSessionForTeardown(sessionID: sessionID),
-              let context = session.mcpControlContext,
-              context.sessionID == sessionID
-        else {
-            return
-        }
-
-        await mcpRuntime.deactivateControlContext(
-            session: session, expectedContext: context,
-            approvalStore: applyEditsApprovalStore, cleanupRegistration: cleanupSessionStore
+        _ = mcpRuntime
+        await runtimeHost.w25_mcpDeactivateControlContext(
+            sessionID: sessionID,
+            cleanupSessionStore: cleanupSessionStore,
+            approvalStore: applyEditsApprovalStore
         )
     }
 
@@ -842,16 +609,11 @@ extension AgentModeViewModel {
         sessionID: UUID,
         expectedContext: AgentMCPControlContext
     ) async -> Bool {
-        guard let session = mcpRuntime.controlSessionForTeardown(sessionID: sessionID),
-              let context = session.mcpControlContext,
-              context.writerIdentity == expectedContext.writerIdentity,
-              context.activationID == expectedContext.activationID,
-              context.registration == expectedContext.registration,
-              !session.runState.isActive
-        else { return false }
-        return await mcpRuntime.deactivateControlContext(
-            session: session, expectedContext: context,
-            approvalStore: applyEditsApprovalStore, cleanupRegistration: true, requireInactive: true
+        _ = mcpRuntime
+        return await runtimeHost.w25_mcpDeactivateOwnedControlContext(
+            sessionID: sessionID,
+            expectedContext: expectedContext,
+            approvalStore: applyEditsApprovalStore
         )
     }
 
@@ -862,14 +624,11 @@ extension AgentModeViewModel {
         registration: AgentRunSessionStore.Registration,
         reactivatedTarget: MCPSessionTarget?
     ) async -> Bool {
-        guard let session = mcpRuntime.controlSessionForTeardown(sessionID: sessionID),
-              let context = session.mcpControlContext,
-              context.sessionID == sessionID,
-              context.activationID == activationID,
-              context.registration == registration
-        else {
-            return false
-        }
+        guard await runtimeHost.w25_mcpControlContextMatchesForCleanup(
+            sessionID: sessionID,
+            activationID: activationID,
+            registration: registration
+        ) else { return false }
         await mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
         if let reactivatedTarget {
             await mcpDiscardSessionTarget(reactivatedTarget)
@@ -877,48 +636,7 @@ extension AgentModeViewModel {
         return true
     }
 
-    private func withMCPWorkflowOverride<T>(
-        session: TabSession,
-        workflow: AgentWorkflowDefinition?,
-        operation: () throws -> T
-    ) rethrows -> T {
-        let previousSelectedWorkflow = selectedWorkflow
-        defer {
-            if session.tabID == currentTabID { selectedWorkflow = previousSelectedWorkflow }
-        }
-        return try AgentSessionComposerSubmitRuntime.withMCPWorkflow(workflow, for: session) {
-            if session.tabID == currentTabID { selectedWorkflow = workflow }
-            return try operation()
-        }
-    }
-
-    /// Awaits the Codex send acknowledgement and either returns the resolved delivery type
-    /// or throws an MCP error if the send was dropped, stale, cancelled, or timed out.
-    private func awaitCodexSteerAck(
-        session: TabSession,
-        attemptID: UUID
-    ) async throws -> MCPInstructionDispatch {
-        let state = await AgentSessionComposerSubmitRuntime.awaitCodexInputResult(attemptID, for: session)
-        switch state {
-        case .durablyQueued:
-            return .queuedFollowUp
-        case .steerAccepted, .startAccepted, .controlAccepted:
-            return .dispatchedCodexTurn
-        case .cancelled:
-            if Task.isCancelled {
-                throw CancellationError()
-            }
-            throw MCPError.invalidParams(
-                state.failureDescriptionForMCP ?? "Codex steer was cancelled before it reached the active run."
-            )
-        case .failed, .stale, .timedOut:
-            throw MCPError.internalError(
-                state.failureDescriptionForMCP ?? "Codex steer was not confirmed by the provider."
-            )
-        }
-    }
-
-    struct ActiveRunSteeringOriginIdentity: Equatable {
+    struct ActiveRunSteeringOriginIdentity: Equatable, Sendable {
         let tabID: UUID
         let runID: UUID
         let runAttemptID: UUID?
@@ -927,12 +645,7 @@ extension AgentModeViewModel {
     func activeRunSteeringOriginIdentity(
         for session: TabSession
     ) -> ActiveRunSteeringOriginIdentity? {
-        guard let runID = session.runID else { return nil }
-        return ActiveRunSteeringOriginIdentity(
-            tabID: session.tabID,
-            runID: runID,
-            runAttemptID: session.activeRunAttemptID
-        )
+        runtimeHost.w25_activeRunSteeringOriginIdentity(for: session)
     }
 
     func validatedSteeringOriginRunID(
@@ -940,190 +653,7 @@ extension AgentModeViewModel {
         session: TabSession,
         in scope: AgentSessionRuntimeStore.Scope? = nil
     ) -> UUID? {
-        let targetScope = scope ?? runtimeSessionStore
-        guard targetScope.sessions[identity.tabID] === session,
-              session.runState.isActive,
-              session.runID == identity.runID,
-              session.activeRunAttemptID == identity.runAttemptID
-        else { return nil }
-        return identity.runID
-    }
-
-    private struct MCPActiveDispatchWakeIdentity: Equatable {
-        let tabID: UUID
-        let sessionID: UUID
-        let activationID: UUID
-        let registration: AgentRunSessionStore.Registration
-        let runID: UUID?
-        let runAttemptID: UUID?
-        let codexControllerInstanceID: ObjectIdentifier?
-        let codexControllerGeneration: UUID?
-        let claudeControllerInstanceID: ObjectIdentifier?
-        let acpControllerInstanceID: ObjectIdentifier?
-    }
-
-    private func mcpActiveDispatchWakeIdentity(
-        for session: TabSession,
-        sessionID: UUID
-    ) -> MCPActiveDispatchWakeIdentity? {
-        guard let context = session.mcpControlContext,
-              context.sessionID == sessionID
-        else { return nil }
-        return MCPActiveDispatchWakeIdentity(
-            tabID: session.tabID,
-            sessionID: sessionID,
-            activationID: context.activationID,
-            registration: context.registration,
-            runID: session.runID,
-            runAttemptID: session.activeRunAttemptID,
-            codexControllerInstanceID: session.codexController.map(ObjectIdentifier.init),
-            codexControllerGeneration: session.codexControllerGeneration,
-            claudeControllerInstanceID: session.claudeController.map(ObjectIdentifier.init),
-            acpControllerInstanceID: session.acpController.map(ObjectIdentifier.init)
-        )
-    }
-
-    private func mcpActiveDispatchWakeIdentityMatches(
-        _ identity: MCPActiveDispatchWakeIdentity,
-        session: TabSession,
-        in scope: AgentSessionRuntimeStore.Scope
-    ) -> Bool {
-        guard scope.sessions[identity.tabID] === session,
-              session.runState.isActive,
-              let context = session.mcpControlContext
-        else { return false }
-        return context.sessionID == identity.sessionID
-            && context.activationID == identity.activationID
-            && context.registration == identity.registration
-            && session.runID == identity.runID
-            && session.activeRunAttemptID == identity.runAttemptID
-            && session.codexController.map(ObjectIdentifier.init) == identity.codexControllerInstanceID
-            && session.codexControllerGeneration == identity.codexControllerGeneration
-            && session.claudeController.map(ObjectIdentifier.init) == identity.claudeControllerInstanceID
-            && session.acpController.map(ObjectIdentifier.init) == identity.acpControllerInstanceID
-    }
-
-    private func mcpActiveInstructionDispatchPlan(for session: TabSession) -> MCPActiveInstructionDispatchPlan {
-        switch activeProviderSteeringRoute(for: session) {
-        case .claudeNativeInterrupt:
-            return MCPActiveInstructionDispatchPlan(
-                delivery: .queuedClaudeInterrupt,
-                codexAttemptID: nil,
-                signalsDeliveryAfterDispatch: false
-            )
-        case .acpPrompt:
-            return MCPActiveInstructionDispatchPlan(
-                delivery: .queuedACPInterrupt,
-                codexAttemptID: nil,
-                signalsDeliveryAfterDispatch: false
-            )
-        case nil:
-            break
-        }
-        if session.selectedAgent == .codexExec {
-            return MCPActiveInstructionDispatchPlan(
-                delivery: .dispatchedCodexTurn,
-                codexAttemptID: AgentSessionComposerSubmitRuntime.beginCodexInput(for: session),
-                signalsDeliveryAfterDispatch: true
-            )
-        }
-        return MCPActiveInstructionDispatchPlan(
-            delivery: .queuedFollowUp,
-            codexAttemptID: nil,
-            signalsDeliveryAfterDispatch: true
-        )
-    }
-
-    private func wakeMCPWaitersForActiveDispatch(
-        delivery: MCPInstructionDispatch,
-        session: TabSession,
-        sessionID: UUID,
-        steeringMessage: String,
-        expectedIdentity: MCPActiveDispatchWakeIdentity? = nil,
-        scope: AgentSessionRuntimeStore.Scope
-    ) async -> Bool {
-        guard delivery.isActiveRunDispatch else { return false }
-        let runIDToWake = expectedIdentity?.runID ?? session.runID
-        if let runID = runIDToWake,
-           let mcpServer
-        {
-            await mcpServer.routeResources.toolExecutionRuntime.wakeAgentRunWaitersOwnedByActiveRun(
-                runID: runID,
-                source: "mcp-dispatch-parent-run",
-                steeringMessage: steeringMessage,
-                steeringOriginRunID: { [weak self, weak session] in
-                    guard let self,
-                          let session,
-                          let expectedIdentity,
-                          mcpActiveDispatchWakeIdentityMatches(expectedIdentity, session: session, in: scope)
-                    else { return nil }
-                    return expectedIdentity.runID
-                },
-                publicationForSessionID: { [publication = scope.mcp] childSessionID in
-                    publication.waitPublication(sessionID: childSessionID)
-                }
-            )
-        }
-        if let expectedIdentity,
-           !mcpActiveDispatchWakeIdentityMatches(expectedIdentity, session: session, in: scope)
-        {
-            Self.steeringDebugLog("[AgentRunSteeringWake] skip current wake: active dispatch identity changed after parent wake sessionID=\(sessionID)")
-            return false
-        }
-        await wakeCurrentMCPWaitersForSteeringRequest(
-            for: session,
-            steeringMessage: steeringMessage,
-            steeringOriginRunID: expectedIdentity?.runID,
-            mcp: scope.mcp
-        )
-        await Task.yield()
-        Self.steeringDebugLog("[AgentRunSteeringWake] mcpDispatch yielded after steering wake sessionID=\(sessionID)")
-        return true
-    }
-
-    private func signalMCPInstructionDeliveredIfIdentityMatches(
-        for session: TabSession,
-        expectedIdentity: MCPActiveDispatchWakeIdentity?,
-        scope: AgentSessionRuntimeStore.Scope
-    ) async -> Bool {
-        if let expectedIdentity,
-           !mcpActiveDispatchWakeIdentityMatches(expectedIdentity, session: session, in: scope)
-        {
-            Self.steeringDebugLog("[AgentRunSteeringWake] skip instruction-delivered signal: active dispatch identity changed sessionID=\(expectedIdentity.sessionID)")
-            return false
-        }
-        await scope.mcp.signalMCPInstructionDelivered(for: session)
-        return true
-    }
-
-    private func startQueuedProviderSteeringForMCPDispatch(
-        delivery: MCPInstructionDispatch,
-        session: TabSession,
-        scope: AgentSessionRuntimeStore.Scope
-    ) async throws {
-        var execution: AgentModeRunService? {
-            scope.execution ?? (scope === runtimeSessionStore ? runService : nil)
-        }
-        switch delivery {
-        case .queuedClaudeInterrupt:
-            guard let execution,
-                  await execution.submitQueuedClaudeSteeringIfSupported(session: session)
-            else {
-                throw MCPError.internalError(
-                    "Claude steer could not be queued because the run is no longer ready for interruption."
-                )
-            }
-        case .queuedACPInterrupt:
-            guard let execution,
-                  await execution.submitQueuedACPSteeringIfSupported(session: session)
-            else {
-                throw MCPError.internalError(
-                    "ACP steer could not be queued because the run is no longer ready for interruption."
-                )
-            }
-        default:
-            break
-        }
+        runtimeHost.w25_validatedSteeringOriginRunID(identity, session: session, in: scope)
     }
 
     func mcpDispatchInstruction(
@@ -1137,101 +667,41 @@ extension AgentModeViewModel {
         validateInitialStart: (@MainActor () throws -> Void)? = nil,
         waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil
     ) async throws -> MCPInstructionDispatch {
-        guard let originalWriter = mcpRuntime.controlledWriter(sessionID: sessionID),
-              originalWriter.ownsPersistentClaim, !originalWriter.scope.isRetiring
-        else {
-            throw MCPError.invalidParams("The requested agent run is no longer active.")
-        }
-        let originalScope = originalWriter.scope
-        let session = originalWriter.session
-        func isOriginalDispatchWriterCurrent() -> Bool {
-            // Control registration may outlive a restoration retry on the same claim.
-            // Pre-dispatch submission still resolves input and the tab through this presenter.
-            runtimeSessionStore === originalScope && originalScope.sessions[session.tabID] === session
-                && originalWriter.ownsPersistentClaim && !originalScope.isRetiring
-                && originalScope.mcp.controlledWriter(sessionID: sessionID)?.identity == originalWriter.identity
-        }
-        func requireOriginalDispatchWriter() throws {
-            guard isOriginalDispatchWriterCurrent() else {
-                throw MCPError.invalidParams("The session changed. Retry the turn.")
-            }
-        }
-        if let message = session.operationAdmissionFailureMessage {
-            throw MCPError.invalidParams(message)
-        }
-        try validateInitialStart?()
-        try requireOriginalDispatchWriter()
-        let dispatchBindingToken = session.currentRestorationBindingToken
-        try Task.checkCancellation()
-        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedText.isEmpty || remoteAttachments?.isEmpty == false else {
-            throw MCPError.invalidParams("message is required.")
-        }
-        if let interaction = originalScope.mcp.mcpPendingInteraction(for: session),
-           interaction.kind != .instruction
-        {
-            throw MCPError.invalidParams(
-                "The run is waiting on \(interaction.kind.rawValue). Use agent_run.respond instead."
-            )
-        }
-
-        var delivery: MCPInstructionDispatch
-        let codexAttemptID: UUID?
-        let signalsDeliveryAfterDispatch: Bool
-        if session.runState == .waitingForUser, session.instructionContinuation != nil {
-            delivery = .deliveredIntoWaitingContinuation
-            codexAttemptID = nil
-            signalsDeliveryAfterDispatch = false
-        } else if session.runState.isActive {
-            let plan = mcpActiveInstructionDispatchPlan(for: session)
-            delivery = plan.delivery
-            codexAttemptID = plan.codexAttemptID
-            signalsDeliveryAfterDispatch = plan.signalsDeliveryAfterDispatch
-        } else {
-            guard allowStartingRun else {
-                throw MCPError.invalidParams("The run is not active. Use agent_run.start to begin a new run.")
-            }
-            delivery = .startedRun
-            codexAttemptID = nil
-            signalsDeliveryAfterDispatch = false
-        }
-        if remoteAttachments?.isEmpty == false, delivery != .startedRun {
-            throw MCPError.invalidParams("Wait for the current run to finish before sending attachments.")
-        }
-        if remoteInterviewFirst == true, delivery != .startedRun {
-            throw MCPError.invalidParams("Interview first is only available when starting a new chat.")
-        }
-
-        let activeDispatchWakeIdentity = delivery.isActiveRunDispatch
-            ? mcpActiveDispatchWakeIdentity(for: session, sessionID: sessionID)
-            : nil
-        let ackCancellationTarget = codexAttemptID.map {
-            (tracker: session.codexSteerAckTracker, attemptID: $0)
-        }
-        return try await withTaskCancellationHandler {
-            defer {
-                if Task.isCancelled, let codexAttemptID {
-                    AgentSessionComposerSubmitRuntime.cancelCodexInput(codexAttemptID, for: session)
+        _ = mcpRuntime
+        _ = linkExecutionRuntime
+        let host = runtimeHost
+        return try await host.w25_mcpDispatchInstruction(
+            sessionID: sessionID,
+            text: text,
+            allowStartingRun: allowStartingRun,
+            workflow: workflow,
+            hasRemoteAttachments: remoteAttachments?.isEmpty == false,
+            remoteInterviewFirst: remoteInterviewFirst,
+            toolExecutionRuntime: mcpServer?.routeResources.toolExecutionRuntime,
+            isHostCurrent: { [weak self, weak host] in
+                guard let self, let host else { return false }
+                return runtimeHost === host
+            },
+            validateInitialStart: validateInitialStart.map { validate in
+                { try validate() }
+            },
+            ensureRunService: { [weak self] in
+                _ = self?.runService
+            },
+            submitTurn: { [weak self] tabID, trimmedText, codexAttemptID in
+                guard let self else {
+                    return (.blocked("The session changed. Retry the turn."), nil)
                 }
-            }
-
-            try Task.checkCancellation()
-            guard isOriginalDispatchWriterCurrent(), session.currentRestorationBindingToken == dispatchBindingToken else {
-                if let codexAttemptID {
-                    AgentSessionComposerSubmitRuntime.cancelCodexInput(codexAttemptID, for: session)
+                let previousSelectedWorkflow = selectedWorkflow
+                if tabID == currentTabID { selectedWorkflow = workflow }
+                defer {
+                    if tabID == currentTabID { selectedWorkflow = previousSelectedWorkflow }
                 }
-                throw MCPError.invalidParams("The session changed. Retry the turn.")
-            }
-            var submission: UserTurnSubmissionResult
-            var pendingSwitchSubmission: Task<UserTurnSubmissionResult, Never>?
-            AgentSessionComposerSubmitRuntime.beginMCPInstructionDispatch(for: session)
-            defer {
-                AgentSessionComposerSubmitRuntime.finishMCPInstructionDispatch(for: session)
-            }
-            submission = withMCPWorkflowOverride(session: session, workflow: workflow) {
-                if let nativePreparedTurn {
-                    return submitPreparedUserTurn(
-                        tabID: session.tabID,
+                var pendingSwitchSubmission: Task<UserTurnSubmissionResult, Never>?
+                let result: UserTurnSubmissionResult
+                if let nativePreparedTurn, let session = sessions[tabID] {
+                    result = submitPreparedUserTurn(
+                        tabID: tabID,
                         session: session,
                         trimmedText: trimmedText,
                         attachmentsToSend: [],
@@ -1243,89 +713,21 @@ extension AgentModeViewModel {
                         remoteInterviewFirst: remoteInterviewFirst,
                         scheduledProviderSwitchSubmission: { pendingSwitchSubmission = $0 }
                     )
-                }
-                return submitUserTurn(
-                    text: trimmedText,
-                    tabID: session.tabID,
-                    codexAttemptID: codexAttemptID,
-                    isLocalComposerInput: false,
-                    remoteAttachments: remoteAttachments,
-                    remoteInterviewFirst: remoteInterviewFirst,
-                    scheduledProviderSwitchSubmission: { pendingSwitchSubmission = $0 },
-                    waitingInstructionReceipt: waitingInstructionReceipt
-                )
-            }
-            if let pendingSwitchSubmission {
-                submission = await withTaskCancellationHandler { await pendingSwitchSubmission.value } onCancel: { pendingSwitchSubmission.cancel() }
-            }
-            switch submission {
-            case .submitted:
-                Self.steeringDebugLog("[AgentRunSteeringWake] mcpDispatch submitted sessionID=\(sessionID) delivery=\(delivery.rawValue) runState=\(session.runState.rawValue) isActiveDispatch=\(delivery.isActiveRunDispatch) runID=\(String(describing: session.runID))")
-                if let codexAttemptID {
-                    try await startQueuedProviderSteeringForMCPDispatch(delivery: delivery, session: session, scope: originalScope)
-                    AgentSessionComposerSubmitRuntime.authorizeCodexInput(codexAttemptID, for: session)
-                    delivery = try await awaitCodexSteerAck(session: session, attemptID: codexAttemptID)
-                    let didWake: Bool
-                    if let activeDispatchWakeIdentity {
-                        didWake = await wakeMCPWaitersForActiveDispatch(
-                            delivery: delivery,
-                            session: session,
-                            sessionID: sessionID,
-                            steeringMessage: trimmedText,
-                            expectedIdentity: activeDispatchWakeIdentity,
-                            scope: originalScope
-                        )
-                    } else {
-                        Self.steeringDebugLog("[AgentRunSteeringWake] skip wake: active Codex dispatch had no captured identity sessionID=\(sessionID)")
-                        didWake = false
-                    }
-                    if didWake, delivery.signalsMCPDeliveryAfterDispatch {
-                        _ = await signalMCPInstructionDeliveredIfIdentityMatches(
-                            for: session,
-                            expectedIdentity: activeDispatchWakeIdentity,
-                            scope: originalScope
-                        )
-                    }
                 } else {
-                    if delivery == .queuedClaudeInterrupt {
-                        _ = await wakeMCPWaitersForActiveDispatch(
-                            delivery: delivery,
-                            session: session,
-                            sessionID: sessionID,
-                            steeringMessage: trimmedText,
-                            expectedIdentity: activeDispatchWakeIdentity,
-                            scope: originalScope
-                        )
-                    }
-                    try await startQueuedProviderSteeringForMCPDispatch(delivery: delivery, session: session, scope: originalScope)
-                    if delivery.isActiveRunDispatch, delivery != .queuedClaudeInterrupt {
-                        _ = await wakeMCPWaitersForActiveDispatch(
-                            delivery: delivery,
-                            session: session,
-                            sessionID: sessionID,
-                            steeringMessage: trimmedText,
-                            expectedIdentity: activeDispatchWakeIdentity,
-                            scope: originalScope
-                        )
-                    }
-                    if signalsDeliveryAfterDispatch {
-                        await originalScope.mcp.signalMCPInstructionDelivered(for: session)
-                    }
+                    result = submitUserTurn(
+                        text: trimmedText,
+                        tabID: tabID,
+                        codexAttemptID: codexAttemptID,
+                        isLocalComposerInput: false,
+                        remoteAttachments: remoteAttachments,
+                        remoteInterviewFirst: remoteInterviewFirst,
+                        scheduledProviderSwitchSubmission: { pendingSwitchSubmission = $0 },
+                        waitingInstructionReceipt: waitingInstructionReceipt
+                    )
                 }
-                originalScope.mcp.handleObservedMCPStateChange(for: session)
-                return delivery
-            case let .blocked(message):
-                if let codexAttemptID {
-                    AgentSessionComposerSubmitRuntime.cancelCodexInput(codexAttemptID, for: session)
-                }
-                throw MCPError.invalidParams(message.isEmpty ? "Unable to deliver the instruction." : message)
+                return (result, pendingSwitchSubmission)
             }
-        } onCancel: {
-            guard let ackCancellationTarget else { return }
-            Task { @MainActor in
-                ackCancellationTarget.tracker.cancel(attemptID: ackCancellationTarget.attemptID)
-            }
-        }
+        )
     }
 
     func applyBoundInteractionResponse(
@@ -1335,13 +737,16 @@ extension AgentModeViewModel {
         command: AgentSessionRuntimeStore.Command,
         validateResolution: ((AgentPendingInteractionResolution) throws -> Void)? = nil
     ) throws {
-        let session = command.writer.session
-        let resolution = try interactionRuntime.mcpPendingInteractionResolution(
-            for: session, kind: kind, interactionID: interactionID, payload: payload
+        _ = persistenceRuntime
+        _ = mcpRuntime
+        try runtimeHost.w25_applyBoundInteractionResponse(
+            kind: kind,
+            interactionID: interactionID,
+            payload: payload,
+            command: command,
+            approvalStore: applyEditsApprovalStore,
+            validateResolution: validateResolution
         )
-        try validateResolution?(resolution)
-        try interactionRuntime.applyPendingInteractionResolution(resolution, command: command)
-        mcpRuntime.handleObservedMCPStateChange(for: session)
     }
 
     func mcpResolvePendingInteraction(
@@ -1350,16 +755,23 @@ extension AgentModeViewModel {
         payload: MCPInteractionResponsePayload,
         workflow: AgentWorkflowDefinition? = nil
     ) async throws -> MCPInstructionDispatch? {
-        guard let session = mcpRuntime.controlledWriter(sessionID: sessionID)?.session,
-              let command = try runtimeCommand(sessionID: sessionID), command.writer.session === session
-        else {
-            throw MCPError.invalidParams("The requested agent run is no longer active.")
-        }
-
-        return try await interactionRuntime.resolveMCPResponse(command: command, interactionID: interactionID, payload: payload) { text in
+        _ = persistenceRuntime
+        _ = mcpRuntime
+        return try await runtimeHost.w25_mcpResolvePendingInteraction(
+            sessionID: sessionID,
+            interactionID: interactionID,
+            payload: payload,
+            approvalStore: applyEditsApprovalStore
+        ) { [weak self] text in
+            guard let self else {
+                throw MCPError.invalidParams("The requested agent run is no longer active.")
+            }
             var receipt: AgentSessionLinkManagedSteerSink?
             let delivery = try await mcpDispatchInstruction(
-                sessionID: sessionID, text: text, allowStartingRun: false, workflow: workflow,
+                sessionID: sessionID,
+                text: text,
+                allowStartingRun: false,
+                workflow: workflow,
                 waitingInstructionReceipt: { receipt = $0 }
             )
             // The reply can still be queued behind earlier input. Until the waiting turn takes it,

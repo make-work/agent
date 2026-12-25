@@ -20,29 +20,22 @@ extension AgentModeViewModel {
         tabID: UUID, sessionID: UUID, workspaceID: UUID,
         presentationCurrent: @escaping @MainActor () -> Bool
     ) -> AgentReconnectAction? {
+        let host = runtimeHost
         guard !hasDetachedClosingPresentation, !hasPreparedForWindowClose, !workspaceSwitchInFlight,
-              let command = try? runtimeCommand(sessionID: sessionID),
-              let candidate = runtimeSessionStore.administration.resolveReconnectCandidate(
-                  command: command, tabID: tabID, workspaceID: workspaceID
+              let candidate = host.w25_resolveReconnectCandidate(
+                  tabID: tabID, sessionID: sessionID, workspaceID: workspaceID
               ) else { return nil }
-        return AgentReconnectAction(isEnabled: candidate.isEnabled) { [weak self] in
-            guard candidate.isEnabled, let self, presentationCurrent(),
-                  let command = try? runtimeCommand(sessionID: sessionID)
-            else { return false }
-            let scope = command.writer.scope
-            return await runtimeSessionStore.administration.executeReconnect(
+        return AgentReconnectAction(isEnabled: candidate.isEnabled) { [weak self, weak host] in
+            guard candidate.isEnabled, let self, let host, runtimeHost === host else { return false }
+            return await host.w25_executeReconnect(
                 candidate.target,
-                command: command,
-                claimMutation: { [weak self] session in
-                    self?.claimProviderLifecycleMutation(session, allowsPendingStartWithdrawal: false)
-                },
-                releaseClaim: { [weak self] claim in
-                    self?.releaseComposerSubmitClaim(claim)
-                },
-                isStillCurrent: { [weak self] in
-                    guard let self else { return false }
+                tabID: tabID,
+                sessionID: sessionID,
+                workspaceID: workspaceID,
+                isPresentationCurrent: { [weak self, weak host] in
+                    guard let self, let host else { return false }
                     return presentationCurrent() && !hasDetachedClosingPresentation && !hasPreparedForWindowClose
-                        && !workspaceSwitchInFlight && runtimeSessionStore === scope
+                        && !workspaceSwitchInFlight && runtimeHost === host
                         && workspaceManager?.activeWorkspaceID == workspaceID
                         && explicitActiveSessionID(for: tabID) == sessionID
                 }

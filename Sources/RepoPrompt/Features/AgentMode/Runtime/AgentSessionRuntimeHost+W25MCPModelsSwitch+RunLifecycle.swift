@@ -1,0 +1,837 @@
+import Combine
+import Foundation
+import MCP
+import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
+import RepoPromptAIContracts
+import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
+import RepoPromptMCPServer
+import RepoPromptSettingsCore
+import RepoPromptShared
+import RepoPromptVCS
+
+/// Wave 2.5 host boundary for `AgentModeViewModel+RunLifecycleAndMCPTools`.
+///
+/// Annotated `@MainActor` today so W4 flips this file alongside `AgentSessionRuntimeHost`
+/// to `@AgentSessionActor`.
+extension AgentSessionRuntimeHost {
+    // MARK: - Run Lifecycle & MCP Tools
+
+    enum W25CanonicalStartResult {
+        case canonical(CodexAgentModeCoordinator.NativeSendOutcome?)
+        case nonCanonical
+    }
+
+    func w25_recordStartFailure(
+        outcome: AgentRunStartOutcomeRecorder?,
+        message: String
+    ) async {
+        outcome?.recordStartFailure(message: message)
+    }
+
+    func w25_startCanonicalAgentRunIfActive(
+        tabID: UUID,
+        initialMessage: String,
+        attachments: [AgentFileAttachment],
+        taggedFileAttachments: [AgentTaggedFileAttachment],
+        codexFallbackContext: AgentTabSession.CodexFallbackSubmissionContext?,
+        directStartOptions: AgentDirectRunStartOptions,
+        startOutcome: AgentRunStartOutcomeRecorder?,
+        providerSwitchPreparation: AgentProviderSwitchSendPreparation?,
+        staleMessage: String
+    ) async -> W25CanonicalStartResult {
+        guard let activation = workspaceActivation else { return .nonCanonical }
+        guard let session = scope.sessions[tabID],
+              let command = try? scope.admit(session: session, expectedWorkspaceID: activation.key.owner.workspaceID)
+        else {
+            startOutcome?.recordStartFailure(message: staleMessage)
+            return .canonical(.preDispatchRejected(message: staleMessage))
+        }
+        let outcome = await startCanonicalRequest(
+            command: command,
+            message: initialMessage,
+            attachments: attachments,
+            taggedFileAttachments: taggedFileAttachments,
+            codexFallbackContext: codexFallbackContext,
+            options: directStartOptions,
+            outcome: startOutcome,
+            providerSwitchPreparation: providerSwitchPreparation
+        )
+        return .canonical(outcome)
+    }
+
+    #if DEBUG
+        func w25_startDebugAgentRun(
+            tabID: UUID,
+            initialMessage: String,
+            attachments: [AgentFileAttachment],
+            taggedFileAttachments: [AgentTaggedFileAttachment],
+            codexFallbackContext: AgentTabSession.CodexFallbackSubmissionContext?,
+            appliedWorkflow: AgentWorkflowDefinition?,
+            directStartOptions: AgentDirectRunStartOptions,
+            startOutcome: AgentRunStartOutcomeRecorder?,
+            providerSwitchPreparation: AgentProviderSwitchSendPreparation?,
+            environment: AgentSessionRunStartRuntime.Environment
+        ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
+            guard let session = scope.sessions[tabID],
+                  let links = scope.linkExecution
+            else { return nil }
+            if let sessionID = session.activeAgentSessionID,
+               AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
+               || AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
+            {
+                return nil
+            }
+            return await scope.startup.start(
+                session: session,
+                initialMessage: initialMessage,
+                attachments: attachments,
+                taggedFileAttachments: taggedFileAttachments,
+                codexFallbackContext: codexFallbackContext,
+                appliedWorkflow: appliedWorkflow,
+                directStartOptions: directStartOptions,
+                startOutcome: startOutcome,
+                providerSwitchPreparation: providerSwitchPreparation,
+                claudeCoordinator: claudeCoordinator,
+                links: links,
+                environment: environment
+            )
+        }
+    #endif
+
+    func w25_workspaceLookupContextSource(
+        for session: AgentTabSession
+    ) -> AgentWorkspaceLookupContextSource? {
+        session.worktreeBindingTransitionInProgress ? nil : .init(
+            activeAgentSessionID: session.activeAgentSessionID,
+            worktreeBindings: session.worktreeBindings
+        )
+    }
+
+    struct W25VisualWorkspaceSnapshot {
+        let fallbackWorkspacePath: String
+        let isCurrent: @MainActor () -> Bool
+    }
+
+    func w25_captureVisualProviderLaunchInput(
+        for command: AgentSessionRuntimeStore.Command,
+        captureWorkspace: @MainActor (UUID) -> W25VisualWorkspaceSnapshot?
+    ) throws -> AgentProviderLaunchInput {
+        try command.requireCurrent()
+        let session = command.writer.session
+        let workspaceID = command.identity.workspaceID
+        guard !session.worktreeBindingTransitionInProgress,
+              let snapshot = captureWorkspace(workspaceID)
+        else {
+            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+        }
+        let bindings = session.worktreeBindings
+        return try .init(
+            origin: command,
+            workspace: .init(fallbackWorkspacePath: snapshot.fallbackWorkspacePath),
+            bindings: bindings,
+            resourcesAreCurrent: { [weak session] in
+                guard let session else { return false }
+                return snapshot.isCurrent()
+                    && !session.worktreeBindingTransitionInProgress
+                    && session.worktreeBindings == bindings
+            }
+        )
+    }
+
+    struct W25RunStartEnvironmentCallbacks {
+        let currentWorkspaceID: @MainActor () -> UUID?
+        let prepareSession: @MainActor (UUID, AgentTabSession) async -> Void
+        let availabilityFailure: @MainActor (AgentProviderKind) -> String?
+        let bindSession: @MainActor (AgentTabSession) -> AgentSessionRunStartRuntime.BindingAdmission?
+        let workspacePaths: @MainActor () -> [String]
+        let inputWorkspace: @MainActor (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
+        let initialThreadInput: @MainActor (UUID, AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
+        let composition: @MainActor () -> AgentModeRunComposition
+        let captureVisualWorkspace: @MainActor (UUID) -> W25VisualWorkspaceSnapshot?
+        let testStartOverride: (@MainActor (AgentTabSession, String, String) async -> Bool)?
+    }
+
+    func w25_makeRunStartEnvironment(
+        providerInput: AgentSessionProviderInputRuntime,
+        callbacks: W25RunStartEnvironmentCallbacks
+    ) -> AgentSessionRunStartRuntime.Environment {
+        var environment = AgentSessionRunStartRuntime.Environment(
+            currentWorkspaceID: callbacks.currentWorkspaceID,
+            prepareSession: { session in
+                await callbacks.prepareSession(session.tabID, session)
+            },
+            availabilityFailure: callbacks.availabilityFailure,
+            bindSession: callbacks.bindSession,
+            providerSwitchRefusal: { AgentSessionLinkExecutionRuntime.providerSwitchStartRefusal($0).message },
+            input: providerInput,
+            workspacePaths: callbacks.workspacePaths,
+            inputWorkspace: callbacks.inputWorkspace,
+            initialThreadInput: { session in
+                try await callbacks.initialThreadInput(session.tabID, session)
+            },
+            composition: callbacks.composition,
+            captureVisualProviderLaunchInput: { [weak self] command in
+                guard let self else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+                return try self.w25_captureVisualProviderLaunchInput(
+                    for: command,
+                    captureWorkspace: callbacks.captureVisualWorkspace
+                )
+            },
+            workspaceCaptureOrder: .afterSkillExpansion
+        )
+        #if DEBUG
+            environment.test_startOverride = callbacks.testStartOverride
+        #endif
+        return environment
+    }
+
+    func w25_makeRunCancelTarget(
+        tabID: UUID,
+        session: AgentTabSession,
+        expectedPendingUserInputReceipt: CodexServerRequestReceipt?
+    ) -> AgentRunCancelTarget {
+        AgentRunCancelTarget.capture(
+            tabID: tabID,
+            session: session,
+            expectedPendingUserInputReceipt: expectedPendingUserInputReceipt
+        )
+    }
+
+    func w25_retireTimedOutManagedStopIfEligible(for session: AgentTabSession) -> UUID? {
+        guard AgentSessionRunStartRuntime.retireTimedOutManagedStop(for: session) else { return nil }
+        return session.tabID
+    }
+
+    func w25_cancelAgentRun(
+        tabID: UUID,
+        completion: AgentModeRunService.CancellationCompletion,
+        origin: AgentModeRunService.CancellationOrigin,
+        approvalStore: ApplyEditsApprovalStore,
+        ensureRunService: @escaping @MainActor @Sendable () async -> Void,
+        onRetiredManagedStop: @escaping @MainActor @Sendable (UUID) async -> Void
+    ) async {
+        guard let session = scope.sessions[tabID] else { return }
+        if scope.execution == nil {
+            await ensureRunService()
+        }
+        guard let execution = scope.execution else { return }
+        let interactions = w25_interactions(approvalStore: approvalStore)
+        if origin == .explicitStop, let start = AgentSessionRunStartRuntime.withdrawPendingComposerStart(
+            for: session,
+            prepareStop: {
+                if let links = scope.linkExecution {
+                    _ = interactions.prepareRunCancellation(
+                        session: session,
+                        intent: .userStop,
+                        origin: origin,
+                        links: links
+                    )
+                }
+            },
+            execution: { execution }
+        ) {
+            if completion == .terminalTeardownCompleted { _ = await start.awaitFinalization() }
+            _ = await interactions.awaitOracleBackgroundDrain(for: session)
+            return
+        }
+        if AgentSessionRunStartRuntime.retireTimedOutManagedStop(for: session) {
+            await onRetiredManagedStop(tabID)
+        }
+        await execution.cancelRun(tabID: tabID, session: session, completion: completion, origin: origin)
+    }
+
+    struct W25CancelTargetRejectionSnapshot: Sendable {
+        let reason: String
+        let liveRunID: UUID?
+        let liveAgentSessionID: UUID?
+        let liveRunAttemptID: UUID?
+        let livePendingInputRequestID: String?
+        let liveRunStateRaw: String
+    }
+
+    enum W25CancelTargetOutcome: Sendable {
+        case cancelled
+        case rejectedPendingStop
+        case rejected(W25CancelTargetRejectionSnapshot)
+    }
+
+    func w25_cancelAgentRun(
+        target: AgentRunCancelTarget,
+        completion: AgentModeRunService.CancellationCompletion,
+        approvalStore: ApplyEditsApprovalStore,
+        ensureRunService: @escaping @MainActor @Sendable () async -> Void,
+        onRetiredManagedStop: @escaping @MainActor @Sendable (UUID) async -> Void
+    ) async -> W25CancelTargetOutcome {
+        guard let session = scope.sessions[target.tabID] else {
+            return .rejected(W25CancelTargetRejectionSnapshot(
+                reason: "missing_session",
+                liveRunID: nil,
+                liveAgentSessionID: nil,
+                liveRunAttemptID: nil,
+                livePendingInputRequestID: nil,
+                liveRunStateRaw: "missing"
+            ))
+        }
+        if let attemptID = target.expectedPendingComposerAttemptID {
+            guard AgentSessionRunStartRuntime.matchesPendingComposerStop(target, attemptID: attemptID, session: session) else {
+                return .rejectedPendingStop
+            }
+            await w25_cancelAgentRun(
+                tabID: target.tabID,
+                completion: completion,
+                origin: .explicitStop,
+                approvalStore: approvalStore,
+                ensureRunService: ensureRunService,
+                onRetiredManagedStop: onRetiredManagedStop
+            )
+            return .cancelled
+        }
+        if AgentSessionRunStartRuntime.retireTimedOutManagedStop(for: session) {
+            await onRetiredManagedStop(target.tabID)
+        }
+        let interactions = w25_interactions(approvalStore: approvalStore)
+        if !session.runState.isActive,
+           target.expectedActiveAgentSessionID == session.activeAgentSessionID,
+           let revision = session.lastTerminalCommitRevision,
+           revision.expectedRunID == target.expectedRunID,
+           revision.ownership.attemptID == target.expectedRunAttemptID,
+           let owner = session.oracleBackgroundOwner,
+           OracleBackgroundInvocationRegistry.shared.hasLiveOwner(owner)
+        {
+            if let links = scope.linkExecution {
+                _ = interactions.prepareRunCancellation(
+                    session: session,
+                    intent: .userStop,
+                    origin: .explicitStop,
+                    links: links
+                )
+            }
+            _ = await interactions.awaitOracleBackgroundDrain(for: session)
+            return .cancelled
+        }
+        if let reason = w25_cancelTargetRejectionReason(target, session: session) {
+            return .rejected(W25CancelTargetRejectionSnapshot(
+                reason: reason,
+                liveRunID: session.runID,
+                liveAgentSessionID: session.activeAgentSessionID,
+                liveRunAttemptID: session.activeRunAttemptID,
+                livePendingInputRequestID: session.pendingUserInputRequest?.receipt.requestID.displayValue,
+                liveRunStateRaw: session.runState.rawValue
+            ))
+        }
+        if scope.execution == nil {
+            await ensureRunService()
+        }
+        if let execution = scope.execution {
+            await execution.cancelRun(
+                tabID: target.tabID,
+                session: session,
+                completion: completion,
+                origin: .explicitStop
+            )
+        }
+        return .cancelled
+    }
+
+    private func w25_cancelTargetRejectionReason(
+        _ target: AgentRunCancelTarget,
+        session: AgentTabSession
+    ) -> String? {
+        guard session.runState.isActive else { return "inactive_run" }
+        guard let expectedRunID = target.expectedRunID else { return "missing_expected_run_id" }
+        if session.runID != expectedRunID { return "run_id_mismatch" }
+        if session.activeAgentSessionID != target.expectedActiveAgentSessionID { return "agent_session_id_mismatch" }
+        if session.activeRunAttemptID != target.expectedRunAttemptID { return "run_attempt_id_mismatch" }
+        if let expectedPendingUserInputReceipt = target.expectedPendingUserInputReceipt,
+           session.pendingUserInputRequest?.receipt != expectedPendingUserInputReceipt
+        {
+            return "pending_user_input_request_mismatch"
+        }
+        return nil
+    }
+
+    struct W25SubmitTargetSessionSnapshot: Sendable {
+        let sessionObjectID: ObjectIdentifier
+        let runState: AgentSessionRunState
+        let runID: UUID?
+        let activeRunAttemptID: UUID?
+        let restorationAdmissionFailureMessage: String?
+        let composerSubmissionToken: UUID
+        let activeComposerSubmitAttemptID: UUID?
+        let persistentBindingSessionID: UUID?
+        let persistentBindingGeneration: UUID?
+        let bindingTransitionGeneration: UInt64
+        let bindingTransitionInProgress: Bool
+        let isUnsentForegroundComposer: Bool
+    }
+
+    struct W25SubmitClaimAcceptedSnapshot: Sendable {
+        let attemptID: UUID
+        let sourceTabID: UUID
+        let sourceTabSessionIdentityDescription: String
+        let capturedSubmissionToken: UUID
+        let liveSubmissionToken: UUID
+        let inputRevision: UInt64
+        let persistentBindingSessionID: UUID?
+        let persistentBindingGeneration: UUID?
+        let bindingTransitionGeneration: UInt64
+    }
+
+    struct W25SubmitClaimReleaseSnapshot: Sendable {
+        let attemptID: UUID
+        let sourceTabID: UUID
+        let activeClaimID: UUID?
+        let sourceTabSessionIdentityDescription: String
+        let liveSourceTabSessionIdentityDescription: String
+    }
+
+    private func w25_makeSubmitTargetSessionSnapshot(
+        for session: AgentTabSession
+    ) -> W25SubmitTargetSessionSnapshot {
+        W25SubmitTargetSessionSnapshot(
+            sessionObjectID: ObjectIdentifier(session),
+            runState: session.runState,
+            runID: session.runID,
+            activeRunAttemptID: session.activeRunAttemptID,
+            restorationAdmissionFailureMessage: session.restorationAdmissionFailureMessage,
+            composerSubmissionToken: session.composerSubmissionToken,
+            activeComposerSubmitAttemptID: session.activeComposerSubmitAttempt?.id,
+            persistentBindingSessionID: session.persistentSessionBindingIdentity?.sessionID,
+            persistentBindingGeneration: session.persistentSessionBindingIdentity?.generation,
+            bindingTransitionGeneration: session.bindingTransitionGeneration,
+            bindingTransitionInProgress: session.bindingTransitionInProgress,
+            isUnsentForegroundComposer: session.isUnsentForegroundComposer
+        )
+    }
+
+    func w25_submitTargetSessionSnapshot(
+        for session: AgentTabSession?
+    ) -> W25SubmitTargetSessionSnapshot? {
+        session.map(w25_makeSubmitTargetSessionSnapshot)
+    }
+
+    func w25_claimComposerSubmitAttempt(
+        _ attempt: AgentComposerSubmitAttempt,
+        presentationRejection: String?,
+        foregroundDraftCarrierProvider: (UUID, UUID) -> ComposeTabState?,
+        awaitsExecutor: Bool,
+        allowsPendingStartWithdrawal: Bool
+    ) -> (result: AgentComposerSubmitClaimResult, acceptedLog: W25SubmitClaimAcceptedSnapshot?) {
+        let target = attempt.target
+        let source = scope.sessions[target.tabID]
+        let foregroundDraftCarrier: ComposeTabState? = if source?.isUnsentForegroundComposer == true,
+                                                          target.route == .createAgentSessionFromSourceTab,
+                                                          let workspaceID = workspaceActivation?.key.owner.workspaceID
+        {
+            foregroundDraftCarrierProvider(workspaceID, target.tabID)
+        } else {
+            nil
+        }
+        let result = scope.submissions.claim(
+            attempt,
+            presentationRejection: presentationRejection,
+            foregroundDraftCarrier: foregroundDraftCarrier,
+            publishesPresentation: false,
+            awaitsExecutor: awaitsExecutor,
+            allowsPendingStartWithdrawal: allowsPendingStartWithdrawal
+        )
+        switch result {
+        case let .claimed(claim):
+            scope.presentation.composerClaimChanged(claim.sourceSession)
+            let claimAttempt = claim.attempt
+            let session = claim.sourceSession
+            let log = W25SubmitClaimAcceptedSnapshot(
+                attemptID: claimAttempt.id,
+                sourceTabID: claimAttempt.sourceTabID,
+                sourceTabSessionIdentityDescription: String(describing: claimAttempt.sourceTabSessionIdentity),
+                capturedSubmissionToken: claimAttempt.capturedSubmissionToken,
+                liveSubmissionToken: session.composerSubmissionToken,
+                inputRevision: claimAttempt.inputRevision,
+                persistentBindingSessionID: session.persistentSessionBindingIdentity?.sessionID,
+                persistentBindingGeneration: session.persistentSessionBindingIdentity?.generation,
+                bindingTransitionGeneration: session.bindingTransitionGeneration
+            )
+            return (result, log)
+        case .rejected:
+            return (result, nil)
+        }
+    }
+
+    func w25_releaseComposerSubmitClaim(
+        _ claim: AgentComposerSubmitClaim
+    ) -> (released: Bool, releaseLog: W25SubmitClaimReleaseSnapshot) {
+        let released = claim.scope.submissions.release(claim)
+        let attempt = claim.attempt
+        let session = claim.sourceSession
+        let log = W25SubmitClaimReleaseSnapshot(
+            attemptID: attempt.id,
+            sourceTabID: attempt.sourceTabID,
+            activeClaimID: session.activeComposerSubmitAttempt?.id,
+            sourceTabSessionIdentityDescription: String(describing: attempt.sourceTabSessionIdentity),
+            liveSourceTabSessionIdentityDescription: String(describing: ObjectIdentifier(session))
+        )
+        return (released, log)
+    }
+
+    func w25_clearComposerDraftIfUnchanged(for claim: AgentComposerSubmitClaim) {
+        claim.scope.submissions.clearSubmittedDraft(claim)
+    }
+
+    func w25_oracleToolSettlementCallbacks(
+        tabID: UUID,
+        sessionID: UUID?,
+        runID: UUID?,
+        invocationID: UUID,
+        toolName: String
+    ) -> OracleToolSettlementCallbacks? {
+        guard let session = scope.sessions[tabID],
+              let sessionID,
+              let runID,
+              session.activeAgentSessionID == sessionID,
+              session.runID == runID,
+              let execution = scope.execution
+        else { return nil }
+        return execution.oracleToolSettlementCallbacks(
+            session: session,
+            invocationID: invocationID,
+            toolName: toolName,
+            isOwnerCurrent: { [weak self, weak session] in
+                guard let self, let session else { return false }
+                return scope.sessions[tabID] === session
+            }
+        )
+    }
+
+    func w25_cancelActiveToolsForRun(runID: UUID, reason: String?) -> Int {
+        runToolCanceller(runID, reason)
+    }
+
+    func w25_shareThoughts(_ thoughts: String, title: String?, tabID: UUID) -> Bool {
+        guard let session = scope.sessions[tabID],
+              AgentSessionRunStartRuntime.appendSharedThoughts(thoughts, title: title, to: session)
+        else { return false }
+        scope.persistence.scheduleSave(for: tabID)
+        return true
+    }
+
+    func w25_operationAdmissionFailureMessage(tabID: UUID) -> String? {
+        scope.sessions[tabID]?.operationAdmissionFailureMessage
+    }
+
+    func w25_waitForNextUserInstruction(
+        tabID: UUID,
+        expectedSessionObjectID: ObjectIdentifier,
+        prompt: String?,
+        timeoutSeconds: TimeInterval?,
+        ensureSessionReady: @escaping @MainActor @Sendable () async -> ObjectIdentifier,
+        requireLifecycleTarget: (@MainActor @Sendable () async throws -> Void)?,
+        augmentProviderText: @escaping @MainActor @Sendable (String, AgentProviderKind, Bool) async -> String,
+        restoreComposerDraft: @escaping @MainActor @Sendable (String) async -> Void
+    ) async throws -> UserInstructionResponse {
+        guard let original = scope.sessions[tabID],
+              ObjectIdentifier(original) == expectedSessionObjectID,
+              let sessionID = original.activeAgentSessionID,
+              let writer = try? w25_runtimeWriter(sessionID: sessionID),
+              writer.scope === scope,
+              writer.session === original,
+              let links = scope.linkExecution
+        else {
+            throw MCPError.invalidParams("The Agent session is unavailable for its instruction wait.")
+        }
+        let bindingToken = original.currentRestorationBindingToken
+        let readyObjectID = await ensureSessionReady()
+        guard let session = scope.sessions[tabID],
+              session === original,
+              readyObjectID == expectedSessionObjectID,
+              session.currentRestorationBindingToken == bindingToken
+        else {
+            throw MCPError.invalidParams("The Agent session changed while preparing to wait.")
+        }
+        if let message = session.operationAdmissionFailureMessage {
+            throw MCPError.invalidParams(message)
+        }
+        try await requireLifecycleTarget?()
+
+        guard case let .success(command) = writer.admitCommand() else {
+            throw MCPError.invalidParams("The Agent session changed while preparing to wait.")
+        }
+        try links.replacePriorInstructionWait(command: command)
+        guard command.isCurrent else {
+            throw MCPError.invalidParams("The Agent session changed while replacing its wait.")
+        }
+        let waitID = UUID()
+
+        if let queuedText = AgentSessionRunStartRuntime.dequeueWaitingInstruction(for: session) {
+            let inputFence = AgentRunStartStopFence(session: session)
+            func rollbackDequeuedInstruction() async {
+                guard scope.sessions[tabID] === session,
+                      inputFence.binding == session.persistentSessionBindingIdentity
+                else { return }
+                if inputFence.permitsStart(of: session) {
+                    AgentSessionRunStartRuntime.requeueWaitingInstruction(queuedText, for: session)
+                } else if let draft = scope.drafts.takeLocalDrafts(queuedText.restorableDrafts, for: session).first {
+                    await restoreComposerDraft(draft)
+                }
+            }
+            do {
+                let text = await augmentProviderText(
+                    queuedText.providerText,
+                    session.selectedAgent,
+                    queuedText.skipsSlashExpansion
+                )
+                guard command.isCurrent,
+                      scope.sessions[tabID] === session,
+                      session.currentRestorationBindingToken == bindingToken,
+                      session.operationAdmissionFailureMessage == nil
+                else {
+                    throw MCPError.invalidParams("The Agent session changed while preparing its queued instruction.")
+                }
+                let dispatchID = AgentSessionLinkPromptDispatchID.waitingContinuation(waitID: waitID)
+                let monitoring = links.agentSessionLinkDecoratedProviderText(text, session: session, dispatchID: dispatchID)
+                let proof = await links.agentSessionLinkProveProviderInput(for: session, claim: monitoring.claim)
+                guard command.isCurrent else { throw CancellationError() }
+                if monitoring.claim?.localInput != nil {
+                    guard !Task.isCancelled,
+                          scope.sessions[tabID] === session,
+                          inputFence.permitsStart(of: session)
+                    else { throw CancellationError() }
+                    try await requireLifecycleTarget?()
+                }
+                let released = links.agentSessionLinkHandoffProviderInput(
+                    for: session,
+                    dispatchID: dispatchID,
+                    claim: monitoring.claim,
+                    proof: proof,
+                    isInstructionResult: true
+                )
+                guard !released.mustAbortDispatch else { throw CancellationError() }
+                let response = UserInstructionResponse(text: released.text(text), timedOut: false, elapsedSeconds: 0)
+                links.acceptAgentSessionLinkPromptClaim(released.claim)
+                return response
+            } catch {
+                await rollbackDequeuedInstruction()
+                throw error
+            }
+        }
+
+        return try await links.waitForInstruction(
+            command: command,
+            waitID: waitID,
+            prompt: prompt,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    func w25_canPresentAskUserInteraction(tabID: UUID) -> Bool {
+        guard let session = scope.sessions[tabID],
+              let sessionID = session.activeAgentSessionID,
+              let writer = try? w25_runtimeWriter(sessionID: sessionID)
+        else { return false }
+        return writer.scope === scope && writer.session === session && !scope.isRetiring
+    }
+
+    func w25_askUser(
+        tabID: UUID,
+        expectedSessionObjectID: ObjectIdentifier,
+        interaction: AgentAskUserInteraction,
+        approvalStore: ApplyEditsApprovalStore,
+        ensureSessionReady: @escaping @MainActor @Sendable () async -> ObjectIdentifier,
+        requireLifecycleTarget: (@MainActor @Sendable () async throws -> Void)?,
+        preparePresentation: (@MainActor (AgentSessionRuntimeStore.Command) async throws -> Void)?
+    ) async throws -> AgentAskUserResponse {
+        try Task.checkCancellation()
+        guard let original = scope.sessions[tabID],
+              ObjectIdentifier(original) == expectedSessionObjectID,
+              let sessionID = original.activeAgentSessionID,
+              let writer = try? w25_runtimeWriter(sessionID: sessionID),
+              writer.scope === scope,
+              writer.session === original
+        else {
+            throw MCPError.invalidParams("The Agent session is unavailable for its question.")
+        }
+        let bindingToken = original.currentRestorationBindingToken
+        let readyObjectID = await ensureSessionReady()
+        try Task.checkCancellation()
+        guard let session = scope.sessions[tabID],
+              session === original,
+              readyObjectID == expectedSessionObjectID,
+              session.currentRestorationBindingToken == bindingToken
+        else {
+            throw MCPError.invalidParams("The Agent session changed while preparing its question.")
+        }
+        if let message = session.operationAdmissionFailureMessage {
+            throw MCPError.invalidParams(message)
+        }
+        try await requireLifecycleTarget?()
+        guard case let .success(command) = writer.admitCommand() else {
+            throw MCPError.invalidParams("The Agent session changed while preparing its question.")
+        }
+        if let preparePresentation {
+            try await preparePresentation(command)
+            try Task.checkCancellation()
+            try await requireLifecycleTarget?()
+        }
+        let interactions = w25_interactions(approvalStore: approvalStore)
+        return try await interactions.askUser(command: command, interaction: interaction)
+    }
+
+    #if DEBUG
+        func w25_test_settleRejectedACPSteeringSubmission(
+            id: UUID,
+            session: AgentTabSession,
+            stopFence: AgentRunStartStopFence
+        ) {
+            scope.execution?.settleRejectedACPSteeringSubmission(id: id, session: session, stopFence: stopFence)
+        }
+
+        func w25_test_resumeStaleACPFlush(
+            session: AgentTabSession,
+            runID: UUID,
+            runAttemptID: UUID,
+            stopFence: AgentRunStartStopFence
+        ) {
+            scope.execution?.test_resumeStaleACPFlush(
+                session: session,
+                runID: runID,
+                runAttemptID: runAttemptID,
+                stopFence: stopFence
+            )
+        }
+
+        func w25_test_requeueDequeuedACPSteeringAfterStop(
+            _ instructions: [AgentTabSession.ACPSteeringInstruction],
+            session: AgentTabSession,
+            stopFence: AgentRunStartStopFence
+        ) {
+            scope.execution?.test_requeueDequeuedACPSteeringAfterStop(
+                instructions,
+                session: session,
+                stopFence: stopFence
+            )
+        }
+    #endif
+
+    func w25_sessionTabID(for session: AgentTabSession) -> UUID {
+        session.tabID
+    }
+
+    @discardableResult
+    func w25_prepareAgentRunCancellation(
+        session: AgentTabSession,
+        intent: DomainAgentRunCancellationIntent,
+        origin: AgentModeRunService.CancellationOrigin,
+        approvalStore: ApplyEditsApprovalStore
+    ) -> (@MainActor () async -> Void)? {
+        guard let links = scope.linkExecution else { return nil }
+        let interactions = w25_interactions(approvalStore: approvalStore)
+        guard let teardown = interactions.prepareRunCancellation(
+            session: session,
+            intent: intent,
+            origin: origin,
+            links: links
+        ) else { return nil }
+        return { @MainActor in
+            await teardown()
+        }
+    }
+
+    func w25_buildInitialThreadMessageIfNeeded(
+        tabID: UUID,
+        expectedSessionObjectID: ObjectIdentifier,
+        initialMessage: String,
+        assumeFreshProvider: Bool,
+        providerInput: AgentSessionProviderInputRuntime,
+        captureInput: @escaping @MainActor () async -> AgentSessionProviderInputRuntime.InitialThreadInput?
+    ) async -> String {
+        guard let session = scope.sessions[tabID],
+              ObjectIdentifier(session) == expectedSessionObjectID
+        else { return initialMessage }
+        return await providerInput.buildInitialThreadMessageIfNeeded(
+            session: session,
+            initialMessage: initialMessage,
+            assumeFreshProvider: assumeFreshProvider,
+            input: { await captureInput() },
+            isCurrent: { true }
+        )
+    }
+
+    func w25_latestAssistantPreviewText(for session: AgentTabSession) -> String? {
+        AgentTranscriptIO.latestAssistantPreviewText(from: session.transcript)
+    }
+
+    func w25_runState(forTabID tabID: UUID) -> AgentSessionRunState {
+        scope.sessions[tabID]?.runState ?? .idle
+    }
+
+    func w25_pendingAskUser(forTabID tabID: UUID) -> AgentAskUserPendingState? {
+        scope.sessions[tabID]?.uiPendingAskUser
+    }
+
+    func w25_pendingUserInputRequest(forTabID tabID: UUID) -> AgentRequestUserInputRequest? {
+        scope.sessions[tabID]?.uiPendingUserInputRequest
+    }
+
+    func w25_pendingApproval(forTabID tabID: UUID) -> AgentApprovalRequest? {
+        scope.sessions[tabID]?.uiPendingApproval
+    }
+
+    func w25_pendingCodexHookReview(forTabID tabID: UUID) -> AgentCodexHookReviewRequest? {
+        scope.sessions[tabID]?.uiPendingCodexHookReview
+    }
+
+    func w25_pendingPermissionsRequest(forTabID tabID: UUID) -> AgentPermissionsRequest? {
+        scope.sessions[tabID]?.uiPendingPermissionsRequest
+    }
+
+    func w25_pendingMCPElicitationRequest(forTabID tabID: UUID) -> AgentMCPElicitationRequest? {
+        scope.sessions[tabID]?.uiPendingMCPElicitationRequest
+    }
+
+    func w25_pendingApplyEditsReview(forTabID tabID: UUID) -> PendingApplyEditsReview? {
+        scope.sessions[tabID]?.uiPendingApplyEditsReview
+    }
+
+    func w25_closeOracleBackgroundWindowAdmission(approvalStore: ApplyEditsApprovalStore) {
+        scope.interactions(routeID: routeID, approvalStore: approvalStore).closeOracleBackgroundAdmission()
+    }
+
+    func w25_joinOracleBackgroundWindowDrain(approvalStore: ApplyEditsApprovalStore) async {
+        await scope.interactions(routeID: routeID, approvalStore: approvalStore).joinOracleBackgroundDrain()
+    }
+
+    func w25_resolvedHandoffSourceTranscript(
+        for session: AgentTabSession,
+        upToItemID: UUID?
+    ) -> AgentTranscript? {
+        scope.handoff.resolvedHandoffSourceTranscript(for: session, upToItemID: upToItemID)
+    }
+
+    func w25_saveSessionCore(
+        for tabID: UUID,
+        creationSave: AgentSessionPersistenceRuntime.SessionCreationSave? = nil
+    ) async -> AgentSessionSaveCoreResult {
+        await scope.persistence.saveSessionCore(for: tabID, creationSave: creationSave)
+    }
+
+    func w25_draftText(forTabID tabID: UUID) -> String {
+        scope.drafts.text(for: tabID)
+    }
+
+    func w25_handleStreamResult(
+        _ result: AIStreamResult,
+        session: AgentTabSession,
+        runID: UUID,
+        runAttemptID: UUID
+    ) async {
+        await scope.stream.handleStreamResult(
+            result,
+            session: session,
+            runID: runID,
+            runAttemptID: runAttemptID
+        )
+    }
+}
