@@ -483,8 +483,10 @@ extension WindowState {
             return
         case .blockedByActiveDifferentSession:
             // Unless another chat is running in that tab, the link is waiting and opens the chat by itself.
-            guard let running = agentModeViewModel.sessions[route.tabID], running.runState.isActive,
-                  running.activeAgentSessionID != route.sessionID else { return }
+            guard let entry = AgentSessionRuntimeStore.shared.directory.entry(
+                scopeID: agentModeViewModel.runtimeSessionStore.id,
+                tabID: route.tabID
+            ), entry.runState.isActive, entry.sessionID != route.sessionID else { return }
             message = "Its tab is running another agent. Try again after that agent finishes."
         case .workspaceUnavailable, .tabUnavailable, .sessionUnavailable, .sessionMismatch:
             message = "This window is still showing another chat. The linked chat may have been closed, moved or deleted."
@@ -513,9 +515,13 @@ extension WindowState {
         focusIntent: ComposeTabFocusIntent = .userInitiated,
         trace: WorkspaceRevealTrace? = nil,
         lookupIsCurrent: (@MainActor () -> Bool)? = nil,
+        lookupIsCurrentAsync: (() async -> Bool)? = nil,
         existingVisitIntent: UUID? = nil, onDeferredSuccess: (@MainActor () -> Void)? = nil
     ) async -> AgentSessionRouteResult {
         trace?.mark(.tabStart)
+        if let lookupIsCurrentAsync, await !lookupIsCurrentAsync() {
+            return .workspaceUnavailable
+        }
         guard lookupIsCurrent?() != false, !isClosing, !Task.isCancelled, !workspaceManager.isSwitchingWorkspace,
               let activeWorkspace = workspaceManager.activeWorkspace,
               activeWorkspace.id == workspaceID
@@ -532,10 +538,16 @@ extension WindowState {
         let lookup = lookupIsCurrent.map { AgentModeViewModel.SessionLookup(isCurrent: $0) }
         let visitRegistry = workspaceLink ? nil : agentModeViewModel.preparedSessionRuntimes
         let visitSessionID = sessionID ?? workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID)
-        let visitIntent = existingVisitIntent ?? visitSessionID.flatMap { visitRegistry?.beginRuntimeVisitIntent($0) }
-        func visitIsCurrent() -> Bool {
+        let visitIntent: UUID? = if let existingVisitIntent {
+            existingVisitIntent
+        } else if let visitSessionID, let visitRegistry {
+            await visitRegistry.beginRuntimeVisitIntent(visitSessionID)
+        } else {
+            nil
+        }
+        func visitIsCurrent() async -> Bool {
             guard let visitSessionID, let visitRegistry else { return true }
-            return visitRegistry.isRuntimeVisitIntentCurrent(visitSessionID, intent: visitIntent)
+            return await visitRegistry.isRuntimeVisitIntentCurrent(visitSessionID, intent: visitIntent)
         }
         let resume: @MainActor (UUID) async -> Void = { [weak self] intent in
             guard let self else { return }
@@ -546,8 +558,14 @@ extension WindowState {
             if result == .routed { onDeferredSuccess?() }
         }
 
-        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
-        let preparedTarget = visitSessionID.flatMap { visitRegistry?.hasPreparedRuntime($0) == true ? $0 : nil }
+        guard await visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        let preparedTarget: UUID? = if let visitSessionID, let visitRegistry,
+                                       await visitRegistry.hasPreparedRuntime(visitSessionID)
+        {
+            visitSessionID
+        } else {
+            nil
+        }
         if let target = sessionID ?? preparedTarget {
             trace?.mark(.sessionStart)
             let activationResult = await agentModeViewModel.activateRoutedAgentSession(
@@ -570,7 +588,10 @@ extension WindowState {
         if workspaceLink, isClosing || Task.isCancelled || workspaceManager.activeWorkspaceID != workspaceID || workspaceManager.isSwitchingWorkspace {
             return .workspaceUnavailable
         }
-        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        guard await visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        if let lookupIsCurrentAsync, await !lookupIsCurrentAsync() {
+            return .sessionUnavailable
+        }
         if let lookupIsCurrent {
             guard lookupIsCurrent(), let current = workspaceManager.activeWorkspace,
                   current.composeTabs.contains(where: { $0.id == tabID }) == tabIsActive,
@@ -600,6 +621,9 @@ extension WindowState {
         else {
             return .workspaceUnavailable
         }
+        if let lookupIsCurrentAsync, await !lookupIsCurrentAsync() {
+            return .sessionUnavailable
+        }
         if let lookupIsCurrent {
             guard lookupIsCurrent() else { return .sessionUnavailable }
             // A canonical stash has no active runtime until its tab has been restored.
@@ -612,12 +636,16 @@ extension WindowState {
                 trace?.mark(.sessionEnd)
                 guard result == .ready else { return agentSessionRouteResult(for: result) }
             }
-            guard lookupIsCurrent(), agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else {
+            if let lookupIsCurrentAsync, await !lookupIsCurrentAsync() {
+                return .sessionUnavailable
+            }
+            let currentActiveSessionID = await agentModeViewModel.runtimeHost.w25ActiveSessionID(forTabID: tabID)
+            guard lookupIsCurrent(), currentActiveSessionID == sessionID else {
                 return .sessionUnavailable
             }
         }
         if workspaceLink { return .routed }
-        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        guard await visitIsCurrent() else { return .blockedByActiveDifferentSession }
         let finalActivationResult = await agentModeViewModel.activateRoutedAgentSession(
             tabID: tabID,
             sessionID: sessionID,

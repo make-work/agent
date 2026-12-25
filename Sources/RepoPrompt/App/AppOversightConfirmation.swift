@@ -49,7 +49,7 @@ final class AppOversightConfirmation: ObservableObject {
     @Published private(set) var rows: [Row] = []
     @Published private(set) var requestID = UUID()
     @Published private(set) var applying = false
-    private let resolve: (Set<UUID>, Bool) -> [UUID: [Candidate]]
+    private let resolve: (Set<UUID>, Bool) async -> [UUID: [Candidate]]
     private let workspaceName: (Candidate) -> String?
     private let authority: DomainAgentSessionLinkAuthority
     private let bridge: AgentSessionLinkRuntimeBridge?
@@ -58,7 +58,7 @@ final class AppOversightConfirmation: ObservableObject {
 
     convenience init(manager: WindowStatesManager) {
         self.init(
-            resolve: { manager.agentSessionLinkCandidates(forSessionIDs: $0, includeLocation: $1) },
+            resolve: { await manager.agentSessionLinkCandidates(forSessionIDs: $0, includeLocation: $1) },
             workspaceName: { candidate in
                 manager.modelRoutingWindow(withID: candidate.windowID)?
                     .workspaceManager.workspace(withID: candidate.workspaceID)?.name
@@ -69,7 +69,7 @@ final class AppOversightConfirmation: ObservableObject {
     }
 
     init(
-        resolve: @escaping (Set<UUID>, Bool) -> [UUID: [Candidate]],
+        resolve: @escaping (Set<UUID>, Bool) async -> [UUID: [Candidate]],
         workspaceName: @escaping (Candidate) -> String? = { _ in nil },
         authority: DomainAgentSessionLinkAuthority,
         bridge: AgentSessionLinkRuntimeBridge? = nil
@@ -93,7 +93,7 @@ final class AppOversightConfirmation: ObservableObject {
         let id = UUID()
         requestID = id
         rows = []
-        let candidates = resolve(Set(operations.flatMap { [$0.pair.observer, $0.pair.target] }), true)
+        let candidates = await resolve(Set(operations.flatMap { [$0.pair.observer, $0.pair.target] }), true)
         var preview: [Row] = []
         for operation in operations {
             let pair = operation.pair
@@ -171,7 +171,7 @@ final class AppOversightConfirmation: ObservableObject {
         if row.operation.action == .link, !row.warnsOfMutualLink, await reference(target, observer) != nil {
             return "A reverse link appeared. Open the request again to review it."
         }
-        let candidates = resolve([observer.sessionID, target.sessionID], false)
+        let candidates = await resolve([observer.sessionID, target.sessionID], false)
         let fresh = Row(
             operation: row.operation,
             observer: Self.unique(candidates[observer.sessionID]), target: Self.unique(candidates[target.sessionID])

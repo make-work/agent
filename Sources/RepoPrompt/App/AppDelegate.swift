@@ -416,9 +416,10 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Scope authority was frozen synchronously above. Await its pending row saves, not a
         // final snapshot or clean-shutdown seal. Only acknowledged commits restore continuity.
         guard !Task.isCancelled else { return }
-        let scopes = AgentSessionLinkRuntimeBridge.shared.delegationScopes
+        let scopes = await AgentSessionLinkRuntimeBridge.shared.delegationScopes
         if await !(scopes.settleForTermination(timeout: 2)) {
-            print("Overseer continuity unsettled at the two-second quit deadline: \(scopes.persistenceStatusMessage ?? "unacknowledged transactions remain")")
+            let status = await scopes.persistenceStatusMessage ?? "unacknowledged transactions remain"
+            print("Overseer continuity unsettled at the two-second quit deadline: \(status)")
         }
 
         // 3) Shut down agent processes and MCP tools on the main actor WITHOUT blocking.

@@ -831,7 +831,7 @@ struct AgentMessageBubble: View {
 
     /// Hide internal coordination tools from transcript cards.
     private func isHiddenAgentTool(_ name: String?) -> Bool {
-        AgentToolTrackingSupport.shouldHideToolFromTranscript(name)
+        AgentTranscriptIO.shouldHideToolFromTranscript(AgentToolNamePolicy.accepted(name))
     }
 
     // MARK: - Helper Views

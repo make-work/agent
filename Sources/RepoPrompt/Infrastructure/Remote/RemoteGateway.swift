@@ -658,13 +658,12 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                 self.startedAt = startedAt
             }
 
-            @MainActor
-            init(_ session: AgentTabSession) {
+            init(_ run: AgentSessionRuntimeStore.W25RemoteIdlePollRun) {
                 self.init(
-                    owner: ObjectIdentifier(session),
-                    sessionID: session.activeAgentSessionID,
-                    state: session.runState,
-                    startedAt: session.activeAgentRunStartedAt
+                    owner: run.owner,
+                    sessionID: run.sessionID,
+                    state: run.state,
+                    startedAt: run.startedAt
                 )
             }
         }
@@ -685,21 +684,26 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         irohDiagnostics.peers.isEmpty && pairingCode == nil && !availabilityController.preventsIdleSleepForActiveRun
     }
 
-    private func idlePollInputs() -> IdlePollInputs {
+    private func idlePollInputs() async -> IdlePollInputs {
         let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
-        let writers = RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
+        let writers = await RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
+        let runsByScopeID = await AgentSessionRuntimeStore.shared.w25RemoteIdlePollRuns(
+            for: windows.map(\.agentModeViewModel.runtimeSessionStore)
+        )
+        let detachedRuns = await AgentSessionRuntimeStore.shared.w25RemoteIdlePollRuns(forDetached: writers)
         return IdlePollInputs(
             authorization: authorizationState,
             windows: windows.map { window in
                 let agent = window.agentModeViewModel
+                let liveRuns = (runsByScopeID[agent.runtimeSessionStore.id] ?? [:]).mapValues(IdlePollInputs.Run.init)
                 return IdlePollInputs.Window(
                     windowID: window.windowID,
                     workspaceID: agent.sessionIndexOwner?.workspaceID ?? window.workspaceManager.activeWorkspaceID,
                     index: agent.sessionIndex,
-                    live: agent.sessions.mapValues { IdlePollInputs.Run($0) }
+                    live: liveRuns
                 )
             },
-            detached: Dictionary(uniqueKeysWithValues: writers.map { ($0.sessionID, IdlePollInputs.Run($0.session)) })
+            detached: detachedRuns.mapValues(IdlePollInputs.Run.init)
         )
     }
 
@@ -736,13 +740,16 @@ final class RemoteGatewayController: NSObject, ObservableObject {
 
     private func startEventPolling() {
         runtimeStoreObserver?.cancel()
-        runtimeStoreObserver = AgentSessionRuntimeStore.shared.writerRunStateChanges
-            .sink { [weak self] _ in
-                guard let self, isRunning else { return }
+        let observerTask = Task { [weak self] in
+            let stream = await AgentSessionRuntimeStore.shared.w25ObserveWriterRunStateChanges()
+            for await _ in stream {
+                guard let self, isRunning else { break }
                 let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
-                guard RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: windows) else { return }
+                guard await RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: windows) else { continue }
                 scheduleDetachedObservationPublish()
             }
+        }
+        runtimeStoreObserver = AnyCancellable { observerTask.cancel() }
         eventPollTask?.cancel()
         eventPollTask = Task { [weak self] in
             guard let self else { return }
@@ -786,8 +793,12 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private func publishLiveStateChangesPass(bypassRunningCheck: Bool, timerPoll: Bool) async {
         guard bypassRunningCheck || isRunning else { return }
         let generation = irohGeneration
-        syncDetachedSessionObservations(bypassRunningCheck: bypassRunningCheck)
-        let inputs = timerPoll && mayDeferIdlePoll ? idlePollInputs() : nil
+        await syncDetachedSessionObservations(bypassRunningCheck: bypassRunningCheck)
+        let inputs: IdlePollInputs? = if timerPoll && mayDeferIdlePoll {
+            await idlePollInputs()
+        } else {
+            nil
+        }
         if let inputs, inputs == lastIdleInputs, let previous = lastPublishedSnapshot {
             // A live tab is not necessarily the indexed owner. Reuse the same
             // authoritative sleep decision that the preceding projection made.
@@ -985,24 +996,31 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         }
     }
 
-    private func syncDetachedSessionObservations(bypassRunningCheck: Bool = false) {
+    private func syncDetachedSessionObservations(bypassRunningCheck: Bool = false) async {
         guard bypassRunningCheck || isRunning else {
             detachedSessionObservations.removeAll()
             return
         }
         let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
-        let detached = RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
-        let activeIDs = Set(detached.map { ObjectIdentifier($0.session) })
+        let detached = await RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
+        guard bypassRunningCheck || isRunning else {
+            detachedSessionObservations.removeAll()
+            return
+        }
+        let activeIDs = Set(detached.map(\.ownerIdentity))
         detachedSessionObservations = detachedSessionObservations.filter { activeIDs.contains($0.key) }
         for resolved in detached {
-            let session = resolved.session
-            let key = ObjectIdentifier(session)
+            let key = resolved.ownerIdentity
             guard detachedSessionObservations[key] == nil else { continue }
-            detachedSessionObservations[key] = session.stateChangeSignal
-                .merge(with: session.monitorReadinessChangePublisher)
-                .sink { [weak self] _ in
-                    self?.scheduleDetachedObservationPublish()
+            let session = resolved.session
+            let task = Task { [weak self, session] in
+                let stream = await AgentSessionRuntimeStore.shared.w25ObserveDetachedSessionChanges(session: session)
+                for await _ in stream {
+                    guard !Task.isCancelled, let self else { break }
+                    scheduleDetachedObservationPublish()
                 }
+            }
+            detachedSessionObservations[key] = AnyCancellable { task.cancel() }
         }
     }
 
@@ -1046,7 +1064,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         #endif
         let authorization = authorizationState
         let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
-        if windows.isEmpty, !RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: []) {
+        if windows.isEmpty, await !RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: []) {
             return await RemoteSnapshot(
                 desktop: desktopSummary,
                 connection: irohDiagnostics.connectionSummary(deviceID: deviceID),

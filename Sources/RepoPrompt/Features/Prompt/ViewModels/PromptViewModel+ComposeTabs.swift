@@ -542,7 +542,7 @@ extension PromptViewModel {
         let creation: AgentSessionCreationClaim?
         if createAgentSession {
             guard let workspaceID = workspaceManager?.activeWorkspaceID else { return .failed }
-            creation = AgentSessionCreationClaim(workspaceID: workspaceID)
+            creation = await AgentSessionCreationClaim(workspaceID: workspaceID)
         } else {
             creation = nil
         }

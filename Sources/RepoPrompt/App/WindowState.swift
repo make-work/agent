@@ -90,7 +90,7 @@ class WindowState: ObservableObject {
             guard oldValue != isClosing else { return }
             windowStatesManager?.publishRoutingInventory()
             // Exact candidate lookup excludes this window only after the flag changes.
-            AgentSessionLinkCandidateReadinessSignal.didChange()
+            Task { await AgentSessionLinkCandidateReadinessSignal.didChange() }
             WindowStatesManager.shared.schedulePreparedOversightCleanup()
             if isClosing {
                 windowStatesManager?.spotlightObserver?.windowStatesManagerDidBeginClosingWindow(self)
@@ -288,8 +288,13 @@ class WindowState: ObservableObject {
         )
         // Role facts count only from the runtime currently owning this workspace.
         let isOverseer = selectedTab.map { tab in
-            agentModeViewModel.currentPaneOwner?.workspaceID == workspaceID
-                && agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tab.id)?.workspaceID == workspaceID
+            let entry = AgentSessionRuntimeStore.shared.directory.entry(
+                scopeID: agentModeViewModel.runtimeSessionStore.id,
+                tabID: tab.id
+            )
+            return agentModeViewModel.currentPaneOwner?.workspaceID == workspaceID
+                && entry?.workspaceID == workspaceID
+                && entry?.isRetiring == false
                 && agentModeViewModel.agentSessionLinkIsOverseer(tabID: tab.id)
         } ?? false
         return CoherentWindowTitlePresentation(
@@ -1055,8 +1060,9 @@ class WindowState: ObservableObject {
         // The retained host drain joins its own Oracle producers. Waiting here would delay
         // starting that drain and skip its bounded observation when the window closes.
         let detachedAgentHost = detachedAgentExecutionAtClose?.host
+        let hasWorkspaceActivation = await agentModeViewModel.runtimeHost.w25HasWorkspaceActivation()
         if detachedAgentHost == nil, !WindowStatesManager.shared.isTerminating,
-           agentModeViewModel.runtimeHost.workspaceActivation == nil
+           !hasWorkspaceActivation
         {
             await agentModeViewModel.joinOracleBackgroundWindowDrain()
         }
@@ -1106,7 +1112,12 @@ class WindowState: ObservableObject {
         }
         // Independent host approvals are keyed to their own route. If the route is shared,
         // the host's exact interaction owner, not this closing window, settles those requests.
-        if detachedAgentHost?.routeID != windowID {
+        let detachedRouteID: Int? = if let detachedAgentHost {
+            await detachedAgentHost.w25RouteID()
+        } else {
+            nil
+        }
+        if detachedRouteID != windowID {
             WorkspaceApprovalManager.shared.cancelPending(forWindowID: windowID)
         }
 
