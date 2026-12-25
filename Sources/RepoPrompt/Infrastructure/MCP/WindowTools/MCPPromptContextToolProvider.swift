@@ -225,7 +225,7 @@ final class MCPPromptContextToolProvider {
 
     nonisolated static func simplePromptReply(_ text: String, op: String) -> ToolResultDTOs.PromptToolEnvelope {
         let lines = text.isEmpty ? 0 : text.components(separatedBy: "\n").count
-        return .forPrompt(ToolResultDTOs.PromptReply(prompt: text, lines: lines, copyPresetName: nil, chatPresetName: nil, chatMode: nil, includesFiles: nil, includesFileTree: nil, includesCodemaps: nil, includesGitDiff: nil, includesUserPrompt: nil, includesMetaPrompts: nil, includesStoredPrompts: nil, fileTreeMode: nil, codeMapUsage: nil, gitInclusion: nil, effectiveTokens: nil, fullFilesTokens: nil, codeMapFileCount: nil, codeMapTokens: nil, codeMapFiles: nil), op: op)
+        return .forPrompt(ToolResultDTOs.PromptReply(prompt: text, lines: lines, copyPresetName: nil, chatPresetName: nil, chatMode: nil, includesFiles: nil, includesFileTree: nil, includesGitDiff: nil, includesUserPrompt: nil, includesMetaPrompts: nil, includesStoredPrompts: nil, fileTreeMode: nil, gitInclusion: nil, effectiveTokens: nil, fullFilesTokens: nil), op: op)
     }
 
     private func activePromptReply(op: String) async throws -> Value {
@@ -246,19 +246,14 @@ final class MCPPromptContextToolProvider {
             chatMode: chatPreset.mode.rawValue,
             includesFiles: resolved.includeFiles,
             includesFileTree: resolved.rendersFileTree,
-            includesCodemaps: nil,
             includesGitDiff: includesGitDiff,
             includesUserPrompt: resolved.includeUserPrompt,
             includesMetaPrompts: resolved.includeMetaPrompts,
             includesStoredPrompts: hasStoredPrompts,
             fileTreeMode: resolved.effectiveFileTreeMode.rawValue,
-            codeMapUsage: nil,
             gitInclusion: resolved.gitInclusion.rawValue,
             effectiveTokens: effectiveTokens,
-            fullFilesTokens: fullFilesTokens,
-            codeMapFileCount: nil,
-            codeMapTokens: nil,
-            codeMapFiles: nil
+            fullFilesTokens: fullFilesTokens
         ), op: op)
         return try Value(envelope)
     }

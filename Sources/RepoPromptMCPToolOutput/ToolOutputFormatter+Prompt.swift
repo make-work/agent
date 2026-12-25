@@ -247,7 +247,7 @@ package extension ToolOutputFormatter {
         out.reserveCapacity(12 + fileCount * 3)
 
         if let summary = dto.summary {
-            let totalCount = summary.fullCount + summary.sliceCount + summary.codemapCount
+            let totalCount = summary.fullCount + summary.sliceCount
             let countBreakdown = selectionCountBreakdownText(summary)
             if totalCount > 0 {
                 if countBreakdown.isEmpty {
@@ -256,7 +256,7 @@ package extension ToolOutputFormatter {
                     out.append("- Files: \(totalCount) total (\(countBreakdown))")
                 }
             }
-            let totalTokens = dto.totalTokens ?? (summary.fullTokens + summary.sliceTokens + summary.codemapTokens)
+            let totalTokens = dto.totalTokens ?? (summary.fullTokens + summary.sliceTokens)
             if selectionTokenTotalIsPending(
                 totalTokens: totalTokens,
                 fileCount: fileCount,
@@ -438,7 +438,7 @@ package extension ToolOutputFormatter {
         return f
     }()
 
-    /// Formats file render description (full, lines X-Y, or origin for codemaps)
+    /// Formats file render description (full or lines X-Y)
     static func fileRenderDescription(
         info: ToolResultDTOs.SelectedFileInfo,
         fallbackRanges: [ToolResultDTOs.LineRangeDTO]? = nil
@@ -457,21 +457,6 @@ package extension ToolOutputFormatter {
                 return "lines \(formatted)"
             }
             return "slice"
-        case "codemap":
-            // For codemaps, just show origin since section header says "Codemaps"
-            if let origin = info.codemapOrigin {
-                switch origin {
-                case "auto":
-                    return "auto"
-                case "manual":
-                    return "manual"
-                case "selected_mode":
-                    return "selected"
-                default:
-                    return origin
-                }
-            }
-            return ""
         default:
             return info.renderMode
         }

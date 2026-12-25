@@ -428,7 +428,6 @@ final class AgentRuntimeSidebarViewModelTests: XCTestCase {
             prompt: "",
             selection: selection,
             fileBlocks: nil,
-            codeStructure: nil,
             fileTree: nil,
             tokenStats: nil,
             userTokenStats: nil,
@@ -454,8 +453,6 @@ final class AgentRuntimeSidebarViewModelTests: XCTestCase {
                 tokens: 10,
                 renderMode: "full",
                 ranges: nil,
-                isAuto: false,
-                codemapOrigin: nil,
                 copyPreset: nil
             )
         }

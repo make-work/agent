@@ -9,7 +9,7 @@ extension MCPServerViewModel {
         filesContentTokens: Int? = nil,
         breakdown: TokenComponentBreakdown
     ) -> ToolResultDTOs.TokenStats {
-        ToolResultDTOs.TokenStats.from(breakdown: breakdown, files: filesTokens, content: filesContentTokens, codemaps: nil)
+        ToolResultDTOs.TokenStats.from(breakdown: breakdown, files: filesTokens, content: filesContentTokens)
     }
 
 }
@@ -393,8 +393,7 @@ extension MCPServerViewModel {
             meta: snapshot.breakdown.meta > 0 ? snapshot.breakdown.meta : nil,
             git: snapshot.breakdown.git > 0 ? snapshot.breakdown.git : nil,
             other: snapshot.breakdown.other,
-            filesContent: snapshot.filesContentTokens > 0 ? snapshot.filesContentTokens : nil,
-            codemaps: nil
+            filesContent: snapshot.filesContentTokens > 0 ? snapshot.filesContentTokens : nil
         )
     }
 }

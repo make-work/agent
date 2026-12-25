@@ -697,58 +697,6 @@ package enum ToolResultDTOs {
         }
     }
 
-    package struct SelectedCodeStructureDTO: Codable, Equatable {
-        package let fileCount: Int
-        package let content: String
-        /// Paths (display-form) that are selected but have **no codemap** available
-        package let unmappedPaths: [String]?
-        /// Paths still awaiting a codemap after repair scheduling
-        package let pendingPaths: [String]?
-        /// Number of additional files with codemaps omitted due to `max_results` cap
-        package let omittedCount: Int?
-        /// Total number of codemaps omitted due to all limits
-        package let omittedTotal: Int?
-        /// Number of codemaps omitted due to the response token budget
-        package let tokenBudgetOmittedCount: Int?
-        /// Indicates the response token budget prevented more codemaps from being emitted
-        package let tokenBudgetHit: Bool?
-        package let worktreeScope: WorktreeScopeDTO?
-
-        package init(
-            fileCount: Int,
-            content: String,
-            unmappedPaths: [String]? = nil,
-            pendingPaths: [String]? = nil,
-            omittedCount: Int? = nil,
-            omittedTotal: Int? = nil,
-            tokenBudgetOmittedCount: Int? = nil,
-            tokenBudgetHit: Bool? = nil,
-            worktreeScope: WorktreeScopeDTO? = nil
-        ) {
-            self.fileCount = fileCount
-            self.content = content
-            self.unmappedPaths = unmappedPaths
-            self.pendingPaths = pendingPaths
-            self.omittedCount = omittedCount
-            self.omittedTotal = omittedTotal
-            self.tokenBudgetOmittedCount = tokenBudgetOmittedCount
-            self.tokenBudgetHit = tokenBudgetHit
-            self.worktreeScope = worktreeScope
-        }
-
-        private enum CodingKeys: String, CodingKey {
-            case fileCount = "file_count"
-            case content
-            case unmappedPaths = "unmapped_paths"
-            case pendingPaths = "pending_paths"
-            case omittedCount = "codemaps_omitted"
-            case omittedTotal = "omitted_total"
-            case tokenBudgetOmittedCount = "token_budget_omitted"
-            case tokenBudgetHit = "token_budget_hit"
-            case worktreeScope = "worktree_scope"
-        }
-    }
-
     // MARK: - Selected Files Content (bulk read)
 
     // (Removed) SelectedFilesContentDTO — superseded by workspace_context `file_blocks`
@@ -836,27 +784,23 @@ package enum ToolResultDTOs {
         /// How a file would render under the user's copy preset (when different from auto view)
         package struct CopyPresetProjection: Codable, Equatable {
             package let tokens: Int
-            package let renderMode: String // "full" | "slice" | "codemap" | "hidden"
+            package let renderMode: String // "full" | "slice" | "hidden"
             package let ranges: [LineRangeDTO]? // for slice
-            package let codemapOrigin: String? // if codemap: "selected_mode", etc.
 
             private enum CodingKeys: String, CodingKey {
                 case tokens
                 case renderMode = "render_mode"
                 case ranges
-                case codemapOrigin = "codemap_origin"
             }
 
             package init(
                 tokens: Int,
                 renderMode: String,
-                ranges: [LineRangeDTO]?,
-                codemapOrigin: String?
+                ranges: [LineRangeDTO]?
             ) {
                 self.tokens = tokens
                 self.renderMode = renderMode
                 self.ranges = ranges
-                self.codemapOrigin = codemapOrigin
             }
         }
 
@@ -864,9 +808,6 @@ package enum ToolResultDTOs {
         package let tokens: Int
         package let renderMode: String
         package let ranges: [LineRangeDTO]?
-        package let isAuto: Bool
-        /// Why this file is rendered as a codemap: "auto", "manual", or "selected_mode". Nil for non-codemap files.
-        package let codemapOrigin: String?
         /// How this file would render under the user's copy preset (only set when it differs from auto view)
         package let copyPreset: CopyPresetProjection?
         /// Absolute workspace/root path for markdown grouping. `path` remains the requested display path.
@@ -879,8 +820,6 @@ package enum ToolResultDTOs {
             tokens: Int,
             renderMode: String,
             ranges: [LineRangeDTO]?,
-            isAuto: Bool,
-            codemapOrigin: String?,
             copyPreset: CopyPresetProjection?,
             rootPath: String? = nil,
             pathWithinRoot: String? = nil
@@ -889,8 +828,6 @@ package enum ToolResultDTOs {
             self.tokens = tokens
             self.renderMode = renderMode
             self.ranges = ranges
-            self.isAuto = isAuto
-            self.codemapOrigin = codemapOrigin
             self.copyPreset = copyPreset
             self.rootPath = rootPath
             self.pathWithinRoot = pathWithinRoot
@@ -901,8 +838,6 @@ package enum ToolResultDTOs {
             case tokens
             case renderMode = "render_mode"
             case ranges
-            case isAuto = "is_auto"
-            case codemapOrigin = "codemap_origin"
             case copyPreset = "copy_preset"
             case rootPath = "root_path"
             case pathWithinRoot = "path_within_root"
@@ -912,34 +847,26 @@ package enum ToolResultDTOs {
     package struct SelectionSummary: Codable, Equatable {
         package let fullCount: Int
         package let sliceCount: Int
-        package let codemapCount: Int
         package let fullTokens: Int
         package let sliceTokens: Int
-        package let codemapTokens: Int
 
         private enum CodingKeys: String, CodingKey {
             case fullCount = "full_count"
             case sliceCount = "slice_count"
-            case codemapCount = "codemap_count"
             case fullTokens = "full_tokens"
             case sliceTokens = "slice_tokens"
-            case codemapTokens = "codemap_tokens"
         }
 
         package init(
             fullCount: Int,
             sliceCount: Int,
-            codemapCount: Int,
             fullTokens: Int,
-            sliceTokens: Int,
-            codemapTokens: Int
+            sliceTokens: Int
         ) {
             self.fullCount = fullCount
             self.sliceCount = sliceCount
-            self.codemapCount = codemapCount
             self.fullTokens = fullTokens
             self.sliceTokens = sliceTokens
-            self.codemapTokens = codemapTokens
         }
     }
 
@@ -948,42 +875,27 @@ package enum ToolResultDTOs {
         package let totalTokens: Int
         package let fileSlices: [FileSliceDTO]?
         package let summary: SelectionSummary?
-        /// The active codemap usage mode: "auto", "complete", "selected", or "none"
-        package var codeMapUsage: String? = nil
 
         // MARK: - User Preset State Indicators (for virtual contexts)
 
-        /// User's copy preset codemap mode (so builder knows user's actual view)
-        package var userCopyCodeMapUsage: String? = nil
-        /// User's chat preset codemap mode
-        package var userChatCodeMapUsage: String? = nil
         /// Token count under user's copy preset settings
         package var userCopyTokens: Int? = nil
         /// Token count under user's chat preset settings
         package var userChatTokens: Int? = nil
-        /// What this reply uses (e.g. "auto" for virtual contexts, nil if live)
-        package var normalizedCodeMapUsage: String? = nil
         /// Summary of how selection would render under the effective copy preset (when it differs from auto)
         package var copyPresetProjection: CopyPresetProjectionSummaryDTO? = nil
         /// Content tokens (full + slice) under user's copy preset settings
         package var userCopyContentTokens: Int? = nil
-        /// Codemap tokens under user's copy preset settings (0 when codemaps disabled)
-        package var userCopyCodemapTokens: Int? = nil
 
         private enum CodingKeys: String, CodingKey {
             case files
             case totalTokens = "total_tokens"
             case fileSlices = "file_slices"
             case summary
-            case codeMapUsage = "code_map_usage"
-            case userCopyCodeMapUsage = "user_copy_codemap_usage"
-            case userChatCodeMapUsage = "user_chat_codemap_usage"
             case userCopyTokens = "user_copy_tokens"
             case userChatTokens = "user_chat_tokens"
-            case normalizedCodeMapUsage = "normalized_codemap_usage"
             case copyPresetProjection = "copy_preset_projection"
             case userCopyContentTokens = "user_copy_content_tokens"
-            case userCopyCodemapTokens = "user_copy_codemap_tokens"
         }
 
         package init(
@@ -991,29 +903,19 @@ package enum ToolResultDTOs {
             totalTokens: Int,
             fileSlices: [FileSliceDTO]?,
             summary: SelectionSummary?,
-            codeMapUsage: String? = nil,
-            userCopyCodeMapUsage: String? = nil,
-            userChatCodeMapUsage: String? = nil,
             userCopyTokens: Int? = nil,
             userChatTokens: Int? = nil,
-            normalizedCodeMapUsage: String? = nil,
             copyPresetProjection: CopyPresetProjectionSummaryDTO? = nil,
-            userCopyContentTokens: Int? = nil,
-            userCopyCodemapTokens: Int? = nil
+            userCopyContentTokens: Int? = nil
         ) {
             self.files = files
             self.totalTokens = totalTokens
             self.fileSlices = fileSlices
             self.summary = summary
-            self.codeMapUsage = codeMapUsage
-            self.userCopyCodeMapUsage = userCopyCodeMapUsage
-            self.userChatCodeMapUsage = userChatCodeMapUsage
             self.userCopyTokens = userCopyTokens
             self.userChatTokens = userChatTokens
-            self.normalizedCodeMapUsage = normalizedCodeMapUsage
             self.copyPresetProjection = copyPresetProjection
             self.userCopyContentTokens = userCopyContentTokens
-            self.userCopyCodemapTokens = userCopyCodemapTokens
         }
     }
 
@@ -1024,26 +926,15 @@ package enum ToolResultDTOs {
         package let invalidPaths: [String]?
         /// When `manage_selection` action=`list` and `include_content=true`
         package let blocks: [String]?
-        /// Compact code-map summary for the current selection (no large content)
-        package let codeStructure: SelectedCodeStructureDTO?
         package let fileSlices: [FileSliceDTO]?
-        package let codemapAutoEnabled: Bool?
         package let summary: SelectionSummary?
-        /// The active codemap usage mode: "auto", "complete", "selected", or "none"
-        package let codeMapUsage: String?
 
         // MARK: - User Preset State Indicators (for virtual contexts)
 
-        /// User's copy preset codemap mode (so builder knows user's actual view)
-        package let userCopyCodeMapUsage: String?
-        /// User's chat preset codemap mode
-        package let userChatCodeMapUsage: String?
         /// Token count under user's copy preset settings
         package let userCopyTokens: Int?
         /// Token count under user's chat preset settings
         package let userChatTokens: Int?
-        /// What this reply uses (e.g. "auto" for virtual contexts, nil if live)
-        package let normalizedCodeMapUsage: String?
         /// Workspace token breakdown (total includes prompt, file tree, meta, git, etc.)
         package let tokenStats: TokenStats?
         /// Cache freshness and pending refresh state for token fields.
@@ -1058,16 +949,10 @@ package enum ToolResultDTOs {
             status: String,
             invalidPaths: [String]? = nil,
             blocks: [String]? = nil,
-            codeStructure: SelectedCodeStructureDTO? = nil,
             fileSlices: [FileSliceDTO]? = nil,
-            codemapAutoEnabled: Bool? = nil,
             summary: SelectionSummary? = nil,
-            codeMapUsage: String? = nil,
-            userCopyCodeMapUsage: String? = nil,
-            userChatCodeMapUsage: String? = nil,
             userCopyTokens: Int? = nil,
             userChatTokens: Int? = nil,
-            normalizedCodeMapUsage: String? = nil,
             tokenStats: TokenStats? = nil,
             tokenAccounting: TokenAccountingDTO? = nil,
             copyPresetProjection: CopyPresetProjectionSummaryDTO? = nil
@@ -1077,16 +962,10 @@ package enum ToolResultDTOs {
             self.status = status
             self.invalidPaths = invalidPaths
             self.blocks = blocks
-            self.codeStructure = codeStructure
             self.fileSlices = fileSlices
-            self.codemapAutoEnabled = codemapAutoEnabled
             self.summary = summary
-            self.codeMapUsage = codeMapUsage
-            self.userCopyCodeMapUsage = userCopyCodeMapUsage
-            self.userChatCodeMapUsage = userChatCodeMapUsage
             self.userCopyTokens = userCopyTokens
             self.userChatTokens = userChatTokens
-            self.normalizedCodeMapUsage = normalizedCodeMapUsage
             self.tokenStats = tokenStats
             self.tokenAccounting = tokenAccounting
             self.copyPresetProjection = copyPresetProjection
@@ -1098,16 +977,10 @@ package enum ToolResultDTOs {
             case status
             case invalidPaths = "invalid_paths"
             case blocks
-            case codeStructure = "code_structure"
             case fileSlices = "file_slices"
-            case codemapAutoEnabled = "codemap_auto_enabled"
             case summary
-            case codeMapUsage = "code_map_usage"
-            case userCopyCodeMapUsage = "user_copy_codemap_usage"
-            case userChatCodeMapUsage = "user_chat_codemap_usage"
             case userCopyTokens = "user_copy_tokens"
             case userChatTokens = "user_chat_tokens"
-            case normalizedCodeMapUsage = "normalized_codemap_usage"
             case tokenStats = "token_stats"
             case tokenAccounting = "token_accounting"
             case copyPresetProjection = "copy_preset_projection"
@@ -1180,17 +1053,14 @@ package extension ToolResultDTOs.SelectedFilesReply {
         let summary = ToolResultDTOs.SelectionSummary(
             fullCount: files.count - sliced.count,
             sliceCount: sliced.count,
-            codemapCount: 0,
             fullTokens: totalTokens - sliceTokens,
-            sliceTokens: sliceTokens,
-            codemapTokens: 0
+            sliceTokens: sliceTokens
         )
         return Self(files: files, totalTokens: totalTokens, fileSlices: slices.isEmpty ? nil : slices, summary: summary)
     }
 
     mutating func projectCopyPreset(includeFiles: Bool) {
         copyPresetProjection = .init(
-            codeMapUsage: "none",
             includesFiles: includeFiles,
             totalTokens: includeFiles ? totalTokens : 0
         )
