@@ -121,7 +121,7 @@ package final class CodexExecAgentProvider: HeadlessAgentProvider {
             try host.prepareState(runtime)
         } catch {
             throw AIProviderError.invalidConfiguration(
-                detail: "RepoPrompt could not start Codex: unable to prepare its isolated Codex state (\(error.localizedDescription))."
+                detail: "\(CodexProviderRuntime.launchFailurePrefix) unable to prepare its isolated Codex state (\(error.localizedDescription))."
             )
         }
 

@@ -57,29 +57,29 @@ package enum CodexRuntimeAuthority {
         package var errorDescription: String? {
             switch self {
             case let .unsupportedArchitecture(architecture):
-                "RepoPrompt could not start Codex: architecture `\(architecture)` is unsupported. Supported macOS architectures are arm64 and x86_64."
+                "\(CodexProviderRuntime.launchFailurePrefix) architecture `\(architecture)` is unsupported. Supported macOS architectures are arm64 and x86_64."
             case .bundledResourcesUnavailable:
-                "RepoPrompt could not start Codex: the app's bundled runtime resources are unavailable. Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
+                "\(CodexProviderRuntime.launchFailurePrefix) the app's bundled runtime resources are unavailable. Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
             case let .bundledPackageMissing(target):
-                "RepoPrompt could not start Codex: the bundled \(target) package is missing. Reinstall \(MCPFilesystemIdentity.current.productDisplayName); \(MCPFilesystemIdentity.current.shortDisplayName) will not fall back to PATH."
+                "\(CodexProviderRuntime.launchFailurePrefix) the bundled \(target) package is missing. Reinstall \(MCPFilesystemIdentity.current.productDisplayName); \(MCPFilesystemIdentity.current.shortDisplayName) will not fall back to PATH."
             case let .bundledMetadataUnreadable(target):
-                "RepoPrompt could not start Codex: the bundled \(target) package metadata is missing or corrupt. Reinstall \(MCPFilesystemIdentity.current.productDisplayName); \(MCPFilesystemIdentity.current.shortDisplayName) will not fall back to PATH."
+                "\(CodexProviderRuntime.launchFailurePrefix) the bundled \(target) package metadata is missing or corrupt. Reinstall \(MCPFilesystemIdentity.current.productDisplayName); \(MCPFilesystemIdentity.current.shortDisplayName) will not fall back to PATH."
             case let .bundledMetadataMismatch(expectedTarget, actualTarget, actualVersion):
-                "RepoPrompt could not start Codex: bundled package identity mismatch (expected target \(expectedTarget), version \(bundledVersion); found target \(actualTarget ?? "unknown"), version \(actualVersion ?? "unknown")). Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
+                "\(CodexProviderRuntime.launchFailurePrefix) bundled package identity mismatch (expected target \(expectedTarget), version \(bundledVersion); found target \(actualTarget ?? "unknown"), version \(actualVersion ?? "unknown")). Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
             case let .bundledLayoutIncomplete(target, component):
-                "RepoPrompt could not start Codex: the bundled \(target) package is incomplete at `\(component)`. Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
+                "\(CodexProviderRuntime.launchFailurePrefix) the bundled \(target) package is incomplete at `\(component)`. Reinstall \(MCPFilesystemIdentity.current.productDisplayName)."
             case .externalPreferenceMalformed:
-                "RepoPrompt could not start Codex: the saved custom executable preference has no usable path. Choose another executable in Settings or restore the included runtime."
+                "\(CodexProviderRuntime.launchFailurePrefix) the saved custom executable preference has no usable path. Choose another executable in Settings or restore the included runtime."
             case .externalOverrideMustBeAbsolute:
-                "RepoPrompt could not start Codex: the local executable configured in Settings must use an absolute path. PATH lookup is not used."
+                "\(CodexProviderRuntime.launchFailurePrefix) the local executable configured in Settings must use an absolute path. PATH lookup is not used."
             case let .externalOverrideMissing(path):
-                "RepoPrompt could not start Codex: the configured local executable does not exist at `\(path)`. Choose another in Settings or restore the included runtime."
+                "\(CodexProviderRuntime.launchFailurePrefix) the configured local executable does not exist at `\(path)`. Choose another in Settings or restore the included runtime."
             case let .externalOverrideNotExecutable(path):
-                "RepoPrompt could not start Codex: the configured local executable is not executable at `\(path)`. Choose another in Settings or restore the included runtime."
+                "\(CodexProviderRuntime.launchFailurePrefix) the configured local executable is not executable at `\(path)`. Choose another in Settings or restore the included runtime."
             case let .externalOverrideVersionUnreadable(path):
-                "RepoPrompt could not start Codex: the local executable at `\(path)` did not report a compatible Codex version. Version \(minimumExternalVersion) or newer is required by RepoPrompt's external-runtime compatibility contract."
+                "\(CodexProviderRuntime.launchFailurePrefix) the local executable at `\(path)` did not report a compatible Codex version. Version \(minimumExternalVersion) or newer is required by \(MCPFilesystemIdentity.current.shortDisplayName)'s external-runtime compatibility contract."
             case let .externalOverrideTooOld(actual, minimum):
-                "RepoPrompt could not start Codex: local version \(actual) is too old. Version \(minimum) or newer is required by RepoPrompt's external-runtime compatibility contract; update the configured executable or remove it to use bundled Codex \(bundledVersion)."
+                "\(CodexProviderRuntime.launchFailurePrefix) local version \(actual) is too old. Version \(minimum) or newer is required by \(MCPFilesystemIdentity.current.shortDisplayName)'s external-runtime compatibility contract; update the configured executable or remove it to use bundled Codex \(bundledVersion)."
             }
         }
     }
