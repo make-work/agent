@@ -154,15 +154,6 @@ the preserved file until the user chooses an action:
   and ordinary typed saves remain blocked until the preserving retry succeeds or the user
   explicitly chooses backup/reset.
 
-Telemetry enablement has a `UserDefaults` mirror so startup can make a safe decision before
-the canonical JSON document is available. A successful settings load synchronizes that
-mirror from JSON. When a same-lineage future or incompatible/foreign schema blocks the
-load, an existing mirror is preserved; if no mirror exists, telemetry defaults off. Other
-load failures, including corrupt input, force the mirror off. Missing settings remove a
-stale mirror so the build default applies, and successful user-initiated recovery
-resynchronizes the mirror from the replacement current-schema document. None of these
-mirror decisions bypass the blocked file's byte-preservation and save latch.
-
 Current CE writers share a nonblocking transaction lock in `globalSettings.json.lock`.
 The stable sidecar is never deleted and contains no PID ownership protocol; the kernel
 releases the descriptor lock when a transaction finishes or its process exits. All settings
@@ -330,7 +321,7 @@ policy administration targets debug runtime policy, not release policy.
 
 This is **not** blanket filesystem isolation. Existing flavor-specific MCP
 socket/config names, wrappers/install destinations, provider homes/authentication,
-Keychain behavior, telemetry/device identity, tooling, and harmless shared caches
+Keychain behavior, device identity, tooling, and harmless shared caches
 or runtime downloads retain their existing behavior. Oversight transaction and
 permission semantics are owned by their separate repair track.
 
