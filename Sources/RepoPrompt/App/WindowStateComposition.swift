@@ -386,11 +386,11 @@ enum WindowStateCompositionFactory {
                     workspaceManager: workspaceManager
                 )
             },
-            domainRoutingCoordinator: domainRuntime?.routingCoordinator,
+            domainRoutingCoordinator: resolvedDomainRuntime.routingCoordinator,
             routeResources: routeResources,
             domainWorkspaceAuthorityClient: domainWorkspaceClient,
-            domainReadSideEffectCoordinator: domainRuntime?.readSideEffectCoordinator,
-            domainReadRuntimeIdentity: domainRuntime?.identity,
+            domainReadSideEffectCoordinator: resolvedDomainRuntime.readSideEffectCoordinator,
+            domainReadRuntimeIdentity: resolvedDomainRuntime.identity,
             tabClientResources: windowTabClient.resources,
             releaseTabClientLeases: windowTabClient.releaseLeases
         )

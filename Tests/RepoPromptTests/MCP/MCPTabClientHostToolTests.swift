@@ -2104,11 +2104,11 @@ final class MCPTabClientHostToolTests: XCTestCase {
                     if !isOwnTab {
                         let createdTab = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
                         let created = try XCTUnwrap(createdTab)
-                        try await fixture.changeRecord { workspace in
-                            if !workspace.composeTabs.contains(where: { $0.id == created.id }) {
-                                workspace.composeTabs.append(created)
-                            }
-                        }
+                        window.workspaceManager.markWorkspaceDirty(workspaceID: workspaceID)
+                        _ = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
+                        await window.workspaceManager.debugDrainScheduledSaves()
+                        let savedTabs = try await fixture.savedWorkspace().composeTabs
+                        XCTAssertTrue(savedTabs.contains(where: { $0.id == created.id }))
                         clients = Fixture(
                             runtime: fixture.runtime, route: fixture.route,
                             context: .init(workspaceID: workspaceID, contextID: created.id),
