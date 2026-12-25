@@ -147,7 +147,7 @@ extension APISettingsViewModel {
         case .customProvider where isCustomProviderValid:
             customModelsTask = Task { await self.fetchCustomModels() }
         case .azure where isAzureKeyValid:
-            Task { await self.updateAzureModels() }
+            azureModelsTask = Task { await self.updateAzureModels() }
         default:
             break
         }
@@ -260,6 +260,8 @@ extension APISettingsViewModel {
             customModelsTask = nil
             loadCustomProviderConfiguration()
         case .azure:
+            azureModelsTask?.cancel()
+            azureModelsTask = nil
             setAvailableAzureModels(AzureOpenAIProvider.defaultModelDescriptors)
         case .otherHTTP:
             for task in [deepSeekModelsTask, fireworksModelsTask, grokModelsTask, groqModelsTask] {
