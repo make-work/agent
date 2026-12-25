@@ -61,8 +61,8 @@ struct SessionAdminMCPToolService {
     var openWorkspace: WorkspaceOpener?
 
     var resolveCanonicalObserverEndpoint: ((MCPRequestMetadata) async -> Endpoint?)?
-    var now: () -> Date = Date.init
-    var isToolEnabled: () -> Bool = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.sessionAdmin) }
+    var now: @Sendable () -> Date = { Date() }
+    var isToolEnabled: AgentDispatchCondition = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.sessionAdmin) }
 
     /// Identical for every unavailable caller, so the hidden tool reveals nothing when named.
     static let unavailableError = MCPError.invalidParams(

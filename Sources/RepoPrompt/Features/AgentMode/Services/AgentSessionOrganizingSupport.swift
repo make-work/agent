@@ -471,6 +471,7 @@ extension AgentSessionInventorySource {
 @MainActor
 final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
     private let scanner: any HistorySessionScanning
+    private let runtimeStore: AgentSessionRuntimeStore
     /// Optional suspension seam for deterministic capture-invalidation tests; never tool-configured.
     private let loadedProjectionCheckpoint: (@MainActor () async throws -> Void)?
     private let windows: @MainActor () -> [WindowState]
@@ -478,6 +479,7 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
 
     init(
         scanner: any HistorySessionScanning = HistorySessionScanner(),
+        runtimeStore: AgentSessionRuntimeStore = .shared,
         windows: @escaping @MainActor () -> [WindowState] = { WindowStatesManager.shared.allWindows },
         loadedProjectionCheckpoint: (@MainActor () async throws -> Void)? = nil,
         links: @escaping @MainActor () async -> (
@@ -486,6 +488,7 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         ) = { await AgentSessionLinkRuntimeBridge.shared.oversightInventory(includeLocation: false) }
     ) {
         self.scanner = scanner
+        self.runtimeStore = runtimeStore
         self.loadedProjectionCheckpoint = loadedProjectionCheckpoint
         self.windows = windows
         self.links = links
@@ -697,7 +700,7 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         fallback: DomainAgentSessionInventoryRunState?
     ) -> LoadedRuntimeObservation {
         // The retained writer can outlive presentation of its exact archived tab.
-        let store = AgentSessionRuntimeStore.shared
+        let store = runtimeStore
         switch store.resolveWriter(workspaceID: row.workspaceID, sessionID: row.sessionID) {
         case let .unique(writer):
             guard writer.binding.tabID == row.tab.id else { return .bindingConflict }

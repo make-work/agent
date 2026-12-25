@@ -109,9 +109,11 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
 
     /// The tab's unique loaded physical presenter. Inactive catalog copies are not presenters;
     /// genuinely loaded duplicates remain ambiguous and fail closed.
-    static func liveExplicitBinding(forTab tabID: UUID) -> UUID? {
+    static func liveExplicitBinding(
+        forTab tabID: UUID, in windows: [WindowState]? = nil
+    ) -> UUID? {
         DelegationScopeRuntime.loadedPresentation(
-            forTab: tabID, in: WindowStatesManager.shared.allWindows
+            forTab: tabID, in: windows ?? WindowStatesManager.shared.allWindows
         )?.sessionID
     }
 

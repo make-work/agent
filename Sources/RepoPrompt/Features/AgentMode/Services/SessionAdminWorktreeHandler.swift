@@ -44,7 +44,7 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
     private let context: SessionAdminHandlerContext
     private let host: any SessionAdminWorktreeHost
     private let ownership: WorktreeOwnershipStore
-    private let now: () -> Date
+    private let now: @Sendable () -> Date
     private(set) var pendingBinds: [UUID: DeferredBind] = [:]
     private(set) var deferredOutcomes: [UUID: DeferredBindOutcome] = [:]
     private var deferredTasks: [UUID: Task<Void, Never>] = [:]
@@ -53,7 +53,7 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
         context: SessionAdminHandlerContext,
         host: any SessionAdminWorktreeHost,
         ownership: WorktreeOwnershipStore,
-        now: @escaping () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.context = context
         self.host = host
@@ -239,11 +239,16 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
             return SessionAdminReply.batch(op: "worktree_create", items: [.revoked(target)])
         }
         // Ownership is recorded even if authority lapsed during creation: the worktree exists, and
-        // the record is what lets the user find and clean it up.
+        // the record is what lets the user find and clean it up. Never delete a created worktree.
         ownership.recordCreation(info, createdBySessionID: caller, delegationScopeID: batch.scope.id, at: now())
         // The ownership row now counts the same identity; the anonymous creation reservation must
         // transfer before an optional bind checks usage, otherwise create+bind charges twice.
         context.scopes.release(reservation)
+        // Second authority check before publishing the result: authority may have ended while
+        // Git ran off-actor. Always report the created worktree and never delete it.
+        let authorityCurrentAfterCreation = !info.authorityLostAfterCreation
+            && !Task.isCancelled
+            && handlerContext.isStillAuthorized(lease, scope: batch.scope, operation: .adminWorktreeCreate)
         // `info.repoRootPath` is a literal path, but `repo_root` is a selector whose last `@` starts a tree specifier,
         // so `/tmp/project@main` alone would name `/tmp/project`'s main checkout. Every selector generated from it
         // appends `@current`: the parser then keeps the whole path as the base and resolves exactly that checkout.
@@ -264,7 +269,7 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
             // replays) for the bind, any deferred continuation, and their recovery calls: an unqualified `@id:` of the
             // new checkout is ambiguous when the target's workspace holds several checkouts of its repository. An
             // explicit token is kept, so a relative one still binds under the logical root it elects.
-            let binding: SessionAdminItemResult = if context.scopes.isCurrent(lease) {
+            let binding: SessionAdminItemResult = if authorityCurrentAfterCreation {
                 await bindOne(
                     lease: lease, scope: batch.scope, caller: caller, worktree: "@id:\(info.worktreeID)",
                     repoRoot: repoRoot ?? createdRepositorySelector, mode: mode
@@ -286,6 +291,16 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
                 reply = SessionAdminReply.diagnostic(code: binding.code ?? "bind_failed", sessionIDs: [target], fields: reply)
                 reply["subreason"] = binding.value.objectValue?["subreason"] ?? .string(binding.code ?? "bind_failed")
             }
+        } else if !authorityCurrentAfterCreation {
+            reply["result"] = .string("partial")
+            reply["detail"] = .string(
+                "The worktree was created on disk and its ownership recorded, but delegated authority ended before publication. Nothing was deleted; inspect scope_status and worktree_inventory before taking further action."
+            )
+            reply["affected"] = .object([
+                "session_ids": .array([.string(target.uuidString)]), "worktree_ids": .array([.string(info.worktreeID)])
+            ])
+            reply = SessionAdminReply.diagnostic(code: "scope_revoked", sessionIDs: [target], fields: reply)
+            reply["subreason"] = .string("authority_ended_after_creation")
         }
         return .object(reply)
     }

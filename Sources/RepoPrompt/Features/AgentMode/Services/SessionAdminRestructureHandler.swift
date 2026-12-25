@@ -21,9 +21,13 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
 
     private let context: SessionAdminHandlerContext
     private let host: any SessionAdminStructureHost
-    private let now: () -> Date
+    private let now: @Sendable () -> Date
 
-    init(context: SessionAdminHandlerContext, host: any SessionAdminStructureHost, now: @escaping () -> Date = Date.init) {
+    init(
+        context: SessionAdminHandlerContext,
+        host: any SessionAdminStructureHost,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.context = context
         self.host = host
         self.now = now

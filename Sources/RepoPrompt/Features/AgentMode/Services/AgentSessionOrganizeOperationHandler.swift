@@ -78,7 +78,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
     /// out not to be idle when re-read.
     private let holdsControl: @MainActor (DomainDelegationScopeRecord) -> Bool
     private let holdsObserve: @MainActor (DomainDelegationScopeRecord) -> Bool
-    private let now: () -> Date
+    private let now: @Sendable () -> Date
     private let makeToken: () -> String
     private var undoLedger: DomainAgentSessionAdministrationUndoLedger<AgentSessionOrganizeUndoPayload>
 
@@ -88,7 +88,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         holdsControl: @escaping @MainActor (DomainDelegationScopeRecord) -> Bool,
         holdsObserve: @escaping @MainActor (DomainDelegationScopeRecord) -> Bool = { _ in false },
         isGroupOrderLeaseCurrent: (@MainActor (DomainDelegationScopeLease) -> Bool)? = nil,
-        now: @escaping () -> Date = Date.init,
+        now: @escaping @Sendable () -> Date = { Date() },
         makeToken: @escaping () -> String = { UUID().uuidString },
         undoLifetime: TimeInterval = 15 * 60
     ) {

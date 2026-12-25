@@ -67,14 +67,14 @@ enum SessionAdminModelEffect: Equatable {
 @MainActor
 struct SessionAdminPlacementPreparation {
     /// When the host prepared a runtime, carry its exact admitted command into the commit.
-    var commit: ((_ parentID: UUID, _ scopeID: UUID?) throws -> DelegationPlacementCommit?)?
-    let release: () -> Void
+    var commit: (@MainActor (_ parentID: UUID, _ scopeID: UUID?) throws -> DelegationPlacementCommit?)?
+    let release: @MainActor () -> Void
 }
 
 @MainActor
 protocol SessionAdminStructureHost: AnyObject {
     func prepareOrganizationalPlacement(
-        sessionID: UUID, isStillAuthorized: @escaping @MainActor () -> Bool
+        sessionID: UUID, isStillAuthorized: @escaping AgentDispatchCondition
     ) async throws -> SessionAdminPlacementPreparation
     /// Applies organizational placement synchronously, with no suspension, so the handler's final
     /// re-validation and this write form one critical section; the returned commit carries the queued
@@ -91,37 +91,37 @@ protocol SessionAdminStructureHost: AnyObject {
     func addLink(
         observer: UUID,
         target: UUID,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async -> SessionAdminLinkOutcome
     /// Exact-target approvals retain their consent dependency across runtime and restoration.
     func addLink(
         observer: UUID, target: UUID, sourceScopeID: UUID?,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async -> SessionAdminLinkOutcome
     /// Stops the active link through the bridge's ordinary Stop. `isStillAuthorized` is evaluated
     /// synchronously after the link lookup and right before the Stop.
     func stopLink(
         observer: UUID,
         target: UUID,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async -> SessionAdminLinkOutcome
     func setModel(
         sessionID: UUID,
         modelID: String,
         approvedAgent: AgentProviderKind?,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async -> SessionAdminLifecycleOutcome
     /// Read-only, for previews and approval cards.
     func setModelEffect(sessionID: UUID, modelID: String) -> SessionAdminModelEffect
     func setEffort(
         sessionID: UUID,
         effort: String,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async -> SessionAdminLifecycleOutcome
     /// Forks `sessionID` into a new background tab without focusing it and without inheriting
     /// oversight links. Returns the new session's ID.
     func fork(
-        sessionID: UUID, upToItemID: UUID?, isStillAuthorized: @escaping @MainActor () -> Bool
+        sessionID: UUID, upToItemID: UUID?, isStillAuthorized: @escaping AgentDispatchCondition
     ) async throws -> UUID
 }
 
@@ -131,7 +131,7 @@ extension SessionAdminStructureHost {
     }
 
     func prepareOrganizationalPlacement(
-        sessionID _: UUID, isStillAuthorized: @escaping @MainActor () -> Bool
+        sessionID _: UUID, isStillAuthorized: @escaping AgentDispatchCondition
     ) async throws -> SessionAdminPlacementPreparation {
         guard isStillAuthorized() else { throw SessionAdminHostError.authorityEnded }
         return SessionAdminPlacementPreparation(release: {})
@@ -139,7 +139,7 @@ extension SessionAdminStructureHost {
 
     func addLink(
         observer: UUID, target: UUID, sourceScopeID: UUID?,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async -> SessionAdminLinkOutcome {
         guard sourceScopeID == nil else { return .failed("source_scope_unavailable: This host cannot retain exact-target consent; nothing was linked.") }
         return await addLink(observer: observer, target: target, isStillAuthorized: isStillAuthorized)
@@ -153,6 +153,27 @@ struct SessionAdminWorktreeInfo: Equatable {
     let path: String
     let branch: String?
     let isPrunable: Bool
+    /// Set when the worktree was committed on disk, then the post-creation authority check failed.
+    /// The handler still records ownership and reports the created worktree without deleting it.
+    let authorityLostAfterCreation: Bool
+
+    init(
+        worktreeID: String,
+        repositoryID: String,
+        repoRootPath: String,
+        path: String,
+        branch: String?,
+        isPrunable: Bool,
+        authorityLostAfterCreation: Bool = false
+    ) {
+        self.worktreeID = worktreeID
+        self.repositoryID = repositoryID
+        self.repoRootPath = repoRootPath
+        self.path = path
+        self.branch = branch
+        self.isPrunable = isPrunable
+        self.authorityLostAfterCreation = authorityLostAfterCreation
+    }
 
     var value: Value {
         var object: [String: Value] = [
@@ -177,7 +198,7 @@ protocol SessionAdminWorktreeHost: AnyObject {
         repoRoot: String?,
         branch: String?,
         baseRef: String?,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async throws -> SessionAdminWorktreeInfo
     /// Binds `worktree` (selector: `@id:`, path, branch, or name) for the target now. Throws when the
     /// target is not idle; the handler decides whether to defer. `isStillAuthorized` is evaluated
@@ -190,7 +211,7 @@ protocol SessionAdminWorktreeHost: AnyObject {
         sessionID: UUID,
         worktree: String,
         repoRoot: String?,
-        isStillAuthorized: @escaping @MainActor () -> Bool,
+        isStillAuthorized: @escaping AgentDispatchCondition,
         admitBindings: @escaping @MainActor (Set<String>) throws -> Void,
         bindingsCommitted: @escaping @MainActor (Set<String>) -> Void
     ) async throws -> SessionAdminWorktreeInfo
@@ -201,7 +222,7 @@ protocol SessionAdminWorktreeHost: AnyObject {
     func unbindWorktrees(
         sessionID: UUID,
         worktreeID: String?,
-        isStillAuthorized: @escaping @MainActor () -> Bool,
+        isStillAuthorized: @escaping AgentDispatchCondition,
         bindingsRemoved: @escaping @MainActor (Set<String>) -> Void
     ) async throws -> [String]
     func boundWorktrees(sessionID: UUID) -> [AgentSessionWorktreeBindingSummary]
@@ -215,9 +236,9 @@ protocol SessionAdminWorktreeHost: AnyObject {
     func waitForIdleBoundary(sessionID: UUID) async
     /// Git's own prunable status for the worktree at `path` in `repoRoot` (the `list` logic).
     func isWorktreePrunable(path: String, repoRoot: String?) async -> Bool
-    func previewMerge(sessionID: UUID, repoRoot: String?, mergeTarget: String?, isStillAuthorized: @escaping @MainActor () -> Bool) async throws -> Value
+    func previewMerge(sessionID: UUID, repoRoot: String?, mergeTarget: String?, isStillAuthorized: @escaping AgentDispatchCondition) async throws -> Value
     /// Routes through the existing user merge-review prompt in the target's tab.
-    func applyMerge(sessionID: UUID, operationID: String, isStillAuthorized: @escaping @MainActor () -> Bool) async throws -> Value
+    func applyMerge(sessionID: UUID, operationID: String, isStillAuthorized: @escaping AgentDispatchCondition) async throws -> Value
 }
 
 enum SessionAdminHostError: LocalizedError, Equatable {

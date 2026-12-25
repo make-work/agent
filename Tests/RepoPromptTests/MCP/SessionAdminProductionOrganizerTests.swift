@@ -2438,3 +2438,412 @@ final class AgentSessionInventoryScalingTests: XCTestCase {
         }
     }
 }
+
+// MARK: - SessionAdminOffMainPrepTests
+
+/// Prep coverage for off-main session administration (M4 3C):
+/// - Post-creation authority loss reports the created worktree without deleting it.
+/// - Worktree filesystem probes and planning run off the main thread.
+/// - Live session lookup and run-state queries resolve through `AgentSessionRuntimeStore`
+///   without requiring open windows.
+@MainActor
+final class SessionAdminOffMainPrepTests: XCTestCase {
+    private final class StaticProvenanceSource: DelegationProvenanceSource {
+        var records: [UUID: DelegationSessionProvenance] = [:]
+
+        func add(_ sessionID: UUID, parent: UUID?, workspaceID: UUID) {
+            records[sessionID] = DelegationSessionProvenance(
+                sessionID: sessionID,
+                workspaceID: workspaceID,
+                parentSessionID: parent,
+                createdByOverseerSessionID: nil,
+                isLive: true,
+                runState: .idle
+            )
+        }
+
+        func provenance(for sessionID: UUID) -> DelegationSessionProvenance? {
+            records[sessionID]
+        }
+
+        func allKnownSessions() -> [DelegationSessionProvenance] {
+            Array(records.values)
+        }
+    }
+
+    private final class StubWorktreeHost: SessionAdminWorktreeHost {
+        var createdInfo: SessionAdminWorktreeInfo
+        var onCreate: (@MainActor () -> Void)?
+        private(set) var createCalls = 0
+        private(set) var bindCalls = 0
+        private(set) var unbindCalls = 0
+
+        init(createdInfo: SessionAdminWorktreeInfo) {
+            self.createdInfo = createdInfo
+        }
+
+        func createWorktree(
+            forSession _: UUID,
+            repoRoot _: String?,
+            branch _: String?,
+            baseRef _: String?,
+            isStillAuthorized _: @escaping @MainActor () -> Bool
+        ) async throws -> SessionAdminWorktreeInfo {
+            createCalls += 1
+            onCreate?()
+            return createdInfo
+        }
+
+        func bindWorktree(
+            sessionID _: UUID,
+            worktree _: String,
+            repoRoot _: String?,
+            isStillAuthorized _: @escaping @MainActor () -> Bool,
+            admitBindings _: @escaping @MainActor (Set<String>) throws -> Void,
+            bindingsCommitted _: @escaping @MainActor (Set<String>) -> Void
+        ) async throws -> SessionAdminWorktreeInfo {
+            bindCalls += 1
+            return createdInfo
+        }
+
+        func unbindWorktrees(
+            sessionID _: UUID,
+            worktreeID _: String?,
+            isStillAuthorized _: @escaping @MainActor () -> Bool,
+            bindingsRemoved _: @escaping @MainActor (Set<String>) -> Void
+        ) async throws -> [String] {
+            unbindCalls += 1
+            return []
+        }
+
+        func boundWorktrees(sessionID _: UUID) -> [AgentSessionWorktreeBindingSummary] {
+            []
+        }
+
+        func allBoundWorktrees() -> [String: Set<UUID>] {
+            [:]
+        }
+
+        func retainedWorktreeIDsAfterReplacingBinding(sessionID _: UUID) -> Set<String> {
+            []
+        }
+
+        func isIdleForWorktreeTransition(sessionID _: UUID) -> Bool {
+            true
+        }
+
+        func waitForIdleBoundary(sessionID _: UUID) async {}
+
+        func isWorktreePrunable(path _: String, repoRoot _: String?) async -> Bool {
+            false
+        }
+
+        func previewMerge(
+            sessionID _: UUID,
+            repoRoot _: String?,
+            mergeTarget _: String?,
+            isStillAuthorized _: @escaping @MainActor () -> Bool
+        ) async throws -> Value {
+            .object([:])
+        }
+
+        func applyMerge(
+            sessionID _: UUID,
+            operationID _: String,
+            isStillAuthorized _: @escaping @MainActor () -> Bool
+        ) async throws -> Value {
+            .object([:])
+        }
+    }
+
+    private func makeWorktreeHarness(
+        authorityLostAfterCreation: Bool,
+        revokeDuringCreate: Bool = false
+    ) throws -> (
+        caller: UUID,
+        target: UUID,
+        scopes: DelegationScopeRuntime,
+        scope: DomainDelegationScopeRecord,
+        core: AgentSessionAdministrationCore,
+        host: StubWorktreeHost,
+        ownership: WorktreeOwnershipStore,
+        expectedInfo: SessionAdminWorktreeInfo
+    ) {
+        let workspaceID = UUID()
+        let caller = UUID()
+        let target = UUID()
+        let provenance = StaticProvenanceSource()
+        provenance.add(caller, parent: nil, workspaceID: workspaceID)
+        provenance.add(target, parent: caller, workspaceID: workspaceID)
+        let projector = SpawnProvenanceDelegationMembershipProjector(source: provenance)
+        let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+        let pending = try scopes.requestScope(
+            requesterSessionID: caller,
+            requesterTabID: nil,
+            kind: .tree(rootSessionID: caller),
+            capabilities: [.observe, .worktree],
+            guardrails: .init(),
+            reason: nil,
+            idempotencyKey: nil
+        ).get()
+        let scope = try scopes.approve(requestID: pending.id).get()
+        let expectedInfo = SessionAdminWorktreeInfo(
+            worktreeID: "wt-\(UUID().uuidString)",
+            repositoryID: "repo-1",
+            repoRootPath: "/tmp/session-admin-prep-repo",
+            path: "/tmp/session-admin-prep-wt",
+            branch: "feature/off-main-prep",
+            isPrunable: false,
+            authorityLostAfterCreation: authorityLostAfterCreation
+        )
+        let host = StubWorktreeHost(createdInfo: expectedInfo)
+        if revokeDuringCreate {
+            host.onCreate = {
+                _ = scopes.revoke(scopeID: scope.id)
+            }
+        }
+        let ownership = WorktreeOwnershipStore()
+        let core = AgentSessionAdministrationCore(scopes: scopes, projector: projector)
+        core.register(SessionAdminWorktreeHandler(
+            context: SessionAdminHandlerContext(scopes: scopes, projector: projector),
+            host: host,
+            ownership: ownership
+        ))
+        return (caller, target, scopes, scope, core, host, ownership, expectedInfo)
+    }
+
+    func testWorktreeCreateReportsCreatedWorktreeAndNeverDeletesWhenAuthorityLostAfterCreation() async throws {
+        for bind in [false, true] {
+            let harness = try makeWorktreeHarness(authorityLostAfterCreation: true)
+            let outcome = try await harness.core.perform(AgentSessionAdministrationRequest(
+                operation: .adminWorktreeCreate,
+                caller: .agentSession(harness.caller),
+                scopeID: harness.scope.id,
+                targetSessionIDs: [harness.target],
+                arguments: ["bind": .bool(bind)]
+            ))
+            guard case let .completed(value) = outcome, let object = value.objectValue else {
+                return XCTFail("Expected completed partial receipt for bind=\(bind), got \(outcome)")
+            }
+            XCTAssertEqual(object["result"], .string("partial"), "bind=\(bind)")
+            XCTAssertEqual(object["code"], .string("scope_revoked"), "bind=\(bind)")
+            XCTAssertEqual(object["bound"], .bool(false), "bind=\(bind)")
+            XCTAssertEqual(object["changed_count"], .int(1), "bind=\(bind)")
+            XCTAssertEqual(
+                object["worktree"]?.objectValue?["worktree_id"],
+                .string(harness.expectedInfo.worktreeID),
+                "Created worktree must be reported when post-creation authority fails"
+            )
+            XCTAssertEqual(
+                object["worktree"]?.objectValue?["path"],
+                .string(harness.expectedInfo.path),
+                "Created worktree path must be preserved"
+            )
+            XCTAssertEqual(harness.host.createCalls, 1)
+            XCTAssertEqual(harness.host.bindCalls, 0, "Must not bind after post-creation authority ended")
+            XCTAssertEqual(harness.host.unbindCalls, 0, "Must never delete or unbind a newly created worktree")
+            XCTAssertNotNil(
+                harness.ownership.record(worktreeID: harness.expectedInfo.worktreeID),
+                "Ownership must be recorded so the user can find and clean up the created worktree"
+            )
+        }
+    }
+
+    func testWorktreeCreateReportsCreatedWorktreeWhenScopeRevokedDuringOffActorGitCommand() async throws {
+        let harness = try makeWorktreeHarness(authorityLostAfterCreation: false, revokeDuringCreate: true)
+        let outcome = try await harness.core.perform(AgentSessionAdministrationRequest(
+            operation: .adminWorktreeCreate,
+            caller: .agentSession(harness.caller),
+            scopeID: harness.scope.id,
+            targetSessionIDs: [harness.target],
+            arguments: ["bind": .bool(false)]
+        ))
+        guard case let .completed(value) = outcome, let object = value.objectValue else {
+            return XCTFail("Expected completed partial receipt, got \(outcome)")
+        }
+        XCTAssertEqual(object["result"], .string("partial"))
+        XCTAssertEqual(object["code"], .string("scope_revoked"))
+        XCTAssertEqual(object["subreason"], .string("authority_ended_after_creation"))
+        XCTAssertEqual(object["worktree"]?.objectValue?["worktree_id"], .string(harness.expectedInfo.worktreeID))
+        XCTAssertNotNil(harness.ownership.record(worktreeID: harness.expectedInfo.worktreeID))
+        XCTAssertEqual(harness.host.unbindCalls, 0)
+    }
+
+    func testRuntimeStoreResolvesLiveSessionCommandRunStateAndIdleStatusWithoutWindows() throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let workspaceID = UUID()
+        let sessionID = UUID()
+        let session = scope.makeSession(tabID: UUID())
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
+        scope.installSession(session)
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+
+        let command = try SessionAdminWindows.command(for: sessionID, in: store, windows: [])
+        XCTAssertEqual(command?.identity.sessionID, sessionID)
+        XCTAssertEqual(command?.identity.workspaceID, workspaceID)
+
+        let organizer = OpenWindowsAgentSessionOrganizer(runtimeStore: store, windows: { [] })
+        let worktreeHost = SessionAdminWindowsWorktreeHost(
+            runtimeStore: store,
+            preparation: nil,
+            windows: { [] }
+        )
+
+        session.runState = .idle
+        XCTAssertEqual(organizer.runState(of: sessionID), .idle)
+        XCTAssertTrue(worktreeHost.isIdleForWorktreeTransition(sessionID: sessionID))
+
+        session.runState = .running
+        XCTAssertEqual(organizer.runState(of: sessionID), .running)
+        XCTAssertEqual(organizer.runStates(of: [sessionID])[sessionID], .running)
+        XCTAssertFalse(worktreeHost.isIdleForWorktreeTransition(sessionID: sessionID))
+
+        session.runState = .waitingForApproval
+        XCTAssertEqual(organizer.runState(of: sessionID), .running)
+        XCTAssertFalse(worktreeHost.isIdleForWorktreeTransition(sessionID: sessionID))
+
+        session.runState = .completed
+        XCTAssertEqual(organizer.runState(of: sessionID), .idle)
+        XCTAssertTrue(worktreeHost.isIdleForWorktreeTransition(sessionID: sessionID))
+    }
+
+    /// Runs windowless runtime-store and worktree-host probes on the session-admin actor.
+    /// Currently `@MainActor`; flips with W4 to `@AgentSessionActor` for the blocked-main barrier test.
+    static func runWindowlessSessionAdminProbe(existingPath: String, missingPath: String) async throws -> (
+        runningState: DomainDelegationScopeTargetState,
+        existingPrunable: Bool,
+        missingPrunable: Bool
+    ) {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let sessionID = UUID()
+        let session = scope.makeSession(tabID: UUID())
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: UUID()))
+        scope.installSession(session)
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.runState = .running
+
+        let organizer = OpenWindowsAgentSessionOrganizer(runtimeStore: store, windows: { [] })
+        let host = SessionAdminWindowsWorktreeHost(
+            runtimeStore: store,
+            preparation: nil,
+            windows: { [] }
+        )
+        let runningState = organizer.runState(of: sessionID)
+        let existingPrunable = await host.isWorktreePrunable(path: existingPath, repoRoot: nil)
+        let missingPrunable = await host.isWorktreePrunable(path: missingPath, repoRoot: nil)
+        return (runningState, existingPrunable, missingPrunable)
+    }
+}
+
+/// Non-`@MainActor` barrier tests that block the main thread synchronously to prove off-main work
+/// makes progress without touching `@MainActor`.
+final class SessionAdminOffMainBarrierTests: XCTestCase {
+    private final class LockedBox<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: T
+
+        init(_ initial: T) {
+            storage = initial
+        }
+
+        func set(_ value: T) {
+            lock.lock()
+            storage = value
+            lock.unlock()
+        }
+
+        func get() -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+    }
+
+    func testWorktreeOffActorFileHelpersCompleteWhileMainThreadIsBlocked() throws {
+        XCTAssertTrue(Thread.isMainThread)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SessionAdminOffMainPrep-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repoRoot = root.appendingPathComponent("repo", isDirectory: true)
+        let missingPath = root.appendingPathComponent("missing", isDirectory: true).path
+        let done = DispatchSemaphore(value: 0)
+        let outcome = LockedBox<Result<(existsAfterCreate: Bool, missingExists: Bool, plannedPath: URL), Error>?>(nil)
+
+        Task.detached {
+            do {
+                try await SessionAdminWindowsWorktreeHost.createDirectoryOffActor(at: repoRoot)
+                let existsAfterCreate = await SessionAdminWindowsWorktreeHost.fileExistsOffActor(atPath: repoRoot.path)
+                let missingExists = await SessionAdminWindowsWorktreeHost.fileExistsOffActor(atPath: missingPath)
+                let planned = try await SessionAdminWindowsWorktreeHost.planWorktreeOffActor(
+                    mainRoot: repoRoot.path,
+                    existingPaths: [repoRoot.path],
+                    branch: "prep/off-main-check",
+                    baseRef: nil
+                )
+                outcome.set(.success((existsAfterCreate, missingExists, planned.path)))
+            } catch {
+                outcome.set(.failure(error))
+            }
+            done.signal()
+        }
+
+        // Main thread is blocked on the barrier; any hop to @MainActor would deadlock until timeout.
+        XCTAssertEqual(
+            done.wait(timeout: .now() + .seconds(10)),
+            .success,
+            "Off-actor worktree file and path-planning helpers must complete while the main thread is blocked"
+        )
+        let verified = try XCTUnwrap(outcome.get()).get()
+        XCTAssertTrue(verified.existsAfterCreate)
+        XCTAssertFalse(verified.missingExists)
+        XCTAssertFalse(verified.plannedPath.path.isEmpty)
+    }
+
+    func testWindowlessSessionAdminCompletesWhileMainThreadIsBlockedAfterOffMainSwitch() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Enabled once W4 switches session admin and runtime store from @MainActor to @AgentSessionActor"
+        )
+        XCTAssertTrue(Thread.isMainThread)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SessionAdminOffMainSwitch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let missingPath = root.appendingPathComponent("absent", isDirectory: true).path
+        let done = DispatchSemaphore(value: 0)
+        let outcome = LockedBox<Result<(
+            runningState: DomainDelegationScopeTargetState,
+            existingPrunable: Bool,
+            missingPrunable: Bool
+        ), Error>?>(nil)
+
+        Task.detached {
+            do {
+                let probe = try await SessionAdminOffMainPrepTests.runWindowlessSessionAdminProbe(
+                    existingPath: root.path,
+                    missingPath: missingPath
+                )
+                outcome.set(.success(probe))
+            } catch {
+                outcome.set(.failure(error))
+            }
+            done.signal()
+        }
+
+        XCTAssertEqual(
+            done.wait(timeout: .now() + .seconds(10)),
+            .success,
+            "Windowless session-admin queries must complete while the main thread is blocked"
+        )
+        let verified = try XCTUnwrap(outcome.get()).get()
+        XCTAssertEqual(verified.runningState, .running)
+        XCTAssertFalse(verified.existingPrunable)
+        XCTAssertTrue(verified.missingPrunable)
+    }
+}

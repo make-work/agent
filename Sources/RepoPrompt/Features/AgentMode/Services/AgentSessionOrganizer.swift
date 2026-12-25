@@ -209,17 +209,27 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         let tab: ComposeTabState
     }
 
+    private let runtimeStore: AgentSessionRuntimeStore
     private let windows: @MainActor () -> [WindowState]
 
-    init(windows: @escaping @MainActor () -> [WindowState] = { WindowStatesManager.shared.allWindows }) {
+    init(
+        runtimeStore: AgentSessionRuntimeStore = .shared,
+        windows: @escaping @MainActor () -> [WindowState] = { WindowStatesManager.shared.allWindows }
+    ) {
+        self.runtimeStore = runtimeStore
         self.windows = windows
     }
 
     // MARK: Shared window primitives (also used by the sidebar bulk dispatcher)
 
     /// An unavailable carrier may be detached only when no other window holds its tab or associated work.
-    static func hasOtherWindowClaim(carrier: ComposeTabState, workspace: WorkspaceModel, excludingWindowID: Int) -> Bool {
-        WindowStatesManager.shared.allWindows.contains { window in
+    static func hasOtherWindowClaim(
+        carrier: ComposeTabState,
+        workspace: WorkspaceModel,
+        excludingWindowID: Int,
+        windows: [WindowState]? = nil
+    ) -> Bool {
+        (windows ?? WindowStatesManager.shared.allWindows).contains { window in
             guard window.windowID != excludingWindowID else { return false }
             if window.promptManager.hasActiveContextBuilderWorkForTab?(carrier.id) == true
                 || !window.oracleViewModel.confirmsNoResidentChat(for: carrier, workspaceID: workspace.id)
@@ -715,13 +725,35 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     }
 
     func runState(of sessionID: UUID) -> DomainDelegationScopeTargetState {
-        Self.runState(liveWindows().compactMap { $0.agentModeViewModel.authoritativeLiveSessionStates(for: [sessionID])[sessionID] })
+        runStates(of: [sessionID])[sessionID] ?? .idle
     }
 
     func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState] {
         let ids = Set(sessionIDs)
-        let states = liveWindows().map { $0.agentModeViewModel.authoritativeLiveSessionStates(for: ids) }
-        return Dictionary(uniqueKeysWithValues: ids.map { id in (id, Self.runState(states.compactMap { $0[id] })) })
+        let windowStates = liveWindows().map { $0.agentModeViewModel.authoritativeLiveSessionStates(for: ids) }
+        return Dictionary(uniqueKeysWithValues: ids.map { id in
+            let storeState = Self.runtimeStoreRunState(for: id, in: runtimeStore)
+            let perWindow = Self.runState(windowStates.compactMap { $0[id] })
+            let combined: DomainDelegationScopeTargetState = switch (storeState, perWindow) {
+            case (.running, _), (_, .running): .running
+            case (.unknown, _), (_, .unknown): .unknown
+            default: .idle
+            }
+            return (id, combined)
+        })
+    }
+
+    private static func runtimeStoreRunState(
+        for sessionID: UUID, in store: AgentSessionRuntimeStore
+    ) -> DomainDelegationScopeTargetState {
+        switch store.resolveWriter(sessionID: sessionID) {
+        case let .unique(writer):
+            writer.session.runState.isActive ? .running : .idle
+        case .conflicting, .unavailable(.bindingTransition), .unavailable(.unscopedBinding):
+            .unknown
+        case .unavailable(.absent):
+            .idle
+        }
     }
 
     private static func runState(_ states: [AgentModeViewModel.AuthoritativeLiveSessionState]) -> DomainDelegationScopeTargetState {
@@ -896,13 +928,14 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                 guard let self, !Task.isCancelled, isStillAuthorized(),
                       let current = captureRunStopTarget(sessionID)
                 else { return false }
-                return current.window === target.window && current.session === target.session
+                return current.writer.identity == target.writer.identity && current.writer.isCurrent
+                    && current.session === target.session
                     && current.workspaceID == target.workspaceID && current.tabID == target.tabID
                     && current.binding == target.binding && current.ownership == target.ownership
                     && current.runID == target.runID && current.cancellationGeneration == target.cancellationGeneration
             }
         )
-        _ = await target.window.agentModeViewModel.linkExecutionRuntime.cancelAgentRunForSessionLink(
+        _ = await target.linkExecution.cancelAgentRunForSessionLink(
             session: target.session, admission: admission, outcomeRecorder: recorder,
             completion: .terminalPublished
         )
@@ -910,51 +943,60 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     }
 
     private struct RunStopTarget {
-        let window: WindowState
+        let writer: AgentSessionRuntimeStore.Writer
         let workspaceID: UUID
         let tabID: UUID
         let session: AgentModeViewModel.TabSession
+        let linkExecution: AgentSessionLinkExecutionRuntime
         let binding: AgentPersistentSessionBindingIdentity
         let ownership: AgentRunOwnership
         let runID: UUID
         let cancellationGeneration: UUID
     }
 
-    /// A representative physical carrier is not necessarily the runtime owner. Cold replicas
-    /// contribute no live object; distinct live objects or unresolved local bindings refuse Stop.
+    /// Resolves the live runtime owner through `AgentSessionRuntimeStore`, then verifies open
+    /// windows hold no conflicting carrier, stashed tab, or competing live object.
     private func captureRunStopTarget(_ sessionID: UUID) -> RunStopTarget? {
+        guard case let .unique(writer) = runtimeStore.resolveWriter(sessionID: sessionID),
+              writer.isCurrent,
+              let linkExecution = writer.scope.linkExecution
+        else { return nil }
+        let session = writer.session
+        guard session.runState.isActive,
+              !session.terminalCommitInProgress,
+              let binding = session.persistentSessionBindingIdentity,
+              let ownership = session.activeRunOwnership,
+              let runID = session.runID
+        else { return nil }
+
         let windows = liveWindows()
-        let capture = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: [sessionID])
-        guard let location = capture.uniqueLocations[sessionID], location.stashedTabID == nil else { return nil }
-        var candidate: (row: AgentSessionCarrierResolver.Observation, session: AgentModeViewModel.TabSession)?
-        for window in windows {
-            guard let result = window.agentModeViewModel.authoritativeLiveSessions(for: [sessionID])[sessionID] else { return nil }
-            switch result {
-            case .failure:
-                return nil
-            case .success(nil):
-                continue
-            case let .success(session?):
-                guard let row = capture.rows.first(where: {
-                    $0.window === window && $0.sessionID == sessionID && $0.stashedTabID == nil
-                        && $0.workspaceID == location.workspaceID && $0.tab.id == session.tabID
-                }) else { return nil }
-                if let candidate, candidate.session !== session { return nil }
-                if candidate == nil { candidate = (row, session) }
+        if !windows.isEmpty {
+            let capture = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: [sessionID])
+            guard !capture.ambiguousSessionIDs.contains(sessionID),
+                  capture.affectedWorkspaceIDs(for: sessionID).allSatisfy({ $0 == writer.identity.workspaceID })
+            else { return nil }
+            if let location = capture.uniqueLocations[sessionID] {
+                guard location.stashedTabID == nil,
+                      location.workspaceID == writer.identity.workspaceID,
+                      location.tab.id == session.tabID else { return nil }
+            }
+            for window in windows {
+                guard let result = window.agentModeViewModel.authoritativeLiveSessions(for: [sessionID])[sessionID] else { return nil }
+                switch result {
+                case .failure:
+                    return nil
+                case .success(nil):
+                    continue
+                case let .success(windowSession?):
+                    guard windowSession === session else { return nil }
+                }
             }
         }
-        guard let candidate,
-              candidate.session.runState.isActive,
-              !candidate.session.terminalCommitInProgress,
-              let binding = candidate.session.persistentSessionBindingIdentity,
-              let ownership = candidate.session.activeRunOwnership,
-              let runID = candidate.session.runID
-        else { return nil }
         return RunStopTarget(
-            window: candidate.row.window, workspaceID: candidate.row.workspaceID,
-            tabID: candidate.row.tab.id, session: candidate.session, binding: binding,
-            ownership: ownership, runID: runID,
-            cancellationGeneration: candidate.session.stopState.cancellationGeneration
+            writer: writer, workspaceID: writer.identity.workspaceID,
+            tabID: session.tabID, session: session, linkExecution: linkExecution,
+            binding: binding, ownership: ownership, runID: runID,
+            cancellationGeneration: session.stopState.cancellationGeneration
         )
     }
 

@@ -11,10 +11,16 @@ import RepoPromptWorkspaceCore
 /// session and to the existing owner of that state; nothing here authorizes.
 @MainActor
 enum SessionAdminWindows {
+    private static func liveWindows(_ windows: [WindowState]?) -> [WindowState] {
+        windows ?? WindowStatesManager.shared.allWindows
+    }
+
     /// Carrier metadata can veto inconsistent identities, but cannot select or manufacture a writer.
-    static func requireConsistentCarriers(sessionID: UUID, expectedWorkspaceID: UUID?) throws {
+    static func requireConsistentCarriers(
+        sessionID: UUID, expectedWorkspaceID: UUID?, windows: [WindowState]? = nil
+    ) throws {
         let carriers = AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.allWindows, sessionIDs: [sessionID]
+            windows: liveWindows(windows), sessionIDs: [sessionID]
         )
         guard !carriers.ambiguousSessionIDs.contains(sessionID) else {
             throw SessionAdminHostError.refused(code: "target_ambiguous", detail: "Conflicting target identities prevent mutation.", nextCall: nil)
@@ -24,14 +30,20 @@ enum SessionAdminWindows {
         }
     }
 
-    static func command(for sessionID: UUID) throws -> AgentSessionRuntimeStore.Command? {
-        let resolution = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID)
+    static func command(
+        for sessionID: UUID,
+        in runtimeStore: AgentSessionRuntimeStore = .shared,
+        windows: [WindowState]? = nil
+    ) throws -> AgentSessionRuntimeStore.Command? {
+        let resolution = runtimeStore.resolveWriter(sessionID: sessionID)
         switch resolution {
         case let .unique(writer):
-            try requireConsistentCarriers(sessionID: sessionID, expectedWorkspaceID: writer.identity.workspaceID)
+            try requireConsistentCarriers(
+                sessionID: sessionID, expectedWorkspaceID: writer.identity.workspaceID, windows: windows
+            )
             return try writer.admitCommand().get()
         default:
-            try requireConsistentCarriers(sessionID: sessionID, expectedWorkspaceID: nil)
+            try requireConsistentCarriers(sessionID: sessionID, expectedWorkspaceID: nil, windows: windows)
             if case .unavailable(.absent) = resolution { return nil }
             throw SessionAdminHostError.sessionUnavailable
         }
@@ -40,13 +52,16 @@ enum SessionAdminWindows {
     /// Admission for commands that may use the existing targeted saved-session preparation.
     /// Missing restoration is not permission to replace a creating, retiring or conflicting writer.
     static func preparedCommand(
-        for sessionID: UUID, allowingPreparation: Bool
+        for sessionID: UUID,
+        allowingPreparation: Bool,
+        in runtimeStore: AgentSessionRuntimeStore = .shared,
+        windows: [WindowState]? = nil
     ) throws -> AgentSessionRuntimeStore.Command? {
         do {
-            return try command(for: sessionID)
+            return try command(for: sessionID, in: runtimeStore, windows: windows)
         } catch let rejection as AgentSessionRuntimeStore.CommandRejection {
             if allowingPreparation, rejection == .restorationUnavailable,
-               case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID),
+               case let .unique(writer) = runtimeStore.resolveWriter(sessionID: sessionID),
                writer.session.creationState == nil, !writer.session.hasLoadedPersistedState
             {
                 return nil
@@ -55,20 +70,30 @@ enum SessionAdminWindows {
         }
     }
 
-    static func runtimeOwner(for sessionID: UUID) -> AgentSessionCarrierResolver.RuntimeOwner? {
-        AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.allWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
+    static func runtimeOwner(
+        for sessionID: UUID,
+        in runtimeStore: AgentSessionRuntimeStore = .shared,
+        windows: [WindowState]? = nil
+    ) -> AgentSessionCarrierResolver.RuntimeOwner? {
+        guard case let .unique(writer) = runtimeStore.resolveWriter(sessionID: sessionID),
+              writer.session.permitsBoundOperationAndSave else { return nil }
+        return AgentSessionCarrierResolver.capture(
+            windows: liveWindows(windows), sessionIDs: [sessionID], includeRuntimeOwners: true
         ).uniqueRuntimeOwners[sessionID]
     }
 
     static func isCurrent(_ owner: AgentSessionCarrierResolver.RuntimeOwner) -> Bool {
-        guard let current = runtimeOwner(for: owner.location.sessionID) else { return false }
+        guard owner.writer.isCurrent,
+              let current = runtimeOwner(for: owner.location.sessionID, in: owner.writer.scope.store)
+        else { return false }
         return owner.matches(current)
     }
 
-    static func owningViewModel(for sessionID: UUID) -> AgentModeViewModel? {
+    static func owningViewModel(
+        for sessionID: UUID, windows: [WindowState]? = nil
+    ) -> AgentModeViewModel? {
         let capture = AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.allWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
+            windows: liveWindows(windows), sessionIDs: [sessionID], includeRuntimeOwners: true
         )
         guard !capture.ambiguousSessionIDs.contains(sessionID),
               capture.runtimeWriterRejections[sessionID] == nil else { return nil }
@@ -89,10 +114,12 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case rootsUnavailable(WorkspaceRootReadinessFailure.Availability)
     }
 
-    typealias Preparation = @MainActor (UUID, @escaping @MainActor () -> Bool) async -> ForkPreparation
+    typealias Preparation = @MainActor (UUID, @escaping AgentDispatchCondition) async -> ForkPreparation
 
-    private let bridge: () -> AgentSessionLinkRuntimeBridge
+    private let bridge: @MainActor () -> AgentSessionLinkRuntimeBridge
     private let preparation: Preparation?
+    private let runtimeStore: AgentSessionRuntimeStore
+    private let windows: @MainActor () -> [WindowState]
 
     /// Production preparation: the targeted-oversight path (point read, no tab focus, no provider run).
     static let savedTargetPreparation: Preparation = { target, isStillAuthorized in
@@ -110,33 +137,49 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
     }
 
     init(
-        bridge: @escaping () -> AgentSessionLinkRuntimeBridge = { AgentSessionLinkRuntimeBridge.shared },
-        preparation: Preparation? = SessionAdminWindowsStructureHost.savedTargetPreparation
+        bridge: @escaping @MainActor () -> AgentSessionLinkRuntimeBridge = { AgentSessionLinkRuntimeBridge.shared },
+        preparation: Preparation? = SessionAdminWindowsStructureHost.savedTargetPreparation,
+        runtimeStore: AgentSessionRuntimeStore = .shared,
+        windows: @escaping @MainActor () -> [WindowState] = { WindowStatesManager.shared.allWindows }
     ) {
         self.bridge = bridge
         self.preparation = preparation
+        self.runtimeStore = runtimeStore
+        self.windows = windows
     }
 
     /// The prepared writer is a receipt. Re-resolving by UUID after asynchronous preparation
     /// could otherwise give the command to a replacement that never participated in admission.
     static func exactPreparedCommand(
-        sessionID: UUID, preparation: Preparation?, isStillAuthorized: @escaping @MainActor () -> Bool
+        sessionID: UUID,
+        preparation: Preparation?,
+        isStillAuthorized: @escaping AgentDispatchCondition,
+        runtimeStore: AgentSessionRuntimeStore = .shared,
+        windows: [WindowState]? = nil
     ) async throws -> AgentSessionRuntimeStore.Command? {
         guard isStillAuthorized(), !Task.isCancelled else { throw SessionAdminHostError.authorityEnded }
         if let expected = AppSavedAgentSessionExecution.approvedLinkOrigin.get()?.target, expected.sessionID == sessionID {
-            guard let command = try SessionAdminWindows.command(for: sessionID), command.identity == expected else {
+            guard let command = try SessionAdminWindows.command(for: sessionID, in: runtimeStore, windows: windows),
+                  command.identity == expected
+            else {
                 throw preparationRefusal(.changed)
             }
             return command
         }
-        if let command = try SessionAdminWindows.preparedCommand(for: sessionID, allowingPreparation: true) { return command }
+        if let command = try SessionAdminWindows.preparedCommand(
+            for: sessionID, allowingPreparation: true, in: runtimeStore, windows: windows
+        ) {
+            return command
+        }
         guard let preparation else { return nil }
         let outcome = await preparation(sessionID, isStillAuthorized)
         guard isStillAuthorized(), !Task.isCancelled else { throw SessionAdminHostError.authorityEnded }
         switch outcome {
         case let .loaded(writer):
             guard writer.identity.sessionID == sessionID else { throw preparationRefusal(.changed) }
-            try SessionAdminWindows.requireConsistentCarriers(sessionID: sessionID, expectedWorkspaceID: writer.identity.workspaceID)
+            try SessionAdminWindows.requireConsistentCarriers(
+                sessionID: sessionID, expectedWorkspaceID: writer.identity.workspaceID, windows: windows
+            )
             return try writer.admitCommand().get()
         case .ready:
             // Injection-only: no writer receipt means preparation did not establish authority.
@@ -178,20 +221,30 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
     }
 
     func prepareOrganizationalPlacement(
-        sessionID: UUID, isStillAuthorized: @escaping @MainActor () -> Bool
+        sessionID: UUID, isStillAuthorized: @escaping AgentDispatchCondition
     ) async throws -> SessionAdminPlacementPreparation {
         let manager = WindowStatesManager.shared
+        let windows = windows
         manager.beginPreparedOversightPreparation(sessionID)
         var transferred = false
-        defer { if !transferred { manager.endPreparedOversightPreparation(sessionID) } }
-        guard let command = try await Self.exactPreparedCommand(sessionID: sessionID, preparation: preparation, isStillAuthorized: isStillAuthorized) else {
+        defer {
+            if !transferred {
+                manager.endPreparedOversightPreparation(sessionID)
+            }
+        }
+        guard let command = try await Self.exactPreparedCommand(
+            sessionID: sessionID, preparation: preparation, isStillAuthorized: isStillAuthorized,
+            runtimeStore: runtimeStore, windows: windows()
+        ) else {
             throw SessionAdminHostError.sessionUnavailable
         }
         try command.requireCurrent()
         transferred = true
         return SessionAdminPlacementPreparation(commit: { parentID, scopeID in
             guard isStillAuthorized(), !Task.isCancelled else { throw SessionAdminHostError.authorityEnded }
-            try SessionAdminWindows.requireConsistentCarriers(sessionID: sessionID, expectedWorkspaceID: command.identity.workspaceID)
+            try SessionAdminWindows.requireConsistentCarriers(
+                sessionID: sessionID, expectedWorkspaceID: command.identity.workspaceID, windows: windows()
+            )
             return try Self.commitPlacement(command: command, parentID: parentID, delegationScopeID: scopeID)
         }, release: { manager.endPreparedOversightPreparation(sessionID) })
     }
@@ -201,12 +254,16 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         parentID: UUID,
         delegationScopeID: UUID?
     ) throws -> DelegationPlacementCommit? {
-        guard let command = try SessionAdminWindows.command(for: sessionID) else { return nil }
+        guard let command = try SessionAdminWindows.command(
+            for: sessionID, in: runtimeStore, windows: windows()
+        ) else { return nil }
         return try Self.commitPlacement(command: command, parentID: parentID, delegationScopeID: delegationScopeID)
     }
 
     private static func commitPlacement(
-        command: AgentSessionRuntimeStore.Command, parentID: UUID, delegationScopeID: UUID?
+        command: AgentSessionRuntimeStore.Command,
+        parentID: UUID,
+        delegationScopeID: UUID?
     ) throws -> DelegationPlacementCommit? {
         try command.commitDelegationPlacement(
             organizationalParentID: parentID,
@@ -228,18 +285,18 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
     func addLink(
         observer: UUID,
         target: UUID,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async -> SessionAdminLinkOutcome {
         await addLink(observer: observer, target: target, sourceScopeID: nil, isStillAuthorized: isStillAuthorized)
     }
 
     func addLink(
         observer: UUID, target: UUID, sourceScopeID: UUID?,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async -> SessionAdminLinkOutcome {
         guard !Task.isCancelled, isStillAuthorized() else { return .revoked }
         let manager = WindowStatesManager.shared
-        let initialObservers = WindowStatesManager.shared.agentSessionLinkCandidates(forSessionIDs: [observer], includeLocation: false)
+        let initialObservers = manager.agentSessionLinkCandidates(forSessionIDs: [observer], includeLocation: false)
         guard let initialObserver = initialObservers[observer]?.only?.domainEndpoint else {
             return .failed("observer_changed: The requesting session has no exact current binding; nothing was linked.")
         }
@@ -253,7 +310,8 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         let command: AgentSessionRuntimeStore.Command
         do {
             guard let prepared = try await Self.exactPreparedCommand(
-                sessionID: target, preparation: preparation, isStillAuthorized: isStillAuthorized
+                sessionID: target, preparation: preparation, isStillAuthorized: isStillAuthorized,
+                runtimeStore: runtimeStore, windows: windows()
             ) else { throw SessionAdminHostError.sessionUnavailable }
             command = prepared
         } catch SessionAdminHostError.authorityEnded {
@@ -277,9 +335,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         guard command.isCurrent, let host = writer.scope.executableHost, !host.route.isClosing else {
             return .failed("target_binding_changed: Target ownership changed during preparation. Use session_admin inventory; nothing was linked.")
         }
-        let candidates = WindowStatesManager.shared.agentSessionLinkCandidates(
-            forSessionIDs: [observer, target], includeLocation: false
-        )
+        let candidates = manager.agentSessionLinkCandidates(forSessionIDs: [observer, target], includeLocation: false)
         guard let observerEndpoint = candidates[observer]?.only?.domainEndpoint, observerEndpoint == initialObserver else {
             return .failed("observer_changed: The requesting session's exact binding changed; nothing was linked.")
         }
@@ -297,7 +353,9 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         switch outcome {
         case .added, .alreadyLinked:
             if manager.hasPreparedRuntime(target) {
-                manager.preparedOversightConsentPairs[target, default: []].update(with: .init(observerSessionID: observer, targetSessionID: target, sourceScopeID: sourceScopeID))
+                manager.preparedOversightConsentPairs[target, default: []].update(
+                    with: .init(observerSessionID: observer, targetSessionID: target, sourceScopeID: sourceScopeID)
+                )
             }
             if case .added = outcome { return .linked }
             return .alreadyLinked
@@ -317,7 +375,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
     func stopLink(
         observer: UUID,
         target: UUID,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async -> SessionAdminLinkOutcome {
         let bridge = bridge()
         guard let link = await bridge.delegationActiveLink(observerSessionID: observer, targetSessionID: target) else {
@@ -340,14 +398,17 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         sessionID: UUID,
         modelID: String,
         approvedAgent: AgentProviderKind?,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async -> SessionAdminLifecycleOutcome {
-        let windows = WindowStatesManager.shared
-        windows.beginPreparedOversightPreparation(sessionID)
-        defer { windows.endPreparedOversightPreparation(sessionID) }
+        let manager = WindowStatesManager.shared
+        manager.beginPreparedOversightPreparation(sessionID)
+        defer { manager.endPreparedOversightPreparation(sessionID) }
         let command: AgentSessionRuntimeStore.Command
         do {
-            guard let prepared = try await Self.exactPreparedCommand(sessionID: sessionID, preparation: preparation, isStillAuthorized: isStillAuthorized) else {
+            guard let prepared = try await Self.exactPreparedCommand(
+                sessionID: sessionID, preparation: preparation, isStillAuthorized: isStillAuthorized,
+                runtimeStore: runtimeStore, windows: windows()
+            ) else {
                 return .blocked("The target session is not live.")
             }
             command = prepared
@@ -365,18 +426,35 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
                     + "Nothing changed. Repeat set_model with a new idempotency_key to request a new approval."
             )
         }
-        // Same commit seam as `agent_session_link set_model`; the scope lease is the final fence.
-        let outcome = await windows.agentSessionLinkPerformSetModel(
-            to: modelCandidate,
-            modelID: modelID,
-            liveness: {
-                let live = command.isCurrent && runtime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
-                return AgentSessionLinkSendLiveness(
-                    observerEndpointIsLive: isStillAuthorized(), targetEndpointIsLive: live, targetWindowIsClosing: false
-                )
-            },
-            reauthorize: { isStillAuthorized() ? .committed : .linkRevoked }
-        )
+        // Same commit seam as `agent_session_link set_model`, routed directly through the runtime
+        // store's admitted link execution runtime; the scope lease is the final fence.
+        let endpointHostReady: Bool = if let host = command.writer.scope.executableHost, host.route.identity.kind == .independent {
+            host.routeID == endpoint.windowID && host.workspaceActivation?.isCurrent == true
+        } else {
+            #if DEBUG
+                true
+            #else
+                false
+            #endif
+        }
+        let outcome: AgentSessionLinkModelOutcome = if manager.isTerminating {
+            .blocked(.shuttingDown)
+        } else if !endpointHostReady {
+            .blocked(.endpointHost)
+        } else {
+            await runtime.agentSessionLinkPerformSetModel(
+                to: modelCandidate,
+                modelID: modelID,
+                liveness: {
+                    let live = command.isCurrent && runtime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+                    return AgentSessionLinkSendLiveness(
+                        observerEndpointIsLive: isStillAuthorized(), targetEndpointIsLive: live, targetWindowIsClosing: false
+                    )
+                },
+                availability: runtime.commands.modelAvailability,
+                reauthorize: { isStillAuthorized() ? .committed : .linkRevoked }
+            )
+        }
         switch outcome {
         case let .accepted(receipt):
             var fields = ["model_id": receipt.modelID, "model": receipt.modelRaw]
@@ -399,8 +477,10 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
 
     func setModelEffect(sessionID: UUID, modelID: String) -> SessionAdminModelEffect {
         // Cold or conflicting sessions throw or resolve to nil; describing one must not load it.
-        guard let session = (try? SessionAdminWindows.command(for: sessionID))?.writer.session,
-              session.hasLoadedPersistedState else { return .unknown }
+        guard let session = (try? SessionAdminWindows.command(
+            for: sessionID, in: runtimeStore, windows: windows()
+        ))?.writer.session,
+            session.hasLoadedPersistedState else { return .unknown }
         guard AgentSessionLinkExecutionRuntime.otherAgent(in: modelID, than: session) != nil else { return .sameAgent(session.selectedAgent) }
         return .switchesAgent(from: session.selectedAgent)
     }
@@ -408,14 +488,17 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
     func setEffort(
         sessionID: UUID,
         effort: String,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async -> SessionAdminLifecycleOutcome {
-        let windows = WindowStatesManager.shared
-        windows.beginPreparedOversightPreparation(sessionID)
-        defer { windows.endPreparedOversightPreparation(sessionID) }
+        let manager = WindowStatesManager.shared
+        manager.beginPreparedOversightPreparation(sessionID)
+        defer { manager.endPreparedOversightPreparation(sessionID) }
         let command: AgentSessionRuntimeStore.Command
         do {
-            guard let prepared = try await Self.exactPreparedCommand(sessionID: sessionID, preparation: preparation, isStillAuthorized: isStillAuthorized) else {
+            guard let prepared = try await Self.exactPreparedCommand(
+                sessionID: sessionID, preparation: preparation, isStillAuthorized: isStillAuthorized,
+                runtimeStore: runtimeStore, windows: windows()
+            ) else {
                 return .blocked("The target session is not live.")
             }
             command = prepared
@@ -437,14 +520,17 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
     }
 
     func fork(
-        sessionID: UUID, upToItemID: UUID?, isStillAuthorized: @escaping @MainActor () -> Bool
+        sessionID: UUID, upToItemID: UUID?, isStillAuthorized: @escaping AgentDispatchCondition
     ) async throws -> UUID {
         // A saved or never-visited source is prepared the same way targeted oversight prepares
         // one: point read, no tab focus, no provider run. Authority is re-checked throughout.
         let manager = WindowStatesManager.shared
         manager.beginPreparedOversightPreparation(sessionID)
         defer { manager.endPreparedOversightPreparation(sessionID) }
-        guard let command = try await Self.exactPreparedCommand(sessionID: sessionID, preparation: preparation, isStillAuthorized: isStillAuthorized) else {
+        guard let command = try await Self.exactPreparedCommand(
+            sessionID: sessionID, preparation: preparation, isStillAuthorized: isStillAuthorized,
+            runtimeStore: runtimeStore, windows: windows()
+        ) else {
             throw SessionAdminHostError.sessionUnavailable
         }
         return try await command.writer.scope.administration.fork(
@@ -455,16 +541,79 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
 
 @MainActor
 final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
+    struct PlannedWorktree: Sendable {
+        let path: URL
+        let appManagedContainer: URL
+        let createRequest: GitWorktreeCreateRequest
+    }
+
     /// Upper bound on one idle-boundary wait; the handler retries a bounded number of times.
     static let maxIdleWait: Duration = .seconds(3600)
     static let idlePollInterval: Duration = .seconds(1)
 
     private let vcsService: VCSService
     private let resolver: GitRepoTargetResolver
+    private let runtimeStore: AgentSessionRuntimeStore
+    private let preparation: SessionAdminWindowsStructureHost.Preparation?
+    private let windows: @MainActor () -> [WindowState]
 
-    init(vcsService: VCSService = .shared, resolver: GitRepoTargetResolver = GitRepoTargetResolver()) {
+    init(
+        vcsService: VCSService = .shared,
+        resolver: GitRepoTargetResolver = GitRepoTargetResolver(),
+        runtimeStore: AgentSessionRuntimeStore = .shared,
+        preparation: SessionAdminWindowsStructureHost.Preparation? = SessionAdminWindowsStructureHost.savedTargetPreparation,
+        windows: @escaping @MainActor () -> [WindowState] = { WindowStatesManager.shared.allWindows }
+    ) {
         self.vcsService = vcsService
         self.resolver = resolver
+        self.runtimeStore = runtimeStore
+        self.preparation = preparation
+        self.windows = windows
+    }
+
+    /// Runs `GitWorktreeDefaultPathPlanner.plan` (which probes the filesystem for collisions)
+    /// off the actor.
+    nonisolated static func planWorktreeOffActor(
+        mainRoot: String,
+        existingPaths: [String],
+        branch: String?,
+        baseRef: String?,
+        now: Date = Date()
+    ) async throws -> PlannedWorktree {
+        try await Task.detached(priority: .userInitiated) {
+            let plan = try GitWorktreeDefaultPathPlanner.plan(GitWorktreeDefaultPathPlanner.Request(
+                mainWorktreeRoot: URL(fileURLWithPath: mainRoot),
+                existingWorktreeRoots: existingPaths.map { URL(fileURLWithPath: $0) },
+                explicitPath: nil,
+                branch: branch,
+                baseRef: baseRef,
+                detach: false,
+                force: false,
+                allowExternalPath: false,
+                cloneTrackedCheckout: true,
+                copyWorktreeIncludeUntrackedFiles: false,
+                purpose: .standaloneCreate(now: now)
+            ))
+            return PlannedWorktree(
+                path: plan.path,
+                appManagedContainer: plan.appManagedContainer,
+                createRequest: plan.createRequest
+            )
+        }.value
+    }
+
+    /// Creates the app-managed worktree container off the actor.
+    nonisolated static func createDirectoryOffActor(at url: URL) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }.value
+    }
+
+    /// Probes path existence off the actor when `git worktree list` is unavailable.
+    nonisolated static func fileExistsOffActor(atPath path: String) async -> Bool {
+        await Task.detached(priority: .utility) {
+            FileManager.default.fileExists(atPath: path)
+        }.value
     }
 
     // MARK: - Repository context of the TARGET session
@@ -547,10 +696,14 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     /// A saved or never-visited target is prepared (no tab focus, no provider run) before an
     /// on-behalf worktree change, instead of being refused as unavailable.
     private func preparedCommand(
-        _ sessionID: UUID, isStillAuthorized: @escaping @MainActor () -> Bool
+        _ sessionID: UUID, isStillAuthorized: @escaping AgentDispatchCondition
     ) async throws -> AgentSessionRuntimeStore.Command {
         guard let command = try await SessionAdminWindowsStructureHost.exactPreparedCommand(
-            sessionID: sessionID, preparation: SessionAdminWindowsStructureHost.savedTargetPreparation, isStillAuthorized: isStillAuthorized
+            sessionID: sessionID,
+            preparation: preparation,
+            isStillAuthorized: isStillAuthorized,
+            runtimeStore: runtimeStore,
+            windows: windows()
         ) else {
             throw SessionAdminHostError.sessionUnavailable
         }
@@ -802,7 +955,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
         repoRoot: String?,
         branch: String?,
         baseRef: String?,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        isStillAuthorized: @escaping AgentDispatchCondition
     ) async throws -> SessionAdminWorktreeInfo {
         let manager = WindowStatesManager.shared
         manager.beginPreparedOversightPreparation(sessionID)
@@ -811,9 +964,9 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
         let authority = try await resolveTargetAuthority(command, isStillAuthorized: isStillAuthorized)
         let capture = authority.capture
         let target = try await resolveRepository(repoRoot, authority: authority)
-        // Placement and the target's bindings must hold until the Git commit fence. A committed worktree is
-        // returned even if authority changes afterwards, so the handler can record its ownership.
-        let authorize: @MainActor () async throws -> Void = {
+        /// Placement and the target's bindings must hold until the Git commit fence. A committed worktree is
+        /// still returned (never deleted) if the post-creation authority check fails afterwards.
+        func authorize() async throws {
             try await capture.resources.validatePlacement?()
             guard !Task.isCancelled, isStillAuthorized(), authority.isCurrent
             else { throw SessionAdminHostError.authorityEnded }
@@ -840,19 +993,14 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
             )
         }
         // On-behalf creation is app-managed only: no explicit or external destination.
-        let plan = try GitWorktreeDefaultPathPlanner.plan(GitWorktreeDefaultPathPlanner.Request(
-            mainWorktreeRoot: URL(fileURLWithPath: mainRoot),
-            existingWorktreeRoots: existing.map { URL(fileURLWithPath: $0.path) },
-            explicitPath: nil,
+        // Path planning probes the filesystem for collisions, so run it off the actor.
+        let plan = try await Self.planWorktreeOffActor(
+            mainRoot: mainRoot,
+            existingPaths: existing.map(\.path),
             branch: branch,
-            baseRef: baseRef,
-            detach: false,
-            force: false,
-            allowExternalPath: false,
-            cloneTrackedCheckout: true,
-            copyWorktreeIncludeUntrackedFiles: false,
-            purpose: .standaloneCreate(now: Date())
-        ))
+            baseRef: baseRef
+        )
+        try await authorize()
         // Authorized roots: the target workspace's roots and the repositories resolved from exactly
         // those roots (a root may sit inside its repository), plus an elected checkout the target is bound
         // to, then the app-managed container. This is the on-behalf admission only; `manage_worktree` keeps
@@ -867,13 +1015,15 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
             authorizedRoots: workspaceRoots
         )
         // Step 2: the container is derived from that admitted repository (never from arguments), so it
-        // is created only now, then the destination is admitted under it.
+        // is created off-actor only now, then the destination is admitted under it.
         try await authorize()
-        try FileManager.default.createDirectory(at: plan.appManagedContainer, withIntermediateDirectories: true)
+        try await Self.createDirectoryOffActor(at: plan.appManagedContainer)
         let snapshot = try await DomainMutationPathFence.admit(
             requestedPaths: [target.repo.rootURL.standardizedFileURL.path, plan.path.standardizedFileURL.path],
             authorizedRoots: workspaceRoots.union([plan.appManagedContainer.standardizedFileURL.path])
         )
+        // Last authority check right before the Git worktree command starts.
+        try await authorize()
         let physicalGuard = DomainMutationPhysicalCommitGuard(snapshot: snapshot)
         let controller = DomainMutationCommitController(physicalMutationGuard: { physicalGuard }, willCommit: {})
         let vcsService = vcsService
@@ -900,6 +1050,15 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
             }
             throw servedWorkspaceRoot.map { error.naming(workspaceRoot: $0, servedBy: executionRepository) } ?? error
         }
+        // Second authority check before publishing the result: if authority ended while Git ran
+        // off-actor, flag it and report the created worktree — never delete it.
+        let authorityLostAfterCreation: Bool
+        do {
+            try await authorize()
+            authorityLostAfterCreation = false
+        } catch {
+            authorityLostAfterCreation = true
+        }
         let created = result.descriptor
         return SessionAdminWorktreeInfo(
             worktreeID: created.worktreeID,
@@ -907,7 +1066,8 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
             repoRootPath: reportedRepositoryRoot(target, in: capture),
             path: created.path,
             branch: created.branch,
-            isPrunable: created.isPrunable
+            isPrunable: created.isPrunable,
+            authorityLostAfterCreation: authorityLostAfterCreation
         )
     }
 
@@ -940,7 +1100,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
         sessionID: UUID,
         worktree selector: String,
         repoRoot: String?,
-        isStillAuthorized: @escaping @MainActor () -> Bool,
+        isStillAuthorized: @escaping AgentDispatchCondition,
         admitBindings: @escaping @MainActor (Set<String>) throws -> Void,
         bindingsCommitted: @escaping @MainActor (Set<String>) -> Void
     ) async throws -> SessionAdminWorktreeInfo {
@@ -1007,7 +1167,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     func unbindWorktrees(
         sessionID: UUID,
         worktreeID: String?,
-        isStillAuthorized: @escaping @MainActor () -> Bool,
+        isStillAuthorized: @escaping AgentDispatchCondition,
         bindingsRemoved: @escaping @MainActor (Set<String>) -> Void
     ) async throws -> [String] {
         let manager = WindowStatesManager.shared
@@ -1024,7 +1184,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     func unbindWorktrees(
         command: AgentSessionRuntimeStore.Command,
         worktreeID: String?,
-        isStillAuthorized: @escaping @MainActor () -> Bool,
+        isStillAuthorized: @escaping AgentDispatchCondition,
         bindingsRemoved: @escaping @MainActor (Set<String>) -> Void
     ) async throws -> [String] {
         guard !Task.isCancelled, command.isCurrent, isStillAuthorized() else { throw SessionAdminHostError.authorityEnded }
@@ -1053,7 +1213,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     func transition(
         _ desired: [AgentSessionWorktreeBinding],
         admission: AgentSessionWorktreeRuntime.Admission,
-        isStillAuthorized: @escaping @MainActor () -> Bool,
+        isStillAuthorized: @escaping AgentDispatchCondition,
         admitBindings: @escaping @MainActor () throws -> Void = {},
         bindingsCommitted: @escaping @MainActor () -> Void = {}
     ) async throws {
@@ -1096,8 +1256,11 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     }
 
     func boundWorktrees(sessionID: UUID) -> [AgentSessionWorktreeBindingSummary] {
+        let currentWindows = windows()
         do {
-            if let command = try SessionAdminWindows.command(for: sessionID) {
+            if let command = try SessionAdminWindows.command(
+                for: sessionID, in: runtimeStore, windows: currentWindows
+            ) {
                 return command.writer.session.worktreeBindings.worktreeBindingSummaries
             }
         } catch AgentSessionRuntimeStore.CommandRejection.restorationUnavailable {
@@ -1105,12 +1268,14 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
         } catch {
             return []
         }
-        return SessionAdminWindows.owningViewModel(for: sessionID)?
+        return SessionAdminWindows.owningViewModel(for: sessionID, windows: currentWindows)?
             .ownerValidatedSessionIndex[sessionID]?.worktreeBindingSummaries ?? []
     }
 
     func isIdleForWorktreeTransition(sessionID: UUID) -> Bool {
-        guard let command = try? SessionAdminWindows.command(for: sessionID) else { return false }
+        guard let command = try? SessionAdminWindows.command(
+            for: sessionID, in: runtimeStore, windows: windows()
+        ) else { return false }
         return isIdle(command.writer.session)
     }
 
@@ -1121,7 +1286,9 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     /// Observation only: samples the exact gate the binding transition uses until it would admit,
     /// the session disappears, or the bounded wait elapses. It never touches session state.
     func waitForIdleBoundary(sessionID: UUID) async {
-        guard let command = try? SessionAdminWindows.command(for: sessionID) else { return }
+        guard let command = try? SessionAdminWindows.command(
+            for: sessionID, in: runtimeStore, windows: windows()
+        ) else { return }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: Self.maxIdleWait)
         while clock.now < deadline, !Task.isCancelled {
@@ -1133,7 +1300,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
 
     func allBoundWorktrees() -> [String: Set<UUID>] {
         var result: [String: Set<UUID>] = [:]
-        for host in AgentSessionRuntimeStore.shared.retainedExecutionHosts {
+        for host in runtimeStore.retainedExecutionHosts {
             for session in host.scope.sessions.values {
                 guard let sessionID = session.activeAgentSessionID, session.hasLoadedPersistedState else { continue }
                 for summary in session.worktreeBindings.worktreeBindingSummaries {
@@ -1141,7 +1308,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
                 }
             }
         }
-        for window in WindowStatesManager.shared.allWindows where !window.isClosing {
+        for window in windows() where !window.isClosing {
             for entry in window.agentModeViewModel.ownerValidatedSessionIndex.values {
                 for summary in entry.worktreeBindingSummaries {
                     result[summary.worktreeID, default: []].insert(entry.id)
@@ -1152,18 +1319,19 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     }
 
     func retainedWorktreeIDsAfterReplacingBinding(sessionID: UUID) -> Set<String> {
-        let selectedScope: AgentSessionRuntimeStore.Scope? = if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID), writer.isCurrent {
+        let currentWindows = windows()
+        let selectedScope: AgentSessionRuntimeStore.Scope? = if case let .unique(writer) = runtimeStore.resolveWriter(sessionID: sessionID), writer.isCurrent {
             writer.scope
         } else {
-            SessionAdminWindows.owningViewModel(for: sessionID)?.runtimeSessionStore
+            SessionAdminWindows.owningViewModel(for: sessionID, windows: currentWindows)?.runtimeSessionStore
         }
         var retained: Set<String> = []
-        for host in AgentSessionRuntimeStore.shared.retainedExecutionHosts where host.scope !== selectedScope {
+        for host in runtimeStore.retainedExecutionHosts where host.scope !== selectedScope {
             for session in host.scope.sessions.values where session.activeAgentSessionID == sessionID && session.hasLoadedPersistedState {
                 retained.formUnion(session.worktreeBindings.worktreeBindingSummaries.map(\.worktreeID))
             }
         }
-        for window in WindowStatesManager.shared.allWindows where !window.isClosing {
+        for window in currentWindows where !window.isClosing {
             let viewModel = window.agentModeViewModel
             guard viewModel.runtimeSessionStore !== selectedScope,
                   let entry = viewModel.ownerValidatedSessionIndex[sessionID]
@@ -1178,7 +1346,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     func isWorktreePrunable(path: String, repoRoot: String?) async -> Bool {
         guard let repoRoot,
               let worktrees = try? await vcsService.listGitWorktrees(at: URL(fileURLWithPath: repoRoot))
-        else { return !FileManager.default.fileExists(atPath: path) }
+        else { return await !Self.fileExistsOffActor(atPath: path) }
         let target = GitRepoRootAuthorization.canonicalPath(path)
         guard let match = worktrees.first(where: { GitRepoRootAuthorization.canonicalPath($0.path) == target }) else {
             return true
@@ -1188,7 +1356,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
 
     // MARK: - Merge
 
-    func previewMerge(sessionID: UUID, repoRoot: String?, mergeTarget: String?, isStillAuthorized: @escaping @MainActor () -> Bool) async throws -> Value {
+    func previewMerge(sessionID: UUID, repoRoot: String?, mergeTarget: String?, isStillAuthorized: @escaping AgentDispatchCondition) async throws -> Value {
         let manager = WindowStatesManager.shared
         manager.beginPreparedOversightPreparation(sessionID)
         defer { manager.endPreparedOversightPreparation(sessionID) }
@@ -1204,7 +1372,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
         return try SessionAdminReply.encoded(preview)
     }
 
-    func applyMerge(sessionID: UUID, operationID: String, isStillAuthorized: @escaping @MainActor () -> Bool) async throws -> Value {
+    func applyMerge(sessionID: UUID, operationID: String, isStillAuthorized: @escaping AgentDispatchCondition) async throws -> Value {
         let manager = WindowStatesManager.shared
         manager.beginPreparedOversightPreparation(sessionID)
         defer { manager.endPreparedOversightPreparation(sessionID) }
