@@ -465,6 +465,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             let content: (Binding<Bool>) -> Content
             private var resetTextFieldTrigger = State(initialValue: false)
 
+            init(content: @escaping (Binding<Bool>) -> Content) {
+                self.content = content
+            }
+
             var body: some View {
                 content(resetTextFieldTrigger.projectedValue)
             }
