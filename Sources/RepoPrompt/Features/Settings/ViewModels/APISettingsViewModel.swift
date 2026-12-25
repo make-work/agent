@@ -450,6 +450,13 @@ public class APISettingsViewModel: ObservableObject {
         ).masked(by: featureSettings.optionalFeatures())
     }
 
+    /// What a Context Builder run with this profile uses. Nil until the connected providers have
+    /// been checked, or when none of them can run it.
+    func contextBuilderSelection(for profile: AgentModelsSettingsProfile) -> AgentModelCatalog.NormalizedAgentSelection? {
+        guard isContextBuilderProviderValidationComplete else { return nil }
+        return ContextBuilderSelectionResolver.resolve(profile, availability: contextBuilderRestorationAvailabilityContext)
+    }
+
     func isVerifiedContextBuilderProvider(_ provider: AgentProviderKind) -> Bool {
         contextBuilderVerifiedCLIProviders.contains(provider)
     }

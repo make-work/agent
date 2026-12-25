@@ -417,6 +417,7 @@ struct AgentModelsSettingsView: View {
                 .background(Color.primary.opacity(0.03))
                 .cornerRadius(6)
             } else {
+                let selection = viewModel.selectedContextBuilderSelection
                 HStack(alignment: .center, spacing: 12) {
                     StableMenuButton(
                         items: { viewModel.contextBuilderAgentModelMenuItems(windowID: windowID) },
@@ -426,12 +427,18 @@ struct AgentModelsSettingsView: View {
                             Image(systemName: "cpu")
                                 .font(.callout)
                                 .foregroundColor(.secondary)
-                            AgentModelSelectionSummaryLabel(
-                                agentKind: viewModel.selectedContextBuilderAgent,
-                                rawModel: viewModel.selectedContextBuilderModelRaw,
-                                title: "\(viewModel.selectedContextBuilderAgent.displayName) · \(viewModel.selectedContextBuilderDisplayName)",
-                                iconFont: .caption
-                            )
+                            Group {
+                                if let selection {
+                                    AgentModelSelectionSummaryLabel(
+                                        agentKind: selection.agent,
+                                        rawModel: selection.modelRaw,
+                                        title: viewModel.selectedContextBuilderTitle,
+                                        iconFont: .caption
+                                    )
+                                } else {
+                                    Text(viewModel.selectedContextBuilderTitle)
+                                }
+                            }
                             .font(.callout)
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.caption2)
@@ -443,9 +450,9 @@ struct AgentModelsSettingsView: View {
                         .cornerRadius(6)
                     }
 
-                    if let providerID = viewModel.selectedContextBuilderAgent.acpProviderID {
+                    if let selection, let providerID = selection.agent.acpProviderID {
                         let expectedScope = viewModel.editingScope
-                        let expectedModelRaw = viewModel.selectedContextBuilderModelRaw
+                        let expectedModelRaw = selection.modelRaw
                         ACPModelParameterProbeView(
                             modelRaw: expectedModelRaw,
                             providerID: providerID,
@@ -507,8 +514,8 @@ struct AgentModelsSettingsView: View {
                 if viewModel.roleDefaultsHasOverrides {
                     HStack {
                         Spacer()
-                        Button("Reset All to Recommended") {
-                            viewModel.resetAllRoleDefaults()
+                        Button("Clear All Pins") {
+                            viewModel.clearAllRolePins()
                         }
                         .buttonStyle(.plain)
                         .foregroundColor(.accentColor)
@@ -623,15 +630,13 @@ struct AgentModelsSettingsView: View {
             }
 
             let pinState = resolution.pinState
-            if let message = pinState.message,
-               let actionTitle = pinState.actionTitle
-            {
+            if let message = pinState.message {
                 HStack(spacing: 6) {
                     Text(message)
                         .font(.caption2)
                         .foregroundColor(pinState.usesWarningStyle ? .orange : .secondary)
-                    Button(actionTitle) {
-                        viewModel.applyRoleDefault(resolution)
+                    Button("Clear Pin") {
+                        viewModel.clearRolePin(resolution.role)
                     }
                     .font(.caption2)
                     .buttonStyle(.plain)

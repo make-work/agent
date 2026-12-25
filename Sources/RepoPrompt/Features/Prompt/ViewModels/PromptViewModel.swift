@@ -402,19 +402,7 @@ class PromptViewModel: ObservableObject {
     }
 
     func resolvedPersistedContextBuilderSelection() -> AgentModelCatalog.NormalizedAgentSelection? {
-        guard let apiSettingsViewModel,
-              apiSettingsViewModel.isContextBuilderProviderValidationComplete
-        else {
-            return nil
-        }
-        let profile = currentAgentModelsProfile()
-        let agentRaw = profile.contextBuilderAgentRaw
-        let modelRaw = agentRaw.flatMap { profile.contextBuilderModelsByAgent?[$0] }
-        return ContextBuilderSelectionResolver.resolve(
-            persistedAgentRaw: agentRaw,
-            persistedModelRaw: modelRaw,
-            availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext
-        )
+        apiSettingsViewModel?.contextBuilderSelection(for: currentAgentModelsProfile())
     }
 
     func selectContextBuilderAgentModel(rawModel: String) {

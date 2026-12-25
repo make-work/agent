@@ -214,6 +214,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     }
 
     var contextBuilderSavedSelectionWarning: String? {
+        guard apiSettingsVM.isContextBuilderProviderValidationComplete else { return nil }
         let agentRaw = profileSnapshot.contextBuilderAgentRaw
         let modelRaw = agentRaw.flatMap { profileSnapshot.contextBuilderModelsByAgent?[$0] }
         guard let issue = ContextBuilderSelectionResolver.savedSelectionIssue(
@@ -225,31 +226,17 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         return "Saved choice: \(saved). \(issue) Context Builder can use a fallback without replacing the saved choice."
     }
 
-    var selectedContextBuilderSelection: AgentModelCatalog.NormalizedAgentSelection {
-        let selectedAgentRaw = profileSnapshot.contextBuilderAgentRaw
-        let selectedModelRaw = selectedAgentRaw.flatMap { profileSnapshot.contextBuilderModelsByAgent?[$0] }
-        return AgentModelCatalog.normalizeSelection(
-            agentRaw: selectedAgentRaw,
-            modelRaw: selectedModelRaw,
-            availability: availability,
-            surface: .contextBuilder
-        )
+    /// The agent and model a run uses, so Settings never names another provider.
+    var selectedContextBuilderSelection: AgentModelCatalog.NormalizedAgentSelection? {
+        apiSettingsVM.contextBuilderSelection(for: profileSnapshot)
     }
 
-    var selectedContextBuilderAgent: AgentProviderKind {
-        selectedContextBuilderSelection.agent
-    }
-
-    var selectedContextBuilderModelRaw: String {
-        selectedContextBuilderSelection.modelRaw
-    }
-
-    var selectedContextBuilderDisplayName: String {
-        AgentModelCatalog.displayName(
-            for: selectedContextBuilderModelRaw,
-            agentKind: selectedContextBuilderAgent,
-            availability: availability
-        )
+    var selectedContextBuilderTitle: String {
+        guard let selection = selectedContextBuilderSelection else {
+            return apiSettingsVM.isContextBuilderProviderValidationComplete ? "Select an agent" : "Checking connected agents…"
+        }
+        let model = AgentModelCatalog.displayName(for: selection.modelRaw, agentKind: selection.agent, availability: availability)
+        return "\(selection.agent.displayName) · \(model)"
     }
 
     var roleDefaultsResolutions: [MCPAgentRoleDefaultsService.RoleDefaultResolution] {
@@ -460,13 +447,13 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
     // MARK: - Role defaults
 
-    func applyRoleDefault(_ resolution: MCPAgentRoleDefaultsService.RoleDefaultResolution) {
+    func clearRolePin(_ role: AgentModelCatalog.TaskLabelKind) {
         updateRoleDefaultOverrides { overrides in
-            overrides.removeValue(forKey: resolution.role.rawValue)
+            overrides.removeValue(forKey: role.rawValue)
         }
     }
 
-    func resetAllRoleDefaults() {
+    func clearAllRolePins() {
         updateRoleDefaultOverrides { overrides in
             overrides.removeAll()
         }
@@ -534,8 +521,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         // displayed selection come from cached state that a pending notification has not yet
         // refreshed.
         reloadScopedState()
-        let displayed = selectedContextBuilderSelection
         guard editingScope == expectedScope,
+              let displayed = selectedContextBuilderSelection,
               let providerID = displayed.agent.acpProviderID,
               providerID == expectedProviderID,
               ACPModelParameterIdentity.canonicalBaseModelRaw(
@@ -564,7 +551,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// must agree with the model the chip is mounted for (availability fallback can make the
     /// displayed choice differ from the persisted one without writing back).
     var contextBuilderModelParameters: [ACPModelParameterSelection] {
-        let displayed = selectedContextBuilderSelection
+        guard let displayed = selectedContextBuilderSelection else { return [] }
         return profileSnapshot.contextBuilderModelParameterSelections(
             for: displayed.agent,
             modelRaw: displayed.modelRaw
@@ -579,8 +566,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             agentRaw: selection.agent.rawValue,
             modelRaw: selection.modelRaw
         )
-        // Keep explicit role picks durable even when they currently match the recommendation;
-        // `applyRoleDefault` / reset actions are the explicit path back to the automatic default.
+        // Keep explicit role picks durable even when they currently match the automatic default;
+        // clearing the pin is the explicit path back to it.
         updateRoleDefaultOverrides { overrides in
             overrides[role.rawValue] = selectionID.rawValue
         }
@@ -595,8 +582,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             AgentModelStableMenuItems.agentSubmenu(
                 agentKind: agent,
                 options: AgentModelCatalog.options(for: agent, availability: availability, surface: .contextBuilder),
-                selectedAgent: selection.agent,
-                selectedModelRaw: selection.modelRaw,
+                selectedAgent: selection?.agent,
+                selectedModelRaw: selection?.modelRaw ?? "",
                 cursorSelections: contextBuilderModelParameters,
                 onSelectCursorParameter: { [weak self] option, parameter in
                     guard let self else { return }

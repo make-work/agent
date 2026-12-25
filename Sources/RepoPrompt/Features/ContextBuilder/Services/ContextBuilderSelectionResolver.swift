@@ -1,9 +1,22 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptSettingsCore
 
 /// Chooses the agent and model for a Context Builder run: the saved choice while it is usable,
 /// otherwise a connected provider that suits discovery.
 enum ContextBuilderSelectionResolver {
+    static func resolve(
+        _ profile: AgentModelsSettingsProfile,
+        availability: AgentModelCatalog.AvailabilityContext
+    ) -> AgentModelCatalog.NormalizedAgentSelection? {
+        let agentRaw = profile.contextBuilderAgentRaw
+        return resolve(
+            persistedAgentRaw: agentRaw,
+            persistedModelRaw: agentRaw.flatMap { profile.contextBuilderModelsByAgent?[$0] },
+            availability: availability
+        )
+    }
+
     /// Restores a usable saved Context Builder agent, using its catalog default when the saved model is absent or blank.
     /// Invalid nonempty models or unavailable agents fall back without replacing the saved choice.
     static func resolve(

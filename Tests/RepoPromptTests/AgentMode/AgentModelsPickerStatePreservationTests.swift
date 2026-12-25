@@ -55,7 +55,7 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
 
         XCTAssertEqual(broadEvents, 0, "A picker action must not make windows reload everything.")
         XCTAssertGreaterThan(scopedEvents, 0)
-        XCTAssertEqual(settings.selectedContextBuilderModelRaw, option.rawValue)
+        XCTAssertEqual(settings.selectedContextBuilderSelection?.modelRaw, option.rawValue)
         try assertOverlays(window, workspaceID: workspaceID, equal: dirty)
         XCTAssertEqual(window.prompt.contextBuilderAgentModelRaw, option.rawValue)
         XCTAssertTrue(store.reloadFromDisk(), "Verify the actual saved profile, not only its in-memory projection.")

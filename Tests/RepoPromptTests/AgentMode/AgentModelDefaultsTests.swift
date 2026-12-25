@@ -285,6 +285,31 @@ final class AgentModelDefaultsTests: XCTestCase {
         }
     }
 
+    /// Project text goes to the provider that runs, so Settings must name that one.
+    func testSettingsShowTheContextBuilderProviderThatRunsForAnUnconfiguredProfile() throws {
+        let fixture = try makeFixture()
+        defer { fixture.apiSettings.prepareForWindowClose() }
+        fixture.apiSettings.isClaudeCodeConnected = true
+        fixture.apiSettings.isCodexConnected = true
+        fixture.apiSettings.isCursorConnected = false
+        fixture.apiSettings.isGrokBuildConnected = false
+        fixture.apiSettings.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode, .codexExec])
+        let settings = AgentModelsSettingsViewModel(
+            apiSettingsVM: fixture.apiSettings,
+            settingsManager: fixture.store,
+            settingsStore: fixture.store,
+            notificationCenter: NotificationCenter()
+        )
+        XCTAssertNil(settings.profileSnapshot.contextBuilderAgentRaw)
+
+        let used = try XCTUnwrap(ContextBuilderExecutionService.discoverySelection(
+            availability: fixture.apiSettings.contextBuilderRestorationAvailabilityContext,
+            workspaceID: nil,
+            settingsManager: fixture.store
+        ))
+        XCTAssertEqual(settings.selectedContextBuilderSelection, used)
+    }
+
     /// Clearing a saved Claude model uses Claude's catalog default without persisting it,
     /// both immediately and after a fresh-store reload.
     func testContextBuilderModelClearKeepsSettingsAndRuntimeProviderInAgreement() async throws {
@@ -337,7 +362,7 @@ final class AgentModelDefaultsTests: XCTestCase {
                 notificationCenter: NotificationCenter()
             )
             let runtime = try XCTUnwrap(runtimeSelection(from: store), phase)
-            XCTAssertEqual(settings.selectedContextBuilderAgent, .claudeCode, phase)
+            XCTAssertEqual(settings.selectedContextBuilderSelection?.agent, .claudeCode, phase)
             XCTAssertEqual(runtime.agent, .claudeCode, "\(phase): a clear must keep the saved provider")
             XCTAssertEqual(runtime, settings.selectedContextBuilderSelection, "\(phase): Settings and runtime must use the same normalized default")
             let profile = store.globalAgentModelsProfile()

@@ -825,23 +825,10 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         )
     }
 
-    func normalizedSelection(agentRaw: String?, modelRaw: String?) -> AgentModelCatalog.NormalizedAgentSelection {
-        AgentModelCatalog.normalizeSelection(
-            agentRaw: agentRaw,
-            modelRaw: modelRaw,
-            availability: agentAvailabilityContext,
-            codexDynamicModels: codexDynamicModels,
-            surface: .contextBuilder
-        )
-    }
-
     func resolvedPersistedContextBuilderSelection(workspaceID: UUID? = nil) -> AgentModelCatalog.NormalizedAgentSelection? {
-        guard let apiSettingsViewModel = promptManager.apiSettingsViewModel,
-              apiSettingsViewModel.isContextBuilderProviderValidationComplete
-        else {
-            return nil
-        }
-        return ContextBuilderExecutionService.discoverySelection(availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext, workspaceID: workspaceID ?? currentWorkspaceID, settingsManager: settingsManager)
+        promptManager.apiSettingsViewModel?.contextBuilderSelection(
+            for: settingsManager.effectiveAgentModelsProfile(workspaceID: workspaceID ?? currentWorkspaceID)
+        )
     }
 
     func handleAgentModelsSettingsDidChange(_ notification: Foundation.Notification) {

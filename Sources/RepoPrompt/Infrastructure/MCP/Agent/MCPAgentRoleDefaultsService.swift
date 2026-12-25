@@ -95,40 +95,26 @@ enum MCPAgentRoleDefaultsService {
         case none
         case unavailable
         case switchedOff(message: String)
-        case custom(recommendedDisplayName: String)
-        case pinnedToRecommended
+        case pinned
 
         var message: String? {
             switch self {
             case .none:
                 nil
             case .unavailable:
-                "Saved pin unavailable; using recommended default."
+                "Saved pin unavailable; using the automatic default."
             case let .switchedOff(message):
                 message
-            case let .custom(recommendedDisplayName):
-                "Recommended: \(recommendedDisplayName)"
-            case .pinnedToRecommended:
-                "Pinned to recommended"
-            }
-        }
-
-        var actionTitle: String? {
-            switch self {
-            case .none:
-                nil
-            case .unavailable, .switchedOff, .pinnedToRecommended:
-                "Clear Pin"
-            case .custom:
-                "Apply"
+            case .pinned:
+                "Pinned"
             }
         }
 
         var usesWarningStyle: Bool {
             switch self {
-            case .unavailable, .switchedOff, .custom:
+            case .unavailable, .switchedOff:
                 true
-            case .none, .pinnedToRecommended:
+            case .none, .pinned:
                 false
             }
         }
@@ -178,10 +164,7 @@ enum MCPAgentRoleDefaultsService {
             if overrideUnavailable {
                 return .unavailable
             }
-            if hasCustomOverride {
-                return .custom(recommendedDisplayName: recommendedDisplayName)
-            }
-            return .pinnedToRecommended
+            return .pinned
         }
     }
 
