@@ -564,6 +564,11 @@ package final class AgentSessionRunContinuationRuntime {
     ) {
         let drafts = owner.drafts.takeLocalDrafts(instructions.flatMap(\.restorableDrafts), for: session)
         let local = instructions.flatMap(\.localACPSegments).filter { $0.peerOrigin == nil }
+        let rows = instructions.compactMap(\.rowID) + instructions.flatMap(\.localACPSegments).compactMap(\.optimisticUserItemID)
+        if session.withdrawUnsentRows(Set(rows)) {
+            owner.presentation.bindingChanged(session)
+            owner.persistence.scheduleSave(for: session)
+        }
         guard !drafts.isEmpty || !local.isEmpty else { return }
         owner.drafts.restoreRejectedSubmission(
             session: session, draftText: drafts.joined(separator: "\n"),

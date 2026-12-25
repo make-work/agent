@@ -478,7 +478,9 @@ extension AgentModeRunService {
         } else {
             if !allUnwritten.isEmpty {
                 withdrawManagedACPSteering(allUnwritten, session: session, stopFence: stopFence)
-                restoreLocalACPSteeringDrafts(allUnwritten, tabID: session.tabID, session: session, stopFence: stopFence)
+                restoreLocalACPSteeringDrafts(
+                    allUnwritten, tabID: session.tabID, session: session, stopFence: stopFence, removeUnsentRows: true
+                )
             }
             // These entries already passed through steering. Once their successor fails,
             // no managed envelope may be returned by a later wait or sent on a new run.
@@ -488,7 +490,7 @@ extension AgentModeRunService {
                 withdrawManagedACPSteering(entry.acpManagedContext?.segments ?? [], session: session, stopFence: entry.stopFence)
             }
             let local = rollovers.filter { $0.stopFence?.binding == session.persistentSessionBindingIdentity }.flatMap(\.localACPSegments)
-            restoreLocalACPSteeringDrafts(local, tabID: session.tabID, session: session, stopFence: stopFence)
+            restoreLocalACPSteeringDrafts(local, tabID: session.tabID, session: session, stopFence: stopFence, removeUnsentRows: true)
         }
     }
 
