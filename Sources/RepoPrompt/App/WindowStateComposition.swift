@@ -169,10 +169,8 @@ enum WindowStateCompositionFactory {
             attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
         )
         var persistence = storage.persistenceComposition(
-            scope: host.scope, canonicalStorage: .init(workspaceID: workspace.id) { id in
-                guard let snapshot = await activation.authority.canonicalWorkspaceSnapshot(id), snapshot.health != .removed else { return nil }
-                return try? WorkspaceModel.sessionWorkspace(from: snapshot.document)
-            }
+            scope: host.scope,
+            canonicalStorage: .init(workspaceID: workspace.id, snapshot: activation.authority.canonicalWorkspaceSnapshot)
         )
         persistence.canonicalDisplayName = { workspace, tabID in
             guard let workspace = workspace as? WorkspaceModel else { return nil }
