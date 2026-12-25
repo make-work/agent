@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -20,8 +21,10 @@ import RepoPromptSettingsCore
             _ draft: AgentQueuedDraft, tab: UUID, in workspace: AgentSessionWorkspaceDescriptor, root: URL
         ) async {
             let store = await openUnsentText(workspace, root: root)
-            let owner = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
-            store.record(draft, for: tab, in: workspace.id, by: owner.drafts)
+            await AgentSessionActor.run {
+                let owner = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
+                store.record(draft, for: tab, in: workspace.id, by: owner.drafts)
+            }
             await store.synchronize(workspace.id)
         }
 

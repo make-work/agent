@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -443,7 +444,8 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
             try await withRestoredAgent(outbound: true) { client, bindings, session, _ in
                 let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
                 let route = sample.route
-                XCTAssertEqual(route.observerEndpoint.sessionID, session.activeAgentSessionID)
+                let activeSessionID = await AgentSessionActor.run { session.activeAgentSessionID }
+                XCTAssertEqual(route.observerEndpoint.sessionID, activeSessionID)
                 let finished = DispatchSemaphore(value: 0)
                 // Start the only list inside this synchronous MainActor slice. Capture the
                 // server's evidence before allowing UI publication or any subsequent work.
@@ -496,7 +498,7 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
                 let entered = await gate.waitUntilEntered(timeout: .seconds(3))
                 await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
                 XCTAssertTrue(entered)
-                let bridge = AgentSessionLinkRuntimeBridge.shared
+                let bridge = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared }
                 await bridge.revokeLink(linkID: grant.linkID, generation: grant.generation)
                 await bridge.test_settleProjections()
                 await manager.notifyToolListChangedForAgentSession(sessionID, forceRelist: true)
@@ -534,9 +536,10 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
         func testEndingOriginalAttemptWithdrawsStartupInputsBeforeRelist() async throws {
             try await withRestoredAgent(outbound: false) { client, bindings, session, _ in
                 let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
-                XCTAssertTrue(session.endCurrentRunAttempt(source: "catalog withdrawal"))
+                let ended = await AgentSessionActor.run { session.endCurrentRunAttempt(source: "catalog withdrawal") }
+                XCTAssertTrue(ended)
                 XCTAssertNil(bindings.startupCatalogs.withLock { $0[sample.socket.connectionID] })
-                session.runState = .idle
+                await AgentSessionActor.run { session.runState = .idle }
                 let response = try await client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                 let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
                 let tools = try XCTUnwrap((object["result"] as? [String: Any])?["tools"] as? [[String: Any]])
@@ -559,14 +562,18 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
                 let window = context.window
                 let runID = UUID()
                 let clientName = "antigravity-client"
-                let bridge = AgentSessionLinkRuntimeBridge.shared
+                let bridge = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared }
                 var grant: DomainAgentSessionLinkReference?
                 var receipt: MCPRunRoutingCleanupReceipt?
                 var runningSession: AgentTabSession?
                 @MainActor
                 func cleanup() async {
-                    if let runningSession, runningSession.endCurrentRunAttempt(source: "startup catalog cleanup") {
-                        runningSession.runState = .idle
+                    if let runningSession {
+                        await AgentSessionActor.run {
+                            if runningSession.endCurrentRunAttempt(source: "startup catalog cleanup") {
+                                runningSession.runState = .idle
+                            }
+                        }
                     }
                     if let receipt { await manager.cleanupRunRoutingState(ownedBy: receipt) }
                     if let grant { await bridge.revokeLink(linkID: grant.linkID, generation: grant.generation) }
@@ -590,28 +597,32 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
                     await window.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: "MCPStartupCatalogTests")
                     window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
                     let vm = window.agentModeViewModel
+                    await vm.test_ensureRuntimeBootstrapped()
                     let session = await vm.ensureSessionReady(tabID: context.tabID, expectedWorkspaceID: workspace.id)
                     let host = vm.runtimeHost
                     WindowStatesManager.shared.attachAgentSessionLinkBridge()
                     if outbound {
                         _ = await vm.ensureSessionReady(tabID: target.id, expectedWorkspaceID: workspace.id)
-                        let observer = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: context.tabID)
-                        let monitored = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: target.id)
+                        let observer = try await AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: context.tabID)
+                        let monitored = try await AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: target.id)
                         let outcome = await bridge.addMonitorLink(observerEndpoint: observer, targetEndpoint: monitored)
                         guard case .added = outcome else { throw MCPError.internalError("Startup grant failed: \(outcome)") }
                         grant = await AgentSessionLinkRuntimeBridge.sharedLinkAuthority.activeLinkReference(observer: observer, target: monitored)
                         _ = try XCTUnwrap(grant)
                         await bridge.test_settleProjections()
                     }
-                    session.installRunID(runID)
-                    _ = session.beginRunAttempt(source: "first catalog")
-                    session.runState = .running
+                    let (routeID, route, originatingContextSource) = await AgentSessionActor.run {
+                        session.installRunID(runID)
+                        _ = session.beginRunAttempt(source: "first catalog")
+                        session.runState = .running
+                        return (host.routeID, host.route, host.originatingContextSource)
+                    }
                     runningSession = session
                     receipt = await manager.installClientConnectionPolicy(
-                        for: clientName, windowID: host.routeID, restrictedTools: [MCPWindowToolName.search],
+                        for: clientName, windowID: routeID, restrictedTools: [MCPWindowToolName.search],
                         tabID: context.tabID, runID: runID, purpose: .agentModeRun,
                         allowsAgentExternalControlTools: true, requiresExpectedAgentPID: true,
-                        routingOwner: host.route, originatingContextSource: host.originatingContextSource
+                        routingOwner: route, originatingContextSource: originatingContextSource
                     )
                     let ticket = try XCTUnwrap(receipt?.runBindingTicket)
                     await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: runID, registration: receipt)
@@ -620,7 +631,7 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
                         label: "startup", networkManager: manager, clientName: clientName,
                         useProductionAgentAdmission: true, runBindingTicket: ticket,
                         beforeInitialToolList: { client in
-                            try await probe(client, host.route.runRouteBindings, session, initialGrant)
+                            try await probe(client, route.runRouteBindings, session, initialGrant)
                             throw ProbeExit.completed
                         }
                     )

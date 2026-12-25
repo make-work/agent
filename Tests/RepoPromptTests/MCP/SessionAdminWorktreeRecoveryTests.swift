@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -10,6 +11,15 @@ import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import XCTest
+
+@AgentSessionActor
+private final class WorktreeRecoverySessionActorBox<Value> {
+    var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+}
 
 @MainActor
 final class SessionAdminWorktreeRecoveryTests: XCTestCase {
@@ -75,9 +85,11 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 // Keep the same canonical writer across the commands and their durable reads.
                 manager.beginPreparedOversightPreparation(fixture.sessionID)
                 @MainActor func cleanupPreparedOwner() async {
-                    let files: WorkspaceFileContextStore? = if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: fixture.sessionID) {
-                        writer.scope.executableHost?.workspaceActivation?.catalogFileLease?.resources.files
-                    } else { nil }
+                    let files: WorkspaceFileContextStore? = await AgentSessionActor.run {
+                        if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: fixture.sessionID) {
+                            writer.scope.executableHost?.workspaceActivation?.catalogFileLease?.resources.files
+                        } else { nil }
+                    }
                     manager.endPreparedOversightPreparation(fixture.sessionID)
                     if let files {
                         let released = await manager.releasePreparedOversightOwnerForVisit(sessionID: fixture.sessionID)
@@ -95,26 +107,32 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                     XCTAssertNotNil(record)
                     // No acknowledgement stub or post-command flush on the independent host.
                     viewModel.test_removeSession(tabID: fixture.session.tabID)
-                    XCTAssertNil(try SessionAdminWindows.command(for: fixture.sessionID))
-                    let host = SessionAdminWindowsWorktreeHost()
-                    var authorized = true
+                    try await AsyncTestWait.waitUntil("removed session cleared from runtime scope") {
+                        await AgentSessionActor.run { viewModel.test_session(for: fixture.session.tabID) == nil }
+                    }
+                    let (host, authorized) = try await AgentSessionActor.run {
+                        XCTAssertNil(try SessionAdminWindows.command(for: fixture.sessionID))
+                        return (SessionAdminWindowsWorktreeHost(), WorktreeRecoverySessionActorBox(true))
+                    }
                     var createFinished = false
                     let creating = Task { @MainActor in
                         defer { createFinished = true }
                         return try await host.createWorktree(
                             forSession: fixture.sessionID, repoRoot: nil, branch: "e2e/cold-target", baseRef: nil,
-                            isStillAuthorized: { authorized }
+                            isStillAuthorized: { authorized.value }
                         )
                     }
                     if holdingRootReconciliation {
                         await fulfillment(of: [rootEntered], timeout: 10)
                         XCTAssertFalse(createFinished, "Repository discovery must wait for root reconciliation")
-                        XCTAssertNil(try SessionAdminWindows.command(for: fixture.sessionID), "Root preparation is not a writer claim")
+                        try await AgentSessionActor.run {
+                            XCTAssertNil(try SessionAdminWindows.command(for: fixture.sessionID), "Root preparation is not a writer claim")
+                        }
                         if rootFailure == .accessDenied {
                             try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: fixture.repository.path)
                         }
                         if revokeAuthorization {
-                            authorized = false
+                            await AgentSessionActor.run { authorized.value = false }
                         }
                         rootGate.release()
                     }
@@ -139,8 +157,10 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                         }
                         XCTAssertEqual(refusal, expected)
                         if withoutRepositoryRoots {
-                            let owner = try XCTUnwrap(try SessionAdminWindows.command(for: fixture.sessionID)?.writer.scope.executableHost)
-                            XCTAssertEqual(owner.workspaceActivation?.catalogFileLease?.snapshot.document.metadata.repoPaths, [])
+                            try await AgentSessionActor.run {
+                                let owner = try XCTUnwrap(try SessionAdminWindows.command(for: fixture.sessionID)?.writer.scope.executableHost)
+                                XCTAssertEqual(owner.workspaceActivation?.catalogFileLease?.snapshot.document.metadata.repoPaths, [])
+                            }
                         }
                         await cleanupPreparedOwner()
                         XCTAssertNil(manager.preparedOversightPreparationInFlight[fixture.sessionID])
@@ -153,18 +173,22 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                     try fixture.git.write("cold merge\n", to: "cold-merge.txt", at: sourcePath)
                     try fixture.git.stage("cold-merge.txt", at: sourcePath)
                     try fixture.git.commit("Cold target change", at: sourcePath)
-                    var published: Set<String>?
+                    let published = await AgentSessionActor.run { WorktreeRecoverySessionActorBox<Set<String>?>(nil) }
                     _ = try await host.bindWorktree(
                         sessionID: fixture.sessionID, worktree: created.path, repoRoot: nil,
-                        isStillAuthorized: { true }, admitBindings: { _ in }, bindingsCommitted: { published = $0 }
+                        isStillAuthorized: { true }, admitBindings: { _ in }, bindingsCommitted: { published.value = $0 }
                     )
-                    XCTAssertEqual(published, [created.worktreeID])
+                    let publishedBindings = await AgentSessionActor.run { published.value }
+                    XCTAssertEqual(publishedBindings, [created.worktreeID])
                     let bound = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: canonicalWorkspace)
                     XCTAssertEqual(bound?.worktreeBindings.map(\.worktreeID), [created.worktreeID])
                     XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
                     _ = try await host.previewMerge(sessionID: fixture.sessionID, repoRoot: nil, mergeTarget: "@main", isStillAuthorized: { true })
-                    let mergeCommand = try XCTUnwrap(SessionAdminWindows.command(for: fixture.sessionID))
-                    let mergeOperation = try mergeCommand.writer.scope.worktrees.statusMerge(command: mergeCommand, operationID: nil)
+                    let (mergeCommandBox, mergeOperationID) = try await AgentSessionActor.run {
+                        let mergeCommand = try XCTUnwrap(SessionAdminWindows.command(for: fixture.sessionID))
+                        let mergeOperation = try mergeCommand.writer.scope.worktrees.statusMerge(command: mergeCommand, operationID: nil)
+                        return (WorktreeRecoverySessionActorBox(mergeCommand), mergeOperation.id)
+                    }
                     let probe = MergeCommitProbe()
                     let controller = DomainMutationCommitController(
                         physicalMutationGuard: { await probe.physicalCheck()
@@ -176,20 +200,26 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                     let applying = Task { @MainActor in
                         defer { applyFinished = true }
                         return try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
-                            try await host.applyMerge(sessionID: fixture.sessionID, operationID: mergeOperation.id, isStillAuthorized: { true })
+                            try await host.applyMerge(sessionID: fixture.sessionID, operationID: mergeOperationID, isStillAuthorized: { true })
                         }
                     }
                     do {
                         // Admission probes real Git checkouts before it can publish the review.
                         try await AsyncTestWait.waitUntil("cold target merge review or early refusal", timeout: 20) {
-                            mergeCommand.writer.session.pendingWorktreeMergeReview != nil || applyFinished
+                            let hasReview = await AgentSessionActor.run {
+                                mergeCommandBox.value.writer.session.pendingWorktreeMergeReview != nil
+                            }
+                            return hasReview || applyFinished
                         }
                         if applyFinished {
                             _ = try await applying.value
                         }
-                        let review = try XCTUnwrap(mergeCommand.writer.session.pendingWorktreeMergeReview)
-                        let interactions = try XCTUnwrap(mergeCommand.writer.scope.installedInteractions)
-                        let accepted = interactions.submitWorktreeMergeReviewDecision(command: mergeCommand, reviewID: review.id, decision: .accept)
+                        let accepted = try await AgentSessionActor.run {
+                            let mergeCommand = mergeCommandBox.value
+                            let review = try XCTUnwrap(mergeCommand.writer.session.pendingWorktreeMergeReview)
+                            let interactions = try XCTUnwrap(mergeCommand.writer.scope.installedInteractions)
+                            return interactions.submitWorktreeMergeReviewDecision(command: mergeCommand, reviewID: review.id, decision: .accept)
+                        }
                         if !accepted {
                             applying.cancel()
                         }
@@ -203,7 +233,9 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                     }
                     let merged = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: canonicalWorkspace)
                     XCTAssertEqual(merged?.worktreeMergeOperations.first?.status, .completed)
-                    XCTAssertEqual(mergeCommand.writer.session.runState, .idle, "Standalone review must return to its original idle state")
+                    await AgentSessionActor.run {
+                        XCTAssertEqual(mergeCommandBox.value.writer.session.runState, .idle, "Standalone review must return to its original idle state")
+                    }
                     let commits = await probe.commits
                     let physicalChecks = await probe.physicalChecks
                     XCTAssertGreaterThan(commits, 0, "Admin root composition must forward the outer journal")
@@ -231,23 +263,32 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
 
     func testIdleWaitStopsOnWriterReacquisitionInsteadOfFollowingSuccessor() async throws {
         try await withFixture { fixture in
-            fixture.session.mcpFollowUpRunPending = true
-            let command = try XCTUnwrap(SessionAdminWindows.command(for: fixture.sessionID))
+            let (commandBox, worktreeHost) = try await AgentSessionActor.run {
+                fixture.session.mcpFollowUpRunPending = true
+                let command = try XCTUnwrap(SessionAdminWindows.command(for: fixture.sessionID))
+                return (WorktreeRecoverySessionActorBox(command), SessionAdminWindowsWorktreeHost())
+            }
             var entered = false
             let finished = expectation(description: "original writer wait ended")
             let waiter = Task { @MainActor in
                 entered = true
-                await SessionAdminWindowsWorktreeHost().waitForIdleBoundary(sessionID: fixture.sessionID)
+                await worktreeHost.waitForIdleBoundary(sessionID: fixture.sessionID)
                 finished.fulfill()
             }
             defer { waiter.cancel() }
             try await AsyncTestWait.waitUntil("idle waiter entered") { entered }
-            fixture.window.agentModeViewModel.test_removeSession(tabID: fixture.session.tabID)
-            fixture.window.agentModeViewModel.test_installLiveSession(fixture.session)
-            XCTAssertFalse(command.isCurrent)
-            XCTAssertTrue(fixture.session.mcpFollowUpRunPending, "Successor remains busy")
+            let viewModel = fixture.window.agentModeViewModel
+            viewModel.test_removeSession(tabID: fixture.session.tabID)
+            try await AsyncTestWait.waitUntil("removed session cleared from runtime scope") {
+                await AgentSessionActor.run { viewModel.test_session(for: fixture.session.tabID) == nil }
+            }
+            await viewModel.test_installLiveSession(fixture.session)
+            await AgentSessionActor.run {
+                XCTAssertFalse(commandBox.value.isCurrent)
+                XCTAssertTrue(fixture.session.mcpFollowUpRunPending, "Successor remains busy")
+            }
             await fulfillment(of: [finished], timeout: 3)
-            fixture.session.mcpFollowUpRunPending = false
+            await AgentSessionActor.run { fixture.session.mcpFollowUpRunPending = false }
         }
     }
 
@@ -255,22 +296,29 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
         try await withFixture(canonicalHost: true) { fixture in
             let viewModel = fixture.window.agentModeViewModel
             var writes = 0
-            viewModel.test_setAgentSessionSaver { _, _, _ in
+            let saver: AgentModeViewModel.AgentSessionSaver = { _, _, _ in
                 writes += 1
                 throw CancellationError()
             }
-            let original = try XCTUnwrap(fixture.session.persistentSessionBindingIdentity)
-            fixture.session.installPersistentSessionBinding(.init(
-                tabID: original.tabID, sessionID: original.sessionID, generation: original.generation
-            ))
-            fixture.session.recordRestorationAuthoritative(.persistedPayloadApplied)
-            fixture.session.isDirty = true
-            let result = await viewModel.persistenceRuntime.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID)
+            viewModel.test_setAgentSessionSaver(saver)
+            await viewModel.runtimeHost.w25_setPersistenceSaver { try await saver($0, $1, $2) }
+            let persistence = try await AgentSessionActor.run {
+                let original = try XCTUnwrap(fixture.session.persistentSessionBindingIdentity)
+                fixture.session.installPersistentSessionBinding(.init(
+                    tabID: original.tabID, sessionID: original.sessionID, generation: original.generation
+                ))
+                fixture.session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                fixture.session.isDirty = true
+                return viewModel.test_persistence
+            }
+            let result = await persistence.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID)
             guard case let .failure(failure) = result else { return XCTFail("An unscoped binding cannot write") }
             XCTAssertEqual(failure.message, "The session does not have a unique runtime writer for this workspace.")
             XCTAssertEqual(writes, 0)
-            XCTAssertTrue(fixture.session.isDirty)
-            XCTAssertTrue(fixture.session.saveDebounceTask?.isCancelled ?? true, "Unscoped identities must not spin a save retry loop")
+            await AgentSessionActor.run {
+                XCTAssertTrue(fixture.session.isDirty)
+                XCTAssertTrue(fixture.session.saveDebounceTask?.isCancelled ?? true, "Unscoped identities must not spin a save retry loop")
+            }
         }
     }
 
@@ -278,27 +326,34 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
         try await withFixture(canonicalHost: true) { fixture in
             let viewModel = fixture.window.agentModeViewModel
             var writes = 0
-            viewModel.test_setAgentSessionSaver { payload, workspace, count in
+            let saver: AgentModeViewModel.AgentSessionSaver = { payload, workspace, count in
                 writes += 1
                 return try await AgentSessionDataService.shared.saveAgentSession(
                     payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
                 )
             }
-            var competitorScope: AgentSessionRuntimeStore.Scope? = AgentSessionRuntimeStore.shared.makeScope()
-            let competitor = AgentTabSession(tabID: fixture.session.tabID)
-            competitor.installPersistentSessionBinding(.init(
-                tabID: competitor.tabID, sessionID: fixture.sessionID, workspaceID: fixture.workspaceID
-            ))
-            competitorScope?.replaceSessions([competitor.tabID: competitor])
-            fixture.session.isDirty = true
-            let refused = await viewModel.persistenceRuntime.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID)
+            viewModel.test_setAgentSessionSaver(saver)
+            await viewModel.runtimeHost.w25_setPersistenceSaver { try await saver($0, $1, $2) }
+            let (competitorScopeBox, persistence) = await AgentSessionActor.run {
+                let competitorScope = AgentSessionRuntimeStore.shared.makeScope()
+                let competitor = AgentTabSession(tabID: fixture.session.tabID)
+                competitor.installPersistentSessionBinding(.init(
+                    tabID: competitor.tabID, sessionID: fixture.sessionID, workspaceID: fixture.workspaceID
+                ))
+                competitorScope.replaceSessions([competitor.tabID: competitor])
+                fixture.session.isDirty = true
+                return (WorktreeRecoverySessionActorBox<AgentSessionRuntimeStore.Scope?>(competitorScope), viewModel.test_persistence)
+            }
+            let refused = await persistence.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID)
             if case .success = refused { XCTFail("Conflicting identities must never authorize a durable write") }
             XCTAssertEqual(writes, 0)
-            XCTAssertTrue(fixture.session.isDirty)
-            competitorScope = nil
-            try await viewModel.persistenceRuntime.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID).get()
+            await AgentSessionActor.run {
+                XCTAssertTrue(fixture.session.isDirty)
+                competitorScopeBox.value = nil
+            }
+            try await persistence.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID).get()
             XCTAssertEqual(writes, 1)
-            XCTAssertFalse(fixture.session.isDirty)
+            await AgentSessionActor.run { XCTAssertFalse(fixture.session.isDirty) }
             let saved = try await fixture.savedSession()
             XCTAssertEqual(saved?.id, fixture.sessionID)
             XCTAssertEqual(saved?.workspaceID, fixture.workspaceID)
@@ -330,7 +385,9 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                         isPlaceholderDefault: false, isProviderDefault: false
                     )
                 ], for: .claudeCode, generation: AgentModelCatalogRuntime.shared.productionGeneration(for: .claudeCode))
-                let binding = fixture.session.persistentSessionBindingIdentity
+                let bindingBox = await AgentSessionActor.run {
+                    WorktreeRecoverySessionActorBox(fixture.session.persistentSessionBindingIdentity)
+                }
                 let peerWorkspace = fixture.replica.workspaceManager.activeWorkspace
                 let peerIndex = fixture.replica.agentModeViewModel.ownerValidatedSessionIndex
                 let modelRequest: [String: Value] = [
@@ -339,7 +396,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 ]
                 let model = try await fixture.call(modelRequest)
                 XCTAssertEqual(model["result"], .string("applied"), String(describing: model))
-                XCTAssertEqual(fixture.session.selectedModelRaw, "sonnet:medium")
+                await AgentSessionActor.run { XCTAssertEqual(fixture.session.selectedModelRaw, "sonnet:medium") }
                 let repeatedModel = try await fixture.call(modelRequest)
                 XCTAssertEqual(repeatedModel["result"], .string("applied"), String(describing: repeatedModel))
                 XCTAssertEqual(repeatedModel["changed_count"], .int(0))
@@ -350,12 +407,14 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 ]
                 let effort = try await fixture.call(effortRequest)
                 XCTAssertEqual(effort["result"], .string("applied"), String(describing: effort))
-                XCTAssertEqual(fixture.session.selectedClaudeEffortRaw, "high")
+                await AgentSessionActor.run { XCTAssertEqual(fixture.session.selectedClaudeEffortRaw, "high") }
                 let repeatedEffort = try await fixture.call(effortRequest)
                 XCTAssertEqual(repeatedEffort["result"], .string("applied"), String(describing: repeatedEffort))
                 XCTAssertEqual(repeatedEffort["changed_count"], .int(0))
                 XCTAssertEqual(repeatedEffort["state_satisfied"], .bool(true))
-                try await fixture.window.agentModeViewModel.persistenceRuntime.flushSaveRequired(
+                let viewModel = fixture.window.agentModeViewModel
+                let persistence = await AgentSessionActor.run { viewModel.test_persistence }
+                try await persistence.flushSaveRequired(
                     for: fixture.session.tabID, workspaceID: fixture.workspaceID
                 ).get()
                 let saved = try await fixture.savedSession()
@@ -363,9 +422,11 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 XCTAssertEqual(persisted.agentKind, AgentProviderKind.claudeCode.rawValue)
                 XCTAssertEqual(persisted.agentModel, "sonnet:medium")
                 XCTAssertEqual(persisted.agentReasoningEffort, "high")
-                XCTAssertEqual(fixture.session.persistentSessionBindingIdentity, binding)
-                XCTAssertNil(fixture.session.runID)
-                XCTAssertTrue(fixture.session.items.isEmpty)
+                await AgentSessionActor.run {
+                    XCTAssertEqual(fixture.session.persistentSessionBindingIdentity, bindingBox.value)
+                    XCTAssertNil(fixture.session.runID)
+                    XCTAssertTrue(fixture.session.items.isEmpty)
+                }
                 XCTAssertNil(fixture.replica.agentModeViewModel.sessions[fixture.session.tabID])
                 XCTAssertEqual(fixture.replica.workspaceManager.activeWorkspace, peerWorkspace)
                 XCTAssertEqual(fixture.replica.agentModeViewModel.ownerValidatedSessionIndex, peerIndex)
@@ -385,7 +446,8 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             ])
             XCTAssertEqual(refused["code"], .string("branch_exists"))
             XCTAssertEqual(try fixture.git.runGit(["worktree", "list", "--porcelain"], at: fixture.repository), before)
-            XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
+            let initialBindings = await fixture.targetBindings()
+            XCTAssertTrue(initialBindings.isEmpty)
             let next = try XCTUnwrap(refused["next_call"]?.objectValue)
             XCTAssertEqual(next["tool"], .string("session_admin"))
             let arguments = try XCTUnwrap(next["arguments"]?.objectValue)
@@ -398,7 +460,8 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             // arguments. The production host resolves Git identity and durably binds the session.
             let bound = try await fixture.call(arguments)
             XCTAssertEqual(bound["result"], .string("applied"))
-            let binding = try XCTUnwrap(fixture.session.worktreeBindings.first)
+            let boundBindings = await fixture.targetBindings()
+            let binding = try XCTUnwrap(boundBindings.first)
             XCTAssertEqual(GitRepoRootAuthorization.canonicalPath(binding.worktreeRootPath), GitRepoRootAuthorization.canonicalPath(checkout.path))
             let savedBound = try await fixture.savedSession()
             let persistedBound = try XCTUnwrap(savedBound)
@@ -408,11 +471,13 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 "op": .string("worktree_release"), "worktree_id": .string(binding.worktreeID)
             ])
             XCTAssertEqual(released["result"], .string("applied"))
-            XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
+            let releasedBindings = await fixture.targetBindings()
+            XCTAssertTrue(releasedBindings.isEmpty)
             let savedReleased = try await fixture.savedSession()
             let persistedReleased = try XCTUnwrap(savedReleased)
             XCTAssertTrue(persistedReleased.worktreeBindings.isEmpty)
-            XCTAssertNotNil(fixture.ownership.record(worktreeID: binding.worktreeID)?.releasedAt)
+            let releasedAt = await fixture.ownershipRecordReleasedAt(binding.worktreeID)
+            XCTAssertNotNil(releasedAt)
             XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.appendingPathComponent("README.md").path))
             XCTAssertEqual(
                 try fixture.git.runGit(["worktree", "list", "--porcelain"], at: fixture.repository),
@@ -436,56 +501,68 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             XCTAssertNil(refused["next_call"], "A branch with no checkout supplies no path that can be bound")
             XCTAssertTrue(refused["detail"]?.stringValue?.contains("new branch name") == true)
             XCTAssertEqual(try fixture.git.runGit(["worktree", "list", "--porcelain"], at: fixture.repository), before)
-            XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
-            XCTAssertTrue(fixture.ownership.records.isEmpty)
+            let bindings = await fixture.targetBindings()
+            XCTAssertTrue(bindings.isEmpty)
+            let ownedKeys = await fixture.ownershipKeys()
+            XCTAssertTrue(ownedKeys.isEmpty)
         }
     }
 
     func testCompetingBoundWritersCannotMutateConfigurationOrCreateWorktree() async throws {
         for peerReady in [true, false] {
             try await withFixture(canonicalHost: true) { fixture in
-                let originalOwner = try XCTUnwrap(SessionAdminWindows.runtimeOwner(for: fixture.sessionID))
-                XCTAssertTrue(SessionAdminWindows.isCurrent(originalOwner))
-                let peer = fixture.replica.agentModeViewModel.session(for: fixture.session.tabID)
-                peer.selectedAgent = .claudeCode
-                peer.selectedModelRaw = "haiku"
-                peer.selectedClaudeEffortRaw = "low"
-                peer.parentSessionID = fixture.session.parentSessionID
-                peer.createdByOverseerSessionID = fixture.session.createdByOverseerSessionID
-                peer.hasLoadedPersistedState = peerReady
-                XCTAssertEqual(fixture.replica.agentModeViewModel.runtimeSessionStore.bindingRejection(fixture.sessionID, on: peer), .conflictingWriter)
-                XCTAssertNil(fixture.replica.agentModeViewModel.test_installPersistentSessionBinding(
+                let originalOwnerBox = try await AgentSessionActor.run {
+                    let originalOwner = try XCTUnwrap(SessionAdminWindows.runtimeOwner(for: fixture.sessionID))
+                    XCTAssertTrue(SessionAdminWindows.isCurrent(originalOwner))
+                    return WorktreeRecoverySessionActorBox(originalOwner)
+                }
+                let replicaViewModel = fixture.replica.agentModeViewModel
+                let peer = await replicaViewModel.session(for: fixture.session.tabID)
+                await AgentSessionActor.run {
+                    peer.selectedAgent = .claudeCode
+                    peer.selectedModelRaw = "haiku"
+                    peer.selectedClaudeEffortRaw = "low"
+                    peer.parentSessionID = fixture.session.parentSessionID
+                    peer.createdByOverseerSessionID = fixture.session.createdByOverseerSessionID
+                    peer.hasLoadedPersistedState = peerReady
+                    XCTAssertEqual(replicaViewModel.test_runtimeScope.bindingRejection(fixture.sessionID, on: peer), .conflictingWriter)
+                }
+                let rejectedPeerBinding = await fixture.replica.agentModeViewModel.test_installPersistentSessionBinding(
                     sessionID: fixture.sessionID, on: peer
-                ))
-                XCTAssertNil(peer.persistentSessionBindingIdentity)
-                // Inject the competing claim at the same carrier after ordinary admission rejects it.
-                _ = peer.beginPersistentBindingTransition()
-                peer.installPersistentSessionBinding(.init(tabID: peer.tabID, sessionID: fixture.sessionID, workspaceID: fixture.workspaceID))
-                if peerReady { peer.recordRestorationAuthoritative(.persistedPayloadApplied) }
-                XCTAssertEqual(peer.permitsBoundOperationAndSave, peerReady)
+                )
+                XCTAssertNil(rejectedPeerBinding)
+                await AgentSessionActor.run {
+                    XCTAssertNil(peer.persistentSessionBindingIdentity)
+                    // Inject the competing claim at the same carrier after ordinary admission rejects it.
+                    _ = peer.beginPersistentBindingTransition()
+                    peer.installPersistentSessionBinding(.init(tabID: peer.tabID, sessionID: fixture.sessionID, workspaceID: fixture.workspaceID))
+                    if peerReady { peer.recordRestorationAuthoritative(.persistedPayloadApplied) }
+                    XCTAssertEqual(peer.permitsBoundOperationAndSave, peerReady)
+                }
                 XCTAssertTrue(try fixture.replica.agentModeViewModel.authoritativeLiveSession(for: fixture.sessionID) === peer)
-                let source = OpenWindowsDelegationProvenanceSource()
-                XCTAssertEqual(source.resolutionState(for: fixture.sessionID), .replicated)
-                XCTAssertEqual(source.provenance(for: fixture.sessionID)?.hasUniqueRuntimeOwner, false)
-                XCTAssertNil(SessionAdminWindows.runtimeOwner(for: fixture.sessionID))
-                let partialCapture = AgentSessionCarrierResolver.capture(
-                    windows: [fixture.window], sessionIDs: [fixture.sessionID], includeRuntimeOwners: true
-                )
-                XCTAssertEqual(
-                    partialCapture.runtimeWriterRejections[fixture.sessionID],
-                    .conflicting,
-                    "A narrower presentation census cannot hide a process-wide writer claim"
-                )
-                XCTAssertNotNil(partialCapture.bindingConflictDetail(for: fixture.sessionID))
-                XCTAssertNil(partialCapture.uniqueRuntimeOwners[fixture.sessionID])
-                XCTAssertNil(
-                    SessionAdminWindows.owningViewModel(for: fixture.sessionID),
-                    "Readable metadata must not provide a cold-mutation fallback around a writer conflict"
-                )
-                XCTAssertFalse(SessionAdminWindows.isCurrent(originalOwner), "A second bound object invalidates prior owner proof before it finishes loading")
+                let (ownerSaveGeneration, peerSaveGeneration) = await AgentSessionActor.run {
+                    let source = OpenWindowsDelegationProvenanceSource()
+                    XCTAssertEqual(source.resolutionState(for: fixture.sessionID), .replicated)
+                    XCTAssertEqual(source.provenance(for: fixture.sessionID)?.hasUniqueRuntimeOwner, false)
+                    XCTAssertNil(SessionAdminWindows.runtimeOwner(for: fixture.sessionID))
+                    let partialCapture = AgentSessionCarrierResolver.capture(
+                        windows: [fixture.window], sessionIDs: [fixture.sessionID], includeRuntimeOwners: true
+                    )
+                    XCTAssertEqual(
+                        partialCapture.runtimeWriterRejections[fixture.sessionID],
+                        .conflicting,
+                        "A narrower presentation census cannot hide a process-wide writer claim"
+                    )
+                    XCTAssertNotNil(partialCapture.bindingConflictDetail(for: fixture.sessionID))
+                    XCTAssertNil(partialCapture.uniqueRuntimeOwners[fixture.sessionID])
+                    XCTAssertNil(
+                        SessionAdminWindows.owningViewModel(for: fixture.sessionID),
+                        "Readable metadata must not provide a cold-mutation fallback around a writer conflict"
+                    )
+                    XCTAssertFalse(SessionAdminWindows.isCurrent(originalOwnerBox.value), "A second bound object invalidates prior owner proof before it finishes loading")
+                    return (fixture.session.saveRequestGeneration, peer.saveRequestGeneration)
+                }
                 let before = try fixture.git.runGit(["worktree", "list", "--porcelain"], at: fixture.repository)
-                let ownerSaveGeneration = fixture.session.saveRequestGeneration
-                let peerSaveGeneration = peer.saveRequestGeneration
                 for arguments: [String: Value] in [
                     ["op": .string("set_model"), "model_id": .string("explore")],
                     ["op": .string("set_effort"), "effort": .string("high")],
@@ -497,15 +574,17 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                     XCTAssertEqual(refused["code"], .string("mutation_owner_unavailable"), String(describing: refused))
                     XCTAssertEqual(refused["subreason"], .string("replicated_binding"))
                 }
-                XCTAssertEqual(fixture.session.selectedModelRaw, "haiku")
-                XCTAssertEqual(peer.selectedModelRaw, "haiku")
-                XCTAssertEqual(fixture.session.selectedClaudeEffortRaw, "low")
-                XCTAssertEqual(peer.selectedClaudeEffortRaw, "low")
-                XCTAssertEqual(fixture.session.saveRequestGeneration, ownerSaveGeneration)
-                XCTAssertEqual(peer.saveRequestGeneration, peerSaveGeneration)
-                XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
-                XCTAssertTrue(peer.worktreeBindings.isEmpty)
-                XCTAssertTrue(fixture.ownership.records.isEmpty)
+                await AgentSessionActor.run {
+                    XCTAssertEqual(fixture.session.selectedModelRaw, "haiku")
+                    XCTAssertEqual(peer.selectedModelRaw, "haiku")
+                    XCTAssertEqual(fixture.session.selectedClaudeEffortRaw, "low")
+                    XCTAssertEqual(peer.selectedClaudeEffortRaw, "low")
+                    XCTAssertEqual(fixture.session.saveRequestGeneration, ownerSaveGeneration)
+                    XCTAssertEqual(peer.saveRequestGeneration, peerSaveGeneration)
+                    XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
+                    XCTAssertTrue(peer.worktreeBindings.isEmpty)
+                    XCTAssertTrue(fixture.ownership.records.isEmpty)
+                }
                 XCTAssertEqual(try fixture.git.runGit(["worktree", "list", "--porcelain"], at: fixture.repository), before)
                 fixture.assertForegroundUnchanged()
             }
@@ -516,33 +595,44 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
         try await withFixture(canonicalHost: true) { fixture in
             let vm = fixture.window.agentModeViewModel
             let session = fixture.session
-            let workspaceID = try XCTUnwrap(session.persistentSessionBindingIdentity?.workspaceID)
-            session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: fixture.sessionID))
-            session.recordRestorationAuthoritative(.persistedPayloadApplied)
-            session.hasLoadedPersistedState = true
-            let unscoped = try XCTUnwrap(session.currentRestorationBindingToken)
-            let capture = AgentSessionCarrierResolver.capture(
-                windows: [fixture.window], sessionIDs: [fixture.sessionID], includeRuntimeOwners: true
-            )
-            XCTAssertEqual(capture.runtimeWriterRejections[fixture.sessionID], .unavailable(.unscopedBinding))
-            XCTAssertNil(SessionAdminWindows.owningViewModel(for: fixture.sessionID))
+            let (workspaceID, unscopedBox) = try await AgentSessionActor.run {
+                let workspaceID = try XCTUnwrap(session.persistentSessionBindingIdentity?.workspaceID)
+                session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: fixture.sessionID))
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.hasLoadedPersistedState = true
+                let unscoped = try XCTUnwrap(session.currentRestorationBindingToken)
+                let capture = AgentSessionCarrierResolver.capture(
+                    windows: [fixture.window], sessionIDs: [fixture.sessionID], includeRuntimeOwners: true
+                )
+                XCTAssertEqual(capture.runtimeWriterRejections[fixture.sessionID], .unavailable(.unscopedBinding))
+                XCTAssertNil(SessionAdminWindows.owningViewModel(for: fixture.sessionID))
+                return (workspaceID, WorktreeRecoverySessionActorBox(unscoped))
+            }
             // Runtime-only refresh cannot silently borrow the selected workspace.
-            XCTAssertEqual(vm.test_installPersistentSessionBinding(sessionID: fixture.sessionID, on: session), unscoped.bindingIdentity)
-            session.isDirty = true
-            XCTAssertNil(vm.test_installPersistentSessionBinding(
+            let runtimeOnlyBinding = await vm.test_installPersistentSessionBinding(sessionID: fixture.sessionID, on: session)
+            await AgentSessionActor.run {
+                XCTAssertEqual(runtimeOnlyBinding, unscopedBox.value.bindingIdentity)
+                session.isDirty = true
+            }
+            let dirtyQualification = await vm.test_installPersistentSessionBinding(
                 sessionID: fixture.sessionID, on: session, compareAndSetInWorkspaceID: workspaceID
-            ), "Qualification may not discard unsaved payload changes")
-            session.isDirty = false
-            let scoped = try XCTUnwrap(vm.test_installPersistentSessionBinding(
+            )
+            XCTAssertNil(dirtyQualification, "Qualification may not discard unsaved payload changes")
+            await AgentSessionActor.run { session.isDirty = false }
+            let maybeScoped = await vm.test_installPersistentSessionBinding(
                 sessionID: fixture.sessionID, on: session, compareAndSetInWorkspaceID: workspaceID
-            ))
-            XCTAssertEqual(scoped.workspaceID, workspaceID)
-            XCTAssertNotEqual(scoped.generation, unscoped.bindingIdentity.generation)
-            XCTAssertFalse(session.hasLoadedPersistedState)
-            XCTAssertFalse(session.permitsBoundOperationAndSave, "The old workspace's readiness is not transferable")
-            XCTAssertNil(vm.test_installPersistentSessionBinding(
+            )
+            let scoped = try XCTUnwrap(maybeScoped)
+            await AgentSessionActor.run {
+                XCTAssertEqual(scoped.workspaceID, workspaceID)
+                XCTAssertNotEqual(scoped.generation, unscopedBox.value.bindingIdentity.generation)
+                XCTAssertFalse(session.hasLoadedPersistedState)
+                XCTAssertFalse(session.permitsBoundOperationAndSave, "The old workspace's readiness is not transferable")
+            }
+            let redirected = await vm.test_installPersistentSessionBinding(
                 sessionID: fixture.sessionID, on: session, compareAndSetInWorkspaceID: UUID()
-            ), "A qualified binding cannot be silently redirected to another workspace")
+            )
+            XCTAssertNil(redirected, "A qualified binding cannot be silently redirected to another workspace")
         }
     }
 
@@ -554,11 +644,12 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
     func testTargetWithoutBindingsCreatesInDeclaredPrimaryNotCallerOrFirstLoadedRoot() async throws {
         try await withFixture(election: true) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.callerSession.worktreeBindings = try [
+            let seededCaller = try [
                 fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime),
                 fixture.binding(logical: repos.beta, worktree: repos.betaPrime)
             ]
-            let callerBindings = fixture.callerSession.worktreeBindings
+            await fixture.setCallerBindings(seededCaller)
+            let callerBindings = await fixture.callerBindings()
             let created = try await fixture.call([
                 "op": .string("worktree_create"), "session_id": .string(fixture.sessionID.uuidString),
                 "branch": .string("e2e/target-primary"), "idempotency_key": .string("target-primary")
@@ -568,21 +659,23 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             let path = try URL(fileURLWithPath: XCTUnwrap(worktree["path"]?.stringValue))
             XCTAssertEqual(fixture.repositoryID(path), fixture.repositoryID(repos.alpha), "created in declared PRIMARY")
             XCTAssertEqual(try fixture.head(path), try fixture.head(repos.alpha))
+            let bindingMap = await fixture.targetBindingMap()
             XCTAssertEqual(
-                fixture.targetBindingMap(), try [Self.canonical(repos.alpha): XCTUnwrap(worktree["worktree_id"]?.stringValue)],
+                bindingMap, try [Self.canonical(repos.alpha): XCTUnwrap(worktree["worktree_id"]?.stringValue)],
                 "bound under the elected logical root"
             )
-            XCTAssertEqual(fixture.callerSession.worktreeBindings, callerBindings)
+            let finalCallerBindings = await fixture.callerBindings()
+            XCTAssertEqual(finalCallerBindings, callerBindings)
         }
     }
 
     func testTargetSoleSecondaryBindingIsTheDefaultRatherThanCallerBindingOrCanonicalCheckout() async throws {
         try await withFixture(election: true) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.callerSession.worktreeBindings = try [fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime)]
-            fixture.session.worktreeBindings = try [fixture.binding(logical: repos.beta, worktree: repos.betaPrime)]
-            let callerBindings = fixture.callerSession.worktreeBindings
-            let targetBindings = fixture.session.worktreeBindings
+            try await fixture.setCallerBindings([fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime)])
+            try await fixture.setTargetBindings([fixture.binding(logical: repos.beta, worktree: repos.betaPrime)])
+            let callerBindings = await fixture.callerBindings()
+            let targetBindings = await fixture.targetBindings()
             let betaPrimeID = try fixture.worktreeID(repos.betaPrime)
 
             let current = try await fixture.call([
@@ -593,9 +686,10 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             XCTAssertEqual(item["result"], .string("bound"), Self.json(current))
             XCTAssertEqual(item["worktree"]?.objectValue?["worktree_id"], .string(betaPrimeID))
             // `@current` of the elected checkout keeps the same binding identity; the host only refreshes its metadata.
-            XCTAssertEqual(fixture.targetBindingMap(), [Self.canonical(repos.beta): betaPrimeID])
-            XCTAssertEqual(fixture.session.worktreeBindings.map(\.id), targetBindings.map(\.id))
-            let boundBindings = fixture.session.worktreeBindings
+            let currentMap = await fixture.targetBindingMap()
+            XCTAssertEqual(currentMap, [Self.canonical(repos.beta): betaPrimeID])
+            let boundBindings = await fixture.targetBindings()
+            XCTAssertEqual(boundBindings.map(\.id), targetBindings.map(\.id))
 
             let created = try await fixture.call([
                 "op": .string("worktree_create"), "session_id": .string(fixture.sessionID.uuidString),
@@ -610,25 +704,28 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 worktree["repo_root"]?.stringValue.map(Self.canonical), Self.canonical(repos.beta),
                 "the reported repository stays the canonical root so the next_call replays"
             )
-            XCTAssertEqual(fixture.session.worktreeBindings, boundBindings)
+            let afterCreateBindings = await fixture.targetBindings()
+            XCTAssertEqual(afterCreateBindings, boundBindings)
 
             // The receipt's next_call replays verbatim and replaces the sole binding under its logical root.
             let next = try XCTUnwrap(created["next_call"]?.objectValue?["arguments"]?.objectValue, Self.json(created))
             let replayed = try await fixture.call(next)
             XCTAssertEqual(replayed["items"]?.arrayValue?.first?.objectValue?["result"], .string("bound"), Self.json(replayed))
-            XCTAssertEqual(fixture.targetBindingMap(), try [Self.canonical(repos.beta): XCTUnwrap(worktree["worktree_id"]?.stringValue)])
-            XCTAssertEqual(fixture.callerSession.worktreeBindings, callerBindings)
+            let replayedMap = await fixture.targetBindingMap()
+            XCTAssertEqual(replayedMap, try [Self.canonical(repos.beta): XCTUnwrap(worktree["worktree_id"]?.stringValue)])
+            let finalCallerBindings = await fixture.callerBindings()
+            XCTAssertEqual(finalCallerBindings, callerBindings)
         }
     }
 
     func testTargetMultipleBindingsRefuseRelativeDefaultsButIdentifyingSelectorsStillBind() async throws {
         try await withFixture(election: true) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.session.worktreeBindings = try [
+            try await fixture.setTargetBindings([
                 fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime),
                 fixture.binding(logical: repos.beta, worktree: repos.betaPrime)
-            ]
-            let original = fixture.session.worktreeBindings
+            ])
+            let original = await fixture.targetBindings()
             let registrations = try fixture.registrations()
 
             let refusedCreate = try await fixture.call([
@@ -638,7 +735,8 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             XCTAssertEqual(refusedCreate["code"], .string("invalid_request"), Self.json(refusedCreate))
             fixture.assertMultipleBindingRefusal(refusedCreate["detail"]?.stringValue)
             XCTAssertEqual(try fixture.registrations(), registrations, "refused before any checkout is registered")
-            XCTAssertTrue(fixture.ownership.records.isEmpty)
+            let ownedKeys = await fixture.ownershipKeys()
+            XCTAssertTrue(ownedKeys.isEmpty)
 
             for selector in ["@current", "@main:\(ElectionRepositories.topicBranch)"] {
                 let refused = try await fixture.call([
@@ -648,7 +746,8 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 let item = try XCTUnwrap(refused["items"]?.arrayValue?.first?.objectValue, Self.json(refused))
                 XCTAssertEqual(item["result"], .string("not_applied"), Self.json(refused))
                 fixture.assertMultipleBindingRefusal(item["detail"]?.stringValue)
-                XCTAssertEqual(fixture.session.worktreeBindings, original)
+                let currentBindings = await fixture.targetBindings()
+                XCTAssertEqual(currentBindings, original)
             }
 
             // An identifying selector names its own repository and logical root; the unrelated binding stays.
@@ -658,7 +757,8 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 "worktree": .string("@id:\(topicID)"), "idempotency_key": .string("identified-topic")
             ])
             XCTAssertEqual(bound["items"]?.arrayValue?.first?.objectValue?["result"], .string("bound"), Self.json(bound))
-            XCTAssertEqual(fixture.targetBindingMap(), try [
+            let boundMap = await fixture.targetBindingMap()
+            XCTAssertEqual(boundMap, try [
                 Self.canonical(repos.alpha): topicID,
                 Self.canonical(repos.beta): fixture.worktreeID(repos.betaPrime)
             ])
@@ -677,7 +777,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
     func testDeferredRelativeBindResolvesTheTargetDefaultAtTheIdleBoundary() async throws {
         try await withFixture(election: true) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.session.mcpFollowUpRunPending = true
+            await fixture.setFollowUpPending(true)
             let queued = try await fixture.call([
                 "op": .string("worktree_bind"), "session_id": .string(fixture.sessionID.uuidString),
                 "worktree": .string("@main:\(ElectionRepositories.topicBranch)"), "apply": .string("next_boundary"),
@@ -685,28 +785,30 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             ])
             XCTAssertEqual(queued["items"]?.arrayValue?.first?.objectValue?["result"], .string("queued"), Self.json(queued))
             // Caller state changes while queued; the stored request has no repo_root and must not follow it.
-            fixture.callerSession.worktreeBindings = try [fixture.binding(logical: repos.beta, worktree: repos.betaPrime)]
-            let callerBindings = fixture.callerSession.worktreeBindings
-            fixture.session.mcpFollowUpRunPending = false
+            try await fixture.setCallerBindings([fixture.binding(logical: repos.beta, worktree: repos.betaPrime)])
+            let callerBindings = await fixture.callerBindings()
+            await fixture.setFollowUpPending(false)
 
             let outcome = try await fixture.deferredOutcome()
             let topicID = try fixture.worktreeID(repos.alphaTopic)
             XCTAssertEqual(outcome["result"], .string("applied"), Self.json(.object(outcome)))
             XCTAssertEqual(outcome["worktree_id"], .string(topicID), "relative to the target's declared PRIMARY")
-            XCTAssertEqual(fixture.targetBindingMap(), [Self.canonical(repos.alpha): topicID])
+            let bindingMap = await fixture.targetBindingMap()
+            XCTAssertEqual(bindingMap, [Self.canonical(repos.alpha): topicID])
             let saved = try await fixture.savedSession()
             let persisted = try XCTUnwrap(saved)
             XCTAssertEqual(persisted.worktreeBindings.map(\.worktreeID), [topicID])
             XCTAssertEqual(persisted.worktreeBindings.map { Self.canonical($0.logicalRootPath) }, [Self.canonical(repos.alpha)])
-            XCTAssertEqual(fixture.callerSession.worktreeBindings, callerBindings)
+            let finalCallerBindings = await fixture.callerBindings()
+            XCTAssertEqual(finalCallerBindings, callerBindings)
         }
     }
 
     func testDeferredRelativeBindRecapturesTargetBindingsChangedWhileQueued() async throws {
         try await withFixture(election: true) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.session.worktreeBindings = try [fixture.binding(logical: repos.beta, worktree: repos.betaPrime)]
-            fixture.session.mcpFollowUpRunPending = true
+            try await fixture.setTargetBindings([fixture.binding(logical: repos.beta, worktree: repos.betaPrime)])
+            await fixture.setFollowUpPending(true)
             let queued = try await fixture.call([
                 "op": .string("worktree_bind"), "session_id": .string(fixture.sessionID.uuidString),
                 "worktree": .string("@main:\(ElectionRepositories.topicBranch)"), "apply": .string("next_boundary"),
@@ -714,21 +816,22 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             ])
             XCTAssertEqual(queued["items"]?.arrayValue?.first?.objectValue?["result"], .string("queued"), Self.json(queued))
             // The default at queue time (beta') is not pinned: the attempt captures the target as it is then.
-            fixture.session.worktreeBindings = try [fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime)]
-            fixture.session.mcpFollowUpRunPending = false
+            try await fixture.setTargetBindings([fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime)])
+            await fixture.setFollowUpPending(false)
 
             let outcome = try await fixture.deferredOutcome()
             let topicID = try fixture.worktreeID(repos.alphaTopic)
             XCTAssertEqual(outcome["result"], .string("applied"), Self.json(.object(outcome)))
             XCTAssertEqual(outcome["worktree_id"], .string(topicID))
-            XCTAssertEqual(fixture.targetBindingMap(), [Self.canonical(repos.alpha): topicID])
+            let bindingMap = await fixture.targetBindingMap()
+            XCTAssertEqual(bindingMap, [Self.canonical(repos.alpha): topicID])
         }
     }
 
     func testExplicitCanonicalRepoRootKeepsCanonicalCheckoutWhileOmittedDefaultUsesBoundCheckout() async throws {
         try await withFixture(election: true) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.session.worktreeBindings = try [fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime)]
+            try await fixture.setTargetBindings([fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime)])
 
             let explicit = try await fixture.call([
                 "op": .string("worktree_create"), "session_id": .string(fixture.sessionID.uuidString),
@@ -774,7 +877,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 let repos = try XCTUnwrap(fixture.election)
                 let topicID = try fixture.worktreeID(repos.alphaTopic)
                 if change == "binding_metadata" {
-                    fixture.session.worktreeBindings = try [fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime)]
+                    try await fixture.setTargetBindings([fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime)])
                 }
                 await hold.arm()
                 let request = Task { @MainActor in
@@ -786,40 +889,50 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 await hold.waitUntilHeld()
                 switch change {
                 case "bindings":
-                    fixture.session.worktreeBindings = try [fixture.binding(logical: repos.beta, worktree: repos.betaPrime)]
+                    try await fixture.setTargetBindings([fixture.binding(logical: repos.beta, worktree: repos.betaPrime)])
                 case "binding_metadata":
-                    let fingerprint = AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(fixture.session.worktreeBindings)
-                    let previous = fixture.session.worktreeBindings[0]
-                    fixture.session.worktreeBindings = [.init(
-                        id: previous.id, repositoryID: previous.repositoryID, repoKey: previous.repoKey,
-                        logicalRootPath: previous.logicalRootPath, logicalRootName: previous.logicalRootName,
-                        worktreeID: previous.worktreeID, worktreeRootPath: previous.worktreeRootPath,
-                        commonGitDir: previous.commonGitDir, isMainWorktree: previous.isMainWorktree,
-                        worktreeName: previous.worktreeName, branch: previous.branch, head: previous.head,
-                        visualLabel: "Changed during discovery", visualColorHex: previous.visualColorHex,
-                        boundAt: previous.boundAt, source: previous.source
-                    )]
-                    XCTAssertEqual(AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(fixture.session.worktreeBindings), fingerprint)
+                    await AgentSessionActor.run {
+                        let fingerprint = AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(fixture.session.worktreeBindings)
+                        let previous = fixture.session.worktreeBindings[0]
+                        fixture.session.worktreeBindings = [.init(
+                            id: previous.id, repositoryID: previous.repositoryID, repoKey: previous.repoKey,
+                            logicalRootPath: previous.logicalRootPath, logicalRootName: previous.logicalRootName,
+                            worktreeID: previous.worktreeID, worktreeRootPath: previous.worktreeRootPath,
+                            commonGitDir: previous.commonGitDir, isMainWorktree: previous.isMainWorktree,
+                            worktreeName: previous.worktreeName, branch: previous.branch, head: previous.head,
+                            visualLabel: "Changed during discovery", visualColorHex: previous.visualColorHex,
+                            boundAt: previous.boundAt, source: previous.source
+                        )]
+                        XCTAssertEqual(AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(fixture.session.worktreeBindings), fingerprint)
+                    }
                 case "writer_incarnation":
                     let viewModel = fixture.window.agentModeViewModel
-                    let origin = try XCTUnwrap(viewModel.runtimeCommand(sessionID: fixture.sessionID))
+                    let maybeOrigin = try await viewModel.runtimeCommand(sessionID: fixture.sessionID)
+                    let origin = try XCTUnwrap(maybeOrigin)
                     viewModel.test_removeSession(tabID: fixture.session.tabID)
-                    viewModel.test_installLiveSession(fixture.session)
-                    let successor = try XCTUnwrap(viewModel.runtimeCommand(sessionID: fixture.sessionID))
-                    XCTAssertNotEqual(origin.identity, successor.identity)
-                    XCTAssertFalse(origin.isCurrent)
-                    XCTAssertTrue(successor.isCurrent)
+                    try await AsyncTestWait.waitUntil("removed session cleared from runtime scope") {
+                        await AgentSessionActor.run { viewModel.test_session(for: fixture.session.tabID) == nil }
+                    }
+                    await viewModel.test_installLiveSession(fixture.session)
+                    let maybeSuccessor = try await viewModel.runtimeCommand(sessionID: fixture.sessionID)
+                    let successor = try XCTUnwrap(maybeSuccessor)
+                    await AgentSessionActor.run {
+                        XCTAssertNotEqual(origin.identity, successor.identity)
+                        XCTAssertFalse(origin.isCurrent)
+                        XCTAssertTrue(successor.isCurrent)
+                    }
                 default:
                     let index = try XCTUnwrap(fixture.window.workspaceManager.workspaces.firstIndex { $0.id == fixture.workspaceID })
                     fixture.window.workspaceManager.workspaces[index].repoPaths = [repos.beta, repos.alpha, repos.gamma].map(\.path)
                 }
-                let expected = fixture.session.worktreeBindings
+                let expected = await fixture.targetBindings()
                 let persistedBefore = try await fixture.savedSession()?.worktreeBindings
                 await hold.release()
                 let reply = try await request.value
                 let item = try XCTUnwrap(reply["items"]?.arrayValue?.first?.objectValue, Self.json(reply))
                 XCTAssertEqual(item["code"], .string("scope_revoked"), "\(change): \(Self.json(reply))")
-                XCTAssertEqual(fixture.session.worktreeBindings, expected, change)
+                let actual = await fixture.targetBindings()
+                XCTAssertEqual(actual, expected, change)
                 let persistedAfter = try await fixture.savedSession()?.worktreeBindings
                 XCTAssertEqual(persistedAfter, persistedBefore, "Discovery refusal must not save a successor: \(change)")
             }
@@ -829,10 +942,10 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
     func testMergeApplyWithMultipleBindingsUsesSavedEndpointsNotDefaultElection() async throws {
         try await withFixture(election: true, replicaHoldsTarget: false) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.session.worktreeBindings = try [
+            try await fixture.setTargetBindings([
                 fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime),
                 fixture.binding(logical: repos.beta, worktree: repos.betaPrime)
-            ]
+            ])
             // A non-previewed saved operation fails inside saved-endpoint apply, after exact endpoint
             // admission; default election would refuse earlier with ambiguity. Use real HEADs so this
             // fixture tests operation-state refusal rather than a fabricated stale endpoint.
@@ -841,7 +954,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 sourceHead: fixture.git.runGit(["rev-parse", "HEAD"], at: repos.gamma).trimmingCharacters(in: .whitespacesAndNewlines),
                 targetHead: fixture.git.runGit(["rev-parse", "HEAD"], at: repos.alpha).trimmingCharacters(in: .whitespacesAndNewlines)
             )
-            fixture.session.worktreeMergeOperations = [operation]
+            await AgentSessionActor.run { fixture.session.worktreeMergeOperations = [operation] }
             let text: String
             do {
                 text = try await Self.json(.object(fixture.call([
@@ -859,10 +972,10 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
     func testIdentityReleaseRecoversUnavailableCheckoutDespiteMultipleBindings() async throws {
         try await withFixture(election: true) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.session.worktreeBindings = try [
+            try await fixture.setTargetBindings([
                 fixture.binding(logical: repos.alpha, worktree: repos.alphaPrime),
                 fixture.binding(logical: repos.beta, worktree: repos.betaPrime)
-            ]
+            ])
             let betaPrimeID = try fixture.worktreeID(repos.betaPrime)
             try FileManager.default.removeItem(at: repos.betaPrime)
             let released = try await fixture.call([
@@ -870,14 +983,15 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 "worktree_id": .string(betaPrimeID)
             ])
             XCTAssertEqual(released["result"], .string("applied"), Self.json(released))
-            XCTAssertEqual(fixture.targetBindingMap(), try [Self.canonical(repos.alpha): fixture.worktreeID(repos.alphaPrime)])
+            let bindingMap = await fixture.targetBindingMap()
+            XCTAssertEqual(bindingMap, try [Self.canonical(repos.alpha): fixture.worktreeID(repos.alphaPrime)])
         }
     }
 
     func testCreateFollowedByBusyBindKeepsOwnershipAndPartialReceiptInElectedRepository() async throws {
         try await withFixture(election: true) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.session.mcpFollowUpRunPending = true
+            await fixture.setFollowUpPending(true)
             let reply = try await fixture.call([
                 "op": .string("worktree_create"), "session_id": .string(fixture.sessionID.uuidString),
                 "branch": .string("e2e/partial"), "idempotency_key": .string("partial-create")
@@ -887,15 +1001,18 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             let worktreeID = try XCTUnwrap(worktree["worktree_id"]?.stringValue)
             let path = try URL(fileURLWithPath: XCTUnwrap(worktree["path"]?.stringValue))
             XCTAssertEqual(fixture.repositoryID(path), fixture.repositoryID(repos.alpha))
-            XCTAssertNotNil(fixture.ownership.record(worktreeID: worktreeID), "committed creation keeps its ownership")
+            let hasOwnership = await fixture.ownershipHasRecord(worktreeID)
+            XCTAssertTrue(hasOwnership, "committed creation keeps its ownership")
             XCTAssertEqual(reply["affected"]?.objectValue?["worktree_ids"], .array([.string(worktreeID)]))
-            XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
+            let bindingsBefore = await fixture.targetBindings()
+            XCTAssertTrue(bindingsBefore.isEmpty)
 
-            fixture.session.mcpFollowUpRunPending = false
+            await fixture.setFollowUpPending(false)
             let next = try XCTUnwrap(reply["next_call"]?.objectValue?["arguments"]?.objectValue, Self.json(reply))
             let replayed = try await fixture.call(next)
             XCTAssertEqual(replayed["items"]?.arrayValue?.first?.objectValue?["result"], .string("bound"), Self.json(replayed))
-            XCTAssertEqual(fixture.targetBindingMap(), [Self.canonical(repos.alpha): worktreeID])
+            let bindingMap = await fixture.targetBindingMap()
+            XCTAssertEqual(bindingMap, [Self.canonical(repos.alpha): worktreeID])
         }
     }
 
@@ -928,7 +1045,8 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 XCTAssertEqual(created["bound"], .bool(true), order)
                 let worktreeID = try XCTUnwrap(created["worktree"]?.objectValue?["worktree_id"]?.stringValue, Self.json(created))
                 XCTAssertEqual(try fixture.worktreeCount(repos.alpha), checkouts + 1, "\(order): exactly one new checkout")
-                XCTAssertEqual(fixture.targetBindingMap(), [Self.canonical(repos.alpha): worktreeID], order)
+                let bindingMap = await fixture.targetBindingMap()
+                XCTAssertEqual(bindingMap, [Self.canonical(repos.alpha): worktreeID], order)
                 let saved = try await fixture.savedSession()
                 let persisted = try XCTUnwrap(saved, order)
                 XCTAssertEqual(persisted.worktreeBindings.map(\.worktreeID), [worktreeID], order)
@@ -941,7 +1059,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
         try await withFixture(election: true, electionRoots: Self.sameRepositoryRoots(primaryInstalledFirst: false)) { fixture in
             let repos = try XCTUnwrap(fixture.election)
             let checkouts = try fixture.worktreeCount(repos.alpha)
-            fixture.session.mcpFollowUpRunPending = true
+            await fixture.setFollowUpPending(true)
             let created = try await fixture.call([
                 "op": .string("worktree_create"), "session_id": .string(fixture.sessionID.uuidString),
                 "branch": .string("e2e/shared-deferred"), "apply": .string("next_boundary"),
@@ -950,15 +1068,17 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             XCTAssertEqual(created["result"], .string("created"), Self.json(created))
             XCTAssertEqual(created["binding"]?.objectValue?["result"], .string("queued"), Self.json(created))
             let worktreeID = try XCTUnwrap(created["worktree"]?.objectValue?["worktree_id"]?.stringValue, Self.json(created))
-            fixture.session.mcpFollowUpRunPending = false
+            await fixture.setFollowUpPending(false)
 
             let outcome = try await fixture.deferredOutcome()
             XCTAssertEqual(outcome["result"], .string("applied"), Self.json(.object(outcome)))
             XCTAssertNil(outcome["subreason"], Self.json(.object(outcome)))
             XCTAssertEqual(outcome["worktree_id"], .string(worktreeID))
-            XCTAssertEqual(fixture.targetBindingMap(), [Self.canonical(repos.alpha): worktreeID])
+            let bindingMap = await fixture.targetBindingMap()
+            XCTAssertEqual(bindingMap, [Self.canonical(repos.alpha): worktreeID])
             XCTAssertEqual(try fixture.worktreeCount(repos.alpha), checkouts + 1, "no second creation")
-            XCTAssertEqual(Array(fixture.ownership.records.keys), [worktreeID])
+            let ownedKeys = await fixture.ownershipKeys()
+            XCTAssertEqual(ownedKeys, [worktreeID])
             let saved = try await fixture.savedSession()
             let persisted = try XCTUnwrap(saved)
             XCTAssertEqual(persisted.worktreeBindings.map { Self.canonical($0.logicalRootPath) }, [Self.canonical(repos.alpha)])
@@ -968,7 +1088,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
     func testBusyCreateBindRecoveryCallCarriesTheElectedRootWhenTwoCheckoutsShareItsRepository() async throws {
         try await withFixture(election: true, electionRoots: Self.sameRepositoryRoots(primaryInstalledFirst: false)) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.session.mcpFollowUpRunPending = true
+            await fixture.setFollowUpPending(true)
             let created = try await fixture.call([
                 "op": .string("worktree_create"), "session_id": .string(fixture.sessionID.uuidString),
                 "branch": .string("e2e/shared-busy"), "idempotency_key": .string("shared-busy")
@@ -981,11 +1101,12 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             let reported = try XCTUnwrap(created["worktree"]?.objectValue?["repo_root"]?.stringValue, Self.json(created))
             XCTAssertEqual(Self.canonical(reported), Self.canonical(repos.alpha))
             XCTAssertEqual(next["repo_root"], .string("\(reported)@current"))
-            fixture.session.mcpFollowUpRunPending = false
+            await fixture.setFollowUpPending(false)
 
             let replayed = try await fixture.call(next)
             XCTAssertEqual(replayed["items"]?.arrayValue?.first?.objectValue?["result"], .string("bound"), Self.json(replayed))
-            XCTAssertEqual(fixture.targetBindingMap(), [Self.canonical(repos.alpha): worktreeID])
+            let bindingMap = await fixture.targetBindingMap()
+            XCTAssertEqual(bindingMap, [Self.canonical(repos.alpha): worktreeID])
         }
     }
 
@@ -993,7 +1114,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
         try await withFixture(election: true, electionRoots: Self.sameRepositoryRoots(primaryInstalledFirst: true)) { fixture in
             let repos = try XCTUnwrap(fixture.election)
             let topicID = try fixture.worktreeID(repos.alphaTopic)
-            let original = fixture.session.worktreeBindings
+            let original = await fixture.targetBindings()
             let savedBefore = try await fixture.savedSession()?.worktreeBindings
 
             let refused = try await fixture.call([
@@ -1005,7 +1126,8 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             XCTAssertEqual(item[AgentSessionAdminRendering.committedChangesKey], .bool(false), Self.json(refused))
             let detail = item["detail"]?.stringValue ?? ""
             XCTAssertTrue(detail.contains("2 checkouts in the target's workspace") && detail.contains("Pass repo_root"), detail)
-            XCTAssertEqual(fixture.session.worktreeBindings, original)
+            let currentBindings = await fixture.targetBindings()
+            XCTAssertEqual(currentBindings, original)
             let savedAfter = try await fixture.savedSession()?.worktreeBindings
             XCTAssertEqual(savedAfter, savedBefore)
 
@@ -1016,7 +1138,8 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 "idempotency_key": .string("shared-qualified-id")
             ])
             XCTAssertEqual(qualified["items"]?.arrayValue?.first?.objectValue?["result"], .string("bound"), Self.json(qualified))
-            XCTAssertEqual(fixture.targetBindingMap(), [Self.canonical(repos.alphaPrime): topicID])
+            let bindingMap = await fixture.targetBindingMap()
+            XCTAssertEqual(bindingMap, [Self.canonical(repos.alphaPrime): topicID])
         }
     }
 
@@ -1041,8 +1164,9 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             XCTAssertEqual(created["result"], .string("created"), Self.json(created))
             XCTAssertEqual(created["bound"], .bool(true), Self.json(created))
             let worktreeID = try XCTUnwrap(created["worktree"]?.objectValue?["worktree_id"]?.stringValue, Self.json(created))
+            let bindingMap = await fixture.targetBindingMap()
             XCTAssertEqual(
-                fixture.targetBindingMap(), [Self.canonical(primary): worktreeID],
+                bindingMap, [Self.canonical(primary): worktreeID],
                 "bound under the elected PRIMARY root, not the first installed root of its repository"
             )
         }
@@ -1087,15 +1211,17 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 XCTAssertEqual(try fixture.worktreeCount(repos.alpha), aCheckouts + 1, order)
                 XCTAssertEqual(try fixture.worktreeCount(repos.beta), bCheckouts, order)
                 try await fixture.assertSoleBinding(logical: repos.alpha, worktreeID: worktreeID, order)
+                let ownedRepoRoot = await fixture.ownershipRecordRepoRoot(worktreeID)
                 XCTAssertEqual(
-                    fixture.ownership.record(worktreeID: worktreeID)?.repoRootPath.map(Self.canonical), Self.canonical(repos.alpha),
+                    ownedRepoRoot.map(Self.canonical), Self.canonical(repos.alpha),
                     "\(order): ownership keeps the literal path"
                 )
 
                 // The creation key replays its receipt rather than creating again.
                 _ = try await fixture.call(request)
                 XCTAssertEqual(try fixture.worktreeCount(repos.alpha), aCheckouts + 1, order)
-                XCTAssertEqual(fixture.ownership.records.count, 1, order)
+                let ownedKeys = await fixture.ownershipKeys()
+                XCTAssertEqual(ownedKeys.count, 1, order)
             }
         }
     }
@@ -1108,7 +1234,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             let repos = try XCTUnwrap(fixture.election)
             let aCheckouts = try fixture.worktreeCount(repos.alpha)
             let bCheckouts = try fixture.worktreeCount(repos.beta)
-            fixture.session.mcpFollowUpRunPending = true
+            await fixture.setFollowUpPending(true)
             let created = try await fixture.call([
                 "op": .string("worktree_create"), "session_id": .string(fixture.sessionID.uuidString),
                 "branch": .string("e2e/literal-deferred"), "apply": .string("next_boundary"),
@@ -1117,7 +1243,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             XCTAssertEqual(created["result"], .string("created"), Self.json(created))
             XCTAssertEqual(created["binding"]?.objectValue?["result"], .string("queued"), Self.json(created))
             let worktreeID = try XCTUnwrap(created["worktree"]?.objectValue?["worktree_id"]?.stringValue, Self.json(created))
-            fixture.session.mcpFollowUpRunPending = false
+            await fixture.setFollowUpPending(false)
 
             let outcome = try await fixture.deferredOutcome()
             XCTAssertEqual(outcome["result"], .string("applied"), Self.json(.object(outcome)))
@@ -1125,7 +1251,8 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             try await fixture.assertSoleBinding(logical: repos.alpha, worktreeID: worktreeID)
             XCTAssertEqual(try fixture.worktreeCount(repos.alpha), aCheckouts + 1, "no second creation")
             XCTAssertEqual(try fixture.worktreeCount(repos.beta), bCheckouts)
-            XCTAssertEqual(Array(fixture.ownership.records.keys), [worktreeID])
+            let ownedKeys = await fixture.ownershipKeys()
+            XCTAssertEqual(ownedKeys, [worktreeID])
         }
     }
 
@@ -1152,7 +1279,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             let repos = try XCTUnwrap(fixture.election)
             let aCheckouts = try fixture.worktreeCount(repos.alpha)
             let bCheckouts = try fixture.worktreeCount(repos.beta)
-            fixture.session.mcpFollowUpRunPending = true
+            await fixture.setFollowUpPending(true)
             let created = try await fixture.call([
                 "op": .string("worktree_create"), "session_id": .string(fixture.sessionID.uuidString),
                 "branch": .string("e2e/literal-recovery"), "idempotency_key": .string("literal-recovery")
@@ -1169,7 +1296,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             for call in [receiptCall, busyCall] {
                 XCTAssertEqual(call["repo_root"], .string("\(reported)@current"), Self.json(.object(call)))
             }
-            fixture.session.mcpFollowUpRunPending = false
+            await fixture.setFollowUpPending(false)
 
             for (label, call) in [("busy recovery", busyCall), ("receipt", receiptCall)] {
                 let replayed = try await fixture.call(call)
@@ -1215,7 +1342,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
     func testBranchExistsRefusalsNameTheExecutionCheckoutAndKeepReplayableRecovery() async throws {
         try await withFixture(election: true) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.session.worktreeBindings = try [fixture.binding(logical: repos.beta, worktree: repos.betaPrime)]
+            try await fixture.setTargetBindings([fixture.binding(logical: repos.beta, worktree: repos.betaPrime)])
             let registrations = try fixture.registrations()
 
             // No checkout holds the branch: the Git service refuses it before creation, and no bind is offered.
@@ -1247,21 +1374,23 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             XCTAssertTrue(Self.names(heldDetail, "repository ", repos.betaPrime), heldDetail)
             XCTAssertTrue(Self.names(heldDetail, "workspace root ", repos.beta), heldDetail)
             XCTAssertEqual(try fixture.registrations(), registrations, "neither refusal registers a checkout")
-            XCTAssertTrue(fixture.ownership.records.isEmpty)
+            let ownedKeys = await fixture.ownershipKeys()
+            XCTAssertTrue(ownedKeys.isEmpty)
 
             // The recovery replays verbatim and binds the holding checkout under the same logical root.
             let next = try XCTUnwrap(held["next_call"]?.objectValue?["arguments"]?.objectValue, Self.json(held))
             let bound = try await fixture.call(next)
             XCTAssertEqual(bound["items"]?.arrayValue?.first?.objectValue?["result"], .string("bound"), Self.json(bound))
-            XCTAssertEqual(fixture.targetBindingMap(), try [Self.canonical(repos.beta): fixture.worktreeID(repos.betaTopic)])
+            let bindingMap = await fixture.targetBindingMap()
+            XCTAssertEqual(bindingMap, try [Self.canonical(repos.beta): fixture.worktreeID(repos.betaTopic)])
         }
     }
 
     func testInvalidBaseRefRefusesBeforeCreationWhileAnActualAddFailureClaimsNothingCreated() async throws {
         try await withFixture(election: true) { fixture in
             let repos = try XCTUnwrap(fixture.election)
-            fixture.session.worktreeBindings = try [fixture.binding(logical: repos.beta, worktree: repos.betaPrime)]
-            let bindings = fixture.session.worktreeBindings
+            try await fixture.setTargetBindings([fixture.binding(logical: repos.beta, worktree: repos.betaPrime)])
+            let bindings = await fixture.targetBindings()
             let registrations = try fixture.registrations()
 
             // An unresolvable base ref is refused by the Git service's preflight, before the commit fence.
@@ -1313,8 +1442,10 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             XCTAssertTrue(Self.names(addFailure, "destination ", container), addFailure)
             XCTAssertFalse(addFailure.contains("Nothing was created"), addFailure)
             XCTAssertFalse(addFailure.contains("refused before creation"), addFailure)
-            XCTAssertTrue(fixture.ownership.records.isEmpty, "neither failure returned a worktree to own")
-            XCTAssertEqual(fixture.session.worktreeBindings, bindings)
+            let ownedKeys = await fixture.ownershipKeys()
+            XCTAssertTrue(ownedKeys.isEmpty, "neither failure returned a worktree to own")
+            let finalBindings = await fixture.targetBindings()
+            XCTAssertEqual(finalBindings, bindings)
         }
     }
 
@@ -1404,15 +1535,53 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             func rows(_ bindings: [AgentSessionWorktreeBinding]) -> [[String]] {
                 bindings.map { [SessionAdminWorktreeRecoveryTests.canonical($0.logicalRootPath), $0.worktreeID] }
             }
-            XCTAssertEqual(rows(session.worktreeBindings), expected, "live \(message)", file: file, line: line)
+            let liveBindings = await targetBindings()
+            XCTAssertEqual(rows(liveBindings), expected, "live \(message)", file: file, line: line)
             let saved = try await savedSession()
             XCTAssertEqual(saved.map { rows($0.worktreeBindings) }, expected, "persisted \(message)", file: file, line: line)
         }
 
+        func targetBindings() async -> [AgentSessionWorktreeBinding] {
+            await AgentSessionActor.run { session.worktreeBindings }
+        }
+
+        func setTargetBindings(_ bindings: [AgentSessionWorktreeBinding]) async {
+            await AgentSessionActor.run { session.worktreeBindings = bindings }
+        }
+
+        func callerBindings() async -> [AgentSessionWorktreeBinding] {
+            await AgentSessionActor.run { callerSession.worktreeBindings }
+        }
+
+        func setCallerBindings(_ bindings: [AgentSessionWorktreeBinding]) async {
+            await AgentSessionActor.run { callerSession.worktreeBindings = bindings }
+        }
+
+        func setFollowUpPending(_ value: Bool) async {
+            await AgentSessionActor.run { session.mcpFollowUpRunPending = value }
+        }
+
+        func ownershipHasRecord(_ worktreeID: String) async -> Bool {
+            await AgentSessionActor.run { ownership.record(worktreeID: worktreeID) != nil }
+        }
+
+        func ownershipRecordReleasedAt(_ worktreeID: String) async -> Date? {
+            await AgentSessionActor.run { ownership.record(worktreeID: worktreeID)?.releasedAt }
+        }
+
+        func ownershipRecordRepoRoot(_ worktreeID: String) async -> String? {
+            await AgentSessionActor.run { ownership.record(worktreeID: worktreeID)?.repoRootPath }
+        }
+
+        func ownershipKeys() async -> [String] {
+            await AgentSessionActor.run { Array(ownership.records.keys) }
+        }
+
         /// Target bindings keyed by canonical logical root.
-        func targetBindingMap() -> [String: String] {
-            Dictionary(
-                session.worktreeBindings.map { (SessionAdminWorktreeRecoveryTests.canonical($0.logicalRootPath), $0.worktreeID) },
+        func targetBindingMap() async -> [String: String] {
+            let bindings = await targetBindings()
+            return Dictionary(
+                bindings.map { (SessionAdminWorktreeRecoveryTests.canonical($0.logicalRootPath), $0.worktreeID) },
                 uniquingKeysWith: { first, _ in first }
             )
         }
@@ -1531,20 +1700,26 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             }
             var workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
             let viewModel = window.agentModeViewModel
-            let caller = viewModel.session(for: foregroundTabID)
-            _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: callerID, on: caller))
-            caller.hasLoadedPersistedState = true
-            caller.recordRestorationAuthoritative(.persistedPayloadApplied)
-            let session = viewModel.session(for: targetTab.id)
-            _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
-            session.selectedAgent = .claudeCode
-            session.selectedModelRaw = "haiku"
-            session.selectedReasoningEffortRaw = "low"
-            session.selectedClaudeEffortRaw = "low"
-            session.parentSessionID = callerID
-            session.createdByOverseerSessionID = callerID
-            session.hasLoadedPersistedState = true
-            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            await viewModel.test_ensureRuntimeBootstrapped()
+            await replica.agentModeViewModel.test_ensureRuntimeBootstrapped()
+            let caller = await viewModel.session(for: foregroundTabID)
+            let callerBinding = await viewModel.test_installPersistentSessionBinding(sessionID: callerID, on: caller)
+            _ = try XCTUnwrap(callerBinding)
+            let session = await viewModel.session(for: targetTab.id)
+            let sessionBinding = await viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+            _ = try XCTUnwrap(sessionBinding)
+            await AgentSessionActor.run {
+                caller.hasLoadedPersistedState = true
+                caller.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.selectedAgent = .claudeCode
+                session.selectedModelRaw = "haiku"
+                session.selectedReasoningEffortRaw = "low"
+                session.selectedClaudeEffortRaw = "low"
+                session.parentSessionID = callerID
+                session.createdByOverseerSessionID = callerID
+                session.hasLoadedPersistedState = true
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            }
             let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
             var entry = AgentSessionIndexEntry(
                 id: sessionID, tabID: targetTab.id, name: targetTab.name, savedAt: Date(), itemCount: 0,
@@ -1564,17 +1739,23 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             )
             let dataService = AgentSessionDataService()
             await dataService.test_setWorkspaceRootOverride(git.sandbox.appendingPathComponent("sessions"))
-            viewModel.test_setAgentSessionSaver { payload, workspace, count in
+            let saver: AgentModeViewModel.AgentSessionSaver = { payload, workspace, count in
                 try await dataService.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
             }
-            session.isDirty = true
-            try await viewModel.persistenceRuntime.flushSaveRequired(for: targetTab.id, workspaceID: workspace.id).get()
+            viewModel.test_setAgentSessionSaver(saver)
+            await viewModel.runtimeHost.w25_setPersistenceSaver { try await saver($0, $1, $2) }
+            let persistence = await AgentSessionActor.run {
+                session.isDirty = true
+                return viewModel.test_persistence
+            }
+            try await persistence.flushSaveRequired(for: targetTab.id, workspaceID: workspace.id).get()
             XCTAssertTrue(try viewModel.authoritativeLiveSession(for: sessionID) === session)
             workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
             if replicaHoldsTarget {
                 for tabID in Array(replica.agentModeViewModel.sessions.keys) {
                     replica.agentModeViewModel.test_removeSession(tabID: tabID)
                 }
+                await replica.agentModeViewModel.runtimeHost.w25_clearAllSessions()
                 replica.agentModeViewModel.test_installSessionIndexSnapshot(
                     viewModel.ownerValidatedSessionIndex, owner: owner, latestOwner: owner, activeWorkspace: workspace
                 )
@@ -1590,15 +1771,18 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                             || replica.workspaceManager.activeWorkspace?.composeTabs.first { $0.id == foregroundTabID }?.promptText == "Replica draft"
                     )
             }
-            let source = OpenWindowsDelegationProvenanceSource()
-            XCTAssertEqual(source.resolutionState(for: sessionID), replicaHoldsTarget ? .replicated : .unique)
-            XCTAssertEqual(source.censusSnapshot().states[sessionID], replicaHoldsTarget ? .replicated : .unique)
-            XCTAssertEqual(source.placement(for: sessionID)?.workspaceID, workspace.id)
-            XCTAssertEqual(source.provenance(for: sessionID)?.hasUniqueRuntimeOwner, true)
-            let runtimeOwner = try XCTUnwrap(SessionAdminWindows.runtimeOwner(for: sessionID))
-            XCTAssertTrue(runtimeOwner.location.window === window)
-            XCTAssertTrue(runtimeOwner.session === session)
-            XCTAssertEqual(runtimeOwner.binding, session.currentRestorationBindingToken)
+            let workspaceID = workspace.id
+            try await AgentSessionActor.run {
+                let source = OpenWindowsDelegationProvenanceSource()
+                XCTAssertEqual(source.resolutionState(for: sessionID), replicaHoldsTarget ? .replicated : .unique)
+                XCTAssertEqual(source.censusSnapshot().states[sessionID], replicaHoldsTarget ? .replicated : .unique)
+                XCTAssertEqual(source.placement(for: sessionID)?.workspaceID, workspaceID)
+                XCTAssertEqual(source.provenance(for: sessionID)?.hasUniqueRuntimeOwner, true)
+                let runtimeOwner = try XCTUnwrap(SessionAdminWindows.runtimeOwner(for: sessionID))
+                XCTAssertTrue(runtimeOwner.location.window === window)
+                XCTAssertTrue(runtimeOwner.session === session)
+                XCTAssertEqual(runtimeOwner.binding, session.currentRestorationBindingToken)
+            }
             let metadataPresenters = WindowStatesManager.shared.allWindows.filter {
                 $0.agentModeViewModel.ownerValidatedSessionIndex[sessionID] != nil
             }
@@ -1607,19 +1791,6 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             }
             XCTAssertEqual(metadataPresenters.count, replicaHoldsTarget ? 2 : 1)
             XCTAssertNil(replica.agentModeViewModel.sessions[targetTab.id])
-            let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
-            if !fullAccess {
-                let request = try scopes.requestScope(
-                    requesterSessionID: callerID, requesterTabID: nil,
-                    kind: .session(targetSessionID: sessionID), capabilities: [.control],
-                    guardrails: .init(), reason: nil, idempotencyKey: nil
-                ).get()
-                let grant = try scopes.approve(requestID: request.id).get()
-                XCTAssertEqual(grant.grant.kind, .session(targetSessionID: sessionID))
-                XCTAssertEqual(grant.grant.capabilities, [.control])
-            }
-            let ownership = WorktreeOwnershipStore()
-            let core = AgentSessionAdministrationCore.makeProduction(scopes: scopes, worktreeOwnership: ownership)
             let location = HistoryWorkspaceLocation(
                 runtimeID: UUID(), workspaceID: workspace.id, name: workspace.name,
                 directory: WorkspaceSessionSidecarMigration.workspaceDirectory(
@@ -1633,17 +1804,36 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 default: .notRegistered
                 }
             })
-            let door = AgentSessionAdministrationFrontDoor.production(core: core, scopes: scopes, workspaceLocations: locations)
-            door.registerStructureHandlers(
-                scopes: scopes, worktreeOwnership: ownership, worktreeHost: SessionAdminWindowsWorktreeHost(resolver: resolver)
-            )
-            var service = SessionAdminMCPToolService(
+            let (scopes, ownership, door) = try await AgentSessionActor.run {
+                let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+                if !fullAccess {
+                    let request = try scopes.requestScope(
+                        requesterSessionID: callerID, requesterTabID: nil,
+                        kind: .session(targetSessionID: sessionID), capabilities: [.control],
+                        guardrails: .init(), reason: nil, idempotencyKey: nil
+                    ).get()
+                    let grant = try scopes.approve(requestID: request.id).get()
+                    XCTAssertEqual(grant.grant.kind, .session(targetSessionID: sessionID))
+                    XCTAssertEqual(grant.grant.capabilities, [.control])
+                }
+                let ownership = WorktreeOwnershipStore()
+                let core = AgentSessionAdministrationCore.makeProduction(scopes: scopes, worktreeOwnership: ownership)
+                let door = AgentSessionAdministrationFrontDoor.production(core: core, scopes: scopes, workspaceLocations: locations)
+                door.registerStructureHandlers(
+                    scopes: scopes, worktreeOwnership: ownership, worktreeHost: SessionAdminWindowsWorktreeHost(resolver: resolver)
+                )
+                return (scopes, ownership, door)
+            }
+            let service = SessionAdminMCPToolService(
                 captureRequestMetadata: { .init(connectionID: UUID(), clientName: "worktree-recovery-test", windowID: window.windowID) },
                 requireTargetWindow: { window },
-                resolveObserverEndpoint: { _, _ in viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: foregroundTabID) },
-                scopes: { scopes }, administration: { door }
+                resolveObserverEndpoint: { _, _ in
+                    await AgentSessionActor.run {
+                        viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: foregroundTabID)
+                    }
+                },
+                scopes: { scopes }, administration: { door }, isToolEnabled: { true }
             )
-            service.isToolEnabled = { true }
             if let ingress {
                 let boundService = service
                 try await ingress.start([
@@ -1835,7 +2025,7 @@ private actor DiscoveryHold {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class DelegationScopeEndingTests: XCTestCase {
     func testEndingsRetainReasonTimeAndOwnerAcrossRestart() async throws {
         for reason: OverseerScopeEnding.Reason in [.userRevoked, .granteeReleased, .sessionDeleted, .expired] {

@@ -22,20 +22,22 @@ import XCTest
 /// so `completion → wake → send → completion → wake → send → completion → wake` runs to the end
 /// without a human utterance, while each hop still needs its own independently created grant and
 /// nothing is inherited by being overseen.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
     private var retained: [AgentModeViewModel] = []
     private var retainedWorkspaceManagers: [WorkspaceManagerViewModel] = []
     private var deliveredRunFences: [TestReleaseFence] = []
     private var runCatalogRevision: UInt64 = 0
 
-    override func tearDown() {
+    nonisolated override func tearDown() async throws {
         // A delivered attempt the test never completed must not stay parked in its run lease.
-        deliveredRunFences.forEach { $0.release() }
-        deliveredRunFences.removeAll()
-        retained.removeAll()
-        retainedWorkspaceManagers.removeAll()
-        super.tearDown()
+        await AgentSessionActor.run {
+            deliveredRunFences.forEach { $0.release() }
+            deliveredRunFences.removeAll()
+            retained.removeAll()
+            retainedWorkspaceManagers.removeAll()
+        }
+        try await super.tearDown()
     }
 
     // MARK: - The pipeline
@@ -43,7 +45,7 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
     /// Wake 1 → send to target 2 → target 2 completes → wake 2 → send to target 3 → target 3
     /// completes → wake 3, under two independently granted directions and no local user acceptance.
     func testAutonomousPipelineRelaysThroughThreeSessionsUnderTwoIndependentDirectGrants() async throws {
-        let pipeline = try makePipeline()
+        let pipeline = try await makePipeline()
         let observer = pipeline.observer
         // This relay exercises successive admissions, not routine interval throttling.
         observer.session.oversight.routineWakeIntervalEnabled = false
@@ -76,10 +78,11 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
         )
 
         // The user selects both lanes for Auto-wake. This is the only automation switch in the test.
-        XCTAssertTrue(observer.viewModel.agentSessionLinkSetAutoWakeTargetSessionIDs(
+        let autoWakeUpdated = await observer.viewModel.agentSessionLinkSetAutoWakeTargetSessionIDs(
             [pipeline.targetTwo.sessionID, pipeline.targetThree.sessionID],
             for: observerEndpoint
-        ))
+        )
+        XCTAssertTrue(autoWakeUpdated)
 
         // Hop 0 → wake 1: target 2 finishes work the user had already started there.
         try await completeRun(pipeline, on: pipeline.targetTwo)
@@ -173,7 +176,7 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
     /// The companion to the pipeline above: its reach is exactly the set of grants the user currently
     /// holds, never a property the chain acquired by running.
     func testRevokingOneGrantEndsOnlyThatHopOfThePipeline() async throws {
-        let pipeline = try makePipeline()
+        let pipeline = try await makePipeline()
         let observerEndpoint = try endpoint(pipeline.observer)
         let linkToTwo = try await addDirectGrant(pipeline, to: pipeline.targetTwo)
         _ = try await addDirectGrant(pipeline, to: pipeline.targetThree)
@@ -206,13 +209,20 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
     /// A removal that lands while the turn is being charged stops the delivery before its row, frees
     /// the composer, and leaves a turn the target was already running alone.
     func testRemovingLinkDuringTheChargeStopsSendSteerAndCompact() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        settings.setAutomaticLinkTurnLimit(5, commit: false)
-        defer { settings.setAutomaticLinkTurnLimit(previousLimit, commit: false) }
+        let previousLimit = await MainActor.run {
+            let settings = GlobalSettingsStore.shared
+            let previous = settings.automaticLinkTurnLimit()
+            settings.setAutomaticLinkTurnLimit(5, commit: false)
+            return previous
+        }
+        addTeardownBlock {
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            }
+        }
 
         for operation in [DomainAgentSessionTargetOperation.monitorSend, .monitorSteer, .monitorCompact] {
-            let pipeline = try makePipeline()
+            let pipeline = try await makePipeline()
             let bridge = pipeline.bridge
             let session = pipeline.targetTwo.session
             session.providerSessionID = "autonomous-pipeline-stub"
@@ -260,7 +270,7 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
     /// nothing. A steer has no save between its last check and its submission.
     func testRemovingLinkDuringTheSaveKeepsTheMessageAndStartsNothing() async throws {
         for operation in [DomainAgentSessionTargetOperation.monitorSend, .monitorCompact] {
-            let pipeline = try makePipeline()
+            let pipeline = try await makePipeline()
             let bridge = pipeline.bridge
             let session = pipeline.targetTwo.session
             session.providerSessionID = "autonomous-pipeline-stub"
@@ -273,7 +283,7 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
             let target = try XCTUnwrap(authorization.success)
             let rowCount = session.items.count
             var removed = false
-            pipeline.targetTwo.viewModel.test_setAgentSessionSaver { [weak bridge, weak session] _, _, _ in
+            pipeline.targetTwo.viewModel.test_persistence.saver = { [weak bridge, weak session] _, _, _ in
                 if !removed, let session, session.items.count > rowCount {
                     removed = true
                     await bridge?.revokeLink(linkID: link.linkID, generation: link.generation)
@@ -332,7 +342,7 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
         try await settleTargetStatus(.idle, pipeline: pipeline, node: node)
 
         let snapshot = try XCTUnwrap(
-            pipeline.observer.viewModel
+            pipeline.observer.viewModel.test_linkExecution
                 .agentSessionLinkPassiveNoticesBySessionID[pipeline.observer.sessionID],
             "the observer must hold the queue the bridge just published"
         )
@@ -370,7 +380,7 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
     private func acceptWake(_ node: Node, wakeID: UUID) throws {
         try syncRunCatalogProjection(node)
         let claim = try XCTUnwrap(
-            node.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+            node.viewModel.test_linkExecution.agentSessionLinkPromptClaim(
                 for: node.session,
                 dispatchID: .autoWake(wakeID: wakeID)
             ),
@@ -383,13 +393,13 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
         preparing.phase = .preparingDispatch
         node.session.oversight.pendingAutoWake = preparing
         XCTAssertTrue(
-            node.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(
+            node.viewModel.test_linkExecution.agentSessionLinkAcquirePhysicalDispatch(
                 for: node.session,
                 dispatchID: claim.dispatchID
             ),
             "the idle follow-up must cross the shared immutable-claim acquisition fence"
         )
-        node.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(claim)
+        node.viewModel.test_linkExecution.acceptAgentSessionLinkPromptClaim(claim)
         XCTAssertNil(node.session.oversight.pendingAutoWake, "an accepted wake settles")
     }
 
@@ -488,10 +498,10 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
         let targetThree: Node
     }
 
-    private func makePipeline() throws -> Pipeline {
-        let observer = try makeNode(windowID: 1, displayName: "Planning")
-        let targetTwo = try makeNode(windowID: 2, displayName: "Build API")
-        let targetThree = try makeNode(windowID: 3, displayName: "Review API")
+    private func makePipeline() async throws -> Pipeline {
+        let observer = try await makeNode(windowID: 1, displayName: "Planning")
+        let targetTwo = try await makeNode(windowID: 2, displayName: "Build API")
+        let targetThree = try await makeNode(windowID: 3, displayName: "Review API")
 
         let host = LiveWindowEndpointHost()
         for node in [observer, targetTwo, targetThree] {
@@ -539,48 +549,58 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
         )
     }
 
-    private func makeNode(windowID: Int, displayName: String) throws -> Node {
+    private func makeNode(windowID: Int, displayName: String) async throws -> Node {
         let tabID = UUID()
         let deliveredRun = TestReleaseFence(name: "\(displayName) delivered attempt run lease")
         deliveredRunFences.append(deliveredRun)
-        let viewModel = AgentModeViewModel(
-            testWindowID: windowID,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                // Never exercised: every session here is a non-Codex agent.
-                LifecycleNoopCodexController(recorder: LifecycleRecorder())
-            },
-            claudeControllerFactory: { _, _, _, _ in AutonomousPipelineStubNativeController() },
-            // No real MCP policy work: a delivered send only has to reach its provider handoff, and a
-            // real installer would do process and network work in the background. A run's policy
-            // install is where its attempt waits for the test's choice of when it may end.
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, purpose, _, _, _ in
-                if purpose == .agentModeRun { await deliveredRun.enterAndWait() }
-            },
-            mcpServerEnabler: { true }
-        )
+        let viewModel = await MainActor.run {
+            AgentModeViewModel(
+                testWindowID: windowID,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    // Never exercised: every session here is a non-Codex agent.
+                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                },
+                claudeControllerFactory: { _, _, _, _ in AutonomousPipelineStubNativeController() },
+                // No real MCP policy work: a delivered send only has to reach its provider handoff, and a
+                // real installer would do process and network work in the background. A run's policy
+                // install is where its attempt waits for the test's choice of when it may end.
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, purpose, _, _, _ in
+                    if purpose == .agentModeRun { await deliveredRun.enterAndWait() }
+                },
+                mcpServerEnabler: { true }
+            )
+        }
         retained.append(viewModel)
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
+        let workspaceManager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
             on: viewModel,
             tabID: tabID,
             name: "\(displayName) workspace",
             tabName: displayName
         )
         retainedWorkspaceManagers.append(workspaceManager)
-        viewModel.test_setAgentSessionSaver { _, _, _ in
+        await MainActor.run {
+            viewModel.test_setAgentSessionSaver { _, _, _ in
+                URL(fileURLWithPath: NSTemporaryDirectory())
+                    .appendingPathComponent("\(UUID().uuidString).json")
+            }
+        }
+        await viewModel.test_syncWorkspaceInputsToRuntime()
+        viewModel.test_persistence.saver = { _, _, _ in
             URL(fileURLWithPath: NSTemporaryDirectory())
                 .appendingPathComponent("\(UUID().uuidString).json")
         }
 
-        let session = viewModel.session(for: tabID)
+        let session = await viewModel.session(for: tabID)
         session.selectedAgent = .claudeCode
         session.hasLoadedPersistedState = true
         session.installRunID(UUID())
         // Pipeline delivery begins with an existing restored conversation.
         let sessionID = UUID()
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+        let binding = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, updateWorkspaceMetadata: true
-        ))
+        )
+        _ = try XCTUnwrap(binding)
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         XCTAssertTrue(session.permitsBoundOperationAndSave)
         return Node(
@@ -604,7 +624,7 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
     private func syncRunCatalogProjection(_ node: Node) throws {
         let endpoint = try endpoint(node)
         let runID = try XCTUnwrap(node.session.runID)
-        guard node.viewModel
+        guard node.viewModel.test_linkExecution
             .agentSessionLinkRunCatalogProjectionByEndpoint[endpoint]?.runID != runID
         else {
             return
@@ -619,7 +639,7 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
         )
         #if DEBUG
             if node.session.selectedAgent.usesClaudeNativeRuntime {
-                node.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = {
+                node.viewModel.test_linkExecution.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = {
                     requestedRunID,
                     requestedWindowID,
                     requestedTabID in
@@ -629,12 +649,12 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
                     else { return nil }
                     return routeToken
                 }
-                node.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { candidate, requestedTabID in
+                node.viewModel.test_linkExecution.test_agentSessionLinkCurrentRunCatalogRouteToken = { candidate, requestedTabID in
                     candidate == routeToken && requestedTabID == routeToken.observerEndpoint.tabID
                 }
             }
         #endif
-        node.viewModel.linkExecutionRuntime.agentSessionLinkPublishRunCatalogProjection(
+        node.viewModel.test_linkExecution.agentSessionLinkPublishRunCatalogProjection(
             AgentSessionLinkRunCatalogProjection(
                 runID: runID,
                 routeToken: routeToken,
@@ -647,7 +667,7 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
     }
 
     private func endpoint(_ node: Node) throws -> DomainAgentSessionLinkEndpointIdentity {
-        try AgentSessionLinkEndpointTestSupport.endpoint(node.viewModel, tabID: node.tabID)
+        try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(node.viewModel, tabID: node.tabID)
     }
 
     /// One direct grant, created through the same Add path the Oversee control uses.
