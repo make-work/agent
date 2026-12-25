@@ -421,6 +421,8 @@ extension WorkspaceManagerViewModel {
                 _ = try dependencies()
                 if unload == .superseded { throw failure(.staleInvocation) }
             }
+            // Ordered before loading, so a new folder appears in its place.
+            await store.setRootOrder(paths)
             let loaded = Set(observation.requestedRoots.map(\.standardizedFullPath))
             // A shared store can hold a root that this window has not attached yet.
             let shells = Set(files.visibleRootFolders.map(\.fullPath))
@@ -445,7 +447,6 @@ extension WorkspaceManagerViewModel {
                 try await gate(.beforeReorder)
             #endif
             files.reorderRootFolders(to: paths)
-            await store.setRootOrder(paths)
             observation = await store.primaryRootReadinessObservation(orderedPaths: paths)
             _ = try dependencies()
         }

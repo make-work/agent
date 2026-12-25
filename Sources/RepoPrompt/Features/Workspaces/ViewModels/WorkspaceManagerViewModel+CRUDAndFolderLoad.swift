@@ -1050,7 +1050,9 @@ extension WorkspaceManagerViewModel {
         guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else { return }
         let pathsToLoad = Self.loadableRepoPaths(for: workspace)
         let rootLoadRequests = uniqueWorkspaceRootLoadRequests(for: pathsToLoad)
-        await fileManager.workspaceFileContextStore.setRootOrder(pathsToLoad)
+        await fileManager.workspaceFileContextStore.setRootOrder(
+            Self.loadableRepoPaths(for: self.workspace(withID: workspace.id) ?? workspace)
+        )
         guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else { return }
         let maxConcurrentLoads = Self.boundedWorkspaceRootLoadLimit(forRootCount: rootLoadRequests.count)
         var loadedRootCount = 0

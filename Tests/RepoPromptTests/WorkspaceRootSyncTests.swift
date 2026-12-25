@@ -202,10 +202,11 @@ final class WorkspaceRootSyncTests: XCTestCase {
         }
         let viewModel = WorkspaceFilesViewModel()
         let workspace = WorkspaceModel(name: "Shown Roots", repoPaths: urls.map(\.path))
+        let store = viewModel.workspaceFileContextStore
+        await store.setRootOrder(workspace.repoPaths)
         // B loads first, but the workspace lists A first.
         try await viewModel.loadFolder(at: urls[1], for: workspace)
         try await viewModel.loadFolder(at: urls[0], for: workspace)
-        let store = viewModel.workspaceFileContextStore
         XCTAssertEqual(store.shownRoots.map(\.name), ["A", "B"])
         XCTAssertEqual(store.shownRoots.map(\.id), viewModel.visibleRootFolders.map(\.id))
 
@@ -221,6 +222,29 @@ final class WorkspaceRootSyncTests: XCTestCase {
         await fulfillment(of: [showsOtherStore], timeout: 10)
         XCTAssertEqual(names, [["A", "B"], []])
         subscription.cancel()
+        await store.unloadRoots(ids: store.shownRoots.map(\.id))
+    }
+
+    func testRefreshWithAnOlderCopyKeepsTheCurrentRootOrder() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RepoPromptRootSyncTests")
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urls = ["A", "B"].map { directory.appendingPathComponent($0) }
+        let viewModel = WorkspaceFilesViewModel()
+        let store = viewModel.workspaceFileContextStore
+        let olderCopy = WorkspaceModel(name: "Refresh", repoPaths: urls.map(\.path))
+        for url in urls {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try await viewModel.loadFolder(at: url, for: olderCopy)
+        }
+        // Another window has reordered the project since this copy was taken.
+        await store.setRootOrder(olderCopy.repoPaths.reversed())
+
+        for forceRefresh in [false, true] {
+            await viewModel.refreshContents(model: olderCopy, forceRefresh: forceRefresh)
+            XCTAssertEqual(store.shownRoots.map(\.name), ["B", "A"])
+        }
         await store.unloadRoots(ids: store.shownRoots.map(\.id))
     }
 

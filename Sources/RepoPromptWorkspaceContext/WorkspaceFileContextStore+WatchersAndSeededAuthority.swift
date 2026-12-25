@@ -33,7 +33,7 @@ extension WorkspaceFileContextStore {
     /// Folders missing from `paths` follow the listed ones, in the order they were loaded.
     package func setRootOrder(_ paths: [String]) {
         shownRootOrder = Dictionary(
-            paths.enumerated().map { (StandardizedPath.absolute($1).lowercased(), $0) },
+            paths.enumerated().map { (StandardizedPath.absolute($1), $0) },
             uniquingKeysWith: { first, _ in first }
         )
         publishShownRoots()
@@ -48,7 +48,7 @@ extension WorkspaceFileContextStore {
             let isInUse = rootRetentionCounts[lifetime, default: 0] > 0
                 || (rootPresentations[lifetime]?.attachmentGeneration ?? 0) > 0
             guard isInUse, !deferredRootUnloads.contains(lifetime) else { return nil }
-            return ((shownRootOrder[state.root.standardizedFullPath.lowercased()] ?? .max, offset), state.root)
+            return ((shownRootOrder[state.root.standardizedFullPath] ?? .max, offset), state.root)
         }
         .sorted { $0.position < $1.position }
         .map(\.root)

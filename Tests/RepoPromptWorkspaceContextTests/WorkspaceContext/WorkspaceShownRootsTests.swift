@@ -38,6 +38,23 @@ final class WorkspaceShownRootsTests: XCTestCase {
         await store.unloadRoot(id: a)
     }
 
+    func testFoldersThatDifferOnlyInCaseKeepTheirOwnPosition() async throws {
+        let store = WorkspaceFileContextStore()
+        let parent = try makeTestDirectory()
+        let upper = parent.appendingPathComponent("Project")
+        try FileManager.default.createDirectory(at: upper, withIntermediateDirectories: true)
+        let other = try makeTestDirectory()
+        // `project` is only listed, because most Macs cannot hold both folders.
+        await store.setRootOrder([parent.appendingPathComponent("project").path, other.path, upper.path])
+
+        let upperLoad = try await load(upper, in: store)
+        let otherLoad = try await load(other, in: store)
+        await attach(upperLoad, in: store)
+        await attach(otherLoad, in: store)
+        XCTAssertEqual(store.shownRoots.map(\.id), [otherLoad.root.id, upperLoad.root.id])
+        await store.unloadRoots(ids: store.shownRoots.map(\.id))
+    }
+
     func testRootHeldWithoutAWindowIsShownAndStaysWhenAWindowOpens() async throws {
         let store = WorkspaceFileContextStore()
         let directory = try makeTestDirectory()

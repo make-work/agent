@@ -544,9 +544,6 @@ extension WorkspaceFilesViewModel {
                         await rootLoadDidAttachRootShellHandler(stdRootPath, workspaceRootRecord.id)
                     }
                 #endif
-                if rootKind == .user {
-                    await presentation.store.setRootOrder(workspace.repoPaths)
-                }
                 try validateRootLoadToken(loadToken)
                 rootShellLoadedPaths.insert(stdRootPath)
                 invalidateStaticSnapshot(forRootFullPath: rootFolderVM.standardizedFullPath)
@@ -969,7 +966,6 @@ extension WorkspaceFilesViewModel {
 
         // Keep UI and internal order in sync with the workspace config.
         let didReorderRoots = reorderRootFolders(to: model.repoPaths)
-        await workspaceFileContextStore.setRootOrder(model.repoPaths)
 
         // If this refresh genuinely unloaded/reloaded roots, emit one final broad
         // invalidation after the in-place work settles. Pure soft refreshes and
