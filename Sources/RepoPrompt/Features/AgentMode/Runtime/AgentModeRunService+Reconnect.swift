@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptSettingsCore
 
 extension AgentModeRunService {
     /// An open menu can survive a rebind, process replacement, or even a complete warm turn.
@@ -115,5 +116,32 @@ extension AgentModeRunService {
             return false
         }
         return true
+    }
+
+    /// Stops the process of a chat whose provider is switched off, once the chat is idle. The
+    /// conversation, its model and any unsent text stay. Call it when the switch goes off, and again
+    /// whenever a run of the chat ends, because a running turn is left to finish.
+    /// - Returns: Whether a process was stopped.
+    @discardableResult
+    func retireIdleProvider(of session: AgentTabSession, in scope: AgentSessionRuntimeStore.Scope) async -> Bool {
+        func isSwitchedOff() -> Bool {
+            session.selectedAgent.optionalFeature.map { !GlobalSettingsStore.sharedOptionalFeatures().isOn($0) } ?? false
+        }
+        guard isSwitchedOff() else { return false }
+        if let ended = session.lastTerminalCommitRevision {
+            await terminalCommitBarrier.awaitTerminalTeardown(for: ended.ownership, lifecycle: session.runLifecycle)
+        }
+        await scope.continuation.drainPendingStarts(for: session)
+        if let runID = session.runID {
+            try? await scope.executableHost?.route.toolExecutionRuntime.awaitNoActiveToolExecutions(runID: runID)
+        }
+        // The user may have switched it back on meanwhile.
+        guard isSwitchedOff(), let command = try? scope.admit(session: session),
+              let target = ReconnectTarget(command), let links = scope.linkExecution,
+              let claim = links.claimEmptyComposer(
+                  sessionID: command.identity.sessionID, tabID: session.tabID, session: session
+              ) else { return false }
+        defer { links.releaseComposerSubmitClaim(claim) }
+        return await reconnect(target, claim: claim, presentationCurrent: isSwitchedOff)
     }
 }

@@ -31,7 +31,7 @@ final class AgentModeRunService {
     private let codexRunner: CodexIntegratedAgentModeRunner
     private let claudeRunner: ClaudeIntegratedAgentModeRunner
     private let acpRunner: ACPIntegratedAgentModeRunner
-    private let terminalCommitBarrier: AgentRunTerminalCommitBarrier
+    let terminalCommitBarrier: AgentRunTerminalCommitBarrier
 
     /// Capture before suspension. The barrier remains the producer owner; a host drain retains
     /// this receipt rather than looking up a later run's teardown by tab ID.
