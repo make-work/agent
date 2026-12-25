@@ -194,8 +194,8 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
 
         func write(
             payload: AgentSession? = nil,
-            storageIsCurrent: () async -> Bool = { true },
-            observingPhase: ((AgentSessionRequiredSavePhase) -> Void)? = nil,
+            storageIsCurrent: AgentSessionPayloadWriter.StorageCurrencyCheck = { true },
+            observingPhase: AgentSessionPayloadWriter.PhaseObserver? = nil,
             saver: AgentSessionPayloadWriter.Saver
         ) async throws -> AgentSessionPayloadWriter.Outcome {
             try await AgentSessionPayloadWriter.write(

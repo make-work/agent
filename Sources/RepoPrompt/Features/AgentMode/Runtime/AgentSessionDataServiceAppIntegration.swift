@@ -47,7 +47,7 @@ enum AgentSessionDataServiceAppIntegration {
     static func installHooks() {
         _ = hookInstallation
         if AgentRuntimeCatalogAdvertisementSignal.onChange == nil {
-            AgentRuntimeCatalogAdvertisementSignal.onChange = { sessionID in
+            AgentRuntimeCatalogAdvertisementSignal.onChange = { @Sendable sessionID in
                 if let sessionID {
                     ServerNetworkManager.catalogAdvertisementDidChange(forSessionID: sessionID)
                 } else {

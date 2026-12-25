@@ -144,13 +144,13 @@ enum AgentSessionHydrationRuntime {
         }
     }
 
-    struct Selection {
+    struct Selection: Equatable, Sendable {
         let agent: AgentProviderKind
         let modelRaw: String
         let explicitReasoningEffortRaw: String?
     }
 
-    static func selection(
+    nonisolated static func selection(
         for payload: AgentSessionHydrationPayload,
         availability: AgentModelCatalog.AvailabilityContext,
         codexDynamicModels: [CodexAppServerClient.RemoteModel]?
@@ -186,13 +186,14 @@ enum AgentSessionHydrationRuntime {
         codexPolicy: AgentCodexSelectionPolicy,
         indexedPlacement: AgentSessionIndexEntry?,
         codex: CodexAgentModeCoordinator,
-        claude: ClaudeAgentModeCoordinator
+        claude: ClaudeAgentModeCoordinator,
+        availableWorkflows: [AgentWorkflowDefinition]? = nil
     ) -> Bool {
         let scope = attempt.writer.scope
         let session = attempt.writer.session
         guard let applied = apply(
             payload, attempt: attempt, selection: selection, codexPolicy: codexPolicy,
-            indexedPlacement: indexedPlacement, usage: scope.usage
+            indexedPlacement: indexedPlacement, usage: scope.usage, availableWorkflows: availableWorkflows
         ) else { return false }
         // Field application advances the source revision. Subsequent stages must check the
         // incarnation/binding, not the pre-application source revision. Recheck after each
@@ -256,7 +257,8 @@ enum AgentSessionHydrationRuntime {
         selection: Selection,
         codexPolicy: AgentCodexSelectionPolicy,
         indexedPlacement: AgentSessionIndexEntry?,
-        usage: AgentSessionUsageRuntime
+        usage: AgentSessionUsageRuntime,
+        availableWorkflows: [AgentWorkflowDefinition]? = nil
     ) -> AppliedPayload? {
         let session = attempt.writer.session
         let expected = attempt.transition
@@ -397,9 +399,11 @@ enum AgentSessionHydrationRuntime {
                 session.attachmentNotice = (UUID(), "Could not restore \(missing.count) queued file(s). Reattach them before sending.")
                 session.isDirty = true
             }
-            let workflow = entries.count == 1 && session.selectedWorkflow == nil ? entries.first?.workflowID.flatMap { id in
-                AgentWorkflowStore.shared.allWorkflows.first { $0.id == id }
-            } : nil
+            let workflow: AgentWorkflowDefinition? = if entries.count == 1, session.selectedWorkflow == nil, let id = entries.first?.workflowID {
+                (availableWorkflows ?? AgentWorkflowStore.shared.allWorkflows).first { $0.id == id }
+            } else {
+                nil
+            }
             guard attempt.writer.scope.drafts.restoreRejectedSubmission(
                 session: session, draftText: entries.map { $0.reviewText(selecting: workflow?.id) }
                     .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n"),

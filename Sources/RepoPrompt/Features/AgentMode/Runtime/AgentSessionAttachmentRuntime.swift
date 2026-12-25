@@ -22,14 +22,17 @@ final class AgentSessionAttachmentRuntime {
     }
 
     struct Configuration {
-        let location: (AgentTabSession) -> AgentSessionAttachmentLocation?
-        let locationIsCurrent: (AgentSessionAttachmentLocation, AgentTabSession) async -> Bool
+        typealias LocationProvider = @MainActor (AgentTabSession) -> AgentSessionAttachmentLocation?
+        typealias LocationValidator = @MainActor (AgentSessionAttachmentLocation, AgentTabSession) async -> Bool
+
+        let location: LocationProvider
+        let locationIsCurrent: LocationValidator
         /// Legacy reservations already own their move destination, even after presentation
         /// changes. Canonical storage additionally requires a fresh authority read before IO.
         var requiresCurrentLocationBeforeIO = false
 
         static func canonical(
-            location: @escaping (AgentTabSession) -> AgentSessionAttachmentLocation?
+            location: @escaping LocationProvider
         ) -> Self {
             .init(location: location, locationIsCurrent: { captured, session in
                 guard let current = location(session) else { return false }
@@ -42,7 +45,7 @@ final class AgentSessionAttachmentRuntime {
     var configuration: Configuration?
     var clearsConsumedFiles = true
     var limits: AgentSessionAttachmentStore.Limits = .standard
-    var invalidatePreviews: (([String]) -> Void)?
+    var invalidatePreviews: (@Sendable ([String]) -> Void)?
     private struct Retention {
         let task: Task<Void, Never>
         let sessionID: UUID
@@ -159,7 +162,7 @@ final class AgentSessionAttachmentRuntime {
         let store = AgentSessionAttachmentStore(rootURL: root, limits: limits)
         let restoration = session.currentRestorationBindingToken
         let token = UUID()
-        let task = Task { @MainActor [self, scope, session] in
+        let task = Task { [self, scope, session] in
             defer {
                 retentionTasks[token] = nil
                 scope.noteSettlementChanged()
@@ -206,7 +209,7 @@ final class AgentSessionAttachmentRuntime {
         let binding = session.persistentSessionBindingIdentity
         let restoration = session.currentRestorationBindingToken
         let token = UUID()
-        let task = Task { @MainActor [self, scope, session] in
+        let task = Task { [self, scope, session] in
             defer {
                 retentionTasks[token] = nil
                 scope.noteSettlementChanged()

@@ -6,11 +6,46 @@ import RepoPromptAgentRuntime
 /// This value owns no catalog, selected tab, binding map or lifetime; reads must remain current.
 @MainActor
 struct AgentSessionStorageInputs {
+    typealias WorkspaceLookup = @MainActor (UUID) -> WorkspaceModel?
+    typealias DisplayNameLookup = AgentSessionPersistenceRuntime.Composition.DisplayNameLookup
+    typealias Flag = AgentSessionPersistenceRuntime.Composition.Flag
+    typealias AttachmentDirectoryLookup = @MainActor () -> URL?
+    typealias SaveAdmissionCheck = AgentSessionPersistenceRuntime.Composition.SaveAdmissionCheck
+
     let workspaceID: UUID
-    let workspaceWithID: (UUID) -> WorkspaceModel?
-    let displayName: (UUID) -> String
-    let isSuppressed: () -> Bool
-    let attachmentWorkspaceDirectory: () -> URL?
+    let workspaceWithID: WorkspaceLookup
+    let displayName: DisplayNameLookup
+    let isSuppressed: Flag
+    let attachmentWorkspaceDirectory: AttachmentDirectoryLookup
+
+    init(
+        workspaceID: UUID,
+        workspaceWithID: @escaping WorkspaceLookup,
+        displayName: @escaping DisplayNameLookup,
+        isSuppressed: @escaping Flag,
+        attachmentWorkspaceDirectory: @escaping AttachmentDirectoryLookup
+    ) {
+        self.workspaceID = workspaceID
+        self.workspaceWithID = workspaceWithID
+        self.displayName = displayName
+        self.isSuppressed = isSuppressed
+        self.attachmentWorkspaceDirectory = attachmentWorkspaceDirectory
+    }
+
+    init(
+        workspace: WorkspaceModel,
+        displayName: String = AgentSessionRestoreSupport.normalizedSessionTitle(nil),
+        isSuppressed: Bool,
+        attachmentWorkspaceDirectory: URL?
+    ) {
+        self.init(
+            workspaceID: workspace.id,
+            workspaceWithID: { $0 == workspace.id ? workspace : nil },
+            displayName: { _ in displayName },
+            isSuppressed: { isSuppressed },
+            attachmentWorkspaceDirectory: { attachmentWorkspaceDirectory }
+        )
+    }
 
     var workspace: WorkspaceModel? {
         guard let workspace = workspaceWithID(workspaceID), workspace.id == workspaceID else { return nil }
@@ -23,11 +58,11 @@ struct AgentSessionStorageInputs {
     /// flushes. A required flush must not silently qualify an unconfigured new session.
     func persistenceComposition(
         scope: AgentSessionRuntimeStore.Scope,
-        saveAdmission: @escaping (AgentTabSession) -> String? = { _ in nil },
+        saveAdmission: @escaping SaveAdmissionCheck = { _ in nil },
         canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage? = nil
     ) -> AgentSessionPersistenceRuntime.Composition {
         precondition(canonicalStorage == nil || canonicalStorage?.workspaceID == workspaceID)
-        let currentWriter: (AgentTabSession) -> AgentSessionRuntimeStore.Writer? = { [weak scope] session in
+        let currentWriter: @MainActor (AgentTabSession) -> AgentSessionRuntimeStore.Writer? = { [weak scope] session in
             guard let scope, scope.sessions[session.tabID] === session,
                   let id = session.activeAgentSessionID,
                   case let .unique(writer) = scope.resolveWriter(sessionID: id, expectedWorkspaceID: workspaceID),
@@ -35,7 +70,7 @@ struct AgentSessionStorageInputs {
             return writer
         }
         return .init(
-            workspace: { workspace }, workspaceWithID: workspaceWithID, displayName: displayName,
+            workspace: { workspace }, workspaceWithID: { workspaceWithID($0) }, displayName: displayName,
             isSuppressed: isSuppressed, bypassesSuppression: { false }, isPreparedSavedHost: { true },
             saveAdmission: saveAdmission,
             creationIsCurrent: { handle in
@@ -71,7 +106,7 @@ struct AgentSessionStorageInputs {
     static func canonicalAttachmentConfiguration(
         storage: AgentSessionPersistenceRuntime.CanonicalStorage,
         workspaceDirectory: URL, isSuppressed: Bool,
-        resourcesAreCurrent: @escaping () -> Bool
+        resourcesAreCurrent: @escaping Flag
     ) async throws -> AgentSessionAttachmentRuntime.Configuration {
         guard resourcesAreCurrent(),
               let workspace = await storage.readWorkspace(storage.workspaceID), workspace.id == storage.workspaceID,
@@ -102,7 +137,7 @@ struct AgentSessionStorageInputs {
         }, requiresCurrentLocationBeforeIO: true)
     }
 
-    static func retainedAttachmentsRoot(workspace: (any AgentSessionWorkspaceTarget)?, isSuppressed: Bool) -> URL? {
+    nonisolated static func retainedAttachmentsRoot(workspace: (any AgentSessionWorkspaceTarget)?, isSuppressed: Bool) -> URL? {
         guard !isSuppressed, let workspace else { return nil }
         let folder = WorkspaceSessionSidecarMigration
             .workspaceDirectory(for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())

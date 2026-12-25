@@ -222,14 +222,35 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
             for change in Change.allCases {
                 let f = try Fixture()
                 let runtime = f.scope.attachments
+                @MainActor
+                final class CanonicalReadState {
+                    var workspace: WorkspaceModel
+                    var reads = 0
+                    var missing = false
+                    var resourcesCurrent = true
+
+                    init(_ workspace: WorkspaceModel) {
+                        self.workspace = workspace
+                    }
+
+                    func read(
+                        id: UUID, expectedID: UUID, validationRead: Int, gate: TestReleaseFence
+                    ) async -> WorkspaceModel? {
+                        XCTAssertEqual(id, expectedID)
+                        reads += 1
+                        if reads == validationRead {
+                            await gate.enterAndWait()
+                        }
+                        return missing ? nil : workspace
+                    }
+                }
                 var workspace = WorkspaceModel(
                     id: f.workspaceID, dateModified: Date(), name: "Canonical attachments",
                     repoPaths: [], lastUsed: Date(), composeTabs: []
                 )
                 workspace.customStoragePath = f.root.appendingPathComponent("canonical")
-                var reads = 0
-                var missing = false
-                var resourcesCurrent = true
+                let readState = CanonicalReadState(workspace)
+                let expectedWorkspaceID = f.workspaceID
                 let gate = TestReleaseFence(name: "canonical attachment read \(validationRead) \(change)")
                 addTeardownBlock {
                     gate.release()
@@ -237,13 +258,10 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
                     try? FileManager.default.removeItem(at: f.root)
                 }
                 let configuration = try await AgentSessionStorageInputs.canonicalAttachmentConfiguration(
-                    storage: .init(workspaceID: f.workspaceID, readWorkspace: { id in
-                        XCTAssertEqual(id, f.workspaceID)
-                        reads += 1
-                        if reads == validationRead { await gate.enterAndWait() }
-                        return missing ? nil : workspace
+                    storage: .init(workspaceID: expectedWorkspaceID, readWorkspace: { id in
+                        await readState.read(id: id, expectedID: expectedWorkspaceID, validationRead: validationRead, gate: gate)
                     }), workspaceDirectory: f.root, isSuppressed: false,
-                    resourcesAreCurrent: { resourcesCurrent }
+                    resourcesAreCurrent: { readState.resourcesCurrent }
                 )
                 runtime.configuration = configuration
                 let location = try XCTUnwrap(configuration.location(f.session))
@@ -261,9 +279,9 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
                 case .membership:
                     f.scope.replaceSessions([:])
                     f.scope.replaceSessions([f.session.tabID: f.session])
-                case .storage: workspace.customStoragePath = f.root.appendingPathComponent("successor")
-                case .missing: missing = true
-                case .resources: resourcesCurrent = false
+                case .storage: readState.workspace.customStoragePath = f.root.appendingPathComponent("successor")
+                case .missing: readState.missing = true
+                case .resources: readState.resourcesCurrent = false
                 }
                 let waiter = Task { await runtime.waitForRetention(for: f.session) }
                 waiter.cancel()
@@ -339,6 +357,37 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
         f = nil
         XCTAssertTrue(store.attachmentSweepProtection().sessionIDs.isEmpty)
         XCTAssertTrue(store.attachmentSweepProtection().temporaryPaths.isEmpty)
+    }
+
+    func testInvalidatePreviewsAcceptsSendableCallbackAndReportsMovedPaths() async throws {
+        let f = try Fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        final class InvalidatedPathsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var paths: [String] = []
+
+            func append(_ newPaths: [String]) {
+                lock.lock()
+                paths.append(contentsOf: newPaths)
+                lock.unlock()
+            }
+
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return paths
+            }
+        }
+        let invalidated = InvalidatedPathsBox()
+        let runtime = f.scope.attachments
+        runtime.invalidatePreviews = { paths in
+            invalidated.append(paths)
+        }
+        let originalPath = try XCTUnwrap(AgentImageAttachmentAvailabilityResolver.path(for: f.attachment))
+        let reservation = runtime.reserveAttachmentsForTurn([f.attachment], session: f.session)
+        runtime.finalizeAttachmentsForTurn(for: f.session, reservationID: reservation, disposition: .deleteFiles)
+        await runtime.waitForRetention()
+        XCTAssertTrue(invalidated.snapshot().contains(originalPath))
     }
 
     @MainActor
