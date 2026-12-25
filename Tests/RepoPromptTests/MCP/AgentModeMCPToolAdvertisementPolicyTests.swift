@@ -129,7 +129,7 @@ final class AgentModeMCPToolAdvertisementPolicyTests: XCTestCase {
         }
         defaults.set(["read_file"], forKey: "mcp.disabledTools")
         let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: file))
-        settings.setFeatures([.contextBuilder: false])
+        settings.setFeatures([.contextBuilder: false, .history: true])
 
         let store = ToolAvailabilityStore(defaults: defaults, settings: settings)
         XCTAssertEqual(store.effectiveDisabledTools, ["read_file", "context_builder"])
@@ -217,7 +217,7 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
 
         func testSwitchedOffToolsLeaveEveryListAndStaleCallsSayWhy() async throws {
             let settings = GlobalSettingsStore.shared
-            defer { settings.setFeatures([.contextBuilder: true, .history: true]) }
+            defer { settings.setFeatures([.contextBuilder: true, .history: false]) }
             let refusals = [
                 "context_builder": "Context Builder is turned off. Turn it on in Settings → Experimental.",
                 "history": "Session history is turned off. Turn it on in Settings → Experimental."

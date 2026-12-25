@@ -824,7 +824,7 @@ enum SettingsTab: String, CaseIterable {
         case .experimental:
             [
                 "toolbar buttons", "interview", "re-prompt", "reprompt", "model router", "auto effort", "code maps", "computer use",
-                "@-mention", "mention menu"
+                "features", "providers", "turn off", "mobile remote", "context builder", "spotlight", "session history", "branch switcher"
             ]
         case .telemetry:
             ["telemetry", "privacy", "crash", "diagnostics", "sentry"]

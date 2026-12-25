@@ -6745,6 +6745,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
     #endif
 
     private func withFixture(computerUseReady: Bool = false, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, _ body: (Fixture) async throws -> Void) async throws {
+        GlobalSettingsStore.shared.setFeatures([.history: true])
+        defer { GlobalSettingsStore.shared.setFeatures([.history: false]) }
         let fixture = try await makeFixture(computerUseReady: computerUseReady, sourceAutoEditEnabled: sourceAutoEditEnabled, isolatedRepository: isolatedRepository)
         do {
             try await body(fixture)

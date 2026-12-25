@@ -368,8 +368,8 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
 
     func testSwitchingOffCancelsAndDrainsARunningRun() async {
         let settings = GlobalSettingsStore.shared
-        defer { settings.setFeatures([.contextBuilder: true, .history: true]) }
-        settings.setFeatures([.contextBuilder: true])
+        defer { settings.setFeatures([.contextBuilder: true, .history: false]) }
+        settings.setFeatures([.contextBuilder: true, .history: true])
         let window = makeWindow()
         let viewModel = window.contextBuilderAgentViewModel
         let provider = GatedHeadlessAgentProvider()

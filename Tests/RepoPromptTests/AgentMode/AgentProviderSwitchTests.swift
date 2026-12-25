@@ -523,7 +523,7 @@ import RepoPromptAgentRuntime
         @MainActor
         func testHandoverOffersTheHistoryToolOnlyWhileItIsOn() {
             let settings = GlobalSettingsStore.shared
-            defer { settings.setFeatures([.history: true]) }
+            defer { settings.setFeatures([.history: false]) }
             let viewModel = AgentModeViewModel(
                 testWindowID: -991,
                 testWorkspacePath: FileManager.default.currentDirectoryPath,

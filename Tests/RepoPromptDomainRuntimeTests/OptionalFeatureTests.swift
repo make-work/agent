@@ -6,7 +6,7 @@ final class OptionalFeatureTests: XCTestCase {
     func testUntouchedProfileStartsOnlyTheAgreedFeatures() {
         let snapshot = OptionalFeatureSnapshot()
         let on = Set(OptionalFeature.allCases.filter { snapshot.isOn($0) })
-        XCTAssertEqual(on, [.contextBuilder, .spotlight, .operatorPresence, .history])
+        XCTAssertEqual(on, [.contextBuilder, .spotlight, .operatorPresence])
     }
 
     func testStoredChoiceBeatsEvidenceAndEvidenceBeatsDefault() {
@@ -38,8 +38,8 @@ final class OptionalFeatureTests: XCTestCase {
     }
 
     func testOnlyToolsOfSwitchedOffFeaturesAreSuppressed() {
-        XCTAssertEqual(OptionalFeatureSnapshot().suppressedToolNames, [])
-        XCTAssertEqual(OptionalFeatureSnapshot(stored: [.history: false]).suppressedToolNames, ["history"])
+        XCTAssertEqual(OptionalFeatureSnapshot().suppressedToolNames, ["history"])
+        XCTAssertEqual(OptionalFeatureSnapshot(stored: [.history: true]).suppressedToolNames, [])
         XCTAssertEqual(
             OptionalFeatureSnapshot(stored: [.history: false, .contextBuilder: false]).suppressedToolNames,
             ["history", "context_builder"]
@@ -57,7 +57,7 @@ final class OptionalFeatureTests: XCTestCase {
         let refusal = try XCTUnwrap(snapshot.refusal(for: .openRouter))
         XCTAssertEqual(
             refusal,
-            "OpenRouter is turned off. Turn it on in Settings → OpenRouter, or choose another model."
+            "OpenRouter is turned off. Turn it on in Settings → Experimental, or choose another model."
         )
         XCTAssertEqual(AIProviderError.providerDisabled(detail: refusal).localizedDescription, refusal)
     }

@@ -39,19 +39,6 @@ package enum OptionalFeature: String, CaseIterable {
         }
     }
 
-    /// The Settings tab that holds this feature's switch.
-    package var settingsLocation: String {
-        switch self {
-        case .mobileRemote: "Remote"
-        case .contextBuilder, .spotlight, .history, .branchSwitcher: "Experimental"
-        case .operatorPresence: "Operator Presence"
-        case .openCode, .cursor, .devin, .grokBuild, .compatibleBackends: "CLI Providers"
-        case .openRouter: "OpenRouter"
-        case .customEndpoint: "Custom API"
-        case .azure, .otherHTTP: "API Providers"
-        }
-    }
-
     package var isProvider: Bool {
         switch self {
         case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .history, .branchSwitcher: false
@@ -63,8 +50,8 @@ package enum OptionalFeature: String, CaseIterable {
     /// Used when the user has made no choice and, for a provider, nothing shows it is in use.
     package var isOnByDefault: Bool {
         switch self {
-        case .contextBuilder, .spotlight, .operatorPresence, .history: true
-        case .mobileRemote, .branchSwitcher, .openCode, .cursor, .devin, .grokBuild, .compatibleBackends,
+        case .contextBuilder, .spotlight, .operatorPresence: true
+        case .mobileRemote, .history, .branchSwitcher, .openCode, .cursor, .devin, .grokBuild, .compatibleBackends,
              .openRouter, .customEndpoint, .azure, .otherHTTP: false
         }
     }
@@ -144,7 +131,7 @@ package struct OptionalFeatureSnapshot: Equatable, Sendable {
     /// Why a request for this feature is refused, or `nil` while it is on.
     package func refusal(for feature: OptionalFeature) -> String? {
         guard !isOn(feature) else { return nil }
-        let remedy = "\(feature.name) is turned off. Turn it on in Settings → \(feature.settingsLocation)"
+        let remedy = "\(feature.name) is turned off. Turn it on in Settings → Experimental"
         return feature.isProvider ? "\(remedy), or choose another model." : "\(remedy)."
     }
 
