@@ -186,8 +186,8 @@ package final class AgentSessionHostDrainRuntime {
             scope.retainDrain(self)
         }
         for session in sessions {
-            session.monitorReadinessChangePublisher.sink { [weak scope] _ in
-                Task { @MainActor [weak scope] in scope?.noteSettlementChanged() }
+            session.monitorReadinessChangePublisher.sink { @Sendable [weak scope] _ in
+                Task { [weak scope] in await scope?.noteSettlementChanged() }
             }.store(in: &observations)
         }
     }
@@ -267,6 +267,7 @@ package final class AgentSessionHostDrainRuntime {
             membership: membership.identity, sessionID: writer.identity.sessionID, outcome: retained
         )
         outcome = retained
+        scope.store.refreshUnsettledExecutionSnapshot()
         recoveryObserver?(retained)
     }
 
@@ -310,6 +311,7 @@ package final class AgentSessionHostDrainRuntime {
             }
             task = nil
             outcome = result
+            scope.store.refreshUnsettledExecutionSnapshot()
             let completions = waiters.values
             waiters.removeAll()
             for completion in completions {
@@ -359,10 +361,14 @@ package final class AgentSessionHostDrainRuntime {
                 }
             }
         } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.waiters.removeValue(forKey: id)?.resume(returning: .cancelled)
+            Task { [weak self] in
+                await self?.cancelWaiter(id)
             }
         }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        waiters.removeValue(forKey: id)?.resume(returning: .cancelled)
     }
 
     /// One total budget; all hosts start before waiting on any one of them. The strong snapshot
@@ -386,7 +392,7 @@ package final class AgentSessionHostDrainRuntime {
         let tasks = participants.filter {
             !releasedParticipants.contains(ObjectIdentifier($0.session)) && (onlyDeletedSessionID == nil || $0.sessionID == onlyDeletedSessionID)
         }.map { participant in
-            Task { @MainActor [self] in
+            Task { [self] in
                 let result: Outcome
                 if let removal = participant.overlappingRemoval {
                     // An overlapping Quit joins the original single-session acknowledgement.

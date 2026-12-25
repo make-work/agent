@@ -12,8 +12,8 @@ extension AgentSessionRuntimeHost {
         selection: AgentModelCatalog.NormalizedAgentSelection,
         reasoningEffortRaw: String?,
         parameters: [ACPModelParameterSelection],
-        beforeCommit: (() async -> Void)? = nil,
-        requireAdmission: () throws -> Void
+        beforeCommit: (@MainActor () async -> Void)? = nil,
+        requireAdmission: @MainActor () throws -> Void
     ) async throws {
         func requireProviderSwitchPermission() throws {
             let differs = selection.agent != session.selectedAgent || selection.modelRaw != session.selectedModelRaw

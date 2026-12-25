@@ -172,6 +172,6 @@ final class AgentSessionHostStartupResources {
 
     #if DEBUG
         /// Holds the real authority check; it cannot bypass or supply its result.
-        var test_beforeValidation: (() async -> Void)?
+        var test_beforeValidation: (@MainActor () async -> Void)?
     #endif
 }

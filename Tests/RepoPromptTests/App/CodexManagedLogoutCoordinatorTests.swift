@@ -1,7 +1,9 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
 import RepoPromptSecureStorage
+import RepoPromptSettingsCore
 import XCTest
 
 @MainActor
@@ -50,6 +52,48 @@ final class CodexManagedLogoutCoordinatorTests: XCTestCase {
         XCTAssertTrue(CodexManagedSignOutConfirmation.shouldProceed(with: .stopSessionsAndSignOut))
         XCTAssertEqual(CodexManagedSignOutConfirmation.cancelTitle, "Cancel")
         XCTAssertEqual(CodexManagedSignOutConfirmation.confirmTitle, "Stop Sessions & Sign Out")
+    }
+
+    func testSharedSessionSettingsSnapshotReadsCodexPreferencesOffMain() async {
+        let workspaceID = UUID()
+        let mainSnapshot = GlobalSettingsStore.shared.sessionSettings()
+        let offMain = await Task.detached {
+            let snapshot = GlobalSettingsStore.sharedSessionSettings()
+            return (
+                snapshot: snapshot,
+                goalEnabled: CodexGoalSupport.isEnabled(persistedValue: snapshot.codexGoalSupportEnabledStored),
+                reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled(
+                    persistedValue: snapshot.codexReasoningSummariesEnabledStored
+                ),
+                memoriesEnabled: CodexMemories.isEnabled(persistedValue: snapshot.codexMemoriesEnabledStored),
+                computerUseEnabled: CodexComputerUseWorkflow.isEnabled(
+                    persistedValue: snapshot.codexComputerUseEnabledStored
+                ),
+                strictHookMode: snapshot.codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
+            )
+        }.value
+
+        XCTAssertEqual(offMain.snapshot, mainSnapshot)
+        XCTAssertEqual(
+            offMain.goalEnabled,
+            CodexGoalSupport.isEnabled(persistedValue: mainSnapshot.codexGoalSupportEnabledStored)
+        )
+        XCTAssertEqual(
+            offMain.reasoningSummariesEnabled,
+            CodexReasoningSummaries.isEnabled(persistedValue: mainSnapshot.codexReasoningSummariesEnabledStored)
+        )
+        XCTAssertEqual(
+            offMain.memoriesEnabled,
+            CodexMemories.isEnabled(persistedValue: mainSnapshot.codexMemoriesEnabledStored)
+        )
+        XCTAssertEqual(
+            offMain.computerUseEnabled,
+            CodexComputerUseWorkflow.isEnabled(persistedValue: mainSnapshot.codexComputerUseEnabledStored)
+        )
+        XCTAssertEqual(
+            offMain.strictHookMode,
+            mainSnapshot.codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
+        )
     }
 }
 

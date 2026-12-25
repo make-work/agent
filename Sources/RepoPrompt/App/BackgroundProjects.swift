@@ -4,7 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// A project whose agents stay loaded while no window shows it.
-struct BackgroundProject: Equatable, Identifiable {
+struct BackgroundProject: Equatable, Identifiable, Sendable {
     /// The workspace ID.
     let id: UUID
     let name: String
@@ -18,7 +18,8 @@ struct BackgroundProject: Equatable, Identifiable {
 extension WindowStatesManager {
     /// Projects with a retained agent host and no open window, most recently shown first.
     ///
-    /// Derived from the retained hosts and the open scenes, so there is no list to keep in step.
+    /// Derived from the store's read-only host snapshots and the open scenes, so there is no
+    /// list to keep in step and no direct access to live session actors.
     /// - Parameter closing: A window to treat as already closed.
     func backgroundProjects(closing: WindowState? = nil) -> [BackgroundProject] {
         guard !isTerminating else { return [] }
@@ -32,23 +33,14 @@ extension WindowStatesManager {
         }
         // Several hosts can serve one project, for example a window's host and an agent-started one.
         var found: [UUID: (project: BackgroundProject, lastPresentedAt: Date)] = [:]
-        for host in agentRuntimeStore.retainedExecutionHosts {
-            guard host.route.identity.kind == .independent, !host.route.isClosing, !host.scope.isRetiring,
-                  let activation = host.workspaceActivation, activation.owns(scope: host.scope, route: host.route),
-                  let workspaceID = activation.key.owner.workspaceID, !shown.contains(workspaceID)
-            else { continue }
-            let metadata = activation.workspaceLease?.snapshot.document.metadata
-            // An ephemeral workspace cannot be reopened, so there would be nothing to return to.
-            guard metadata?.isEphemeral != true else { continue }
-            // An unused tab has no saved session. It is not a reason to keep the app running.
-            let sessions = host.scope.sessions.values.filter { $0.activeAgentSessionID != nil }
-            guard !sessions.isEmpty else { continue }
-            let earlier = found[workspaceID]
-            found[workspaceID] = (
+        for host in agentRuntimeStore.backgroundProjectHostSnapshots() {
+            guard !shown.contains(host.workspaceID), host.hasBoundSessions else { continue }
+            let earlier = found[host.workspaceID]
+            found[host.workspaceID] = (
                 BackgroundProject(
-                    id: workspaceID,
-                    name: activation.oversightWorkspaceName ?? metadata?.name ?? "Untitled Project",
-                    isRunning: earlier?.project.isRunning == true || sessions.contains { $0.runState.isActive }
+                    id: host.workspaceID,
+                    name: host.workspaceName,
+                    isRunning: earlier?.project.isRunning == true || host.hasRunningBoundSession
                 ),
                 max(earlier?.lastPresentedAt ?? .distantPast, host.lastPresentedAt ?? .distantPast)
             )
@@ -73,6 +65,7 @@ final class BackgroundProjects: ObservableObject {
     private let openEmptyWindow: @MainActor () -> Void
     private var reopening: Set<UUID> = []
     private var observation: AnyCancellable?
+    private var runtimeObservationTask: Task<Void, Never>?
 
     init(
         manager: WindowStatesManager,
@@ -87,12 +80,24 @@ final class BackgroundProjects: ObservableObject {
         self.openWorkspace = openWorkspace
         self.openEmptyWindow = openEmptyWindow
         projects = manager.backgroundProjects()
-        // Windows opening or closing, a window switching workspace, and agent sessions changing.
+        // Windows opening or closing, and a window switching workspace.
+        // Schedule onto the next MainActor turn because `objectWillChange` fires before mutation commits.
         observation = manager.objectWillChange.map { _ in () }
             .merge(with: NotificationCenter.default.publisher(for: .repoPromptWindowInstanceNumberDidChange).map { _ in () })
-            .merge(with: manager.agentRuntimeStore.writerRunStateChanges.map { _ in () })
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refresh() }
+            .sink { [weak self] _ in
+                Task { [weak self] in self?.refresh() }
+            }
+        let hostChanges = manager.agentRuntimeStore.observeBackgroundProjectHostChanges()
+        runtimeObservationTask = Task { [weak self] in
+            for await _ in hostChanges {
+                guard !Task.isCancelled else { break }
+                self?.refresh()
+            }
+        }
+    }
+
+    deinit {
+        runtimeObservationTask?.cancel()
     }
 
     private func refresh() {

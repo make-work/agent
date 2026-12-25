@@ -17,6 +17,58 @@ package final class AgentSessionRuntimeStore {
     /// batches; never consulted by writer resolution, settlement, or command admission.
     package nonisolated let directory: AgentSessionDirectory
 
+    /// Value facts describing a retained independent host eligible for the background-projects menu.
+    // swiftformat:disable:next redundantSendable
+    package struct BackgroundProjectHostInfo: Equatable, Sendable {
+        package let workspaceID: UUID
+        package let workspaceName: String
+        package let lastPresentedAt: Date?
+
+        package init(workspaceID: UUID, workspaceName: String, lastPresentedAt: Date?) {
+            self.workspaceID = workspaceID
+            self.workspaceName = workspaceName
+            self.lastPresentedAt = lastPresentedAt
+        }
+    }
+
+    /// Any-thread read-only projection of one retained host for main-thread UI and app-lifecycle checks.
+    /// Carries no live session or host reference and never decides command admission.
+    // swiftformat:disable:next redundantSendable
+    package struct BackgroundProjectHostSnapshot: Equatable, Sendable {
+        package let scopeID: UUID
+        package let workspaceID: UUID
+        package let workspaceName: String
+        package let lastPresentedAt: Date?
+        package let hasBoundSessions: Bool
+        package let hasRunningBoundSession: Bool
+
+        package init(
+            scopeID: UUID,
+            workspaceID: UUID,
+            workspaceName: String,
+            lastPresentedAt: Date?,
+            hasBoundSessions: Bool,
+            hasRunningBoundSession: Bool
+        ) {
+            self.scopeID = scopeID
+            self.workspaceID = workspaceID
+            self.workspaceName = workspaceName
+            self.lastPresentedAt = lastPresentedAt
+            self.hasBoundSessions = hasBoundSessions
+            self.hasRunningBoundSession = hasRunningBoundSession
+        }
+    }
+
+    private struct BackgroundProjectHostsState: Sendable {
+        var hostsByScopeID: [UUID: BackgroundProjectHostSnapshot] = [:]
+        var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    }
+
+    private nonisolated static let sharedUnsettledExecutionLock = OSAllocatedUnfairLock(initialState: false)
+    private var mirrorsSharedUnsettledExecutionSnapshot = false
+    private nonisolated let unsettledExecutionLock = OSAllocatedUnfairLock(initialState: false)
+    private nonisolated let backgroundProjectHostsLock = OSAllocatedUnfairLock(initialState: BackgroundProjectHostsState())
+
     package init(
         deletionStatus: @escaping @MainActor (UUID) -> AgentSessionDeletionStatus,
         reconcileContextWindow: @escaping @MainActor (AgentTabSession) -> Void,
@@ -252,6 +304,7 @@ package final class AgentSessionRuntimeStore {
         package var drainLinkSendEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
         package var drainLinkStopEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
         package var drainWorktreeTransitions: @MainActor () async -> Void = {}
+        package var backgroundProjectHostInfo: @MainActor () -> BackgroundProjectHostInfo? = { nil }
 
         package init() {}
     }
@@ -293,6 +346,7 @@ package final class AgentSessionRuntimeStore {
         if scopes[id]?.value == nil {
             scopes.removeValue(forKey: id)
         }
+        removeBackgroundProjectHostSnapshot(scopeID: id)
         for sessionID in sessionIDs {
             removeScope(id, from: sessionID)
         }
@@ -302,11 +356,114 @@ package final class AgentSessionRuntimeStore {
         if hadSessions {
             noteWriterBindingsChanged()
         }
+        refreshUnsettledExecutionSnapshot()
     }
 
     package func noteDeletionStatusChanged(forSessionID sessionID: UUID) {
         invalidateWriterRunState(sessionID: sessionID)
         enqueueDirectoryUpdates(forSessionIDs: [sessionID])
+        refreshUnsettledExecutionSnapshot()
+    }
+
+    /// Marks this store as the process-shared store so `sharedHasUnsettledAgentExecutionSnapshot()`
+    /// stays mirrored for any-thread lifecycle queries.
+    package func registerAsSharedInstance() {
+        mirrorsSharedUnsettledExecutionSnapshot = true
+        refreshUnsettledExecutionSnapshot()
+    }
+
+    /// Authoritative settlement check across retained drains and retained hosts.
+    package var hasUnsettledAgentExecution: Bool {
+        if drainingHosts.values.contains(where: { $0.outcome != .released }) { return true }
+        return scopes.values.contains { reference in
+            guard reference.retainedHostStorage != nil, let scope = reference.value else { return false }
+            return scope.hasPendingHostEffects
+                || scope.sessions.values.contains { !scope.settlement(for: $0).isSettled }
+        }
+    }
+
+    /// Any-thread read-only snapshot of whether any retained drain or retained host has unsettled work.
+    package nonisolated var hasUnsettledAgentExecutionSnapshot: Bool {
+        unsettledExecutionLock.withLock { $0 }
+    }
+
+    /// Shared-store any-thread read-only snapshot for `AppDelegate` / window-close checks.
+    package nonisolated static func sharedHasUnsettledAgentExecutionSnapshot() -> Bool {
+        sharedUnsettledExecutionLock.withLock { $0 }
+    }
+
+    package func refreshUnsettledExecutionSnapshot() {
+        let unsettled = hasUnsettledAgentExecution
+        unsettledExecutionLock.withLock { $0 = unsettled }
+        if mirrorsSharedUnsettledExecutionSnapshot {
+            Self.sharedUnsettledExecutionLock.withLock { $0 = unsettled }
+        }
+    }
+
+    /// Any-thread read-only snapshot of retained hosts eligible for background-project presentation.
+    package nonisolated func backgroundProjectHostSnapshots() -> [BackgroundProjectHostSnapshot] {
+        backgroundProjectHostsLock.withLock { Array($0.hostsByScopeID.values) }
+    }
+
+    /// Observe retained background-project host changes from any actor without Combine or main-queue hops.
+    package nonisolated func observeBackgroundProjectHostChanges() -> AsyncStream<Void> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        continuation.onTermination = { [weak self] _ in
+            self?.backgroundProjectHostsLock.withLock { state in
+                state.observers[id] = nil
+            }
+        }
+        backgroundProjectHostsLock.withLock { state in
+            state.observers[id] = continuation
+        }
+        return stream
+    }
+
+    private func refreshBackgroundProjectHostSnapshot(for scope: Scope) {
+        let next: BackgroundProjectHostSnapshot?
+        if scopes[scope.id]?.retainedHostStorage != nil,
+           let info = scope.appHooks.backgroundProjectHostInfo()
+        {
+            var hasBoundSessions = false
+            var hasRunningBoundSession = false
+            for session in scope.sessions.values where session.activeAgentSessionID != nil {
+                hasBoundSessions = true
+                if session.runState.isActive {
+                    hasRunningBoundSession = true
+                    break
+                }
+            }
+            next = BackgroundProjectHostSnapshot(
+                scopeID: scope.id,
+                workspaceID: info.workspaceID,
+                workspaceName: info.workspaceName,
+                lastPresentedAt: info.lastPresentedAt,
+                hasBoundSessions: hasBoundSessions,
+                hasRunningBoundSession: hasRunningBoundSession
+            )
+        } else {
+            next = nil
+        }
+        let observersToNotify = backgroundProjectHostsLock.withLock { state -> [AsyncStream<Void>.Continuation] in
+            let previous = state.hostsByScopeID[scope.id]
+            guard previous != next else { return [] }
+            state.hostsByScopeID[scope.id] = next
+            return Array(state.observers.values)
+        }
+        for observer in observersToNotify {
+            observer.yield(())
+        }
+    }
+
+    private func removeBackgroundProjectHostSnapshot(scopeID: UUID) {
+        let observersToNotify = backgroundProjectHostsLock.withLock { state -> [AsyncStream<Void>.Continuation] in
+            guard state.hostsByScopeID.removeValue(forKey: scopeID) != nil else { return [] }
+            return Array(state.observers.values)
+        }
+        for observer in observersToNotify {
+            observer.yield(())
+        }
     }
 
     package struct WriterRunState: Equatable {
@@ -401,6 +558,8 @@ package final class AgentSessionRuntimeStore {
     package func retainDrain(_ drain: AgentSessionHostDrainRuntime, for scope: Scope) {
         precondition(drainingHosts[scope.id] == nil)
         drainingHosts[scope.id] = drain
+        refreshBackgroundProjectHostSnapshot(for: scope)
+        refreshUnsettledExecutionSnapshot()
     }
 
     package func retainedDrain(for scope: Scope) -> AgentSessionHostDrainRuntime? {
@@ -414,12 +573,16 @@ package final class AgentSessionRuntimeStore {
             scopes[scope.id]?.retainedHostStorage = nil
         }
         drainingHosts[scope.id] = nil
+        refreshBackgroundProjectHostSnapshot(for: scope)
+        refreshUnsettledExecutionSnapshot()
     }
 
     package func retainExecutableHostStorage(_ host: AnyObject, for scope: Scope) {
         precondition(scopes[scope.id]?.value === scope)
         precondition(scopes[scope.id]?.retainedHostStorage == nil || scopes[scope.id]?.retainedHostStorage === host)
         scopes[scope.id]?.retainedHostStorage = host
+        refreshBackgroundProjectHostSnapshot(for: scope)
+        refreshUnsettledExecutionSnapshot()
     }
 
     /// Shutdown/lifetime composition snapshots the same executable owners that ordinary
@@ -762,6 +925,11 @@ package final class AgentSessionRuntimeStore {
             if let id = session.activeAgentSessionID {
                 invalidateWriterRunState(sessionID: id)
             }
+            for reference in scopes.values {
+                guard let scope = reference.value, scope.sessions[session.tabID] === session else { continue }
+                refreshBackgroundProjectHostSnapshot(for: scope)
+            }
+            refreshUnsettledExecutionSnapshot()
             enqueueDirectoryUpdate(for: session)
         }
         session.checkoutDidChange = { [weak self, weak session] in
@@ -784,12 +952,14 @@ package final class AgentSessionRuntimeStore {
             }
             let affectedList = Array(affectedSessionIDs)
             for (index, scope) in updatedScopes.enumerated() {
+                refreshBackgroundProjectHostSnapshot(for: scope)
                 enqueueDirectoryBatch(
                     scope: scope,
                     tabIDs: [session.tabID],
                     affectedSessionIDs: index == 0 ? affectedList : []
                 )
             }
+            refreshUnsettledExecutionSnapshot()
             noteWriterBindingsChanged()
         }
     }
@@ -989,6 +1159,8 @@ package final class AgentSessionRuntimeStore {
                 if changed { session.isDirty = true }
             }
             presentation.notifyTranscriptReaders()
+            store.refreshBackgroundProjectHostSnapshot(for: self)
+            store.refreshUnsettledExecutionSnapshot()
             store.enqueueDirectoryBatch(scope: self, tabIDs: Array(sessions.keys), affectedSessionIDs: [])
         }
 
@@ -1052,6 +1224,7 @@ package final class AgentSessionRuntimeStore {
                 if !affectedTabs.isEmpty {
                     store.enqueueDirectoryBatch(scope: self, tabIDs: affectedTabs, affectedSessionIDs: [])
                 }
+                store.refreshUnsettledExecutionSnapshot()
             }
         }
 
@@ -1078,6 +1251,13 @@ package final class AgentSessionRuntimeStore {
 
         fileprivate func directoryTitle(for session: AgentTabSession) -> String? {
             directoryTitlesByTabID[session.tabID] ?? presentation.sessionDisplayName(for: session)
+        }
+
+        /// Refreshes this scope's lock-backed background-project and unsettled-execution snapshots
+        /// when host-level metadata (workspace name, lease, route closure, lastPresentedAt) changes.
+        package func noteBackgroundProjectHostChanged() {
+            store.refreshBackgroundProjectHostSnapshot(for: self)
+            store.refreshUnsettledExecutionSnapshot()
         }
 
         /// Enqueues a batched directory snapshot refresh for one installed session after
@@ -1153,6 +1333,8 @@ package final class AgentSessionRuntimeStore {
                 )
             }
             presentation.refreshDetachedState()
+            store.refreshBackgroundProjectHostSnapshot(for: self)
+            store.refreshUnsettledExecutionSnapshot()
             noteSettlementChanged()
             store.noteWriterBindingsChanged()
         }

@@ -56,7 +56,7 @@ enum AgentExternalMCPRunStarter {
     }
 
     typealias RequestMetadata = MCPRequestMetadata
-    typealias BindCurrentRequestToTab = (_ tabID: UUID, _ metadata: MCPRequestMetadata, _ startExpiry: AgentRunStartExpiry?) async throws -> Void
+    typealias BindCurrentRequestToTab = @MainActor (_ tabID: UUID, _ metadata: MCPRequestMetadata, _ startExpiry: AgentRunStartExpiry?) async throws -> Void
     typealias DispatchInstruction = @MainActor (
         _ sessionID: UUID,
         _ tabID: UUID,

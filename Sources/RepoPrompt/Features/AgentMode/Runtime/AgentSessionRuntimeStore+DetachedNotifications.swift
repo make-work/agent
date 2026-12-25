@@ -1,5 +1,78 @@
 import Foundation
+import os
 import RepoPromptAgentRuntime
+
+/// Coalesced, strictly ordered bridge from session-actor detached notifications to `@MainActor`
+/// `AgentNotificationCoordinator`. Never touches `NotificationService.shared` off the main actor.
+private final class DetachedNotificationRelay: Sendable {
+    private struct State: Sendable {
+        var pendingStates: [AgentAttentionState]?
+        var hasScheduledFlush = false
+        var isCleared = false
+    }
+
+    private let projectionID = UUID()
+    private let suppliedCoordinator: AgentNotificationCoordinator?
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(coordinator: AgentNotificationCoordinator?) {
+        suppliedCoordinator = coordinator
+    }
+
+    func postOutcome(_ outcome: AgentTurnOutcomeNotification, for snapshot: AgentAttentionState) {
+        let shouldPost = state.withLock { !$0.isCleared }
+        guard shouldPost else { return }
+        let coordinator = suppliedCoordinator
+        Task { @MainActor in
+            let target = coordinator ?? NotificationService.shared.agentNotifications
+            target.postTurnOutcome(outcome, for: snapshot)
+        }
+    }
+
+    func updateStates(_ states: [AgentAttentionState]) {
+        let shouldSchedule = state.withLock { state -> Bool in
+            guard !state.isCleared else { return false }
+            state.pendingStates = states
+            guard !state.hasScheduledFlush else { return false }
+            state.hasScheduledFlush = true
+            return true
+        }
+        if shouldSchedule {
+            scheduleFlush()
+        }
+    }
+
+    func clear() {
+        let shouldSchedule = state.withLock { state -> Bool in
+            state.isCleared = true
+            state.pendingStates = []
+            guard !state.hasScheduledFlush else { return false }
+            state.hasScheduledFlush = true
+            return true
+        }
+        if shouldSchedule {
+            scheduleFlush()
+        }
+    }
+
+    private func scheduleFlush() {
+        let coordinator = suppliedCoordinator
+        let projectionID = projectionID
+        Task { @MainActor [self] in
+            while let states = state.withLock({ state -> [AgentAttentionState]? in
+                guard let next = state.pendingStates else {
+                    state.hasScheduledFlush = false
+                    return nil
+                }
+                state.pendingStates = nil
+                return next
+            }) {
+                let target = coordinator ?? NotificationService.shared.agentNotifications
+                target.updateDetachedScope(projectionID, states: states)
+            }
+        }
+    }
+}
 
 extension AgentSessionRuntimeStore.Scope {
     /// Legacy retirement must not turn close-cancels-run into background notifications. The
@@ -16,12 +89,11 @@ extension AgentSessionRuntimeStore.Scope {
     func installDetachedNotificationSink(
         routeID: Int,
         coordinator suppliedCoordinator: AgentNotificationCoordinator? = nil,
-        displayName: @escaping (AgentTabSession) -> String = { _ in "Agent" }
+        displayName: @escaping @MainActor (AgentTabSession) -> String = { _ in "Agent" }
     ) {
         guard detachedNotificationCleanup == nil else { return }
-        let coordinator = suppliedCoordinator ?? NotificationService.shared.agentNotifications
-        let projectionID = UUID()
-        let state: (AgentTabSession, Bool) -> AgentAttentionState? = { [weak self] session, interaction in
+        let relay = DetachedNotificationRelay(coordinator: suppliedCoordinator)
+        let state: @MainActor (AgentTabSession, Bool) -> AgentAttentionState? = { [weak self] session, interaction in
             guard let self, sessions[session.tabID] === session,
                   !presentation.hasPresenter(for: session),
                   let binding = session.persistentSessionBindingIdentity, let workspaceID = binding.workspaceID
@@ -37,20 +109,21 @@ extension AgentSessionRuntimeStore.Scope {
         presentation.detachedSink = .init(
             turnComplete: { session in
                 guard let snapshot = state(session, false) else { return }
-                coordinator.postTurnOutcome(.completed(preview: AgentTranscriptIO.latestAssistantPreviewText(from: session.transcript)), for: snapshot)
+                let preview = AgentTranscriptIO.latestAssistantPreviewText(from: session.transcript)
+                relay.postOutcome(.completed(preview: preview), for: snapshot)
             },
             turnFailed: { session, error in
                 guard let snapshot = state(session, false) else { return }
-                coordinator.postTurnOutcome(.failed(message: error), for: snapshot)
+                relay.postOutcome(.failed(message: error), for: snapshot)
             },
             stateChanged: { [weak self] in
                 let states = self?.sessions.values.sorted { $0.tabID.uuidString < $1.tabID.uuidString }
                     .compactMap { state($0, true) } ?? []
-                coordinator.updateDetachedScope(projectionID, states: states)
+                relay.updateStates(states)
             }
         )
         detachedNotificationCleanup = {
-            Task { @MainActor in coordinator.updateDetachedScope(projectionID, states: []) }
+            relay.clear()
         }
         presentation.refreshDetachedState()
     }

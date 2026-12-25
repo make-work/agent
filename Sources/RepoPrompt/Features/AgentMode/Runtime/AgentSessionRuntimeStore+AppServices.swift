@@ -36,7 +36,11 @@ extension AgentSessionRuntimeStore.WriterReceipt {
 
 @MainActor
 extension AgentSessionRuntimeStore {
-    static let shared = AgentSessionRuntimeStore()
+    static let shared: AgentSessionRuntimeStore = {
+        let store = AgentSessionRuntimeStore()
+        store.registerAsSharedInstance()
+        return store
+    }()
 
     convenience init() {
         AgentSessionDataServiceAppIntegration.installHooks()
@@ -134,8 +138,23 @@ extension AgentSessionRuntimeStore.Scope {
             self?.executableHost?.route.contextBuilderRuns.values.contains(where: { $0.blocksSettlement(of: identity) }) == true
         }
         appHooks.shouldCheckDetachedFinalSaveFailureOnSettlement = { [weak self] in
+            self?.store.refreshUnsettledExecutionSnapshot()
             guard let activation = self?.executableHost?.workspaceActivation else { return false }
             return activation.savedCarrierSessionID == nil
+        }
+        appHooks.backgroundProjectHostInfo = { [weak self] in
+            guard let self, let host = executableHost,
+                  host.route.identity.kind == .independent, !host.route.isClosing, !isRetiring,
+                  let activation = host.workspaceActivation, activation.owns(scope: self, route: host.route),
+                  let workspaceID = activation.key.owner.workspaceID
+            else { return nil }
+            let metadata = activation.workspaceLease?.snapshot.document.metadata
+            guard metadata?.isEphemeral != true else { return nil }
+            return .init(
+                workspaceID: workspaceID,
+                workspaceName: activation.oversightWorkspaceName ?? metadata?.name ?? "Untitled Project",
+                lastPresentedAt: host.lastPresentedAt
+            )
         }
         appHooks.onObservedMCPStateChange = { [weak resolved] session in
             resolved?.mcp.handleObservedMCPStateChange(for: session)
@@ -286,7 +305,7 @@ extension AgentSessionPersistenceRuntime.CanonicalStorage {
     }
 
     /// The closure belongs to no actor, so a save that reads a new version decodes it off the main thread.
-    init(workspaceID: UUID, snapshot: @escaping (UUID) async -> DomainWorkspaceSnapshot?) {
+    init(workspaceID: UUID, snapshot: @escaping @Sendable (UUID) async -> DomainWorkspaceSnapshot?) {
         self.init(workspaceID: workspaceID) { id in
             guard id == workspaceID, let first = await snapshot(id) else { return nil }
             // A rename or move can arrive while a new version is decoded, so the answer comes from
@@ -300,8 +319,8 @@ extension AgentSessionPersistenceRuntime.CanonicalStorage {
 
 @MainActor
 extension AgentSessionPersistenceRuntime {
-    var observeRetainedVisibleDrain: ((AgentSessionHostDrainRuntime) -> Void)? {
-        get { observeRetainedVisibleDrainStorage as? (AgentSessionHostDrainRuntime) -> Void }
+    var observeRetainedVisibleDrain: (@MainActor (AgentSessionHostDrainRuntime) -> Void)? {
+        get { observeRetainedVisibleDrainStorage as? @MainActor (AgentSessionHostDrainRuntime) -> Void }
         set {
             observeRetainedVisibleDrainStorage = newValue
             if let observer = newValue {

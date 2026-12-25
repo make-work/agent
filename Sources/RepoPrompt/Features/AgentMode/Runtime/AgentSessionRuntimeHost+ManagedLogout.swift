@@ -17,7 +17,7 @@ extension AgentSessionRuntimeHost: CodexManagedSessionShutdownParticipant {
             let provider = selectedAgent == .codexExec ? session.provider : nil
             let agentTask = selectedAgent == .codexExec ? session.agentTask : nil
             let context = selectedAgent == .codexExec ? session.mcpControlContext : nil
-            return Task { @MainActor [self, session] in
+            return Task { [self, session] in
                 let current = {
                     self.scope.holds(membership.identity, for: session) && session.runID == runID
                         && session.activeRunAttemptID == attemptID && session.selectedAgent == selectedAgent

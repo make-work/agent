@@ -19,10 +19,10 @@ enum AgentRunExecutionContracts {
         return description.isEmpty ? String(describing: error) : description
     }
 
-    typealias HeadlessProviderFactory = (_ agent: AgentProviderKind, _ modelString: String?) -> HeadlessAgentProvider
-    typealias ACPProviderFactory = (_ agent: AgentProviderKind, _ modelString: String?) async throws -> (any ACPAgentProvider)?
-    typealias ACPControllerFactory = (_ provider: any ACPAgentProvider, _ runRequest: ACPRunRequest) throws -> ACPAgentSessionController
-    typealias ConnectionPolicyInstaller = (
+    typealias HeadlessProviderFactory = @MainActor (_ agent: AgentProviderKind, _ modelString: String?) -> HeadlessAgentProvider
+    typealias ACPProviderFactory = @MainActor (_ agent: AgentProviderKind, _ modelString: String?) async throws -> (any ACPAgentProvider)?
+    typealias ACPControllerFactory = @MainActor (_ provider: any ACPAgentProvider, _ runRequest: ACPRunRequest) throws -> ACPAgentSessionController
+    typealias ConnectionPolicyInstaller = @MainActor (
         _ clientName: String,
         _ windowID: Int,
         _ restrictedTools: Set<String>,
@@ -37,7 +37,7 @@ enum AgentRunExecutionContracts {
         _ allowsAgentExternalControlTools: Bool,
         _ requiresExpectedAgentPID: Bool
     ) async -> Void
-    typealias MCPServerEnabler = () async -> Bool
+    typealias MCPServerEnabler = @MainActor () async -> Bool
 }
 
 extension AgentACPRunInput {

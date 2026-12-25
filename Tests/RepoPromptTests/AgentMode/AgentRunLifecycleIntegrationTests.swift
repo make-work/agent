@@ -5,6 +5,8 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import XCTest
 
 final class AgentRunLifecycleIntegrationTests: XCTestCase {
@@ -363,5 +365,223 @@ private final class ReconnectCodexController: CodexSessionControllerPassiveStubD
 
     func shutdown() async {
         recorder.record("shutdown")
+    }
+}
+
+final class AgentRunOwnerAndHostOffMainPrepTests: XCTestCase {
+    private struct OffMainRunOwnerOutcome: Sendable {
+        let followedUpPrompt: String?
+        let acceptedResource: Int?
+        let refusalSettledCount: Int
+        let drainReleased: Bool
+        let unsettledAfterRelease: Bool
+        let backgroundHostsAfterRelease: Int
+    }
+
+    @MainActor
+    func testBackgroundProjectHostSnapshotAndUnsettledExecutionTrackStoreLifecycle() async throws {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let owner = NSObject()
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let firstDate = Date(timeIntervalSince1970: 100)
+        let secondDate = Date(timeIntervalSince1970: 250)
+        var currentInfo: AgentSessionRuntimeStore.BackgroundProjectHostInfo? = .init(
+            workspaceID: workspaceID,
+            workspaceName: "Project Alpha",
+            lastPresentedAt: firstDate
+        )
+        scope.appHooks.backgroundProjectHostInfo = { currentInfo }
+
+        store.retainExecutableHostStorage(owner, for: scope)
+        XCTAssertFalse(AppDelegate.hasUnsettledAgentExecution(store: store))
+        XCTAssertEqual(store.backgroundProjectHostSnapshots().first?.hasBoundSessions, false)
+
+        let session = scope.makeSession(tabID: tabID)
+        session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        scope.installSession(session)
+
+        let initialSnapshot = try XCTUnwrap(store.backgroundProjectHostSnapshots().first)
+        XCTAssertEqual(initialSnapshot.scopeID, scope.id)
+        XCTAssertEqual(initialSnapshot.workspaceID, workspaceID)
+        XCTAssertEqual(initialSnapshot.workspaceName, "Project Alpha")
+        XCTAssertEqual(initialSnapshot.lastPresentedAt, firstDate)
+        XCTAssertTrue(initialSnapshot.hasBoundSessions)
+        XCTAssertFalse(initialSnapshot.hasRunningBoundSession)
+        XCTAssertFalse(AppDelegate.hasUnsettledAgentExecution(store: store))
+
+        let changes = store.observeBackgroundProjectHostChanges()
+        var iterator = changes.makeAsyncIterator()
+
+        session.runState = .running
+        XCTAssertEqual(store.backgroundProjectHostSnapshots().first?.hasRunningBoundSession, true)
+        XCTAssertTrue(AppDelegate.hasUnsettledAgentExecution(store: store))
+        let notified = await iterator.next()
+        XCTAssertNotNil(notified)
+
+        session.runState = .idle
+        currentInfo = .init(workspaceID: workspaceID, workspaceName: "Project Beta", lastPresentedAt: secondDate)
+        scope.noteBackgroundProjectHostChanged()
+
+        let updatedSnapshot = try XCTUnwrap(store.backgroundProjectHostSnapshots().first)
+        XCTAssertEqual(updatedSnapshot.workspaceName, "Project Beta")
+        XCTAssertEqual(updatedSnapshot.lastPresentedAt, secondDate)
+        XCTAssertFalse(updatedSnapshot.hasRunningBoundSession)
+        XCTAssertFalse(AppDelegate.hasUnsettledAgentExecution(store: store))
+
+        let noOpJoin = AgentSessionHostDrainRuntime.EffectJoin(
+            hasPending: { _ in false },
+            drain: { _ in },
+            hasPendingInScope: { false },
+            drainScope: {}
+        )
+        let drain = AgentSessionHostDrainRuntime.begin(
+            scope: scope,
+            owner: owner,
+            adapters: .init(
+                managedInput: noOpJoin,
+                selfCompact: noOpJoin,
+                finishProvider: { _ in },
+                probe: { _, current in current() }
+            )
+        )
+        XCTAssertTrue(AppDelegate.hasUnsettledAgentExecution(store: store))
+
+        drain.attemptRecovery()
+        let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
+        XCTAssertEqual(outcome, .released)
+        XCTAssertFalse(AppDelegate.hasUnsettledAgentExecution(store: store))
+        XCTAssertTrue(store.backgroundProjectHostSnapshots().isEmpty)
+    }
+
+    @MainActor
+    func testTerminationFreezeLatchesNonisolatedAndSchedulesCleanupIdempotently() {
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: .init(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date())
+        )
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+        XCTAssertFalse(bridge.isFrozenForTermination)
+        bridge.freezeSendsForTermination()
+        XCTAssertTrue(bridge.isFrozenForTermination)
+        XCTAssertFalse(bridge.latchFreezeForTermination())
+    }
+
+    /// Blocked-main readiness check for W3-A. Skipped until W4 switches session runtimes
+    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
+    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    func testRunOwnerHostDrainAndContinuationCompleteWithMainThreadBlocked() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
+        )
+
+        let releaseMain = DispatchSemaphore(value: 0)
+        defer { releaseMain.signal() }
+
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                entered.resume()
+                _ = releaseMain.wait(timeout: .now() + 5)
+            }
+        }
+
+        let outcome = try await Task.detached {
+            try await Self.runOffMainRunOwnerAndHostScenario()
+        }.value
+
+        XCTAssertEqual(outcome.followedUpPrompt, "off-main follow-up")
+        XCTAssertEqual(outcome.acceptedResource, 42)
+        XCTAssertEqual(outcome.refusalSettledCount, 1)
+        XCTAssertTrue(outcome.drainReleased)
+        XCTAssertFalse(outcome.unsettledAfterRelease)
+        XCTAssertEqual(outcome.backgroundHostsAfterRelease, 0)
+    }
+
+    @MainActor
+    private static func runOffMainRunOwnerAndHostScenario() async throws -> OffMainRunOwnerOutcome {
+        _ = GlobalSettingsStore.sharedSessionSettings()
+
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let owner = NSObject()
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let sessionID = UUID()
+        scope.appHooks.backgroundProjectHostInfo = {
+            .init(workspaceID: workspaceID, workspaceName: "Off-Main Workspace", lastPresentedAt: nil)
+        }
+        store.retainExecutableHostStorage(owner, for: scope)
+
+        let session = scope.makeSession(tabID: tabID)
+        session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        scope.installSession(session)
+        _ = try scope.admit(session: session)
+
+        var acceptedResource: Int?
+        let preparation = AgentRunResourcePreparation<Int>(
+            isCurrent: { true },
+            refused: {},
+            receive: { value in
+                acceptedResource = value
+                return nil
+            }
+        )
+        XCTAssertTrue(preparation.claimConstruction())
+        _ = await preparation.accept(42)
+
+        var refusalSettledCount = 0
+        let refusedPreparation = AgentRunResourcePreparation<Int>(
+            isCurrent: { false },
+            refused: { refusalSettledCount += 1 },
+            receive: { _ in nil }
+        )
+        XCTAssertFalse(refusedPreparation.claimConstruction())
+        await refusedPreparation.settleRefusal()
+
+        var followedUpPrompt: String?
+        let launch = AgentSessionRunContinuationRuntime.Launch { _, instruction, outcome in
+            followedUpPrompt = instruction.providerText
+            outcome.recordAccepted()
+        }
+        await scope.continuation.startFollowUp(
+            session: session,
+            instruction: AgentRunPendingInstruction(providerText: "off-main follow-up", localDraftText: nil),
+            launch: launch
+        )
+        await scope.continuation.drainPendingStarts(for: session)
+
+        let noOpJoin = AgentSessionHostDrainRuntime.EffectJoin(
+            hasPending: { _ in false },
+            drain: { _ in },
+            hasPendingInScope: { false },
+            drainScope: {}
+        )
+        let drain = AgentSessionHostDrainRuntime.begin(
+            scope: scope,
+            owner: owner,
+            adapters: .init(
+                managedInput: noOpJoin,
+                selfCompact: noOpJoin,
+                finishProvider: { _ in },
+                probe: { _, current in current() }
+            )
+        )
+        drain.attemptRecovery()
+        let drainOutcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
+
+        return OffMainRunOwnerOutcome(
+            followedUpPrompt: followedUpPrompt,
+            acceptedResource: acceptedResource,
+            refusalSettledCount: refusalSettledCount,
+            drainReleased: drainOutcome == .released,
+            unsettledAfterRelease: store.hasUnsettledAgentExecutionSnapshot,
+            backgroundHostsAfterRelease: store.backgroundProjectHostSnapshots().count
+        )
     }
 }
