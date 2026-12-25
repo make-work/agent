@@ -427,8 +427,7 @@ package final class AgentSessionComposerSubmitRuntime {
               let itemID = cancellation.optimisticUserItemID else { return }
         if let index = session.items.firstIndex(where: { $0.id == itemID }) {
             let row = session.items[index]
-            // While closing, `restoreDraft` parks the whole message instead.
-            if !scope.isRetiring, !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty {
+            if !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty {
                 // A first send may publish on a different tab. Restore to its original composer
                 // while it exists, otherwise keep the files with the exact destination.
                 let source = cancellation.source.flatMap { scope.sessions[$0.tabID] === $0 ? $0 : nil }
