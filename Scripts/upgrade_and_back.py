@@ -24,6 +24,7 @@ import collections
 import hashlib
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -32,7 +33,7 @@ from urllib.parse import quote
 
 from ci_app_test_runner import module_runtime_environment
 
-HOME = Path.home()
+HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)  # not $HOME, which can name another folder
 PROTECTED = [HOME / "Library/Application Support" / name for name in ("Minibrain Agent", "RepoPrompt CE")]
 PREFERENCES_DOMAIN = "dev.minibrain.agent.upgrade-test"
 TEST = "RepoPromptTests.UpgradeAndBackTests/testOpensProfile"
@@ -106,6 +107,10 @@ def run_step(step, version, folder, output):
     xctest = os.path.realpath(find.stdout.strip())
     environment = module_runtime_environment(bundle, {}, worktree)
     environment |= {"UPGRADE_PROFILE": str(folder), "UPGRADE_OUTPUT": str(output), "UPGRADE_STEP": str(step)}
+    # The stores look for the installed apps' profiles in the home folder and stop if the sandbox refuses that.
+    home = output / "home"
+    home.mkdir(exist_ok=True)
+    environment["CFFIXED_USER_HOME"] = str(home)
     # `sandbox-exec` drops the library paths, so `env` sets them inside the sandbox.
     variables = [f"{name}={value}" for name, value in environment.items()]
     log = output / f"{step}.log"
