@@ -198,6 +198,9 @@ final class AgentSessionReleaseOperationHandler: AgentSessionAdministrationOpera
                     released.insert(item.linkID)
                 case let .failed(message):
                     failures.append(message)
+                    // The live link has ended although its save has not, so a retry must replay this
+                    // receipt: a fresh run would find no link and report success.
+                    if message == AgentSessionOversightPersistenceCopy.stopWriteFailed { committed = true }
                 }
             }
             let liveTouching = Set(
