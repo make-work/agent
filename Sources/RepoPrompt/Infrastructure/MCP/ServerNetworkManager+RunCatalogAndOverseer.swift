@@ -173,8 +173,11 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
     private func hasCurrentEndpoint(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         if let registration = independentRegistration {
             guard let owner = registration.routeOwner,
-                  ObjectIdentifier(owner) == windowIdentity.windowStateIdentity,
+                  !owner.isClosing,
                   ObjectIdentifier(owner) == windowIdentity.serverViewModelIdentity,
+                  (ObjectIdentifier(owner) == windowIdentity.windowStateIdentity
+                      || WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID)
+                          .map { $0.mcpServer.routeResources === owner && ObjectIdentifier($0) == windowIdentity.windowStateIdentity } == true),
                   owner.catalogHandle == windowIdentity.catalogRegistrationHandle else { return false }
             return owner.registeredModelObserverEndpoint(
                 registration: registration, connectionID: routeToken.connectionID,
@@ -183,7 +186,10 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
         }
         guard let window = WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID),
               ObjectIdentifier(window) == windowIdentity.windowStateIdentity,
-              ObjectIdentifier(window.mcpServer) == windowIdentity.serverViewModelIdentity,
+              (ObjectIdentifier(window.mcpServer) == windowIdentity.serverViewModelIdentity
+                  || (!window.mcpServer.routeResources.isClosing
+                      && ObjectIdentifier(window.mcpServer.routeResources) == windowIdentity.serverViewModelIdentity
+                      && window.mcpServer.routeResources.catalogHandle == windowIdentity.catalogRegistrationHandle)),
               window.mcpServer.runRouteBindings.hasCurrentMapping(
                   runID: routeToken.runID, connectionID: routeToken.connectionID, expectedTabID: endpoint.tabID
               ) else { return false }

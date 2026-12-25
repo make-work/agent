@@ -1054,10 +1054,10 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             let tabID = UUID()
             let clientName = clientName
 
-            let registration: MCPDomainToolRegistrationResult
+            let catalogHandle: MCPDomainToolRegistrationHandle
             do {
                 try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
-                registration = try await AppDomainRuntimeComposition.shared.register(
+                catalogHandle = try await window.mcpServer.routeResources.registerCatalog(
                     window.mcpServer.windowMCPToolCatalogService
                 )
             } catch {
@@ -1070,7 +1070,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
                 await manager.clearClientConnectionPolicy(for: clientName, windowID: window.windowID, runID: runID)
                 await manager.removeConnection(connectionID)
                 await manager.cleanupRunRoutingState(for: runID, windowID: window.windowID)
-                await AppDomainRuntimeComposition.shared.unregister(registration.handle)
+                await window.mcpServer.routeResources.unregisterCatalog(catalogHandle)
                 await window.tearDown()
                 WindowStatesManager.shared.unregisterWindowState(window)
             }

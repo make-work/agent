@@ -87,10 +87,10 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let conversationID = "restored-oversight-thread"
             let rolloutPath = "/tmp/restored-oversight-rollout.jsonl"
 
-            let registration: MCPDomainToolRegistrationResult
+            let catalogHandle: MCPDomainToolRegistrationHandle
             do {
                 try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
-                registration = try await AppDomainRuntimeComposition.shared.register(
+                catalogHandle = try await window.mcpServer.routeResources.registerCatalog(
                     window.mcpServer.windowMCPToolCatalogService
                 )
             } catch {
@@ -108,7 +108,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     connectionID: connectionID,
                     windowID: window.windowID
                 )
-                await AppDomainRuntimeComposition.shared.unregister(registration.handle)
+                await window.mcpServer.routeResources.unregisterCatalog(catalogHandle)
+                await window.tearDown()
                 WindowStatesManager.shared.unregisterWindowState(window)
             }
 
