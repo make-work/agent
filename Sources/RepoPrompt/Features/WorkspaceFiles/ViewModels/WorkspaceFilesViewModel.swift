@@ -169,6 +169,7 @@ final class WorkspaceFilesViewModel: ObservableObject {
     private(set) var workspaceFileContextRootsByRootKey: [String: WorkspaceRootRecord] = [:]
     private var preloadedWorkspaceFileContextRootsByRootKey: [String: WorkspaceRootRecord] = [:]
     private var activeRootTeardownFlightsByRootKey: [String: RootTeardownFlight] = [:]
+    private var activeRootLoadCountByRootKey: [String: Int] = [:]
     private var rootLoadLifecycleGeneration: UInt64 = 0
     private var rootLoadGenerationByRootKey: [String: UInt64] = [:]
     private var currentFolderLoadingTask: Task<Void, Error>?
@@ -561,20 +562,37 @@ final class WorkspaceFilesViewModel: ObservableObject {
         }
         let stdURL = canonicalURL(for: url, assumingDirectory: true)
         let key = rootKey(forPath: stdURL.path)
+        isLoading = true
+
+        // A same-key identity-pinned teardown owns this path until its Store unload settles.
         let lifecycleGeneration = rootLoadLifecycleGeneration
+        while let flight = activeRootTeardownFlightsByRootKey[key] {
+            _ = await flight.task.value
+        }
+        guard !Task.isCancelled, rootLoadLifecycleGeneration == lifecycleGeneration else {
+            isLoading = false
+            throw CancellationError()
+        }
+
+        if workspaceFileContextRootsByRootKey[key] != nil {
+            isLoading = false
+            return
+        }
+
         let rootGeneration = (rootLoadGenerationByRootKey[key] ?? 0) &+ 1
         rootLoadGenerationByRootKey[key] = rootGeneration
-        let hadRootShellBeforeLoad = workspaceFileContextRootsByRootKey[key] != nil
+        activeRootLoadCountByRootKey[key, default: 0] += 1
+        defer {
+            if let count = activeRootLoadCountByRootKey[key], count > 1 {
+                activeRootLoadCountByRootKey[key] = count - 1
+            } else {
+                activeRootLoadCountByRootKey.removeValue(forKey: key)
+            }
+        }
         let store = workspaceFileContextStore
         let loadTaskID = UUID()
         let isSystemRoot = rootKind == .supplementalSystem
         let storeRootKind = workspaceRootKind(for: rootKind, url: stdURL)
-
-        if let flight = activeRootTeardownFlightsByRootKey[key] {
-            _ = await flight.task.value
-        }
-
-        isLoading = true
         currentWorkspaceID = workspace.id
 
         let loadTask = Task<Void, Error> {
@@ -639,7 +657,6 @@ final class WorkspaceFilesViewModel: ObservableObject {
                     && workspaceFileContextRootsByRootKey[key] != nil
                 let canCleanSharedRootState = rootGenerationCurrent
                     && (lifecycleCurrent || !hasNewerShellInNewerLifecycle)
-                let loadOwnsRootShell = attachedRecord != nil || !hadRootShellBeforeLoad
                 if canCleanSharedRootState {
                     await store.cancelRootLoad(path: stdURL.path, ownerID: loadTaskID)
                 }
@@ -647,9 +664,9 @@ final class WorkspaceFilesViewModel: ObservableObject {
                     await settleRootPresentation(
                         pendingPresentation,
                         attached: false,
-                        mayDetach: canCleanSharedRootState && loadOwnsRootShell
+                        mayDetach: canCleanSharedRootState
                     )
-                } else if let attachedRecord, canCleanSharedRootState, loadOwnsRootShell,
+                } else if let attachedRecord, canCleanSharedRootState,
                           workspaceFileContextRootsByRootKey[key]?.id == attachedRecord.id
                 {
                     detachRootShell(id: attachedRecord.id)
@@ -761,47 +778,97 @@ final class WorkspaceFilesViewModel: ObservableObject {
     @discardableResult
     func unloadRootFolder(
         _ rootRef: WorkspaceRootRef,
-        kind _: WorkspaceRootKind = .primaryWorkspace
+        kind: WorkspaceRootKind = .primaryWorkspace
     ) async -> RootUnloadOutcome {
         let key = rootKey(forPath: rootRef.standardizedFullPath)
-        if let existing = activeRootTeardownFlightsByRootKey[key] {
+        while let existing = activeRootTeardownFlightsByRootKey[key] {
             if existing.expectedRootID == rootRef.id {
                 return await existing.task.value
             }
-            return .superseded
-        }
-        let currentAttached = workspaceFileContextRootsByRootKey[key]
-        let hasStoreRoot = await workspaceFileContextStore.roots().contains { $0.id == rootRef.id }
-        if currentAttached == nil, !hasStoreRoot {
-            return .alreadyAbsent
-        }
-        if let currentAttached, currentAttached.id != rootRef.id {
-            return .superseded
+            _ = await existing.task.value
         }
 
         let flightID = UUID()
         let task = Task<RootUnloadOutcome, Never> {
-            #if DEBUG
-                if let rootTeardownWillUnloadStoreRootHandler {
-                    await rootTeardownWillUnloadStoreRootHandler(key, rootRef.id)
-                }
-            #endif
-            if workspaceFileContextRootsByRootKey[key]?.id == rootRef.id {
-                detachRootShell(id: rootRef.id, dropSelections: true)
-            }
-            await workspaceFileContextStore.unloadRoot(id: rootRef.id)
-            return .unloaded
+            await self.performRootTeardown(
+                expected: rootRef,
+                kind: kind,
+                rootKey: key,
+                flightID: flightID
+            )
         }
         activeRootTeardownFlightsByRootKey[key] = RootTeardownFlight(
             id: flightID,
             expectedRootID: rootRef.id,
             task: task
         )
-        let outcome = await task.value
-        if activeRootTeardownFlightsByRootKey[key]?.id == flightID {
-            activeRootTeardownFlightsByRootKey.removeValue(forKey: key)
+        return await task.value
+    }
+
+    private func performRootTeardown(
+        expected: WorkspaceRootRef,
+        kind: WorkspaceRootKind,
+        rootKey: String,
+        flightID: UUID
+    ) async -> RootUnloadOutcome {
+        defer {
+            if activeRootTeardownFlightsByRootKey[rootKey]?.id == flightID {
+                activeRootTeardownFlightsByRootKey.removeValue(forKey: rootKey)
+            }
         }
-        return outcome
+        let standardizedRootPath = expected.standardizedFullPath
+        let admitted = await workspaceFileContextStore.rootRecords(forRootFolderPaths: [standardizedRootPath]).first
+        if let admitted, admitted.id != expected.id || admitted.kind != kind {
+            return .superseded
+        }
+        if admitted == nil, activeRootLoadCountByRootKey[rootKey] != nil {
+            return .superseded
+        }
+        guard !rootKeyHasOtherLifetime(rootKey, expectedRootID: expected.id) else {
+            return .superseded
+        }
+
+        rootLoadGenerationByRootKey[rootKey] = (rootLoadGenerationByRootKey[rootKey] ?? 0) &+ 1
+        let hasMatchingShell = rootFolders.contains { $0.standardizedFullPath == rootKey && $0.id == expected.id }
+        if hasMatchingShell {
+            detachRootShell(id: expected.id, dropSelections: true)
+        } else {
+            if workspaceFileContextRootsByRootKey[rootKey]?.id == expected.id {
+                workspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
+            }
+            if preloadedWorkspaceFileContextRootsByRootKey[rootKey]?.id == expected.id {
+                preloadedWorkspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
+            }
+            dropSelections(underFolderFullPath: standardizedRootPath)
+        }
+
+        #if DEBUG
+            if let rootTeardownWillUnloadStoreRootHandler {
+                await rootTeardownWillUnloadStoreRootHandler(rootKey, expected.id)
+            }
+        #endif
+
+        if let current = await workspaceFileContextStore.rootRecords(forRootFolderPaths: [standardizedRootPath]).first {
+            if current.id == expected.id, current.kind == kind {
+                await workspaceFileContextStore.unloadRoot(id: expected.id)
+                return .unloaded
+            }
+            return .superseded
+        }
+        return .alreadyAbsent
+    }
+
+    private func rootKeyHasOtherLifetime(_ rootKey: String, expectedRootID: UUID) -> Bool {
+        if let shell = rootFolders.first(where: { $0.standardizedFullPath == rootKey }), shell.id != expectedRootID {
+            return true
+        }
+        if let cached = workspaceFileContextRootsByRootKey[rootKey], cached.id != expectedRootID {
+            return true
+        }
+        if let preloaded = preloadedWorkspaceFileContextRootsByRootKey[rootKey], preloaded.id != expectedRootID {
+            return true
+        }
+        return false
     }
 
     func unloadRootFolderPath(_ path: String) async {
@@ -828,6 +895,7 @@ final class WorkspaceFilesViewModel: ObservableObject {
         currentFolderLoadingTask?.cancel()
         currentFolderLoadingTask = nil
         currentFolderLoadingTaskID = nil
+        isLoading = false
 
         let rootIDs = Array(Set(
             rootFolders.map(\.id)
@@ -848,6 +916,11 @@ final class WorkspaceFilesViewModel: ObservableObject {
             }
         } else if !rootIDs.isEmpty {
             await workspaceFileContextStore.unloadRoots(ids: rootIDs)
+        }
+
+        // Identity-pinned teardowns own their Store unloads; join them before returning.
+        while let flight = activeRootTeardownFlightsByRootKey.values.first {
+            _ = await flight.task.value
         }
     }
 

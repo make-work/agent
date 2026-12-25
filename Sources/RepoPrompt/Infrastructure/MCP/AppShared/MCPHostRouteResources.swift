@@ -330,6 +330,25 @@ final class MCPHostRouteResources {
         }
     }
 
+    /// Refreshes the bound tab snapshot's selection immediately after a verified commit on the
+    /// same binding generation, without altering the binding generation itself.
+    nonisolated func updateBoundSelection(
+        _ selection: StoredSelection,
+        revision: UInt64? = nil,
+        for connection: FileReadConnection
+    ) {
+        runRouteBindings.withStableMappings {
+            guard fileReadConnectionIsCurrent(connection),
+                  var tab = runRouteBindings.tabContextByConnectionID[connection.bindingID]
+            else { return }
+            tab.selection = selection
+            if let revision {
+                tab.selectionRevision = revision
+            }
+            runRouteBindings.tabContextByConnectionID[connection.bindingID] = tab
+        }
+    }
+
     nonisolated func fileReadHandle(for connection: FileReadConnection) async throws -> DomainReadContextHandle {
         guard let coordinator else { throw MCPFileToolAuthorityFailure.unavailable }
         guard fileReadConnectionIsCurrent(connection) else { throw MCPFileToolAuthorityFailure.superseded }

@@ -78,16 +78,21 @@ private actor MCPTabClientLeaseCache {
 
     func lease(for context: DomainContextIdentity) async throws -> AgentHostWorkspaceResources.Lease {
         let workspaceID = context.workspaceID
-        let snapshot: DomainWorkspaceSnapshot? = if let canonical = await store.canonicalWorkspaceSnapshot(workspaceID) {
-            canonical
-        } else {
-            await store.workspaceSnapshot(workspaceID)
-        }
+        let (snapshot, snapshotAuthority): (DomainWorkspaceSnapshot?, AgentHostWorkspaceResources.SnapshotAuthority) =
+            if let canonical = await store.canonicalWorkspaceSnapshot(workspaceID) {
+                (canonical, .canonical)
+            } else {
+                (await store.workspaceSnapshot(workspaceID), .readOverlay)
+            }
         guard let snapshot, snapshot.health != .removed else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let paths = snapshot.document.metadata.canonicalLoadableRepoPaths
-        if let cached = entries[workspaceID], cached.lease.rootsAreCurrent, cached.paths == paths {
+        if let cached = entries[workspaceID],
+           cached.lease.rootsAreCurrent,
+           cached.lease.snapshotAuthority == snapshotAuthority,
+           cached.paths == paths
+        {
             if cached.lease.hasEveryFolder {
                 return cached.lease
             }
@@ -115,7 +120,8 @@ private actor MCPTabClientLeaseCache {
         let fileSystemSettings = settings.fileSystemSettingsSnapshot()
         do {
             let lease = try await resources.prepareVisibleWorkspace(
-                snapshot, fileSystemSettings: fileSystemSettings, keepsAvailableFolders: true, isCurrent: { true }
+                snapshot, fileSystemSettings: fileSystemSettings, keepsAvailableFolders: true,
+                authority: snapshotAuthority, isCurrent: { true }
             )
             let previous = entries.updateValue(
                 Entry(lease: lease, attachment: await resources.runtimeAttachment, paths: paths),
@@ -1255,6 +1261,9 @@ struct MCPTabContent {
             workspace.composeTabs[index].selection = change(workspace.composeTabs[index].selection)
         }
         guard let tab = workspace.composeTabs.first(where: { $0.id == tabID }) else { throw unavailable }
+        if let connection = origin.connection {
+            origin.route.updateBoundSelection(tab.selection, for: connection)
+        }
         return tab.selection
     }
 
@@ -1273,6 +1282,9 @@ struct MCPTabContent {
             return change(latest)
         }
         guard let saved else { throw MCPFileToolAuthorityFailure.superseded }
+        if let connection = origin.connection {
+            origin.route.updateBoundSelection(saved.after, revision: saved.revision, for: connection)
+        }
         return saved.after
     }
 
