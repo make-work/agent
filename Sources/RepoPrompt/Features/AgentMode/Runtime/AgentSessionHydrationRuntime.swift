@@ -252,12 +252,22 @@ enum AgentSessionHydrationRuntime {
             return store.hasRecordedInput(for: tabID, in: workspaceID)
         }
 
-        func restorePlainEntryIfNeeded() {
+        func restorePlainEntryIfNeeded() async {
             guard let dedupID else { return }
             store.drop(tabID, in: workspaceID) { $0.draft.queuedID == dedupID }
             if attempt.ownsBinding, !scope.isRetiring {
                 drafts.composerInputChanged(session)
             }
+            await store.synchronize(workspaceID)
+        }
+
+        func completePlainEntryAfterHandoff() async {
+            guard let dedupID else { return }
+            store.completeRecoveredTakeover([dedupID], for: tabID, in: workspaceID)
+            if attempt.ownsBinding, !scope.isRetiring {
+                drafts.composerInputChanged(session)
+            }
+            await store.synchronize(workspaceID)
         }
 
         var persistedDraft = initialDraft
@@ -268,7 +278,7 @@ enum AgentSessionHydrationRuntime {
             await store.synchronize(workspaceID)
             guard attempt.ownsBinding, !scope.isRetiring else { return false }
             guard let unsentURL = await unsentTextFileURL(workspaceID: workspaceID, scope: scope) else {
-                restorePlainEntryIfNeeded()
+                await restorePlainEntryIfNeeded()
                 return false
             }
             let signature = PersistedDraftSignature(persistedDraft)
@@ -276,38 +286,46 @@ enum AgentSessionHydrationRuntime {
                 Self.unsentTextFileContains(signature, tabID: tabID, at: unsentURL)
             }.value
             guard onDisk else {
-                restorePlainEntryIfNeeded()
+                await restorePlainEntryIfNeeded()
                 return false
             }
             guard attempt.ownsBinding, !scope.isRetiring, session.pendingInstructions.isEmpty else {
-                restorePlainEntryIfNeeded()
+                await restorePlainEntryIfNeeded()
                 return false
             }
             guard !session.composerState.recoveredQueue.isEmpty else {
-                if let dedupID { store.drop(tabID, in: workspaceID) { $0.draft.queuedID == dedupID } }
+                if let dedupID {
+                    store.drop(tabID, in: workspaceID) { $0.draft.queuedID == dedupID }
+                    await store.synchronize(workspaceID)
+                }
                 return false
             }
             guard let currentDraft = session.composerState.unsentDraft else {
-                if let dedupID { store.drop(tabID, in: workspaceID) { $0.draft.queuedID == dedupID } }
+                if let dedupID {
+                    store.drop(tabID, in: workspaceID) { $0.draft.queuedID == dedupID }
+                    await store.synchronize(workspaceID)
+                }
                 return false
             }
             if currentDraft == persistedDraft {
-                session.composerState.recoveredQueue.removeAll()
+                drafts.suppressingComposerInputChanges(for: tabID) {
+                    session.composerState.recoveredQueue.removeAll()
+                }
                 session.isDirty = true
                 await scope.persistence.flushSave(for: tabID)
                 if attempt.ownsBinding, !scope.isRetiring, session.isDirty {
                     scope.persistence.scheduleSave(for: session)
                 }
-                restorePlainEntryIfNeeded()
+                await completePlainEntryAfterHandoff()
                 return true
             }
             persistedDraft = currentDraft
             guard recordForHandoff(persistedDraft) else {
-                restorePlainEntryIfNeeded()
+                await restorePlainEntryIfNeeded()
                 return false
             }
         }
-        restorePlainEntryIfNeeded()
+        await restorePlainEntryIfNeeded()
         return false
     }
 

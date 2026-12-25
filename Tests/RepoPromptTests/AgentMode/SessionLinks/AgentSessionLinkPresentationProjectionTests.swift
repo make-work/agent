@@ -1372,6 +1372,27 @@ final class AgentSessionLinkStatusPillSyncScopeTests: XCTestCase {
         let workspaceID = UUID()
         let tabID = UUID()
         let creatorID = UUID()
+        bridge.settleCreatorNames([
+            AgentSessionLinkEndpointCandidate(
+                windowID: 1,
+                workspaceID: workspaceID,
+                tabID: tabID,
+                sessionID: creatorID,
+                persistentBindingGeneration: UUID(),
+                bindingTransitionGeneration: 1,
+                isTopLevel: true,
+                hasLoadedPersistedState: true,
+                bindingTransitionInProgress: false,
+                isClosing: false,
+                isMCPControlled: false,
+                isMCPOriginated: false,
+                roleAllowsOutboundMonitoring: true,
+                displayName: "Initial Lead",
+                providerDisplayName: "Claude Code",
+                locationLabel: nil
+            )
+        ])
+        XCTAssertEqual(bridge.presentation.linkSnapshot.creatorNames[creatorID], "Initial Lead")
         bridge.noteCreatorNameSourceChanged(
             windowID: 1,
             sources: [tabID: AgentSessionCreatorNames.Source(workspaceID: workspaceID, sessionID: creatorID, name: "Lead")]
