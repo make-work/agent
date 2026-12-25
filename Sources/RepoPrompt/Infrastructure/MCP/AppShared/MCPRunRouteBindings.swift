@@ -212,7 +212,32 @@ final class MCPRunRouteBindings: @unchecked Sendable {
             && ServerNetworkManager.shared.hasLiveProviderInputConnection(token)
     }
 
-    @MainActor
+    var hasRetainedCleanupOwnership: Bool {
+        !cleanupOwnershipByConnectionID.snapshot.isEmpty
+    }
+
+    func cleanupOwnership(for connectionID: UUID) -> MCPRunRoutingCleanupReceipt.MappingOwnership? {
+        cleanupOwnershipByConnectionID[connectionID]
+    }
+
+    func readFileAutoSelectionContextKey(
+        connectionID: UUID,
+        context: MCPTabContextSnapshot
+    ) -> MCPReadFileAutoSelectionCoordinator.ContextKey {
+        MCPReadFileAutoSelectionCoordinator.ContextKey(
+            windowID: context.windowID,
+            workspaceID: context.workspaceID,
+            tabID: context.tabID,
+            route: .bound(connectionID: connectionID, runID: context.runID),
+            bindingGeneration: context.readFileAutoSelectionGeneration,
+            routeOwnerIdentity: context.routeOwnerIdentity
+        )
+    }
+}
+
+/// Changes to the mappings, and the main-only bookkeeping that goes with them.
+@MainActor
+extension MCPRunRouteBindings {
     func register(
         connectionID: UUID, runID: UUID, windowID: Int,
         cleanupReceipt: MCPRunRoutingCleanupReceipt? = nil
@@ -259,16 +284,7 @@ final class MCPRunRouteBindings: @unchecked Sendable {
         return .registered(displacedConnectionID: displaced)
     }
 
-    var hasRetainedCleanupOwnership: Bool {
-        !cleanupOwnershipByConnectionID.snapshot.isEmpty
-    }
-
-    func cleanupOwnership(for connectionID: UUID) -> MCPRunRoutingCleanupReceipt.MappingOwnership? {
-        cleanupOwnershipByConnectionID[connectionID]
-    }
-
     /// The original live process keeps the exact connection/context; only its cleanup owner changes.
-    @MainActor
     func transferProcessConnection(_ connectionID: UUID, from origin: MCPRunRoutingCleanupReceipt, to successor: MCPRunRoutingCleanupReceipt) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -287,7 +303,6 @@ final class MCPRunRouteBindings: @unchecked Sendable {
 
     /// Retract only entries installed by this exact policy on this exact resource owner. Closing
     /// admission does not revoke the original cleanup obligation; a reopened owner is different.
-    @MainActor
     func consumeCleanup(_ receipt: MCPRunRoutingCleanupReceipt, removingContext: (UUID) -> Void = { _ in }) {
         lock.lock()
         defer { lock.unlock() }
@@ -308,7 +323,6 @@ final class MCPRunRouteBindings: @unchecked Sendable {
         }
     }
 
-    @MainActor
     func beginPendingPolicy(
         connectionID: UUID, runID: UUID, windowID: Int,
         cleanupReceipt: MCPRunRoutingCleanupReceipt? = nil
@@ -355,7 +369,6 @@ final class MCPRunRouteBindings: @unchecked Sendable {
         return token
     }
 
-    @MainActor
     func isCurrent(_ token: PendingPolicyToken) -> Bool {
         pendingPolicyTokenIDByRunID[token.runID] == token.id
             && cleanupOwnershipByConnectionID[token.connectionID]?.isConsumed != true
@@ -367,7 +380,6 @@ final class MCPRunRouteBindings: @unchecked Sendable {
     /// invalidation remain with their existing owners, and cannot suspend between
     /// consuming this token and restoring its displaced mappings.
     @discardableResult
-    @MainActor
     func rollback(_ token: PendingPolicyToken, removingContext: () -> Void) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -417,21 +429,6 @@ final class MCPRunRouteBindings: @unchecked Sendable {
         return true
     }
 
-    func readFileAutoSelectionContextKey(
-        connectionID: UUID,
-        context: MCPTabContextSnapshot
-    ) -> MCPReadFileAutoSelectionCoordinator.ContextKey {
-        MCPReadFileAutoSelectionCoordinator.ContextKey(
-            windowID: context.windowID,
-            workspaceID: context.workspaceID,
-            tabID: context.tabID,
-            route: .bound(connectionID: connectionID, runID: context.runID),
-            bindingGeneration: context.readFileAutoSelectionGeneration,
-            routeOwnerIdentity: context.routeOwnerIdentity
-        )
-    }
-
-    @MainActor
     func installReadFileAutoSelectionHandoverLineage(
         for token: PendingPolicyToken
     ) {
