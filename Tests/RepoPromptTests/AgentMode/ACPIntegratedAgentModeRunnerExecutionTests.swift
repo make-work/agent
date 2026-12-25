@@ -2372,6 +2372,59 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             modelString: "grok-4.7"
         ), "grok-4.7")
     }
+
+    func testInjectedModelSnapshotSyncAndExplicitSelectionAvoidSharedRegistry() throws {
+        AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .antigravity)
+        defer { AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .antigravity) }
+
+        let injected = ACPDiscoveredSessionModels(
+            options: [
+                .init(
+                    rawValue: "antigravity-injected-model",
+                    displayName: "Injected",
+                    description: nil,
+                    isPlaceholderDefault: false,
+                    isProviderDefault: true
+                )
+            ],
+            currentModelRaw: "antigravity-injected-model"
+        )
+        let harness = AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }
+        )
+        let session = harness.makeSession(agent: .antigravity)
+        session.selectedModelRaw = AgentModel.defaultModel.rawValue
+        let runner = ACPIntegratedAgentModeRunner(
+            hooks: harness.hooks,
+            terminalCommitBarrier: AgentRunTerminalCommitBarrier(),
+            toolTrackingHooks: .noOp,
+            resolvedModelSnapshot: { $0 == .antigravity ? injected : nil },
+            debugLoggingEnabled: false
+        )
+
+        XCTAssertTrue(runner.syncACPSelectedModelFromRegistryIfNeeded(agentKind: .antigravity, session: session))
+        XCTAssertEqual(session.selectedModelRaw, "antigravity-injected-model")
+        XCTAssertNil(AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: .antigravity))
+
+        let resolved = try ACPIntegratedAgentModeRunner.testExplicitSelectedModel(
+            agentKind: .antigravity,
+            modelString: "antigravity-injected-model",
+            resolvedModelSnapshot: { $0 == .antigravity ? injected : nil }
+        )
+        XCTAssertEqual(resolved, "antigravity-injected-model")
+
+        let emptySnapshot = ACPDiscoveredSessionModels(options: [], currentModelRaw: nil)
+        let emptyRunner = ACPIntegratedAgentModeRunner(
+            hooks: harness.hooks,
+            terminalCommitBarrier: AgentRunTerminalCommitBarrier(),
+            toolTrackingHooks: .noOp,
+            resolvedModelSnapshot: { $0 == .antigravity ? emptySnapshot : nil },
+            debugLoggingEnabled: false
+        )
+        session.selectedModelRaw = AgentModel.defaultModel.rawValue
+        XCTAssertTrue(emptyRunner.syncACPSelectedModelFromRegistryIfNeeded(agentKind: .antigravity, session: session))
+        XCTAssertEqual(session.selectedModelRaw, "")
+    }
 }
 
 final class AgentToolResultPayloadRetentionTests: XCTestCase {
@@ -2596,5 +2649,106 @@ final class AgentToolResultPayloadRetentionTests: XCTestCase {
                 existing: native, incoming: incoming, incomingIsError: false, requireObjectReplacement: true
             ))
         }
+    }
+}
+
+final class ACPRunnerOffMainReadinessTests: XCTestCase {
+    func testACPStreamToolResultAndFinalizeCompleteWhileMainThreadIsBlocked() async throws {
+        guard ProcessInfo.processInfo.environment["RP_RUN_W4_OFF_MAIN_TESTS"] == "1" else {
+            throw XCTSkip("Enabled in W4 once ACPIntegratedAgentModeRunner moves off @MainActor.")
+        }
+
+        let runID = UUID()
+        let invocationID = UUID()
+        let setup = await MainActor.run {
+            let harness = AgentSessionLinkRunnerHarness(
+                headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }
+            )
+            let session = harness.makeSession(agent: .devin)
+            session.installRunID(runID)
+            session.runState = .running
+            let ownership = session.beginRunAttempt(source: "w2b-off-main-readiness")
+            let runner = ACPIntegratedAgentModeRunner(
+                hooks: harness.hooks,
+                terminalCommitBarrier: AgentRunTerminalCommitBarrier(),
+                toolTrackingHooks: .noOp,
+                resolvedModelSnapshot: { _ in nil },
+                debugLoggingEnabled: false
+            )
+            return (harness, session, runner, ownership)
+        }
+        let (harness, session, runner, ownership) = setup
+        _ = harness
+
+        let (events, continuation) = AsyncStream<NormalizedAgentRuntimeEvent>.makeStream()
+        continuation.yield(.stream(AIStreamResult(type: "content", text: "off-main chunk")))
+        continuation.yield(.terminal(state: .completed, errorText: nil))
+        continuation.finish()
+
+        let mainBlocked = DispatchSemaphore(value: 0)
+        let releaseMain = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            mainBlocked.signal()
+            releaseMain.wait()
+        }
+        var mainReleased = false
+        func unblockMainIfNeeded() {
+            guard !mainReleased else { return }
+            mainReleased = true
+            releaseMain.signal()
+        }
+        defer { unblockMainIfNeeded() }
+
+        let enteredMainBlock = await Task.detached {
+            mainBlocked.wait(timeout: .now() + 2) == .success
+        }.value
+        XCTAssertTrue(enteredMainBlock, "Main thread must enter the synthetic block before off-main execution begins")
+
+        let offMainResult = await Task.detached {
+            let handled = await runner.handleToolStreamEvent(
+                .toolResult(.init(
+                    toolName: "get_file_tree",
+                    invocationID: invocationID,
+                    argsJSON: #"{"type":"roots"}"#,
+                    resultJSON: #"{"roots":["off-main"]}"#,
+                    isError: false
+                )),
+                session: session
+            )
+            let outcome = await runner.consumeEvents(
+                events,
+                session: session,
+                runID: runID,
+                runAttemptID: ownership.attemptID
+            )
+            let revision = await runner.finalize(
+                session: session,
+                runID: runID,
+                runAttemptID: ownership.attemptID,
+                controller: nil,
+                attachmentReservationID: nil,
+                terminalState: .completed,
+                errorText: nil,
+                notifyTurnComplete: false,
+                shouldShutdownController: false
+            )
+            return (handled, outcome, revision)
+        }.value
+
+        unblockMainIfNeeded()
+
+        XCTAssertTrue(offMainResult.0)
+        if case .completed = offMainResult.1 {
+            // Expected.
+        } else {
+            XCTFail("Expected completed stream outcome while main thread is blocked, got \(offMainResult.1.debugDescription)")
+        }
+        XCTAssertNotNil(offMainResult.2)
+
+        let finalState = await MainActor.run {
+            (session.runState, session.items.first(where: { $0.toolInvocationID == invocationID })?.toolResultJSON)
+        }
+        XCTAssertEqual(finalState.0, .completed)
+        XCTAssertEqual(finalState.1, #"{"roots":["off-main"]}"#)
     }
 }

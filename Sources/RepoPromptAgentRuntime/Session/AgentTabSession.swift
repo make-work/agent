@@ -1301,7 +1301,15 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             }
     }
 
-    package var acpSteeringAttemptLedger: AgentACPSteeringAttemptLedger?
+    package var acpSteeringAttemptLedger: AgentACPSteeringAttemptLedger? {
+        didSet {
+            guard oldValue !== acpSteeringAttemptLedger else { return }
+            oldValue?.onSlotReleased = nil
+            acpSteeringAttemptLedger?.onSlotReleased = { [weak self] in
+                self?.noteMonitorObservationInputsChanged()
+            }
+        }
+    }
     package var pendingACPSteeringInstructions: [ACPSteeringInstruction] = [] {
         didSet {
             if oldValue.count != pendingACPSteeringInstructions.count {
@@ -1935,7 +1943,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             : acpController?.steersWithoutCancellingPrompt == true
     }
 
-    /// An attempt takes one steer at a time, and a rolled-over steer goes before newer input.
+    /// Cancel-first attempts hold one steer until turn end; non-cancelling attempts release `inFlight`
+    /// once the wire write is confirmed. A rolled-over steer still goes before newer input.
     package var acpSteerSlotIsTaken: Bool {
         acpSteeringAttemptLedger?.inFlight != nil || acpSteeringAttemptLedger?.phase == .awaitingTerminal
             || pendingInstructions.contains { $0.acpManagedContext != nil }

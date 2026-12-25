@@ -8,7 +8,12 @@ import RepoPromptSettingsCore
 
 @MainActor
 final class ACPIntegratedAgentModeRunner {
-    let antigravityPermission: (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding
+    typealias SessionCallback<Input, Output> = @MainActor (Input) -> Output
+    typealias AsyncSessionCallback<Input, Output> = @MainActor (Input) async -> Output
+    typealias SessionAction = @MainActor () -> Void
+    typealias ModelSnapshotResolver = @Sendable (ACPProviderID) -> ACPDiscoveredSessionModels?
+
+    let antigravityPermission: SessionCallback<AgentProviderPermissionProfile, AgentProviderRuntimePermissionBinding>
 
     typealias PromptPhase = ACPPromptPhase
     typealias TransientOperationResult = ACPTransientOperationResult
@@ -27,15 +32,17 @@ final class ACPIntegratedAgentModeRunner {
     let hooks: AgentModeRunService.Hooks
     let terminalCommitBarrier: AgentRunTerminalCommitBarrier
     let toolTrackingHooks: AgentToolTrackingHooks
-    let antigravityHostIsDrained: (UUID) -> Bool
-    let droppedTransport: (UUID) async -> ACPDeferredRouteRecovery.Evidence?
+    let antigravityHostIsDrained: SessionCallback<UUID, Bool>
+    let droppedTransport: AsyncSessionCallback<UUID, ACPDeferredRouteRecovery.Evidence?>
+    let resolvedModelSnapshot: ModelSnapshotResolver
+    let debugLoggingEnabled: Bool
     let toolTrackingState = ToolTrackingState()
     /// Host-owned callbacks for ACP attempt steering readiness and exact terminal cut.
-    var onACPSteeringAttemptReady: (@MainActor (AgentTabSession) -> Void)?
+    var onACPSteeringAttemptReady: SessionCallback<AgentTabSession, Void>?
     var onACPSteeringTerminalCut: (@MainActor (AgentTabSession, AgentRunOwnership, ACPAgentSessionController?, AgentSessionRunState) -> Void)?
 
     func log(_ message: String, runID: UUID) {
-        guard AgentRuntimeProviderService.enableDebugLogging else { return }
+        guard debugLoggingEnabled else { return }
         print("[ACP-Runner] run=\(runID) \(message)")
     }
 
@@ -58,18 +65,26 @@ final class ACPIntegratedAgentModeRunner {
         terminalCommitBarrier: AgentRunTerminalCommitBarrier,
         toolTrackingHooks: AgentToolTrackingHooks,
         antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false },
-        droppedTransport: @escaping (UUID) async -> ACPDeferredRouteRecovery.Evidence? = ACPDeferredRouteRecovery.droppedTransport(runID:),
-        antigravityPermission: @escaping (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding = { profile in
+        droppedTransport: @escaping AsyncSessionCallback<UUID, ACPDeferredRouteRecovery.Evidence?> = {
+            await ACPDeferredRouteRecovery.droppedTransport(runID: $0)
+        },
+        antigravityPermission: @escaping SessionCallback<AgentProviderPermissionProfile, AgentProviderRuntimePermissionBinding> = { profile in
             let level = profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel() })
             return .init(acpSessionModeID: level.rawValue, autoApproveAllACPToolPermissions: level == .yolo)
-        }
+        },
+        resolvedModelSnapshot: @escaping ModelSnapshotResolver = {
+            AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: $0)
+        },
+        debugLoggingEnabled: Bool = AgentRuntimeProviderService.enableDebugLogging
     ) {
         self.antigravityPermission = antigravityPermission
         self.hooks = hooks
         self.terminalCommitBarrier = terminalCommitBarrier
         self.toolTrackingHooks = toolTrackingHooks
-        self.antigravityHostIsDrained = antigravityHostIsDrained
+        self.antigravityHostIsDrained = { runID in antigravityHostIsDrained(runID) }
         self.droppedTransport = droppedTransport
+        self.resolvedModelSnapshot = resolvedModelSnapshot
+        self.debugLoggingEnabled = debugLoggingEnabled
     }
 
     typealias ExistingControllerProbe = ACPExistingControllerProbe
@@ -77,7 +92,7 @@ final class ACPIntegratedAgentModeRunner {
 
     #if DEBUG
         var testAtStartupBoundary: ((StartupBoundary) -> Void)?
-        var testPromptConsumerCreated: (() -> Void)?
+        var testPromptConsumerCreated: SessionAction?
         // Synchronous: tests invalidate ownership at a real post-await admission boundary.
         var testAfterExistingControllerProbe: ((ExistingControllerProbe) -> Void)?
     #endif
@@ -746,9 +761,9 @@ final class ACPIntegratedAgentModeRunner {
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
         inputResourcesAreCurrent validateCurrentInput: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
-        onContentRefusal: @MainActor (String?) -> Void = { _ in }
+        onContentRefusal: SessionCallback<String?, Void> = { _ in }
     ) async -> Bool {
-        let inputResourcesAreCurrent: @MainActor () -> Bool = { [self] in
+        func inputResourcesAreCurrent() -> Bool {
             guard validateCurrentInput(), ledger?.canWrite(batchID: batchID) != false else { return false }
             guard runRequest.agentKind == .antigravity, let mode = runRequest.sessionModeID else { return true }
             let current = antigravityPermission(session.permissionProfile)
@@ -976,12 +991,19 @@ final class ACPIntegratedAgentModeRunner {
             let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
             let maximumTextBytes = runRequest.agentKind == .antigravity && released?.claim?.overseerMessage != nil
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
-            try await controller.prompt(
-                oracle?.decorating(outbound) ?? outbound, request: runRequest,
-                writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes, steeringActivePrompt: steersWithoutCancel,
-                replacementToken: replacementToken,
-                acknowledgeBeforeTerminal: acknowledge
-            )
+            do {
+                try await controller.prompt(
+                    oracle?.decorating(outbound) ?? outbound, request: runRequest,
+                    writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes, steeringActivePrompt: steersWithoutCancel,
+                    replacementToken: replacementToken,
+                    acknowledgeBeforeTerminal: acknowledge
+                )
+            } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
+                // The successor's acceptance settles this written steering prompt even without its
+                // own response. Publish its captured wake placement through the same acceptance seam.
+                acknowledge?()
+                log("active steering session/prompt written and superseded by acknowledged Antigravity steering attempt=\(runAttemptID)", runID: runID)
+            }
             session.oracleBackgroundAwareness.accept(oracle)
             acceptPromptInput(session: session, monitoring: acknowledge == nil ? monitoring : nil, claim: released?.claim, carry: carry)
             log("active steering session/prompt completed attempt=\(runAttemptID)", runID: runID)
@@ -1236,7 +1258,7 @@ final class ACPIntegratedAgentModeRunner {
         }
 
         let allowsDispatch = startOutcome?.allowsPostStartDispatch
-        let admitFresh: @MainActor (StartupBoundary) async -> Bool = { [self] boundary in
+        func admitFresh(_ boundary: StartupBoundary) async -> Bool {
             await admitStartupTask(
                 boundary, session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,

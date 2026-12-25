@@ -12,7 +12,7 @@ package final class CursorACPHeadlessAgentProvider: HeadlessAgentProvider {
     package typealias ProviderFactory = @Sendable (_ config: CursorAgentConfig) -> any ACPAgentProvider
     package typealias ControllerFactory = ACPHeadlessAgentProviderBridge.ControllerFactory
 
-    package typealias ModelSelection = (_ controller: ACPAgentSessionController, _ config: CursorAgentConfig) async throws -> Void
+    package typealias ModelSelection = @Sendable (_ controller: ACPAgentSessionController, _ config: CursorAgentConfig) async throws -> Void
 
     private let config: CursorAgentConfig
     private let bridge: ACPHeadlessAgentProviderBridge

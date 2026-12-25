@@ -31,7 +31,7 @@ package actor AntigravityACPModelPollingService {
 
     private let client: any AntigravityACPModelDiscoveryClient
     private let registry: AgentACPModelRegistry
-    private let logFailure: (String) -> Void
+    private let logFailure: @Sendable (String) -> Void
     private let intervalNanos: UInt64
 
     private var pollingTask: Task<Void, Never>?
@@ -47,7 +47,7 @@ package actor AntigravityACPModelPollingService {
     package init(
         client: any AntigravityACPModelDiscoveryClient,
         registry: AgentACPModelRegistry,
-        logFailure: @escaping (String) -> Void,
+        logFailure: @escaping @Sendable (String) -> Void,
         intervalNanos: UInt64 = 300_000_000_000
     ) {
         self.client = client

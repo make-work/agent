@@ -5,9 +5,26 @@ import XCTest
 
 final class CursorACPModelPollingOwnerTests: XCTestCase {
     func testInjectedRegistryWarmsAndPublishesNormalizedSnapshot() async {
-        final class RegistryBox {
-            var snapshot: ACPDiscoveredSessionModels?
-            var warmCount = 0
+        final class RegistryBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storedSnapshot: ACPDiscoveredSessionModels?
+            private var storedWarmCount = 0
+
+            var snapshot: ACPDiscoveredSessionModels? {
+                get { lock.withLock { storedSnapshot } }
+                set { lock.withLock { storedSnapshot = newValue } }
+            }
+
+            var warmCount: Int {
+                lock.withLock { storedWarmCount }
+            }
+
+            func warmAndRead() -> ACPDiscoveredSessionModels? {
+                lock.withLock {
+                    storedWarmCount += 1
+                    return storedSnapshot
+                }
+            }
         }
         let box = RegistryBox()
         let input = ACPDiscoveredSessionModels(
@@ -23,9 +40,7 @@ final class CursorACPModelPollingOwnerTests: XCTestCase {
                 return true
             },
             snapshot: { box.snapshot },
-            snapshotAfterWarm: { box.warmCount += 1
-                return box.snapshot
-            }
+            snapshotAfterWarm: { box.warmAndRead() }
         )
         let service = CursorACPModelPollingService(client: RetryingCursorDiscoveryClient(snapshot: input), registry: registry)
         let initial = await service.latestSnapshot()

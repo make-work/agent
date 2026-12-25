@@ -1,20 +1,20 @@
 import Foundation
 import RepoPromptAIContracts
 
-package final class AgentACPModelRegistry {
+package final class AgentACPModelRegistry: @unchecked Sendable {
     package struct Dependencies {
         package let loadAll: @Sendable () -> [ACPProviderID: ACPDiscoveredSessionModels]
-        package let load: (ACPProviderID) -> ACPDiscoveredSessionModels?
-        package let save: (ACPDiscoveredSessionModels, ACPProviderID) -> Void
-        package let remove: (ACPProviderID) -> Void
+        package let load: @Sendable (ACPProviderID) -> ACPDiscoveredSessionModels?
+        package let save: @Sendable (ACPDiscoveredSessionModels, ACPProviderID) -> Void
+        package let remove: @Sendable (ACPProviderID) -> Void
         /// Synchronous; must not re-enter this registry or wait for another thread to do so.
         package let invalidate: (AgentProviderKind) -> Void
 
         package init(
             loadAll: @escaping @Sendable () -> [ACPProviderID: ACPDiscoveredSessionModels],
-            load: @escaping (ACPProviderID) -> ACPDiscoveredSessionModels?,
-            save: @escaping (ACPDiscoveredSessionModels, ACPProviderID) -> Void,
-            remove: @escaping (ACPProviderID) -> Void,
+            load: @escaping @Sendable (ACPProviderID) -> ACPDiscoveredSessionModels?,
+            save: @escaping @Sendable (ACPDiscoveredSessionModels, ACPProviderID) -> Void,
+            remove: @escaping @Sendable (ACPProviderID) -> Void,
             invalidate: @escaping (AgentProviderKind) -> Void
         ) {
             self.loadAll = loadAll

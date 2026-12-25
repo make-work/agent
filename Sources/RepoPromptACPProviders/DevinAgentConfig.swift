@@ -5,7 +5,7 @@ import Foundation
 /// The per-run permission mode is intentionally NOT held here: it arrives with each
 /// `ACPRunRequest` so `.mcpSafeDefaults` / `.providerOverride` profiles stay authoritative
 /// and `ACPAgentSessionController.isCompatibleWith` can detect a changed launch flag.
-package struct DevinAgentConfig {
+package struct DevinAgentConfig: Sendable {
     package let commandName: String
     package let additionalPathHints: [String]
     package let enableDebugLogging: Bool

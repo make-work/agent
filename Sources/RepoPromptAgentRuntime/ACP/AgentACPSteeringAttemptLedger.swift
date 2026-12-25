@@ -88,11 +88,17 @@ package final class AgentACPSteeringAttemptLedger {
     package private(set) var initialPromptWritten: Bool
     package private(set) var inFlight: InFlightBatch?
     private var claimedBatchIDs: Set<UUID> = []
+    private var latestConfirmedWriteBatchID: UUID?
     package private(set) var predecessorProvenance: PredecessorProvenance
+
+    package typealias Callback = @MainActor () -> Void
 
     /// One-shot callback fired when `.starting` transitions to `.ready` (both consumer installed
     /// and initial prompt A written to wire).
-    package var onReady: (@MainActor () -> Void)?
+    package var onReady: Callback?
+    /// Callback fired when a confirmed write releases `inFlight` while the attempt remains `.ready`
+    /// (non-cancelling ACP providers), allowing queued steers to proceed immediately.
+    package var onSlotReleased: Callback?
 
     package init(
         ownership: AgentRunOwnership,
@@ -170,22 +176,46 @@ package final class AgentACPSteeringAttemptLedger {
         inFlight = batch
     }
 
-    package func recordConfirmedWrite(batchID: UUID, messages: [ReplayableUserIntent]) {
+    package func recordConfirmedWrite(
+        batchID: UUID,
+        messages: [ReplayableUserIntent],
+        releasesSlot: Bool = false
+    ) {
         guard inFlight?.batchID == batchID else { return }
         predecessorProvenance = messages.isEmpty ? .none : .confirmed(messages)
+        latestConfirmedWriteBatchID = batchID
+        if releasesSlot {
+            inFlight = nil
+            if phase == .ready {
+                onSlotReleased?()
+            }
+        }
     }
 
     /// The prompt RPC and the event consumer finish independently. Once the
     /// provider has the prompt, only the terminal consumer can decide whether
     /// the next queued instruction should roll over or be withdrawn.
+    ///
+    /// For non-cancelling providers that already released `inFlight` on confirmed
+    /// wire write, only the latest confirmed write (with no newer batch in flight)
+    /// transitions `.ready` to `.awaitingTerminal`; superseded prompts settle silently.
     package func finishPrompt(batchID: UUID, confirmedMessages: [ReplayableUserIntent]?) {
-        guard inFlight?.batchID == batchID else { return }
+        if inFlight?.batchID == batchID {
+            if let confirmedMessages {
+                recordConfirmedWrite(batchID: batchID, messages: confirmedMessages)
+            } else {
+                predecessorProvenance = .unknown
+            }
+            inFlight = nil
+            if phase == .ready { phase = .awaitingTerminal }
+            return
+        }
+        guard inFlight == nil, latestConfirmedWriteBatchID == batchID else { return }
         if let confirmedMessages {
-            recordConfirmedWrite(batchID: batchID, messages: confirmedMessages)
+            predecessorProvenance = confirmedMessages.isEmpty ? .none : .confirmed(confirmedMessages)
         } else {
             predecessorProvenance = .unknown
         }
-        inFlight = nil
         if phase == .ready { phase = .awaitingTerminal }
     }
 
@@ -217,6 +247,7 @@ package final class AgentACPSteeringAttemptLedger {
     /// cancelled flush task still restores local drafts if needed.
     package func closeWithoutClaimingLocalDrafts(reason: String) {
         onReady = nil
+        onSlotReleased = nil
         _ = inFlight?.writeReceipt.tryRevokeBeforeWrite()
         if !isClosed {
             phase = .closed(reason: reason)
@@ -251,6 +282,7 @@ package final class AgentACPSteeringAttemptLedger {
     ) -> [AgentTabSession.ACPSteeringInstruction]? {
         guard self.ownership == ownership else { return nil }
         onReady = nil
+        onSlotReleased = nil
         let unwritten = takeUnwrittenForTerminal(ownership: ownership)
         if !isClosed {
             phase = .closed(reason: reason)

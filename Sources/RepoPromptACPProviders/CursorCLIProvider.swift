@@ -8,7 +8,7 @@ import RepoPromptDomainRuntime
 package final class CursorCLIProvider: AIProvider {
     package typealias HeadlessProviderFactory = @Sendable (_ config: CursorAgentConfig, _ workspacePath: String?) -> CursorACPHeadlessAgentProvider
 
-    package typealias ConfigurationFactory = (_ model: AIModel) -> CursorAgentConfig
+    package typealias ConfigurationFactory = @Sendable (_ model: AIModel) -> CursorAgentConfig
 
     private let configurationFactory: ConfigurationFactory
     private let activeProviders = ActiveCursorCLIProviderStore()

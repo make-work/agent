@@ -210,4 +210,64 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         XCTAssertEqual(ledgerB.phase, .closed(reason: "stop"), "A late response cannot reopen a closed attempt")
         XCTAssertNil(ledgerB.inFlight)
     }
+
+    func testNonCancellingConfirmedWriteReleasesSlotAndOnlyLatestFinishTransitionsToAwaitingTerminal() {
+        let ownership = makeOwnership()
+        let ledger = AgentACPSteeringAttemptLedger(ownership: ownership, initiallyReady: true)
+        var releaseCount = 0
+        ledger.onSlotReleased = { releaseCount += 1 }
+
+        let batch1 = UUID()
+        let entry1 = makeInstruction(text: "Steer 1")
+        XCTAssertNotNil(ledger.reserveBatch(batchID: batch1, entries: [entry1], writeReceipt: .init()))
+        ledger.recordConfirmedWrite(
+            batchID: batch1,
+            messages: [.init(sourceID: entry1.id, providerText: entry1.providerText)],
+            releasesSlot: true
+        )
+        XCTAssertNil(ledger.inFlight)
+        XCTAssertEqual(ledger.phase, .ready)
+        XCTAssertEqual(releaseCount, 1)
+
+        let batch2 = UUID()
+        let entry2 = makeInstruction(text: "Steer 2")
+        XCTAssertNotNil(ledger.reserveBatch(batchID: batch2, entries: [entry2], writeReceipt: .init()))
+        ledger.recordConfirmedWrite(
+            batchID: batch2,
+            messages: [.init(sourceID: entry2.id, providerText: entry2.providerText)],
+            releasesSlot: true
+        )
+        XCTAssertNil(ledger.inFlight)
+        XCTAssertEqual(ledger.phase, .ready)
+        XCTAssertEqual(releaseCount, 2)
+
+        let batch3 = UUID()
+        let entry3 = makeInstruction(text: "Steer 3")
+        XCTAssertNotNil(ledger.reserveBatch(batchID: batch3, entries: [entry3], writeReceipt: .init()))
+
+        // Superseded batch 1 finishing while batch 3 is in flight must not alter phase or clear batch 3.
+        ledger.finishPrompt(batchID: batch1, confirmedMessages: [.init(sourceID: entry1.id, providerText: entry1.providerText)])
+        XCTAssertEqual(ledger.inFlight?.batchID, batch3)
+        XCTAssertEqual(ledger.phase, .ready)
+
+        ledger.recordConfirmedWrite(
+            batchID: batch3,
+            messages: [.init(sourceID: entry3.id, providerText: entry3.providerText)],
+            releasesSlot: true
+        )
+        XCTAssertNil(ledger.inFlight)
+        XCTAssertEqual(releaseCount, 3)
+
+        // Superseded batch 2 finishing after batch 3 confirmed must not transition to awaitingTerminal.
+        ledger.finishPrompt(batchID: batch2, confirmedMessages: [.init(sourceID: entry2.id, providerText: entry2.providerText)])
+        XCTAssertEqual(ledger.phase, .ready)
+
+        // Final owning batch 3 finishing transitions to awaitingTerminal and blocks further reservations.
+        ledger.finishPrompt(batchID: batch3, confirmedMessages: [.init(sourceID: entry3.id, providerText: entry3.providerText)])
+        XCTAssertEqual(ledger.phase, .awaitingTerminal)
+        XCTAssertNil(ledger.reserveBatch(batchID: UUID(), entries: [makeInstruction(text: "Too late")], writeReceipt: .init()))
+
+        ledger.close(ownership: ownership, reason: "completed")
+        XCTAssertNil(ledger.onSlotReleased)
+    }
 }

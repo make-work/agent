@@ -6,8 +6,8 @@ import RepoPromptDomainRuntime
 /// OpenCode CLI provider for non-agent use (chat, Oracle, AI queries) backed by ACP.
 /// Runs a fresh prompt-only-style ACP session per request while preserving OpenCode's raw model IDs.
 package final class OpenCodeCLIProvider: AIProvider {
-    package typealias ConfigurationFactory = (_ model: AIModel) -> OpenCodeAgentConfig
-    package typealias HeadlessProviderFactory = (_ config: OpenCodeAgentConfig, _ workspacePath: String?) -> OpenCodeACPHeadlessAgentProvider
+    package typealias ConfigurationFactory = @Sendable (_ model: AIModel) -> OpenCodeAgentConfig
+    package typealias HeadlessProviderFactory = @Sendable (_ config: OpenCodeAgentConfig, _ workspacePath: String?) -> OpenCodeACPHeadlessAgentProvider
 
     private let configurationFactory: ConfigurationFactory
     private let headlessProviderFactory: HeadlessProviderFactory
