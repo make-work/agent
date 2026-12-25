@@ -3,9 +3,14 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 extension AgentModeViewModel {
+    /// Single read-only value adapter for status-pill projections; ready for `AgentSessionDirectory`.
+    func statusPillsSessionSnapshot(for tabID: UUID?) -> AgentStatusPillsSessionSnapshot? {
+        tabID.flatMap { sessions[$0] }.map(AgentStatusPillsUIStore.sessionSnapshot(for:))
+    }
+
     func makeStatusPillsSnapshot(subject: AgentComposerSubject = .currentTab) -> AgentStatusPillsSnapshot {
         let currentTabID: UUID? = if case let .tab(id) = subject { id } else { self.currentTabID }
-        let session = currentTabID.flatMap { sessions[$0] }
+        let sessionSnapshot = statusPillsSessionSnapshot(for: currentTabID)
         let current = subject.isCurrent
         let monitor = currentMonitorPillProps(tabID: currentTabID)
         #if DEBUG
@@ -13,18 +18,20 @@ extension AgentModeViewModel {
         #endif
         return AgentStatusPillsSnapshot(
             currentTabID: currentTabID,
-            selectedWorkflow: current ? selectedWorkflow : (session?.selectedWorkflow),
+            selectedWorkflow: current ? selectedWorkflow : sessionSnapshot?.selectedWorkflow,
             stagedSlashCommand: stagedSlashCommandProps(tabID: currentTabID),
-            selectedAgent: current ? selectedAgent : (session?.selectedAgent ?? .claudeCode),
-            runState: current ? runState : (session?.runState ?? .idle),
-            autoEditEnabled: current ? autoEditEnabled : (session?.autoEditEnabled ?? false),
+            selectedAgent: current ? selectedAgent : (sessionSnapshot?.selectedAgent ?? .claudeCode),
+            runState: current ? runState : (sessionSnapshot?.runState ?? .idle),
+            autoEditEnabled: current ? autoEditEnabled : (sessionSnapshot?.autoEditEnabled ?? false),
             interviewFirst: current ? interviewFirst : false,
-            executionLocation: executionLocationProps(tabID: currentTabID),
-            activeAgentSessionID: session?.activeAgentSessionID,
-            activeRunID: session?.runID,
+            executionLocation: executionLocationProps(tabID: currentTabID, sessionSnapshot: sessionSnapshot),
+            activeAgentSessionID: sessionSnapshot?.activeAgentSessionID,
+            activeRunID: sessionSnapshot?.activeRunID,
             monitor: monitor,
-            codexWindow: current && selectedAgent == .codexExec ? session.flatMap { AgentCodexWindowProps($0) } : nil,
-            keepAlive: keepAlivePillProps(session: session, endpoint: monitor.endpoint)
+            codexWindow: current && selectedAgent == .codexExec
+                ? sessionSnapshot.flatMap { AgentCodexWindowProps(snapshot: $0) }
+                : nil,
+            keepAlive: keepAlivePillProps(snapshot: sessionSnapshot, endpoint: monitor.endpoint)
         )
     }
 
@@ -46,20 +53,20 @@ extension AgentModeViewModel {
     }
 
     private func keepAlivePillProps(
-        session: AgentTabSession?,
+        snapshot: AgentStatusPillsSessionSnapshot?,
         endpoint: DomainAgentSessionLinkEndpointIdentity?
     ) -> AgentKeepAlivePillProps? {
         // The monitor already resolved the exact endpoint for this snapshot. Read local readiness
         // and preferences only; the checkbox and picker re-admit the writer on mutation.
-        guard let session, let endpoint, session.permitsBoundOperationAndSave,
+        guard let snapshot, let endpoint, snapshot.permitsBoundOperationAndSave,
               !runtimeSessionStore.isRetiring,
               !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: endpoint.sessionID)
         else { return nil }
         return .init(
             endpoint: endpoint,
-            enabled: session.oversight.periodicIdleWakeEnabled,
-            requiresOversight: session.oversight.periodicIdleWakeRequiresOversight,
-            intervalSeconds: session.oversight.periodicIdleWakeIntervalSeconds
+            enabled: snapshot.periodicIdleWakeEnabled,
+            requiresOversight: snapshot.periodicIdleWakeRequiresOversight,
+            intervalSeconds: snapshot.periodicIdleWakeIntervalSeconds
         )
     }
 
@@ -73,8 +80,8 @@ extension AgentModeViewModel {
             return
         }
         let monitor = currentMonitorPillProps()
-        let session = currentTabID.flatMap { sessions[$0] }
-        if published.monitor != monitor || published.keepAlive != keepAlivePillProps(session: session, endpoint: monitor.endpoint) {
+        let sessionSnapshot = statusPillsSessionSnapshot(for: currentTabID)
+        if published.monitor != monitor || published.keepAlive != keepAlivePillProps(snapshot: sessionSnapshot, endpoint: monitor.endpoint) {
             ui.statusPills.update(makeStatusPillsSnapshot())
         }
     }
@@ -82,29 +89,35 @@ extension AgentModeViewModel {
     /// Persistent projection for the primary execution root. The initial intent
     /// remains deferred until first send; committed bindings remain visible afterward.
     func executionLocationProps(tabID: UUID?) -> AgentExecutionLocationProps? {
+        executionLocationProps(tabID: tabID, sessionSnapshot: statusPillsSessionSnapshot(for: tabID))
+    }
+
+    private func executionLocationProps(
+        tabID: UUID?,
+        sessionSnapshot: AgentStatusPillsSessionSnapshot?
+    ) -> AgentExecutionLocationProps? {
         guard let tabID,
               workspaceManager == nil || workspaceManager?.activeWorkspace != nil
         else {
             return nil
         }
 
-        if isEligibleForInitialStartLocation(tabID: tabID, session: sessions[tabID]) {
-            let session = sessions[tabID]
-            let busy = session?.isPreparingInitialWorktree == true
+        if isEligibleForInitialStartLocation(tabID: tabID, snapshot: sessionSnapshot) {
+            let busy = sessionSnapshot?.isPreparingInitialWorktree == true
             return AgentExecutionLocationProps(
                 tabID: tabID,
-                selection: session?.pendingInitialStartLocation ?? .local,
+                selection: sessionSnapshot?.pendingInitialStartLocation ?? .local,
                 indicator: nil,
                 isInitialSelection: true,
                 isEnabled: !busy,
                 isOperationInProgress: busy,
                 requiresActiveRunConfirmation: false,
-                disabledReason: session?.pendingHandoff.executionLocationFailure ?? (busy ? "Preparing the selected worktree…" : nil)
+                disabledReason: sessionSnapshot?.executionLocationFailure ?? (busy ? "Preparing the selected worktree…" : nil)
             )
         }
 
-        guard let session = sessions[tabID],
-              hasLinkedAgentSession(for: tabID) || session.hasSentFirstMessage || !session.worktreeBindings.isEmpty
+        guard let sessionSnapshot,
+              hasLinkedAgentSession(for: tabID) || sessionSnapshot.hasSentFirstMessage || sessionSnapshot.hasWorktreeBindings
         else {
             return nil
         }
@@ -129,8 +142,8 @@ extension AgentModeViewModel {
                 )
             )
         } ?? .local
-        let busy = session.isChangingExecutionLocation
-        let disabledReason = executionLocationMutationDisabledReason(for: session)
+        let busy = sessionSnapshot.isChangingExecutionLocation
+        let disabledReason = executionLocationMutationDisabledReason(for: sessionSnapshot)
         return AgentExecutionLocationProps(
             tabID: tabID,
             selection: selection,
@@ -138,7 +151,7 @@ extension AgentModeViewModel {
             isInitialSelection: false,
             isEnabled: disabledReason == nil && !busy,
             isOperationInProgress: busy,
-            requiresActiveRunConfirmation: session.runState.isActive,
+            requiresActiveRunConfirmation: sessionSnapshot.runState.isActive,
             disabledReason: busy ? "Changing execution location…" : disabledReason
         )
     }
@@ -150,29 +163,35 @@ extension AgentModeViewModel {
     }
 
     func isEligibleForInitialStartLocation(tabID: UUID, session: TabSession?) -> Bool {
+        isEligibleForInitialStartLocation(
+            tabID: tabID,
+            snapshot: session.map(AgentStatusPillsUIStore.sessionSnapshot(for:))
+        )
+    }
+
+    func isEligibleForInitialStartLocation(tabID: UUID, snapshot: AgentStatusPillsSessionSnapshot?) -> Bool {
         guard workspaceManager == nil || workspaceManager?.activeWorkspace != nil else {
             return false
         }
-        guard let session else { return !hasLinkedAgentSession(for: tabID) }
-        guard !hasLinkedAgentSession(for: tabID) || session.hasLoadedPersistedState else { return false }
-        return session.mcpControlContext == nil
-            && !session.isMCPOriginated
-            && session.parentSessionID == nil
-            && !session.pendingHandoff.hasPayload
-            && session.hasEmptyIdleExecutionLocation
+        guard let snapshot else { return !hasLinkedAgentSession(for: tabID) }
+        guard !hasLinkedAgentSession(for: tabID) || snapshot.hasLoadedPersistedState else { return false }
+        return !snapshot.isMCPControlledOrOriginated
+            && snapshot.parentSessionID == nil
+            && !snapshot.hasPendingHandoffPayload
+            && snapshot.hasEmptyIdleExecutionLocation
     }
 
-    private func executionLocationMutationDisabledReason(for session: TabSession) -> String? {
-        if let failure = session.pendingHandoff.executionLocationFailure {
+    private func executionLocationMutationDisabledReason(for snapshot: AgentStatusPillsSessionSnapshot) -> String? {
+        if let failure = snapshot.executionLocationFailure {
             return failure
         }
-        if !session.hasLoadedPersistedState {
+        if !snapshot.hasLoadedPersistedState {
             return "Load this thread before changing its execution location."
         }
-        if session.mcpControlContext != nil || session.isMCPOriginated || session.parentSessionID != nil {
+        if snapshot.isMCPControlledOrOriginated || snapshot.parentSessionID != nil {
             return "Execution location is managed by the parent or MCP run."
         }
-        if session.pendingHandoff.defersProviderLockUntilSend {
+        if snapshot.defersProviderLockUntilSend {
             return "Send or clear the pending handoff before changing location."
         }
         return nil

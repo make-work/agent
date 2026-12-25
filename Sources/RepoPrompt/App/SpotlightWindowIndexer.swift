@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 
 // MARK: - Identifiers & Item Types
 
-enum SpotlightWindowItemID: Hashable {
+enum SpotlightWindowItemID: Hashable, Sendable {
     static let prefix = MCPFilesystemIdentity.current.spotlightItemPrefix
     static let indexName = "OpenWindows"
 
@@ -80,7 +80,7 @@ enum SpotlightWindowItemID: Hashable {
     }
 }
 
-struct SpotlightWindowItemRecord: Equatable {
+struct SpotlightWindowItemRecord: Equatable, Sendable {
     let id: SpotlightWindowItemID
     let title: String
     let displayName: String
@@ -88,7 +88,7 @@ struct SpotlightWindowItemRecord: Equatable {
     let keywords: [String]?
 }
 
-struct SpotlightSearchableItemPayload: Equatable {
+struct SpotlightSearchableItemPayload: Equatable, Sendable {
     let record: SpotlightWindowItemRecord
     let domainIdentifier: String
     let expirationDate: Date
@@ -316,7 +316,7 @@ final class SpotlightSearchableIndexDelegateBridge: NSObject, CSSearchableIndexD
 
 // MARK: - Off-Main Worker
 
-struct SpotlightRawWindowSnapshot: Equatable {
+struct SpotlightRawWindowSnapshot: Equatable, Sendable {
     let windowID: Int
     let sceneID: UUID
     let workspaceID: UUID
@@ -324,7 +324,7 @@ struct SpotlightRawWindowSnapshot: Equatable {
     let workspaceBaseName: String
 }
 
-struct SpotlightRawAgentSnapshot: Equatable {
+struct SpotlightRawAgentSnapshot: Equatable, Sendable {
     let windowID: Int
     let sceneID: UUID
     let workspaceID: UUID
@@ -335,7 +335,7 @@ struct SpotlightRawAgentSnapshot: Equatable {
     let workspaceBaseName: String
 }
 
-struct SpotlightCaptureDelta {
+struct SpotlightCaptureDelta: Sendable {
     var updatedWindows: [Int: SpotlightRawWindowSnapshot] = [:]
     var removedWindowIDs: Set<Int> = []
     var updatedAgents: [UUID: SpotlightRawAgentSnapshot] = [:]
@@ -346,7 +346,7 @@ struct SpotlightCaptureDelta {
     }
 }
 
-enum SpotlightExternalTrigger {
+enum SpotlightExternalTrigger: Sendable {
     case appActivated
     case systemDidWake
 }
@@ -1064,7 +1064,34 @@ actor SpotlightIndexWorker {
     }
 }
 
-// MARK: - Main-Actor Coordinator
+/// Thin `@MainActor` adapter reading dirty window/session summaries; ready for `AgentSessionDirectory`.
+@MainActor
+private final class LiveSpotlightCaptureSource: SpotlightCaptureSource {
+    private weak var owner: SpotlightWindowIndexer?
+
+    func attach(owner: SpotlightWindowIndexer) {
+        self.owner = owner
+    }
+
+    func captureWindowAndTabFacts(request: SpotlightWindowTabCaptureRequest) async -> SpotlightWindowTabCaptureResult {
+        owner?.captureLiveWindowAndTabFacts(request: request)
+            ?? SpotlightWindowTabCaptureResult(
+                refreshedWindowSnapshots: [:],
+                fullScansByWindowID: [:],
+                specificScansByWindowID: [:]
+            )
+    }
+
+    func captureSessionFacts(requests: [SpotlightSessionCaptureRequest]) async -> [UUID: SpotlightSessionCaptureFacts] {
+        owner?.captureLiveSessionFacts(requests: requests) ?? [:]
+    }
+
+    func syncTrackedSessionObservations(added: Set<UUID>, removed: Set<UUID>) async {
+        owner?.syncLiveDeletionObservations(added: added, removed: removed)
+    }
+}
+
+// MARK: - Main-Actor Observer Shell
 
 @MainActor
 protocol WindowStatesSpotlightObserving: AnyObject {
@@ -1089,20 +1116,6 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         let composeTabsDecodeWasLossy: Bool
     }
 
-    private struct OpenTabBinding: Equatable {
-        let tabID: UUID
-        let sessionID: UUID
-        let workspaceID: UUID
-        let tabName: String
-    }
-
-    private enum WriterObservation: Equatable {
-        case absent
-        case unavailable(AgentSessionRuntimeStore.Unavailable)
-        case conflicting
-        case unique(scopeID: UUID, incarnationID: UUID, workspaceID: UUID, tabID: UUID, permitsBoundOperationAndSave: Bool)
-    }
-
     @MainActor
     private final class WindowRegistration {
         let windowID: Int
@@ -1111,12 +1124,6 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         var lastSceneID: UUID
         var lastActiveWorkspaceID: UUID?
         var lastCatalogState: CatalogWindowState?
-        var lastWindowSnapshot: SpotlightRawWindowSnapshot?
-        var openBindingsByTabID: [UUID: OpenTabBinding] = [:]
-        var openTabIDsBySessionID: [UUID: Set<UUID>] = [:]
-        var trackedSessionIDs: Set<UUID> = []
-        var pendingMetadataSessionIDs: Set<UUID> = []
-        var loadedPublishedSessionIDs: Set<UUID> = []
         var cancellables: Set<AnyCancellable> = []
 
         init(window: WindowState, host: MainWindowSceneHost) {
@@ -1129,52 +1136,57 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
 
     private weak var windowStatesManager: WindowStatesManager?
     private let deletionRegistry: AgentSessionDeletionRegistry
-    private let scheduler: any SpotlightWindowScheduler
     private let notificationCenter: NotificationCenter
     private let workspaceNotificationCenter: NotificationCenter
     private let freezeFlag = SpotlightAtomicFreezeFlag()
     private let worker: SpotlightIndexWorker
-    private var lastWorkerDispatchTask: Task<Void, Never>?
+    private let workerDispatch = SpotlightWorkerDispatchSerial()
+    private let pendingQueue: SpotlightPendingDirtyQueue
+    private let captureCoordinator: SpotlightCaptureCoordinator
     private let retainedSearchableIndex: CSSearchableIndex?
     private let indexDelegateBridge: SpotlightSearchableIndexDelegateBridge?
+    #if DEBUG
+        private let debugCounters = SpotlightCaptureDebugCounters()
+    #endif
 
     private var hasStarted = false
     private var hasSettledLaunchRestore = false
     private var isFrozen = false
-
     private var registrationsByWindowID: [Int: WindowRegistration] = [:]
     private var windowIDsByActiveWorkspaceID: [UUID: Set<Int>] = [:]
-    private var windowIDsBySessionID: [UUID: Set<Int>] = [:]
     private var deletionObservationsBySessionID: [UUID: AnyCancellable] = [:]
-    private var lastObservedWriterBySessionID: [UUID: WriterObservation] = [:]
-    private var publishedAgentBySessionID: [UUID: SpotlightRawAgentSnapshot] = [:]
     private var globalCancellables: Set<AnyCancellable> = []
 
-    private var dirtyWindowIDs: Set<Int> = []
-    private var removedWindowIDs: Set<Int> = []
-    private var fullWindowSessionScanIDs: Set<Int> = []
-    private var dirtyTabTargetsByWindowID: [Int: Set<UUID>] = [:]
-    private var dirtySessionIDs: Set<UUID> = []
-    private var flushTimer: (any SpotlightScheduledWork)?
-
     #if DEBUG
-        private(set) var test_windowsVisitedCount = 0
-        private(set) var test_tabRowsVisitedCount = 0
-        private(set) var test_sessionsEvaluatedCount = 0
-        private(set) var test_bindingLookupsCount = 0
-        private(set) var test_metadataMembershipEventsCount = 0
-        private(set) var test_flushCount = 0
-
-        func test_resetCounters() {
-            test_windowsVisitedCount = 0
-            test_tabRowsVisitedCount = 0
-            test_sessionsEvaluatedCount = 0
-            test_bindingLookupsCount = 0
-            test_metadataMembershipEventsCount = 0
-            test_flushCount = 0
+        nonisolated var test_windowsVisitedCount: Int {
+            debugCounters.windowsVisitedCount
         }
 
-        func test_workerSnapshot() async -> (
+        nonisolated var test_tabRowsVisitedCount: Int {
+            debugCounters.tabRowsVisitedCount
+        }
+
+        nonisolated var test_sessionsEvaluatedCount: Int {
+            debugCounters.sessionsEvaluatedCount
+        }
+
+        nonisolated var test_bindingLookupsCount: Int {
+            debugCounters.bindingLookupsCount
+        }
+
+        nonisolated var test_metadataMembershipEventsCount: Int {
+            debugCounters.metadataMembershipEventsCount
+        }
+
+        nonisolated var test_flushCount: Int {
+            debugCounters.flushCount
+        }
+
+        nonisolated func test_resetCounters() {
+            debugCounters.reset()
+        }
+
+        nonisolated func test_workerSnapshot() async -> (
             desired: [SpotlightWindowItemID: SpotlightWindowItemRecord],
             journaled: [SpotlightWindowItemID: SpotlightWindowItemRecord],
             uncertain: Set<SpotlightWindowItemID>,
@@ -1187,27 +1199,36 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             await worker.test_snapshotState()
         }
 
-        func test_handleReindexAll(
+        nonisolated func test_handleReindexAll(
             adapter: (any SpotlightSearchableIndexAdapter)? = nil,
             acknowledgementHandler: @escaping @Sendable () -> Void
         ) async {
-            await worker.handleReindexAll(adapter: adapter, acknowledgement: SpotlightOnceAcknowledgement(acknowledgementHandler))
+            await worker.handleReindexAll(
+                adapter: adapter,
+                acknowledgement: SpotlightOnceAcknowledgement(acknowledgementHandler)
+            )
         }
 
-        func test_handleReindexIdentifiers(
+        nonisolated func test_handleReindexIdentifiers(
             _ identifiers: [String],
             adapter: (any SpotlightSearchableIndexAdapter)? = nil,
             acknowledgementHandler: @escaping @Sendable () -> Void
         ) async {
-            await worker.handleReindexIdentifiers(identifiers, adapter: adapter, acknowledgement: SpotlightOnceAcknowledgement(acknowledgementHandler))
+            await worker.handleReindexIdentifiers(
+                identifiers,
+                adapter: adapter,
+                acknowledgement: SpotlightOnceAcknowledgement(acknowledgementHandler)
+            )
         }
 
-        func test_flushWorkerDispatches() async {
-            await lastWorkerDispatchTask?.value
+        nonisolated func test_flushWorkerDispatches() async {
+            await pendingQueue.waitUntilFlushesIdle()
+            await workerDispatch.waitUntilDrained()
         }
 
-        func test_drainWorker() async {
-            await lastWorkerDispatchTask?.value
+        nonisolated func test_drainWorker() async {
+            await pendingQueue.waitUntilFlushesIdle()
+            await workerDispatch.waitUntilDrained()
             await worker.waitUntilIdle()
         }
     #endif
@@ -1239,40 +1260,64 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         domainIdentifier: String = SpotlightWindowItemID.domainIdentifier(),
         homeDirectory: String = NSHomeDirectory(),
         retainedSearchableIndex: CSSearchableIndex? = nil,
-        indexDelegateBridge: SpotlightSearchableIndexDelegateBridge? = nil
+        indexDelegateBridge: SpotlightSearchableIndexDelegateBridge? = nil,
+        captureSource: (any SpotlightCaptureSource)? = nil
     ) {
         self.windowStatesManager = windowStatesManager
         self.deletionRegistry = deletionRegistry ?? .shared
-        self.scheduler = scheduler
         self.notificationCenter = notificationCenter
         self.workspaceNotificationCenter = workspaceNotificationCenter
         self.retainedSearchableIndex = retainedSearchableIndex
         self.indexDelegateBridge = indexDelegateBridge
-        worker = SpotlightIndexWorker(
+        let worker = SpotlightIndexWorker(
             domainIdentifier: domainIdentifier,
             adapter: adapter,
             scheduler: scheduler,
             homeDirectory: homeDirectory,
             freezeFlag: freezeFlag
         )
+        self.worker = worker
+        let pendingQueue = SpotlightPendingDirtyQueue(scheduler: scheduler, freezeFlag: freezeFlag)
+        self.pendingQueue = pendingQueue
         indexDelegateBridge?.attach(worker: worker)
+        let liveSource = captureSource == nil ? LiveSpotlightCaptureSource() : nil
+        let resolvedSource: any SpotlightCaptureSource = captureSource ?? liveSource!
+        #if DEBUG
+            let coordinator = SpotlightCaptureCoordinator(
+                pendingQueue: pendingQueue,
+                captureSource: resolvedSource,
+                worker: worker,
+                freezeFlag: freezeFlag,
+                counters: debugCounters
+            )
+        #else
+            let coordinator = SpotlightCaptureCoordinator(
+                pendingQueue: pendingQueue,
+                captureSource: resolvedSource,
+                worker: worker,
+                freezeFlag: freezeFlag
+            )
+        #endif
+        captureCoordinator = coordinator
+        liveSource?.attach(owner: self)
+        pendingQueue.setFlushHandler { [weak coordinator] in
+            await coordinator?.flush()
+        }
     }
 
     private func enqueueWorkerWork(_ work: @escaping @Sendable (SpotlightIndexWorker) async -> Void) {
-        let previous = lastWorkerDispatchTask
         let worker = worker
-        lastWorkerDispatchTask = Task {
-            _ = await previous?.value
-            await work(worker)
-        }
+        workerDispatch.enqueue { await work(worker) }
     }
 
     /// Only the packaged app indexes; a test or a scripted launch never does.
     static func isAvailable(
-        bundleURL: URL = Bundle.main.bundleURL, isUnitTest: Bool = AppLaunchConfiguration.isUnitTestProcess,
+        bundleURL: URL = Bundle.main.bundleURL,
+        isUnitTest: Bool = AppLaunchConfiguration.isUnitTestProcess,
         launch: AppLaunchConfiguration = .current
     ) -> Bool {
-        bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame && !isUnitTest
+        bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame
+            && !isUnitTest
             && !launch.suppressesNonessentialLaunchSideEffects
     }
 
@@ -1286,16 +1331,41 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             await removal?.value
             await $0.start()
         }
-        if case let .settled(outcome) = manager.restoreCoordinator.phase { handleRestoreSettled(outcome) }
+        if case let .settled(outcome) = manager.restoreCoordinator.phase {
+            handleRestoreSettled(outcome)
+        }
+    }
+
+    /// Signals a dirty window directly from off-main without hopping through `@MainActor`.
+    nonisolated func noteOffMainWindowDirty(_ windowID: Int, sceneID: UUID? = nil, fullSessionScan: Bool = true) {
+        pendingQueue.markWindowDirty(windowID, sceneID: sceneID, fullSessionScan: fullSessionScan)
+    }
+
+    /// Signals a removed window directly from off-main without hopping through `@MainActor`.
+    nonisolated func noteOffMainWindowRemoved(_ windowID: Int) {
+        pendingQueue.markWindowRemoved(windowID)
+    }
+
+    /// Signals a dirty session summary directly from off-main without hopping through `@MainActor`.
+    nonisolated func noteOffMainSessionDirty(_ sessionID: UUID) {
+        pendingQueue.markSessionsDirty([sessionID])
     }
 
     func reconcileStaleHit(_ itemID: SpotlightWindowItemID) {
         guard !isFrozen else { return }
-        if case let .agent(_, _, _, sessionID) = itemID, windowIDsBySessionID[sessionID]?.isEmpty == false {
-            markSessionDirty(sessionID)
+        if case let .agent(_, _, _, sessionID) = itemID,
+           pendingQueue.readMirror({ $0.windowIDsBySessionID[sessionID]?.isEmpty == false })
+        {
+            pendingQueue.markSessionsDirty([sessionID])
         }
-        for registration in registrationsByWindowID.values where registration.lastSceneID == itemID.sceneID {
-            markWindowDirty(registration.windowID, fullSessionScan: true)
+        var matchingWindowIDs = Set(
+            registrationsByWindowID.values.compactMap { $0.lastSceneID == itemID.sceneID ? $0.windowID : nil }
+        )
+        matchingWindowIDs.formUnion(
+            pendingQueue.readMirror { $0.sceneByWindow.compactMap { $0.value == itemID.sceneID ? $0.key : nil } }
+        )
+        for windowID in matchingWindowIDs {
+            pendingQueue.markWindowDirty(windowID, fullSessionScan: true)
         }
         enqueueWorkerWork { await $0.reconcileStaleHit(itemID) }
     }
@@ -1304,8 +1374,9 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
     /// so a late removal cannot wipe the new entries.
     func stop() -> Task<Void, Never> {
         freezeForTermination()
-        return Task { [lastWorkerDispatchTask, worker] in
-            await lastWorkerDispatchTask?.value
+        return Task { [pendingQueue, workerDispatch, worker] in
+            await pendingQueue.waitUntilFlushesIdle()
+            await workerDispatch.waitUntilDrained()
             await worker.waitUntilIdle()
         }
     }
@@ -1315,13 +1386,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         guard !isFrozen else { return }
         isFrozen = true
         _ = freezeFlag.markFrozen()
-        flushTimer?.cancel()
-        flushTimer = nil
-        dirtyWindowIDs.removeAll()
-        removedWindowIDs.removeAll()
-        fullWindowSessionScanIDs.removeAll()
-        dirtyTabTargetsByWindowID.removeAll()
-        dirtySessionIDs.removeAll()
+        pendingQueue.freezeAndCancelTimerSynchronously()
         if windowStatesManager?.spotlightObserver === self { windowStatesManager?.spotlightObserver = nil }
         globalCancellables.removeAll()
         for cancellable in deletionObservationsBySessionID.values {
@@ -1335,12 +1400,13 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         }
         registrationsByWindowID.removeAll()
         windowIDsByActiveWorkspaceID.removeAll()
-        windowIDsBySessionID.removeAll()
-        lastObservedWriterBySessionID.removeAll()
-        publishedAgentBySessionID.removeAll()
         indexDelegateBridge?.attach(worker: nil)
         retainedSearchableIndex?.indexDelegate = nil
-        enqueueWorkerWork { await $0.freezeForTerminationAndBestEffortCleanup() }
+        let coordinator = captureCoordinator
+        enqueueWorkerWork {
+            await coordinator.reset()
+            await $0.freezeForTerminationAndBestEffortCleanup()
+        }
     }
 
     // MARK: - WindowStatesSpotlightObserving
@@ -1366,34 +1432,35 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
     }
 
     func windowStatesManagerDidRekeyScene(for state: WindowState, previousSceneID: UUID) {
-        guard !isFrozen, hasSettledLaunchRestore, let registration = registrationsByWindowID[state.windowID],
+        guard !isFrozen, hasSettledLaunchRestore,
+              let registration = registrationsByWindowID[state.windowID],
               registration.lastSceneID != state.sceneID else { return }
         registration.lastSceneID = state.sceneID
-        markWindowDirty(state.windowID, fullSessionScan: true)
+        pendingQueue.markWindowDirty(state.windowID, sceneID: state.sceneID, fullSessionScan: true)
     }
 
     func windowStatesManagerDidChangeWindowAttachment(_ state: WindowState) {
         guard !isFrozen, hasSettledLaunchRestore, registrationsByWindowID[state.windowID] != nil else { return }
-        markWindowDirty(state.windowID, fullSessionScan: true)
+        pendingQueue.markWindowDirty(state.windowID, fullSessionScan: true)
     }
 
     func windowStatesManagerDidChangeCoherentWorkspaceTitle(_ state: WindowState) {
         guard !isFrozen, hasSettledLaunchRestore, registrationsByWindowID[state.windowID] != nil else { return }
-        markWindowDirty(state.windowID, fullSessionScan: true)
+        pendingQueue.markWindowDirty(state.windowID, fullSessionScan: true)
     }
 
     private func installGlobalObservers(manager: WindowStatesManager) {
         manager.agentRuntimeStore.writerRunStateChanges
-            .sink { [weak self] in self?.handleWriterRunStateChanges($0) }
+            .sink { [weak self] changedSessionIDs in
+                self?.handleWriterRunStateChanges(changedSessionIDs)
+            }
             .store(in: &globalCancellables)
-
         notificationCenter.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
                 guard let self, !isFrozen else { return }
                 enqueueWorkerWork { await $0.noteExternalTrigger(.appActivated) }
             }
             .store(in: &globalCancellables)
-
         workspaceNotificationCenter.publisher(for: NSWorkspace.didWakeNotification)
             .sink { [weak self] _ in
                 guard let self, !isFrozen else { return }
@@ -1406,9 +1473,10 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         _ = outcome
         guard !isFrozen, !hasSettledLaunchRestore, let manager = windowStatesManager else { return }
         hasSettledLaunchRestore = true
-        for host in manager.sceneHosts {
-            guard !host.isClosing, let state = host.readyState, !state.isClosing else { continue }
-            registerWindowIfNeeded(state, host: host)
+        for host in manager.sceneHosts where !host.isClosing {
+            if let state = host.readyState, !state.isClosing {
+                registerWindowIfNeeded(state, host: host)
+            }
         }
     }
 
@@ -1416,20 +1484,21 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         guard !isFrozen, !state.isClosing, !host.isClosing else { return }
         let windowID = state.windowID
         if let existing = registrationsByWindowID[windowID] {
-            if existing.window === state { markWindowDirty(windowID, fullSessionScan: true)
+            if existing.window === state {
+                pendingQueue.markWindowDirty(windowID, sceneID: state.sceneID, fullSessionScan: true)
                 return
             }
             unregisterWindow(windowID: windowID)
         }
-
         let registration = WindowRegistration(window: state, host: host)
         registration.lastCatalogState = captureCatalogState(for: state)
         registrationsByWindowID[windowID] = registration
-        removedWindowIDs.remove(windowID)
+        pendingQueue.registerSceneID(state.sceneID, for: windowID)
         updateActiveWorkspaceMembership(windowID: windowID, newWorkspaceID: state.workspaceManager.activeWorkspaceID)
 
-        state.workspaceManager.onceInitialized { [weak self] in self?.markWindowDirty(windowID, fullSessionScan: true) }
-
+        state.workspaceManager.onceInitialized { [weak self] in
+            self?.pendingQueue.markWindowDirty(windowID, fullSessionScan: true)
+        }
         state.workspaceManager.$activeWorkspaceID.dropFirst()
             .sink { [weak self] newWorkspaceID in
                 guard let self, !isFrozen else { return }
@@ -1437,258 +1506,312 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
                 if let reg = registrationsByWindowID[windowID], let window = reg.window {
                     reg.lastCatalogState = captureCatalogState(for: window)
                 }
-                markWindowDirty(windowID, fullSessionScan: true)
+                pendingQueue.markWindowDirty(windowID, fullSessionScan: true)
             }
             .store(in: &registration.cancellables)
-
         state.workspaceManager.$activeWorkspaceSwitch.dropFirst().filter { $0 == nil }
-            .sink { [weak self] _ in self?.markWindowDirty(windowID, fullSessionScan: true) }
+            .sink { [weak self] _ in
+                self?.pendingQueue.markWindowDirty(windowID, fullSessionScan: true)
+            }
             .store(in: &registration.cancellables)
-
         state.agentModeViewModel.sessionIndexStore.onSessionIndexMembershipChange = { [weak self] change in
             self?.handleMetadataMembershipChange(windowID: windowID, change: change)
         }
-
         state.workspaceManager.onSpotlightCarrierChange = { [weak self] change in
             self?.handleWorkspaceCarrierChange(windowID: windowID, change: change)
         }
-        markWindowDirty(windowID, fullSessionScan: true)
+        pendingQueue.markWindowDirty(windowID, sceneID: state.sceneID, fullSessionScan: true)
     }
 
     private func unregisterWindow(windowID: Int) {
-        guard let registration = registrationsByWindowID[windowID] else { return }
-        updateActiveWorkspaceMembership(windowID: windowID, newWorkspaceID: nil)
-        registrationsByWindowID.removeValue(forKey: windowID)
+        guard let registration = registrationsByWindowID.removeValue(forKey: windowID) else { return }
+        updateActiveWorkspaceMembership(windowID: windowID, newWorkspaceID: nil, previous: registration.lastActiveWorkspaceID)
         registration.cancellables.removeAll()
         registration.window?.workspaceManager.onSpotlightCarrierChange = nil
         registration.window?.agentModeViewModel.sessionIndexStore.onSessionIndexMembershipChange = nil
-
-        for sessionID in registration.trackedSessionIDs {
-            removeWindow(windowID, fromSession: sessionID)
-            markSessionDirty(sessionID)
-        }
-        registration.openBindingsByTabID.removeAll()
-        registration.openTabIDsBySessionID.removeAll()
-        registration.trackedSessionIDs.removeAll()
-        registration.pendingMetadataSessionIDs.removeAll()
-        registration.loadedPublishedSessionIDs.removeAll()
-        dirtyWindowIDs.remove(windowID)
-        fullWindowSessionScanIDs.remove(windowID)
-        dirtyTabTargetsByWindowID.removeValue(forKey: windowID)
-        if registration.lastWindowSnapshot != nil {
-            removedWindowIDs.insert(windowID)
-            scheduleFlush()
-        }
+        pendingQueue.markWindowRemoved(windowID)
     }
 
     private func handleWorkspaceCarrierChange(windowID: Int, change: WorkspaceManagerViewModel.SpotlightCarrierChange) {
         guard !isFrozen, hasSettledLaunchRestore,
-              let registration = registrationsByWindowID[windowID], let window = registration.window else { return }
+              let registration = registrationsByWindowID[windowID],
+              let window = registration.window else { return }
         switch change {
         case let .tabPresentation(workspaceID, tabIDs):
-            guard window.workspaceManager.activeWorkspaceID == workspaceID, !tabIDs.isEmpty else { return }
-            dirtyTabTargetsByWindowID[windowID, default: []].formUnion(tabIDs)
-            scheduleFlush()
+            guard window.workspaceManager.activeWorkspaceID == workspaceID else { return }
+            pendingQueue.markTabsDirty(windowID: windowID, tabIDs: tabIDs)
         case let .carriers(workspaceID, sessionIDs, tabIDs):
             if window.workspaceManager.activeWorkspaceID == workspaceID {
-                if !tabIDs.isEmpty { dirtyTabTargetsByWindowID[windowID, default: []].formUnion(tabIDs) }
-                for sessionID in sessionIDs {
-                    markSessionDirty(sessionID)
-                }
+                pendingQueue.markTabsDirty(windowID: windowID, tabIDs: tabIDs)
+                pendingQueue.markSessionsDirty(sessionIDs)
                 let newCatalogState = captureCatalogState(for: window)
                 if newCatalogState != registration.lastCatalogState {
                     registration.lastCatalogState = newCatalogState
-                    markWindowDirty(windowID, fullSessionScan: true)
-                } else if !tabIDs.isEmpty || !sessionIDs.isEmpty {
-                    scheduleFlush()
+                    pendingQueue.markWindowDirty(windowID, fullSessionScan: true)
                 }
             } else {
-                var touched = false
-                for sessionID in sessionIDs where windowIDsBySessionID[sessionID]?.isEmpty == false {
-                    markSessionDirty(sessionID)
-                    touched = true
+                let tracked = pendingQueue.readMirror { mirror in
+                    Set(sessionIDs.filter { mirror.windowIDsBySessionID[$0]?.isEmpty == false })
                 }
-                if touched { scheduleFlush() }
+                pendingQueue.markSessionsDirty(tracked)
             }
         case .fullRebuild:
             let newCatalogState = captureCatalogState(for: window)
-            let catalogChanged = newCatalogState != registration.lastCatalogState
+            let changed = newCatalogState != registration.lastCatalogState
             registration.lastCatalogState = newCatalogState
-            if catalogChanged {
-                markWindowDirty(windowID, fullSessionScan: true)
+            if changed {
+                pendingQueue.markWindowDirty(windowID, fullSessionScan: true)
             } else {
-                fullWindowSessionScanIDs.insert(windowID)
-                scheduleFlush()
+                pendingQueue.markWindowFullSessionScan(windowID)
             }
         case .catalogAccepted:
             let newCatalogState = captureCatalogState(for: window)
             guard newCatalogState != registration.lastCatalogState else { return }
             registration.lastCatalogState = newCatalogState
-            markWindowDirty(windowID, fullSessionScan: true)
+            pendingQueue.markWindowDirty(windowID, fullSessionScan: true)
         }
     }
 
     private func handleWriterRunStateChanges(_ changedSessionIDs: Set<UUID>) {
         guard !isFrozen, hasSettledLaunchRestore else { return }
-        for sessionID in changedSessionIDs where windowIDsBySessionID[sessionID]?.isEmpty == false {
-            let observed = observeWriterState(for: sessionID)
-            if lastObservedWriterBySessionID[sessionID] != observed {
-                lastObservedWriterBySessionID[sessionID] = observed
-                markSessionDirty(sessionID)
-            }
+        let tracked = pendingQueue.readMirror { mirror in
+            changedSessionIDs.filter { mirror.windowIDsBySessionID[$0]?.isEmpty == false }
         }
+        var dirty: Set<UUID> = []
+        for sessionID in tracked where pendingQueue.noteObservedWriter(observeWriterState(for: sessionID), for: sessionID) {
+            dirty.insert(sessionID)
+        }
+        pendingQueue.markSessionsDirty(dirty)
     }
 
     private func handleMetadataMembershipChange(
         windowID: Int,
         change: AgentWorkspaceSessionIndexStore.SessionIndexMembershipChange
     ) {
-        guard !isFrozen, hasSettledLaunchRestore,
-              let registration = registrationsByWindowID[windowID],
-              let window = registration.window else { return }
+        guard !isFrozen, hasSettledLaunchRestore, let window = registrationsByWindowID[windowID]?.window else { return }
         #if DEBUG
-            test_metadataMembershipEventsCount += 1
+            debugCounters.addMetadataMembershipEvents()
         #endif
         switch change {
         case let .added(sessionID):
-            if registration.pendingMetadataSessionIDs.contains(sessionID) {
-                markSessionDirty(sessionID)
+            if pendingQueue.readMirror({ $0.pendingMetaByWindow[windowID]?.contains(sessionID) == true }) {
+                pendingQueue.markSessionsDirty([sessionID])
             }
         case let .removed(sessionIDs):
-            for sessionID in sessionIDs where registration.loadedPublishedSessionIDs.contains(sessionID) {
-                markSessionDirty(sessionID)
+            let affected = pendingQueue.readMirror { mirror in
+                Set(sessionIDs.filter { mirror.loadedMetaByWindow[windowID]?.contains($0) == true })
             }
+            pendingQueue.markSessionsDirty(affected)
         case .replaced:
             let vm = window.agentModeViewModel
             let store = vm.sessionIndexStore
-            let activeWorkspaceID = registration.lastWindowSnapshot?.workspaceID
+            let (activeWorkspaceID, pendingMeta, loadedMeta) = pendingQueue.readMirror {
+                ($0.workspaceByWindow[windowID], $0.pendingMetaByWindow[windowID] ?? [], $0.loadedMetaByWindow[windowID] ?? [])
+            }
             let validOwner = !vm.isAwaitingWorkspaceAdoption
                 && activeWorkspaceID != nil
                 && (store.sessionIndexOwner.map { $0.workspaceID == activeWorkspaceID && store.isOwnerCurrent($0) } ?? false)
-            if !validOwner {
-                for sessionID in registration.loadedPublishedSessionIDs {
-                    markSessionDirty(sessionID)
-                }
+            guard validOwner else {
+                pendingQueue.markSessionsDirty(loadedMeta)
                 return
             }
             let index = store.ownerValidatedSessionIndex
             let ready = store.ownerValidatedSessionListCacheReady
-            for sessionID in registration.pendingMetadataSessionIDs {
-                let entry = index[sessionID]
-                if ready || entry != nil, entry?.id == sessionID {
-                    markSessionDirty(sessionID)
-                }
+            var dirty = Set(loadedMeta.filter { index[$0]?.id != $0 })
+            for sessionID in pendingMeta where (ready || index[sessionID] != nil) && index[sessionID]?.id == sessionID {
+                dirty.insert(sessionID)
             }
-            for sessionID in registration.loadedPublishedSessionIDs where index[sessionID]?.id != sessionID {
-                markSessionDirty(sessionID)
+            pendingQueue.markSessionsDirty(dirty)
+        }
+    }
+
+    // MARK: - Live Value-Summary Capture
+
+    fileprivate func captureLiveWindowAndTabFacts(
+        request: SpotlightWindowTabCaptureRequest
+    ) -> SpotlightWindowTabCaptureResult {
+        guard !isFrozen, hasSettledLaunchRestore else {
+            return SpotlightWindowTabCaptureResult(
+                refreshedWindowSnapshots: [:],
+                fullScansByWindowID: [:],
+                specificScansByWindowID: [:]
+            )
+        }
+        var refreshed: [Int: SpotlightWindowTabCaptureResult.RefreshedWindowState] = [:]
+        var effective = request.knownWindowSnapshotByWindowID
+        for windowID in request.windowsToRefresh {
+            guard let reg = registrationsByWindowID[windowID] else { continue }
+            let snap = captureEligibleWindowSnapshot(for: reg)
+            refreshed[windowID] = .init(snapshot: snap)
+            effective[windowID] = snap
+        }
+        var fullScans: [Int: SpotlightWindowTabCaptureResult.WindowFullScan] = [:]
+        for windowID in request.windowsToFullScan {
+            guard let reg = registrationsByWindowID[windowID] else { continue }
+            fullScans[windowID] = captureFullTabScan(for: reg, windowSnapshot: effective[windowID])
+        }
+        var specificScans: [Int: SpotlightWindowTabCaptureResult.SpecificTabsScan] = [:]
+        for (windowID, tabIDs) in request.tabsToRefresh {
+            guard let reg = registrationsByWindowID[windowID] else { continue }
+            guard let snap = effective[windowID],
+                  let window = reg.window,
+                  let ws = window.workspaceManager.activeWorkspace,
+                  ws.id == snap.workspaceID,
+                  !ws.composeTabsDecodeWasLossy
+            else {
+                specificScans[windowID] = .init(
+                    fallbackFullScan: captureFullTabScan(for: reg, windowSnapshot: effective[windowID]),
+                    tabEntriesByTabID: [:]
+                )
+                continue
             }
-        }
-    }
-
-    private func markWindowDirty(_ windowID: Int, fullSessionScan: Bool) {
-        guard !isFrozen else { return }
-        dirtyWindowIDs.insert(windowID)
-        if fullSessionScan { fullWindowSessionScanIDs.insert(windowID) }
-        scheduleFlush()
-    }
-
-    private func markSessionDirty(_ sessionID: UUID) {
-        guard !isFrozen else { return }
-        dirtySessionIDs.insert(sessionID)
-        scheduleFlush()
-    }
-
-    private func scheduleFlush() {
-        guard !isFrozen, flushTimer == nil else { return }
-        flushTimer = scheduler.schedule(after: Self.flushDelay) { [weak self] in
-            Task { @MainActor [weak self] in self?.flushDirtyState() }
-        }
-    }
-
-    private func flushDirtyState() {
-        flushTimer = nil
-        guard !isFrozen, hasSettledLaunchRestore else { return }
-
-        let windowsToRefresh = dirtyWindowIDs
-        let windowsRemoved = removedWindowIDs
-        let windowsToFullScan = fullWindowSessionScanIDs
-        let tabsToRefresh = dirtyTabTargetsByWindowID
-        var sessionsToEvaluate = dirtySessionIDs
-
-        dirtyWindowIDs.removeAll(keepingCapacity: true)
-        removedWindowIDs.removeAll(keepingCapacity: true)
-        fullWindowSessionScanIDs.removeAll(keepingCapacity: true)
-        dirtyTabTargetsByWindowID.removeAll(keepingCapacity: true)
-        dirtySessionIDs.removeAll(keepingCapacity: true)
-
-        guard !windowsToRefresh.isEmpty || !windowsRemoved.isEmpty
-            || !windowsToFullScan.isEmpty || !tabsToRefresh.isEmpty || !sessionsToEvaluate.isEmpty else { return }
-
-        #if DEBUG
-            test_flushCount += 1
-        #endif
-
-        var delta = SpotlightCaptureDelta()
-        delta.removedWindowIDs.formUnion(windowsRemoved)
-
-        for windowID in windowsToRefresh {
-            guard let registration = registrationsByWindowID[windowID] else { continue }
-            #if DEBUG
-                test_windowsVisitedCount += 1
-            #endif
-            let nextSnapshot = captureEligibleWindowSnapshot(for: registration)
-            if registration.lastWindowSnapshot != nextSnapshot {
-                registration.lastWindowSnapshot = nextSnapshot
-                if let nextSnapshot { delta.updatedWindows[windowID] = nextSnapshot } else { delta.removedWindowIDs.insert(windowID) }
-                sessionsToEvaluate.formUnion(registration.trackedSessionIDs)
-            }
-        }
-
-        for windowID in windowsToFullScan {
-            guard let registration = registrationsByWindowID[windowID] else { continue }
-            #if DEBUG
-                if !windowsToRefresh.contains(windowID) { test_windowsVisitedCount += 1 }
-            #endif
-            sessionsToEvaluate.formUnion(reconcileAllOpenTabBindings(for: registration))
-        }
-
-        for (windowID, tabIDs) in tabsToRefresh where !windowsToFullScan.contains(windowID) {
-            guard let registration = registrationsByWindowID[windowID] else { continue }
-            #if DEBUG
-                if !windowsToRefresh.contains(windowID) { test_windowsVisitedCount += 1 }
-            #endif
-            sessionsToEvaluate.formUnion(reconcileSpecificOpenTabs(for: registration, tabIDs: tabIDs))
-        }
-
-        for sessionID in sessionsToEvaluate {
-            #if DEBUG
-                test_sessionsEvaluatedCount += 1
-            #endif
-            let nextAgent = evaluateAgentCandidate(for: sessionID)
-            if publishedAgentBySessionID[sessionID] != nextAgent {
-                if let nextAgent {
-                    publishedAgentBySessionID[sessionID] = nextAgent
-                    delta.updatedAgents[sessionID] = nextAgent
+            var entries: [UUID: SpotlightWindowTabCaptureResult.SpecificTabResult] = [:]
+            for tabID in tabIDs {
+                if let tab = window.workspaceManager.modelRoutingTab(workspaceID: ws.id, tabID: tabID),
+                   let sid = tab.activeAgentSessionID
+                {
+                    entries[tabID] = .init(entry: .init(tabID: tab.id, sessionID: sid, workspaceID: ws.id, tabName: tab.name))
                 } else {
-                    publishedAgentBySessionID.removeValue(forKey: sessionID)
-                    delta.removedSessionIDs.insert(sessionID)
+                    entries[tabID] = .init(entry: nil)
                 }
             }
+            specificScans[windowID] = .init(fallbackFullScan: nil, tabEntriesByTabID: entries)
         }
+        return SpotlightWindowTabCaptureResult(
+            refreshedWindowSnapshots: refreshed,
+            fullScansByWindowID: fullScans,
+            specificScansByWindowID: specificScans
+        )
+    }
 
-        if !delta.isEmpty {
-            let captured = delta
-            enqueueWorkerWork { await $0.applyDelta(captured) }
+    fileprivate func captureLiveSessionFacts(
+        requests: [SpotlightSessionCaptureRequest]
+    ) -> [UUID: SpotlightSessionCaptureFacts] {
+        guard !isFrozen, let manager = windowStatesManager else { return [:] }
+        let isTerminating = manager.isTerminating
+        var results: [UUID: SpotlightSessionCaptureFacts] = [:]
+        results.reserveCapacity(requests.count)
+
+        for req in requests {
+            let sid = req.sessionID
+            let isDeleted = deletionRegistry.isPermanentlyDeleted(sessionID: sid)
+            if isDeleted || isTerminating {
+                results[sid] = SpotlightSessionCaptureFacts(
+                    isPermanentlyDeleted: isDeleted,
+                    isTerminating: isTerminating,
+                    hasManagerPreparedRuntime: false,
+                    hasConflictingOtherWindow: false,
+                    writer: .absent,
+                    uniqueWriterOwnerWindowID: nil,
+                    candidateFactsByWindowID: [:]
+                )
+                continue
+            }
+            let resolution = manager.agentRuntimeStore.resolveWriter(sessionID: sid)
+            var ownerWindowID: Int?
+            var candidateFacts: [Int: SpotlightSessionCaptureFacts.CandidateWindowFact] = [:]
+            let candidateSet = Set(req.candidateWindowIDs)
+
+            for windowID in req.candidateWindowIDs {
+                guard let window = registrationsByWindowID[windowID]?.window,
+                      let ws = window.workspaceManager.activeWorkspace,
+                      ws.id == req.agreedWorkspaceID,
+                      !ws.composeTabsDecodeWasLossy
+                else {
+                    candidateFacts[windowID] = SpotlightSessionCaptureFacts.CandidateWindowFact(
+                        hasValidUniqueCarrier: false,
+                        carrierTabName: nil,
+                        hasOwnerValidatedMetadata: false,
+                        allowsColdIndexing: false,
+                        hasPreparedRuntime: false
+                    )
+                    continue
+                }
+                let unique = window.workspaceManager.uniqueSessionCarrier(tabID: req.agreedTabID)
+                let carriers = window.workspaceManager.sessionCarriers(sessionIDs: [sid])
+                let validCarrier = unique.map {
+                    $0.workspaceID == req.agreedWorkspaceID
+                        && $0.stashedTabID == nil
+                        && $0.tab.id == req.agreedTabID
+                        && $0.tab.activeAgentSessionID == sid
+                        && !$0.tab.isForegroundAgentDraft
+                } == true
+                    && carriers.count == 1
+                    && carriers[0].workspaceID == req.agreedWorkspaceID
+                    && carriers[0].stashedTabID == nil
+                    && carriers[0].tab.id == req.agreedTabID
+                    && carriers[0].tab.activeAgentSessionID == sid
+
+                let vm = window.agentModeViewModel
+                let local = vm.sessions[req.agreedTabID]
+                if case let .unique(writer) = resolution, local === writer.session {
+                    ownerWindowID = windowID
+                }
+
+                let store = vm.sessionIndexStore
+                let validOwner = !vm.isAwaitingWorkspaceAdoption
+                    && (store.sessionIndexOwner.map { $0.workspaceID == req.agreedWorkspaceID && store.isOwnerCurrent($0) } ?? false)
+                let entry = validOwner ? store.ownerValidatedSessionIndex[sid] : nil
+                let hasMetadata = validOwner
+                    && (store.ownerValidatedSessionListCacheReady || entry != nil)
+                    && entry?.id == sid
+                let allowsCold = local.map {
+                    !$0.bindingTransitionInProgress
+                        && !$0.hasLoadedPersistedState
+                        && ($0.activeAgentSessionID == nil || $0.activeAgentSessionID == sid)
+                } ?? true
+
+                candidateFacts[windowID] = SpotlightSessionCaptureFacts.CandidateWindowFact(
+                    hasValidUniqueCarrier: validCarrier,
+                    carrierTabName: validCarrier ? unique?.tab.name : nil,
+                    hasOwnerValidatedMetadata: hasMetadata,
+                    allowsColdIndexing: allowsCold,
+                    hasPreparedRuntime: vm.preparedSessionRuntimes?.hasPreparedRuntime(sid) == true
+                )
+            }
+
+            let wsWindows = (windowIDsByActiveWorkspaceID[req.agreedWorkspaceID] ?? []).union(req.activeWorkspaceWindowIDs)
+            let conflictingOther = wsWindows.contains { otherID in
+                guard !candidateSet.contains(otherID), let other = registrationsByWindowID[otherID]?.window else { return false }
+                return other.workspaceManager.activeWorkspace?.composeTabsDecodeWasLossy == true
+                    || !other.workspaceManager.sessionCarriers(sessionIDs: [sid], tabIDs: [req.agreedTabID]).isEmpty
+            }
+
+            results[sid] = SpotlightSessionCaptureFacts(
+                isPermanentlyDeleted: false,
+                isTerminating: false,
+                hasManagerPreparedRuntime: manager.hasPreparedRuntime(sid),
+                hasConflictingOtherWindow: conflictingOther,
+                writer: Self.writerState(from: resolution),
+                uniqueWriterOwnerWindowID: ownerWindowID,
+                candidateFactsByWindowID: candidateFacts
+            )
+        }
+        return results
+    }
+
+    fileprivate func syncLiveDeletionObservations(added: Set<UUID>, removed: Set<UUID>) {
+        guard !isFrozen else { return }
+        for sid in removed {
+            deletionObservationsBySessionID.removeValue(forKey: sid)?.cancel()
+        }
+        for sid in added where deletionObservationsBySessionID[sid] == nil {
+            deletionObservationsBySessionID[sid] = deletionRegistry.observeDeletion(of: sid) { [weak self] in
+                guard let self, !isFrozen, hasSettledLaunchRestore else { return }
+                pendingQueue.markSessionsDirty([sid])
+            }
+            pendingQueue.seedObservedWriter(observeWriterState(for: sid), for: sid)
         }
     }
 
     private func captureCatalogState(for window: WindowState) -> CatalogWindowState {
         let manager = window.workspaceManager
         let activeID = manager.activeWorkspaceID
-        let workspace = manager.activeWorkspace
-        let storagePath = workspace.map {
+        let ws = manager.activeWorkspace
+        let storagePath = ws.map {
             WorkspaceSessionSidecarMigration.workspaceDirectory(
-                for: $0, root: AgentSessionDataService.defaultWorkspaceRootURL()
+                for: $0,
+                root: AgentSessionDataService.defaultWorkspaceRootURL()
             ).standardizedFileURL.path
         }
         return CatalogWindowState(
@@ -1696,7 +1819,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             isAvailable: activeID.map { manager.isWorkspaceAvailableForWindowRestoration($0) } ?? false,
             acceptsMutations: activeID.map { manager.domainWorkspaceHealthByID[$0]?.acceptsMutations != false } ?? false,
             storagePath: storagePath,
-            composeTabsDecodeWasLossy: workspace?.composeTabsDecodeWasLossy ?? false
+            composeTabsDecodeWasLossy: ws?.composeTabsDecodeWasLossy ?? false
         )
     }
 
@@ -1707,265 +1830,79 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
               host.readyState === window,
               window.nsWindow != nil, !window.hasUnfinishedRestoreExecution,
               manager.indexedRegisteredWindow(withID: window.windowID) === window else { return nil }
-
         let wsManager = window.workspaceManager
         guard wsManager.isInitialized, !wsManager.isSwitchingWorkspace, wsManager.activeWorkspaceSwitch == nil,
-              let activeWorkspaceID = wsManager.activeWorkspaceID,
-              window.coherentTitlePresentation.workspaceID == activeWorkspaceID,
-              let workspace = wsManager.activeWorkspace, workspace.id == activeWorkspaceID,
-              wsManager.isWorkspaceAvailableForWindowRestoration(activeWorkspaceID),
-              wsManager.domainWorkspaceHealthByID[activeWorkspaceID]?.acceptsMutations != false else { return nil }
-
+              let activeID = wsManager.activeWorkspaceID,
+              window.coherentTitlePresentation.workspaceID == activeID,
+              let ws = wsManager.activeWorkspace, ws.id == activeID,
+              wsManager.isWorkspaceAvailableForWindowRestoration(activeID),
+              wsManager.domainWorkspaceHealthByID[activeID]?.acceptsMutations != false else { return nil }
         registration.lastSceneID = window.sceneID
         return SpotlightRawWindowSnapshot(
-            windowID: window.windowID, sceneID: window.sceneID, workspaceID: activeWorkspaceID,
-            workspaceDisplayName: window.coherentTitlePresentation.workspaceDisplayName, workspaceBaseName: workspace.name
+            windowID: window.windowID,
+            sceneID: window.sceneID,
+            workspaceID: activeID,
+            workspaceDisplayName: window.coherentTitlePresentation.workspaceDisplayName,
+            workspaceBaseName: ws.name
         )
     }
 
-    private func reconcileAllOpenTabBindings(for registration: WindowRegistration) -> Set<UUID> {
-        var affectedSessions = registration.trackedSessionIDs
-        var nextBindings: [UUID: OpenTabBinding] = [:]
-        var nextTabIDsBySessionID: [UUID: Set<UUID>] = [:]
-        var nextSessionIDs: Set<UUID> = []
-
-        if let windowSnapshot = registration.lastWindowSnapshot, let window = registration.window,
-           let workspace = window.workspaceManager.activeWorkspace,
-           workspace.id == windowSnapshot.workspaceID, !workspace.composeTabsDecodeWasLossy
-        {
-            for tab in workspace.composeTabs {
-                #if DEBUG
-                    test_tabRowsVisitedCount += 1
-                #endif
-                guard let sessionID = tab.activeAgentSessionID else { continue }
-                nextBindings[tab.id] = OpenTabBinding(tabID: tab.id, sessionID: sessionID, workspaceID: workspace.id, tabName: tab.name)
-                nextTabIDsBySessionID[sessionID, default: []].insert(tab.id)
-                nextSessionIDs.insert(sessionID)
-                affectedSessions.insert(sessionID)
-            }
+    private func captureFullTabScan(
+        for registration: WindowRegistration,
+        windowSnapshot: SpotlightRawWindowSnapshot?
+    ) -> SpotlightWindowTabCaptureResult.WindowFullScan {
+        guard let snap = windowSnapshot,
+              let window = registration.window,
+              let ws = window.workspaceManager.activeWorkspace,
+              ws.id == snap.workspaceID
+        else {
+            return .init(composeTabsDecodeWasLossy: false, workspaceMatchesSnapshot: false, totalTabCount: 0, boundTabs: [])
         }
-
-        for sessionID in registration.trackedSessionIDs.subtracting(nextSessionIDs) {
-            removeWindow(registration.windowID, fromSession: sessionID)
-            registration.pendingMetadataSessionIDs.remove(sessionID)
-            registration.loadedPublishedSessionIDs.remove(sessionID)
+        guard !ws.composeTabsDecodeWasLossy else {
+            return .init(composeTabsDecodeWasLossy: true, workspaceMatchesSnapshot: true, totalTabCount: 0, boundTabs: [])
         }
-        for sessionID in nextSessionIDs.subtracting(registration.trackedSessionIDs) {
-            addWindow(registration.windowID, toSession: sessionID)
+        let tabs = ws.composeTabs
+        let bound = tabs.compactMap { tab -> SpotlightWindowTabCaptureResult.TabEntry? in
+            tab.activeAgentSessionID.map { .init(tabID: tab.id, sessionID: $0, workspaceID: ws.id, tabName: tab.name) }
         }
-        registration.openBindingsByTabID = nextBindings
-        registration.openTabIDsBySessionID = nextTabIDsBySessionID
-        registration.trackedSessionIDs = nextSessionIDs
-        return affectedSessions
+        return .init(composeTabsDecodeWasLossy: false, workspaceMatchesSnapshot: true, totalTabCount: tabs.count, boundTabs: bound)
     }
 
-    private func reconcileSpecificOpenTabs(for registration: WindowRegistration, tabIDs: Set<UUID>) -> Set<UUID> {
-        guard let windowSnapshot = registration.lastWindowSnapshot, let window = registration.window,
-              let workspace = window.workspaceManager.activeWorkspace,
-              workspace.id == windowSnapshot.workspaceID, !workspace.composeTabsDecodeWasLossy
-        else { return reconcileAllOpenTabBindings(for: registration) }
-
-        var affectedSessions: Set<UUID> = []
-        for tabID in tabIDs {
-            #if DEBUG
-                test_tabRowsVisitedCount += 1
-            #endif
-            let previous = registration.openBindingsByTabID[tabID]
-            if let tab = window.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: tabID),
-               let sessionID = tab.activeAgentSessionID
-            {
-                if let previous, previous.sessionID != sessionID {
-                    removeOpenTabBindingIndex(tabID, forSession: previous.sessionID, in: registration)
-                    affectedSessions.insert(previous.sessionID)
-                }
-                registration.openBindingsByTabID[tabID] = OpenTabBinding(tabID: tab.id, sessionID: sessionID, workspaceID: workspace.id, tabName: tab.name)
-                registration.openTabIDsBySessionID[sessionID, default: []].insert(tabID)
-                affectedSessions.insert(sessionID)
-            } else {
-                registration.openBindingsByTabID.removeValue(forKey: tabID)
-                if let previous {
-                    removeOpenTabBindingIndex(tabID, forSession: previous.sessionID, in: registration)
-                    affectedSessions.insert(previous.sessionID)
-                }
-            }
-        }
-        for sessionID in affectedSessions {
-            #if DEBUG
-                test_bindingLookupsCount += 1
-            #endif
-            if !(registration.openTabIDsBySessionID[sessionID]?.isEmpty ?? true) {
-                if registration.trackedSessionIDs.insert(sessionID).inserted { addWindow(registration.windowID, toSession: sessionID) }
-            } else if registration.trackedSessionIDs.remove(sessionID) != nil {
-                removeWindow(registration.windowID, fromSession: sessionID)
-                registration.pendingMetadataSessionIDs.remove(sessionID)
-                registration.loadedPublishedSessionIDs.remove(sessionID)
-            }
-        }
-        return affectedSessions
-    }
-
-    private func removeOpenTabBindingIndex(_ tabID: UUID, forSession sessionID: UUID, in registration: WindowRegistration) {
-        registration.openTabIDsBySessionID[sessionID]?.remove(tabID)
-        if registration.openTabIDsBySessionID[sessionID]?.isEmpty == true {
-            registration.openTabIDsBySessionID.removeValue(forKey: sessionID)
-        }
-    }
-
-    private func evaluateAgentCandidate(for sessionID: UUID) -> SpotlightRawAgentSnapshot? {
-        if let candidateWindowIDs = windowIDsBySessionID[sessionID] {
-            for windowID in candidateWindowIDs {
-                registrationsByWindowID[windowID]?.pendingMetadataSessionIDs.remove(sessionID)
-                registrationsByWindowID[windowID]?.loadedPublishedSessionIDs.remove(sessionID)
-            }
-        }
-        guard !deletionRegistry.isPermanentlyDeleted(sessionID: sessionID),
-              let manager = windowStatesManager, !manager.isTerminating,
-              let candidateWindowIDs = windowIDsBySessionID[sessionID], !candidateWindowIDs.isEmpty else { return nil }
-
-        struct ResolvedCandidate {
-            let registration: WindowRegistration
-            let window: WindowState
-            let windowSnapshot: SpotlightRawWindowSnapshot
-        }
-
-        var agreed: (workspaceID: UUID, tabID: UUID, tabName: String)?
-        var candidates: [ResolvedCandidate] = []
-        for windowID in candidateWindowIDs {
-            guard let registration = registrationsByWindowID[windowID],
-                  let window = registration.window, let windowSnapshot = registration.lastWindowSnapshot,
-                  let workspace = window.workspaceManager.activeWorkspace,
-                  workspace.id == windowSnapshot.workspaceID, !workspace.composeTabsDecodeWasLossy else { return nil }
-
-            #if DEBUG
-                test_bindingLookupsCount += 1
-            #endif
-            guard let matchingTabIDs = registration.openTabIDsBySessionID[sessionID],
-                  matchingTabIDs.count == 1,
-                  let bindingTabID = matchingTabIDs.first,
-                  let binding = registration.openBindingsByTabID[bindingTabID],
-                  !ComposeTabState.isDefaultName(binding.tabName),
-                  let uniqueCarrier = window.workspaceManager.uniqueSessionCarrier(tabID: binding.tabID),
-                  uniqueCarrier.workspaceID == windowSnapshot.workspaceID, uniqueCarrier.stashedTabID == nil,
-                  uniqueCarrier.tab.id == binding.tabID, uniqueCarrier.tab.activeAgentSessionID == sessionID,
-                  !uniqueCarrier.tab.isForegroundAgentDraft else { return nil }
-
-            let carriers = window.workspaceManager.sessionCarriers(sessionIDs: [sessionID])
-            guard carriers.count == 1, carriers[0].workspaceID == windowSnapshot.workspaceID,
-                  carriers[0].stashedTabID == nil, carriers[0].tab.id == binding.tabID,
-                  carriers[0].tab.activeAgentSessionID == sessionID else { return nil }
-
-            if let agreed {
-                guard agreed.workspaceID == windowSnapshot.workspaceID,
-                      agreed.tabID == binding.tabID, agreed.tabName == uniqueCarrier.tab.name else { return nil }
-            } else {
-                agreed = (windowSnapshot.workspaceID, binding.tabID, uniqueCarrier.tab.name)
-            }
-            candidates.append(ResolvedCandidate(registration: registration, window: window, windowSnapshot: windowSnapshot))
-        }
-
-        guard let agreed, !candidates.isEmpty else { return nil }
-        for otherWindowID in windowIDsByActiveWorkspaceID[agreed.workspaceID] ?? [] where !candidateWindowIDs.contains(otherWindowID) {
-            guard let otherWindow = registrationsByWindowID[otherWindowID]?.window else { continue }
-            if otherWindow.workspaceManager.activeWorkspace?.composeTabsDecodeWasLossy == true { return nil }
-            if !otherWindow.workspaceManager.sessionCarriers(sessionIDs: [sessionID], tabIDs: [agreed.tabID]).isEmpty { return nil }
-        }
-
-        let writerResolution = manager.agentRuntimeStore.resolveWriter(sessionID: sessionID)
-        lastObservedWriterBySessionID[sessionID] = Self.writerObservation(from: writerResolution)
-
-        switch writerResolution {
-        case let .unique(writer):
-            guard writer.identity.workspaceID == agreed.workspaceID, writer.session.tabID == agreed.tabID,
-                  writer.session.permitsBoundOperationAndSave,
-                  let ownerCandidate = candidates.first(where: { $0.window.agentModeViewModel.sessions[agreed.tabID] === writer.session })
-            else { return nil }
-
-            let vm = ownerCandidate.window.agentModeViewModel
-            let store = vm.sessionIndexStore
-            let validOwner = !vm.isAwaitingWorkspaceAdoption
-                && (store.sessionIndexOwner.map { $0.workspaceID == agreed.workspaceID && store.isOwnerCurrent($0) } ?? false)
-            let entry = validOwner ? store.ownerValidatedSessionIndex[sessionID] : nil
-            guard validOwner, store.ownerValidatedSessionListCacheReady || entry != nil, entry?.id == sessionID else {
-                ownerCandidate.registration.pendingMetadataSessionIDs.insert(sessionID)
-                return nil
-            }
-            ownerCandidate.registration.loadedPublishedSessionIDs.insert(sessionID)
-            return SpotlightRawAgentSnapshot(
-                windowID: ownerCandidate.windowSnapshot.windowID, sceneID: ownerCandidate.windowSnapshot.sceneID,
-                workspaceID: agreed.workspaceID, tabID: agreed.tabID, sessionID: sessionID, tabName: agreed.tabName,
-                workspaceDisplayName: ownerCandidate.windowSnapshot.workspaceDisplayName,
-                workspaceBaseName: ownerCandidate.windowSnapshot.workspaceBaseName
-            )
-
-        case .unavailable(.absent):
-            guard candidates.count == 1, let sole = candidates.first,
-                  !manager.hasPreparedRuntime(sessionID),
-                  sole.window.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true else { return nil }
-            if let liveSession = sole.window.agentModeViewModel.sessions[agreed.tabID] {
-                guard !liveSession.bindingTransitionInProgress, !liveSession.hasLoadedPersistedState,
-                      liveSession.activeAgentSessionID == nil || liveSession.activeAgentSessionID == sessionID else { return nil }
-            }
-            return SpotlightRawAgentSnapshot(
-                windowID: sole.windowSnapshot.windowID, sceneID: sole.windowSnapshot.sceneID,
-                workspaceID: agreed.workspaceID, tabID: agreed.tabID, sessionID: sessionID, tabName: agreed.tabName,
-                workspaceDisplayName: sole.windowSnapshot.workspaceDisplayName,
-                workspaceBaseName: sole.windowSnapshot.workspaceBaseName
-            )
-
-        case .unavailable(.unscopedBinding), .unavailable(.bindingTransition), .conflicting:
-            return nil
-        }
-    }
-
-    private func updateActiveWorkspaceMembership(windowID: Int, newWorkspaceID: UUID?) {
-        guard let registration = registrationsByWindowID[windowID] else { return }
-        if let previous = registration.lastActiveWorkspaceID, previous != newWorkspaceID {
+    private func updateActiveWorkspaceMembership(
+        windowID: Int,
+        newWorkspaceID: UUID?,
+        previous explicitPrevious: UUID? = nil
+    ) {
+        let previous = explicitPrevious ?? registrationsByWindowID[windowID]?.lastActiveWorkspaceID
+        if let previous, previous != newWorkspaceID {
             var members = windowIDsByActiveWorkspaceID[previous] ?? []
             members.remove(windowID)
             windowIDsByActiveWorkspaceID[previous] = members.isEmpty ? nil : members
         }
-        registration.lastActiveWorkspaceID = newWorkspaceID
-        if let newWorkspaceID { windowIDsByActiveWorkspaceID[newWorkspaceID, default: []].insert(windowID) }
-    }
-
-    private func addWindow(_ windowID: Int, toSession sessionID: UUID) {
-        let wasEmpty = windowIDsBySessionID[sessionID]?.isEmpty ?? true
-        windowIDsBySessionID[sessionID, default: []].insert(windowID)
-        if wasEmpty, deletionObservationsBySessionID[sessionID] == nil {
-            deletionObservationsBySessionID[sessionID] = deletionRegistry.observeDeletion(of: sessionID) { [weak self] in
-                guard let self, !isFrozen, hasSettledLaunchRestore else { return }
-                markSessionDirty(sessionID)
-            }
-            lastObservedWriterBySessionID[sessionID] = observeWriterState(for: sessionID)
+        registrationsByWindowID[windowID]?.lastActiveWorkspaceID = newWorkspaceID
+        if let newWorkspaceID {
+            windowIDsByActiveWorkspaceID[newWorkspaceID, default: []].insert(windowID)
         }
     }
 
-    private func removeWindow(_ windowID: Int, fromSession sessionID: UUID) {
-        guard var members = windowIDsBySessionID[sessionID] else { return }
-        members.remove(windowID)
-        if members.isEmpty {
-            windowIDsBySessionID.removeValue(forKey: sessionID)
-            deletionObservationsBySessionID.removeValue(forKey: sessionID)?.cancel()
-            lastObservedWriterBySessionID.removeValue(forKey: sessionID)
-        } else {
-            windowIDsBySessionID[sessionID] = members
-        }
+    private func observeWriterState(for sessionID: UUID) -> SpotlightSessionCaptureFacts.WriterState {
+        windowStatesManager.map { Self.writerState(from: $0.agentRuntimeStore.resolveWriter(sessionID: sessionID)) } ?? .absent
     }
 
-    private func observeWriterState(for sessionID: UUID) -> WriterObservation {
-        guard let manager = windowStatesManager else { return .absent }
-        return Self.writerObservation(from: manager.agentRuntimeStore.resolveWriter(sessionID: sessionID))
-    }
-
-    private static func writerObservation(from resolution: AgentSessionRuntimeStore.WriterResolution) -> WriterObservation {
+    private static func writerState(
+        from resolution: AgentSessionRuntimeStore.WriterResolution
+    ) -> SpotlightSessionCaptureFacts.WriterState {
         switch resolution {
         case .unavailable(.absent): .absent
-        case let .unavailable(reason): .unavailable(reason)
+        case .unavailable(.unscopedBinding): .unavailableUnscopedBinding
+        case .unavailable(.bindingTransition): .unavailableBindingTransition
         case .conflicting: .conflicting
         case let .unique(writer):
             .unique(
-                scopeID: writer.identity.scopeID, incarnationID: writer.identity.incarnationID,
-                workspaceID: writer.identity.workspaceID, tabID: writer.session.tabID,
+                scopeID: writer.identity.scopeID,
+                incarnationID: writer.identity.incarnationID,
+                workspaceID: writer.identity.workspaceID,
+                tabID: writer.session.tabID,
                 permitsBoundOperationAndSave: writer.session.permitsBoundOperationAndSave
             )
         }

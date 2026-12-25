@@ -1034,11 +1034,24 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         }
     }
 
-    static func hasActiveRetainedCodexRun() -> Bool {
-        AgentSessionRuntimeStore.shared.retainedExecutionHosts.contains { host in
-            !host.route.isClosing && !host.scope.isRetiring && host.scope.sessions.values.contains {
-                $0.selectedAgent == .codexExec && $0.runState.isActive
+    private struct RetainedSessionRunSummary {
+        let selectedAgent: AgentProviderKind
+        let runState: AgentSessionRunState
+    }
+
+    private static func activeRetainedSessionSummaries() -> [RetainedSessionRunSummary] {
+        AgentSessionRuntimeStore.shared.retainedExecutionHosts
+            .filter { !$0.route.isClosing && !$0.scope.isRetiring }
+            .flatMap { host in
+                host.scope.sessions.values.map {
+                    RetainedSessionRunSummary(selectedAgent: $0.selectedAgent, runState: $0.runState)
+                }
             }
+    }
+
+    static func hasActiveRetainedCodexRun() -> Bool {
+        activeRetainedSessionSummaries().contains {
+            $0.selectedAgent == .codexExec && $0.runState.isActive
         }
     }
 

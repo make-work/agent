@@ -3,14 +3,96 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
+/// Immutable value snapshot of live session state consumed by sidebar row building and
+/// fingerprinting. Keeps sidebar projection decoupled from `AgentTabSession` references
+/// and ready to read directly from `AgentSessionDirectory`.
+struct AgentSidebarLiveSessionSnapshot: Equatable {
+    let tabID: UUID
+    let activeAgentSessionID: UUID?
+    let hasLoadedPersistedState: Bool
+    let parentSessionID: UUID?
+    let createdByOverseerSessionID: UUID?
+    let hasItems: Bool
+    let hasTranscriptTurns: Bool
+    let runState: AgentSessionRunState
+    let lastActivityAt: Date
+    let lastUserMessageAt: Date?
+    let lastUserInteractionDate: Date?
+    let worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
+    let hasWorktreeMergeOperations: Bool
+    let worktreeMergeAttention: AgentWorktreeMergeAttention?
+    let isUnsentForegroundDraft: Bool
+
+    init(
+        tabID: UUID,
+        activeAgentSessionID: UUID? = nil,
+        hasLoadedPersistedState: Bool = false,
+        parentSessionID: UUID? = nil,
+        createdByOverseerSessionID: UUID? = nil,
+        hasItems: Bool = false,
+        hasTranscriptTurns: Bool = false,
+        runState: AgentSessionRunState = .idle,
+        lastActivityAt: Date = .distantPast,
+        lastUserMessageAt: Date? = nil,
+        lastUserInteractionDate: Date? = nil,
+        worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary] = [],
+        hasWorktreeMergeOperations: Bool = false,
+        worktreeMergeAttention: AgentWorktreeMergeAttention? = nil,
+        isUnsentForegroundDraft: Bool = false
+    ) {
+        self.tabID = tabID
+        self.activeAgentSessionID = activeAgentSessionID
+        self.hasLoadedPersistedState = hasLoadedPersistedState
+        self.parentSessionID = parentSessionID
+        self.createdByOverseerSessionID = createdByOverseerSessionID
+        self.hasItems = hasItems
+        self.hasTranscriptTurns = hasTranscriptTurns
+        self.runState = runState
+        self.lastActivityAt = lastActivityAt
+        self.lastUserMessageAt = lastUserMessageAt
+        self.lastUserInteractionDate = lastUserInteractionDate
+        self.worktreeBindingSummaries = worktreeBindingSummaries
+        self.hasWorktreeMergeOperations = hasWorktreeMergeOperations
+        self.worktreeMergeAttention = worktreeMergeAttention
+        self.isUnsentForegroundDraft = isUnsentForegroundDraft
+    }
+
+    var effectiveLastUserMessageAt: Date? {
+        [lastUserMessageAt, lastUserInteractionDate].compactMap(\.self).max()
+    }
+}
+
 @MainActor
 struct AgentModeSidebarSessionBuilder {
     typealias SidebarSession = AgentModeViewModel.SidebarSession
     typealias TabSession = AgentModeViewModel.TabSession
+    typealias LiveSessionSnapshot = AgentSidebarLiveSessionSnapshot
+
+    static func liveSessionSnapshot(for session: TabSession) -> LiveSessionSnapshot {
+        AgentSidebarLiveSessionSnapshot(
+            tabID: session.tabID,
+            activeAgentSessionID: session.activeAgentSessionID,
+            hasLoadedPersistedState: session.hasLoadedPersistedState,
+            parentSessionID: session.parentSessionID,
+            createdByOverseerSessionID: session.createdByOverseerSessionID,
+            hasItems: !session.items.isEmpty,
+            hasTranscriptTurns: !session.transcript.turns.isEmpty,
+            runState: session.runState,
+            lastActivityAt: session.lastActivityAt,
+            lastUserMessageAt: session.lastUserMessageAt,
+            lastUserInteractionDate: AgentTranscriptIO.lastUserInteractionDate(in: session.items),
+            worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
+            hasWorktreeMergeOperations: !session.worktreeMergeOperations.isEmpty,
+            worktreeMergeAttention: AgentWorktreeMergeBlockerSelector.sidebarAttention(
+                in: session.worktreeMergeOperations
+            ),
+            isUnsentForegroundDraft: session.localConversationOrigin == .foregroundDraft
+        )
+    }
 
     let allTabs: [ComposeTabState]
     let rowTabs: [ComposeTabState]
-    let sessions: [UUID: TabSession]
+    let sessionSnapshots: [UUID: LiveSessionSnapshot]
     var foreignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = [:]
     let authoritativeSessionIDByTabID: [UUID: UUID]
     let sessionIndex: [UUID: AgentSessionIndexEntry]
@@ -20,6 +102,60 @@ struct AgentModeSidebarSessionBuilder {
     let restoreBaseline: AgentSidebarRestoreBaseline?
     let mcpControlledTabIDs: Set<UUID>
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+
+    init(
+        allTabs: [ComposeTabState],
+        rowTabs: [ComposeTabState],
+        sessionSnapshots: [UUID: LiveSessionSnapshot],
+        foreignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = [:],
+        authoritativeSessionIDByTabID: [UUID: UUID],
+        sessionIndex: [UUID: AgentSessionIndexEntry],
+        sessionListSortDates: [UUID: Date],
+        foreignParents: [UUID: UUID] = [:],
+        restoreBaseline: AgentSidebarRestoreBaseline?,
+        mcpControlledTabIDs: Set<UUID>,
+        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    ) {
+        self.allTabs = allTabs
+        self.rowTabs = rowTabs
+        self.sessionSnapshots = sessionSnapshots
+        self.foreignWriters = foreignWriters
+        self.authoritativeSessionIDByTabID = authoritativeSessionIDByTabID
+        self.sessionIndex = sessionIndex
+        self.sessionListSortDates = sessionListSortDates
+        self.foreignParents = foreignParents
+        self.restoreBaseline = restoreBaseline
+        self.mcpControlledTabIDs = mcpControlledTabIDs
+        self.perfRecorder = perfRecorder
+    }
+
+    init(
+        allTabs: [ComposeTabState],
+        rowTabs: [ComposeTabState],
+        sessions: [UUID: TabSession],
+        foreignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = [:],
+        authoritativeSessionIDByTabID: [UUID: UUID],
+        sessionIndex: [UUID: AgentSessionIndexEntry],
+        sessionListSortDates: [UUID: Date],
+        foreignParents: [UUID: UUID] = [:],
+        restoreBaseline: AgentSidebarRestoreBaseline?,
+        mcpControlledTabIDs: Set<UUID>,
+        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    ) {
+        self.init(
+            allTabs: allTabs,
+            rowTabs: rowTabs,
+            sessionSnapshots: sessions.mapValues(Self.liveSessionSnapshot(for:)),
+            foreignWriters: foreignWriters,
+            authoritativeSessionIDByTabID: authoritativeSessionIDByTabID,
+            sessionIndex: sessionIndex,
+            sessionListSortDates: sessionListSortDates,
+            foreignParents: foreignParents,
+            restoreBaseline: restoreBaseline,
+            mcpControlledTabIDs: mcpControlledTabIDs,
+            perfRecorder: perfRecorder
+        )
+    }
 
     private struct BuildContext {
         let tabByID: [UUID: ComposeTabState]
@@ -42,7 +178,7 @@ struct AgentModeSidebarSessionBuilder {
         let baseSortedSessions = sortedSidebarRows(rows, context: context)
         let result = finalizedSidebarRows(from: baseSortedSessions, context: context)
         #if DEBUG
-            let hasParentMetadata = sessions.values.contains { $0.parentSessionID != nil }
+            let hasParentMetadata = sessionSnapshots.values.contains { $0.parentSessionID != nil }
                 || sessionIndex.values.contains { $0.parentSessionID != nil }
             perfRecorder.durationEvent(
                 "sidebar.builder.build",
@@ -54,7 +190,7 @@ struct AgentModeSidebarSessionBuilder {
                     "resultCount": String(result.count),
                     "rowTabCount": String(rowTabs.count),
                     "sessionlessRowCount": String(result.count(where: { $0.sessionID == nil })),
-                    "sessionCount": String(sessions.count),
+                    "sessionCount": String(sessionSnapshots.count),
                     "sessionIndexCount": String(sessionIndex.count),
                     "sortDateCount": String(sessionListSortDates.count)
                 ]
@@ -94,7 +230,7 @@ struct AgentModeSidebarSessionBuilder {
         let ordered = AgentModeSidebarSessionBuilder(
             allTabs: tabs,
             rowTabs: tabs,
-            sessions: [:],
+            sessionSnapshots: [:],
             authoritativeSessionIDByTabID: [:],
             sessionIndex: [:],
             sessionListSortDates: [:],
@@ -184,9 +320,9 @@ struct AgentModeSidebarSessionBuilder {
         var sortDateByTabID: [UUID: Date] = [:]
         for tab in tabs where sortDateByTabID[tab.id] == nil {
             guard let resolvedSessionID = resolvedSessionIDByTabID[tab.id] else { continue }
-            let liveSession: TabSession? = if let session = sessions[tab.id],
-                                              session.activeAgentSessionID == resolvedSessionID,
-                                              session.hasLoadedPersistedState
+            let liveSession: LiveSessionSnapshot? = if let session = sessionSnapshots[tab.id],
+                                                       session.activeAgentSessionID == resolvedSessionID,
+                                                       session.hasLoadedPersistedState
             {
                 session
             } else {
@@ -296,9 +432,9 @@ struct AgentModeSidebarSessionBuilder {
         context: BuildContext
     ) -> SidebarSession {
         let resolvedSessionID = context.resolvedSessionIDByTabID[tab.id]
-        let boundLiveSession: TabSession? = if let resolvedSessionID,
-                                               let session = sessions[tab.id],
-                                               session.activeAgentSessionID == resolvedSessionID
+        let boundLiveSession: LiveSessionSnapshot? = if let resolvedSessionID,
+                                                        let session = sessionSnapshots[tab.id],
+                                                        session.activeAgentSessionID == resolvedSessionID
         {
             session
         } else {
@@ -325,8 +461,8 @@ struct AgentModeSidebarSessionBuilder {
         let isMCPControlled = mcpControlledTabIDs.contains(tab.id)
         let worktree = sidebarRowWorktree(liveSession: metadataLiveSession, entry: entry)
         let mergeAttention = sidebarRowWorktreeMergeAttention(liveSession: metadataLiveSession, entry: entry)
-        let canStash = boundLiveSession?.items.isEmpty == false
-            || boundLiveSession?.transcript.turns.isEmpty == false
+        let canStash = boundLiveSession?.hasItems == true
+            || boundLiveSession?.hasTranscriptTurns == true
             || entry.map(Self.sessionIndexEntryHasConversationContent) == true
         let foreign = foreignWriters[tab.id]
         let liveState = metadataLiveSession?.runState ?? (foreign?.identity.sessionID == resolvedSessionID ? foreign?.state : nil)
@@ -369,15 +505,13 @@ struct AgentModeSidebarSessionBuilder {
     /// Prefers live-session operations, falling back to the persisted session
     /// index entry so restored sessions still surface merge state.
     private func sidebarRowWorktreeMergeAttention(
-        liveSession: TabSession?,
+        liveSession: LiveSessionSnapshot?,
         entry: AgentSessionIndexEntry?
     ) -> AgentWorktreeMergeAttention? {
         if let liveSession,
-           !liveSession.worktreeMergeOperations.isEmpty
+           liveSession.hasWorktreeMergeOperations
         {
-            return AgentWorktreeMergeBlockerSelector.sidebarAttention(
-                in: liveSession.worktreeMergeOperations
-            )
+            return liveSession.worktreeMergeAttention
         }
         guard let summaries = entry?.activeWorktreeMergeSummaries,
               let primary = summaries.sorted(by: { $0.updatedAt > $1.updatedAt }).first,
@@ -395,12 +529,12 @@ struct AgentModeSidebarSessionBuilder {
     /// index entry so restored rows still show worktree identity. Sessions
     /// bound to multiple roots surface their first binding.
     private func sidebarRowWorktree(
-        liveSession: TabSession?,
+        liveSession: LiveSessionSnapshot?,
         entry: AgentSessionIndexEntry?
     ) -> AgentWorktreeIndicator? {
         let summaries: [AgentSessionWorktreeBindingSummary] =
-            if let liveSession, !liveSession.worktreeBindings.isEmpty {
-                liveSession.worktreeBindings.worktreeBindingSummaries
+            if let liveSession, !liveSession.worktreeBindingSummaries.isEmpty {
+                liveSession.worktreeBindingSummaries
             } else {
                 entry?.worktreeBindingSummaries ?? []
             }
@@ -410,7 +544,7 @@ struct AgentModeSidebarSessionBuilder {
 
     private func sidebarRowTitle(
         for tab: ComposeTabState,
-        liveSession: TabSession?,
+        liveSession: LiveSessionSnapshot?,
         entry: AgentSessionIndexEntry?,
         context: BuildContext
     ) -> String {
@@ -423,14 +557,14 @@ struct AgentModeSidebarSessionBuilder {
         {
             return context.tabNameByID[tab.id] ?? Self.normalizedSessionTitle(nil)
         }
-        let hasTranscript = liveSession?.items.isEmpty == false
+        let hasTranscript = liveSession?.hasItems == true
         let hasSentUserMessage = context.sortDateByTabID[tab.id] != nil
         return (!hasTranscript && !hasSentUserMessage)
             ? emptySidebarTitle(named: context.tabNameByID[tab.id])
             : (context.tabNameByID[tab.id] ?? Self.normalizedSessionTitle(nil))
     }
 
-    private func sidebarTitle(for entry: AgentSessionIndexEntry, liveSession: TabSession?) -> String {
+    private func sidebarTitle(for entry: AgentSessionIndexEntry, liveSession: LiveSessionSnapshot?) -> String {
         if let liveSession,
            liveSession.activeAgentSessionID != nil,
            !liveSession.hasLoadedPersistedState
@@ -438,7 +572,7 @@ struct AgentModeSidebarSessionBuilder {
             // Hydrating sessions should keep a stable title to avoid "New Chat" flicker.
             return Self.normalizedSessionTitle(entry.name)
         }
-        let hasTranscript = (liveSession?.items.isEmpty == false) || entry.itemCount > 0
+        let hasTranscript = (liveSession?.hasItems == true) || entry.itemCount > 0
         let hasSentUserMessage = entry.lastUserMessageAt != nil
         if !hasTranscript, !hasSentUserMessage, !entry.hasUnknownConversationContent {
             return emptySidebarTitle(named: entry.name)
@@ -643,7 +777,7 @@ struct AgentModeSidebarSessionBuilder {
 
     private func sidebarSavedAt(
         for tab: ComposeTabState,
-        liveSession: TabSession?,
+        liveSession: LiveSessionSnapshot?,
         indexEntry: AgentSessionIndexEntry? = nil
     ) -> Date {
         if let liveSession {
@@ -824,12 +958,11 @@ struct AgentModeSidebarSessionBuilder {
     }
 
     private static func sessionListSortDate(
-        liveSession: TabSession?,
+        liveSession: LiveSessionSnapshot?,
         indexEntry: AgentSessionIndexEntry?
     ) -> Date? {
         [
-            liveSession?.lastUserMessageAt,
-            liveSession.flatMap { AgentTranscriptIO.lastUserInteractionDate(in: $0.items) },
+            liveSession?.effectiveLastUserMessageAt,
             indexEntry?.lastUserMessageAt
         ]
         .compactMap(\.self)

@@ -1,5 +1,10 @@
+import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import XCTest
 
 @MainActor
@@ -1106,5 +1111,224 @@ final class AgentSidebarOverseerSectionBuilderTests: XCTestCase {
         viewModel.ui.sessionSidebar.setSidebarTab(.all)
         XCTAssertNil(project().overseerRenderedRows)
         XCTAssertFalse(viewModel.ui.sessionSidebar.snapshot.collapsedThreadKeys.contains(.session(id(101))))
+    }
+}
+
+// MARK: - AgentUISnapshotDecouplingTests
+
+@MainActor
+final class AgentUISnapshotDecouplingTests: XCTestCase {
+    func testSidebarSessionBuilderUsesValueSnapshotsWithoutLiveSessions() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let parentTabID = UUID(), parentSessionID = UUID(), childTabID = UUID(), childSessionID = UUID()
+        let parentTab = ComposeTabState(id: parentTabID, name: "Parent Thread", lastModified: now.addingTimeInterval(-60), activeAgentSessionID: parentSessionID)
+        let childTab = ComposeTabState(id: childTabID, name: "Child Worker", lastModified: now.addingTimeInterval(-30), activeAgentSessionID: childSessionID)
+        let worktreeSummary = AgentSessionWorktreeBindingSummary(
+            id: "wt-1", repositoryID: "repo-1", repoKey: "repo-1",
+            logicalRootPath: "/tmp/repo", logicalRootName: "repo",
+            worktreeID: "wt-1", worktreeRootPath: "/tmp/repo-wt",
+            worktreeName: "feature", branch: "feat/ui-snapshots", visualLabel: "feature", boundAt: now
+        )
+        let snapshots: [UUID: AgentSidebarLiveSessionSnapshot] = [
+            parentTabID: AgentSidebarLiveSessionSnapshot(
+                tabID: parentTabID, activeAgentSessionID: parentSessionID, hasLoadedPersistedState: true,
+                hasItems: true, runState: .running, lastActivityAt: now, lastUserMessageAt: now,
+                worktreeBindingSummaries: [worktreeSummary]
+            ),
+            childTabID: AgentSidebarLiveSessionSnapshot(
+                tabID: childTabID, activeAgentSessionID: childSessionID, hasLoadedPersistedState: true,
+                parentSessionID: parentSessionID, hasTranscriptTurns: true, runState: .waitingForApproval,
+                lastActivityAt: now.addingTimeInterval(10), lastUserMessageAt: now.addingTimeInterval(10)
+            )
+        ]
+
+        let rows = AgentModeSidebarSessionBuilder(
+            allTabs: [parentTab, childTab], rowTabs: [parentTab, childTab],
+            sessionSnapshots: snapshots,
+            authoritativeSessionIDByTabID: [parentTabID: parentSessionID, childTabID: childSessionID],
+            sessionIndex: [:], sessionListSortDates: [:], restoreBaseline: nil, mcpControlledTabIDs: []
+        ).build()
+
+        XCTAssertEqual(rows.map(\.tabID), [parentTabID, childTabID])
+        XCTAssertEqual(rows[0].depth, 0)
+        XCTAssertEqual(rows[1].depth, 1)
+        XCTAssertEqual(rows[1].parentSessionID, parentSessionID)
+        XCTAssertTrue(rows[0].canStash)
+        XCTAssertTrue(rows[1].canStash)
+        XCTAssertEqual(rows[0].worktree?.branch, "feat/ui-snapshots")
+        XCTAssertEqual(rows[0].searchFieldSource.runState, .running)
+        XCTAssertEqual(rows[1].searchFieldSource.runState, .waitingForApproval)
+    }
+
+    func testStatusPillsCodexWindowPropsAndStoreDecoupledFromLiveSession() throws {
+        final class IdentityBox {}
+        let box = IdentityBox()
+        let tabID = UUID(), sessionID = UUID()
+        let binding = AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: sessionID, workspaceID: UUID())
+
+        let snapshot = AgentStatusPillsSessionSnapshot(
+            tabID: tabID, sessionIdentity: ObjectIdentifier(box),
+            activeAgentSessionID: sessionID, persistentSessionBindingIdentity: binding,
+            selectedAgent: .codexExec, runState: .running, hasLoadedPersistedState: true,
+            codexContextWindowSelection: .tokens1M
+        )
+        let codexProps = try XCTUnwrap(AgentCodexWindowProps(snapshot: snapshot))
+        XCTAssertEqual(codexProps.sessionIdentity, ObjectIdentifier(box))
+        XCTAssertEqual(codexProps.binding, binding)
+        XCTAssertEqual(codexProps.selection, .tokens1M)
+        XCTAssertTrue(codexProps.isBusy)
+
+        let blockedSnapshot = AgentStatusPillsSessionSnapshot(
+            tabID: tabID, sessionIdentity: ObjectIdentifier(box),
+            selectedAgent: .codexExec, hasLoadedPersistedState: true,
+            operationAdmissionFailureMessage: "Session is loading."
+        )
+        XCTAssertNil(AgentCodexWindowProps(snapshot: blockedSnapshot))
+
+        let store = AgentStatusPillsUIStore()
+        var next = AgentStatusPillsSnapshot.empty
+        next.codexWindow = codexProps
+        store.update(next)
+        XCTAssertEqual(store.snapshot.codexWindow, codexProps)
+        XCTAssertEqual(store.revision, 1)
+    }
+
+    func testOracleBackgroundCancelTargetValueTokenDoesNotRetainSessionAndRejectsMismatchedTokens() {
+        let workspaceID = UUID(), tabID = UUID(), sessionID = UUID()
+        let owner = OracleBackgroundInvocationRegistry.Owner(
+            workspaceID: workspaceID,
+            binding: AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
+        )
+        let epoch = UUID(), tokenA = UUID(), tokenB = UUID()
+
+        let first = OracleBackgroundCancelTarget(owner: owner, epoch: epoch, sessionToken: tokenA)
+        let matching = OracleBackgroundCancelTarget(owner: owner, epoch: epoch, sessionToken: tokenA)
+        let mismatched = OracleBackgroundCancelTarget(owner: owner, epoch: epoch, sessionToken: tokenB)
+
+        XCTAssertNil(first.session)
+        XCTAssertEqual(first, matching)
+        XCTAssertNotEqual(first, mismatched)
+    }
+
+    func testComposerProjectionRunInteractionAndSidebarRunStateOperateOnValueSnapshots() {
+        let vm = AgentModeViewModel(
+            testWorkspacePath: nil,
+            codexControllerFactory: { _, _, _, _, _, _ in fatalError("Projection must not launch a provider") },
+            headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "projection only") }
+        )
+        vm.test_setSuppressesAgentSessionPersistence(true)
+
+        let foregroundTabID = UUID(), backgroundTabID = UUID()
+        vm.test_setCurrentTabIDOverride(foregroundTabID)
+
+        let queued = AgentQueuedComposerMessageProps(
+            id: UUID(), displayText: "Follow up", attachmentCount: 0, taggedFileCount: 0,
+            workflowName: nil, isReserved: false, canPromoteNow: true, sendsWhenReady: false
+        )
+        let composerSnapshot = AgentComposerSessionSnapshot(
+            tabID: backgroundTabID,
+            selectedAgent: .codexExec,
+            selectedModelRaw: AgentModelCatalog.defaultModelRaw(for: .codexExec),
+            selectedReasoningEffortRaw: nil,
+            runState: .running,
+            isMCPControlledOrOriginated: false,
+            imageAttachmentNotice: nil,
+            pendingFileAttachments: [],
+            pendingTaggedFileAttachments: [],
+            permissionProfile: .userConfigured,
+            parentSessionID: nil,
+            autoEditEnabled: true,
+            draftText: "Draft text from snapshot",
+            hasSelectedWorkflow: true,
+            acpModelParameterSelections: [],
+            bindingTransitionInProgress: false,
+            isCodexComputerUseArmed: true,
+            isCodexComputerUseBusy: false,
+            hasComposerStartCancellation: false,
+            operationAdmissionFailureMessage: "Waiting for restore",
+            isPreparingInitialWorktree: false,
+            isChangingExecutionLocation: false,
+            isOwnedByCurrentViewModel: true,
+            claudeEffortLevel: nil,
+            canQueueWhileRunning: true,
+            queuedMessages: [queued]
+        )
+
+        let props = AgentComposerProjection.props(
+            vm: vm, subject: .tab(backgroundTabID), tabID: backgroundTabID, sessionSnapshot: composerSnapshot
+        )
+        XCTAssertTrue(vm.sessions.isEmpty, "Snapshot-based composer projection must not allocate live sessions")
+        XCTAssertEqual(props.selectedAgent, .codexExec)
+        XCTAssertTrue(props.isAgentBusy)
+        XCTAssertTrue(props.computerUse.isVisible)
+        XCTAssertTrue(props.computerUse.isOn)
+        XCTAssertEqual(props.submitDisabledReason, "Waiting for restore")
+        XCTAssertEqual(props.draftText, "Draft text from snapshot")
+        XCTAssertTrue(props.hasSelectedWorkflow)
+        XCTAssertTrue(props.canQueueWhileRunning)
+        XCTAssertEqual(props.queuedMessages, [queued])
+
+        vm.observeSidebarRunStateTransition(tabID: backgroundTabID, runState: .running)
+        XCTAssertNil(vm.ui.sessionSidebar.attentionRunState(for: backgroundTabID))
+        vm.observeSidebarRunStateTransition(tabID: backgroundTabID, runState: .completed)
+        XCTAssertEqual(vm.ui.sessionSidebar.attentionRunState(for: backgroundTabID), .completed)
+        XCTAssertTrue(vm.sessions.isEmpty)
+
+        let runID = UUID(), sessionID = UUID(), attemptID = UUID()
+        let interactionSnapshot = vm.makeRunInteractionUISnapshot(
+            sessionSnapshot: AgentRunInteractionSessionSnapshot(
+                activeRunID: runID, activeAgentSessionID: sessionID,
+                activeRunAttemptID: attemptID, latestUserSequenceIndex: 7
+            )
+        )
+        XCTAssertEqual(interactionSnapshot.activeRunID, runID)
+        XCTAssertEqual(interactionSnapshot.activeAgentSessionID, sessionID)
+        XCTAssertEqual(interactionSnapshot.activeRunAttemptID, attemptID)
+        XCTAssertEqual(interactionSnapshot.latestUserSequenceIndex, 7)
+    }
+
+    func testRemoteTranscriptRevisionTrackerSupportsIncarnationValueTokens() {
+        let tracker = RemoteTranscriptRevisionTracker()
+        let sessionID = UUID(), incarnation = UUID()
+        let timestamp = Date(timeIntervalSinceReferenceDate: 1000)
+
+        func makeTranscript(text: String) -> AgentTranscript {
+            let request = AgentChatItem(
+                id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
+                timestamp: timestamp, kind: .user, text: "Hello", sequenceIndex: 0
+            )
+            let reply = AgentTranscriptActivity(
+                id: UUID(uuidString: "00000000-0000-0000-0000-000000000002")!,
+                timestamp: timestamp.addingTimeInterval(1), sequenceIndex: 1,
+                role: .assistant, itemKind: .assistant, text: text,
+                isSubstantiveAssistant: true, sealsAssistantBoundary: true
+            )
+            return AgentTranscript(
+                turns: [AgentTranscriptTurn(
+                    id: UUID(uuidString: "00000000-0000-0000-0000-000000000003")!,
+                    request: AgentTranscriptRequestAnchor(from: request),
+                    responseSpans: [AgentTranscriptProviderResponseSpan(startedAt: timestamp, activities: [reply])],
+                    conclusionActivityID: reply.id, startedAt: timestamp, lastActivityAt: reply.timestamp
+                )],
+                nextSequenceIndex: 2
+            )
+        }
+
+        XCTAssertEqual(
+            tracker.observeLive(sessionID: sessionID, transcript: makeTranscript(text: "First"), mutationRevision: 1, ownerToken: .incarnation(incarnation)),
+            1
+        )
+        XCTAssertEqual(
+            tracker.observeLive(sessionID: sessionID, transcript: makeTranscript(text: "Cached"), mutationRevision: 1, ownerToken: .incarnation(incarnation)),
+            1
+        )
+        XCTAssertEqual(
+            tracker.observeLive(sessionID: sessionID, transcript: makeTranscript(text: "Second"), mutationRevision: 2, ownerToken: .incarnation(incarnation)),
+            2
+        )
+    }
+
+    func testUIStoreSnapshotProjectionsWithBlockedMainActor() throws {
+        throw XCTSkip("Skipped until W4 switches session actors off @MainActor")
     }
 }

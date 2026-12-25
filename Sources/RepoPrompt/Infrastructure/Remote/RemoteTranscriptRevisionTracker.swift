@@ -98,6 +98,11 @@ struct RemoteTranscriptRevisionFingerprint: Equatable {
 /// this instance alive; a full application restart begins a new revision epoch.
 @MainActor
 final class RemoteTranscriptRevisionTracker {
+    enum LiveOwnerToken: Hashable, Sendable {
+        case object(ObjectIdentifier)
+        case incarnation(UUID)
+    }
+
     private struct State {
         var fingerprint: RemoteTranscriptRevisionFingerprint
         var revision: UInt64
@@ -105,7 +110,7 @@ final class RemoteTranscriptRevisionTracker {
         var persistedSavedAt: Date?
         /// Cheap live cache token owned by the TabSession transcript setter.
         var liveMutationRevision: UInt64?
-        var liveOwnerID: ObjectIdentifier?
+        var liveOwnerToken: LiveOwnerToken?
     }
 
     private var stateBySessionID: [UUID: State] = [:]
@@ -120,7 +125,7 @@ final class RemoteTranscriptRevisionTracker {
             fingerprint: fingerprint,
             persistedSavedAt: nil,
             liveMutationRevision: nil,
-            liveOwnerID: nil
+            liveOwnerToken: nil
         )
     }
 
@@ -130,8 +135,22 @@ final class RemoteTranscriptRevisionTracker {
         mutationRevision: UInt64,
         ownerID: ObjectIdentifier
     ) -> UInt64 {
+        observeLive(
+            sessionID: sessionID,
+            transcript: transcript,
+            mutationRevision: mutationRevision,
+            ownerToken: .object(ownerID)
+        )
+    }
+
+    func observeLive(
+        sessionID: UUID,
+        transcript: AgentTranscript,
+        mutationRevision: UInt64,
+        ownerToken: LiveOwnerToken
+    ) -> UInt64 {
         if let state = stateBySessionID[sessionID],
-           state.liveOwnerID == ownerID,
+           state.liveOwnerToken == ownerToken,
            state.liveMutationRevision == mutationRevision
         {
             return state.revision
@@ -141,7 +160,7 @@ final class RemoteTranscriptRevisionTracker {
             fingerprint: .live(transcript: transcript),
             persistedSavedAt: nil,
             liveMutationRevision: mutationRevision,
-            liveOwnerID: ownerID
+            liveOwnerToken: ownerToken
         )
     }
 
@@ -163,7 +182,7 @@ final class RemoteTranscriptRevisionTracker {
             fingerprint: fingerprint,
             persistedSavedAt: savedAt,
             liveMutationRevision: nil,
-            liveOwnerID: nil
+            liveOwnerToken: nil
         )
     }
 
@@ -180,7 +199,7 @@ final class RemoteTranscriptRevisionTracker {
         fingerprint: RemoteTranscriptRevisionFingerprint,
         persistedSavedAt: Date?,
         liveMutationRevision: UInt64?,
-        liveOwnerID: ObjectIdentifier?
+        liveOwnerToken: LiveOwnerToken?
     ) -> UInt64 {
         guard var state = stateBySessionID[sessionID] else {
             stateBySessionID[sessionID] = State(
@@ -188,7 +207,7 @@ final class RemoteTranscriptRevisionTracker {
                 revision: 1,
                 persistedSavedAt: persistedSavedAt,
                 liveMutationRevision: liveMutationRevision,
-                liveOwnerID: liveOwnerID
+                liveOwnerToken: liveOwnerToken
             )
             return 1
         }
@@ -200,7 +219,7 @@ final class RemoteTranscriptRevisionTracker {
         }
         state.persistedSavedAt = persistedSavedAt
         state.liveMutationRevision = liveMutationRevision
-        state.liveOwnerID = liveOwnerID
+        state.liveOwnerToken = liveOwnerToken
         stateBySessionID[sessionID] = state
         return state.revision
     }

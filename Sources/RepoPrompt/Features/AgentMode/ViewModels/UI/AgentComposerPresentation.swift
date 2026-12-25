@@ -40,31 +40,45 @@ enum AgentComposerProjection {
         subject: AgentComposerSubject,
         tabID explicitID: UUID? = nil
     ) -> AgentComposerProps {
-        let current = subject.isCurrent
         let tabID: UUID? = switch subject {
         case .currentTab: explicitID ?? vm?.currentTabID
         case let .tab(id): id
         }
+        return props(
+            vm: vm,
+            subject: subject,
+            tabID: tabID,
+            sessionSnapshot: tabID.flatMap { vm?.composerSessionSnapshot(for: $0) }
+        )
+    }
+
+    static func props(
+        vm: AgentModeViewModel?,
+        subject: AgentComposerSubject,
+        tabID: UUID?,
+        sessionSnapshot: AgentComposerSessionSnapshot?
+    ) -> AgentComposerProps {
+        let current = subject.isCurrent
         let session: AgentTabSession? = tabID.flatMap { vm?.sessions[$0] }
-        let agent = current ? (vm?.selectedAgent ?? .claudeCode) : (session?.selectedAgent ?? .claudeCode)
-        let model = current ? (vm?.selectedModelRaw ?? AgentModel.defaultModel.rawValue) : (session?.selectedModelRaw ?? AgentModel.defaultModel.rawValue)
-        let effort = current ? vm?.selectedReasoningEffortRaw : session?.selectedReasoningEffortRaw
-        let state = current ? (vm?.runState ?? .idle) : (session?.runState ?? .idle)
-        let controlled = session.map { $0.isMCPOriginated || $0.mcpControlContext != nil } ?? false
+        let agent = current ? (vm?.selectedAgent ?? .claudeCode) : (sessionSnapshot?.selectedAgent ?? .claudeCode)
+        let model = current ? (vm?.selectedModelRaw ?? AgentModel.defaultModel.rawValue) : (sessionSnapshot?.selectedModelRaw ?? AgentModel.defaultModel.rawValue)
+        let effort = current ? vm?.selectedReasoningEffortRaw : sessionSnapshot?.selectedReasoningEffortRaw
+        let state = current ? (vm?.runState ?? .idle) : (sessionSnapshot?.runState ?? .idle)
+        let controlled = sessionSnapshot?.isMCPControlledOrOriginated ?? false
         let availability = vm?.agentAvailabilityContext ?? .current
         let available = AgentModelCatalog.isAgentAvailable(agent, availability: availability)
         let controls = vm?.providerBindingService ?? providerBindings
         let acp = vm?.acpModelParameterControls(session: session, agent: agent, model: model) ?? []
         return AgentComposerProps(
-            computerUse: session.flatMap { vm?.computerUseComposerProps(session: $0) } ?? .hidden,
-            imageAttachmentNotice: session?.imageAttachmentNotice,
-            submitDisabledReason: vm?.composerSubmitDisabledReason(tabID: tabID, session: session),
+            computerUse: sessionSnapshot.flatMap { vm?.computerUseComposerProps(snapshot: $0) } ?? .hidden,
+            imageAttachmentNotice: sessionSnapshot?.imageAttachmentNotice,
+            submitDisabledReason: vm?.composerSubmitDisabledReason(tabID: tabID, snapshot: sessionSnapshot),
             currentTabID: tabID,
             submitTarget: current ? vm?.makeComposerSubmitTarget(tabID: tabID, session: session) : session.flatMap { vm?.makeComposerSubmitTarget(tabID: tabID, session: $0) },
             attachments: .init(
                 scopeTabID: tabID,
-                attachments: current ? (vm?.pendingFileAttachments ?? []) : (session?.pendingFileAttachments ?? []),
-                taggedFileAttachments: current ? (vm?.pendingTaggedFileAttachments ?? []) : (session?.pendingTaggedFileAttachments ?? [])
+                attachments: current ? (vm?.pendingFileAttachments ?? []) : (sessionSnapshot?.pendingFileAttachments ?? []),
+                taggedFileAttachments: current ? (vm?.pendingTaggedFileAttachments ?? []) : (sessionSnapshot?.pendingTaggedFileAttachments ?? [])
             ),
             runState: state,
             cancelTarget: vm?.composerRunCancelTarget(tabID: tabID),
@@ -73,11 +87,11 @@ enum AgentComposerProjection {
             isWaitingForInstruction: current ? (vm?.isWaitingForInstruction ?? false) : state == .waitingForUser,
             canUseLinkedAgentSession: vm?.hasLinkedAgentSession(for: tabID) ?? false,
             isCurrentTabMCPControlled: current ? (vm?.isMCPControlled(tabID: tabID) ?? false) : controlled,
-            areModelControlsDisabled: (current ? (vm?.isMCPControlled(tabID: tabID) ?? false) : controlled) || (session?.runState.isActive == true && (agent == .cursor || !acp.isEmpty)) || (!current && state.isActive),
+            areModelControlsDisabled: (current ? (vm?.isMCPControlled(tabID: tabID) ?? false) : controlled) || (sessionSnapshot?.runState.isActive == true && (agent == .cursor || !acp.isEmpty)) || (!current && state.isActive),
             providerControls: current ? vm?.activeProviderControlsBinding : controls.controlsBinding(
                 selectedAgent: agent, selectedModelRaw: model,
-                claudeEffortLevel: session.flatMap { vm?.claudeCoordinator.currentClaudeEffortLevel(for: $0) },
-                permissionProfile: session?.permissionProfile ?? .userConfigured, isSubagent: session?.parentSessionID != nil,
+                claudeEffortLevel: sessionSnapshot?.claudeEffortLevel,
+                permissionProfile: sessionSnapshot?.permissionProfile ?? .userConfigured, isSubagent: sessionSnapshot?.parentSessionID != nil,
                 externallyManagedReason: controlled ? "This session's permissions are managed." : nil
             ),
             isCodexRunActive: agent == .codexExec && (tabID.map { vm?.isTabRunning($0) == true } ?? false),
@@ -92,7 +106,7 @@ enum AgentComposerProjection {
             availableAgents: vm?.availableAgents ?? AgentProviderKind.allCases.filter { AgentModelCatalog.isAgentAvailable($0, availability: availability) },
             isProviderPickerLockedForCurrentTab: vm?.isProviderPickerLocked(tabID: tabID) ?? false,
             lockedAgentSelectionMessage: !current && state.isActive ? "Wait for this run to settle before changing model settings." : vm?.lockedAgentSelectionMessage(tabID: tabID),
-            autoEditEnabled: current ? (vm?.autoEditEnabled ?? false) : (session?.autoEditEnabled ?? false),
+            autoEditEnabled: current ? (vm?.autoEditEnabled ?? false) : (sessionSnapshot?.autoEditEnabled ?? false),
             stagedSlashCommand: vm?.stagedSlashCommandProps(tabID: tabID),
             draftRestorationEvent: vm?.draftRestorationEvent.flatMap { event in
                 current || event.tabID == tabID ? AgentDraftRestorationProps(event) : nil
@@ -100,13 +114,11 @@ enum AgentComposerProjection {
             fileTagLookupContextIdentity: vm?.agentWorkspaceLookupContextIdentity(tabID: tabID, session: session) ?? AgentWorkspaceLookupContextSource(activeAgentSessionID: nil, worktreeBindings: []).identity,
             // Exact-session editors also observe canonical text. A single window-wide
             // restoration event can be overwritten by another tab before CC's throttled refresh.
-            draftText: current ? nil : session?.draftText,
-            draftReplacementSequence: session.flatMap { vm?.draftRuntime.ledger.tabs[$0.tabID]?.replacementSequence } ?? 0,
-            canQueueWhileRunning: session.map { vm?.canQueueComposerMessage(for: $0) == true } ?? false,
-            hasSelectedWorkflow: (current ? vm?.selectedWorkflow : session?.selectedWorkflow) != nil,
-            queuedMessages: session.map { session in
-                session.userQueuedComposerMessages { vm?.canPromoteQueuedComposerMessage($0, for: session) == true }
-            } ?? []
+            draftText: current ? nil : sessionSnapshot?.draftText,
+            draftReplacementSequence: sessionSnapshot.flatMap { vm?.draftRuntime.ledger.tabs[$0.tabID]?.replacementSequence } ?? 0,
+            canQueueWhileRunning: sessionSnapshot?.canQueueWhileRunning ?? false,
+            hasSelectedWorkflow: current ? (vm?.selectedWorkflow != nil) : (sessionSnapshot?.hasSelectedWorkflow ?? false),
+            queuedMessages: sessionSnapshot?.queuedMessages ?? []
         )
     }
 }

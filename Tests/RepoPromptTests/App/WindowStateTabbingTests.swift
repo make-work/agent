@@ -4055,3 +4055,273 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         await SpotlightTestHelpers.tearDown(manager: manager, windows: [sceneA.state])
     }
 }
+
+// MARK: - SpotlightOffMainTests
+
+private func spotlightOffMainCurrentThreadIsMain() -> Bool {
+    Thread.isMainThread
+}
+
+private final class OffMainSignalingSpotlightAdapter: SpotlightSearchableIndexAdapter, @unchecked Sendable {
+    enum Operation: Equatable {
+        case deleteDomain([String])
+        case deleteIDs([String])
+        case upsert([SpotlightSearchableItemPayload])
+    }
+
+    private let lock = NSLock()
+    private var _operations: [Operation] = []
+    private var _liveItems: [String: SpotlightSearchableItemPayload] = [:]
+    private var _upsertSignal: DispatchSemaphore?
+
+    var operations: [Operation] { lock.withLock { _operations } }
+    var liveItems: [String: SpotlightSearchableItemPayload] { lock.withLock { _liveItems } }
+    func setUpsertSignal(_ semaphore: DispatchSemaphore?) { lock.withLock { _upsertSignal = semaphore } }
+    func isIndexingAvailable() -> Bool { true }
+
+    func deleteSearchableItems(withDomainIdentifiers domainIdentifiers: [String]) async throws {
+        lock.withLock {
+            _operations.append(.deleteDomain(domainIdentifiers))
+            _liveItems.removeAll()
+        }
+    }
+
+    func deleteSearchableItems(withIdentifiers identifiers: [String]) async throws {
+        lock.withLock {
+            _operations.append(.deleteIDs(identifiers))
+            for id in identifiers {
+                _liveItems.removeValue(forKey: id)
+            }
+        }
+    }
+
+    func indexSearchableItems(_ items: [SpotlightSearchableItemPayload]) async throws {
+        let signal: DispatchSemaphore? = lock.withLock {
+            _operations.append(.upsert(items))
+            for item in items { _liveItems[item.record.id.rawValue] = item }
+            return _upsertSignal
+        }
+        signal?.signal()
+    }
+}
+
+private final class OffMainStubSpotlightCaptureSource: SpotlightCaptureSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var windowSnapshot: SpotlightRawWindowSnapshot?
+    private var tabEntry: SpotlightWindowTabCaptureResult.TabEntry?
+    private var sessionFactsByID: [UUID: SpotlightSessionCaptureFacts] = [:]
+    private var _windowMainFlags: [Bool] = []
+    private var _sessionMainFlags: [Bool] = []
+
+    var windowCaptureMainThreadFlags: [Bool] { lock.withLock { _windowMainFlags } }
+    var sessionCaptureMainThreadFlags: [Bool] { lock.withLock { _sessionMainFlags } }
+
+    func configure(
+        window: SpotlightRawWindowSnapshot?,
+        tab: SpotlightWindowTabCaptureResult.TabEntry?,
+        sessionFacts: [UUID: SpotlightSessionCaptureFacts]
+    ) {
+        lock.withLock {
+            windowSnapshot = window
+            tabEntry = tab
+            sessionFactsByID = sessionFacts
+        }
+    }
+
+    func captureWindowAndTabFacts(request: SpotlightWindowTabCaptureRequest) async -> SpotlightWindowTabCaptureResult {
+        let onMain = spotlightOffMainCurrentThreadIsMain()
+        let (window, tab) = lock.withLock {
+            _windowMainFlags.append(onMain)
+            return (windowSnapshot, tabEntry)
+        }
+        var refreshed: [Int: SpotlightWindowTabCaptureResult.RefreshedWindowState] = [:]
+        for id in request.windowsToRefresh {
+            refreshed[id] = .init(snapshot: window?.windowID == id ? window : nil)
+        }
+        var fullScans: [Int: SpotlightWindowTabCaptureResult.WindowFullScan] = [:]
+        for id in request.windowsToFullScan where window?.windowID == id {
+            let bound = tab.map { [$0] } ?? []
+            fullScans[id] = .init(composeTabsDecodeWasLossy: false, workspaceMatchesSnapshot: true, totalTabCount: bound.count, boundTabs: bound)
+        }
+        return .init(refreshedWindowSnapshots: refreshed, fullScansByWindowID: fullScans, specificScansByWindowID: [:])
+    }
+
+    func captureSessionFacts(requests: [SpotlightSessionCaptureRequest]) async -> [UUID: SpotlightSessionCaptureFacts] {
+        let onMain = spotlightOffMainCurrentThreadIsMain()
+        return lock.withLock {
+            _sessionMainFlags.append(onMain)
+            return Dictionary(uniqueKeysWithValues: requests.compactMap { req in
+                sessionFactsByID[req.sessionID].map { (req.sessionID, $0) }
+            })
+        }
+    }
+
+    func syncTrackedSessionObservations(added _: Set<UUID>, removed _: Set<UUID>) async {}
+}
+
+final class SpotlightOffMainTests: XCTestCase {
+    func testOffMainTimerAndCaptureIndexWindowAndSessionWhileMainActorIsBlocked() async {
+        let sceneID = UUID(), workspaceID = UUID(), tabID = UUID(), sessionID = UUID()
+        let domain = "dev.minibrain.agent.open-windows.offmain-test"
+        let adapter = OffMainSignalingSpotlightAdapter()
+        let captureSource = OffMainStubSpotlightCaptureSource()
+        captureSource.configure(
+            window: SpotlightRawWindowSnapshot(
+                windowID: 1, sceneID: sceneID, workspaceID: workspaceID,
+                workspaceDisplayName: "OffMainWorkspace", workspaceBaseName: "OffMainWorkspace"
+            ),
+            tab: .init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID, tabName: "Background Worker"),
+            sessionFacts: [sessionID: SpotlightSessionCaptureFacts(
+                isPermanentlyDeleted: false, isTerminating: false,
+                hasManagerPreparedRuntime: false, hasConflictingOtherWindow: false,
+                writer: .unique(scopeID: UUID(), incarnationID: UUID(), workspaceID: workspaceID, tabID: tabID, permitsBoundOperationAndSave: true),
+                uniqueWriterOwnerWindowID: 1,
+                candidateFactsByWindowID: [1: .init(
+                    hasValidUniqueCarrier: true, carrierTabName: "Background Worker",
+                    hasOwnerValidatedMetadata: true, allowsColdIndexing: false, hasPreparedRuntime: false
+                )]
+            )]
+        )
+
+        let (manager, indexer): (WindowStatesManager, SpotlightWindowIndexer) = await MainActor.run {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("spotlight-offmain-\(UUID().uuidString).json"),
+                startupRestorePolicy: .allSavedWindows
+            )
+            manager.restoreCoordinator.disable()
+            let indexer = SpotlightWindowIndexer(
+                windowStatesManager: manager,
+                adapter: adapter,
+                scheduler: LiveSpotlightWindowScheduler(label: "test.repoprompt.spotlight.offmain"),
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+                notificationCenter: NotificationCenter(),
+                workspaceNotificationCenter: NotificationCenter(),
+                domainIdentifier: domain,
+                captureSource: captureSource
+            )
+            indexer.start()
+            return (manager, indexer)
+        }
+        await indexer.test_drainWorker()
+        XCTAssertEqual(adapter.operations, [.deleteDomain([domain])])
+
+        let mainEntered = DispatchSemaphore(value: 0)
+        let releaseMain = DispatchSemaphore(value: 0)
+        let upsertDone = DispatchSemaphore(value: 0)
+        adapter.setUpsertSignal(upsertDone)
+        DispatchQueue.main.async {
+            mainEntered.signal()
+            _ = releaseMain.wait(timeout: .now() + 5)
+        }
+        defer {
+            releaseMain.signal()
+            adapter.setUpsertSignal(nil)
+        }
+
+        XCTAssertEqual(mainEntered.wait(timeout: .now() + 2), .success, "Main thread must enter blocked state")
+
+        indexer.noteOffMainWindowDirty(1, sceneID: sceneID, fullSessionScan: true)
+        XCTAssertEqual(upsertDone.wait(timeout: .now() + 3), .success, "Spotlight timer and capture must complete while main is blocked")
+        await indexer.test_drainWorker()
+
+        let expectedWindowKey = SpotlightWindowItemID.window(sceneID: sceneID, workspaceID: workspaceID).rawValue
+        let expectedAgentKey = SpotlightWindowItemID.agent(sceneID: sceneID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID).rawValue
+        XCTAssertEqual(Set(adapter.liveItems.keys), [expectedWindowKey, expectedAgentKey])
+        XCTAssertEqual(adapter.liveItems[expectedAgentKey]?.record.title, "Background Worker")
+        XCTAssertFalse(captureSource.windowCaptureMainThreadFlags.isEmpty)
+        XCTAssertTrue(captureSource.windowCaptureMainThreadFlags.allSatisfy { !$0 })
+        XCTAssertFalse(captureSource.sessionCaptureMainThreadFlags.isEmpty)
+        XCTAssertTrue(captureSource.sessionCaptureMainThreadFlags.allSatisfy { !$0 })
+        XCTAssertEqual(indexer.test_flushCount, 1)
+        XCTAssertEqual(indexer.test_windowsVisitedCount, 1)
+        XCTAssertEqual(indexer.test_sessionsEvaluatedCount, 1)
+
+        releaseMain.signal()
+        let removal = await MainActor.run { indexer.stop() }
+        await removal.value
+        await MainActor.run { manager.setTerminatingForTesting(true) }
+    }
+
+    func testOffMainSpotlightKillSwitchStopsTimerCaptureAndDeletesDomain() async {
+        let sceneID = UUID(), workspaceID = UUID()
+        let domain = "dev.minibrain.agent.open-windows.killswitch-test"
+        let adapter = OffMainSignalingSpotlightAdapter()
+        let scheduler = ManualSpotlightWindowScheduler()
+        let captureSource = OffMainStubSpotlightCaptureSource()
+        captureSource.configure(
+            window: SpotlightRawWindowSnapshot(
+                windowID: 7, sceneID: sceneID, workspaceID: workspaceID,
+                workspaceDisplayName: "KillSwitchWS", workspaceBaseName: "KillSwitchWS"
+            ),
+            tab: nil, sessionFacts: [:]
+        )
+
+        let manager = await MainActor.run {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("spotlight-killswitch-\(UUID().uuidString).json"),
+                startupRestorePolicy: .allSavedWindows
+            )
+            manager.restoreCoordinator.disable()
+            return manager
+        }
+        let first = await MainActor.run {
+            let indexer = SpotlightWindowIndexer(
+                windowStatesManager: manager, adapter: adapter, scheduler: scheduler,
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+                notificationCenter: NotificationCenter(), workspaceNotificationCenter: NotificationCenter(),
+                domainIdentifier: domain, captureSource: captureSource
+            )
+            indexer.start()
+            return indexer
+        }
+        await first.test_drainWorker()
+        first.noteOffMainWindowDirty(7, sceneID: sceneID, fullSessionScan: true)
+        XCTAssertEqual(scheduler.pendingTimerCount, 1)
+        scheduler.advance(by: 0.25)
+        await first.test_drainWorker()
+        XCTAssertEqual(adapter.liveItems.count, 1)
+
+        first.noteOffMainWindowDirty(7, sceneID: sceneID, fullSessionScan: true)
+        XCTAssertEqual(scheduler.pendingTimerCount, 1)
+        let removal = await MainActor.run { first.stop() }
+        XCTAssertEqual(scheduler.pendingTimerCount, 0, "stop() must cancel pending off-main debounce timer synchronously")
+        let observerCleared = await MainActor.run { manager.spotlightObserver == nil }
+        XCTAssertTrue(observerCleared)
+        await removal.value
+        XCTAssertTrue(adapter.liveItems.isEmpty)
+        XCTAssertEqual(adapter.operations.last, .deleteDomain([domain]))
+
+        let opCountAfterStop = adapter.operations.count
+        first.noteOffMainWindowDirty(7, sceneID: sceneID, fullSessionScan: true)
+        XCTAssertEqual(scheduler.pendingTimerCount, 0)
+        scheduler.advance(by: 1.0)
+        await first.test_drainWorker()
+        XCTAssertEqual(adapter.operations.count, opCountAfterStop)
+
+        let second = await MainActor.run {
+            let indexer = SpotlightWindowIndexer(
+                windowStatesManager: manager, adapter: adapter, scheduler: scheduler,
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+                notificationCenter: NotificationCenter(), workspaceNotificationCenter: NotificationCenter(),
+                domainIdentifier: domain, captureSource: captureSource
+            )
+            indexer.start(after: removal)
+            return indexer
+        }
+        await second.test_drainWorker()
+        second.noteOffMainWindowDirty(7, sceneID: sceneID, fullSessionScan: true)
+        scheduler.advance(by: 0.25)
+        await second.test_drainWorker()
+        XCTAssertEqual(adapter.liveItems.count, 1)
+
+        let cleanup = await MainActor.run { second.stop() }
+        await cleanup.value
+        await MainActor.run { manager.setTerminatingForTesting(true) }
+    }
+
+    func testLiveSpotlightCaptureRunsWithBlockedMainActor() throws {
+        throw XCTSkip("Skipped until W4 switches session actors off @MainActor")
+    }
+}
