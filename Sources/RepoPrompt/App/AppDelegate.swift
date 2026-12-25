@@ -358,11 +358,10 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     /// Closing the last presenter is not Quit. A terminal run state does not acknowledge
     /// provider teardown, durable save, recovery, or release of the originating resources.
     static func hasUnsettledAgentExecution(store: AgentSessionRuntimeStore? = nil) -> Bool {
-        let store = store ?? .shared
-        if store.retainedDrains.contains(where: { $0.outcome != .released }) { return true }
-        return store.retainedExecutionHosts.contains { host in
-            host.scope.hasPendingHostEffects || host.scope.sessions.values.contains { !host.scope.settlement(for: $0).isSettled }
+        if let store {
+            return store.hasUnsettledAgentExecutionSnapshot
         }
+        return AgentSessionRuntimeStore.sharedHasUnsettledAgentExecutionSnapshot()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -393,10 +392,10 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         ProcessTermination.beginAppTerminationFastPath()
         MCPBackgroundModeCoordinator.shared.resetForTermination()
         operatorPresenceMenu.stop()
-        // Synchronous oversight freeze, before any async teardown can run: quitting closes every
-        // window, and an unfrozen bridge would treat that cascade as ordinary lifecycle and delete
-        // exactly the saved oversight the next launch is supposed to restore.
-        AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
+        // Synchronous lock-backed oversight freeze, before any async teardown can run: quitting
+        // closes every window, and an unfrozen bridge would treat that cascade as ordinary
+        // lifecycle and delete exactly the saved oversight the next launch is supposed to restore.
+        AgentSessionLinkRuntimeBridge.shared.freezeSendsForTermination()
         AppDeepLinkRouter.shared.cancelSpotlightNavigation()
         spotlightWindowIndexer?.freezeForTermination()
         agentsMapLiveStateObservations.removeAll()
@@ -447,7 +446,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         ProcessTermination.beginAppTerminationFastPath()
         // Idempotent and synchronous only. Correctness comes from the write-through store and the
         // bounded `.terminateLater` settlement above, never from work attempted here.
-        AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
+        AgentSessionLinkRuntimeBridge.shared.freezeSendsForTermination()
         AppDeepLinkRouter.shared.cancelSpotlightNavigation()
         spotlightWindowIndexer?.freezeForTermination()
         agentsMapLiveStateObservations.removeAll()

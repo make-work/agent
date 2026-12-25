@@ -124,7 +124,11 @@ final class AgentSessionHostWorkspaceActivation {
         }
         oversightClaims = metadata.agentIdentityClaims
         linkCensus?.acceptTabs(oversightClaims, revision: revision)
-        return (tabs, oldName != oversightWorkspaceName || oldRoot != oversightPrimaryRoot)
+        let locationInputsChanged = oldName != oversightWorkspaceName || oldRoot != oversightPrimaryRoot
+        if locationInputsChanged {
+            hostBinding?.scope?.noteBackgroundProjectHostChanged()
+        }
+        return (tabs, locationInputsChanged)
     }
 
     /// Synchronous half of the open-tab proof. A canonical read stands until a newer committed
@@ -296,6 +300,7 @@ final class AgentSessionHostWorkspaceActivation {
               host.routeID == authority.windowID, !host.route.isClosing
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         hostBinding = HostBinding(scope: host.scope, hostIdentity: ObjectIdentifier(host))
+        host.scope.noteBackgroundProjectHostChanged()
     }
 
     /// Assign local projection repair to the last qualified presenter. A passive mirror may
@@ -374,6 +379,7 @@ final class AgentSessionHostWorkspaceActivation {
         }
         _ = acceptOversightMetadata(current)
         workspaceLease = lease
+        hostBinding?.scope?.noteBackgroundProjectHostChanged()
         return lease
     }
 
@@ -702,6 +708,7 @@ final class AgentSessionHostWorkspaceActivation {
         guard !isReleased else { return }
         hostBinding?.scope?.executableHost?.route.runRouteBindings.withdrawStartupCatalog()
         isReleased = true
+        hostBinding?.scope?.noteBackgroundProjectHostChanged()
         let lease = workspaceLease
         let gitRetentions = advertisedGitRootRetentions
         workspaceLease = nil

@@ -12,7 +12,7 @@ import RepoPromptWorkspaceCore
 @MainActor
 enum AppSavedAgentSessionExecution {
     typealias Target = AgentSavedSessionTargetLoader.Target
-    typealias InstallRoute = (AgentSessionRuntimeHost) async throws -> Void
+    typealias InstallRoute = @MainActor (AgentSessionRuntimeHost) async throws -> Void
 
     struct ApprovedLinkOrigin {
         let observer: DomainAgentSessionLinkEndpointIdentity
@@ -142,7 +142,7 @@ enum AppSavedAgentSessionExecution {
             isAvailable: { !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID) },
             isCurrent: { _ in isStillAuthorized() }
         ).get()
-        let validate: (Target) async -> Bool = { candidate in
+        let validate: @MainActor (Target) async -> Bool = { candidate in
             let current: DomainWorkspaceSnapshot?
             if let catalogRevision {
                 // A temporary folder can return without a catalog revision change. Re-prove
@@ -232,7 +232,7 @@ enum AppSavedAgentSessionExecution {
         )
         guard let routeLease = owner.acquire(.execution) else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         let route = owner.route
-        let settings = providerEnvironment?.modelRouterSettings ?? GlobalSettingsStore.shared
+        let settings = await resolveModelRouterSettings(providerEnvironment)
         let diagnostics = AppAgentSessionLinkCatalogEventSink()
         let perf = AppAgentModePerfRecorder()
         let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
@@ -344,6 +344,12 @@ enum AppSavedAgentSessionExecution {
         return loaded
     }
 
+    @MainActor
+    private static func resolveModelRouterSettings(_ providerEnvironment: ProviderEnvironment?) async -> GlobalSettingsStore {
+        providerEnvironment?.modelRouterSettings ?? GlobalSettingsStore.shared
+    }
+
+    @MainActor
     private static func makeProviderSettings() async throws -> APISettingsViewModel {
         let keys = WindowStatesManager.shared.keyManager
         let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys)

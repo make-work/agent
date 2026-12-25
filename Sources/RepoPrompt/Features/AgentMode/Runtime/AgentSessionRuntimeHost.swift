@@ -9,6 +9,14 @@ import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import RepoPromptShared
 
+/// Any-thread Codex hook strict-mode reader backed by `GlobalSettingsStore.sharedSessionSettings()`.
+@MainActor
+private struct SharedSessionCodexHookApprovalSettings: CodexHookApprovalSettingsProviding {
+    func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
+        GlobalSettingsStore.sharedSessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
+    }
+}
+
 /// The executable composition owns the live scope and provider coordinators. Presentation
 /// consumes these same objects; it cannot create a second writer or provider lifecycle.
 @MainActor
@@ -19,8 +27,8 @@ final class AgentSessionRuntimeHost {
         case legacyWindow(runID: UUID)
     }
 
-    typealias RunRoutingCleaner = (_ cleanup: RunRoutingCleanup, _ routeID: Int, _ reason: String) async -> Void
-    typealias RunToolCanceller = (_ runID: UUID, _ reason: String?) -> Int
+    typealias RunRoutingCleaner = @MainActor (_ cleanup: RunRoutingCleanup, _ routeID: Int, _ reason: String) async -> Void
+    typealias RunToolCanceller = @MainActor (_ runID: UUID, _ reason: String?) -> Int
     typealias CodexAgentRunWaitDrain = @MainActor (
         _ runID: UUID, _ runAttemptID: UUID?, _ source: String, _ steeringMessage: String?
     ) async -> Bool
@@ -48,7 +56,14 @@ final class AgentSessionRuntimeHost {
     )
     private(set) var workspaceActivation: AgentSessionHostWorkspaceActivation?
     /// When a window last stopped presenting this host. Orders background projects; never saved.
-    var lastPresentedAt: Date?
+    var lastPresentedAt: Date? {
+        didSet {
+            if lastPresentedAt != oldValue {
+                scope.noteBackgroundProjectHostChanged()
+            }
+        }
+    }
+
     private(set) var retainedControlRegistration: AgentRunSessionStore.Registration?
 
     func retainControlRegistration(
@@ -166,15 +181,16 @@ final class AgentSessionRuntimeHost {
             await route.close()
             await workspaceActivation?.release()
         }
+        scope.noteBackgroundProjectHostChanged()
     }
 
     /// The legacy launch projection is shared by the app composition root and injected fixtures.
     /// Canonical request-local launch inputs replace its fallback at executable-host activation.
     static func makeSessionWorkspaceProviders(
-        fallbackWorkspacePath: @escaping () -> String?
+        fallbackWorkspacePath: @escaping @MainActor () -> String?
     ) -> (
-        sessionWorkspacePath: (AgentTabSession) throws -> String?,
-        codexRuntimeWorkspacePaths: (AgentTabSession) throws -> CodexRuntimeWorkspacePaths
+        sessionWorkspacePath: @MainActor (AgentTabSession) throws -> String?,
+        codexRuntimeWorkspacePaths: @MainActor (AgentTabSession) throws -> CodexRuntimeWorkspacePaths
     ) {
         (
             sessionWorkspacePath: { session in
@@ -208,8 +224,8 @@ final class AgentSessionRuntimeHost {
     init(
         route: MCPHostRouteResources,
         executionRouteLease: MCPHostRouteResources.LeaseOwner.Lease? = nil,
-        workspacePath: @escaping (AgentTabSession) throws -> String?,
-        runtimeWorkspacePaths: @escaping (AgentTabSession) throws -> CodexRuntimeWorkspacePaths,
+        workspacePath: @escaping @MainActor (AgentTabSession) throws -> String?,
+        runtimeWorkspacePaths: @escaping @MainActor (AgentTabSession) throws -> CodexRuntimeWorkspacePaths,
         connectionPolicyInstaller: @escaping AgentRunExecutionContracts.ConnectionPolicyInstaller,
         modelRouterSettingsStore: GlobalSettingsStore,
         catalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink,
@@ -236,17 +252,18 @@ final class AgentSessionRuntimeHost {
             runtimeWorkspacePathsProvider: runtimeWorkspacePaths,
             codexControllerFactory: { runID, tabID, routeID, workspacePaths, permissionProfile, _, computerUseEnabled, capabilities, contextWindowSelection in
                 let client = CodexAppServerClient(provisionsRepoPromptMCPOnStart: false)
+                let sessionSettings = GlobalSettingsStore.sharedSessionSettings()
                 let options = CodexNativeSessionController.Options.agentModeDefault(
                     approvalPolicyProvider: { permissionProfile.codexApprovalPolicy },
                     sandboxModeProvider: { permissionProfile.codexSandboxMode },
                     approvalReviewerProvider: { permissionProfile.codexApprovalReviewer },
                     shellToolEnabled: permissionProfile == .mcpSafeDefaults ? true : nil,
                     suppressThirdPartyMCPServers: permissionProfile.codexSuppressesThirdPartyMCPServers,
-                    capabilitiesProvider: { capabilities },
-                    goalSupportEnabledProvider: { CodexGoalSupport.isEnabled },
-                    reasoningSummariesEnabledProvider: { CodexReasoningSummaries.isEnabled },
-                    memoriesEnabledProvider: { CodexMemories.isEnabled },
-                    computerUseEnabledProvider: { computerUseEnabled },
+                    capabilities: capabilities,
+                    goalSupportEnabled: CodexGoalSupport.isEnabled(persistedValue: sessionSettings.codexGoalSupportEnabledStored),
+                    reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled(persistedValue: sessionSettings.codexReasoningSummariesEnabledStored),
+                    memoriesEnabled: CodexMemories.isEnabled(persistedValue: sessionSettings.codexMemoriesEnabledStored),
+                    computerUseEnabled: computerUseEnabled,
                     contextWindowSelection: contextWindowSelection,
                     readsUserConfiguredRequestPermissions: permissionProfile == .userConfigured
                 )
@@ -267,7 +284,7 @@ final class AgentSessionRuntimeHost {
             codexCapabilitiesForLaunch: { isMCPRelated in
                 providerBindingService.codexCapabilitiesForLaunch(isMCPRelated: isMCPRelated)
             },
-            codexHookApprovalSettings: GlobalSettingsStore.shared,
+            codexHookApprovalSettings: SharedSessionCodexHookApprovalSettings(),
             activeToolQuery: { runID in tools.hasActiveToolExecutions(runID: runID) },
             activeAgentRunWaitQuery: { runID in tools.hasActiveChildAgentRunWaits(runID: runID) },
             stallWatchdogProbeThreshold: 90,
@@ -617,21 +634,12 @@ extension AgentSessionRuntimeHost {
         // can race controller retirement, even when the last presenter has detached.
         computerUseObservation = NotificationCenter.default.publisher(for: .codexComputerUseDidChange)
             .sink { [weak self] _ in
-                guard let self, !CodexComputerUseWorkflow.isEnabled else { return }
-                for session in scope.sessions.values where session.isCodexComputerUseArmed || session.codexComputerUseArmingRequestID != nil
-                    || session.codexControllerFeatureState?.computerUseEnabled == true
-                {
-                    session.codexController?.revokeComputerUseAutoApproval()
-                    session.codexComputerUseArmingRequestID = nil
-                    let releaseAdmission = session.holdCodexComputerUseAdmission()
-                    scope.retainMessageEffect(for: session) { [self] in
-                        defer {
-                            releaseAdmission()
-                            scope.presentation.requestUIRefresh(for: session, urgent: true)
-                        }
-                        await codexCoordinator.revokeCodexComputerUse(session: session, reason: "setting-off")
-                    }
-                }
+                guard let self,
+                      !CodexComputerUseWorkflow.isEnabled(
+                          persistedValue: GlobalSettingsStore.sharedSessionSettings().codexComputerUseEnabledStored
+                      )
+                else { return }
+                handleCodexComputerUseDisabled()
             }
         guard let secureStore = providerBindingService.preferences.securePermissions else { return }
         providerPermissionObservation = NotificationCenter.default
@@ -645,12 +653,27 @@ extension AgentSessionRuntimeHost {
                 }
             }
             .sink { @Sendable [weak self] providerID in
-                if Thread.isMainThread {
-                    MainActor.assumeIsolated { self?.handleSecureProviderPermissionChange(providerID) }
-                } else {
-                    Task { @MainActor [weak self] in self?.handleSecureProviderPermissionChange(providerID) }
+                Task { [weak self] in
+                    await self?.handleSecureProviderPermissionChange(providerID)
                 }
             }
+    }
+
+    private func handleCodexComputerUseDisabled() {
+        for session in scope.sessions.values where session.isCodexComputerUseArmed || session.codexComputerUseArmingRequestID != nil
+            || session.codexControllerFeatureState?.computerUseEnabled == true
+        {
+            session.codexController?.revokeComputerUseAutoApproval()
+            session.codexComputerUseArmingRequestID = nil
+            let releaseAdmission = session.holdCodexComputerUseAdmission()
+            scope.retainMessageEffect(for: session) { [self] in
+                defer {
+                    releaseAdmission()
+                    scope.presentation.requestUIRefresh(for: session, urgent: true)
+                }
+                await codexCoordinator.revokeCodexComputerUse(session: session, reason: "setting-off")
+            }
+        }
     }
 
     private func handleSecureProviderPermissionChange(_ providerID: AgentProviderBindingID) {

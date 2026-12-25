@@ -9,14 +9,14 @@ import RepoPromptAIContracts
 final class AgentRunResourcePreparation<Resource> {
     private enum State { case pending, constructing, refused, finished }
     private var state = State.pending
-    private let isCurrent: () -> Bool
-    private let refused: () async -> Void
-    private let receive: (Resource) async -> AgentRunResourceRequest?
+    private let isCurrent: @MainActor () -> Bool
+    private let refused: @MainActor () async -> Void
+    private let receive: @MainActor (Resource) async -> AgentRunResourceRequest?
 
     init(
-        isCurrent: @escaping () -> Bool,
-        refused: @escaping () async -> Void,
-        receive: @escaping (Resource) async -> AgentRunResourceRequest?
+        isCurrent: @escaping @MainActor () -> Bool,
+        refused: @escaping @MainActor () async -> Void,
+        receive: @escaping @MainActor (Resource) async -> AgentRunResourceRequest?
     ) {
         self.isCurrent = isCurrent
         self.refused = refused

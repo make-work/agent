@@ -108,7 +108,7 @@ final class AgentModeWorkspaceSwitchCleanupProvider {
         // does not depend on `self` surviving past the initial suspension.
         let codexCoordinator = codexCoordinator
         let claudeCoordinator = claudeCoordinator
-        let task = Task { @MainActor [weak self] in
+        let task = Task { [weak self] in
             defer {
                 self?.backgroundCleanupTasks.removeValue(forKey: cleanupID)
             }

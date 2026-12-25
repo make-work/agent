@@ -33,12 +33,12 @@ package final class AgentSessionRunContinuationRuntime {
         self.scope = scope
     }
 
-    package func makeRunHooks(prepareLaunch: @escaping () -> Launch?) -> AgentRunContinuationHooks {
+    package func makeRunHooks(prepareLaunch: @escaping @MainActor () -> Launch?) -> AgentRunContinuationHooks {
         makeRunHooks(prepareSessionLaunch: { _ in prepareLaunch() })
     }
 
     /// Capture the originating command before enqueueing a producer, not after its suspension.
-    package func makeRunHooks(prepareSessionLaunch: @escaping (AgentTabSession) -> Launch?) -> AgentRunContinuationHooks {
+    package func makeRunHooks(prepareSessionLaunch: @escaping @MainActor (AgentTabSession) -> Launch?) -> AgentRunContinuationHooks {
         .init(
             startFollowUpRun: { [self] session, instruction in
                 if instruction.queuedTurn == nil, session.selectedAgent.acpProviderID != nil {
@@ -82,7 +82,7 @@ package final class AgentSessionRunContinuationRuntime {
     @discardableResult
     private func enqueue(
         owner: AgentSessionRuntimeStore.Scope, session: AgentTabSession,
-        queued: AgentRunPendingInstruction? = nil, operation: @escaping () async -> Void
+        queued: AgentRunPendingInstruction? = nil, operation: @escaping @MainActor () async -> Void
     ) -> Task<Void, Never> {
         if let queued { session.composerState.dispatching.append(queued) }
         let identity = ObjectIdentifier(session)
@@ -92,12 +92,14 @@ package final class AgentSessionRunContinuationRuntime {
                 if let turn = queued?.queuedTurn { session.composerState.endDispatch(turn.id) }
                 pendingStarts[identity]?.removeValue(forKey: id)
                 if pendingStarts[identity]?.isEmpty == true { pendingStarts.removeValue(forKey: identity) }
+                owner.store.refreshUnsettledExecutionSnapshot()
                 owner.noteSettlementChanged()
                 withExtendedLifetime(owner) {}
             }
             await operation()
         }
         pendingStarts[identity, default: [:]][id] = task
+        owner.store.refreshUnsettledExecutionSnapshot()
         return task
     }
 
@@ -142,8 +144,8 @@ package final class AgentSessionRunContinuationRuntime {
                 retireDisownedSchedule(session)
                 return
             }
-            var postStartInputChecks: [() -> Bool] = []
-            let postStartIsCurrent: () -> Bool = {
+            var postStartInputChecks: [@MainActor () -> Bool] = []
+            let postStartIsCurrent: @MainActor () -> Bool = {
                 !owner.isRetiring && !owner.hasReleasedWriterClaims
                     && membership != nil && owner.membership(of: session)?.identity == membership
                     && stopFence.permitsStart(of: session)
@@ -508,7 +510,7 @@ package final class AgentSessionRunContinuationRuntime {
         let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
         session.appendItem(row)
         let candidate = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
-        let postStartIsCurrent: () -> Bool = {
+        let postStartIsCurrent: @MainActor () -> Bool = {
             !owner.isRetiring && isCurrent() && fence.permitsStart(of: session)
         }
         let outcome = AgentRunStartOutcomeRecorder(

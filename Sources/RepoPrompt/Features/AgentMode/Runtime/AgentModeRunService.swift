@@ -162,7 +162,7 @@ final class AgentModeRunService {
             protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: first.id)
             // An MCP dispatch in progress starts the flush for its own instruction.
             guard !session.isMCPInstructionDispatchInProgress else { return }
-            Task { @MainActor [weak self, weak session] in
+            Task { [weak self, weak session] in
                 guard let self, let session else { return }
                 guard await !submitQueuedClaudeSteeringIfSupported(session: session) else { return }
                 // The turn ended meanwhile, so nothing else returns what was queued behind it.
@@ -176,7 +176,7 @@ final class AgentModeRunService {
                   !session.pendingACPSteeringInstructions.isEmpty,
                   session.acpSteeringFlushTask == nil
             else { return }
-            Task { @MainActor [weak self, weak session] in
+            Task { [weak self, weak session] in
                 guard let self, let session else { return }
                 _ = await submitQueuedACPSteeringIfSupported(session: session)
             }
@@ -435,7 +435,7 @@ final class AgentModeRunService {
         let acpProcess = session.acpController
         let routingOwner = dependencies.routingOwner
         let originatingContextSource = dependencies.originatingContextSource?()
-        let makeLease: (_ runID: UUID) -> MCPBootstrapLease = { runID in
+        let makeLease: @MainActor (_ runID: UUID) -> MCPBootstrapLease = { runID in
             self.dependencies.bindPendingOracleReviewContext(tabID, runID)
             let leaseSpec = MCPBootstrapLeaseSpec.agentMode(
                 tabID: tabID,
