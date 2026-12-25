@@ -120,10 +120,10 @@ package extension AgentTabSession {
         let candidateItems = preservesQuietCertificates ? newItems : reconcilingQuietCertificates(in: newItems, previousItems: items)
         let repair = repairedSourceItems(candidateItems, diagnosticContext: diagnosticContext)
         let repairedItems = repair.items
-        let previousItemsByID: [UUID: AgentChatItem]? = if case .preserveUnchangedRows = payloadUpdate {
-            Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        } else {
+        let previousItemsByID: [UUID: AgentChatItem]? = if case .rebuildFromSource = payloadUpdate {
             nil
+        } else {
+            Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         }
         switch localInputIdentity {
         case .invalidate:
@@ -154,7 +154,8 @@ package extension AgentTabSession {
             // Unchanged summary rows cannot reconstruct their retained raw result. Re-inspect
             // only changed/new rows, after ID repair and live-ID pruning, before notifying.
             for item in items where previousItemsByID[item.id] != item {
-                refreshEphemeralPayload(for: item)
+                commandFactsByItemID.removeValue(forKey: item.id)
+                if payloadUpdate == .preserveUnchangedRows { refreshEphemeralPayload(for: item) }
             }
         }
         sourceItemsRevision &+= 1
@@ -314,11 +315,13 @@ package extension AgentTabSession {
         case .preserveSurvivingPayloads, .preserveUnchangedRows:
             replaceEphemeralToolResultPayloadMap(ephemeralToolResultPayloadByItemID, liveItemIDs: liveItemIDs)
         }
-        rebuildToolCorrelationIndexes()
+        // For the other updates, `commitSourceItems` drops the facts of only the rows that changed.
+        rebuildToolCorrelationIndexes(keepsCommandFacts: payloadUpdate != .rebuildFromSource)
         assertSourceItemDerivedStateIsConsistent()
     }
 
-    private func rebuildToolCorrelationIndexes() {
+    private func rebuildToolCorrelationIndexes(keepsCommandFacts: Bool = false) {
+        if !keepsCommandFacts { commandFactsByItemID.removeAll() }
         toolCorrelationIndexes.rebuild(for: items, isRunActive: runState.isActive)
     }
 
@@ -327,6 +330,8 @@ package extension AgentTabSession {
         updatedItem: AgentChatItem,
         at index: Int
     ) {
+        commandFactsByItemID.removeValue(forKey: previousItem.id)
+        commandFactsByItemID.removeValue(forKey: updatedItem.id)
         toolCorrelationIndexes.update(
             previousItem: previousItem,
             updatedItem: updatedItem,
@@ -337,6 +342,7 @@ package extension AgentTabSession {
     }
 
     private func appendToolCorrelationIndexes(for item: AgentChatItem, at index: Int) {
+        commandFactsByItemID.removeValue(forKey: item.id)
         toolCorrelationIndexes.append(item, at: index, isRunActive: runState.isActive)
     }
 

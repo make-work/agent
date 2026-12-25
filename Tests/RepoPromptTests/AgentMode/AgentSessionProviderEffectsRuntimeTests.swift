@@ -2758,6 +2758,60 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(added, 10, "Each update's own text is new")
             XCTAssertLessThanOrEqual(added, 30, "An update must parse its own text, not the 50 finished commands")
         }
+
+        func testLiveCommandUpdatesReadAnEarlierCommandAgainOnlyAfterItChanges() throws {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let coordinator = makeCoordinator(scope: scope)
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .codexExec
+            func finished(_ processID: String) -> String {
+                BashToolResultParser.resultJSON(
+                    statusWord: "completed", command: "run", processID: processID, output: "done", exitCode: 0
+                )
+            }
+            session.setItemsSilently((0 ..< 50).map { index in
+                .toolResult(name: "bash", invocationID: UUID(), resultJSON: finished("finished-\(index)"), sequenceIndex: index)
+            }, reason: .testOverride)
+            func update(_ output: String) {
+                coordinator.reconcileCodexCommandExecutionRunningUpdate(
+                    toolName: "bash", argsJSON: nil, resultJSON: BashToolResultParser.resultJSON(
+                        statusWord: "running", command: "run", processID: "live", output: output, exitCode: nil
+                    ), isError: false, session: session
+                )
+            }
+            func finds(_ processID: String) -> Bool {
+                coordinator.shouldApplyCommandExecutionRunningUpdateToInactiveSession(
+                    .init(invocationID: nil, processID: processID, appendedOutput: nil), session: session
+                )
+            }
+
+            update("started")
+            XCTAssertGreaterThanOrEqual(session.test_commandFactsReadCount, 50, "The first search reads every command")
+            let reads = session.test_commandFactsReadCount
+            for index in 0 ..< 10 {
+                session.appendItem(.assistant("message \(index)", isStreaming: true))
+                session.finishStreamingItems()
+                update("line \(index)")
+                XCTAssertFalse(finds("unknown"), "Only a search without a match passes every command")
+            }
+            XCTAssertLessThanOrEqual(
+                session.test_commandFactsReadCount - reads, 40, "An update must not read the 50 finished commands again"
+            )
+
+            var first = try XCTUnwrap(session.items.first)
+            first.toolResultJSON = finished("replaced")
+            session.replaceItem(at: 0, with: first)
+            session.mutateItemsBatch { $0[1].toolResultJSON = finished("batch") }
+            var trimmed = session.items
+            trimmed[2].toolResultJSON = finished("trimmed")
+            session.setItemsSilentlyForRetentionCompaction(trimmed)
+            for processID in ["replaced", "batch", "trimmed", "finished-3"] {
+                XCTAssertTrue(finds(processID), processID)
+            }
+            for processID in ["finished-0", "finished-1", "finished-2"] {
+                XCTAssertFalse(finds(processID), processID)
+            }
+        }
     #endif
 
     func testNativeUsageAndActivityContinueWithoutViewModelOrPresentation() async throws {

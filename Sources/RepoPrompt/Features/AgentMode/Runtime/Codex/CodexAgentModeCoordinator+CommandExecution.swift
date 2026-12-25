@@ -195,6 +195,21 @@ extension CodexAgentModeCoordinator {
         return nil
     }
 
+    /// Nil when the item isn't a command. Every live update searches the chat, so the session keeps
+    /// the answer until the item changes instead of having each update read all earlier output again.
+    private static func commandFacts(of item: AgentChatItem, in session: AgentTabSession) -> AgentCommandItemFacts? {
+        if let known = session.commandFactsByItemID[item.id] { return known }
+        #if DEBUG
+            session.test_commandFactsReadCount += 1
+        #endif
+        let facts: AgentCommandItemFacts? = normalizedExternalToolName(item.toolName) == "bash" ? AgentCommandItemFacts(
+            processID: BashToolResultParser.parseMetadata(raw: item.toolResultJSON).processID,
+            signatureHash: canonicalNativeToolFallbackSignature(toolName: "bash", argsJSON: item.toolArgsJSON).hashValue
+        ) : nil
+        session.commandFactsByItemID.updateValue(facts, forKey: item.id)
+        return facts
+    }
+
     private func bashTranscriptItemIndex(
         toolName: String,
         invocationID: UUID?,
@@ -211,19 +226,16 @@ extension CodexAgentModeCoordinator {
         }
         let normalizedProcessID = processID?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let normalizedProcessID, !normalizedProcessID.isEmpty {
-            return session.items.lastIndex(where: { item in
-                guard Self.normalizedExternalToolName(item.toolName) == "bash" else { return false }
-                return Self.processIDsMatch(BashToolResultParser.parseMetadata(raw: item.toolResultJSON).processID, normalizedProcessID)
+            return session.items.lastIndex(where: {
+                Self.processIDsMatch(Self.commandFacts(of: $0, in: session)?.processID, normalizedProcessID)
             })
         }
         let fallbackSignature = Self.canonicalNativeToolFallbackSignature(toolName: toolName, argsJSON: argsJSON)
-        if let argsMatchedIndex = session.items.lastIndex(where: { item in
-            guard Self.normalizedExternalToolName(item.toolName) == "bash" else { return false }
-            return Self.canonicalNativeToolFallbackSignature(toolName: item.toolName ?? toolName, argsJSON: item.toolArgsJSON) == fallbackSignature
-        }) {
-            return argsMatchedIndex
-        }
-        return nil
+        let signatureHash = fallbackSignature.hashValue
+        return session.items.lastIndex(where: {
+            Self.commandFacts(of: $0, in: session)?.signatureHash == signatureHash
+                && Self.canonicalNativeToolFallbackSignature(toolName: "bash", argsJSON: $0.toolArgsJSON) == fallbackSignature
+        })
     }
 
     func shouldApplyCommandExecutionRunningUpdateToInactiveSession(
@@ -560,9 +572,8 @@ extension CodexAgentModeCoordinator {
         if existingLookup == nil,
            let processID = runningUpdate.processID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !processID.isEmpty,
-           let transcriptItem = session.items.last(where: { item in
-               guard Self.normalizedExternalToolName(item.toolName) == "bash" else { return false }
-               return Self.processIDsMatch(BashToolResultParser.parseMetadata(raw: item.toolResultJSON).processID, processID)
+           let transcriptItem = session.items.last(where: {
+               Self.processIDsMatch(Self.commandFacts(of: $0, in: session)?.processID, processID)
            })
         {
             let parsed = BashToolResultParser.parseMetadata(raw: transcriptItem.toolResultJSON)

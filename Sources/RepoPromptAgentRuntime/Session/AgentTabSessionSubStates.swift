@@ -239,6 +239,16 @@ package struct AgentACPSteeringManagedContext {
     }
 }
 
+package struct AgentCommandItemFacts {
+    package let processID: String?
+    package let signatureHash: Int
+
+    package init(processID: String?, signatureHash: Int) {
+        self.processID = processID
+        self.signatureHash = signatureHash
+    }
+}
+
 package enum AgentSourceItemPayloadUpdate {
     case rebuildFromSource
     case preserveSurvivingPayloads
