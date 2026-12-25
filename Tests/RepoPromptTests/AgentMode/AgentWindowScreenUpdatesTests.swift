@@ -120,6 +120,27 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         }
     }
 
+    func testChatOfAClosedWindowStillRebuildsInTheBackground() async {
+        weak var closed: AgentModeViewModel?
+        let (host, session) = { () -> (AgentSessionRuntimeHost, AgentTabSession) in
+            let viewModel = AgentModeViewModel(
+                testWindowID: 84,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                }
+            )
+            closed = viewModel
+            return (viewModel.runtimeHost, viewModel.session(for: UUID()))
+        }()
+        defer { withExtendedLifetime(host) {} }
+        XCTAssertNil(closed, "precondition: only the host keeps the chat")
+
+        session.appendItem(.user("Question"))
+        XCTAssertNotNil(session.derivedTranscriptRefreshTask, "The rebuild is scheduled, not done on the main thread")
+        XCTAssertTrue(session.transcript.turns.isEmpty)
+        session.derivedTranscriptRefreshTask?.cancel()
+    }
+
     func testManyChangesInOneDisplayRefreshRedrawEachStoreOnce() throws {
         let fixture = try makeFixture()
         let updates = fixture.ui.screenUpdates
