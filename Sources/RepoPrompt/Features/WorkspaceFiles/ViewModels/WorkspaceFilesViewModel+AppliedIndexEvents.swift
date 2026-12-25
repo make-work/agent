@@ -53,7 +53,7 @@ extension WorkspaceFilesViewModel {
         #endif
 
         guard !Task.isCancelled else { return }
-        _ = await handleHiddenSessionRootAppliedIndexEvent(event)
+        await recordHiddenSessionRootAppliedIndexEvent(event)
         guard let (rootKey, targetRootVM) = currentWorkspaceAppliedIndexRoot(for: event) else { return }
         let handledGeneration = appliedIndexProjectionHandledGenerationByRootID[event.rootID] ?? 0
         guard event.generation > handledGeneration else { return }
@@ -112,405 +112,65 @@ extension WorkspaceFilesViewModel {
     }
 
     @MainActor
-    private func handleHiddenSessionRootAppliedIndexEvent(
+    private func recordHiddenSessionRootAppliedIndexEvent(
         _ event: WorkspaceAppliedIndexBatchEvent
-    ) async -> Bool {
-        guard let rootLifetimeID = event.rootLifetimeID else { return false }
+    ) async {
+        guard let rootLifetimeID = event.rootLifetimeID else { return }
         let lifetimeKey = HiddenSessionRootLifetimeKey(
             rootID: event.rootID,
             rootLifetimeID: rootLifetimeID
         )
         if event.isRootUnload {
-            cancelHiddenSessionSliceRebases(for: lifetimeKey)
             hiddenSessionHandledGenerationByRootLifetime.removeValue(forKey: lifetimeKey)
-            return true
+            return
         }
-        guard let root = await workspaceFileContextStore.roots().first(where: { $0.id == event.rootID }),
-              root.kind == .sessionWorktree,
-              root.standardizedFullPath == StandardizedPath.absolute(event.rootPath)
-        else { return false }
-
         let handled = hiddenSessionHandledGenerationByRootLifetime[lifetimeKey] ?? 0
-        guard event.generation > handled else { return true }
-        guard let records = await workspaceFileContextStore.appliedIndexRecordLookup(
+        guard event.generation > handled else { return }
+        _ = await workspaceFileContextStore.waitForSliceRebaseWorker(
             rootID: event.rootID,
-            fileIDs: event.modifiedFileIDs,
-            folderIDs: []
-        ) else { return false }
-        let expected = handled &+ 1
-        guard event.generation == expected, !event.requiresFullResync else {
-            cancelHiddenSessionSliceRebases(for: lifetimeKey)
-            hiddenSessionHandledGenerationByRootLifetime[lifetimeKey] = event.generation
-            return true
-        }
-
-        let modifiedFilesByID = records.filesByID
-        let targetsByFileID = await hiddenSessionSliceRebaseTargets(
-            physicalRootPath: root.standardizedFullPath,
-            modifiedFilesByID: modifiedFilesByID
-        ) ?? [:]
-
-        for fileID in event.modifiedFileIDs {
-            guard let file = modifiedFilesByID[fileID],
-                  let targets = targetsByFileID[fileID],
-                  !targets.isEmpty
-            else { continue }
-            let eventSource = event.modifiedFileSourceSnapshotsByID[fileID]
-            let sourceSnapshot: SliceRebaseSourceSnapshot? = eventSource.flatMap { source in
-                guard source.rootID == event.rootID,
-                      source.rootLifetimeID == rootLifetimeID,
-                      source.fileID == fileID,
-                      source.relativePath == file.standardizedRelativePath,
-                      source.fullPath == file.standardizedFullPath
-                else { return nil }
-                return SliceRebaseSourceSnapshot(
-                    text: source.text,
-                    modificationTime: source.modificationTime
-                )
-            }
-            scheduleHiddenSessionSliceRebase(HiddenSessionSliceRebaseRequest(
-                rootID: event.rootID,
-                rootLifetimeID: rootLifetimeID,
-                fileID: fileID,
-                physicalRootPath: root.standardizedFullPath,
-                physicalFullPath: file.standardizedFullPath,
-                relativePath: file.standardizedRelativePath,
-                sourceSnapshot: sourceSnapshot,
-                targets: targets
-            ))
-        }
-        hiddenSessionHandledGenerationByRootLifetime[lifetimeKey] = event.generation
-        return true
+            rootLifetimeID: rootLifetimeID,
+            throughGeneration: event.generation
+        )
+        hiddenSessionHandledGenerationByRootLifetime[lifetimeKey] = max(
+            hiddenSessionHandledGenerationByRootLifetime[lifetimeKey] ?? 0,
+            event.generation
+        )
     }
 
     @MainActor
-    private func hiddenSessionSliceRebaseTargets(
-        physicalRootPath: String,
-        modifiedFilesByID: [UUID: WorkspaceFileRecord]
-    ) async -> [UUID: [HiddenSessionSliceRebaseTarget]]? {
-        guard let provider = sessionWorktreeBindingStatesProvider,
-              let workspace = workspaceManager?.activeWorkspace,
-              !modifiedFilesByID.isEmpty
-        else { return nil }
-
-        // Slice presence and relative-path eligibility are independent of binding
-        // authority. Apply them first so the expensive global binding snapshot is
-        // requested only for tabs that can target at least one modified file.
-        let pathIndex = HiddenSessionSlicePathIndex(
-            relativePathsByFileID: modifiedFilesByID.mapValues { $0.standardizedRelativePath }
+    private func applyWorkerSliceRebasesToOpenTabsIfNeeded(
+        for event: WorkspaceAppliedIndexBatchEvent,
+        fallbackSourceSnapshotsByFileID: [UUID: WorkspaceSliceRebaseSourceSnapshotPayload]
+    ) async {
+        guard let workspaceManager else { return }
+        let summary = await workspaceFileContextStore.waitForSliceRebaseWorker(
+            rootID: event.rootID,
+            rootLifetimeID: event.rootLifetimeID,
+            throughGeneration: event.generation
         )
-        let candidateTabs = workspace.composeTabs.compactMap { tab -> (
-            tab: ComposeTabState,
-            sessionID: UUID,
-            slices: [String: [LineRange]],
-            candidateFileIDs: Set<UUID>
-        )? in
-            guard let sessionID = tab.activeAgentSessionID else { return nil }
-            let slices = StoredSelectionPathNormalization.standardizedSlices(tab.selection.slices)
-            guard !slices.isEmpty else { return nil }
-            let candidateFileIDs = pathIndex.matchingFileIDs(for: Array(slices.keys))
-            guard !candidateFileIDs.isEmpty else { return nil }
-            return (tab, sessionID, slices, candidateFileIDs)
-        }
-        guard !candidateTabs.isEmpty else { return [:] }
-
-        let bindingStates = provider(Set(candidateTabs.map(\.sessionID)))
-        var targetsByFileID: [UUID: [HiddenSessionSliceRebaseTarget]] = [:]
-        for candidate in candidateTabs {
-            guard case let .hydrated(bindings) = bindingStates[candidate.sessionID] else { continue }
-            let matchingBindings = bindings.filter {
-                StandardizedPath.absolute(($0.worktreeRootPath as NSString).expandingTildeInPath) == physicalRootPath
-            }
-            guard matchingBindings.count == 1, let binding = matchingBindings.first else { continue }
-            let physicalRootPaths = Set(bindings.map {
-                StandardizedPath.absolute(($0.worktreeRootPath as NSString).expandingTildeInPath)
-            })
-            let fingerprint = AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(bindings)
-            guard await workspaceFileContextStore.sessionWorktreeOwnershipCovers(
-                ownerID: candidate.sessionID,
-                bindingFingerprint: fingerprint,
-                physicalRootPaths: physicalRootPaths
-            ) else { continue }
-
-            for fileID in candidate.candidateFileIDs {
-                guard let file = modifiedFilesByID[fileID],
-                      let logicalFullPath = WorkspaceRootBindingProjection.logicalAbsolutePath(
-                          forPhysicalPath: file.standardizedFullPath,
-                          binding: binding
-                      ),
-                      candidate.slices[logicalFullPath]?.isEmpty == false
-                else { continue }
-                targetsByFileID[fileID, default: []].append(HiddenSessionSliceRebaseTarget(
-                    identity: WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: candidate.tab.id),
-                    logicalFullPath: logicalFullPath,
-                    agentSessionID: candidate.sessionID,
-                    bindingFingerprint: fingerprint,
-                    physicalRootPaths: physicalRootPaths
-                ))
-            }
-        }
-        return targetsByFileID
-    }
-
-    @MainActor
-    private func scheduleHiddenSessionSliceRebase(_ request: HiddenSessionSliceRebaseRequest) {
-        let fullPath = request.physicalFullPath
-        if sliceRebaseSourceSnapshotByFullPath[fullPath] == nil, let sourceSnapshot = request.sourceSnapshot {
-            sliceRebaseSourceSnapshotByFullPath[fullPath] = sourceSnapshot
-        }
-        guard sliceRebaseSourceSnapshotByFullPath[fullPath] != nil else { return }
-        let lifetimeKey = HiddenSessionRootLifetimeKey(
-            rootID: request.rootID,
-            rootLifetimeID: request.rootLifetimeID
-        )
-        hiddenSessionRootLifetimeByPhysicalPath[fullPath] = lifetimeKey
-        registerSliceRebaseTask(fullPath: fullPath) { [weak self] taskID in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard let self, !Task.isCancelled else { return }
-            if let commitTask = sliceRebaseCommitTasksByFullPath[fullPath] {
-                await commitTask.value
-            }
-            let registrationGeneration = sliceRebaseRegistrationGenerationByFullPath[fullPath, default: 0]
-            guard await isHiddenSessionSliceRebaseCurrent(
-                request,
-                taskID: taskID,
-                registrationGeneration: registrationGeneration
-            ), let sourceSnapshot = sliceRebaseSourceSnapshotByFullPath[fullPath],
-            let loadedSnapshot = await stableSliceRebaseSnapshot(
-                rootID: request.rootID,
-                relativePath: request.relativePath
-            ), await isHiddenSessionSliceRebaseCurrent(
-                request,
-                taskID: taskID,
-                registrationGeneration: registrationGeneration
+        guard let worker = await workspaceFileContextStore.sliceRebaseWorkerIfStarted(),
+              let summary,
+              !summary.rebasedFiles.isEmpty
+        else { return }
+        for fileChange in summary.rebasedFiles {
+            let source = fileChange.sourceSnapshot ?? fallbackSourceSnapshotsByFileID[fileChange.fileID]
+            let oldText = source?.text ?? fileChange.loadedSnapshot.text
+            let newText = fileChange.loadedSnapshot.text
+            await workspaceManager.rebaseSlicesForFileAcrossTabs(
+                fullPath: fileChange.fullPath,
+                change: .init(
+                    filePath: fileChange.fullPath,
+                    source: source?.modificationTime ?? fileChange.loadedSnapshot.modificationTime,
+                    loaded: fileChange.loadedSnapshot.modificationTime
+                ),
+                asyncTransform: { _, currentRanges in
+                    await worker.rebaseRangesOffMain(
+                        oldText: oldText,
+                        newText: newText,
+                        oldRanges: currentRanges
+                    )
+                }
             )
-            else { return }
-
-            var currentTargets: [HiddenSessionSliceRebaseTarget] = []
-            for target in request.targets where await isHiddenSessionSliceRebaseTargetCurrent(target) {
-                currentTargets.append(target)
-            }
-            guard !currentTargets.isEmpty else { return }
-
-            var partitionCommits: [SlicePartitionRebaseCommit] = []
-            for target in currentTargets {
-                guard let expectedLogicalRanges = await hiddenSessionSliceRangesIfTargetCurrent(target) else {
-                    continue
-                }
-                let scope = PartitionScope(
-                    workspaceID: target.identity.workspaceID,
-                    tabID: target.identity.tabID
-                )
-                let data = await selectionSliceCoordinator.loadSlices(
-                    forRootPath: request.physicalRootPath,
-                    scope: scope
-                )
-                guard let stored = data[request.relativePath], !stored.ranges.isEmpty else { continue }
-                let oldText = sliceRebaseSourceText(
-                    sourceSnapshot: sourceSnapshot,
-                    stored: stored,
-                    currentText: loadedSnapshot.text
-                )
-                guard oldText != loadedSnapshot.text else { continue }
-                let computed = await Self.computeSliceRebaseConsumer(
-                    oldText: oldText,
-                    newText: loadedSnapshot.text,
-                    stored: stored,
-                    fullPath: fullPath,
-                    scope: "hidden-partition"
-                )
-                guard !computed.isStale else { continue }
-                partitionCommits.append(SlicePartitionRebaseCommit(
-                    scope: scope,
-                    ranges: computed.ranges,
-                    anchors: computed.anchors,
-                    expectedStoredSlices: stored,
-                    hiddenSessionTarget: target,
-                    expectedLogicalRanges: expectedLogicalRanges
-                ))
-            }
-
-            #if DEBUG
-                if let hiddenSessionSliceRebaseWillCommitHandler {
-                    await hiddenSessionSliceRebaseWillCommitHandler(fullPath)
-                }
-            #endif
-
-            let commitID = UUID()
-            sliceRebaseCommitIDsByFullPath[fullPath] = commitID
-            let commitTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer {
-                    if sliceRebaseCommitIDsByFullPath[fullPath] == commitID {
-                        sliceRebaseCommitTasksByFullPath.removeValue(forKey: fullPath)
-                        sliceRebaseCommitIDsByFullPath.removeValue(forKey: fullPath)
-                    }
-                }
-                guard await isHiddenSessionSliceRebaseCurrent(
-                    request,
-                    taskID: taskID,
-                    registrationGeneration: registrationGeneration
-                ) else { return }
-                for commit in partitionCommits {
-                    guard await isHiddenSessionSliceRebaseCurrent(
-                        request,
-                        taskID: taskID,
-                        registrationGeneration: registrationGeneration
-                    ) else { return }
-                    if let target = commit.hiddenSessionTarget,
-                       let expectedLogicalRanges = commit.expectedLogicalRanges
-                    {
-                        guard await hiddenSessionSliceRangesIfTargetCurrent(target) == expectedLogicalRanges else {
-                            continue
-                        }
-                    }
-                    do {
-                        guard try await selectionSliceCoordinator.applyPartitionUpdatesIfCurrent(
-                            forRootPath: request.physicalRootPath,
-                            scope: commit.scope,
-                            updates: [
-                                request.relativePath: PartitionStore.SliceUpdate(
-                                    ranges: commit.ranges,
-                                    fileModificationTime: loadedSnapshot.modificationTime,
-                                    anchors: commit.anchors
-                                )
-                            ],
-                            mode: .setPaths,
-                            expectedCurrent: [request.relativePath: commit.expectedStoredSlices]
-                        ) != nil else {
-                            if await isSliceMoveAlreadySaved(
-                                commit, rootPath: request.physicalRootPath, relativePath: request.relativePath,
-                                modificationTime: loadedSnapshot.modificationTime
-                            ) { continue }
-                            return
-                        }
-                    } catch {
-                        return
-                    }
-                }
-                var stillCurrentTargets: [HiddenSessionSliceRebaseTarget] = []
-                for target in currentTargets where await isHiddenSessionSliceRebaseTargetCurrent(target) {
-                    stillCurrentTargets.append(target)
-                }
-                guard !stillCurrentTargets.isEmpty else { return }
-                let targets = stillCurrentTargets.map { (identity: $0.identity, fullPath: $0.logicalFullPath) }
-                await workspaceManager?.rebaseSlicesForFilesAcrossTabs(
-                    targets: targets,
-                    change: .init(
-                        filePath: fullPath, source: sourceSnapshot.modificationTime, loaded: loadedSnapshot.modificationTime
-                    ),
-                    asyncTransform: { identity, logicalFullPath, currentRanges in
-                        if let commit = partitionCommits.first(where: { commit in
-                            guard let target = commit.hiddenSessionTarget else { return false }
-                            return target.identity == identity && target.logicalFullPath == logicalFullPath
-                        }), let expectedLogicalRanges = commit.expectedLogicalRanges {
-                            let normalizedCurrent = SliceRangeMath.normalize(currentRanges)
-                            let normalizedCommitted = SliceRangeMath.normalize(commit.ranges)
-                            if normalizedCurrent == normalizedCommitted {
-                                return normalizedCurrent
-                            }
-                            if normalizedCurrent == SliceRangeMath.normalize(expectedLogicalRanges) {
-                                return normalizedCommitted
-                            }
-                        }
-
-                        return await Task.detached(priority: .utility) {
-                            let engineStartedMS = ProcessInfo.processInfo.systemUptime * 1000
-                            let result = SliceRebaseEngine.rebase(
-                                oldText: sourceSnapshot.text,
-                                newText: loadedSnapshot.text,
-                                oldRanges: currentRanges,
-                                anchors: nil
-                            )
-                            #if DEBUG
-                                MCPApplyEditsRebaseProbeRecorder.recordEngineCall(
-                                    fullPath: logicalFullPath,
-                                    durationMS: ProcessInfo.processInfo.systemUptime * 1000 - engineStartedMS,
-                                    scope: "hidden-tab"
-                                )
-                            #endif
-                            return result.isStale ? currentRanges : result.rebased
-                        }.value
-                    }
-                )
-                guard await isHiddenSessionSliceRebaseCurrent(
-                    request,
-                    taskID: taskID,
-                    registrationGeneration: registrationGeneration
-                ) else { return }
-                sliceRebaseSourceSnapshotByFullPath[fullPath] = loadedSnapshot
-            }
-            sliceRebaseCommitTasksByFullPath[fullPath] = commitTask
-            await commitTask.value
-        }
-    }
-
-    @MainActor
-    private func isHiddenSessionSliceRebaseCurrent(
-        _ request: HiddenSessionSliceRebaseRequest,
-        taskID: UUID,
-        registrationGeneration: UInt64
-    ) async -> Bool {
-        guard !Task.isCancelled,
-              sliceRebaseTaskIDsByFullPath[request.physicalFullPath] == taskID,
-              sliceRebaseRegistrationGenerationByFullPath[request.physicalFullPath, default: 0] == registrationGeneration,
-              hiddenSessionRootLifetimeByPhysicalPath[request.physicalFullPath] == HiddenSessionRootLifetimeKey(
-                  rootID: request.rootID,
-                  rootLifetimeID: request.rootLifetimeID
-              ), await workspaceFileContextStore.sliceRebaseFileIsCurrent(
-                  rootID: request.rootID,
-                  rootLifetimeID: request.rootLifetimeID,
-                  fileID: request.fileID,
-                  relativePath: request.relativePath,
-                  fullPath: request.physicalFullPath
-              )
-        else { return false }
-        return true
-    }
-
-    @MainActor
-    private func isHiddenSessionSliceRebaseTargetCurrent(
-        _ target: HiddenSessionSliceRebaseTarget
-    ) async -> Bool {
-        await hiddenSessionSliceRangesIfTargetCurrent(target) != nil
-    }
-
-    @MainActor
-    private func hiddenSessionSliceRangesIfTargetCurrent(
-        _ target: HiddenSessionSliceRebaseTarget
-    ) async -> [LineRange]? {
-        guard let manager = workspaceManager,
-              let tab = manager.composeTab(for: target.identity),
-              tab.activeAgentSessionID == target.agentSessionID,
-              let ranges = StoredSelectionPathNormalization.standardizedSlices(tab.selection.slices)[target.logicalFullPath],
-              !ranges.isEmpty,
-              case let .hydrated(bindings) = sessionWorktreeBindingState(for: target.agentSessionID)
-        else { return nil }
-        guard AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(bindings) == target.bindingFingerprint,
-              Set(bindings.map {
-                  StandardizedPath.absolute(($0.worktreeRootPath as NSString).expandingTildeInPath)
-              }) == target.physicalRootPaths,
-              await workspaceFileContextStore.sessionWorktreeOwnershipCovers(
-                  ownerID: target.agentSessionID,
-                  bindingFingerprint: target.bindingFingerprint,
-                  physicalRootPaths: target.physicalRootPaths
-              )
-        else { return nil }
-        return SliceRangeMath.normalize(ranges)
-    }
-
-    @MainActor
-    private func cancelHiddenSessionSliceRebases(for lifetimeKey: HiddenSessionRootLifetimeKey) {
-        let paths = hiddenSessionRootLifetimeByPhysicalPath.compactMap { path, key in
-            key == lifetimeKey ? path : nil
-        }
-        for path in paths {
-            sliceRebaseTasksByFullPath.removeValue(forKey: path)?.cancel()
-            sliceRebaseCommitTasksByFullPath.removeValue(forKey: path)?.cancel()
-            sliceRebaseTaskIDsByFullPath.removeValue(forKey: path)
-            sliceRebaseCommitIDsByFullPath.removeValue(forKey: path)
-            sliceRebaseSourceSnapshotByFullPath.removeValue(forKey: path)
-            hiddenSessionRootLifetimeByPhysicalPath.removeValue(forKey: path)
         }
     }
 
@@ -957,9 +617,15 @@ extension WorkspaceFilesViewModel {
             }
         }
 
+        var fallbackSourceSnapshotsByFileID: [UUID: WorkspaceSliceRebaseSourceSnapshotPayload] = [:]
         for fileID in event.modifiedFileIDs {
             guard let fileVM = modificationTargets.filesByID[fileID] else { continue }
-            let sourceSnapshot = await trustworthySliceRebaseSourceSnapshot(for: fileVM)
+            if let sourceSnapshot = await trustworthySliceRebaseSourceSnapshot(for: fileVM) {
+                fallbackSourceSnapshotsByFileID[fileID] = WorkspaceSliceRebaseSourceSnapshotPayload(
+                    text: sourceSnapshot.text,
+                    modificationTime: sourceSnapshot.modificationTime
+                )
+            }
             let date: Date
             do {
                 date = try await workspaceFileContextStore.fileModificationDate(
@@ -976,13 +642,15 @@ extension WorkspaceFilesViewModel {
             guard isCurrentWorkspaceAppliedIndexRoot(for: event, targetRootVM: targetRootVM) else {
                 return false
             }
-            scheduleSliceRebasesForModifiedFiles([
-                ReplaySliceRebaseRequest(
-                    file: fileVM,
-                    relativePath: fileVM.relativePath,
-                    sourceSnapshot: sourceSnapshot
-                )
-            ])
+        }
+        if !event.modifiedFileIDs.isEmpty {
+            await applyWorkerSliceRebasesToOpenTabsIfNeeded(
+                for: event,
+                fallbackSourceSnapshotsByFileID: fallbackSourceSnapshotsByFileID
+            )
+            guard isCurrentWorkspaceAppliedIndexRoot(for: event, targetRootVM: targetRootVM) else {
+                return false
+            }
         }
         for folderID in event.modifiedFolderIDs {
             guard let folderVM = modificationTargets.foldersByID[folderID] else { continue }

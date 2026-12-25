@@ -71,6 +71,7 @@ final class HiddenSessionAppliedIndexHotPathTests: XCTestCase {
         let viewModel = WorkspaceFilesViewModel(workspaceFileContextStore: store)
         let hiddenLifetime = try await store.rootLifetimeIDForTesting(rootID: hidden.id)
         let ordinaryLifetime = try await store.rootLifetimeIDForTesting(rootID: ordinary.id)
+        let worker = await store.ensureSliceRebaseWorkerStarted()
         await store.resetFilesInRootRequestCountForTesting()
         await store.resetAppliedIndexRecordLookupDiagnosticsForTesting()
 
@@ -81,15 +82,16 @@ final class HiddenSessionAppliedIndexHotPathTests: XCTestCase {
             WorkspaceAppliedIndexBatchEvent(rootID: hidden.id, rootPath: hidden.fullPath, generation: 1, rootLifetimeID: hiddenLifetime)
         ] {
             await viewModel.applyWorkspaceAppliedIndexEventForTesting(event)
+            await worker.processAppliedIndexEvent(event)
         }
 
         let enumerations = await store.fileEnumerationRequestCountForTesting()
         let lookups = await store.appliedIndexRecordLookupDiagnosticsForTesting()
         XCTAssertEqual(enumerations, 0)
         XCTAssertEqual(lookups.rootSnapshots, 0)
-        // The empty first hidden event must advance handled generation: its replay
-        // should be rejected before even a targeted lookup.
-        XCTAssertEqual(lookups.lookupRequests, 1)
+        // Hidden-session slice rebasing runs off-main in WorkspaceSliceRebaseWorker; empty
+        // and duplicate batches must neither enumerate root records nor issue store lookups.
+        XCTAssertEqual(lookups.lookupRequests, 0)
         XCTAssertEqual(lookups.requestedRecords, 0)
     }
 }
