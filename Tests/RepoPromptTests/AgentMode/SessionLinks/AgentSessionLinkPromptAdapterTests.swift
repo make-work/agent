@@ -6436,7 +6436,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
     }
 
     func autoApproveAdmittedPermissionRequest(
-        id _: String, admission _: @MainActor @Sendable (String) -> NativeAgentRuntimePermissionAdmission
+        id _: String, admission _: @Sendable (String) async -> NativeAgentRuntimePermissionAdmission
     ) async -> Bool {
         autoApproves
     }

@@ -3,7 +3,7 @@ import RepoPromptSettingsCore
 
 /// Proactive maintenance is based on a live Claude occupancy count and a provider-vouched
 /// window. No catalog defaults, transcript estimates, or aggregate billed usage are eligible.
-package struct ClaudeWakeContextPressure: Equatable {
+package struct ClaudeWakeContextPressure: Equatable, Sendable {
     package let used: Int
     package let capacity: Int
     package let effectiveWindow: Int
@@ -14,7 +14,7 @@ package struct ClaudeWakeContextPressure: Equatable {
         self.effectiveWindow = effectiveWindow
     }
 
-    package struct Presentation: Equatable {
+    package struct Presentation: Equatable, Sendable {
         package let pressure: ClaudeWakeContextPressure?
         package let episodeSpent: Bool
 
@@ -84,6 +84,7 @@ package struct ClaudeWakeCompactionAdmission: Equatable {
     package let pendingOverseerMessageBytes: Int
     package let boundaryID: UUID?
     package let stopFence: AgentRunStartStopFence
+    package let thresholdPercent: Int?
     package let wakeIsStillEligible: @MainActor () -> Bool
 
     package init(
@@ -95,6 +96,7 @@ package struct ClaudeWakeCompactionAdmission: Equatable {
         pendingOverseerMessageBytes: Int = 0,
         boundaryID: UUID?,
         stopFence: AgentRunStartStopFence,
+        thresholdPercent: Int? = nil,
         wakeIsStillEligible: @escaping @MainActor () -> Bool
     ) {
         self.wakeID = wakeID
@@ -105,6 +107,7 @@ package struct ClaudeWakeCompactionAdmission: Equatable {
         self.pendingOverseerMessageBytes = pendingOverseerMessageBytes
         self.boundaryID = boundaryID
         self.stopFence = stopFence
+        self.thresholdPercent = thresholdPercent
         self.wakeIsStillEligible = wakeIsStillEligible
     }
 
@@ -113,7 +116,7 @@ package struct ClaudeWakeCompactionAdmission: Equatable {
     }
 
     @MainActor
-    package func isCurrent(for session: AgentTabSession) -> Bool {
+    package func isCurrent(for session: AgentTabSession, thresholdPercent: Int? = nil) -> Bool {
         guard !Task.isCancelled, stopFence.permitsStart(of: session),
               session.permitsBoundOperationAndSave, !session.isChangingExecutionLocation,
               session.activeComposerSubmitAttempt?.id == composerAttemptID,
@@ -125,6 +128,7 @@ package struct ClaudeWakeCompactionAdmission: Equatable {
               ClaudeWakeContextPressure.current(for: session) == pressure,
               wakeIsStillEligible()
         else { return false }
-        return pressure.isHigh(thresholdPercent: GlobalSettingsStore.shared.claudeWakeCompactionThresholdPercent(), pendingOverseerMessageBytes: pendingOverseerMessageBytes)
+        let resolvedThreshold = thresholdPercent ?? self.thresholdPercent ?? GlobalSettingsStore.shared.claudeWakeCompactionThresholdPercent()
+        return pressure.isHigh(thresholdPercent: resolvedThreshold, pendingOverseerMessageBytes: pendingOverseerMessageBytes)
     }
 }

@@ -8,7 +8,7 @@ package protocol ClaudeNativeConfigLease: Sendable {
     func release()
 }
 
-package struct ClaudeNativePermissionMatch {
+package struct ClaudeNativePermissionMatch: Sendable {
     package let source: String
     package let normalizedToolName: String?
     package let serverIdentifier: String?
