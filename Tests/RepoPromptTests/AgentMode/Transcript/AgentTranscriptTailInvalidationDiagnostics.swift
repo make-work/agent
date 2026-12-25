@@ -459,6 +459,7 @@
             let collapsed = revealSnapshot(from: fixture.store.snapshot, source: Array(source.prefix(limit)), expanded: false)
             fixture.store.update(collapsed)
             fixture.window.contentView = fixture.host
+            await Self.runLoopTurn()
             let id = source[selected].id
             XCTAssertEqual(fixture.store.snapshot.renderEntries?.entries.count, limit)
             // Select in the visible tail after the native scroll has finished

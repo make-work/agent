@@ -43,7 +43,7 @@ final class ClaudeAgentModeCoordinator {
         typealias SessionUIRefresh = @AgentSessionActor (_ session: AgentTabSession, _ urgent: Bool) -> Void
         typealias SessionAction = @AgentSessionActor (_ session: AgentTabSession) -> Void
         typealias ProviderRunCleanup = @AgentSessionActor (AgentSessionRuntimeHost.RunRoutingCleanup) async -> Void
-        typealias AdoptedRunRoutePreparer = @AgentSessionActor (AgentTabSession, UUID, UUID, AgentSessionRuntimeHost.RunRoutingCleanup) -> ClaudeAdoptedRunRoutePreparation
+        typealias AdoptedRunRoutePreparer = @AgentSessionActor (AgentTabSession, UUID, UUID, AgentSessionRuntimeHost.RunRoutingCleanup?) -> ClaudeAdoptedRunRoutePreparation
         typealias AsyncSessionQuery = @AgentSessionActor (_ session: AgentTabSession) async -> Bool
         typealias HandoffPrepender = @AgentSessionActor (_ text: String, _ session: AgentTabSession) -> String
         typealias RouteQualifier = @AgentSessionActor (
@@ -76,7 +76,10 @@ final class ClaudeAgentModeCoordinator {
         let requestUIRefresh: SessionUIRefresh
         let scheduleSave: SessionAction
         var cleanupProviderRun: ProviderRunCleanup = { _ in }
-        var prepareAdoptedRunRoute: AdoptedRunRoutePreparer = { _, _, _, _ in .refused }
+        var prepareAdoptedRunRoute: AdoptedRunRoutePreparer = { session, runID, _, cleanup in
+            guard cleanup == nil, session.runID == runID else { return .refused }
+            return .unchanged
+        }
 
         var reusedProcessLostRoute: AsyncSessionQuery = { _ in false }
 
@@ -339,7 +342,7 @@ final class ClaudeAgentModeCoordinator {
         reserveEventsForHostPreparation(for: session)
     }
 
-    func prepareAdoptedRunRoute(session: AgentTabSession, runID: UUID, attemptID: UUID, cleanup: AgentSessionRuntimeHost.RunRoutingCleanup) -> ClaudeAdoptedRunRoutePreparation {
+    func prepareAdoptedRunRoute(session: AgentTabSession, runID: UUID, attemptID: UUID, cleanup: AgentSessionRuntimeHost.RunRoutingCleanup?) -> ClaudeAdoptedRunRoutePreparation {
         hostCapabilities.prepareAdoptedRunRoute(session, runID, attemptID, cleanup)
     }
 

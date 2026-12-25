@@ -111,16 +111,31 @@ struct AgentHostWorkspaceResources {
         _ original: DomainWorkspaceSnapshot,
         fileSystemSettings: FileSystemSettingsSnapshot,
         keepsAvailableFolders: Bool = false,
+        authority: SnapshotAuthority = .canonical,
         isCurrent: () -> Bool
     ) async throws -> Lease {
-        try await WorkspaceOpeningAvailability.requireAvailable(original)
+        if authority == .canonical {
+            try await WorkspaceOpeningAvailability.requireAvailable(original)
+        } else {
+            guard original.health.acceptsMutations else {
+                throw WorkspaceOpeningAvailability.documentUnavailable
+            }
+            if !keepsAvailableFolders {
+                let target = WorkspaceOpeningAvailability.Target(
+                    folders: original.document.metadata.loadableRepoPaths,
+                    document: nil
+                )
+                let availability = try await WorkspaceOpeningAvailability.inspect(target)
+                if availability != .available { throw availability }
+            }
+        }
         guard isCurrent() else { throw Failure.authorityUnavailable }
         var pendingRetentions: [WorkspaceFileContextStore.RootRetention] = []
         let result: Result<Lease, Error>
         do {
             result = try await .success(prepareVisibleWorkspaceLease(
                 original, fileSystemSettings: fileSystemSettings, keepsAvailableFolders: keepsAvailableFolders,
-                isCurrent: isCurrent, pendingRetentions: &pendingRetentions
+                authority: authority, isCurrent: isCurrent, pendingRetentions: &pendingRetentions
             ))
         } catch {
             result = .failure(error)
@@ -137,6 +152,7 @@ struct AgentHostWorkspaceResources {
         _ original: DomainWorkspaceSnapshot,
         fileSystemSettings: FileSystemSettingsSnapshot,
         keepsAvailableFolders: Bool,
+        authority: SnapshotAuthority,
         isCurrent: () -> Bool,
         pendingRetentions: inout [WorkspaceFileContextStore.RootRetention]
     ) async throws -> Lease {
@@ -173,7 +189,7 @@ struct AgentHostWorkspaceResources {
         }
         do {
             return try await acquire(
-                workspaceID: original.document.workspaceID, rootIDs: rootIDs, authority: .canonical,
+                workspaceID: original.document.workspaceID, rootIDs: rootIDs, authority: authority,
                 fileAccess: access, allowsMissingFolders: keepsAvailableFolders,
                 matchesSnapshot: { $1.changesOnlyOtherChats(since: $0, besides: nil) }, admits: {
                     $0.document.fileURL == original.document.fileURL

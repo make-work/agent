@@ -8182,7 +8182,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 } else if drift == "retire" {
                     guard case .cancelled = outcome else { return XCTFail("Expected suspended cancellation") }
                 } else {
-                    guard case .failed = outcome else { return XCTFail("Expected original MCP failure") }
+                    guard case .preDispatchRejected = outcome else { return XCTFail("Expected original MCP pre-dispatch rejection") }
                 }
                 XCTAssertEqual(handoffResults, [false], drift)
                 XCTAssertEqual(session.attachmentTurnState, .idle, drift)

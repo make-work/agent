@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -1479,6 +1480,7 @@ extension AgentSessionRuntimeHost {
         onChange: @escaping AgentTabSession.VoidCallback
     ) -> AgentSessionLinkObservationToken? {
         guard let session = scope.sessions[candidate.tabID], session.activeAgentSessionID == candidate.sessionID else { return nil }
+        let invalidated = OSAllocatedUnfairLock(initialState: false)
         let publishers: [AnyPublisher<Void, Never>] = [
             session.runStateDidChangeSignal.map { _ in () }.eraseToAnyPublisher(),
             session.itemsDidChangeSignal.eraseToAnyPublisher()
@@ -1486,8 +1488,18 @@ extension AgentSessionRuntimeHost {
             session.monitorObservationSignal.eraseToAnyPublisher(),
             subagentCensusChanged.filter { $0.contains(candidate.sessionID) }.map { _ in () }.eraseToAnyPublisher()
         ]
-        let cancellable = Publishers.MergeMany(publishers).sink { _ in Task { await onChange() } }
-        return AgentSessionLinkObservationToken { cancellable.cancel() }
+        let cancellable = Publishers.MergeMany(publishers)
+            .prepend(())
+            .sink { _ in
+                Task { @AgentSessionActor in
+                    guard !invalidated.withLock({ $0 }) else { return }
+                    onChange()
+                }
+            }
+        return AgentSessionLinkObservationToken {
+            invalidated.withLock { $0 = true }
+            cancellable.cancel()
+        }
     }
 
     func w25StoreMonitorProjectionSync(_ props: AgentMonitorPillProps, for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {

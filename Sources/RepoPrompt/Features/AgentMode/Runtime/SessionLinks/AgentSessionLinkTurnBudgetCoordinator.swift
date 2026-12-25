@@ -155,6 +155,9 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     func effectiveLimit() -> Int {
         let limit = currentAutomaticLinkTurnLimit()
         cachedEffectiveLimitLock.withLock { $0 = limit }
+        if limit != previousEffectiveLimit {
+            handlePolicyChanged(newLimit: limit)
+        }
         return limit
     }
 
@@ -475,6 +478,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
 
     func handlePolicyChanged(newLimit: Int) {
         cachedEffectiveLimitLock.withLock { $0 = newLimit }
+        guard newLimit != previousEffectiveLimit else { return }
         let previous = previousEffectiveLimit
         previousEffectiveLimit = newLimit
         policyGeneration &+= 1

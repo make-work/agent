@@ -155,9 +155,10 @@ actor AgentsMapLiveStateProjection {
         var isFrozen = false
         var hasScheduledFlush = false
         var dirtyDuringFlush = false
+        var generation: UInt64 = 0
     }
 
-    let appEpoch: UUID
+    nonisolated let appEpoch: UUID
     let fileURL: URL
     private let appEpochString: String
     private let pid: Int32
@@ -168,12 +169,13 @@ actor AgentsMapLiveStateProjection {
     private let registerAsActive: Bool
     private let gate = OSAllocatedUnfairLock(initialState: GateState())
     private var debounceTask: Task<Void, Never>?
+    private var debounceGeneration: UInt64 = 0
     private var lastWrittenContent: Content?
     private var writeCount = 0
 
     init(
         fileURL: URL = AgentsMapLiveStateProjection.defaultFileURL,
-        appEpoch: UUID = UUID(),
+        appEpoch: UUID = AppDomainRuntimeComposition.appEpoch,
         pid: Int32 = ProcessInfo.processInfo.processIdentifier,
         debounceNanoseconds: UInt64 = AgentsMapLiveStateProjection.defaultDebounceNanoseconds,
         profileLocations: AppProfileLocations = .current,
@@ -196,6 +198,9 @@ actor AgentsMapLiveStateProjection {
         let shouldStart = gate.withLock { state -> Bool in
             guard !state.isStarted, !state.isFrozen else { return false }
             state.isStarted = true
+            state.hasScheduledFlush = false
+            state.dirtyDuringFlush = false
+            state.generation &+= 1
             return true
         }
         guard shouldStart else { return }
@@ -206,76 +211,85 @@ actor AgentsMapLiveStateProjection {
     }
 
     nonisolated func stop() {
-        let shouldStop = gate.withLock { state -> Bool in
-            guard state.isStarted else { return false }
+        let stoppedGeneration = gate.withLock { state -> UInt64? in
+            guard state.isStarted else { return nil }
             state.isStarted = false
             state.hasScheduledFlush = false
             state.dirtyDuringFlush = false
-            return true
+            state.generation &+= 1
+            return state.generation
         }
         if registerAsActive {
             Self.activeState.withLock { active in
                 if active.projection === self { active.projection = nil }
             }
         }
-        guard shouldStop else { return }
-        Task { await self.cancelPendingDebounce() }
+        guard let stoppedGeneration else { return }
+        Task { await self.cancelPendingDebounce(throughGeneration: stoppedGeneration) }
     }
 
     nonisolated func freezeForTermination() {
-        gate.withLock { state in
+        let frozenGeneration = gate.withLock { state -> UInt64 in
             state.isFrozen = true
             state.isStarted = false
             state.hasScheduledFlush = false
             state.dirtyDuringFlush = false
+            state.generation &+= 1
+            return state.generation
         }
         if registerAsActive {
             Self.activeState.withLock { active in
                 if active.projection === self { active.projection = nil }
             }
         }
-        Task { await self.cancelPendingDebounce() }
+        Task { await self.cancelPendingDebounce(throughGeneration: frozenGeneration) }
     }
 
     /// O(1) hot-path coalescer: performs zero allocations when a flush is already scheduled or stopped.
     nonisolated func markDirty() {
-        let shouldSchedule = gate.withLock { state -> Bool in
-            guard state.isStarted, !state.isFrozen else { return false }
+        let scheduledGeneration = gate.withLock { state -> UInt64? in
+            guard state.isStarted, !state.isFrozen else { return nil }
             if state.hasScheduledFlush {
                 state.dirtyDuringFlush = true
-                return false
+                return nil
             }
             state.hasScheduledFlush = true
             state.dirtyDuringFlush = false
-            return true
+            return state.generation
         }
-        guard shouldSchedule else { return }
-        Task { await self.scheduleDebouncedFlush() }
+        guard let scheduledGeneration else { return }
+        Task { await self.scheduleDebouncedFlush(generation: scheduledGeneration) }
     }
 
-    private func cancelPendingDebounce() {
+    private func cancelPendingDebounce(throughGeneration generation: UInt64) {
+        guard debounceGeneration <= generation else { return }
         debounceTask?.cancel()
         debounceTask = nil
     }
 
-    private func scheduleDebouncedFlush() {
+    private func scheduleDebouncedFlush(generation: UInt64) {
+        let isCurrent = gate.withLock { state in
+            state.isStarted && !state.isFrozen && state.generation == generation
+        }
+        guard isCurrent else { return }
         debounceTask?.cancel()
+        debounceGeneration = generation
         let delay = debounceNanoseconds
         debounceTask = Task { [weak self] in
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: delay)
             }
             guard !Task.isCancelled, let self else { return }
-            await self.runDebouncedFlush()
+            await runDebouncedFlush(generation: generation)
         }
     }
 
-    private func runDebouncedFlush() async {
-        debounceTask = nil
+    private func runDebouncedFlush(generation: UInt64) async {
+        if debounceGeneration == generation {
+            debounceTask = nil
+        }
         let canCapture = gate.withLock { state -> Bool in
-            guard state.isStarted, !state.isFrozen else {
-                state.hasScheduledFlush = false
-                state.dirtyDuringFlush = false
+            guard state.isStarted, !state.isFrozen, state.generation == generation else {
                 return false
             }
             state.dirtyDuringFlush = false
@@ -284,16 +298,16 @@ actor AgentsMapLiveStateProjection {
         guard canCapture else { return }
 
         if let content = await captureSnapshot() {
-            let stillActive = gate.withLock { $0.isStarted && !$0.isFrozen }
-            if stillActive {
+            let stillCurrent = gate.withLock { state in
+                state.isStarted && !state.isFrozen && state.generation == generation
+            }
+            if stillCurrent {
                 _ = writeIfChanged(content)
             }
         }
 
         let shouldReschedule = gate.withLock { state -> Bool in
-            guard state.isStarted, !state.isFrozen else {
-                state.hasScheduledFlush = false
-                state.dirtyDuringFlush = false
+            guard state.isStarted, !state.isFrozen, state.generation == generation else {
                 return false
             }
             if state.dirtyDuringFlush {
@@ -304,19 +318,22 @@ actor AgentsMapLiveStateProjection {
             return false
         }
         if shouldReschedule {
-            scheduleDebouncedFlush()
+            scheduleDebouncedFlush(generation: generation)
         }
     }
 
     /// Captures and writes immediately off-main if content changed. Returns true iff disk was written.
     @discardableResult
     func flushNow() async -> Bool {
-        guard gate.withLock({ !$0.isFrozen }) else { return false }
-        cancelPendingDebounce()
-        gate.withLock { state in
+        let flushGeneration = gate.withLock { state -> UInt64? in
+            guard !state.isFrozen else { return nil }
+            state.generation &+= 1
             state.hasScheduledFlush = false
             state.dirtyDuringFlush = false
+            return state.generation
         }
+        guard let flushGeneration else { return false }
+        cancelPendingDebounce(throughGeneration: flushGeneration)
         guard let content = await captureSnapshot() else { return false }
         guard gate.withLock({ !$0.isFrozen }) else { return false }
         return writeIfChanged(content)

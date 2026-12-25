@@ -479,7 +479,7 @@ import XCTest
             XCTAssertEqual(packet.dispatchAuthorization?.connectionID, endpoint.connectionID, file: file, line: line)
             XCTAssertEqual(packet.dispatchAuthorization?.windowIdentity?.windowID, context.window.windowID, file: file, line: line)
             XCTAssertEqual(packet.dispatchAuthorization?.windowIdentity?.windowStateIdentity, ObjectIdentifier(context.window), file: file, line: line)
-            XCTAssertEqual(packet.dispatchAuthorization?.windowIdentity?.serverViewModelIdentity, ObjectIdentifier(context.window.mcpServer), file: file, line: line)
+            XCTAssertEqual(packet.dispatchAuthorization?.windowIdentity?.serverViewModelIdentity, ObjectIdentifier(context.window.mcpServer.routeResources), file: file, line: line)
         }
 
         private static func assertSameCanonicalPacket(
@@ -6656,7 +6656,7 @@ import XCTest
                     let validBefore = await manager.validateToolInvocationContext(
                         context,
                         expectedWindowID: window.windowID,
-                        expectedServerViewModelIdentity: ObjectIdentifier(window.mcpServer)
+                        expectedServerViewModelIdentity: ObjectIdentifier(window.mcpServer.routeResources)
                     )
                     XCTAssertTrue(validBefore)
 
@@ -6664,7 +6664,7 @@ import XCTest
                     let validAfterDisable = await manager.validateToolInvocationContext(
                         context,
                         expectedWindowID: window.windowID,
-                        expectedServerViewModelIdentity: ObjectIdentifier(window.mcpServer)
+                        expectedServerViewModelIdentity: ObjectIdentifier(window.mcpServer.routeResources)
                     )
                     XCTAssertFalse(validAfterDisable)
 
@@ -7305,7 +7305,8 @@ import XCTest
                 throw ClientFixtureError.exactAbsoluteCatalogMiss
             }
             let catalogService = window.mcpServer.windowMCPToolCatalogService
-            try await AppDomainRuntimeComposition.shared.register(catalogService)
+            _ = try await window.mcpServer.routeResources.registerCatalog(catalogService)
+            window.mcpServer.updateWindowToolsEnabled(true)
             return PersistentMCPTestContext(
                 rootURL: rootURL,
                 fileURL: fileURL,

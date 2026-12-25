@@ -27,9 +27,11 @@ import XCTest
                 let rootGate = TestReleaseFence(name: "root mutation during edit resolution")
                 let target = context.rootURL.appendingPathComponent("Uncatalogued.swift")
                 var endpoints: [PersistentMCPTestEndpoint] = []
+                var enabledWindowTools = false
                 do {
                     try await fixture.registerDomainWorkspace(context)
                     try await Self.activateWorkspace(context)
+                    enabledWindowTools = await Self.enableWindowToolsIfNeeded(context)
                     let rootID = try await context.activePrimaryRootID()
                     let store = context.window.workspaceFileContextStore
                     let fileSystemService = await store.fileSystemServiceForTesting(rootID: rootID)
@@ -113,6 +115,7 @@ import XCTest
                     for endpoint in endpoints {
                         await Self.cleanupEndpoint(endpoint, manager: fixture.networkManager)
                     }
+                    await Self.disableWindowToolsIfNeeded(context, wasEnabledByTest: enabledWindowTools)
                     await fixture.cleanup()
                     try await fixture.assertCleanedUp()
                 } catch {
@@ -120,6 +123,7 @@ import XCTest
                     for endpoint in endpoints {
                         await Self.cleanupEndpoint(endpoint, manager: fixture.networkManager)
                     }
+                    await Self.disableWindowToolsIfNeeded(context, wasEnabledByTest: enabledWindowTools)
                     await fixture.cleanup()
                     throw error
                 }
@@ -137,9 +141,11 @@ import XCTest
                 let rootGate = TestReleaseFence(name: "root mutation during edit timeout")
                 let target = context.rootURL.appendingPathComponent("UncataloguedTimeout.swift")
                 var endpoints: [PersistentMCPTestEndpoint] = []
+                var enabledWindowTools = false
                 do {
                     try await fixture.registerDomainWorkspace(context)
                     try await Self.activateWorkspace(context)
+                    enabledWindowTools = await Self.enableWindowToolsIfNeeded(context)
                     let rootID = try await context.activePrimaryRootID()
                     let store = context.window.workspaceFileContextStore
                     let fileSystemService = await store.fileSystemServiceForTesting(rootID: rootID)
@@ -242,6 +248,7 @@ import XCTest
                     for endpoint in endpoints {
                         await Self.cleanupEndpoint(endpoint, manager: fixture.networkManager)
                     }
+                    await Self.disableWindowToolsIfNeeded(context, wasEnabledByTest: enabledWindowTools)
                     await fixture.cleanup()
                     try await fixture.assertCleanedUp()
                 } catch {
@@ -250,6 +257,7 @@ import XCTest
                     for endpoint in endpoints {
                         await Self.cleanupEndpoint(endpoint, manager: fixture.networkManager)
                     }
+                    await Self.disableWindowToolsIfNeeded(context, wasEnabledByTest: enabledWindowTools)
                     await fixture.cleanup()
                     throw error
                 }
@@ -272,6 +280,7 @@ import XCTest
                 let manualCodemap = context.rootURL.appendingPathComponent("ManualCodemap.swift")
                 let createdFile = context.rootURL.appendingPathComponent("CreatedByMCP.swift")
                 var endpoint: PersistentMCPTestEndpoint?
+                var enabledWindowTools = false
                 do {
                     for file in [addedElsewhere, foregroundFile, manualCodemap] {
                         _ = try await context.window.workspaceFileContextStore.createFile(
@@ -282,6 +291,7 @@ import XCTest
                     }
                     try await fixture.registerDomainWorkspace(context)
                     try await Self.activateWorkspace(context)
+                    enabledWindowTools = await Self.enableWindowToolsIfNeeded(context)
                     let initial = StoredSelection(
                         selectedPaths: [context.fileURL.path],
                         manualCodemapPaths: [manualCodemap.path],
@@ -359,10 +369,12 @@ import XCTest
                     )
                     await Self.cleanupEndpoint(caller, manager: fixture.networkManager)
                     endpoint = nil
+                    await Self.disableWindowToolsIfNeeded(context, wasEnabledByTest: enabledWindowTools)
                     await fixture.cleanup()
                     try await fixture.assertCleanedUp()
                 } catch {
                     if let endpoint { await Self.cleanupEndpoint(endpoint, manager: fixture.networkManager) }
+                    await Self.disableWindowToolsIfNeeded(context, wasEnabledByTest: enabledWindowTools)
                     await fixture.cleanup()
                     throw error
                 }
@@ -450,6 +462,7 @@ import XCTest
                 let server = context.window.mcpServer
                 let manager = context.window.workspaceManager
                 var endpoint: PersistentMCPTestEndpoint?
+                var enabledWindowTools = false
                 let secondURL = context.rootURL.appendingPathComponent("ReadThenAdded.swift")
                 do {
                     _ = try await context.window.workspaceFileContextStore.createFile(
@@ -457,6 +470,7 @@ import XCTest
                     )
                     try await fixture.registerDomainWorkspace(context)
                     try await Self.activateWorkspace(context)
+                    enabledWindowTools = await Self.enableWindowToolsIfNeeded(context)
                     let caller = try await Self.makeBoundEndpoint(label: "background-reader", fixture: fixture)
                     endpoint = caller
                     _ = try await caller.callTool(name: MCPWindowToolName.manageSelection, arguments: ["op": "clear"])
@@ -491,10 +505,12 @@ import XCTest
                     XCTAssertTrue(context.window.workspaceFilesViewModel.selectedFiles.contains { $0.fullPath == context.fileURL.path })
                     await Self.cleanupEndpoint(caller, manager: fixture.networkManager)
                     endpoint = nil
+                    await Self.disableWindowToolsIfNeeded(context, wasEnabledByTest: enabledWindowTools)
                     await fixture.cleanup()
                     try await fixture.assertCleanedUp()
                 } catch {
                     if let endpoint { await Self.cleanupEndpoint(endpoint, manager: fixture.networkManager) }
+                    await Self.disableWindowToolsIfNeeded(context, wasEnabledByTest: enabledWindowTools)
                     await fixture.cleanup()
                     throw error
                 }
@@ -528,6 +544,26 @@ import XCTest
             XCTAssertFalse(bind.rawJSON.contains("\"isError\":true"), bind.rawJSON)
             await fixture.contextA.window.mcpServer.routeResources.settleRoutingPublications()
             return endpoint
+        }
+
+        private static func enableWindowToolsIfNeeded(
+            _ context: PersistentMCPTestContext
+        ) async -> Bool {
+            guard !context.window.mcpServer.windowToolsEnabled,
+                  context.window.mcpServer.routeResources.catalogHandle == nil
+            else { return false }
+            await AppDomainRuntimeComposition.shared.unregister(context.catalogService)
+            let enabled = await context.window.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(enabled)
+            return enabled
+        }
+
+        private static func disableWindowToolsIfNeeded(
+            _ context: PersistentMCPTestContext,
+            wasEnabledByTest: Bool
+        ) async {
+            guard wasEnabledByTest else { return }
+            _ = await context.window.mcpServer.setWindowToolsEnabled(false, marksExplicitlyDisabled: false)
         }
 
         private static func activateWorkspace(_ context: PersistentMCPTestContext) async throws {

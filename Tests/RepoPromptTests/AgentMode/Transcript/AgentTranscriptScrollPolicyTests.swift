@@ -68,6 +68,48 @@ final class AgentTranscriptActivationRepaintRemountPolicyTests: XCTestCase {
             layoutPassToken: 0
         ))
     }
+
+    func testSameTabHydratedRevisionBumpSkipsRemountForMountedIdleAndStreamingTranscripts() {
+        let tabID = UUID()
+        let oldSignal = AgentTranscriptRestoreSignal(tabID: tabID, bindingsHydrated: true, presentationRevision: 3)
+        let newSignal = AgentTranscriptRestoreSignal(tabID: tabID, bindingsHydrated: true, presentationRevision: 4)
+
+        XCTAssertTrue(AgentTranscriptActivationRepaintRemountPolicy.shouldSkipSameTabHydratedRevisionRemount(
+            oldSignal: oldSignal,
+            newSignal: newSignal,
+            isRunActive: false,
+            hasMountedTranscript: true,
+            alreadyRemountedOrFreshOnActivation: true
+        ))
+        XCTAssertTrue(AgentTranscriptActivationRepaintRemountPolicy.shouldSkipSameTabHydratedRevisionRemount(
+            oldSignal: oldSignal,
+            newSignal: newSignal,
+            isRunActive: true,
+            hasMountedTranscript: false,
+            alreadyRemountedOrFreshOnActivation: false
+        ))
+        XCTAssertFalse(AgentTranscriptActivationRepaintRemountPolicy.shouldSkipSameTabHydratedRevisionRemount(
+            oldSignal: oldSignal,
+            newSignal: newSignal,
+            isRunActive: false,
+            hasMountedTranscript: true,
+            alreadyRemountedOrFreshOnActivation: false
+        ))
+        XCTAssertFalse(AgentTranscriptActivationRepaintRemountPolicy.shouldSkipSameTabHydratedRevisionRemount(
+            oldSignal: AgentTranscriptRestoreSignal(tabID: tabID, bindingsHydrated: false, presentationRevision: 3),
+            newSignal: newSignal,
+            isRunActive: false,
+            hasMountedTranscript: true,
+            alreadyRemountedOrFreshOnActivation: true
+        ))
+        XCTAssertFalse(AgentTranscriptActivationRepaintRemountPolicy.shouldSkipSameTabHydratedRevisionRemount(
+            oldSignal: AgentTranscriptRestoreSignal(tabID: UUID(), bindingsHydrated: true, presentationRevision: 3),
+            newSignal: newSignal,
+            isRunActive: false,
+            hasMountedTranscript: true,
+            alreadyRemountedOrFreshOnActivation: true
+        ))
+    }
 }
 
 /// Pure scroll-policy contracts behind Agent Mode transcript auto-follow, detach and restore.

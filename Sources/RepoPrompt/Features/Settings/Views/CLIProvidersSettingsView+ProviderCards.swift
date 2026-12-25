@@ -368,7 +368,7 @@ extension CLIProvidersSettingsView {
                             do {
                                 let source = CodexUserMCPImport.sourceConfigURL()
                                 let result = try CodexIntegrationConfiguration.importUserMCPServers(sourceURL: source)
-                                return result.summary + " Existing and reserved entries were preserved. New entries are disabled. Review MCP permissions below, then start a new session."
+                                return result.summary + " Existing and reserved entries were preserved. New entries are disabled. Review MCP permissions in Agent Permissions, then start a new session."
                             } catch {
                                 // Only our sanitized, content-free errors may reach the UI.
                                 return (error as? CodexUserMCPImport.Failure)?.localizedDescription
@@ -492,13 +492,8 @@ extension CLIProvidersSettingsView {
                     }
 
                     codexMCPImportControls
-                    directProviderInlineControls(for: .codex)
+                    directProviderPermissionsSummaryRow(for: .codex)
                 } else {
-                    Text("Permissions and runtime controls appear here after Codex is connected.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
                     HStack(spacing: 8) {
                         Button(action: { testCodexConnection() }) {
                             if isLoadingCodex {
@@ -642,7 +637,7 @@ extension CLIProvidersSettingsView {
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    directProviderInlineControls(for: .openCode)
+                    directProviderPermissionsSummaryRow(for: .openCode)
                 } else {
                     HStack(spacing: 10) {
                         Button(action: { testOpenCodeConnection() }) {
@@ -759,6 +754,10 @@ extension CLIProvidersSettingsView {
                         .foregroundColor(.secondary)
                 }
 
+                if viewModel.isAntigravityConnected {
+                    directProviderPermissionsSummaryRow(for: .antigravity)
+                }
+
                 if viewModel.isAntigravityCLIInstalled {
                     Text("Chat, Oracle and Context Builder use an empty folder. Your Antigravity CLI settings still apply. Global hooks and tools you already allow may run without asking, even if RepoPrompt rejects the response.")
                         .font(.caption)
@@ -812,7 +811,7 @@ extension CLIProvidersSettingsView {
                         }
                     }
 
-                    directProviderInlineControls(for: .devin)
+                    directProviderPermissionsSummaryRow(for: .devin)
                 }
             }
         }
@@ -862,7 +861,7 @@ extension CLIProvidersSettingsView {
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    directProviderInlineControls(for: .grokBuild)
+                    directProviderPermissionsSummaryRow(for: .grokBuild)
                 } else {
                     HStack(spacing: 10) {
                         Button(action: { testGrokBuildConnection() }) {
@@ -961,7 +960,7 @@ extension CLIProvidersSettingsView {
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    directProviderInlineControls(for: .cursor)
+                    directProviderPermissionsSummaryRow(for: .cursor)
                 } else {
                     HStack(spacing: 10) {
                         Button(action: { testCursorConnection() }) {

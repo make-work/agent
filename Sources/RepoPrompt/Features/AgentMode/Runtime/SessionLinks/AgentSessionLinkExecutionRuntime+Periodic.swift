@@ -1,8 +1,15 @@
 import Combine
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+
+private struct PeriodicReconcileGate: Sendable {
+    var cancelled = false
+    var scheduledToken: UUID?
+    var task: Task<Void, Never>?
+}
 
 extension AgentSessionLinkExecutionRuntime {
     static let periodicWakeMessage = "[Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle.]"
@@ -63,13 +70,46 @@ extension AgentSessionLinkExecutionRuntime {
         if session.oversight.periodicObservation == nil,
            session.oversight.periodicIdleWakeEnabled || session.oversight.pendingAutoWake?.isPeriodic == true
         {
-            session.oversight.periodicObservation = session.monitorReadinessChangePublisher
+            let gate = OSAllocatedUnfairLock(initialState: PeriodicReconcileGate())
+            let subscription = session.monitorReadinessChangePublisher
                 .sink { [weak self, weak session] _ in
-                    Task { [weak self, weak session] in
-                        guard let self, let session, self.sessions[endpoint.tabID] === session else { return }
+                    let token = gate.withLock { state -> UUID? in
+                        guard !state.cancelled, state.scheduledToken == nil else { return nil }
+                        let token = UUID()
+                        state.scheduledToken = token
+                        return token
+                    }
+                    guard let token else { return }
+                    let task = Task { [weak self, weak session] in
+                        let active = gate.withLock { state -> Bool in
+                            if state.scheduledToken == token {
+                                state.scheduledToken = nil
+                                state.task = nil
+                            }
+                            return !state.cancelled
+                        }
+                        guard active, !Task.isCancelled,
+                              let self, let session, self.sessions[endpoint.tabID] === session else { return }
                         self.agentSessionLinkReconcilePeriodicWake(for: endpoint)
                     }
+                    let cancelNow = gate.withLock { state -> Bool in
+                        guard !state.cancelled else { return true }
+                        if state.scheduledToken == token { state.task = task }
+                        return false
+                    }
+                    if cancelNow { task.cancel() }
                 }
+            session.oversight.periodicObservation = AnyCancellable {
+                let task = gate.withLock { state -> Task<Void, Never>? in
+                    state.cancelled = true
+                    state.scheduledToken = nil
+                    let pending = state.task
+                    state.task = nil
+                    return pending
+                }
+                task?.cancel()
+                subscription.cancel()
+            }
         }
         // A busy observer cannot start an idle span, but an owned periodic producer still needs
         // eligibility-loss settlement and the continuation handling above.

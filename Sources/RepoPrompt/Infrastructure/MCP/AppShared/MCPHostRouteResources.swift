@@ -336,6 +336,25 @@ final class MCPHostRouteResources {
         }
     }
 
+    /// Refreshes the bound tab snapshot's selection immediately after a verified commit on the
+    /// same binding generation, without altering the binding generation itself.
+    nonisolated func updateBoundSelection(
+        _ selection: StoredSelection,
+        revision: UInt64? = nil,
+        for connection: FileReadConnection
+    ) {
+        runRouteBindings.withStableMappings {
+            guard fileReadConnectionIsCurrent(connection),
+                  var tab = runRouteBindings.tabContextByConnectionID[connection.bindingID]
+            else { return }
+            tab.selection = selection
+            if let revision {
+                tab.selectionRevision = revision
+            }
+            runRouteBindings.tabContextByConnectionID[connection.bindingID] = tab
+        }
+    }
+
     nonisolated func fileReadHandle(for connection: FileReadConnection) async throws -> DomainReadContextHandle {
         guard let coordinator else { throw MCPFileToolAuthorityFailure.unavailable }
         guard fileReadConnectionIsCurrent(connection) else { throw MCPFileToolAuthorityFailure.superseded }
@@ -646,12 +665,64 @@ final class MCPHostRouteResources {
                 guard let registration else { return }
                 replaceConnection(connectionID, with: RetainedConnection(registration: registration, policyID: ownership?.policyID))
                 guard !isClosing, ownership?.isConsumed != true else { return }
+                switch binding {
+                case let .context(context, _), let .runScoped(_, context):
+                    _ = await ensureWindowReadWorkspaceRegistered(
+                        workspaceID: context.workspaceID,
+                        tabID: context.contextID
+                    )
+                    guard !isClosing, ownership?.isConsumed != true else { return }
+                case .canonicalRunScoped, .savedRunScoped, .appPresentationWindow, .unbound:
+                    break
+                }
                 let bound = await coordinator.bind(connection: registration, binding: binding, operationID: UUID())
                 if bound.disposition != .applied, bound.disposition != .unchanged {
                     logger.warning("Domain routing bind rejected: \(bound.diagnostic ?? String(describing: bound.disposition))")
                 }
             }
         }
+    }
+
+    /// Registers an open window's in-memory or ephemeral workspace into the domain store's
+    /// routing-only read overlay when no canonical persisted record exists for it.
+    nonisolated func ensureWindowReadWorkspaceRegistered(
+        workspaceID: UUID,
+        tabID: UUID? = nil
+    ) async -> DomainWorkspaceSnapshot? {
+        if let canonical = await domainRuntime.workspaceStore.readyCanonicalWorkspaceSnapshot(workspaceID) {
+            return canonical
+        }
+        let inventory = MCPRoutingInventory.shared.snapshot
+        let candidate: WorkspaceModel? = {
+            if let own = inventory.window(withID: identity.routeID),
+               !own.isClosing,
+               let match = own.workspaces.first(where: { workspace in
+                   workspace.id == workspaceID
+                       && (tabID == nil || workspace.composeTabs.contains { $0.id == tabID })
+               })
+            {
+                return match
+            }
+            for window in inventory.windows where !window.isClosing {
+                if let match = window.workspaces.first(where: { workspace in
+                    workspace.id == workspaceID
+                        && (tabID == nil || workspace.composeTabs.contains { $0.id == tabID })
+                }) {
+                    return match
+                }
+            }
+            return nil
+        }()
+        if let workspace = candidate {
+            let fileURL = WorkspaceManagerViewModel.documentURL(
+                for: workspace,
+                baseRoot: workspaceStorageDirectory
+            )
+            if let document = try? DomainWorkspaceAuthorityClient.document(for: workspace, fileURL: fileURL) {
+                return await domainRuntime.workspaceStore.registerReadDocument(document)
+            }
+        }
+        return await domainRuntime.workspaceStore.workspaceSnapshot(workspaceID)
     }
 
     private nonisolated var routingPublicationTail: Task<Void, Never>? {
@@ -1047,6 +1118,20 @@ final class MCPHostRouteResources {
 
     nonisolated func hasHostTransport(_ candidate: MCPService) -> Bool {
         routeState.withLockUnchecked { $0.installedCatalog?.hostTransport === candidate }
+    }
+
+    nonisolated func reusableHostCatalog(
+        for service: MCPService,
+        routeToolSupport: MCPRouteToolSupport
+    ) -> MCPAppToolCatalogRegistration? {
+        routeState.withLockUnchecked { state in
+            guard let installed = state.installedCatalog,
+                  installed.ownsHostInteractions,
+                  installed.hostTransport === service,
+                  installed.routeToolSupport == routeToolSupport
+            else { return nil }
+            return installed.registration
+        }
     }
 
     /// Resolve only through the installed catalog's canonical execution adapter. The caller

@@ -5440,8 +5440,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
             let target = try await resolveReady(fixture)
             let id = UUID()
-            let reply = await fixture.service.handle(
-                .request(.submit(id: id, target: target, text: "trusted idle start"), bearerToken: token)
+            let reply = try await submitStartingProvider(
+                .request(.submit(id: id, target: target, text: "trusted idle start"), bearerToken: token),
+                in: fixture
             )
             guard case .receipt(id, .sent, true, true, true, _?, target, nil) = reply else {
                 return XCTFail("Expected trusted idle start, got \(reply)")
@@ -5690,7 +5691,11 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
             let createID = UUID()
             let createReq = Wire.Request.create(id: createID, workspaceID: fixture.workspace.id, text: "First message from Atlas")
-            let created = await fixture.service.handle(.request(createReq, bearerToken: token))
+            let created = try await createStartingProvider(
+                .request(createReq, bearerToken: token),
+                in: fixture,
+                host: window.agentModeViewModel.runtimeHost
+            )
             guard case .receipt(createID, .sent, true, true, true, let itemID?, let newTarget?, nil) = created else {
                 return XCTFail("Expected created session receipt, got \(created)")
             }
@@ -5736,6 +5741,17 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             let target = try await resolveReady(fixture)
 
+            // Immediate submit (when: nil) still refuses non-steerable running turns while after_turn queues.
+            let immediate = await fixture.service.handle(.request(
+                .submit(id: UUID(), target: target, text: "Immediate on non-steerable running turn"),
+                bearerToken: token
+            ))
+            guard case let .receipt(_, .busy, false, false, false, nil, nil, immediateReason?) = immediate else {
+                return XCTFail("Expected busy refusal for immediate submit on running OpenCode turn, got \(immediate)")
+            }
+            XCTAssertEqual(immediateReason.code, .notSendable)
+            XCTAssertFalse(session.hasDirectFollowUps)
+
             let afterTurnID = UUID()
             let reply = await fixture.service.handle(.request(
                 .submit(id: afterTurnID, target: target, text: "Queued politely after turn", when: .afterTurn),
@@ -5750,10 +5766,18 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertTrue(provider.promptedMessages.isEmpty, "Must not interrupt the active turn")
 
             // Complete the active turn; the queued after_turn message drains as the next idle turn.
-            await AgentSessionActor.run {
+            let priorRunID = await AgentSessionActor.run {
+                let id = session.runID
                 session.runState = .completed
                 _ = session.endCurrentRunAttempt(source: "test.afterTurn")
+                return id
             }
+            try await AsyncTestWait.waitUntil("after_turn follow-up launches its provider", timeout: 10) {
+                await AgentSessionActor.run {
+                    session.runID != nil && session.runID != priorRunID && session.acpController != nil
+                }
+            }
+            try await routeScriptedProvider(session)
             try await AsyncTestWait.waitUntil("after_turn follow-up drained and dispatched", timeout: 10) {
                 let hasFollowUps = await AgentSessionActor.run { session.hasDirectFollowUps }
                 return !hasFollowUps && !provider.promptedMessages.isEmpty
@@ -6505,10 +6529,14 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         /// Submits to an idle session, acknowledging the provider it starts. An early refusal returns as is.
         private func submitStartingProvider(_ request: Wire.Request, in fixture: Fixture) async throws -> Wire.Response {
+            try await submitStartingProvider(.request(request, bearerToken: nil), in: fixture)
+        }
+
+        private func submitStartingProvider(_ document: Wire.Document, in fixture: Fixture) async throws -> Wire.Response {
             let session = try fixture.liveSession()
             var settled: Wire.Response?
             let submission = Task { @MainActor in
-                let reply = await fixture.service.handle(request)
+                let reply = await fixture.service.handle(document)
                 settled = reply
                 return reply
             }
@@ -6517,6 +6545,32 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 return await AgentSessionActor.run { session.runID != nil && session.acpController != nil }
             }
             if settled == nil { try await routeScriptedProvider(session) }
+            return await submission.value
+        }
+
+        private func createStartingProvider(
+            _ document: Wire.Document,
+            in fixture: Fixture,
+            host: AgentSessionRuntimeHost
+        ) async throws -> Wire.Response {
+            let existingTabIDs = Set(host.scope.sessions.keys)
+            var settled: Wire.Response?
+            let submission = Task { @MainActor in
+                let reply = await fixture.service.handle(document)
+                settled = reply
+                return reply
+            }
+            var createdSession: AgentTabSession?
+            try await AsyncTestWait.waitUntil("create launches its provider") {
+                if settled != nil { return true }
+                createdSession = host.scope.sessions.values.first {
+                    !existingTabIDs.contains($0.tabID) && $0.runID != nil && $0.acpController != nil
+                }
+                return createdSession != nil
+            }
+            if settled == nil, let createdSession {
+                try await routeScriptedProvider(createdSession)
+            }
             return await submission.value
         }
 

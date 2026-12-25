@@ -612,18 +612,25 @@ extension ServerNetworkManager {
     /// The owner a call for this window would reach now, or nil if it's closed, closing or replaced.
     private func windowToolDispatchTarget(
         windowID: Int, catalogRegistrationHandle: MCPDomainToolRegistrationHandle, isModelRoute: Bool
-    ) async -> (window: ObjectIdentifier, server: ObjectIdentifier)? {
+    ) async -> (window: ObjectIdentifier, server: ObjectIdentifier, serverViewModel: ObjectIdentifier?)? {
         switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: windowID) {
         case .unavailable: return nil
         case let .available(owner):
             guard !owner.isClosing, owner.catalogHandle == catalogRegistrationHandle else { return nil }
-            return (ObjectIdentifier(owner), ObjectIdentifier(owner))
+            if windowID > 0 {
+                let inventory = MCPRoutingInventory.shared.snapshot
+                if let window = isModelRoute ? inventory.agentWindow(withID: windowID) : inventory.window(withID: windowID) {
+                    guard !window.isClosing, window.route === owner else { return nil }
+                    return (window.windowIdentity, ObjectIdentifier(owner), window.serverIdentity)
+                }
+            }
+            return (ObjectIdentifier(owner), ObjectIdentifier(owner), nil)
         case .unregistered:
             let inventory = MCPRoutingInventory.shared.snapshot
             guard windowID > 0,
                   let window = isModelRoute ? inventory.agentWindow(withID: windowID) : inventory.window(withID: windowID),
                   !window.isClosing else { return nil }
-            return (window.windowIdentity, window.serverIdentity)
+            return (window.windowIdentity, window.serverIdentity, window.serverIdentity)
         }
     }
 
@@ -642,7 +649,9 @@ extension ServerNetworkManager {
             isModelRoute: identity.modelRouteToken != nil
         ) else { return false }
         return target.window == identity.windowStateIdentity && target.server == identity.serverViewModelIdentity
-            && (expectedServerViewModelIdentity == nil || expectedServerViewModelIdentity == target.server)
+            && (expectedServerViewModelIdentity == nil
+                || expectedServerViewModelIdentity == target.server
+                || expectedServerViewModelIdentity == target.serverViewModel)
     }
 
     func validateToolDispatchAuthorization(

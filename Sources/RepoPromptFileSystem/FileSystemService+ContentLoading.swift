@@ -1306,6 +1306,16 @@ extension FileSystemService {
         ofRelativePath relativePath: String,
         workloadClass: ContentReadWorkloadClass = .unspecified
     ) async throws -> String? {
+        try await loadContentSnapshot(
+            ofRelativePath: relativePath,
+            workloadClass: workloadClass
+        ).content
+    }
+
+    package func loadContentSnapshot(
+        ofRelativePath relativePath: String,
+        workloadClass: ContentReadWorkloadClass = .unspecified
+    ) async throws -> (content: String?, modificationDate: Date?) {
         let lifecycleCorrelation = EditFlowPerf.currentLifecycleCorrelation
         EditFlowPerf.lifecycleEvent(
             EditFlowPerf.Lifecycle.FileSystem.contentLoadEntered,
@@ -1339,7 +1349,7 @@ extension FileSystemService {
         }
         if Self.hasAlwaysBinaryExtension(relativePath) {
             contentLoadOutcome = "unavailable"
-            return nil
+            return (nil, nil)
         }
 
         let preparationState = EditFlowPerf.begin(
@@ -1378,7 +1388,10 @@ extension FileSystemService {
                 do {
                     let content = try await loadContentSerialForTesting(request)
                     contentLoadOutcome = Self.telemetryOutcomeForSerialFallback(content)
-                    return content
+                    let modificationDate = contentLoadOutcome == ContentReadTelemetryOutcome.loaded.rawValue
+                        ? (try? FileContentFingerprintReader.fingerprint(atPath: request.absolutePath))?.modificationDate
+                        : nil
+                    return (content, modificationDate)
                 } catch {
                     contentLoadOutcome = error is CancellationError ? "cancelled" : "error"
                     throw error
@@ -1399,7 +1412,8 @@ extension FileSystemService {
             throw error
         }
         contentLoadOutcome = result.telemetryOutcome.rawValue
-        return result.content
+        let modificationDate = result.telemetryOutcome == .loaded ? result.modificationDate : nil
+        return (result.content, modificationDate)
     }
 
     /// For backward compatibility - delegates to the new implementation

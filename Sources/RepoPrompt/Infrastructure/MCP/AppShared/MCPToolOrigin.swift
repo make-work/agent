@@ -8,7 +8,7 @@ import RepoPromptShared
 /// saved context it works on.
 enum MCPToolOrigin {
     /// Set by the independent binder for one unbound outside-app call admitted without a tab.
-    @TaskLocal static var admittedUnboundCallID: UUID?
+    static let admittedUnboundCallID = BoxedTaskLocal<UUID?>(nil)
 
     /// A chat's own run, proven by the writer receipt its connection was bound with.
     case agentSession(MCPHostRouteResources.HostInvocation)
@@ -148,7 +148,7 @@ extension MCPHostRouteResources {
     /// Returns nil when the call's owner is gone. A run's connection never counts as an outside
     /// app, so a call from an ended run is refused instead of running with a client's rights.
     nonisolated func toolOrigin(_ invocation: ToolInvocationContext, unboundWorkspaceID: UUID? = nil) async -> MCPToolOrigin? {
-        if MCPToolOrigin.admittedUnboundCallID == invocation.invocationID {
+        if MCPToolOrigin.admittedUnboundCallID.get() == invocation.invocationID {
             guard let workspaceID = unboundWorkspaceID, !isClosing,
                   let connectionID = invocation.metadata.connectionID,
                   invocation.metadata.windowID == identity.routeID,

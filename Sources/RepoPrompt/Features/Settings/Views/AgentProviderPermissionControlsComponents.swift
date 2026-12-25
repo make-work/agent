@@ -2,12 +2,12 @@
 //  AgentProviderPermissionControlsComponents.swift
 //  RepoPrompt
 //
-//  Shared provider-native permission/tool controls used by Agent Permissions and
-//  CLI Providers. These views are intentionally stateless: callers own view models,
+//  Provider-native permission/tool controls used by Agent Permissions.
+//  These views are intentionally stateless: callers own view models,
 //  storage diagnostics, expansion state, and mutation closures.
 //
 //  SEARCH-HELPER: Shared provider permission controls, Codex tools runtime section,
-//  Claude tools runtime section, CLI Providers inline permissions
+//  Claude tools runtime section
 //
 
 import RepoPromptAIContracts
@@ -126,12 +126,27 @@ struct AgentProviderToolsRuntimeDisclosure: View {
                 .buttonStyle(.plain)
 
                 if isExpanded {
-                    AgentProviderToolsRuntimeControls(
-                        providerID: providerID,
-                        binding: binding,
-                        onApplyCodexToolSettingMutation: onApplyCodexToolSettingMutation,
-                        onApplyClaudeToolSettingMutation: onApplyClaudeToolSettingMutation
-                    )
+                    VStack(alignment: .leading, spacing: AgentPermissionSettingsLayout.controlSpacing) {
+                        switch providerID {
+                        case .codex:
+                            if let codexTools = binding.codexTools {
+                                CodexProviderToolsRuntimeSection(
+                                    tools: codexTools,
+                                    onApplyMutation: onApplyCodexToolSettingMutation
+                                )
+                            }
+                        case .claude:
+                            if let claudeTools = binding.claudeTools {
+                                ClaudeProviderToolsRuntimeSection(
+                                    tools: claudeTools,
+                                    onApplyMutation: onApplyClaudeToolSettingMutation
+                                )
+                            }
+                        case .openCode, .cursor, .grokBuild, .antigravity, .devin:
+                            EmptyView()
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 6)
                     .transition(.opacity)
                 }
@@ -145,37 +160,6 @@ struct AgentProviderToolsRuntimeDisclosure: View {
         case .claude: binding.claudeTools != nil
         case .openCode, .cursor, .grokBuild, .antigravity, .devin: false
         }
-    }
-}
-
-struct AgentProviderToolsRuntimeControls: View {
-    let providerID: AgentProviderBindingID
-    let binding: AgentProviderControlsBinding
-    let onApplyCodexToolSettingMutation: (CodexToolSettingMutation) -> Void
-    let onApplyClaudeToolSettingMutation: (ClaudeToolSettingMutation) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: AgentPermissionSettingsLayout.controlSpacing) {
-            switch providerID {
-            case .codex:
-                if let codexTools = binding.codexTools {
-                    CodexProviderToolsRuntimeSection(
-                        tools: codexTools,
-                        onApplyMutation: onApplyCodexToolSettingMutation
-                    )
-                }
-            case .claude:
-                if let claudeTools = binding.claudeTools {
-                    ClaudeProviderToolsRuntimeSection(
-                        tools: claudeTools,
-                        onApplyMutation: onApplyClaudeToolSettingMutation
-                    )
-                }
-            case .openCode, .cursor, .grokBuild, .antigravity, .devin:
-                EmptyView()
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

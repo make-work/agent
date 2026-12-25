@@ -88,10 +88,10 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let conversationID = "restored-oversight-thread"
             let rolloutPath = "/tmp/restored-oversight-rollout.jsonl"
 
-            let registration: MCPDomainToolRegistrationResult
+            let catalogHandle: MCPDomainToolRegistrationHandle
             do {
                 try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
-                registration = try await AppDomainRuntimeComposition.shared.register(
+                catalogHandle = try await window.mcpServer.routeResources.registerCatalog(
                     window.mcpServer.windowMCPToolCatalogService
                 )
             } catch {
@@ -109,7 +109,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     connectionID: connectionID,
                     windowID: window.windowID
                 )
-                await AppDomainRuntimeComposition.shared.unregister(registration.handle)
+                await window.mcpServer.routeResources.unregisterCatalog(catalogHandle)
+                await window.tearDown()
                 WindowStatesManager.shared.unregisterWindowState(window)
             }
 
@@ -1048,6 +1049,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             var laneControllers: [UUID: MonitorFakeNativeController] = [:]
             var laneConnections: [UUID] = []
             let runtime = AppDomainRuntimeComposition.shared.runtime
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             let window = if contractJourney {
                 WindowState(
                     domainRuntime: runtime, visibleAgentProviderResources: .live(),
@@ -1064,6 +1067,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 WindowState(domainRuntime: runtime)
             }
             WindowStatesManager.shared.registerWindowState(window)
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
             WindowStatesManager.shared.attachAgentSessionLinkBridge()
             let bridge = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared }
             let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
@@ -1091,7 +1095,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             var initialSystemWorkspace: WorkspaceModel?
             var initialSystemStorage: DomainWorkspaceSnapshot?
             var initialSystemFixtureSessions: [UUID] = []
-            let registration = try await AppDomainRuntimeComposition.shared.register(window.mcpServer.windowMCPToolCatalogService)
             let cleanup: @MainActor () async -> Void = {
                 await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
                 await manager.debugSetAfterBecomeOverseerProofRegistrationForTesting(nil)
@@ -1187,10 +1190,11 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                         XCTFail("Fixture storage cleanup failed: \(error)")
                     }
                 }
-                await AppDomainRuntimeComposition.shared.unregister(registration.handle)
                 WindowStatesManager.shared.unregisterWindowState(window)
             }
             do {
+                let windowToolsEnabled = await window.mcpServer.setWindowToolsEnabled(true)
+                XCTAssertTrue(windowToolsEnabled, "Window MCP catalog must register cleanly through the independent host route")
                 await window.workspaceManager.awaitInitialized()
                 let observerTab = UUID()
                 let targetTab = UUID()

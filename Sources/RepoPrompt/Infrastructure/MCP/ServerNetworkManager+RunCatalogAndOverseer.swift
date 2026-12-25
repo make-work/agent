@@ -187,8 +187,11 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
     private func hasCurrentEndpoint(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         if let registration = independentRegistration {
             guard let owner = registration.routeOwner,
-                  ObjectIdentifier(owner) == windowIdentity.windowStateIdentity,
+                  !owner.isClosing,
                   ObjectIdentifier(owner) == windowIdentity.serverViewModelIdentity,
+                  (ObjectIdentifier(owner) == windowIdentity.windowStateIdentity
+                      || MCPRoutingInventory.shared.snapshot.window(withID: endpoint.windowID)
+                          .map { $0.route === owner && $0.windowIdentity == windowIdentity.windowStateIdentity } == true),
                   owner.catalogHandle == windowIdentity.catalogRegistrationHandle else { return false }
             return owner.registeredModelObserverEndpoint(
                 registration: registration, connectionID: routeToken.connectionID,
@@ -199,7 +202,10 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
         guard !inventory.isTerminating,
               let window = inventory.window(withID: endpoint.windowID),
               window.windowIdentity == windowIdentity.windowStateIdentity,
-              window.serverIdentity == windowIdentity.serverViewModelIdentity,
+              (window.serverIdentity == windowIdentity.serverViewModelIdentity
+                  || (!window.route.isClosing
+                      && ObjectIdentifier(window.route) == windowIdentity.serverViewModelIdentity
+                      && window.route.catalogHandle == windowIdentity.catalogRegistrationHandle)),
               window.route.runRouteBindings.hasCurrentMapping(
                   runID: routeToken.runID, connectionID: routeToken.connectionID, expectedTabID: endpoint.tabID
               ),

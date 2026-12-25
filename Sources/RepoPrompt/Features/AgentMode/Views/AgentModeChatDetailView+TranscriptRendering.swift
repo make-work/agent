@@ -329,13 +329,22 @@ extension AgentTranscriptPaneView {
                 {
                     markSmoothPinnedSendLayoutMutation("presentationRevisionChangedWhileStreaming")
                 }
-                let isStreamingSameTabRevisionBump = oldSignal.tabID == newSignal.tabID
-                    && oldSignal.bindingsHydrated
-                    && newSignal.bindingsHydrated
-                    && runInteractionSnapshot.runState.isActive
+                let alreadyRemountedOrFreshOnActivation: Bool = if #available(macOS 15.0, *) {
+                    true
+                } else {
+                    activationRepaintRemountCount > 0
+                }
+                let skipSameTabRevisionRemount = AgentTranscriptActivationRepaintRemountPolicy
+                    .shouldSkipSameTabHydratedRevisionRemount(
+                        oldSignal: oldSignal,
+                        newSignal: newSignal,
+                        isRunActive: runInteractionSnapshot.runState.isActive,
+                        hasMountedTranscript: transcriptSnapshot.panePresentation == .transcript,
+                        alreadyRemountedOrFreshOnActivation: alreadyRemountedOrFreshOnActivation
+                    )
                 let justMountedTranscriptScrollView = transcriptSnapshot.panePresentation == .transcript
                     && (oldSignal.tabID != newSignal.tabID || (!oldSignal.bindingsHydrated && newSignal.bindingsHydrated))
-                if !isStreamingSameTabRevisionBump,
+                if !skipSameTabRevisionRemount,
                    let remountKey = AgentTranscriptActivationRepaintRemountPolicy.remountKey(
                        oldSignal: oldSignal,
                        newSignal: newSignal,

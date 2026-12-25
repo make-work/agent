@@ -993,6 +993,110 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
     }
 
+    func testHeldRequiredSaveRetriesWhenConcurrentContentMutationArrivesOnSameSession() async throws {
+        for mutatesItems in [false, true] {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let firstWrite = TestReleaseFence(name: "required save superseded by concurrent content mutation")
+            defer { firstWrite.release() }
+            var writeCount = 0
+            var writtenPayloads: [AgentSession] = []
+            f.scope.persistence.saver = { payload, workspace, count in
+                writeCount += 1
+                writtenPayloads.append(payload)
+                if writeCount == 1 {
+                    await firstWrite.enterAndWait()
+                }
+                return try await AgentSessionDataService.shared.saveAgentSession(
+                    payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                )
+            }
+
+            var phases: [AgentSessionRequiredSavePhase] = []
+            let work = Task {
+                await f.scope.persistence.flushSaveRequired(
+                    for: f.session.tabID,
+                    workspaceID: f.placement.workspace.id,
+                    observingSavePhase: { phases.append($0) }
+                )
+            }
+            guard await firstWrite.waitUntilEntered() else { return }
+
+            let revisionBefore = f.session.sourceItemsRevision
+            let generationBefore = f.session.persistenceMutationGeneration
+            if mutatesItems {
+                f.session.appendItem(.user("Concurrent during save"))
+                XCTAssertNotEqual(f.session.sourceItemsRevision, revisionBefore)
+            } else {
+                f.session.selectedModelRaw = "updated-during-save"
+                f.session.isDirty = true
+                XCTAssertEqual(f.session.sourceItemsRevision, revisionBefore)
+            }
+            XCTAssertNotEqual(f.session.persistenceMutationGeneration, generationBefore)
+
+            firstWrite.release()
+            try await work.value.get()
+
+            XCTAssertEqual(writeCount, 2)
+            XCTAssertFalse(f.session.isDirty)
+            let expectedBinding = try XCTUnwrap(f.session.currentRestorationBindingToken)
+            XCTAssertEqual(phases, [.beforeWrite, .writeMayHaveCommitted, .writeReturned, .durablySaved(expectedBinding)])
+            if mutatesItems {
+                try await f.assertSaved(
+                    name: "Headless persistence",
+                    messages: ["Persist me without a window", "A real saved response", "Concurrent during save"]
+                )
+            } else {
+                XCTAssertEqual(writtenPayloads.last?.agentModel, "updated-during-save")
+            }
+        }
+    }
+
+    func testHeldRequiredSaveDoesNotRetryWhenSessionIsRenamedDuringWrite() async throws {
+        for renameViaRuntime in [true, false] {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let firstWrite = TestReleaseFence(name: "required save superseded by concurrent rename")
+            defer { firstWrite.release() }
+            var writeCount = 0
+            f.scope.persistence.saver = { payload, workspace, count in
+                writeCount += 1
+                if writeCount == 1 {
+                    await firstWrite.enterAndWait()
+                }
+                return try await AgentSessionDataService.shared.saveAgentSession(
+                    payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                )
+            }
+
+            var phases: [AgentSessionRequiredSavePhase] = []
+            let work = Task {
+                await f.scope.persistence.flushSaveRequired(
+                    for: f.session.tabID,
+                    workspaceID: f.placement.workspace.id,
+                    observingSavePhase: { phases.append($0) }
+                )
+            }
+            guard await firstWrite.waitUntilEntered() else { return }
+
+            if renameViaRuntime {
+                f.scope.persistence.rename(f.session, to: "Renamed during save")
+            } else {
+                f.placement.tabName = "Renamed in tab"
+                f.session.isDirty = true
+            }
+            firstWrite.release()
+
+            guard case .failure = await work.value else {
+                return XCTFail("A required save superseded by a concurrent rename must report an unconfirmed write instead of retrying")
+            }
+            f.session.saveDebounceTask?.cancel()
+            XCTAssertEqual(writeCount, 1)
+            XCTAssertEqual(phases, [.beforeWrite, .writeMayHaveCommitted, .writeReturned])
+            XCTAssertTrue(f.session.isDirty)
+        }
+    }
+
     func testHostDrainRetainsRealFailedSaveUntilExplicitRecovery() async throws {
         let f = try Fixture()
         let membership = try XCTUnwrap(f.scope.membership(of: f.session)).identity

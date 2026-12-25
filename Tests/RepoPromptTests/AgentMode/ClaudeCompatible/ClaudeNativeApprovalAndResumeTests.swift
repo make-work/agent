@@ -4016,6 +4016,77 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await cleanup(f)
     }
 
+    func testUnregisteredAdoptedRouteAcceptsOnlyWithoutBoundRouteAndRefusesBoundConsumedOrForeignTokens() async throws {
+        struct ForeignCleanupToken: ClaudeControllerRoutingCleanupToken {}
+
+        let f = try await fixture()
+        let route = f.harness.host.runtimeHost.route
+        let runID = try XCTUnwrap(f.session.runID)
+        let coordinator = f.harness.host.claudeCoordinator
+
+        XCTAssertNil(f.listener.routingCleanup)
+        XCTAssertEqual(
+            coordinator.prepareAdoptedRunRoute(session: f.session, runID: runID, attemptID: UUID(), cleanup: nil),
+            .unchanged
+        )
+
+        let receipt = MCPRunRoutingCleanupReceipt(
+            managerIdentity: ObjectIdentifier(ServerNetworkManager.shared),
+            policyID: UUID(),
+            runID: runID,
+            routeID: route.identity.routeID,
+            routingAuthorityGeneration: 1,
+            routingWaitGeneration: nil,
+            routeOwner: route
+        )
+        let pendingToken = try XCTUnwrap(route.runRouteBindings.beginPendingPolicy(
+            connectionID: UUID(),
+            runID: runID,
+            windowID: route.identity.routeID,
+            cleanupReceipt: receipt
+        ))
+        _ = pendingToken
+        XCTAssertEqual(
+            coordinator.prepareAdoptedRunRoute(session: f.session, runID: runID, attemptID: UUID(), cleanup: nil),
+            .refused,
+            "Unregistered adoption must fail closed when a bound or pending MCP route exists for the run"
+        )
+
+        route.runRouteBindings.consumeCleanup(receipt)
+        XCTAssertTrue(receipt.isConsumed)
+        XCTAssertEqual(
+            coordinator.prepareAdoptedRunRoute(session: f.session, runID: runID, attemptID: UUID(), cleanup: .registered([receipt])),
+            .refused,
+            "Consumed cleanup receipts must remain refused"
+        )
+        XCTAssertEqual(
+            coordinator.prepareAdoptedRunRoute(session: f.session, runID: runID, attemptID: UUID(), cleanup: nil),
+            .unchanged
+        )
+
+        let standalone = ClaudeAgentModeCoordinator.HostCapabilities(
+            isSessionCurrent: { [session = f.session] in $0 === session },
+            requestUIRefresh: { _, _ in },
+            scheduleSave: { _ in },
+            stageClaudeResumeRecoveryHandoff: { _ in true },
+            prependPendingHandoff: { text, _ in text },
+            decorateAgentSessionLinkPrompt: { text, _, _ in .init(text: text, claim: nil, mustAbortDispatch: false) },
+            acquireAgentSessionLinkPhysicalDispatch: { _, _ in true },
+            recordAgentSessionLinkPhysicalDispatchNotAttempted: { _, _ in },
+            recordAgentSessionLinkPhysicalDispatchFailure: { _, _ in },
+            acceptAgentSessionLinkPromptClaim: { _, _, _ in }
+        )
+        XCTAssertEqual(standalone.prepareAdoptedRunRoute(f.session, runID, UUID(), nil), .unchanged)
+        XCTAssertEqual(standalone.prepareAdoptedRunRoute(f.session, UUID(), UUID(), nil), .refused)
+        XCTAssertEqual(standalone.prepareAdoptedRunRoute(f.session, runID, UUID(), .registered([receipt])), .refused)
+
+        f.listener.routingCleanup = ForeignCleanupToken()
+        try await feed(assistant("foreign cleanup token"), f.controller)
+        await until("unrecognized routing cleanup token is refused and retired") { f.session.claudeController == nil }
+        XCTAssertEqual(f.session.runState, .failed)
+        await cleanup(f)
+    }
+
     func testNextProviderAttemptWaitsForPriorTerminalPublication() async throws {
         let f = try await fixture(mcp: true)
         let gate = Gate()

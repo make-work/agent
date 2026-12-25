@@ -479,30 +479,66 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         let sessionURL = dir.appendingPathComponent("windowSessions.json")
         let liveStateURL = dir.appendingPathComponent("AgentsMap/live-state.json")
         let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: sessionURL)
+        let captureCount = OSAllocatedUnfairLock(initialState: 0)
         let projection = AgentsMapLiveStateProjection(
             fileURL: liveStateURL,
             debounceNanoseconds: 20_000_000,
             registerAsActive: false,
             captureSnapshot: { [weak manager] in
-                await manager?.captureAgentsMapLiveStateContent()
+                let content = await manager?.captureAgentsMapLiveStateContent()
+                captureCount.withLock { $0 += 1 }
+                return content
             }
         )
 
+        func waitUntil(
+            timeoutNanoseconds: UInt64 = 5_000_000_000,
+            condition: () async -> Bool
+        ) async throws -> Bool {
+            let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
+            while DispatchTime.now().uptimeNanoseconds < deadline {
+                if await condition() {
+                    return true
+                }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return await condition()
+        }
+
         projection.start()
-        try await Task.sleep(nanoseconds: 80_000_000)
+        let wroteInitial = try await waitUntil { await projection.recordedWriteCount() == 1 }
+        XCTAssertTrue(wroteInitial, "Initial debounced projection write did not finish in time")
         let countAfterStart = await projection.recordedWriteCount()
         XCTAssertEqual(countAfterStart, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: liveStateURL.path))
 
         // Repeated dirty signals with unchanged state produce zero extra disk writes.
+        let capturesAfterStart = captureCount.withLock { $0 }
         projection.markDirty()
         projection.markDirty()
-        try await Task.sleep(nanoseconds: 80_000_000)
+        let capturedNoOp = try await waitUntil { captureCount.withLock { $0 } > capturesAfterStart }
+        XCTAssertTrue(capturedNoOp, "Debounced capture after markDirty did not finish in time")
         let countAfterNoOp = await projection.recordedWriteCount()
         XCTAssertEqual(countAfterNoOp, 1)
+
+        // Rapid stop() -> start() must not cancel the new generation or strand hasScheduledFlush.
+        let capturesBeforeRestart = captureCount.withLock { $0 }
+        projection.stop()
+        projection.start()
+        let capturedAfterRestart = try await waitUntil { captureCount.withLock { $0 } > capturesBeforeRestart }
+        XCTAssertTrue(capturedAfterRestart, "Debounced capture after stop/start restart did not finish in time")
+        let countAfterRestart = await projection.recordedWriteCount()
+        XCTAssertEqual(countAfterRestart, 1)
 
         projection.freezeForTermination()
         let flushedAfterFreeze = await projection.flushNow()
         XCTAssertFalse(flushedAfterFreeze)
+    }
+
+    func testLiveStateProjectionAndDirectSendShareProcessAppEpoch() {
+        let projection = AgentsMapLiveStateProjection(registerAsActive: false, captureSnapshot: { nil })
+        let service = AppDomainRuntimeComposition.makeAgentsMapDirectSendService()
+        XCTAssertEqual(projection.appEpoch, AppDomainRuntimeComposition.appEpoch)
+        XCTAssertEqual(service.epoch, AppDomainRuntimeComposition.appEpoch)
     }
 }

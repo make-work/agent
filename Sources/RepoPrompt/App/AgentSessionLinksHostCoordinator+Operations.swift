@@ -208,16 +208,25 @@ extension AgentSessionLinksHostCoordinator {
         census: AnyPublisher<Void, Never>? = nil,
         onChange: @escaping @AgentSessionActor () -> Void
     ) -> AgentSessionLinkObservationToken {
+        let invalidated = OSAllocatedUnfairLock(initialState: false)
         let publishers = [
             session.runStateDidChangeSignal.map { _ in () }.eraseToAnyPublisher(),
             session.itemsDidChangeSignal
                 .throttle(for: .seconds(1), scheduler: DispatchQueue.global(), latest: true).eraseToAnyPublisher(),
             session.monitorObservationSignal.eraseToAnyPublisher()
         ] + session.interactionStatePublishers(includeHookGate: false) + (census.map { [$0] } ?? [])
-        let cancellable = Publishers.MergeMany(publishers).sink { _ in
-            Task { await Self.invokeObservationChange(onChange) }
+        let cancellable = Publishers.MergeMany(publishers)
+            .prepend(())
+            .sink { _ in
+                Task { @AgentSessionActor in
+                    guard !invalidated.withLock({ $0 }) else { return }
+                    onChange()
+                }
+            }
+        return AgentSessionLinkObservationToken {
+            invalidated.withLock { $0 = true }
+            cancellable.cancel()
         }
-        return AgentSessionLinkObservationToken { cancellable.cancel() }
     }
 
     private static func invokeObservationChange(_ onChange: @escaping @AgentSessionActor () -> Void) {

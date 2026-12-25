@@ -273,6 +273,13 @@ package final class AgentSessionDraftRuntime {
         }
     }
 
+    /// Runs `body` without recording synthetic intermediate composer mutations to `UnsentText.json`.
+    package func suppressingComposerInputChanges(for tabID: UUID, _ body: () -> Void) {
+        let inserted = restoringTakeoverTabs.insert(tabID).inserted
+        defer { if inserted { restoringTakeoverTabs.remove(tabID) } }
+        body()
+    }
+
     /// Runs on every keystroke.
     package func composerInputChanged(_ session: AgentTabSession) {
         if writingDraftTabID != session.tabID, scope?.sessions[session.tabID] === session { refreshCachedDraft(session.tabID) }

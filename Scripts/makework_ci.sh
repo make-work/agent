@@ -74,7 +74,7 @@ notarize|notarize-dmg|notary-status)
         request=(submit "$private/submit.zip" --wait --timeout 90m)
     elif [[ $1 == notarize-dmg ]]; then
         unset SUBMISSION_ID
-        request=(submit "$RUNNER_TEMP/return/MakeWork-Agent-arm64.dmg" --wait --timeout 90m)
+        request=(submit "$RUNNER_TEMP/return/Minibrain-Agent-arm64.dmg" --wait --timeout 90m)
     else
         request=(info "$SUBMISSION_ID")
     fi

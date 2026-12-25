@@ -260,16 +260,20 @@ final class AgentTabSessionSubStatesTests: XCTestCase {
         session.acpSteeringAttemptLedger = ledger
         session.runState = .running
 
-        let waitingTurn = AgentQueuedComposerTurn(
-            displayText: "second", tags: [], workflow: nil, workflowGeneration: 0, delivery: .steerWhenReady
-        )
-        session.pendingInstructions = [.init(providerText: "second", localDraftText: "second", queuedTurn: waitingTurn)]
-
         var checks = 0
         session.onSteerWhenReady = { checked in
             XCTAssertTrue(checked === session)
             checks += 1
         }
+
+        let waitingTurn = AgentQueuedComposerTurn(
+            displayText: "second", tags: [], workflow: nil, workflowGeneration: 0, delivery: .steerWhenReady
+        )
+        session.pendingInstructions = [.init(providerText: "second", localDraftText: "second", queuedTurn: waitingTurn)]
+        // Drain the ready check scheduled by queueing `waitingTurn` before verifying slot release.
+        await Task { @MainActor in }.value
+        XCTAssertEqual(checks, 1)
+        checks = 0
 
         let steer1 = AgentTabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: nil, targetRunAttemptID: ownership.attemptID, providerText: "first",

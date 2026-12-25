@@ -1162,6 +1162,9 @@ struct AgentTranscriptPaneView: View {
     #endif
 
     var body: some View {
+        #if DEBUG
+            let _ = agentModeVM.perfRecorder.increment("ui.body.agentTranscriptPane", tabID: currentTabID)
+        #endif
         chatTranscript
     }
 }

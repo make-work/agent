@@ -146,7 +146,10 @@ struct AgentSessionResidentInput {
         case .blocked(.providerSwitchUnconfirmed), .blocked(.providerHandoverNeedsReview):
             return (.needsApproval, .providerReview)
         case .blocked:
-            return (.busy, .notSendable)
+            if case .blocked = residentAdmission(session, direct: true, when: .afterTurn) {
+                return (.busy, .notSendable)
+            }
+            return nil
         default:
             return nil
         }

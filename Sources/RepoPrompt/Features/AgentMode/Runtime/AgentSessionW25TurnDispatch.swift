@@ -957,17 +957,19 @@ extension AgentSessionRuntimeHost {
                 id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
             )
             guard case let .claimed(claim) = bridge.claim(attempt) else { return .retry }
-            let isCurrent: () -> Bool = {
+            let sessionIsCurrent: () -> Bool = {
                 self.routeID == endpoint.windowID && !self.route.isClosing
                     && self.scope.sessions[tabID] === session && stopFence.permitsStart(of: session)
                     && self.w25RequiredLinks.agentSessionLinkObserverEndpoint(tabID: tabID) == endpoint
-                    && self.scope.submissions.isCurrent(claim)
                     && !deletion.isPermanentlyDeleted(sessionID: expectedSessionID)
                     && !deletion.isDeletionInProgress(sessionID: expectedSessionID)
                     && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
                         session: session, endpointMatchesGrant: true, isClosing: false, ignoresComposerSubmissionInFlight: true,
                         ignoresProviderSwitchStalenessAfterAcceptance: true
                     )) == nil
+            }
+            let isCurrent: () -> Bool = {
+                sessionIsCurrent() && self.scope.submissions.isCurrent(claim)
             }
             let revalidateWindow: () async throws -> Void = {
                 guard await windowIsOpen(), isCurrent() else { throw CancellationError() }
@@ -987,7 +989,9 @@ extension AgentSessionRuntimeHost {
                 )
             }
             let result = Self.w25DelegationDecisionOutcome(outcome)
-            if case .indeterminate = result, !Task.isCancelled, isCurrent() {
+            // `persistAndStartNoncomposerTurn` releases `claim` before returning `.persistenceIndeterminate`,
+            // so check session/window currency without requiring the already-released submit claim.
+            if case .indeterminate = result, !Task.isCancelled, sessionIsCurrent() {
                 AgentSessionComposerSubmitRuntime.recordIndeterminateApprovalSave(for: session)
             }
             return result

@@ -78,16 +78,21 @@ private actor MCPTabClientLeaseCache {
 
     func lease(for context: DomainContextIdentity) async throws -> AgentHostWorkspaceResources.Lease {
         let workspaceID = context.workspaceID
-        let snapshot: DomainWorkspaceSnapshot? = if let canonical = await store.canonicalWorkspaceSnapshot(workspaceID) {
-            canonical
-        } else {
-            await store.workspaceSnapshot(workspaceID)
-        }
+        let (snapshot, snapshotAuthority): (DomainWorkspaceSnapshot?, AgentHostWorkspaceResources.SnapshotAuthority) =
+            if let canonical = await store.canonicalWorkspaceSnapshot(workspaceID) {
+                (canonical, .canonical)
+            } else {
+                (await store.workspaceSnapshot(workspaceID), .readOverlay)
+            }
         guard let snapshot, snapshot.health != .removed else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let paths = snapshot.document.metadata.canonicalLoadableRepoPaths
-        if let cached = entries[workspaceID], cached.lease.rootsAreCurrent, cached.paths == paths {
+        if let cached = entries[workspaceID],
+           cached.lease.rootsAreCurrent,
+           cached.lease.snapshotAuthority == snapshotAuthority,
+           cached.paths == paths
+        {
             if cached.lease.hasEveryFolder {
                 return cached.lease
             }
@@ -115,7 +120,8 @@ private actor MCPTabClientLeaseCache {
         let fileSystemSettings = settings.fileSystemSettingsSnapshot()
         do {
             let lease = try await resources.prepareVisibleWorkspace(
-                snapshot, fileSystemSettings: fileSystemSettings, keepsAvailableFolders: true, isCurrent: { true }
+                snapshot, fileSystemSettings: fileSystemSettings, keepsAvailableFolders: true,
+                authority: snapshotAuthority, isCurrent: { true }
             )
             let previous = entries.updateValue(
                 Entry(lease: lease, attachment: await resources.runtimeAttachment, paths: paths),
@@ -240,11 +246,14 @@ extension MCPHostRouteResources {
         }
         var tab: ComposeTabState
         if let hint = metadata.tabContextHint {
+            guard hint.workspaceID.map({ $0 == workspaceID }) ?? true else {
+                throw MCPError.invalidParams("Tab context '\(hint.tabID)' is not available in this workspace.")
+            }
+            _ = await ensureWindowReadWorkspaceRegistered(workspaceID: workspaceID, tabID: hint.tabID)
             let content = MCPTabContent(
                 context: .init(workspaceID: workspaceID, contextID: hint.tabID), store: resources.store, namedWindow: nil
             )
-            guard hint.workspaceID.map({ $0 == workspaceID }) ?? true,
-                  let named = try await content.workspace().composeTabs.first(where: { $0.id == hint.tabID })
+            guard let named = try await content.workspace().composeTabs.first(where: { $0.id == hint.tabID })
             else { throw MCPError.invalidParams("Tab context '\(hint.tabID)' is not available in this workspace.") }
             tab = named
         } else if buildsContext {
@@ -258,6 +267,7 @@ extension MCPHostRouteResources {
             }
             tab = try await addBlankTab(to: workspaceID, connectionID: connectionID, store: resources.store, isCurrent: isCurrent)
         } else if MCPBoundTab.allowsUnboundCall(tool: tool, args: args) {
+            _ = await ensureWindowReadWorkspaceRegistered(workspaceID: workspaceID)
             return true
         } else {
             throw MCPError.invalidParams(MCPBoundTab.unboundRefusalMessage(tool: tool, name: name))
@@ -558,9 +568,10 @@ extension MCPBoundTab {
                 try await validate()
                 return reply
             }
+            let isRunlessOneShotHint = connection.map { !$0.isRegistered && $0.runID == nil } ?? false
             let reply = try await MCPFileToolProvider.executeContentRead(toolName: name, args: args, authority: .init(
                 metadata: invocation.metadata, lookupContext: source.lookup, store: source.files,
-                isRunlessOneShotHint: false, validate: validate,
+                isRunlessOneShotHint: isRunlessOneShotHint, validate: validate,
                 readFile: MCPFileReadResources.readFile(in: source.files, messageScope: .visibleWorkspace),
                 readArtifact: { requested, translated, start, count, _, lookup, worktreeScope in
                     try await MCPWorkspaceFileRead.selectedGitArtifact(
@@ -1255,6 +1266,9 @@ struct MCPTabContent {
             workspace.composeTabs[index].selection = change(workspace.composeTabs[index].selection)
         }
         guard let tab = workspace.composeTabs.first(where: { $0.id == tabID }) else { throw unavailable }
+        if let connection = origin.connection {
+            origin.route.updateBoundSelection(tab.selection, for: connection)
+        }
         return tab.selection
     }
 
@@ -1273,6 +1287,9 @@ struct MCPTabContent {
             return change(latest)
         }
         guard let saved else { throw MCPFileToolAuthorityFailure.superseded }
+        if let connection = origin.connection {
+            origin.route.updateBoundSelection(saved.after, revision: saved.revision, for: connection)
+        }
         return saved.after
     }
 

@@ -1436,8 +1436,21 @@ final class MCPTabClientHostToolTests: XCTestCase {
 
                 let read = try await catalogCall(fixture, "read_file", ["path": .string("Read.swift")], from: connectionID, tab: fixture.otherTabID)
                 XCTAssertEqual(read.objectValue?["content"], .string("let read = 1\n"), "\(read)")
+                let tabsAfterRead = try await fixture.savedWorkspace().composeTabs
+                XCTAssertEqual(
+                    tabsAfterRead.first { $0.id == fixture.otherTabID }?.selection.selectedPaths.count,
+                    0,
+                    "A one-shot unbound read does not auto-select in the named tab"
+                )
+                _ = try await catalogCall(
+                    fixture,
+                    "manage_selection",
+                    ["op": .string("add"), "paths": .array([.string("Read.swift")])],
+                    from: connectionID,
+                    tab: fixture.otherTabID
+                )
                 let tabs = try await fixture.savedWorkspace().composeTabs
-                XCTAssertEqual(tabs.first { $0.id == fixture.otherTabID }?.selection.selectedPaths.count, 1, "The read file is selected in the named tab")
+                XCTAssertEqual(tabs.first { $0.id == fixture.otherTabID }?.selection.selectedPaths.count, 1, "Explicit selection applies to the named tab")
 
                 await assertThrows("bind_context") {
                     _ = try await catalogCall(fixture, "manage_selection", ["op": .string("get")], from: connectionID)
@@ -2186,11 +2199,11 @@ final class MCPTabClientHostToolTests: XCTestCase {
                     if !isOwnTab {
                         let createdTab = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
                         let created = try XCTUnwrap(createdTab)
-                        try await fixture.changeRecord { workspace in
-                            if !workspace.composeTabs.contains(where: { $0.id == created.id }) {
-                                workspace.composeTabs.append(created)
-                            }
-                        }
+                        window.workspaceManager.markWorkspaceDirty(workspaceID: workspaceID)
+                        _ = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
+                        await window.workspaceManager.debugDrainScheduledSaves()
+                        let savedTabs = try await fixture.savedWorkspace().composeTabs
+                        XCTAssertTrue(savedTabs.contains(where: { $0.id == created.id }))
                         clients = Fixture(
                             runtime: fixture.runtime, route: fixture.route,
                             context: .init(workspaceID: workspaceID, contextID: created.id),
