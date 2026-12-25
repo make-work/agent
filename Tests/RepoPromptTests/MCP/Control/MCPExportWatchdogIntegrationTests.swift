@@ -4468,7 +4468,7 @@ import XCTest
                     )
                     let manager = fixture.networkManager
                     let endpoint = try fixture.endpointA()
-                    let traceDefaults = UserDefaults.standard
+                    let traceDefaults = MCPFilesystemIdentity.current.preferences
                     let traceKey = "enableMCPResponseDeliveryTrace"
                     let priorTraceValue = traceDefaults.object(forKey: traceKey)
                     let clock = MCPExportWatchdogManualClock()
