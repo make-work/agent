@@ -1,0 +1,94 @@
+name: Build 17 launch
+
+# Temporary. Opens a build 73 profile with the app built from APP_COMMIT, then with build 73 again.
+# The launch job takes its script from the branch head, so re-running that job alone tries a fixed script
+# on the app this run already built.
+on:
+  push:
+    branches: [ci/build17-launch]
+    paths: [.github/workflows/build17-launch.yml]
+
+concurrency:
+  group: build17-launch
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  APP_COMMIT: be6cf05e649f9c628a6cb0de6427bf8a5caec380
+
+jobs:
+  build:
+    name: Build the app
+    runs-on: macos-26
+    timeout-minutes: 100
+    env:
+      MAKEWORK_PRODUCT: minibrain-agent
+      REPOPROMPT_GENERATE_DSYMS: '0'
+      REPOPROMPT_CLEAN_PUBLIC_SWIFTPM_BUILDS: '0'
+      RELEASE_ALLOW_ADHOC_SIGNING: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.APP_COMMIT }}
+          persist-credentials: false
+      # A release opens data only when it carries the Developer ID signature, which needs secrets. This copy
+      # skips that one question. It keeps the `.candidate` identifier, which the app also refuses, until the
+      # launch job renames it on a disposable machine.
+      - name: Lift the signature check in this copy only
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('Sources/RepoPrompt/App/MinibrainProfileBootstrap.swift')
+          text = path.read_text()
+          check = 'isMakeWorkSigned: { SecureKeyValueStorageFactory.isMakeWorkDeveloperIDSigned }'
+          assert text.count(check) == 1
+          path.write_text(text.replace(check, 'isMakeWorkSigned: { true }'))
+          PY
+          git diff
+      - name: Compile
+        run: |
+          set -o pipefail
+          Scripts/build_swiftpm_release_products.sh "$PWD/.build/public-release-products/release" arm64 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - name: List compile errors
+        if: failure()
+        run: grep -E 'error:' "$RUNNER_TEMP/build.log" | sort -u | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Package without signing secrets
+        run: |
+          set -euo pipefail
+          Scripts/package_app.sh release arm64
+          ditto -c -k --keepParent "$(realpath .build/release/RepoPrompt.app)" "$RUNNER_TEMP/app.zip"
+          ls -l "$RUNNER_TEMP/app.zip"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: app
+          path: ${{ runner.temp }}/app.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  launch:
+    name: Open a build 73 profile
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ci/build17-launch
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: app
+          path: ${{ runner.temp }}/new
+      - name: Start build 73, the new app, and build 73 again
+        run: bash Scripts/build17_launch.sh "$RUNNER_TEMP/new/app.zip" "$RUNNER_TEMP/results"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: results-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+          retention-days: 1
