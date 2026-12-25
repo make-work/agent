@@ -1478,7 +1478,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testCodexTransportClosedRecoveryGraceInterval: TimeInterval? = nil,
             testUsesProductionAgentDefaultsAndModelPolling: Bool = false,
             testOpenCodeModelParameterStreamProvider: ((String?, String) async -> AsyncStream<OpenCodeACPModelParameterSnapshot>)? = nil,
-            testModelRouterSettingsStore: GlobalSettingsStore = .shared,
             testCatalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink = NoopAgentSessionLinkCatalogEventSink(),
             testRestorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
             testPerfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
@@ -1490,7 +1489,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             oracleViewModel = testOracleViewModel
             mcpServer = testMCPServer
             self.attachmentPersistenceIsSuppressed = attachmentPersistenceIsSuppressed
-            modelRouterSettingsStore = testModelRouterSettingsStore
             self.applyEditsApprovalStore = applyEditsApprovalStore
             catalogDiagnosticsSink = testCatalogDiagnosticsSink
             restorePerfRecorder = testRestorePerfRecorder
