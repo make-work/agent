@@ -7,6 +7,8 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+@testable import RepoPromptFoundation
+import RepoPromptHTTPProviders
 @testable import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import XCTest
@@ -399,6 +401,27 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertEqual(settings.model.ollamaURL, "http://ollama.test")
     }
 
+    func testSwitchingAzureOffDropsARunningDeploymentLookup() async throws {
+        let configuration = try AzureOpenAIConfiguration(
+            baseURL: XCTUnwrap(URL(string: "https://azure.test")), apiKey: "key", apiVersion: "2025-04-01-preview"
+        )
+        let json = try XCTUnwrap(String(data: JSONEncoder().encode(configuration), encoding: .utf8))
+        let settings = try makeSettings(on: [.azure], values: [.azureAPI: json])
+        await settings.model.loadAllKeys()
+        XCTAssertTrue(settings.model.isAzureKeyValid)
+        let client = HeldAzureClient()
+        let lookup = Task { await settings.model.updateAzureModels(httpClient: client) }
+        settings.model.azureModelsTask = lookup
+        await fulfillment(of: [client.started], timeout: 5)
+
+        settings.store.setFeatures([.azure: false])
+        settings.model.applyProviderSwitches()
+        XCTAssertTrue(lookup.isCancelled)
+        client.answer.finish()
+        await lookup.value
+        XCTAssertEqual(settings.model.availableAzureModels, AzureOpenAIProvider.defaultModelDescriptors)
+    }
+
     func testSwitchingOffKeepsConnectedFlags() throws {
         let flags = ["OpenCodeCLIConnected", "CursorCLIConnected", "GrokBuildCLIConnected"]
         preserveDefaults(flags)
@@ -497,6 +520,29 @@ final class ProviderFeatureSwitchTests: XCTestCase {
     }
 
     // MARK: - Fixtures
+
+    /// Answers with one deployment, even when the lookup was cancelled meanwhile.
+    private final class HeldAzureClient: RepoPromptFoundation.HTTPClient, @unchecked Sendable {
+        let started = XCTestExpectation(description: "lookup starts")
+        let answer: AsyncStream<Void>.Continuation
+        private let answered: AsyncStream<Void>
+
+        init() {
+            (answered, answer) = AsyncStream<Void>.makeStream()
+        }
+
+        func data(for request: URLRequest) async throws -> RepoPromptFoundation.HTTPResponse {
+            started.fulfill()
+            for await _ in answered {}
+            let url = try XCTUnwrap(request.url)
+            let http = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return RepoPromptFoundation.HTTPResponse(data: Data(#"{"data":[{"id":"late","model":"gpt-4o","status":"succeeded"}]}"#.utf8), http: http)
+        }
+
+        func bytes(for _: URLRequest) async throws -> (bytes: URLSession.AsyncBytes, http: HTTPURLResponse) {
+            throw CancellationError()
+        }
+    }
 
     private static let otherHTTPAccounts: [SecureStorageAccount] = [
         .ollamaURL, .deepSeekAPI, .fireworksAPI, .grokAPI, .groqAPI, .zAIAPI

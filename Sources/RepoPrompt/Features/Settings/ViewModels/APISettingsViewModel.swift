@@ -228,6 +228,7 @@ public class APISettingsViewModel: ObservableObject {
     var devinModelsTask: Task<Void, Never>?
     @Published private(set) var isDiscoveringDevinModels = false
     @Published private(set) var devinModelDiscoveryMessage: String?
+    var azureModelsTask: Task<Void, Never>?
     var openRouterModelsTask: Task<Void, Never>?
     var customModelsTask: Task<Void, Never>?
     var initialLoadTask: Task<Void, Never>?
@@ -789,6 +790,8 @@ public class APISettingsViewModel: ObservableObject {
         openCodeModelsTask = nil
         stopCursorModelsSubscription()
         stopGrokBuildModelsSubscription()
+        azureModelsTask?.cancel()
+        azureModelsTask = nil
         openRouterModelsTask?.cancel()
         openRouterModelsTask = nil
         customModelsTask?.cancel()
@@ -813,6 +816,7 @@ public class APISettingsViewModel: ObservableObject {
         cursorModelsRefreshTask?.cancel()
         cursorModelsTask?.cancel()
         grokBuildModelsTask?.cancel()
+        azureModelsTask?.cancel()
         openRouterModelsTask?.cancel()
         customModelsTask?.cancel()
         contextBuilderProviderValidationTask?.cancel()

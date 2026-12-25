@@ -1283,7 +1283,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
 }
 
 @MainActor
-private final class TestSparkleUserDriver: NSObject, SparkleUserDriverProtocol {
+final class TestSparkleUserDriver: NSObject, SparkleUserDriverProtocol {
     var focusCount = 0
     var pendingChoiceReply: ((SparkleUserUpdateChoiceType) -> Void)?
     var pendingCancellation: (() -> Void)?

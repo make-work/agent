@@ -349,6 +349,8 @@ extension APISettingsViewModel {
         openCodeModelsTask?.cancel()
         openCodeModelsTask = nil
         stopCursorModelsSubscription()
+        azureModelsTask?.cancel()
+        azureModelsTask = nil
         openRouterModelsTask?.cancel()
         openRouterModelsTask = nil
         customModelsTask?.cancel()
