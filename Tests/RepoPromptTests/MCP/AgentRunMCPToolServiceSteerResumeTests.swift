@@ -4026,6 +4026,26 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         // MARK: - Tools setting
 
+        func testComputerUseIsRevokedAfterTheLastWindowCloses() async throws {
+            CodexComputerUseWorkflow.setEnabledForTesting(true)
+            defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+            let fixture = try await makeFixture()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let session = try fixture.liveSession()
+            session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+            await close(window)
+            XCTAssertTrue(session.isCodexComputerUseArmed)
+
+            CodexComputerUseWorkflow.setEnabledForTesting(false)
+            CodexComputerUseWorkflow.postDidChangeIfNeeded(previousValue: true, currentValue: false)
+            XCTAssertFalse(session.codexComputerUseOwnershipTransitionHolds.isEmpty)
+            CodexComputerUseWorkflow.setEnabledForTesting(true)
+            try await AsyncTestWait.waitUntil("detached chat releases its revoked activation") {
+                !session.isCodexComputerUseArmed && session.codexComputerUseOwnershipTransitionHolds.isEmpty
+            }
+        }
+
         func testClosingWindowNeverTurnsToolsOn() async throws {
             let fixture = try await makeFixture()
             let first = try await openWindow(fixture)
