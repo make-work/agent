@@ -156,6 +156,33 @@ final class AgentSessionOversightIntentStoreTests: XCTestCase {
         XCTAssertFalse(reloaded.pairs.contains(value))
     }
 
+    /// A removal the store will never retry is still unsaved; one that a session deletion already
+    /// saved is not.
+    func testRemovalIsSavedDistinguishesARejectedRemovalFromOneAlreadySaved() async throws {
+        let relinkedElsewhere = pair(), deleted = pair()
+        let store = makeStore()
+        _ = await store.loadForLaunch()
+        for value in [relinkedElsewhere, deleted] {
+            _ = await store.insert(value)
+        }
+        await store.serializationBarrier()
+        let rows = try database.rows(kind: .link)
+        let live = try XCTUnwrap(rows.first { $0.id == relinkedElsewhere.continuityID })
+        let ended = try XCTUnwrap(rows.first { $0.id == deleted.continuityID })
+        // Another writer moves one row's revision on and ends the other.
+        _ = try database.commit(operationID: UUID(), origin: "fixture", mutations: [
+            .put(live, expectedRevision: live.revision),
+            .remove(kind: .link, id: ended.id, expectedRevision: ended.revision)
+        ])
+
+        for (value, expected) in [(relinkedElsewhere, false), (deleted, true)] {
+            let current = await store.token(for: value)
+            _ = try await store.remove(value, ifCurrent: XCTUnwrap(current))
+            let saved = await store.removalIsSaved(of: [value])
+            XCTAssertEqual(saved, expected)
+        }
+    }
+
     func testFailedPairSaveRetriesOneOperationWithoutPublishingHalfTheDecision() async throws {
         let gate = FailureGate()
         gate.setFailing(true)

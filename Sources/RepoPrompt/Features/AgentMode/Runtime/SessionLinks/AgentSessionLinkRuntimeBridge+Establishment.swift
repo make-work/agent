@@ -1406,7 +1406,11 @@ extension AgentSessionLinkRuntimeBridge {
         let grant = await authority.activeGrant(for: reference)
         guard let observerEndpoint = grant?.observer ?? admitted?.observerEndpoint,
               let targetEndpoint = grant?.target ?? admitted?.targetEndpoint
-        else { return .alreadyStopped }
+        else {
+            return await stopReply(.alreadyStopped, for: AgentSessionOversightIntent(
+                observerSessionID: observerSessionID, targetSessionID: targetSessionID
+            ))
+        }
         guard observerEndpoint.sessionID == observerSessionID,
               targetEndpoint.sessionID == targetSessionID
         else {
@@ -1526,7 +1530,18 @@ extension AgentSessionLinkRuntimeBridge {
             await sweepKnownEndpointsForMembershipRefresh()
             await requestProjectionRefresh(.sessions([observerEndpoint.sessionID, targetEndpoint.sessionID]))
         }
-        return outcome
+        return await stopReply(outcome, for: pair)
+    }
+
+    /// Reports a removal only once its first save attempt succeeded. Access has already ended and
+    /// the pair's lane is free, so a slow save delays nothing but this reply.
+    private func stopReply(
+        _ outcome: AgentMonitorStopOutcome,
+        for pair: AgentSessionOversightIntent
+    ) async -> AgentMonitorStopOutcome {
+        guard outcome.failureMessage == nil, let intentStore, await !intentStore.removalIsSaved(of: [pair])
+        else { return outcome }
+        return .failed(message: AgentSessionOversightPersistenceCopy.stopWriteFailed)
     }
 
     private func performPairRetirement(

@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 @testable import RepoPromptMCPServer
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import XCTest
 
 /// The delegated multi-stage pipeline, end to end, with no local user turn anywhere inside it.
@@ -199,6 +200,59 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
             pipeline.targetTwo.session.items.allSatisfy { $0.kind != .user },
             "the revoked direction delivered nothing"
         )
+    }
+
+    /// A removal that lands while the turn is being charged stops the delivery before its row, frees
+    /// the composer, and leaves a turn the target was already running alone.
+    func testRemovingLinkDuringTheChargeStopsSendSteerAndCompact() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(5, commit: false)
+        defer { settings.setAutomaticLinkTurnLimit(previousLimit, commit: false) }
+
+        for operation in [DomainAgentSessionTargetOperation.monitorSend, .monitorSteer, .monitorCompact] {
+            let pipeline = try makePipeline()
+            let bridge = pipeline.bridge
+            let session = pipeline.targetTwo.session
+            session.providerSessionID = "autonomous-pipeline-stub"
+            if operation == .monitorSteer {
+                session.runState = .running
+                _ = session.beginRunAttempt(source: "link-removal-test")
+            }
+            let link = try await addDirectGrant(pipeline, to: pipeline.targetTwo)
+            let authorization = try await bridge.authorizeTarget(
+                operation: operation,
+                observerEndpoint: endpoint(pipeline.observer),
+                targetSessionID: pipeline.targetTwo.sessionID
+            )
+            let target = try XCTUnwrap(authorization.success)
+            let ownership = session.activeRunOwnership
+            let rowIDs = session.items.map(\.id)
+
+            bridge.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+            var charged = false
+            bridge.turnBudget.test_afterSpendBeforeReturn = { [weak bridge] _ in
+                charged = true
+                await bridge?.revokeLink(linkID: link.linkID, generation: link.generation)
+            }
+            let outcome = switch operation {
+            case .monitorSteer:
+                await bridge.steer(target: target, message: "Change course.", idempotencyKey: "removed")
+            case .monitorCompact:
+                await bridge.compact(target: target, idempotencyKey: "removed")
+            default:
+                await bridge.send(
+                    target: target, message: "Start work.", idempotencyKey: "removed", workflowReference: nil
+                )
+            }
+
+            XCTAssertTrue(charged, "\(operation) must reach the charge")
+            XCTAssertEqual(outcome, .blocked(.linkRevoked), "\(operation)")
+            XCTAssertEqual(session.items.map(\.id), rowIDs, "\(operation) must leave no message")
+            XCTAssertNil(session.activeComposerSubmitAttempt, "\(operation) must free the composer")
+            XCTAssertNil(session.agentTask, "\(operation) must start no run")
+            XCTAssertEqual(session.activeRunOwnership, ownership, "\(operation) must not touch the running turn")
+        }
     }
 
     // MARK: - Pipeline steps
@@ -830,6 +884,23 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
             return .blocked(.endpointInvalidated)
         }
         return await viewModel.linkExecutionRuntime.agentSessionLinkPerformSend(
+            to: candidate,
+            request: request,
+            liveness: liveness,
+            commitAuthorization: commitAuthorization
+        )
+    }
+
+    func agentSessionLinkPerformSteer(
+        to candidate: AgentSessionLinkEndpointCandidate,
+        request: AgentSessionLinkSendRequest,
+        liveness: @escaping AgentSessionLinkSendLivenessProbe,
+        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+    ) async -> AgentSessionLinkSendTransactionOutcome {
+        guard let viewModel = viewModelsByWindowID[candidate.windowID] else {
+            return .blocked(.endpointInvalidated)
+        }
+        return await viewModel.linkExecutionRuntime.agentSessionLinkPerformSteer(
             to: candidate,
             request: request,
             liveness: liveness,
