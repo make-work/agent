@@ -237,12 +237,15 @@ import RepoPromptWorkspaceCore
             let runID = try XCTUnwrap(context.frozenTabContext.runID)
             let agent = AgentProviderKind.codexExec
             let name = try XCTUnwrap(agent.mcpClientNameHint)
+            let additionalTools = await AgentSessionActor.run {
+                AgentModeMCPPolicyInstaller.additionalTools(for: agent)
+            }
             // A queued frozen invoking context owns session identity. A tabID policy would
             // intentionally recapture the ordinary compose tab, which has no Agent Mode session.
             let lease = MCPBootstrapLease(spec: .headless(
                 runID: runID, gateID: UUID(), clientName: name, windowID: window.windowID,
                 restrictedTools: AgentModeMCPToolPolicy.restrictedTools,
-                additionalTools: AgentModeMCPPolicyInstaller.additionalTools(for: agent),
+                additionalTools: additionalTools,
                 reason: "isolated invoking Agent Mode run", ttl: 30, purpose: .agentModeRun,
                 requiresExpectedAgentPID: agent.requiresExpectedPIDOwnedAgentModeMCPRouting
             ))
@@ -737,14 +740,29 @@ import RepoPromptWorkspaceCore
             var expectedOverride: String? = promptOverride
             var publishPatch = false
             var stagedFileTokens: Int?
-            let activation = try XCTUnwrap(host.workspaceActivation)
-            let command = try XCTUnwrap(host.scope.sessions.values.first.flatMap { try? host.scope.admit(session: $0, expectedWorkspaceID: workspace.id) })
+            let workspaceID = workspace.id
+            let initialTitle = try await AgentSessionActor.run {
+                let activation = try XCTUnwrap(host.workspaceActivation)
+                _ = try XCTUnwrap(host.scope.sessions.values.first.flatMap {
+                    try? host.scope.admit(session: $0, expectedWorkspaceID: workspaceID)
+                })
+                return activation.savedTitle
+            }
             func carrier() async throws -> ComposeTabState {
-                let snapshot = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
-                return try XCTUnwrap(activation.executionTab(in: XCTUnwrap(snapshot), command: command))
+                let authority = try await AgentSessionActor.run {
+                    try XCTUnwrap(host.workspaceActivation).authority
+                }
+                let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID)
+                let resolvedSnapshot = try XCTUnwrap(snapshot)
+                return try await AgentSessionActor.run {
+                    let activation = try XCTUnwrap(host.workspaceActivation)
+                    let command = try XCTUnwrap(host.scope.sessions.values.first.flatMap {
+                        try? host.scope.admit(session: $0, expectedWorkspaceID: workspaceID)
+                    })
+                    return try XCTUnwrap(activation.executionTab(in: resolvedSnapshot, command: command))
+                }
             }
             let initialCarrier = try await carrier()
-            let initialTitle = activation.savedTitle
             XCTAssertEqual(initialCarrier.name, "Saved target")
             let savedDiscoveryInstructions = initialCarrier.contextBuilder.instructions
             XCTAssertTrue(savedDiscoveryInstructions.contains("code review"))
@@ -791,8 +809,8 @@ import RepoPromptWorkspaceCore
                     if checkNestedSurface {
                         // Rebind the same child connection and run to a different writer incarnation.
                         // Neither its previously captured handle nor a new socket call may retain discovery access.
-                        let route = host.route
-                        let metadata = MCPRequestMetadata(connectionID: child.connectionID, clientName: nil, windowID: host.routeID)
+                        let (route, routeID) = await AgentSessionActor.run { (host.route, host.routeID) }
+                        let metadata = MCPRequestMetadata(connectionID: child.connectionID, clientName: nil, windowID: routeID)
                         let captured = try route.fileReadConnection(metadata: metadata)
                         let original = try XCTUnwrap(route.runRouteBindings.tabContextByConnectionID[child.connectionID])
                         let writer = try XCTUnwrap(captured.writerAtBinding)
@@ -801,7 +819,8 @@ import RepoPromptWorkspaceCore
                         do {
                             route.runRouteBindings.tabContextByConnectionID[child.connectionID] = rebound
                             defer { route.runRouteBindings.tabContextByConnectionID[child.connectionID] = original }
-                            XCTAssertNil(route.discoveryRun(captured))
+                            let reboundDiscoveryRun = await AgentSessionActor.run { route.discoveryRun(captured) }
+                            XCTAssertNil(reboundDiscoveryRun)
                             let reboundTools = try await child.client.listTools().tools
                             XCTAssertFalse(reboundTools.contains { $0.name == promptTool.name || $0.name == snapshotTool.name })
                             do {
@@ -809,12 +828,18 @@ import RepoPromptWorkspaceCore
                                 XCTFail("The replaced writer retained its discovery prompt")
                             } catch is MCPError {}
                         }
-                        let activation = try XCTUnwrap(host.workspaceActivation)
-                        _ = activation.activations.receiveWorkspaceSwitchNotification(WorkspaceModel(name: "Different presented workspace", repoPaths: []))
-                        _ = activation.activations.receiveWorkspaceSwitchNotification(nil)
+                        let activations = try await AgentSessionActor.run {
+                            try XCTUnwrap(host.workspaceActivation).activations
+                        }
+                        _ = activations.receiveWorkspaceSwitchNotification(WorkspaceModel(name: "Different presented workspace", repoPaths: []))
+                        _ = activations.receiveWorkspaceSwitchNotification(nil)
                         settings.prepareForWindowClose()
-                        XCTAssertFalse(activation.isPresenterCurrent)
-                        XCTAssertTrue(activation.owns(scope: host.scope, route: host.route))
+                        let (isPresenterCurrent, ownsScopeAndRoute) = try await AgentSessionActor.run {
+                            let activation = try XCTUnwrap(host.workspaceActivation)
+                            return (activation.isPresenterCurrent, activation.owns(scope: host.scope, route: host.route))
+                        }
+                        XCTAssertFalse(isPresenterCurrent)
+                        XCTAssertTrue(ownsScopeAndRoute)
                         let catalog = try await child.client.listTools()
                         let advertised = Set(catalog.tools.map(\.name))
                         XCTAssertTrue(advertised.isSuperset(of: ["prompt", "workspace_context", "manage_selection"]))
@@ -833,7 +858,9 @@ import RepoPromptWorkspaceCore
                                 XCTFail("Discovery invoked \(name)")
                             } catch {}
                         }
-                        let startingRevision = activation.savedContextRevision
+                        let startingRevision = try await AgentSessionActor.run {
+                            try XCTUnwrap(host.workspaceActivation).savedContextRevision
+                        }
                         let slice: (String) -> Value = { .array([.object(["path": .string(witness.path), "lines": .string($0)])]) }
                         for op in ["add", "preview", "remove"] {
                             let mixed = try await json("manage_selection", ["op": .string(op), "slices": slice("1-4,bad"), "strict": .bool(true)])
@@ -896,7 +923,10 @@ import RepoPromptWorkspaceCore
                         XCTAssertGreaterThan(tokens.objectValue?["token_stats"]?.objectValue?["meta"]?.intValue ?? 0, 0)
                         XCTAssertNil(tokens.objectValue?["file_tree"])
                         XCTAssertNotNil(withTree.objectValue?["file_tree"])
-                        XCTAssertEqual(activation.savedContextRevision, startingRevision)
+                        let endingRevision = try await AgentSessionActor.run {
+                            try XCTUnwrap(host.workspaceActivation).savedContextRevision
+                        }
+                        XCTAssertEqual(endingRevision, startingRevision)
                         checkNestedSurface = false
                     }
                     _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string(witness.path)])])
@@ -930,9 +960,10 @@ import RepoPromptWorkspaceCore
                     if authority.configuration.runBehavior.allowClarifyingQuestions, !testedEnabledQuestion {
                         testedEnabledQuestion = true
                         drainingChild = child
-                        let session = try XCTUnwrap(host.scope.sessions.values.first)
                         question = Task { @MainActor in try await call("ask_user", ["question": .string("Which file?"), "timeout_seconds": .int(30)]) }
-                        try await AsyncTestWait.waitUntil("question accepted before provider completion", timeout: 20) { session.pendingAskUser != nil }
+                        try await AsyncTestWait.waitUntil("question accepted before provider completion", timeout: 20) {
+                            await AgentSessionActor.run { host.scope.sessions.values.first?.pendingAskUser != nil }
+                        }
                     }
                     if parkProvider {
                         parked = true
@@ -986,14 +1017,19 @@ import RepoPromptWorkspaceCore
                     args["export_response"] = .bool(true)
                 }
                 if mode == "review" {
-                    let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: host.route.workspaceStorageDirectory)
-                    let gitRoot = await activation.catalogFileLease?.resources.files.exactRootRef(path: directory.appendingPathComponent("_git_data").path, kind: .workspaceGitData)
+                    let (workspaceStorageDirectory, catalogFileLease) = await AgentSessionActor.run {
+                        (host.route.workspaceStorageDirectory, host.workspaceActivation?.catalogFileLease)
+                    }
+                    let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: workspaceStorageDirectory)
+                    let gitRoot = await catalogFileLease?.resources.files.exactRootRef(path: directory.appendingPathComponent("_git_data").path, kind: .workspaceGitData)
                     XCTAssertNil(gitRoot)
                     let text = try String(contentsOf: witness, encoding: .utf8)
                     try (text + "// nested review evidence\n").write(to: witness, atomically: true, encoding: .utf8)
                     publishPatch = true
                 }
-                let revision = try XCTUnwrap(host.workspaceActivation).savedContextRevision
+                let revision = try await AgentSessionActor.run {
+                    try XCTUnwrap(host.workspaceActivation).savedContextRevision
+                }
                 if mode == "clarify" { prompt = initialPrompt + " after drain" }
                 let task = Task { @MainActor in try await invoke("context_builder", args) }
                 defer { task.cancel() }
@@ -1002,16 +1038,29 @@ import RepoPromptWorkspaceCore
                         guard let snapshot = await drainingChild?.server.responseDeliverySnapshot() else { return false }
                         return snapshot.waiterCount > 0 && snapshot.pendingRequestCount > 0
                     }
-                    XCTAssertEqual(host.workspaceActivation?.savedContextRevision, revision)
-                    let session = try XCTUnwrap(host.scope.sessions.values.first)
-                    let command = try host.scope.admit(session: session, expectedWorkspaceID: workspace.id)
-                    let pending = try XCTUnwrap(session.pendingAskUser)
-                    XCTAssertTrue(host.scope.installedInteractions?.skipAskUser(command: command, interactionID: pending.interaction.id) == true)
+                    let preSkipRevision = await AgentSessionActor.run { host.workspaceActivation?.savedContextRevision }
+                    XCTAssertEqual(preSkipRevision, revision)
+                    let skipped = try await AgentSessionActor.run {
+                        let session = try XCTUnwrap(host.scope.sessions.values.first)
+                        let command = try host.scope.admit(session: session, expectedWorkspaceID: workspaceID)
+                        let pending = try XCTUnwrap(session.pendingAskUser)
+                        return host.scope.installedInteractions?.skipAskUser(command: command, interactionID: pending.interaction.id) == true
+                    }
+                    XCTAssertTrue(skipped)
                     _ = try await question?.value
                     _ = await disposalGate.waitUntilEntered()
-                    XCTAssertEqual(host.workspaceActivation?.savedContextRevision, revision + 1)
-                    XCTAssertTrue(host.scope.settlement(for: session).blockers.contains(.provider))
-                    XCTAssertNil(host.route.discoveryRun(.init(connectionID: drainingChild?.connectionID, clientName: nil, windowID: host.routeID)))
+                    let drainingConnectionID = drainingChild?.connectionID
+                    let (postSkipRevision, hasProviderBlocker, postSkipDiscoveryRun) = try await AgentSessionActor.run {
+                        let session = try XCTUnwrap(host.scope.sessions.values.first)
+                        return (
+                            host.workspaceActivation?.savedContextRevision,
+                            host.scope.settlement(for: session).blockers.contains(.provider),
+                            host.route.discoveryRun(.init(connectionID: drainingConnectionID, clientName: nil, windowID: host.routeID))
+                        )
+                    }
+                    XCTAssertEqual(postSkipRevision, revision + 1)
+                    XCTAssertTrue(hasProviderBlocker)
+                    XCTAssertNil(postSkipDiscoveryRun)
                     disposalGate.release()
                 }
                 let result = try await task.value
@@ -1020,14 +1069,18 @@ import RepoPromptWorkspaceCore
                 XCTAssertEqual(discoveryMessage.userMessage.contains(savedDiscoveryInstructions), usesSavedInstructions)
                 XCTAssertEqual(discoveryMessage.userMessage.contains(explicitDiscoveryInstructions), !usesSavedInstructions)
                 XCTAssertEqual(discoveryMessage.systemPrompt.contains("## Review Mode"), usesSavedInstructions || mode == "review")
-                if mode == nil { XCTAssertEqual(host.workspaceActivation?.savedContextRevision, revision + 1) }
+                if mode == nil {
+                    let updatedRevision = await AgentSessionActor.run { host.workspaceActivation?.savedContextRevision }
+                    XCTAssertEqual(updatedRevision, revision + 1)
+                }
                 let fields = try XCTUnwrap(result.objectValue)
                 XCTAssertEqual(fields["status"], .string("completed"))
                 XCTAssertEqual(fields["prompt"], .string(promptOverride))
                 let committedTab = try await carrier()
                 XCTAssertEqual(committedTab.promptText, prompt)
                 XCTAssertEqual(committedTab.name, "Saved target")
-                XCTAssertEqual(activation.savedTitle, initialTitle, "A prompt cannot rename a custom historical session")
+                let currentSavedTitle = await AgentSessionActor.run { host.workspaceActivation?.savedTitle }
+                XCTAssertEqual(currentSavedTitle, initialTitle, "A prompt cannot rename a custom historical session")
                 XCTAssertTrue(committedTab.contextOverrides.useOverridePrompt)
                 XCTAssertEqual(committedTab.contextBuilder.instructions, savedDiscoveryInstructions)
                 XCTAssertEqual(fields["total_tokens"]?.intValue, stagedFileTokens)
@@ -1076,7 +1129,9 @@ import RepoPromptWorkspaceCore
                         XCTAssertEqual(retained.objectValue?["content"]?.stringValue, plan)
                         let absolute = try XCTUnwrap(path.stringValue)
                         XCTAssertTrue(absolute.hasPrefix(witness.deletingLastPathComponent().path + "/"))
-                        let lease = try XCTUnwrap(host.workspaceActivation?.catalogFileLease)
+                        let lease = try await AgentSessionActor.run {
+                            try XCTUnwrap(host.workspaceActivation?.catalogFileLease)
+                        }
                         let rootID = try XCTUnwrap(lease.roots.first?.id)
                         let serviceValue = await lease.resources.files.fileSystemServiceForTesting(rootID: rootID)
                         let service = try XCTUnwrap(serviceValue)
@@ -1114,23 +1169,48 @@ import RepoPromptWorkspaceCore
             let afterFailure = try await carrier()
             XCTAssertEqual(beforeFailure, afterFailure)
 
-            let beforeCancel = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
+            let authority = try await AgentSessionActor.run { try XCTUnwrap(host.workspaceActivation).authority }
+            let beforeCancel = await authority.canonicalWorkspaceSnapshot(workspaceID)
             let baseline = try XCTUnwrap(beforeCancel)
-            let committed = try XCTUnwrap(activation.executionTab(in: baseline, command: command))
+            let committed = try await AgentSessionActor.run {
+                let activation = try XCTUnwrap(host.workspaceActivation)
+                let command = try XCTUnwrap(host.scope.sessions.values.first.flatMap {
+                    try? host.scope.admit(session: $0, expectedWorkspaceID: workspaceID)
+                })
+                return try XCTUnwrap(activation.executionTab(in: baseline, command: command))
+            }
             prompt = "Cancelled draft"
             parkProvider = true
             let cancelled = Task { try await invoke("context_builder", [:]) }
             defer { cancelled.cancel() }
             try await AsyncTestWait.waitUntil("nested discovery staged a prompt", timeout: 20) { parked }
-            XCTAssertEqual(activation.executionTab(in: baseline, command: command)?.promptText, committed.promptText)
-            XCTAssertTrue(host.scope.settlement(for: command.writer.session).blockers.contains(.provider))
+            let (duringCancelPrompt, hasCancelProviderBlocker) = try await AgentSessionActor.run {
+                let activation = try XCTUnwrap(host.workspaceActivation)
+                let command = try XCTUnwrap(host.scope.sessions.values.first.flatMap {
+                    try? host.scope.admit(session: $0, expectedWorkspaceID: workspaceID)
+                })
+                return (
+                    activation.executionTab(in: baseline, command: command)?.promptText,
+                    host.scope.settlement(for: command.writer.session).blockers.contains(.provider)
+                )
+            }
+            XCTAssertEqual(duringCancelPrompt, committed.promptText)
+            XCTAssertTrue(hasCancelProviderBlocker)
             cancelled.cancel()
             do { _ = try await cancelled.value
                 XCTFail("Cancelled discovery committed")
             } catch {}
-            XCTAssertTrue(host.route.contextBuilderRuns.isEmpty)
-            XCTAssertEqual(activation.executionTab(in: baseline, command: command)?.promptText, committed.promptText)
-            XCTAssertEqual(activation.executionTab(in: baseline, command: command)?.contextOverrides, committed.contextOverrides)
+            let (runsEmpty, afterCancelPrompt, afterCancelOverrides) = try await AgentSessionActor.run {
+                let activation = try XCTUnwrap(host.workspaceActivation)
+                let command = try XCTUnwrap(host.scope.sessions.values.first.flatMap {
+                    try? host.scope.admit(session: $0, expectedWorkspaceID: workspaceID)
+                })
+                let tab = activation.executionTab(in: baseline, command: command)
+                return (host.route.contextBuilderRuns.isEmpty, tab?.promptText, tab?.contextOverrides)
+            }
+            XCTAssertTrue(runsEmpty)
+            XCTAssertEqual(afterCancelPrompt, committed.promptText)
+            XCTAssertEqual(afterCancelOverrides, committed.contextOverrides)
             XCTAssertTrue(committed.contextOverrides.useOverridePrompt)
             parkProvider = false
             prompt = ""
@@ -1184,7 +1264,6 @@ import RepoPromptWorkspaceCore
             return try XCTUnwrap(reviewExport)
         }
     }
-
 
 /// Carries existing non-Sendable UI snapshot/DTO values through the provider's @Sendable timeline
 /// wrappers without broadening their conformances. Each operation stores once and is fully awaited

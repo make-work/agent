@@ -1,3 +1,4 @@
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptTestSupport
@@ -400,7 +401,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
         XCTAssertEqual(conflicted.activeSummary?.conflictFileCount, 2)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testRuntimeReviewResponsesAndReplacementOwnExactlyOneWait() async throws {
         let fixture = try reviewRuntimeFixture()
         let session = fixture.session
@@ -463,7 +464,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
         XCTAssertEqual(session.worktreeMergeOperations.first(where: { $0.id == "second" })?.status, .awaitingApproval)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testRuntimeReviewCleanupSettlesOriginWithoutWritingLostOrReacquiredClaims() async throws {
         for drift in ["none", "detached", "reacquired", "rebound", "conflicting"] {
             let fixture = try reviewRuntimeFixture()
@@ -543,7 +544,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testReviewTimeoutAfterDetachCannotSettleReplacementOnSameTab() async throws {
         let fixture = try reviewRuntimeFixture()
         let original = fixture.session
@@ -604,7 +605,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
         XCTAssertNil(replacement.worktreeMergeReviewWait)
     }
 
-    @MainActor
+    @AgentSessionActor
     private func reviewRuntimeFixture() throws -> (
         store: AgentSessionRuntimeStore, scope: AgentSessionRuntimeStore.Scope, session: AgentTabSession,
         runtime: AgentSessionInteractionRuntime, command: AgentSessionRuntimeStore.Command
@@ -623,7 +624,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
         return try (store, scope, session, scope.interactions(routeID: 42, approvalStore: ApplyEditsApprovalStore()), reviewCommand(scope: scope, session: session))
     }
 
-    @MainActor
+    @AgentSessionActor
     private func reviewCommand(scope: AgentSessionRuntimeStore.Scope, session: AgentTabSession) throws -> AgentSessionRuntimeStore.Command {
         guard case let .unique(writer) = try scope.resolveWriter(sessionID: XCTUnwrap(session.activeAgentSessionID)), writer.session === session else {
             throw NSError(domain: "Expected exact worktree review writer", code: 1)

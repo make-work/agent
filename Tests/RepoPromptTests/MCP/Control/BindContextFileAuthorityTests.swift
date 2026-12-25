@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -1155,9 +1156,13 @@ import XCTest
             let expiry = AgentRunStartExpiry(toolName: "agent_explore", budgetSeconds: 5)
             let dispatched = expectation(description: "accepted child dispatches after expiry")
             let callerReturned = expectation(description: "binding caller returns before release")
-            let caller = Task {
+            enum BindingExpiryOutcome {
+                case completed(Value)
+                case expired(UUID)
+            }
+            let caller = Task { () async throws -> Value in
                 defer { callerReturned.fulfill() }
-                return try await AgentRunStartBudget.run(expiry: expiry) {
+                let outcome = try await AgentRunStartBudget.run(expiry: expiry) {
                     let result = try await AgentExternalMCPRunStarter.startApplyingRequestBindingPolicy(
                         target: target, message: "test", metadata: metadata,
                         bindCurrentRequestToTab: { tab, metadata, expiry in
@@ -1167,11 +1172,17 @@ import XCTest
                             return .startedRun
                         }, startExpiry: expiry
                     )
-                    return Value.object(result.snapshot.asObject())
+                    return BindingExpiryOutcome.completed(Value.object(result.snapshot.asObject()))
                 } onExpiry: {
                     XCTAssertTrue(bindingReached, "Expiry must occur at the held binding stage")
                     XCTAssertNotNil(expiry.activatedSessionID)
-                    return AgentRunMCPToolService.startExpiryValue(sessionID: expiry.activatedSessionID ?? UUID(), agentModeVM: vm)
+                    return .expired(expiry.activatedSessionID ?? UUID())
+                }
+                switch outcome {
+                case let .completed(value):
+                    return value
+                case let .expired(sessionID):
+                    return await AgentRunMCPToolService.startExpiryValueAsync(sessionID: sessionID, agentModeVM: vm)
                 }
             }
             await fulfillment(of: [callerReturned], timeout: 6)
@@ -1181,7 +1192,9 @@ import XCTest
             await gate.release()
             await fulfillment(of: [dispatched], timeout: 3)
             XCTAssertEqual(server.connectionBindingSnapshot(route: server.routeResources, forConnection: fixture.connectionID).tabID, prior.tabID)
-            XCTAssertNotNil(try vm.mcpRuntime.registration(sessionID: XCTUnwrap(target.sessionID)))
+            let targetSessionID = try XCTUnwrap(target.sessionID)
+            let registration = await AgentSessionActor.run { vm.test_mcp.registration(sessionID: targetSessionID) }
+            XCTAssertNotNil(registration)
             // Nil tokens preserve the existing manage-session binding policy.
             try await server.bindCurrentRequestToTabIfPossible(route: server.routeResources, tabID: childTabID, metadata: metadata)
             XCTAssertEqual(server.connectionBindingSnapshot(route: server.routeResources, forConnection: fixture.connectionID).tabID, childTabID)

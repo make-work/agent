@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -31,7 +32,7 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
         let clock: AgentSessionLinkAutoWakeSnoozeTestClock
     }
 
-    private func makeFixture() throws -> Fixture {
+    private func makeFixture() async throws -> Fixture {
         let tabID = UUID()
         let viewModel = AgentModeViewModel(
             testWindowID: 1,
@@ -43,28 +44,34 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
             mcpServerEnabler: { true }
         )
         retained.append(viewModel)
-        retainedWorkspaces.append(AgentSessionLinkEndpointTestSupport.installWorkspace(
+        let manager = await AgentSessionLinkEndpointTestSupport.installWorkspaceAndSync(
             on: viewModel,
             tabID: tabID,
             name: "Oversee snooze projection"
-        ))
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        session.hasLoadedPersistedState = true
-        // This suite exercises the projection transition from master-off to granular/master-on;
-        // keep that baseline explicit now that fresh live sessions default Auto-wake on.
-        session.oversight.autoWakeOnUpdates = false
+        )
+        retainedWorkspaces.append(manager)
+        let session = await viewModel.session(for: tabID)
+        let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
+        let snoozeClock = clock.clock
+        await AgentSessionActor.run {
+            session.selectedAgent = .claudeCode
+            session.hasLoadedPersistedState = true
+            // This suite exercises the projection transition from master-off to granular/master-on;
+            // keep that baseline explicit now that fresh live sessions default Auto-wake on.
+            session.oversight.autoWakeOnUpdates = false
+            session.oversight.snoozeClock = snoozeClock
+        }
+        let boundSessionID = await viewModel.test_ensureSessionBoundToTab(session)
         _ = try XCTUnwrap(
-            viewModel.test_ensureSessionBoundToTab(session),
+            boundSessionID,
             "expected a durable persistent binding"
         )
-        let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
-        session.oversight.snoozeClock = clock.clock
-        return try Fixture(
+        let endpoint = try await AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
+        return Fixture(
             viewModel: viewModel,
             session: session,
             tabID: tabID,
-            endpoint: AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID),
+            endpoint: endpoint,
             targetSessionID: UUID(),
             reference: DomainAgentSessionLinkReference(linkID: UUID(), generation: 4),
             clock: clock
@@ -98,84 +105,108 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
         _ fixture: Fixture,
         seconds: Int,
         origin: AgentSessionLinkAutoWakeSnoozeOrigin = .user
-    ) {
+    ) async {
         let key = AgentSessionLinkAutoWakeSnoozeKey(
             observerEndpoint: fixture.endpoint,
             reference: fixture.reference
         )
-        fixture.session.oversight.autoWakeSnoozes[key] = AgentSessionLinkAutoWakeSnoozeRecord(
-            key: key,
-            deadline: fixture.clock.instant.advanced(by: .seconds(seconds)),
-            origin: origin
-        )
+        let deadline = fixture.clock.instant.advanced(by: .seconds(seconds))
+        await AgentSessionActor.run {
+            fixture.session.oversight.autoWakeSnoozes[key] = AgentSessionLinkAutoWakeSnoozeRecord(
+                key: key,
+                deadline: deadline,
+                origin: origin
+            )
+        }
     }
 
-    private func publishedRow(_ fixture: Fixture) throws -> AgentMonitorPillProps.Outbound {
-        fixture.viewModel.agentSessionLinkPublishProjection(props(fixture), to: fixture.endpoint)
-        let published = try XCTUnwrap(
-            fixture.viewModel.monitorPillPropsByEndpoint[fixture.endpoint],
+    private func publishedRow(_ fixture: Fixture) async throws -> AgentMonitorPillProps.Outbound {
+        let rawProps = props(fixture)
+        let published = await AgentSessionActor.run {
+            _ = fixture.viewModel.test_runtimeHost.w25StoreMonitorProjectionSync(rawProps, for: fixture.endpoint)
+            return fixture.viewModel.test_runtimeHost.w25MonitorPropsSync(for: fixture.endpoint)
+        }
+        let unwrapped = try XCTUnwrap(
+            published,
             "the exact incarnation must receive its own projection"
         )
-        return try XCTUnwrap(published.outbound.first)
+        return try XCTUnwrap(unwrapped.outbound.first)
     }
 
     // MARK: - Projection
 
-    func testPublishedRowsCarryTheObserversSnoozeAndItsSetter() throws {
-        let fixture = try makeFixture()
-        installSnooze(fixture, seconds: 540, origin: .agent)
+    func testPublishedRowsCarryTheObserversSnoozeAndItsSetter() async throws {
+        let fixture = try await makeFixture()
+        await installSnooze(fixture, seconds: 540, origin: .agent)
 
-        let row = try publishedRow(fixture)
+        let row = try await publishedRow(fixture)
         let snooze = try XCTUnwrap(row.autoWakeSnooze)
         XCTAssertEqual(snooze.origin, .agent)
         XCTAssertEqual(snooze.remainingMinutes(now: fixture.clock.wallNow), 9)
         // Derived from wall time plus the monotonic remainder, and quantized, so republishing the
         // same policy produces an equal value rather than repainting the dashboard every pass.
-        XCTAssertEqual(row.autoWakeSnooze, try publishedRow(fixture).autoWakeSnooze)
+        let republished = try await publishedRow(fixture).autoWakeSnooze
+        XCTAssertEqual(row.autoWakeSnooze, republished)
     }
 
     /// Effective selection is the master setting or this lane's own granular selection, read live.
-    func testEffectiveSelectionFollowsTheMasterSettingAndTheGranularSelection() throws {
-        let fixture = try makeFixture()
+    func testEffectiveSelectionFollowsTheMasterSettingAndTheGranularSelection() async throws {
+        let fixture = try await makeFixture()
+        let initialSelected = try await publishedRow(fixture).isAutoWakeEffectivelySelected
         XCTAssertFalse(
-            try publishedRow(fixture).isAutoWakeEffectivelySelected,
+            initialSelected,
             "master Auto-wake off plus no granular lane selection leaves the lane unable to admit"
         )
 
-        fixture.session.oversight.autoWakeTargetSessionIDs = [fixture.targetSessionID]
-        XCTAssertTrue(try publishedRow(fixture).isAutoWakeEffectivelySelected)
+        await AgentSessionActor.run {
+            fixture.session.oversight.autoWakeTargetSessionIDs = [fixture.targetSessionID]
+        }
+        let granularSelected = try await publishedRow(fixture).isAutoWakeEffectivelySelected
+        XCTAssertTrue(granularSelected)
 
-        fixture.session.oversight.autoWakeTargetSessionIDs = []
-        fixture.session.oversight.autoWakeOnUpdates = true
+        await AgentSessionActor.run {
+            fixture.session.oversight.autoWakeTargetSessionIDs = []
+            fixture.session.oversight.autoWakeOnUpdates = true
+        }
+        let masterSelected = try await publishedRow(fixture).isAutoWakeEffectivelySelected
         XCTAssertTrue(
-            try publishedRow(fixture).isAutoWakeEffectivelySelected,
+            masterSelected,
             "the master setting covers every lane"
         )
     }
 
     /// A deselected lane keeps its snooze in the projection, because Clear must stay reachable.
-    func testDeselectionHidesNothingAboutAnActiveSnooze() throws {
-        let fixture = try makeFixture()
-        installSnooze(fixture, seconds: 600)
-        let row = try publishedRow(fixture)
+    func testDeselectionHidesNothingAboutAnActiveSnooze() async throws {
+        let fixture = try await makeFixture()
+        await installSnooze(fixture, seconds: 600)
+        let row = try await publishedRow(fixture)
         XCTAssertNotNil(row.autoWakeSnooze)
         XCTAssertFalse(row.isAutoWakeEffectivelySelected)
     }
 
     /// An elapsed record is inactive for the projection too, and reading it changes nothing.
-    func testElapsedRecordProjectsNothingAndTheReadRemovesNothing() throws {
-        let fixture = try makeFixture()
-        installSnooze(fixture, seconds: 600)
-        XCTAssertNotNil(try publishedRow(fixture).autoWakeSnooze)
+    func testElapsedRecordProjectsNothingAndTheReadRemovesNothing() async throws {
+        let fixture = try await makeFixture()
+        await installSnooze(fixture, seconds: 600)
+        let activeSnooze = try await publishedRow(fixture).autoWakeSnooze
+        XCTAssertNotNil(activeSnooze)
 
         // Elapsed, but nothing has cleaned it up yet: the delayed-timer state.
         fixture.clock.advanceWithoutFiring(seconds: 601)
+        let expiredSnooze = try await publishedRow(fixture).autoWakeSnooze
         XCTAssertNil(
-            try publishedRow(fixture).autoWakeSnooze,
+            expiredSnooze,
             "expiry is decided by the deadline, not by whether bookkeeping caught up"
         )
+        let state = await AgentSessionActor.run {
+            (
+                snoozeCount: fixture.session.oversight.autoWakeSnoozes.count,
+                snoozeTaskToken: fixture.session.oversight.snoozeTaskToken,
+                pendingAutoWake: fixture.session.oversight.pendingAutoWake
+            )
+        }
         XCTAssertEqual(
-            fixture.session.oversight.autoWakeSnoozes.count,
+            state.snoozeCount,
             1,
             "a projection read must not remove records"
         )
@@ -184,13 +215,13 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
             0,
             "a projection read must not arm a deadline task"
         )
-        XCTAssertNil(fixture.session.oversight.snoozeTaskToken)
-        XCTAssertNil(fixture.session.oversight.pendingAutoWake, "a read must not re-drive the pipeline")
+        XCTAssertNil(state.snoozeTaskToken)
+        XCTAssertNil(state.pendingAutoWake, "a read must not re-drive the pipeline")
     }
 
     /// A record filed under another incarnation is never inherited by the one that replaced it.
-    func testASupersededIncarnationsRecordIsNotProjected() throws {
-        let fixture = try makeFixture()
+    func testASupersededIncarnationsRecordIsNotProjected() async throws {
+        let fixture = try await makeFixture()
         let superseded = DomainAgentSessionLinkEndpointIdentity(
             windowID: fixture.endpoint.windowID,
             workspaceID: fixture.endpoint.workspaceID,
@@ -203,18 +234,22 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
             observerEndpoint: superseded,
             reference: fixture.reference
         )
-        fixture.session.oversight.autoWakeSnoozes[key] = AgentSessionLinkAutoWakeSnoozeRecord(
-            key: key,
-            deadline: fixture.clock.instant.advanced(by: .seconds(600)),
-            origin: .user
-        )
-        XCTAssertNil(try publishedRow(fixture).autoWakeSnooze)
+        let deadline = fixture.clock.instant.advanced(by: .seconds(600))
+        await AgentSessionActor.run {
+            fixture.session.oversight.autoWakeSnoozes[key] = AgentSessionLinkAutoWakeSnoozeRecord(
+                key: key,
+                deadline: deadline,
+                origin: .user
+            )
+        }
+        let snooze = try await publishedRow(fixture).autoWakeSnooze
+        XCTAssertNil(snooze)
     }
 
     /// A superseded link generation is a different lane, so its record never renders on the current
     /// row.
-    func testAStaleLinkGenerationIsNotProjectedOntoTheCurrentRow() throws {
-        let fixture = try makeFixture()
+    func testAStaleLinkGenerationIsNotProjectedOntoTheCurrentRow() async throws {
+        let fixture = try await makeFixture()
         let stale = DomainAgentSessionLinkReference(
             linkID: fixture.reference.linkID,
             generation: fixture.reference.generation &- 1
@@ -223,12 +258,16 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
             observerEndpoint: fixture.endpoint,
             reference: stale
         )
-        fixture.session.oversight.autoWakeSnoozes[key] = AgentSessionLinkAutoWakeSnoozeRecord(
-            key: key,
-            deadline: fixture.clock.instant.advanced(by: .seconds(600)),
-            origin: .user
-        )
-        XCTAssertNil(try publishedRow(fixture).autoWakeSnooze)
+        let deadline = fixture.clock.instant.advanced(by: .seconds(600))
+        await AgentSessionActor.run {
+            fixture.session.oversight.autoWakeSnoozes[key] = AgentSessionLinkAutoWakeSnoozeRecord(
+                key: key,
+                deadline: deadline,
+                origin: .user
+            )
+        }
+        let snooze = try await publishedRow(fixture).autoWakeSnooze
+        XCTAssertNil(snooze)
     }
 
     // MARK: - Action ownership

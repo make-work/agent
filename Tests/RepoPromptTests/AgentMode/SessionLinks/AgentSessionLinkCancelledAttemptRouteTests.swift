@@ -2,6 +2,7 @@ import Combine
 import Darwin
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -192,8 +193,12 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
                 tabID: observer.tabID
             )
             XCTAssertNotNil(token, "the live route survives a cancelled attempt")
+            let observerVM = window(observer)
+            let promptContext = await AgentSessionActor.run {
+                observerVM.test_linkExecution.agentSessionLinkPromptContext(for: observer.session)
+            }
             XCTAssertNotNil(
-                window(observer).linkExecutionRuntime.agentSessionLinkPromptContext(for: observer.session),
+                promptContext,
                 "the observer's prompt gate stays open on the still-mapped connection"
             )
             _ = try await observer.manager.debugListToolNames(for: observer.connectionID)
@@ -234,10 +239,15 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             let session = observer.session
             viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in true }
             let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
-            session.oversight.snoozeClock = clock.clock
-            addTeardownBlock { @MainActor in
-                session.oversight.retirePeriodicScheduling()
-                session.oversight.pendingAutoWake?.task?.cancel()
+            let snoozeClock = clock.clock
+            await AgentSessionActor.run {
+                session.oversight.snoozeClock = snoozeClock
+            }
+            addTeardownBlock {
+                await AgentSessionActor.run {
+                    session.oversight.retirePeriodicScheduling()
+                    session.oversight.pendingAutoWake?.task?.cancel()
+                }
             }
 
             let lease = makeAttemptLease(observer)
@@ -246,38 +256,41 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             _ = try await observer.manager.debugListToolNames(for: observer.connectionID)
             await lease.cancelAndCleanup(preservingCommittedRoute: true)
 
-            // The idle-wake timer arms for an idle observer.
-            session.runState = .idle
-            session.oversight.periodicIdleWakeEnabled = true
-            session.oversight.periodicIdleWakeIntervalSeconds = 21600
-            XCTAssertNotNil(viewModel.linkExecutionRuntime.agentSessionLinkPromptContext(for: session), "prompt gate")
-            XCTAssertTrue(
-                AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session),
-                "idle: \(AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(session: session, endpointMatchesGrant: true, isClosing: false))"
-            )
-            XCTAssertTrue(viewModel.linkExecutionRuntime.agentSessionLinkPeriodicWakeIsEligible(session, endpoint: observer.endpoint), "periodic eligibility")
-            viewModel.linkExecutionRuntime.agentSessionLinkReconcilePeriodicWake(for: observer.endpoint)
-            XCTAssertNotNil(
-                session.oversight.periodicDeadline,
-                "the periodic idle wake must still arm after a cancelled reused-run attempt"
-            )
+            let snapshot = laneSnapshot(observerEndpoint: observer.endpoint)
+            await AgentSessionActor.run {
+                // The idle-wake timer arms for an idle observer.
+                session.runState = .idle
+                session.oversight.periodicIdleWakeEnabled = true
+                session.oversight.periodicIdleWakeIntervalSeconds = 21600
+                XCTAssertNotNil(viewModel.test_linkExecution.agentSessionLinkPromptContext(for: session), "prompt gate")
+                XCTAssertTrue(
+                    AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session),
+                    "idle: \(AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(session: session, endpointMatchesGrant: true, isClosing: false))"
+                )
+                XCTAssertTrue(viewModel.test_linkExecution.agentSessionLinkPeriodicWakeIsEligible(session, endpoint: observer.endpoint), "periodic eligibility")
+                viewModel.test_linkExecution.agentSessionLinkReconcilePeriodicWake(for: observer.endpoint)
+                XCTAssertNotNil(
+                    session.oversight.periodicDeadline,
+                    "the periodic idle wake must still arm after a cancelled reused-run attempt"
+                )
 
-            // A later routine status edge still admits an Auto-wake. The observer is held busy and the
-            // reservation is retracted synchronously, so no provider is ever launched.
-            session.oversight.periodicIdleWakeEnabled = false
-            session.oversight.autoWakeOnUpdates = true
-            session.runState = .running
-            viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(
-                laneSnapshot(observerEndpoint: observer.endpoint),
-                to: observer.endpoint
-            )
-            let reserved = session.oversight.pendingAutoWake
-            reserved?.task?.cancel()
-            XCTAssertNotNil(reserved, "a later routine lane edge must still reserve an Auto-wake")
-            XCTAssertNotEqual(reserved?.phase, .cancelledBeforeDispatch)
-            XCTAssertEqual(reserved?.admissionBasis, .routineStatusOrOverflow)
-            if let reserved {
-                viewModel.linkExecutionRuntime.cancelAgentSessionLinkAutoWake(for: reserved.observerEndpoint, reason: .settingDisabled)
+                // A later routine status edge still admits an Auto-wake. The observer is held busy and the
+                // reservation is retracted synchronously, so no provider is ever launched.
+                session.oversight.periodicIdleWakeEnabled = false
+                session.oversight.autoWakeOnUpdates = true
+                session.runState = .running
+                viewModel.test_linkExecution.agentSessionLinkPublishPassiveStatusNotices(
+                    snapshot,
+                    to: observer.endpoint
+                )
+                let reserved = session.oversight.pendingAutoWake
+                reserved?.task?.cancel()
+                XCTAssertNotNil(reserved, "a later routine lane edge must still reserve an Auto-wake")
+                XCTAssertNotEqual(reserved?.phase, .cancelledBeforeDispatch)
+                XCTAssertEqual(reserved?.admissionBasis, .routineStatusOrOverflow)
+                if let reserved {
+                    viewModel.test_linkExecution.cancelAgentSessionLinkAutoWake(for: reserved.observerEndpoint, reason: .settingDisabled)
+                }
             }
         #else
             throw XCTSkip("Requires DEBUG MCP routing fixtures.")
@@ -535,45 +548,52 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
         #endif
     }
 
-    func testClaudeRunnerPreservesOnlyWhileTheSessionStillOwnsTheReusedRun() {
+    func testClaudeRunnerPreservesOnlyWhileTheSessionStillOwnsTheReusedRun() async {
         let viewModel = makeBareViewModel()
-        let session = AgentModeViewModel.TabSession(tabID: UUID())
-        session.selectedAgent = .claudeCode
-        session.hasLoadedPersistedState = true
-        let runID = UUID()
-        session.installRunID(runID)
+        let claudeCoordinator = viewModel.claudeCoordinator
+        await AgentSessionActor.run {
+            let session = AgentModeViewModel.TabSession(tabID: UUID())
+            session.selectedAgent = .claudeCode
+            session.hasLoadedPersistedState = true
+            let runID = UUID()
+            session.installRunID(runID)
 
-        XCTAssertFalse(
-            ClaudeIntegratedAgentModeRunner.cancellationPreservesRunRoute(session: session, runID: runID),
-            "no live controller: nothing outlives the attempt"
-        )
-        session.claudeController = MonitorFakeNativeController()
-        XCTAssertTrue(
-            ClaudeIntegratedAgentModeRunner.cancellationPreservesRunRoute(session: session, runID: runID),
-            "a retracted attempt on the still-owned reused run keeps its route"
-        )
-        XCTAssertFalse(
-            ClaudeIntegratedAgentModeRunner.cancellationPreservesRunRoute(session: session, runID: UUID()),
-            "an attempt on a different run never preserves the current one"
-        )
+            XCTAssertFalse(
+                ClaudeIntegratedAgentModeRunner.cancellationPreservesRunRoute(session: session, runID: runID),
+                "no live controller: nothing outlives the attempt"
+            )
+            session.claudeController = MonitorFakeNativeController()
+            XCTAssertTrue(
+                ClaudeIntegratedAgentModeRunner.cancellationPreservesRunRoute(session: session, runID: runID),
+                "a retracted attempt on the still-owned reused run keeps its route"
+            )
+            XCTAssertFalse(
+                ClaudeIntegratedAgentModeRunner.cancellationPreservesRunRoute(session: session, runID: UUID()),
+                "an attempt on a different run never preserves the current one"
+            )
 
-        // User Stop detaches the controller and clears the run identity before cancellation cleanup.
-        _ = viewModel.claudeCoordinator.prepareClaudeCancelSync(session)
-        XCTAssertNil(session.runID)
-        XCTAssertFalse(
-            ClaudeIntegratedAgentModeRunner.cancellationPreservesRunRoute(session: session, runID: runID),
-            "user Stop ends the run's scope, so its cancellation keeps revoking"
-        )
+            // User Stop detaches the controller and clears the run identity before cancellation cleanup.
+            _ = claudeCoordinator.prepareClaudeCancelSync(session)
+            XCTAssertNil(session.runID)
+            XCTAssertFalse(
+                ClaudeIntegratedAgentModeRunner.cancellationPreservesRunRoute(session: session, runID: runID),
+                "user Stop ends the run's scope, so its cancellation keeps revoking"
+            )
+        }
     }
 
     func testClaudeRunnerCancellationConsultsTheRouteOnlyForAStillOwnedRun() async {
         let viewModel = makeBareViewModel()
-        let session = AgentModeViewModel.TabSession(tabID: UUID())
-        session.selectedAgent = .claudeCode
-        session.hasLoadedPersistedState = true
+        let claudeCoordinator = viewModel.claudeCoordinator
         let runID = UUID()
-        session.installRunID(runID)
-        session.claudeController = MonitorFakeNativeController()
+        let session = await AgentSessionActor.run {
+            let session = AgentModeViewModel.TabSession(tabID: UUID())
+            session.selectedAgent = .claudeCode
+            session.hasLoadedPersistedState = true
+            session.installRunID(runID)
+            session.claudeController = MonitorFakeNativeController()
+            return session
+        }
 
         // A retracted attempt on the still-owned reused run asks the route authority and keeps it.
         let owned = LeaseHookSpy()
@@ -597,7 +617,9 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
         XCTAssertEqual(clearerCalls, 1)
 
         // User Stop detaches the controller and clears the run first, so its cancellation revokes.
-        _ = viewModel.claudeCoordinator.prepareClaudeCancelSync(session)
+        await AgentSessionActor.run {
+            _ = claudeCoordinator.prepareClaudeCancelSync(session)
+        }
         let stopped = LeaseHookSpy()
         let stoppedLease = makeSpyLease(runID: runID, spy: stopped)
         _ = await stoppedLease.acquire()
@@ -794,23 +816,40 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
                 )
                 window.workspaceManager.workspaces = [workspace]
                 window.workspaceManager.activeWorkspace = workspace
-                let session = window.agentModeViewModel.session(for: tabID)
-                session.selectedAgent = .claudeCode
-                session.hasLoadedPersistedState = true
+                await window.agentModeViewModel.test_ensureRuntimeBootstrapped()
+                let session = await window.agentModeViewModel.session(for: tabID)
+                await AgentSessionActor.run {
+                    session.selectedAgent = .claudeCode
+                    session.hasLoadedPersistedState = true
+                }
+                await syncTabSessionSnapshot(session, in: window.agentModeViewModel)
                 if window === first {
-                    _ = try XCTUnwrap(window.agentModeViewModel.test_installPersistentSessionBinding(
+                    let installed = await window.agentModeViewModel.test_installPersistentSessionBinding(
                         sessionID: sessionID, on: session, updateWorkspaceMetadata: true
-                    ))
+                    )
+                    _ = try XCTUnwrap(installed)
                 } else {
-                    XCTAssertEqual(window.agentModeViewModel.runtimeSessionStore.bindingRejection(sessionID, on: session), .conflictingWriter)
-                    XCTAssertNil(window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
-                    XCTAssertNil(session.persistentSessionBindingIdentity)
+                    let store = window.agentModeViewModel.runtimeSessionStore
+                    let rejection = await AgentSessionActor.run {
+                        store.bindingRejection(sessionID, on: session)
+                    }
+                    XCTAssertEqual(rejection, .conflictingWriter)
+                    let conflictInstalled = await window.agentModeViewModel.test_installPersistentSessionBinding(
+                        sessionID: sessionID, on: session
+                    )
+                    XCTAssertNil(conflictInstalled)
+                    let bindingBefore = await AgentSessionActor.run { session.persistentSessionBindingIdentity }
+                    XCTAssertNil(bindingBefore)
                     // Discovery still diagnoses legacy corruption, even though normal installation
                     // now refuses a second writer. Inject only for this read-only census witness.
-                    session.testInstallPersistentSessionBinding(sessionID: sessionID)
+                    await AgentSessionActor.run {
+                        session.testInstallPersistentSessionBinding(sessionID: sessionID)
+                    }
+                    await syncTabSessionSnapshot(session, in: window.agentModeViewModel)
                 }
             }
             manager.allWindows = [first, second]
+            manager.syncAgentSessionLinksHostTopologySnapshot()
             let firstCandidate = try XCTUnwrap(first.agentModeViewModel.agentSessionLinkCandidates(isWindowClosing: false).first)
             let secondCandidate = try XCTUnwrap(second.agentModeViewModel.agentSessionLinkCandidates(isWindowClosing: false).first)
 
@@ -837,8 +876,15 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
                 }
             }
 
-            XCTAssertNil(manager.agentSessionLinkModelCandidate(for: firstCandidate.domainEndpoint))
-            XCTAssertNil(manager.agentSessionLinkModelCandidate(for: secondCandidate.domainEndpoint), "No model command may elect one conflicting writer")
+            let linksHost = manager.agentSessionLinksHost
+            let (firstModelCandidate, secondModelCandidate) = await AgentSessionActor.run {
+                (
+                    linksHost.agentSessionLinkModelCandidate(for: firstCandidate.domainEndpoint),
+                    linksHost.agentSessionLinkModelCandidate(for: secondCandidate.domainEndpoint)
+                )
+            }
+            XCTAssertNil(firstModelCandidate)
+            XCTAssertNil(secondModelCandidate, "No model command may elect one conflicting writer")
             try assertQueries("Both routable windows retain the shared UUID")
             XCTAssertEqual(manager.agentSessionLinkCandidates().count, 2)
             manager.allWindows = [first, first, second]
@@ -849,29 +895,47 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             XCTAssertEqual(manager.agentSessionLinkCandidates(), [firstCandidate, secondCandidate])
             let vm = first.agentModeViewModel
             let workspace = first.workspaceManager
-            let session = try XCTUnwrap(vm.sessions[firstCandidate.tabID])
+            let maybeSession = await AgentSessionActor.run { vm.test_session(for: firstCandidate.tabID) }
+            let session = try XCTUnwrap(maybeSession)
             let duplicateTabID = UUID()
             workspace.workspaces[0].composeTabs.append(ComposeTabState(id: duplicateTabID, name: "Duplicate", activeAgentSessionID: sessionID))
-            let duplicate = vm.session(for: duplicateTabID)
-            XCTAssertEqual(vm.runtimeSessionStore.bindingRejection(sessionID, on: duplicate), .conflictingWriter)
-            XCTAssertNil(vm.test_installPersistentSessionBinding(sessionID: sessionID, on: duplicate))
-            XCTAssertNil(duplicate.persistentSessionBindingIdentity)
-            duplicate.testInstallPersistentSessionBinding(sessionID: sessionID)
-            duplicate.hasLoadedPersistedState = true
+            await vm.test_syncWorkspaceInputsToRuntime()
+            let duplicate = await vm.session(for: duplicateTabID)
+            let vmStore = vm.runtimeSessionStore
+            let duplicateRejection = await AgentSessionActor.run {
+                vmStore.bindingRejection(sessionID, on: duplicate)
+            }
+            XCTAssertEqual(duplicateRejection, .conflictingWriter)
+            let duplicateInstalled = await vm.test_installPersistentSessionBinding(sessionID: sessionID, on: duplicate)
+            XCTAssertNil(duplicateInstalled)
+            let duplicateBindingBefore = await AgentSessionActor.run { duplicate.persistentSessionBindingIdentity }
+            XCTAssertNil(duplicateBindingBefore)
+            await AgentSessionActor.run {
+                duplicate.testInstallPersistentSessionBinding(sessionID: sessionID)
+                duplicate.hasLoadedPersistedState = true
+            }
+            await syncTabSessionSnapshot(duplicate, in: vm)
             try assertQueries("Duplicate UUID in distinct tabs and windows")
             XCTAssertEqual(manager.agentSessionLinkCandidates().count, 3)
             workspace.workspaces[0].composeTabs[0].name = "Renamed real tab"
             try assertQueries("Metadata rename")
             XCTAssertEqual(manager.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: false)?.displayName, "Renamed real tab")
-            session.hasLoadedPersistedState = false
+            await AgentSessionActor.run { session.hasLoadedPersistedState = false }
+            await syncTabSessionSnapshot(session, in: vm)
             try assertQueries("Unloaded runtime remains in discovery")
             XCTAssertEqual(manager.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: false)?.hasLoadedPersistedState, false)
-            session.hasLoadedPersistedState = true
-            let transition = session.beginPersistentBindingTransition()
+            let transition = await AgentSessionActor.run {
+                session.hasLoadedPersistedState = true
+                return session.beginPersistentBindingTransition()
+            }
+            await syncTabSessionSnapshot(session, in: vm)
             try assertQueries("Current pending binding generation")
             XCTAssertNil(manager.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: false))
-            session.finishPersistentBindingTransition(generation: transition)
-            _ = vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+            await AgentSessionActor.run {
+                session.finishPersistentBindingTransition(generation: transition)
+            }
+            _ = await vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+            await syncTabSessionSnapshot(session, in: vm)
             try assertQueries("Same-UUID rebind rejects old endpoint")
             vm.test_removeSession(tabID: duplicateTabID)
             try assertQueries("Metadata without runtime manufactures no candidate")
@@ -905,8 +969,10 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
                 windowID: fixture.window.windowID, runPurpose: .agentModeRun
             )
             let original = try XCTUnwrap(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
-            let binding = fixture.session.persistentSessionBindingIdentity
-            let sessionCount = fixture.window.agentModeViewModel.sessions.count
+            let fixtureVM = fixture.window.agentModeViewModel
+            let (binding, sessionCount) = await AgentSessionActor.run {
+                (fixture.session.persistentSessionBindingIdentity, fixtureVM.test_sessions.count)
+            }
             let pendingCount = server.runRouteBindings.pendingPolicyTokenIDByRunID.count
             let contextGeneration = original.bindingGeneration
             let live = await server.resolveAgentSessionLinkModelObserverEndpoint(route: server.routeResources, metadata: metadata, network: fixture.manager)
@@ -921,8 +987,11 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             let stale = await server.resolveAgentSessionLinkModelObserverEndpoint(route: server.routeResources, metadata: metadata, network: fixture.manager)
             XCTAssertNil(stale, "A displaced connection must not claim the successor's route")
             server.runRouteBindings.connectionIDByRunID[fixture.runID] = fixture.connectionID
-            XCTAssertEqual(fixture.session.persistentSessionBindingIdentity, binding)
-            XCTAssertEqual(fixture.window.agentModeViewModel.sessions.count, sessionCount)
+            let (afterBinding, afterSessionCount) = await AgentSessionActor.run {
+                (fixture.session.persistentSessionBindingIdentity, fixtureVM.test_sessions.count)
+            }
+            XCTAssertEqual(afterBinding, binding)
+            XCTAssertEqual(afterSessionCount, sessionCount)
             XCTAssertEqual(server.runRouteBindings.pendingPolicyTokenIDByRunID.count, pendingCount)
             XCTAssertEqual(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID]?.bindingGeneration, contextGeneration)
             XCTAssertEqual(server.runRouteBindings.connectionIDToRunID[fixture.connectionID], fixture.runID)
@@ -939,41 +1008,62 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             let workspaceIndex = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == workspaceID })
             let tabID = UUID()
             window.workspaceManager.workspaces[workspaceIndex].composeTabs.append(ComposeTabState(id: tabID, name: "Model target"))
-            let target = vm.session(for: tabID)
-            target.selectedAgent = .claudeCode
-            target.hasLoadedPersistedState = true
-            let sessionID = try installRestoredBinding(on: target, in: vm)
+            await vm.test_syncWorkspaceInputsToRuntime()
+            let target = await vm.session(for: tabID)
+            await AgentSessionActor.run {
+                target.selectedAgent = .claudeCode
+                target.hasLoadedPersistedState = true
+            }
+            await syncTabSessionSnapshot(target, in: vm)
+            let sessionID = try await installRestoredBinding(on: target, in: vm)
             let identity = try XCTUnwrap(vm.agentSessionLinkModelIdentity(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID))
             let endpoint = try XCTUnwrap(identity.monitorEndpoint(windowID: window.windowID))
-            let host = WindowStatesManager.shared
-            let candidate = try XCTUnwrap(host.agentSessionLinkModelCandidate(for: endpoint))
+            WindowStatesManager.shared.syncAgentSessionLinksHostTopologySnapshot()
+            let host = WindowStatesManager.shared.agentSessionLinksHost
+            let candidate = try await AgentSessionActor.run {
+                try XCTUnwrap(host.agentSessionLinkModelCandidate(for: endpoint))
+            }
             let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
                 runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
             ))
             guard case let .reserved(reservation, _) = await authority.reserveLink(observer: fixture.endpoint, target: endpoint) else {
                 return XCTFail("Expected managed reservation")
             }
+            let initialSnapshot = await AgentSessionActor.run {
+                host.agentSessionLinkObservationSnapshot(for: candidate)
+            }
             guard case .activated = await authority.activateLink(
-                reservation: reservation, initialSnapshot: host.agentSessionLinkObservationSnapshot(for: candidate), sourcePublicationSequence: 1
+                reservation: reservation, initialSnapshot: initialSnapshot, sourcePublicationSequence: 1
             ) else { return XCTFail("Expected activated link") }
-            let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { _ in })
+            let bridge = await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { _ in })
+            }
             let available = expectation(description: "Cached Claude availability")
             let subscription = window.apiSettingsViewModel.$agentAvailability.first { $0.claudeCodeAvailable }.sink { _ in available.fulfill() }
             window.apiSettingsViewModel.isClaudeCodeConnected = true
             await fulfillment(of: [available], timeout: 2)
             subscription.cancel()
-            defer {
-                target.saveDebounceTask?.cancel()
-                AgentModelCatalogRuntime.shared.invalidate(.claudeCode)
+            WindowStatesManager.shared.syncAgentSessionLinksHostTopologySnapshot()
+            addTeardownBlock {
+                await AgentSessionActor.run {
+                    target.saveDebounceTask?.cancel()
+                }
+                await MainActor.run {
+                    AgentModelCatalogRuntime.shared.invalidate(.claudeCode)
+                }
             }
             // Window refreshes can republish the catalogue during either authority hop.
             // Use an actual advertised option so that publication keeps the request valid.
-            let offered = AgentModelCatalog.options(
-                for: .claudeCode, availability: host.agentSessionLinkModelAvailability(windowID: window.windowID)
-            )
-            let raw = try XCTUnwrap(offered.first {
-                !$0.isPlaceholderDefault && !$0.isProviderDefault && $0.rawValue != target.selectedModelRaw
-            }?.rawValue)
+            let windowID = window.windowID
+            let (raw, before) = try await AgentSessionActor.run {
+                let offered = AgentModelCatalog.options(
+                    for: .claudeCode, availability: host.agentSessionLinkModelAvailability(windowID: windowID)
+                )
+                let raw = try XCTUnwrap(offered.first {
+                    !$0.isPlaceholderDefault && !$0.isProviderDefault && $0.rawValue != target.selectedModelRaw
+                }?.rawValue)
+                return (raw, target.saveRequestGeneration)
+            }
             let service = AgentSessionLinkMCPToolService(
                 toolName: MCPWindowToolName.agentSessionLink,
                 captureRequestMetadata: { .init(connectionID: fixture.connectionID, clientName: self.clientName, windowID: window.windowID, runPurpose: .agentModeRun) },
@@ -992,22 +1082,24 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
                 "op": .string("set_model"), "session_id": .string(sessionID.uuidString),
                 "model_id": .string(AgentModelSelectionID(agentRaw: "claudeCode", modelRaw: raw).rawValue)
             ]
-            let before = target.saveRequestGeneration
             let response = try await service.execute(args: args)
             guard case let .object(payload) = response else { return XCTFail("Expected receipt") }
             XCTAssertEqual(payload["result"], .string("accepted"), "set_model refusal: \(payload["code"]?.stringValue ?? "unknown")")
-            XCTAssertEqual(target.selectedModelRaw, raw)
-            XCTAssertEqual(target.saveRequestGeneration, before + 1)
-            XCTAssertNil(target.runID)
-            XCTAssertTrue(target.items.isEmpty)
-            target.saveDebounceTask?.cancel()
+            await AgentSessionActor.run {
+                XCTAssertEqual(target.selectedModelRaw, raw)
+                XCTAssertEqual(target.saveRequestGeneration, before + 1)
+                XCTAssertNil(target.runID)
+                XCTAssertTrue(target.items.isEmpty)
+                target.saveDebounceTask?.cancel()
+            }
             window.mcpServer.runRouteBindings.tabContextByConnectionID.removeValue(forKey: fixture.connectionID)
             do {
                 _ = try await service.execute(args: args)
                 XCTFail("Cold caller must fail closed")
             } catch { XCTAssertTrue(String(describing: error).contains("already-installed")) }
             XCTAssertNil(window.mcpServer.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
-            XCTAssertEqual(target.saveRequestGeneration, before + 1)
+            let finalSaveGeneration = await AgentSessionActor.run { target.saveRequestGeneration }
+            XCTAssertEqual(finalSaveGeneration, before + 1)
         }
 
         // MARK: - Fixture
@@ -1026,18 +1118,32 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             observer.window.agentModeViewModel
         }
 
+        private func syncTabSessionSnapshot(
+            _ session: AgentModeViewModel.TabSession,
+            in viewModel: AgentModeViewModel
+        ) async {
+            let snapshot = await AgentSessionActor.run {
+                viewModel.test_runtimeHost.w25_makeTabSessionSnapshot(session)
+            }
+            viewModel.w25_applyTabSessionSnapshot(snapshot)
+        }
+
         /// Model an already restored payload; these fixtures exercise routing, not initial creation.
         private func installRestoredBinding(
             on session: AgentModeViewModel.TabSession, in viewModel: AgentModeViewModel
-        ) throws -> UUID {
+        ) async throws -> UUID {
             let sessionID = UUID()
-            _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+            let installed = await viewModel.test_installPersistentSessionBinding(
                 sessionID: sessionID, on: session, updateWorkspaceMetadata: true
-            ))
-            session.hasLoadedPersistedState = true
-            session.recordRestorationAuthoritative(.persistedPayloadApplied)
-            session.markCurrentBindingHydrated()
-            XCTAssertTrue(session.permitsBoundOperationAndSave)
+            )
+            _ = try XCTUnwrap(installed)
+            await AgentSessionActor.run {
+                session.hasLoadedPersistedState = true
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.markCurrentBindingHydrated()
+                XCTAssertTrue(session.permitsBoundOperationAndSave)
+            }
+            await syncTabSessionSnapshot(session, in: viewModel)
             return sessionID
         }
 
@@ -1077,28 +1183,38 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
 
             await window.workspaceManager.awaitInitialized()
             try await installRoutingSnapshot(for: tabID, in: window)
-            let session = window.agentModeViewModel.session(for: tabID)
-            session.selectedAgent = .claudeCode
-            session.hasLoadedPersistedState = true
-            session.oversight.autoWakeOnUpdates = false
-            session.installRunID(runID)
-            let sessionID = try installRestoredBinding(on: session, in: window.agentModeViewModel)
-            let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(window.agentModeViewModel, tabID: tabID)
-            window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(
-                AgentSessionLinkPromptInventory(
-                    observerSessionID: sessionID,
-                    linkSetRevision: 1,
-                    items: [
-                        AgentSessionLinkPromptInventoryItem(
-                            targetSessionID: Self.targetSessionID,
-                            displayName: "Window latency lane",
-                            capabilityNames: ["poll", "read", "send_when_idle", "wait"],
-                            reference: AgentSessionLinkAutoWakeTests.laneReference(0)
-                        )
-                    ]
-                ),
-                to: endpoint
-            )
+            await window.agentModeViewModel.test_ensureRuntimeBootstrapped()
+            let session = await window.agentModeViewModel.session(for: tabID)
+            await AgentSessionActor.run {
+                session.selectedAgent = .claudeCode
+                session.hasLoadedPersistedState = true
+                session.oversight.autoWakeOnUpdates = false
+                session.installRunID(runID)
+            }
+            await syncTabSessionSnapshot(session, in: window.agentModeViewModel)
+            let sessionID = try await installRestoredBinding(on: session, in: window.agentModeViewModel)
+            let endpoint = try await AgentSessionLinkEndpointTestSupport.endpoint(window.agentModeViewModel, tabID: tabID)
+            let vm = window.agentModeViewModel
+            let laneRef = AgentSessionLinkAutoWakeTests.laneReference(0)
+            let targetSessionID = Self.targetSessionID
+            await AgentSessionActor.run {
+                vm.test_linkExecution.agentSessionLinkPublishPromptInventory(
+                    AgentSessionLinkPromptInventory(
+                        observerSessionID: sessionID,
+                        linkSetRevision: 1,
+                        items: [
+                            AgentSessionLinkPromptInventoryItem(
+                                targetSessionID: targetSessionID,
+                                displayName: "Window latency lane",
+                                capabilityNames: ["poll", "read", "send_when_idle", "wait"],
+                                reference: laneRef
+                            )
+                        ]
+                    ),
+                    to: endpoint
+                )
+            }
+            WindowStatesManager.shared.syncAgentSessionLinksHostTopologySnapshot()
             await manager.debugSetSessionLinkCatalogEndpointsForTesting(
                 anyActive: [endpoint],
                 outbound: [endpoint]
@@ -1259,8 +1375,11 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
                 file: file,
                 line: line
             )
+            let promptContext = await AgentSessionActor.run {
+                host.test_linkExecution.agentSessionLinkPromptContext(for: observer.session)
+            }
             XCTAssertNotNil(
-                host.linkExecutionRuntime.agentSessionLinkPromptContext(for: observer.session),
+                promptContext,
                 "\(label): observer prompt gate open",
                 file: file,
                 line: line

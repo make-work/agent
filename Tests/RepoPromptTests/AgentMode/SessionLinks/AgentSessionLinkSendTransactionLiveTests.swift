@@ -18,7 +18,7 @@ import XCTest
 /// composer claim, and real persistence are in play. Everything here uses a non-Codex agent on
 /// purpose: the Codex path reports its own send outcome, while Claude/ACP/headless historically
 /// reported success and pre-start failure identically.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     // MARK: - Configuration-only model transaction
 
@@ -40,9 +40,9 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         liveness: @escaping AgentSessionLinkSendLivenessProbe = {
             .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false)
         },
-        fence: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome = { .committed }
+        fence: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome = { .committed }
     ) async -> AgentSessionLinkModelOutcome {
-        await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSetModel(
+        await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSetModel(
             to: fixture.candidate, modelID: modelID, liveness: liveness,
             availability: { .init() }, reauthorize: fence
         )
@@ -51,14 +51,14 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     func testRoleModelSelectionUsesRealTransactionAndCannotChangeProviderOrReviveLease() async throws {
         for crossProvider in [false, true] {
             for revoked in [false, true] {
-                let fixture = try makeFixture()
+                let fixture = try await makeFixture()
                 defer { fixture.session.saveDebounceTask?.cancel() }
                 let agent: AgentProviderKind = crossProvider ? .codexExec : .claudeCode
                 _ = advertiseModel("test-native:high", agent: agent)
                 defer { AgentModelCatalogRuntime.shared.invalidate(agent) }
                 let before = fixture.session.selectedModelRaw
                 let generation = fixture.session.saveRequestGeneration
-                let result = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSetModel(
+                let result = await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSetModel(
                     to: fixture.candidate, modelID: "explore",
                     liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
                     availability: { .init() },
@@ -85,7 +85,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testModelRefusalOffersOnlyBoundedAdvertisedSameAgentAlternatives() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let catalog = AgentModelCatalogRuntime.shared
         defer { catalog.invalidate(.claudeCode) }
         let options = (0 ..< 20).map { index in
@@ -111,7 +111,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testSetModelChangesOnlyNextTurnConfigurationAndPreservesStagedHandoff() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         defer { fixture.session.saveDebounceTask?.cancel()
             AgentModelCatalogRuntime.shared.invalidate(.claudeCode)
         }
@@ -139,10 +139,26 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertEqual(receipt.modelID, modelID)
         XCTAssertEqual(fixture.session.selectedModelRaw, "test-native:high")
         XCTAssertEqual(fixture.session.selectedReasoningEffortRaw, "high")
-        XCTAssertEqual(fixture.viewModel.selectedModelRaw, fixture.session.selectedModelRaw)
-        XCTAssertEqual(fixture.viewModel.ui.composer.props.selectedModelRaw, fixture.session.selectedModelRaw)
-        XCTAssertEqual(fixture.viewModel.ui.composer.props.selectedReasoningEffortDisplayName, "High")
-        XCTAssertFalse(fixture.viewModel.isRestoringState)
+        let expectedModel = fixture.session.selectedModelRaw
+        try await AsyncTestWait.waitUntil("view model synced selected model") {
+            await MainActor.run {
+                fixture.viewModel.selectedModelRaw == expectedModel
+                    && fixture.viewModel.ui.composer.props.selectedModelRaw == expectedModel
+                    && fixture.viewModel.ui.composer.props.selectedReasoningEffortDisplayName == "High"
+            }
+        }
+        let (vmSelectedModel, composerSelectedModel, effortDisplayName, isRestoringState) = await MainActor.run {
+            (
+                fixture.viewModel.selectedModelRaw,
+                fixture.viewModel.ui.composer.props.selectedModelRaw,
+                fixture.viewModel.ui.composer.props.selectedReasoningEffortDisplayName,
+                fixture.viewModel.isRestoringState
+            )
+        }
+        XCTAssertEqual(vmSelectedModel, fixture.session.selectedModelRaw)
+        XCTAssertEqual(composerSelectedModel, fixture.session.selectedModelRaw)
+        XCTAssertEqual(effortDisplayName, "High")
+        XCTAssertFalse(isRestoringState)
         XCTAssertEqual(fixture.session.pendingHandoff, handoff)
         XCTAssertEqual(fixture.session.acpModelParameterSelections, pins)
         XCTAssertEqual(fixture.session.persistentSessionBindingIdentity, binding)
@@ -161,35 +177,38 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertEqual(fixture.session.saveRequestGeneration, saveGeneration + 1)
     }
 
-    func testModelTabIndexTracksNestedEditsReplacementAmbiguityAndActiveWorkspace() throws {
-        let fixture = try makeFixture()
+    func testModelTabIndexTracksNestedEditsReplacementAmbiguityAndActiveWorkspace() async throws {
+        let fixture = try await makeFixture()
         let manager = fixture.manager
         let workspaceID = fixture.candidate.workspaceID
         let tabID = fixture.candidate.tabID
-        let original = try XCTUnwrap(manager.activeWorkspace)
-        XCTAssertEqual(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID)?.activeAgentSessionID, fixture.candidate.sessionID)
-        manager.workspaces[0].composeTabs.insert(ComposeTabState(id: UUID(), name: "Before"), at: 0)
-        XCTAssertEqual(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID)?.activeAgentSessionID, fixture.candidate.sessionID)
-        manager.workspaces[0].composeTabs.removeLast()
-        XCTAssertNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID))
-        manager.workspaces = [original]
-        manager.workspaces[0].composeTabs.append(original.composeTabs[0])
-        XCTAssertNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID), "Duplicate tabs are not last-wins")
-        manager.workspaces = [original, original]
-        XCTAssertNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID), "Duplicate workspaces are not last-wins")
-        manager.workspaces = [original]
-        XCTAssertNotNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID))
-        manager.activeWorkspace = nil
-        XCTAssertNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID), "An indexed inactive workspace is not a live model endpoint")
-        manager.activeWorkspace = original
-        XCTAssertNotNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID))
+        let sessionID = fixture.candidate.sessionID
+        try await MainActor.run {
+            let original = try XCTUnwrap(manager.activeWorkspace)
+            XCTAssertEqual(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID)?.activeAgentSessionID, sessionID)
+            manager.workspaces[0].composeTabs.insert(ComposeTabState(id: UUID(), name: "Before"), at: 0)
+            XCTAssertEqual(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID)?.activeAgentSessionID, sessionID)
+            manager.workspaces[0].composeTabs.removeLast()
+            XCTAssertNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID))
+            manager.workspaces = [original]
+            manager.workspaces[0].composeTabs.append(original.composeTabs[0])
+            XCTAssertNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID), "Duplicate tabs are not last-wins")
+            manager.workspaces = [original, original]
+            XCTAssertNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID), "Duplicate workspaces are not last-wins")
+            manager.workspaces = [original]
+            XCTAssertNotNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID))
+            manager.activeWorkspace = nil
+            XCTAssertNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID), "An indexed inactive workspace is not a live model endpoint")
+            manager.activeWorkspace = original
+            XCTAssertNotNil(manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID))
+        }
     }
 
-    func testModelCandidatesUseConfigurationFreeProviderLabels() throws {
-        let fixture = try makeFixture()
+    func testModelCandidatesUseConfigurationFreeProviderLabels() async throws {
+        let fixture = try await makeFixture()
         for agent: AgentProviderKind in [.claudeCodeGLM, .kimiCode, .customClaudeCompatible] {
             fixture.session.selectedAgent = agent
-            let candidate = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkModelCandidate(for: fixture.candidate.domainEndpoint))
+            let candidate = try XCTUnwrap(fixture.viewModel.test_linkExecution.agentSessionLinkModelCandidate(for: fixture.candidate.domainEndpoint))
             XCTAssertEqual(candidate.providerDisplayName, agent.rawValue, "Model admission must not load a compatible backend's configured display name")
             XCTAssertNil(candidate.locationLabel)
             XCTAssertEqual(candidate.domainEndpoint, fixture.candidate.domainEndpoint)
@@ -201,7 +220,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         for (modelID, code) in [
             ("devin:default", "model_agent_unavailable"), ("codexExec:not-advertised", "model_not_advertised")
         ] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             seedSwitchSource(fixture)
             catalog.invalidate(.devin)
             _ = advertiseModel(agent: .codexExec)
@@ -234,7 +253,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         let items: [UUID]
         let isClaimed: Bool
 
-        @MainActor
+        @AgentSessionActor
         init(_ fixture: Fixture) {
             let session = fixture.session
             agent = session.selectedAgent
@@ -246,7 +265,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             handoff = session.pendingHandoff
             items = session.items.map(\.id)
             isClaimed = session.activeComposerSubmitAttempt != nil
-                || fixture.viewModel.handoffRuntime.providerSwitchMutation != nil
+                || fixture.viewModel.test_handoff.providerSwitchMutation != nil
         }
     }
 
@@ -284,7 +303,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             (.antigravity, .codexExec), (.claudeCode, .claudeCodeGLM)
         ] {
             let label = "\(source.rawValue) to \(destination.rawValue)"
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             defer { fixture.session.saveDebounceTask?.cancel() }
             let session = fixture.session
             seedSwitchSource(fixture, agent: source)
@@ -295,7 +314,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             defer { AgentModelCatalogRuntime.shared.invalidate(destination) }
             let selection = try AgentModelCatalogRuntime.shared.selection(modelID, availability: Self.everyAgent)
             var fences = 0
-            let result = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSetModel(
+            let result = await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSetModel(
                 to: fixture.candidate, modelID: modelID, liveness: { Self.liveLiveness },
                 availability: { Self.everyAgent }, reauthorize: { fences += 1
                     return .committed
@@ -320,7 +339,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             XCTAssertEqual(fixture.events.count(.save), 1, label)
             XCTAssertFalse(fixture.events.contains(.providerControllerCreated), "\(label): no provider is contacted")
             XCTAssertNil(session.activeComposerSubmitAttempt, label)
-            XCTAssertNil(fixture.viewModel.handoffRuntime.providerSwitchMutation, label)
+            XCTAssertNil(fixture.viewModel.test_handoff.providerSwitchMutation, label)
         }
     }
 
@@ -338,7 +357,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             ("queued follow-up", { $0.mcpFollowUpRunPending = true })
         ]
         for (label, block) in blockers {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             seedSwitchSource(fixture)
             block(fixture.session)
             let before = SwitchState(fixture), state = fixture.session.runState
@@ -373,7 +392,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             })
         ]
         for (code, reason, block) in cases {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             seedSwitchSource(fixture)
             block(fixture.session)
             let before = SwitchState(fixture)
@@ -394,7 +413,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             ("read only to restricted", .requireApproval, .readOnly, false),
             ("restricted to restricted", .requireApproval, .autoReview, true)
         ] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             defer { fixture.session.saveDebounceTask?.cancel() }
             seedSwitchSource(fixture, agent: .codexExec)
             let restore = pinPermissions(
@@ -426,8 +445,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     /// decide a result. The returned closure puts the previous values back.
     private func pinPermissions(
         _ fixture: Fixture, direct: [AgentProviderPermissionLevelID], subagent: [AgentProviderPermissionLevelID]
-    ) -> () -> Void {
-        let service = fixture.viewModel.providerBindingService
+    ) -> @AgentSessionActor () -> Void {
+        let service = fixture.viewModel.test_runtimeHost.providerBindingService
         let policy = service.subagentPermissionPolicy()
         let agents: [AgentProviderBindingID: AgentProviderKind] = [
             .claude: .claudeCode, .codex: .codexExec, .antigravity: .antigravity
@@ -460,7 +479,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
         for (label, direct, subagent, isChild, allowed) in cases {
             for origin in isChild ? ["parent", "mcp", "controlled"] : ["user"] {
-                let fixture = try makeFixture()
+                let fixture = try await makeFixture()
                 defer { fixture.session.saveDebounceTask?.cancel() }
                 seedSwitchSource(fixture, agent: .codexExec)
                 fixture.session.permissionProfile = .userConfigured
@@ -469,15 +488,15 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 let restore = pinPermissions(fixture, direct: direct, subagent: subagent)
                 defer { restore() }
                 if origin == "controlled" {
-                    fixture.session.permissionProfile = fixture.viewModel.providerBindingService
+                    fixture.session.permissionProfile = fixture.viewModel.test_runtimeHost.providerBindingService
                         .permissionProfileForMCPActivation(isSubagent: true, provider: .codex)
                     try installControlContext(fixture)
                 }
                 let candidate = try XCTUnwrap(
-                    fixture.viewModel.linkExecutionRuntime.agentSessionLinkModelCandidate(for: fixture.candidate.domainEndpoint)
+                    fixture.viewModel.test_linkExecution.agentSessionLinkModelCandidate(for: fixture.candidate.domainEndpoint)
                 )
                 let before = SwitchState(fixture)
-                let result = try await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSetModel(
+                let result = try await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSetModel(
                     to: candidate, modelID: advertisedClaudeModel(), liveness: { Self.liveLiveness },
                     availability: { .init() }, reauthorize: { .committed }
                 )
@@ -506,7 +525,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         ]
         for (source, destination, allowed) in cases {
             let label = "\(source) to \(destination)"
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             defer { fixture.session.saveDebounceTask?.cancel() }
             let from = try XCTUnwrap(agents[source.providerID]), to = try XCTUnwrap(agents[destination.providerID])
             seedSwitchSource(fixture, agent: from)
@@ -515,7 +534,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             defer { restore() }
             let modelID = try to == .claudeCode ? advertisedClaudeModel() : advertiseModel("test-native", agent: to)
             defer { AgentModelCatalogRuntime.shared.invalidate(to) }
-            let result = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSetModel(
+            let result = await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSetModel(
                 to: fixture.candidate, modelID: modelID, liveness: { Self.liveLiveness },
                 availability: { Self.everyAgent }, reauthorize: { .committed }
             )
@@ -530,7 +549,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     /// Ending control resets the profile without replacing the writer, so nothing else notices.
     func testSetModelProviderSwitchStopsWhenMCPControlEndsDuringRetirement() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         seedSwitchSource(fixture)
         let restore = pinPermissions(
             fixture, direct: [.claude(.requireApproval), .codex(.autoReview)], subagent: [.claude(.requireApproval), .codex(.autoReview)]
@@ -543,7 +562,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         var fences = 0
         let result = await setModel(fixture, modelID: modelID, fence: {
             fences += 1
-            if fences == 2 { self.endControl(fixture.viewModel, fixture.session) }
+            if fences == 2 { await self.endControl(fixture.viewModel, fixture.session) }
             return .committed
         })
         guard case .blocked(.targetNotIdle) = result else { return XCTFail("\(result)") }
@@ -554,36 +573,43 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertFalse(fixture.events.contains(.save))
     }
 
-    private func endControl(_ viewModel: AgentModeViewModel, _ session: AgentModeViewModel.TabSession) {
+    private func endControl(_ viewModel: AgentModeViewModel, _ session: AgentModeViewModel.TabSession) async {
         guard let context = session.mcpControlContext else { return XCTFail("Fixture must be under MCP control") }
-        XCTAssertNotNil(viewModel.mcpRuntime.detachControlContext(
-            session: session, expectedContext: context, approvalStore: viewModel.applyEditsApprovalStore,
+        let approvalStore = await MainActor.run { viewModel.applyEditsApprovalStore }
+        XCTAssertNotNil(viewModel.test_mcp.detachControlContext(
+            session: session, expectedContext: context, approvalStore: approvalStore,
             cleanupRegistration: false, requireInactive: false, publishChanges: true
         ))
     }
 
     func testSetModelProviderSwitchTellsAnIdleSiblingWhyItMustWait() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         defer { fixture.session.saveDebounceTask?.cancel() }
         seedSwitchSource(fixture)
         let vm = fixture.viewModel
         let siblingTab = UUID(), siblingID = UUID()
-        fixture.manager.workspaces[0].composeTabs.append(ComposeTabState(id: siblingTab))
-        fixture.manager.activeWorkspace = fixture.manager.workspaces[0]
-        let sibling = vm.session(for: siblingTab)
+        await MainActor.run {
+            fixture.manager.workspaces[0].composeTabs.append(ComposeTabState(id: siblingTab))
+            fixture.manager.activeWorkspace = fixture.manager.workspaces[0]
+        }
+        await vm.test_syncWorkspaceInputsToRuntime()
+        let sibling = await vm.session(for: siblingTab)
         defer { sibling.saveDebounceTask?.cancel() }
         sibling.selectedAgent = .claudeCode
         sibling.permissionProfile = .mcpSafeDefaults
         sibling.hasLoadedPersistedState = true
-        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: siblingID, on: sibling, updateWorkspaceMetadata: true))
+        let siblingBinding = await vm.test_installPersistentSessionBinding(sessionID: siblingID, on: sibling, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(siblingBinding)
         sibling.recordRestorationAuthoritative(.persistedPayloadApplied)
-        let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
+        await syncTabSessionSnapshot(vm, session: sibling)
+        let rawCandidate = await vm.agentSessionLinkCandidate(
             tabID: siblingTab, sessionID: siblingID, tabName: "Sibling", isWindowClosing: false
-        ))
+        )
+        let candidate = try XCTUnwrap(rawCandidate)
         let modelID = advertiseModel(agent: .codexExec)
         defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
         func switchSibling() async -> AgentSessionLinkModelOutcome {
-            await vm.linkExecutionRuntime.agentSessionLinkPerformSetModel(
+            await vm.test_linkExecution.agentSessionLinkPerformSetModel(
                 to: candidate, modelID: modelID, liveness: { Self.liveLiveness }, availability: { .init() }, reauthorize: { .committed }
             )
         }
@@ -604,7 +630,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     private func installControlContext(_ fixture: Fixture) throws {
         let session = fixture.session
-        let command = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.admit(fixture.candidate))
+        let command = try XCTUnwrap(fixture.viewModel.test_linkExecution.admit(fixture.candidate))
         session.mcpControlContext = .init(
             sessionID: fixture.sessionID, activationID: UUID(), writerIdentity: command.identity,
             registration: .init(runtimeID: UUID(), runtimeGeneration: 1, sessionID: fixture.sessionID, generation: 1),
@@ -617,7 +643,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     func testSetModelProviderSwitchKeepsThreadWhenAuthorityEndsDuringRetirement() async throws {
         for refusedFence in [1, 2] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             seedSwitchSource(fixture)
             let modelID = advertiseModel(agent: .codexExec)
             defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
@@ -636,7 +662,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     func testSetModelProviderSwitchReportsWhetherAFailedSaveRolledBack() async throws {
         for beforeWrite in [true, false] {
-            let fixture = try makeFixture(saverBehavior: .fail)
+            let fixture = try await makeFixture(saverBehavior: .fail)
             defer {
                 fixture.session.isInstallingHandoffWorktreeBindings = false
                 fixture.session.saveDebounceTask?.cancel()
@@ -680,14 +706,14 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         let modelID = advertiseModel(agent: .codexExec)
         defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
 
-        let recent = try makeFixture()
+        let recent = try await makeFixture()
         defer { recent.session.saveDebounceTask?.cancel() }
         seedSwitchSource(recent, turns: [("old", huge), ("Newest request", "Newest reply")])
         guard case let .accepted(receipt) = await setModel(recent, modelID: modelID) else { return XCTFail("Recent turns must fit") }
         XCTAssertEqual(receipt.providerSwitch?.handover, "newest_turns")
         XCTAssertTrue(recent.session.pendingHandoff.payload?.contains("Newest reply") == true)
 
-        let refused = try makeFixture()
+        let refused = try await makeFixture()
         seedSwitchSource(refused, turns: [("only", huge)])
         let before = SwitchState(refused)
         let result = await setModel(refused, modelID: modelID, fence: {
@@ -711,10 +737,10 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             var largest: Fixture?
             while exceeds - fits > 256 {
                 let size = (fits + exceeds) / 2
-                let fixture = try makeFixture()
+                let fixture = try await makeFixture()
                 seedSwitchSource(fixture, turns: [("only", String(repeating: "h", count: size))])
                 let modelID = advertiseModel(raw, agent: destination)
-                let result = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSetModel(
+                let result = await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSetModel(
                     to: fixture.candidate, modelID: modelID, liveness: { Self.liveLiveness },
                     availability: { Self.everyAgent }, reauthorize: { .committed }
                 )
@@ -739,13 +765,20 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     /// rolled back.
     func testSetModelProviderSwitchReportsAnUnconfirmedSaveWhenTheSessionMovesOn() async throws {
         for change in ["renamed", "rebound"] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             defer { fixture.session.saveDebounceTask?.cancel() }
             seedSwitchSource(fixture)
             let modelID = advertiseModel(agent: .codexExec)
             defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
             fixture.driftHook.duringDeliveryFlush = {
-                if change == "renamed" { return fixture.viewModel.renameSession(tabID: fixture.tabID, to: "Renamed") }
+                if change == "renamed" {
+                    let before = fixture.session.saveRequestGeneration
+                    await MainActor.run { fixture.viewModel.renameSession(tabID: fixture.tabID, to: "Renamed") }
+                    try? await AsyncTestWait.waitUntil("rename reached session persistence") {
+                        fixture.session.saveRequestGeneration > before
+                    }
+                    return
+                }
                 fixture.session.testInstallPersistentSessionBinding(sessionID: UUID())
                 // A successor may already have picked another agent; the receipt describes this switch.
                 fixture.session.selectedAgent = .claudeCode
@@ -761,12 +794,12 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     func testSetModelProviderSwitchCancelledBeforeDetachStopsAtTheNextStep() async throws {
         for step in ["preparing", "probing"] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             seedSwitchSource(fixture, agent: .codexExec)
             var caller: Task<AgentSessionLinkModelOutcome, Never>?
             var probes = 0, checks = 0
             fixture.session.codexController = LifecycleNoopCodexController(recorder: fixture.codexEvents, onSnapshot: {
-                await MainActor.run {
+                await AgentSessionActor.run {
                     probes += 1
                     caller?.cancel()
                 }
@@ -774,7 +807,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             let modelID = try advertisedClaudeModel()
             defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
             let before = SwitchState(fixture)
-            caller = Task { @MainActor in
+            caller = Task { @AgentSessionActor in
                 await setModel(fixture, modelID: modelID, liveness: {
                     checks += 1
                     // The second check opens the switch; what it cancels first is the preparation.
@@ -794,7 +827,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testSetModelProviderSwitchReportsLostAuthorityAheadOfAFailedPreparation() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         seedSwitchSource(fixture, turns: [("only", String(repeating: "word ", count: 400_000))])
         let modelID = advertiseModel(agent: .codexExec)
         defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
@@ -810,7 +843,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     /// The session's owner must be able to see and wait for a retirement whose caller has gone.
     func testSetModelProviderSwitchIsAPendingEffectWhileItRetires() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         defer { fixture.session.saveDebounceTask?.cancel() }
         seedSwitchSource(fixture)
         let modelID = advertiseModel(agent: .codexExec)
@@ -821,13 +854,13 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             await entered.finish(())
             await release.value()
         })
-        let scope = fixture.viewModel.runtimeHost.scope
-        let caller = Task { @MainActor in await setModel(fixture, modelID: modelID) }
+        let scope = fixture.viewModel.test_runtimeScope
+        let caller = Task { @AgentSessionActor in await setModel(fixture, modelID: modelID) }
         await entered.value()
         XCTAssertEqual(scope.handoff.providerSwitchMutation?.phase, .detached)
         XCTAssertTrue(scope.messageDelivery.hasPending(for: ObjectIdentifier(fixture.session)))
         caller.cancel()
-        let drained = Task { @MainActor in
+        let drained = Task { @AgentSessionActor in
             await scope.messageDelivery.drain(for: ObjectIdentifier(fixture.session))
             return fixture.session.selectedAgent
         }
@@ -843,7 +876,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     func testSetModelProviderSwitchCompletesWhenCancelledAfterDetach() async throws {
         for cancelledFence in [1, 2] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             defer { fixture.session.saveDebounceTask?.cancel() }
             seedSwitchSource(fixture)
             let modelID = advertiseModel(agent: .codexExec)
@@ -851,7 +884,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             let before = SwitchState(fixture)
             var fences = 0
             var caller: Task<AgentSessionLinkModelOutcome, Never>?
-            caller = Task { @MainActor in
+            caller = Task { @AgentSessionActor in
                 await setModel(fixture, modelID: modelID, fence: {
                     fences += 1
                     if fences == cancelledFence { caller?.cancel() }
@@ -868,46 +901,50 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 XCTAssertNil(fixture.session.providerSessionID)
             }
             XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
-            XCTAssertNil(fixture.viewModel.handoffRuntime.providerSwitchMutation)
+            XCTAssertNil(fixture.viewModel.test_handoff.providerSwitchMutation)
         }
     }
 
     func testSetModelProviderSwitchLosesToAnExistingLocalSend() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         seedSwitchSource(fixture)
         let modelID = advertiseModel(agent: .codexExec)
         defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
-        let target = try XCTUnwrap(fixture.viewModel.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session))
+        let rawTarget = await MainActor.run { fixture.viewModel.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session) }
+        let target = try XCTUnwrap(rawTarget)
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "local")
-        guard case let .claimed(claim) = fixture.viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else {
+        guard case let .claimed(claim) = await fixture.viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else {
             return XCTFail("Fixture must acquire real composer claim")
         }
         let before = SwitchState(fixture)
         guard case .blocked(.targetNotIdle) = await setModel(fixture, modelID: modelID) else { return XCTFail("The local send must win") }
         XCTAssertEqual(SwitchState(fixture), before)
-        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.composerSubmitClaimIsCurrent(claim))
+        XCTAssertTrue(fixture.viewModel.test_linkExecution.composerSubmitClaimIsCurrent(claim))
     }
 
     func testSetModelProviderSwitchRefusesALocalSendWhileAuthorizing() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         defer { fixture.session.saveDebounceTask?.cancel() }
         seedSwitchSource(fixture)
         let modelID = advertiseModel(agent: .codexExec)
         defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
-        let target = try XCTUnwrap(fixture.viewModel.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session))
+        let rawTarget = await MainActor.run { fixture.viewModel.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session) }
+        let target = try XCTUnwrap(rawTarget)
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "local")
         let result = await setModel(fixture, modelID: modelID, fence: {
-            if case .claimed = fixture.viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) {
+            if case .claimed = await fixture.viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) {
                 XCTFail("The switch owns the composer until it settles")
             }
             return .committed
         })
         guard case .accepted = result else { return XCTFail("\(result)") }
+        await syncTabSessionSnapshot(fixture.viewModel, session: fixture.session)
+        let rawNextTarget = await MainActor.run { fixture.viewModel.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session) }
         let next = try AgentComposerSubmitAttempt(
-            id: UUID(), target: XCTUnwrap(fixture.viewModel.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session)),
+            id: UUID(), target: XCTUnwrap(rawNextTarget),
             inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "local"
         )
-        guard case .claimed = fixture.viewModel.claimComposerSubmitAttempt(next, requireActiveTabOwnership: false) else {
+        guard case .claimed = await fixture.viewModel.claimComposerSubmitAttempt(next, requireActiveTabOwnership: false) else {
             return XCTFail("The composer must be free once the switch settles")
         }
     }
@@ -919,38 +956,55 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             }
         }
         for isVisible in [true, false] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             defer { fixture.session.saveDebounceTask?.cancel() }
             seedSwitchSource(fixture)
             let modelID = advertiseModel(agent: .codexExec)
             defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
             let tabID = isVisible ? fixture.tabID : UUID()
-            fixture.viewModel.test_setCurrentTabIDOverride(tabID)
-            let agent = fixture.viewModel.selectedAgent, model = fixture.viewModel.selectedModelRaw
+            let (agent, model) = await MainActor.run {
+                fixture.viewModel.test_setCurrentTabIDOverride(tabID)
+                return (fixture.viewModel.selectedAgent, fixture.viewModel.selectedModelRaw)
+            }
+            await fixture.viewModel.test_syncWorkspaceInputsToRuntime()
             let defaults = lastUsed()
             guard case .accepted = await setModel(fixture, modelID: modelID) else { return XCTFail("Expected a switch") }
             XCTAssertEqual(fixture.session.selectedAgent, .codexExec)
-            XCTAssertEqual(fixture.viewModel.currentTabID, tabID)
-            XCTAssertEqual(lastUsed(), defaults, "An overseer's choice is not the user's")
-            XCTAssertNil(fixture.viewModel.providerSwitchPreview)
             if isVisible {
-                XCTAssertEqual(fixture.viewModel.selectedAgent, .codexExec)
+                try await AsyncTestWait.waitUntil("active agent synced after provider switch") {
+                    await MainActor.run { fixture.viewModel.selectedAgent == .codexExec }
+                }
+            }
+            let (currentTab, preview, vmAgent, vmModel) = await MainActor.run {
+                (
+                    fixture.viewModel.currentTabID,
+                    fixture.viewModel.providerSwitchPreview,
+                    fixture.viewModel.selectedAgent,
+                    fixture.viewModel.selectedModelRaw
+                )
+            }
+            XCTAssertEqual(currentTab, tabID)
+            XCTAssertEqual(lastUsed(), defaults, "An overseer's choice is not the user's")
+            XCTAssertNil(preview)
+            if isVisible {
+                XCTAssertEqual(vmAgent, .codexExec)
             } else {
-                XCTAssertEqual(fixture.viewModel.selectedAgent, agent)
-                XCTAssertEqual(fixture.viewModel.selectedModelRaw, model)
+                XCTAssertEqual(vmAgent, agent)
+                XCTAssertEqual(vmModel, model)
             }
         }
     }
 
     func testSetModelRejectsRuntimeBindingReplacementDuringFinalFence() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let original = fixture.session.selectedModelRaw
         let modelID = advertiseModel()
         defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
         let result = await setModel(fixture, modelID: modelID, fence: {
-            XCTAssertNotNil(fixture.viewModel.test_installPersistentSessionBinding(
+            let rebound = await fixture.viewModel.test_installPersistentSessionBinding(
                 sessionID: UUID(), on: fixture.session, updateWorkspaceMetadata: true
-            ))
+            )
+            XCTAssertNotNil(rebound)
             return .committed
         })
         guard case .blocked(.endpointInvalidated) = result else { return XCTFail("Replaced binding must lose final fence") }
@@ -960,12 +1014,12 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testSetModelUsesWriterWithoutPresentationAndDoesNotElectFromSidebar() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         defer {
             fixture.session.saveDebounceTask?.cancel()
             AgentModelCatalogRuntime.shared.invalidate(.claudeCode)
         }
-        let runtime = fixture.viewModel.linkExecutionRuntime
+        let runtime = fixture.viewModel.test_linkExecution
         let command = try XCTUnwrap(runtime.admit(fixture.candidate))
         let presentation = command.writer.scope.presentation
         let attachment = presentation.attach(fixture.session, sink: .init(
@@ -973,35 +1027,37 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             turnComplete: { _ in }, turnFailed: { _, _ in }
         ))
         presentation.detach(attachment)
-        let projectedModel = fixture.viewModel.selectedModelRaw
+        let projectedModel = await MainActor.run { fixture.viewModel.selectedModelRaw }
         let modelID = advertiseModel()
         let result = await setModel(fixture, modelID: modelID, fence: {
             // The sidebar is only a projection; the supplied liveness proof and runtime binding
             // remain current. It must not replace the exact writer's command admission.
-            fixture.manager.workspaces[0].composeTabs[0].activeAgentSessionID = UUID()
+            await MainActor.run { fixture.manager.workspaces[0].composeTabs[0].activeAgentSessionID = UUID() }
             return .committed
         })
         guard case .accepted = result else { return XCTFail("Detached writer must commit configuration") }
         XCTAssertTrue(command.isCurrent)
         XCTAssertEqual(fixture.session.selectedModelRaw, "test-native:high")
-        XCTAssertEqual(fixture.viewModel.selectedModelRaw, projectedModel, "Detached presentation is not required for the commit")
+        let currentProjectedModel = await MainActor.run { fixture.viewModel.selectedModelRaw }
+        XCTAssertEqual(currentProjectedModel, projectedModel, "Detached presentation is not required for the commit")
         XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
     }
 
-    func testProgrammaticComposerClaimIgnoresLocalWorkspaceSwitchAndSidebarProjection() throws {
-        let fixture = try makeFixture()
-        defer {
-            fixture.viewModel.test_setWorkspaceSwitchInFlight(false)
-            fixture.session.saveDebounceTask?.cancel()
-        }
-        let runtime = fixture.viewModel.linkExecutionRuntime
+    func testProgrammaticComposerClaimIgnoresLocalWorkspaceSwitchAndSidebarProjection() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.session.saveDebounceTask?.cancel() }
+        addTeardownBlock { await MainActor.run { fixture.viewModel.test_setWorkspaceSwitchInFlight(false) } }
+        let runtime = fixture.viewModel.test_linkExecution
         let command = try XCTUnwrap(runtime.admit(fixture.candidate))
         fixture.session.draftText = "untouched local draft"
         let generation = fixture.session.draftMutationGeneration
-        fixture.viewModel.test_setWorkspaceSwitchInFlight(true)
-        fixture.manager.workspaces[0].composeTabs[0].activeAgentSessionID = UUID()
+        let vmTarget = await MainActor.run {
+            fixture.viewModel.test_setWorkspaceSwitchInFlight(true)
+            fixture.manager.workspaces[0].composeTabs[0].activeAgentSessionID = UUID()
+            return fixture.viewModel.makeComposerSubmitTarget(tabID: fixture.session.tabID, session: fixture.session)
+        }
         XCTAssertTrue(command.isCurrent)
-        XCTAssertNil(fixture.viewModel.makeComposerSubmitTarget(tabID: fixture.session.tabID, session: fixture.session))
+        XCTAssertNil(vmTarget)
         let target = try XCTUnwrap(runtime.makeComposerSubmitTarget(tabID: fixture.session.tabID, session: fixture.session))
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "")
         let claim = try XCTUnwrap(runtime.claimComposerSubmitAttempt(attempt))
@@ -1013,27 +1069,32 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testTerminalMaterializationUsesWriterWhileSidebarMismatchStillRefusesPresentation() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         defer { fixture.session.saveDebounceTask?.cancel() }
-        let command = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.admit(fixture.candidate))
-        XCTAssertTrue(fixture.viewModel.canBuildOrPublishActiveTranscriptBindings(for: fixture.session))
+        let command = try XCTUnwrap(fixture.viewModel.test_linkExecution.admit(fixture.candidate))
+        let canPublishBefore = await MainActor.run { fixture.viewModel.canBuildOrPublishActiveTranscriptBindings(for: fixture.session) }
+        XCTAssertTrue(canPublishBefore)
         fixture.session.appendItem(.user("terminal request", sequenceIndex: fixture.session.nextSequenceIndex))
         fixture.session.appendItem(.assistant("terminal answer", sequenceIndex: fixture.session.nextSequenceIndex))
         let pending = fixture.session.derivedTranscriptRefreshTask
-        fixture.manager.workspaces[0].composeTabs[0].activeAgentSessionID = UUID()
+        let canPublishAfterMismatch = await MainActor.run {
+            fixture.manager.workspaces[0].composeTabs[0].activeAgentSessionID = UUID()
+            return fixture.viewModel.canBuildOrPublishActiveTranscriptBindings(for: fixture.session)
+        }
         XCTAssertTrue(command.isCurrent)
-        XCTAssertFalse(fixture.viewModel.canBuildOrPublishActiveTranscriptBindings(for: fixture.session))
+        XCTAssertFalse(canPublishAfterMismatch)
 
         command.writer.scope.observation.prepareTerminalPublication(for: fixture.session)
         XCTAssertNil(fixture.session.derivedTranscriptRefreshTask)
         XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: fixture.session))
-        XCTAssertFalse(fixture.viewModel.canBuildOrPublishActiveTranscriptBindings(for: fixture.session))
+        let canPublishAfterMaterialize = await MainActor.run { fixture.viewModel.canBuildOrPublishActiveTranscriptBindings(for: fixture.session) }
+        XCTAssertFalse(canPublishAfterMaterialize)
         await pending?.value
     }
 
     func testSetModelRejectsRetirementDuringReauthorizationWithoutPartialCommit() async throws {
-        let fixture = try makeFixture()
-        let command = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.admit(fixture.candidate))
+        let fixture = try await makeFixture()
+        let command = try XCTUnwrap(fixture.viewModel.test_linkExecution.admit(fixture.candidate))
         let beforeModel = fixture.session.selectedModelRaw
         let beforeEffort = fixture.session.selectedReasoningEffortRaw
         let beforeSave = fixture.session.saveRequestGeneration
@@ -1052,11 +1113,11 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
     }
 
-    func testDelegatedEffortRequiresLeaseAndExactWriterAtCommit() throws {
+    func testDelegatedEffortRequiresLeaseAndExactWriterAtCommit() async throws {
         for boundary in ["current", "revoked", "rebound"] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             defer { fixture.session.saveDebounceTask?.cancel() }
-            let runtime = fixture.viewModel.linkExecutionRuntime
+            let runtime = fixture.viewModel.test_linkExecution
             let command = try XCTUnwrap(runtime.admit(fixture.candidate))
             let beforeEffort = fixture.session.selectedReasoningEffortRaw
             let beforeClaudeEffort = fixture.session.selectedClaudeEffortRaw
@@ -1066,9 +1127,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             ).map(\.rawValue).first { $0 != beforeClaudeEffort })
             let result = runtime.delegationSetReasoningEffort(command: command, effort: effort) {
                 if boundary == "rebound" {
-                    XCTAssertNotNil(fixture.viewModel.test_installPersistentSessionBinding(
-                        sessionID: UUID(), on: fixture.session, updateWorkspaceMetadata: true
-                    ))
+                    fixture.session.testInstallPersistentSessionBinding(sessionID: UUID())
                 }
                 return boundary != "revoked"
             }
@@ -1076,7 +1135,11 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 guard case .applied(changed: true, _) = result else { return XCTFail("Exact writer should accept effort") }
                 XCTAssertEqual(fixture.session.selectedClaudeEffortRaw, effort)
                 XCTAssertEqual(fixture.session.selectedReasoningEffortRaw, effort)
-                XCTAssertEqual(fixture.viewModel.selectedReasoningEffortRaw, effort)
+                try await AsyncTestWait.waitUntil("view model synced reasoning effort") {
+                    await MainActor.run { fixture.viewModel.selectedReasoningEffortRaw == effort }
+                }
+                let vmEffort = await MainActor.run { fixture.viewModel.selectedReasoningEffortRaw }
+                XCTAssertEqual(vmEffort, effort)
                 XCTAssertEqual(fixture.session.saveRequestGeneration, beforeSave + 1)
             } else {
                 guard case .blocked = result else { return XCTFail("\(boundary) must refuse effort") }
@@ -1096,7 +1159,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         ]
         for (label, block) in blockers {
             for duringFence in [false, true] {
-                let fixture = try makeFixture()
+                let fixture = try await makeFixture()
                 let modelID = advertiseModel()
                 fixture.session.selectedModelRaw = "test-native:high"
                 fixture.session.selectedReasoningEffortRaw = "high"
@@ -1121,7 +1184,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     func testSetModelRechecksCatalogueAndExactLivenessAfterFinalFence() async throws {
         for removeCatalogue in [false, true] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             let before = fixture.session.selectedModelRaw
             let modelID = advertiseModel()
             var live = true
@@ -1144,29 +1207,36 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testSetModelBackgroundSelectionDoesNotFocusOrOverwriteActiveBindings() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let modelID = advertiseModel()
         defer { fixture.session.saveDebounceTask?.cancel()
             AgentModelCatalogRuntime.shared.invalidate(.claudeCode)
         }
         let otherTab = UUID()
-        fixture.viewModel.test_setCurrentTabIDOverride(otherTab)
-        let oldModel = fixture.viewModel.selectedModelRaw
+        let oldModel = await MainActor.run {
+            fixture.viewModel.test_setCurrentTabIDOverride(otherTab)
+            return fixture.viewModel.selectedModelRaw
+        }
+        await fixture.viewModel.test_syncWorkspaceInputsToRuntime()
         guard case .accepted = await setModel(fixture, modelID: modelID) else { return XCTFail("Expected acceptance") }
-        XCTAssertEqual(fixture.viewModel.currentTabID, otherTab)
-        XCTAssertEqual(fixture.viewModel.selectedModelRaw, oldModel)
+        let (currentTab, currentModel) = await MainActor.run {
+            (fixture.viewModel.currentTabID, fixture.viewModel.selectedModelRaw)
+        }
+        XCTAssertEqual(currentTab, otherTab)
+        XCTAssertEqual(currentModel, oldModel)
         XCTAssertEqual(fixture.session.selectedModelRaw, "test-native:high")
     }
 
     func testSetModelLosesToComposerClaimDuringFinalHop() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let modelID = advertiseModel()
         defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
         let before = fixture.session.selectedModelRaw
-        let target = try XCTUnwrap(fixture.viewModel.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session))
+        let rawTarget = await MainActor.run { fixture.viewModel.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session) }
+        let target = try XCTUnwrap(rawTarget)
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "local")
         let result = await setModel(fixture, modelID: modelID, fence: {
-            guard case .claimed = fixture.viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else {
+            guard case .claimed = await fixture.viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else {
                 XCTFail("Fixture must acquire real composer claim")
                 return .linkRevoked
             }
@@ -1198,16 +1268,25 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     /// The flush is the transaction's last await before provider dispatch, so it is exactly where a
     /// close, in-place rebind, or workspace switch can slip between the durable commit and the turn
     /// start.
-    @MainActor
+    @AgentSessionActor
     final class LiveSendDriftHook {
-        var duringDeliveryFlush: (() -> Void)?
+        var duringDeliveryFlush: (@AgentSessionActor () async -> Void)?
     }
 
     private var retainedViewModels: [AgentModeViewModel] = []
 
-    override func tearDown() {
+    override func tearDown() async throws {
+        let viewModels = retainedViewModels
         retainedViewModels.removeAll()
-        super.tearDown()
+        await MainActor.run { _ = viewModels }
+        try await super.tearDown()
+    }
+
+    private func syncTabSessionSnapshot(_ viewModel: AgentModeViewModel, session: AgentTabSession) async {
+        viewModel.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+        if let snapshot = viewModel.test_runtimeHost.w25_tabSessionSnapshotSync(forTabID: session.tabID) {
+            await MainActor.run { viewModel.w25_applyTabSessionSnapshot(snapshot) }
+        }
     }
 
     private func makeFixture(
@@ -1217,76 +1296,81 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         claudeSupportsPhysicalSend: Bool = false,
         claudeOnStartOrResume: @escaping @Sendable () async -> Void = {},
         windowID: Int = 1
-    ) throws -> Fixture {
+    ) async throws -> Fixture {
         let events = LiveSendEventLog()
         let codexEvents = LifecycleRecorder()
         let driftHook = LiveSendDriftHook()
         let tabID = UUID()
-        let fileManager = WorkspaceFilesViewModel()
-        let keyManager = KeyManager(
-            secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
-        )
-        let apiSettings = APISettingsViewModel(
-            aiQueriesService: AIQueriesService(keyManager: keyManager),
-            keyManager: keyManager,
-            loadStoredDataOnInit: false,
-            antigravityRuntimeInstalledProvider: { acpProvider != nil }
-        )
-        let prompt = PromptViewModel(
-            fileManager: fileManager,
-            apiSettingsViewModel: apiSettings,
-            windowID: -1,
-            settingsManager: WindowSettingsManager(windowID: -1)
-        )
-        let manager = WorkspaceManagerViewModel(
-            fileManager: fileManager,
-            promptViewModel: prompt,
-            performInitialWorkspaceActivation: false
-        )
-        let workspace = WorkspaceModel(
-            name: "Cross-session send",
-            repoPaths: [],
-            ephemeralFlag: true,
-            composeTabs: [ComposeTabState(id: tabID)],
-            activeComposeTabID: tabID
-        )
-        manager.workspaces = [workspace]
-        manager.activeWorkspace = workspace
+        let (manager, workspace, viewModel): (WorkspaceManagerViewModel, WorkspaceModel, AgentModeViewModel) = await MainActor.run {
+            let fileManager = WorkspaceFilesViewModel()
+            let keyManager = KeyManager(
+                secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
+            )
+            let apiSettings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keyManager),
+                keyManager: keyManager,
+                loadStoredDataOnInit: false,
+                antigravityRuntimeInstalledProvider: { acpProvider != nil }
+            )
+            let prompt = PromptViewModel(
+                fileManager: fileManager,
+                apiSettingsViewModel: apiSettings,
+                windowID: -1,
+                settingsManager: WindowSettingsManager(windowID: -1)
+            )
+            let manager = WorkspaceManagerViewModel(
+                fileManager: fileManager,
+                promptViewModel: prompt,
+                performInitialWorkspaceActivation: false
+            )
+            let workspace = WorkspaceModel(
+                name: "Cross-session send",
+                repoPaths: [],
+                ephemeralFlag: true,
+                composeTabs: [ComposeTabState(id: tabID)],
+                activeComposeTabID: tabID
+            )
+            manager.workspaces = [workspace]
+            manager.activeWorkspace = workspace
 
-        let viewModel = AgentModeViewModel(
-            testWindowID: windowID,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                events.record(.providerControllerCreated)
-                return LifecycleNoopCodexController(recorder: codexEvents)
-            },
-            claudeControllerFactory: { _, _, _, _ in
-                events.record(.providerControllerCreated)
-                return LiveSendStubNativeController(
-                    supportsPhysicalSend: claudeSupportsPhysicalSend, sendFailure: claudeSendFailure,
-                    onSendEntry: { events.record(.providerSendEntered) }, onSend: { events.record(.providerMessageSent) },
-                    onStartOrResume: claudeOnStartOrResume
-                )
-            },
-            acpProviderFactory: { _, _ in acpProvider },
-            acpControllerFactory: { provider, request in
-                events.record(.providerControllerCreated)
-                return try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
-            },
-            // No real MCP policy work: the transaction only needs the runner to reach its provider
-            // handoff, and a real installer would do network/process work in the background.
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true },
-            testPromptManager: acpProvider == nil ? nil : prompt
-        )
+            let viewModel = AgentModeViewModel(
+                testWindowID: windowID,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    events.record(.providerControllerCreated)
+                    return LifecycleNoopCodexController(recorder: codexEvents)
+                },
+                claudeControllerFactory: { _, _, _, _ in
+                    events.record(.providerControllerCreated)
+                    return LiveSendStubNativeController(
+                        supportsPhysicalSend: claudeSupportsPhysicalSend, sendFailure: claudeSendFailure,
+                        onSendEntry: { events.record(.providerSendEntered) }, onSend: { events.record(.providerMessageSent) },
+                        onStartOrResume: claudeOnStartOrResume
+                    )
+                },
+                acpProviderFactory: { _, _ in acpProvider },
+                acpControllerFactory: { provider, request in
+                    events.record(.providerControllerCreated)
+                    return try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
+                },
+                // No real MCP policy work: the transaction only needs the runner to reach its provider
+                // handoff, and a real installer would do network/process work in the background.
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true },
+                testPromptManager: acpProvider == nil ? nil : prompt
+            )
+            viewModel.workspaceManager = manager
+            viewModel.test_setCurrentTabIDOverride(tabID)
+            viewModel.test_setSuppressesAgentSessionPersistence(false)
+            return (manager, workspace, viewModel)
+        }
         retainedViewModels.append(viewModel)
-        viewModel.workspaceManager = manager
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        viewModel.test_setAgentSessionSaver { agentSession, _, _ in
+        await viewModel.test_ensureRuntimeBootstrapped()
+        viewModel.test_persistence.saver = { agentSession, _, _ in
             let saveIndex = events.recordSave(items: agentSession.toLiveItems())
             // Runs *inside* the delivery flush, which is the only await between the durable commit
             // and provider dispatch. It is where a close, rebind, or workspace switch actually lands.
-            if saveIndex == 0 { driftHook.duringDeliveryFlush?() }
+            if saveIndex == 0 { await driftHook.duringDeliveryFlush?() }
             switch saverBehavior {
             case .succeed:
                 break
@@ -1299,27 +1383,30 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 .appendingPathComponent("\(UUID().uuidString).json")
         }
 
-        let session = viewModel.session(for: tabID)
+        let session = await viewModel.session(for: tabID)
         session.selectedAgent = .claudeCode
         session.hasLoadedPersistedState = true
         // This transaction starts from an existing restored session, not an unfinished allocation.
         let sessionID = UUID()
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+        let installedBinding = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, updateWorkspaceMetadata: true
-        ))
+        )
+        _ = try XCTUnwrap(installedBinding)
         XCTAssertNotNil(session.operationAdmissionFailureMessage)
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         _ = try XCTUnwrap(
             session.operationAdmissionFailureMessage == nil ? session : nil,
             "The restored fixture must admit operations before exercising transaction gates"
         )
+        await syncTabSessionSnapshot(viewModel, session: session)
+        let rawCandidate = await viewModel.agentSessionLinkCandidate(
+            tabID: tabID,
+            sessionID: sessionID,
+            tabName: "Build API",
+            isWindowClosing: false
+        )
         let candidate = try XCTUnwrap(
-            viewModel.agentSessionLinkCandidate(
-                tabID: tabID,
-                sessionID: sessionID,
-                tabName: "Build API",
-                isWindowClosing: false
-            ),
+            rawCandidate,
             "expected a live oversight endpoint candidate"
         )
 
@@ -1373,9 +1460,9 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         _ fixture: Fixture,
         request: AgentSessionLinkSendRequest? = nil,
         liveness: @escaping AgentSessionLinkSendLivenessProbe = { liveLiveness },
-        commit: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome = { .committed }
+        commit: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome = { .committed }
     ) async -> AgentSessionLinkSendTransactionOutcome {
-        await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSend(
+        await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSend(
             to: fixture.candidate,
             request: request ?? makeRequest(),
             liveness: liveness,
@@ -1467,14 +1554,17 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 "ACP_RESPONSE_GATES_JSON": gatesJSON
             ]
         )
-        let fixture = try makeFixture(acpProvider: provider, claudeSupportsPhysicalSend: false)
+        let fixture = try await makeFixture(acpProvider: provider, claudeSupportsPhysicalSend: false)
         fixture.session.selectedAgent = .antigravity
+        await syncTabSessionSnapshot(fixture.viewModel, session: fixture.session)
         let model = fixture.viewModel
-        model.test_initializeRunService(connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+        let runService = await model.test_initializeRunService(connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
             if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
         }, expectedPIDPolicyArmer: { _ in true })
-        let resident = try XCTUnwrap(model.mcpResidentTarget(sessionID: fixture.sessionID, requiringLoadedState: true))
-        let writer = try XCTUnwrap(model.agentsMapResidentWriter(resident))
+        let residentTarget = try await model.mcpResidentTarget(sessionID: fixture.sessionID, requiringLoadedState: true)
+        let resident = try XCTUnwrap(residentTarget)
+        let residentWriter = await model.agentsMapResidentWriter(resident)
+        let writer = try XCTUnwrap(residentWriter)
         let endpoint = resident.endpoint
         let incarnation = try AgentsMapDirectSend.Target(
             windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
@@ -1525,17 +1615,17 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 && fixture.session.agentTask == nil
                 && !fixture.session.terminalCommitInProgress
         }
-        await model.runService.cancelRun(tabID: fixture.tabID, session: fixture.session, completion: .terminalTeardownCompleted)
+        await runService.cancelRun(tabID: fixture.tabID, session: fixture.session, completion: .terminalTeardownCompleted)
         await reusedController.shutdown()
     }
 
     private func awaitHeldACPDirectSend(
         gate: AgentSessionLinkACPResponseGate,
         session: AgentTabSession,
-        submit: @escaping @MainActor () async -> AgentsMapDirectSend.Response
+        submit: @escaping @AgentSessionActor () async -> AgentsMapDirectSend.Response
     ) async throws -> AgentsMapDirectSend.Response {
         var settledReply: AgentsMapDirectSend.Response?
-        let submission = Task { @MainActor in
+        let submission = Task { @AgentSessionActor in
             let reply = await submit()
             settledReply = reply
             return reply
@@ -1621,30 +1711,33 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         case .claudeUnconfirmedWrite: .inputWriteFailed("injected ambiguous write")
         default: nil
         }
-        let fixture = try makeFixture(acpProvider: provider, claudeSendFailure: claudeFailure, claudeSupportsPhysicalSend: agent == .claudeCode)
+        let fixture = try await makeFixture(acpProvider: provider, claudeSendFailure: claudeFailure, claudeSupportsPhysicalSend: agent == .claudeCode)
         fixture.session.selectedAgent = agent
         if scenario == .acpPreWriteTransportFailure {
             fixture.session.permissionProfile = .providerOverride(.antigravity(.default))
         }
+        await syncTabSessionSnapshot(fixture.viewModel, session: fixture.session)
         let model = fixture.viewModel
         // The real run service still owns startup and dispatch. Supply the fake MCP transport's
         // routing acknowledgement and PID-policy arming, not an override of run acceptance.
-        model.test_initializeRunService(connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+        let runService = await model.test_initializeRunService(connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
             if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
         }, expectedPIDPolicyArmer: { _ in true })
-        let resident = try XCTUnwrap(model.mcpResidentTarget(sessionID: fixture.sessionID, requiringLoadedState: true))
-        let writer = try XCTUnwrap(model.agentsMapResidentWriter(resident))
+        let residentTarget = try await model.mcpResidentTarget(sessionID: fixture.sessionID, requiringLoadedState: true)
+        let resident = try XCTUnwrap(residentTarget)
+        let residentWriter = await model.agentsMapResidentWriter(resident)
+        let writer = try XCTUnwrap(residentWriter)
         let endpoint = resident.endpoint
         if agent == .claudeCode {
             let connectionID = UUID()
-            model.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
+            model.test_linkExecution.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
                 guard windowID == endpoint.windowID, tabID == endpoint.tabID else { return nil }
                 return .init(
                     runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
                     routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
                 )
             }
-            model.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, tabID in
+            model.test_linkExecution.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, tabID in
                 token.connectionID == connectionID && tabID == endpoint.tabID
             }
         }
@@ -1654,41 +1747,50 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             persistentBindingGeneration: XCTUnwrap(endpoint.persistentBindingGeneration),
             bindingTransitionGeneration: endpoint.bindingTransitionGeneration
         )
+        let windowCurrentLock = NSLock()
         var windowCurrent = true
         var driftReached = false
         if scenario == .closeAfterPromptProof {
-            model.runService.testAtACPStartupBoundary = { boundary in
+            runService.testAtACPStartupBoundary = { boundary in
                 if boundary == .providerInputProved {
                     driftReached = true
-                    windowCurrent = false
+                    windowCurrentLock.withLock { windowCurrent = false }
                 }
             }
         }
         if scenario == .changeRootAfterAugmentation {
             let primary = FileManager.default.currentDirectoryPath
             let secondary = try XCTUnwrap(rpcLog?.deletingLastPathComponent().path)
-            let index = try XCTUnwrap(fixture.manager.workspaces.firstIndex { $0.id == fixture.workspaceID })
-            fixture.manager.workspaces[index].repoPaths = [primary, secondary]
-            XCTAssertEqual(fixture.manager.activeWorkspace?.repoPaths, [primary, secondary])
-            model.test_afterProviderInputAugmentation = {
+            let index = try await MainActor.run {
+                let index = try XCTUnwrap(fixture.manager.workspaces.firstIndex { $0.id == fixture.workspaceID })
+                fixture.manager.workspaces[index].repoPaths = [primary, secondary]
+                XCTAssertEqual(fixture.manager.activeWorkspace?.repoPaths, [primary, secondary])
+                return index
+            }
+            await model.test_syncWorkspaceInputsToRuntime()
+            model.test_linkExecution.commands.input.test_afterProviderInputAugmentation = {
                 driftReached = true
-                fixture.manager.workspaces[index].repoPaths = [primary]
-                XCTAssertEqual(fixture.manager.activeWorkspace?.repoPaths, [primary])
-                XCTAssertEqual(fixture.manager.activeWorkspaceID, fixture.workspaceID)
+                await MainActor.run {
+                    fixture.manager.workspaces[index].repoPaths = [primary]
+                    XCTAssertEqual(fixture.manager.activeWorkspace?.repoPaths, [primary])
+                    XCTAssertEqual(fixture.manager.activeWorkspaceID, fixture.workspaceID)
+                }
+                await model.test_syncWorkspaceInputsToRuntime()
                 XCTAssertTrue(writer.isCurrent)
             }
         }
         defer {
-            model.runService.testAtACPStartupBoundary = nil
-            model.test_afterProviderInputAugmentation = nil
+            runService.testAtACPStartupBoundary = nil
+            model.test_linkExecution.commands.input.test_afterProviderInputAugmentation = nil
         }
         let requestID = UUID()
         let text = scenario == .acpPartialWrite ? String(repeating: "x", count: 256 * 1024) : "Run the test"
-        let submitDirect: @MainActor () async -> AgentsMapDirectSend.Response = {
+        let submitDirect: @AgentSessionActor () async -> AgentsMapDirectSend.Response = {
             await model.agentsMapSubmitResidentTask(
                 resident, incarnation: incarnation, requestID: requestID, text: text, writer: writer, externalInputMetadata: metadata,
                 windowIsCurrent: {
-                    windowCurrent && (scenario != .closeDuringConstruction || !fixture.events.contains(.providerControllerCreated))
+                    let isCurrent = windowCurrentLock.withLock { windowCurrent }
+                    return isCurrent && (scenario != .closeDuringConstruction || !fixture.events.contains(.providerControllerCreated))
                 }
             )
         }
@@ -1743,25 +1845,26 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         if agent == .claudeCode {
             XCTAssertEqual(fixture.events.contains(.providerSendEntered), scenario != .closeDuringConstruction)
         }
-        await model.runService.cancelRun(tabID: fixture.tabID, session: fixture.session, completion: .terminalTeardownCompleted)
+        await runService.cancelRun(tabID: fixture.tabID, session: fixture.session, completion: .terminalTeardownCompleted)
     }
 
     func testDirectManagedHostPersistenceBoundarySurvivesRollbackAndCannotReopenSealedOwner() async throws {
         for afterSeal in [false, true] {
-            let f = try makeFixture(saverBehavior: .failFirst)
+            let f = try await makeFixture(saverBehavior: .failFirst)
             let owner = f.session.beginRunAttempt(source: "direct-host-terminal-window")
             f.session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
             if afterSeal {
                 f.session.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
             }
             let before = f.session.quietLedger.facts
-            let target = try XCTUnwrap(f.viewModel.makeComposerSubmitTarget(tabID: f.tabID, session: f.session))
+            let rawTarget = await MainActor.run { f.viewModel.makeComposerSubmitTarget(tabID: f.tabID, session: f.session) }
+            let target = try XCTUnwrap(rawTarget)
             let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "")
-            guard case let .claimed(claim) = f.viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else {
+            guard case let .claimed(claim) = await f.viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else {
                 return XCTFail("Expected direct-host claim")
             }
             // Same persistence/start seam used by managed-host submissions, without fabricated link authority.
-            let outcome = await f.viewModel.linkExecutionRuntime.persistAndStartNoncomposerTurn(
+            let outcome = await f.viewModel.test_linkExecution.persistAndStartNoncomposerTurn(
                 session: f.session, tabID: f.tabID, workspaceID: f.workspaceID, claim: claim,
                 displayText: "programmatic task", providerMessage: "programmatic task", workflow: nil,
                 attribution: nil, stopFence: AgentRunStartStopFence(session: f.session), dispatchIsCurrent: { true }
@@ -1782,7 +1885,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     func testReadOnlySubscriptionRefusesLinkedSendBeforeTranscriptMutation() async throws {
         for changesDuringAuthorization in [false, true] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             if !changesDuringAuthorization { fixture.session.subscriptionAccountBinding = .detached }
             var authorizationCount = 0
             let outcome = await send(fixture, commit: {
@@ -1800,7 +1903,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testDeliversAttributedRowDurablyBeforeProviderStart() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let request = makeRequest()
 
         let outcome = await send(fixture, request: request)
@@ -1843,7 +1946,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     /// refused as "not started by your own user" now commits — while attribution, which is what stops
     /// an observer from speaking as the target's user, is unchanged.
     func testDeliveryNeedsNoLocalTurnProofAndStaysStructurallyAttributed() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let request = AgentSessionLinkSendRequest(
             linkID: UUID(),
             linkGeneration: 1,
@@ -1870,7 +1973,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     /// both success and pre-start failure on Claude/ACP/headless, so an unresolvable execution
     /// workspace used to be reported to the observer as `run_started`.
     func testNonCodexPreProviderStartFailureReportsRunStartFailed() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.worktreeBindings = [
             AgentSessionWorktreeBinding(
                 id: UUID().uuidString,
@@ -1907,7 +2010,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     // MARK: - Non-consumption of next-local-composer state
 
     func testLeavesWorkflowInterviewAndPendingHandoffUntouched() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let workflow = AgentWorkflowDefinition(
             customID: UUID(),
             displayName: "Review",
@@ -1915,8 +2018,10 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             template: "<workflow>{{input}}</workflow>"
         )
         fixture.session.selectedWorkflow = workflow
-        fixture.viewModel.selectedWorkflow = workflow
-        fixture.viewModel.interviewFirst = true
+        await MainActor.run {
+            fixture.viewModel.selectedWorkflow = workflow
+            fixture.viewModel.interviewFirst = true
+        }
         fixture.session.pendingHandoff = AgentModeViewModel.PendingHandoffState(
             payload: "<forked_session>prior context</forked_session>",
             createdAt: Date(timeIntervalSince1970: 10),
@@ -1939,8 +2044,9 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             workflow,
             "A cross-session send must not consume the target's staged Workflow"
         )
+        let interviewFirst = await MainActor.run { fixture.viewModel.interviewFirst }
         XCTAssertTrue(
-            fixture.viewModel.interviewFirst,
+            interviewFirst,
             "A cross-session send must not consume the target's Interview toggle"
         )
         XCTAssertEqual(
@@ -1966,7 +2072,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     /// or written at all, which is what makes preservation structural rather than a cleanup step a
     /// failure path could skip.
     func testPerMessageWorkflowWrapsTheEnvelopeWithoutBecomingComposerState() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let targetOwnWorkflow = AgentWorkflowDefinition(
             customID: UUID(),
             displayName: "Target choice",
@@ -1974,7 +2080,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             template: "TARGET-TEMPLATE $ARGUMENTS"
         )
         fixture.session.selectedWorkflow = targetOwnWorkflow
-        fixture.viewModel.selectedWorkflow = targetOwnWorkflow
+        await MainActor.run { fixture.viewModel.selectedWorkflow = targetOwnWorkflow }
 
         let override = AgentWorkflowDefinition(
             customID: UUID(),
@@ -1994,7 +2100,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             targetOwnWorkflow,
             "A one-shot workflow must not replace what the target's own user selected"
         )
-        XCTAssertEqual(fixture.viewModel.selectedWorkflow, targetOwnWorkflow)
+        let vmSelectedWorkflow = await MainActor.run { fixture.viewModel.selectedWorkflow }
+        XCTAssertEqual(vmSelectedWorkflow, targetOwnWorkflow)
 
         let row = try XCTUnwrap(fixture.session.items.first { $0.kind == .user })
         XCTAssertEqual(row.text, request.message, "The row still stores the raw message")
@@ -2012,16 +2119,18 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     // MARK: - Races and refusals
 
     func testWorkflowWithdrawalBeforeRowAndDuringSave() async throws {
-        let tools = ToolAvailabilityStore.shared
-        let wasEnabled = tools.isEnabled("git")
+        let (tools, wasEnabled) = await MainActor.run {
+            let tools = ToolAvailabilityStore.shared
+            return (tools, tools.isEnabled("git"))
+        }
         await tools.toggle("git", enabled: true)
         addTeardownBlock { await tools.toggle("git", enabled: wasEnabled) }
         for duringSave in [false, true] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             await tools.toggle("git", enabled: true)
             let request = makeRequest(workflow: AgentWorkflow.review.definition)
             if duringSave {
-                let persistence = fixture.viewModel.runtimeHost.scope.persistence
+                let persistence = fixture.viewModel.test_persistence
                 let saver = persistence.saver
                 persistence.saver = { payload, workspace, count in
                     let url = try await saver(payload, workspace, count)
@@ -2047,10 +2156,11 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testLosingTheLocalComposerClaimRefusesWithoutMutating() async throws {
-        let fixture = try makeFixture()
-        let target = try XCTUnwrap(
+        let fixture = try await makeFixture()
+        let rawTarget = await MainActor.run {
             fixture.viewModel.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session)
-        )
+        }
+        let target = try XCTUnwrap(rawTarget)
         let localAttempt = AgentComposerSubmitAttempt(
             id: UUID(),
             target: target,
@@ -2058,7 +2168,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             noticeRevision: 0,
             rawDraftSnapshot: "local user text"
         )
-        guard case .claimed = fixture.viewModel.claimComposerSubmitAttempt(
+        guard case .claimed = await fixture.viewModel.claimComposerSubmitAttempt(
             localAttempt,
             requireActiveTabOwnership: false
         ) else {
@@ -2076,7 +2186,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     func testPersistenceFailureRollsBackTheStagedRowAndStartsNoRun() async throws {
         // The delivery flush fails and the compensating rollback flush succeeds, so the durable copy
         // provably does not contain the row and the key is safe to retry.
-        let fixture = try makeFixture(saverBehavior: .failFirst)
+        let fixture = try await makeFixture(saverBehavior: .failFirst)
 
         let outcome = await send(fixture)
 
@@ -2100,7 +2210,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     func testUnconfirmableRollbackReportsAnIndeterminateOutcomeRatherThanARetryableFailure()
         async throws
     {
-        let fixture = try makeFixture(saverBehavior: .fail)
+        let fixture = try await makeFixture(saverBehavior: .fail)
 
         let outcome = await send(fixture)
 
@@ -2121,7 +2231,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testCommittedQueuedDrainCannotDispatchAfterUserStopGenerationAdvances() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         var request = makeRequest(message: "committed queue entry")
         request.startStopFence = AgentRunStartStopFence(session: fixture.session)
         fixture.driftHook.duringDeliveryFlush = {
@@ -2139,17 +2249,17 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     /// Internal lifecycle cancellations (instruction timeout, location change, runtime shutdown)
     /// fence the target's own deferred starts but never withdraw an overseer's queued send.
     func testQueuedSendSurvivesInternalLifecycleCancellations() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         var request = makeRequest(message: "queued before an internal cancellation")
         let queuedFence = AgentRunStartStopFence(session: fixture.session)
         request.startStopFence = queuedFence
-        fixture.viewModel.prepareAgentRunCancellation(
+        await fixture.viewModel.prepareAgentRunCancellation(
             session: fixture.session, intent: .userStop, origin: .internalLifecycle
         )
-        fixture.viewModel.prepareAgentRunCancellation(
+        await fixture.viewModel.prepareAgentRunCancellation(
             session: fixture.session, intent: .executionLocationChange, origin: .explicitStop
         )
-        fixture.viewModel.prepareAgentRunCancellation(
+        await fixture.viewModel.prepareAgentRunCancellation(
             session: fixture.session, intent: .runtimeShutdown, origin: .internalLifecycle
         )
         XCTAssertFalse(queuedFence.permitsStart(of: fixture.session), "deferred starts stay fenced")
@@ -2163,10 +2273,10 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testQueuedSendIsWithdrawnAfterExplicitStop() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         var request = makeRequest(message: "queued before the user pressed Stop")
         request.startStopFence = AgentRunStartStopFence(session: fixture.session)
-        fixture.viewModel.prepareAgentRunCancellation(
+        await fixture.viewModel.prepareAgentRunCancellation(
             session: fixture.session, intent: .userStop, origin: .explicitStop
         )
 
@@ -2179,13 +2289,14 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testEndpointDriftAfterTheCommitFenceAbortsBeforeMutating() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
 
         let outcome = await send(fixture, commit: { [fixture] in
             // Rebind the runtime writer, not merely its sidebar projection, while the fence waits.
-            XCTAssertNotNil(fixture.viewModel.test_installPersistentSessionBinding(
+            let rebound = await fixture.viewModel.test_installPersistentSessionBinding(
                 sessionID: UUID(), on: fixture.session, updateWorkspaceMetadata: true
-            ))
+            )
+            XCTAssertNotNil(rebound)
             return .committed
         })
 
@@ -2204,11 +2315,12 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     /// save acknowledgement or compensating mutation of the successor: report uncertainty, retain
     /// the staged row and withhold provider start.
     func testWriterDriftDuringTheDeliveryFlushRetainsTheRowWithoutAcknowledgingOrStarting() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.driftHook.duringDeliveryFlush = { [fixture] in
-            XCTAssertNotNil(fixture.viewModel.test_installPersistentSessionBinding(
+            let rebound = await fixture.viewModel.test_installPersistentSessionBinding(
                 sessionID: UUID(), on: fixture.session, updateWorkspaceMetadata: true
-            ))
+            )
+            XCTAssertNotNil(rebound)
         }
 
         let outcome = await send(fixture)
@@ -2229,8 +2341,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     func testDeliveryQueuedBehindSaveKeepsItsOriginalWriter() async throws {
         for drift in ["reacquired", "replacement", "retiring"] {
-            let fixture = try makeFixture()
-            let runtime = fixture.viewModel.linkExecutionRuntime
+            let fixture = try await makeFixture()
+            let runtime = fixture.viewModel.test_linkExecution
             let command = try XCTUnwrap(runtime.admit(fixture.candidate))
             let scope = command.writer.scope
             let persistence = scope.persistence
@@ -2304,7 +2416,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     /// revalidated the *target*, so nothing could notice the granted observer incarnation vanishing
     /// across the commit's suspension.
     func testObserverEndpointLossAfterTheCommitFenceDeliversNothing() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         var observerIsLive = true
 
         let outcome = await send(
@@ -2330,7 +2442,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
     }
 
-    func testEndpointSubreasonDistinguishesWindowRoutingFromProbeTeardown() {
+    func testEndpointSubreasonDistinguishesWindowRoutingFromProbeTeardown() async {
         let closingWindow = AgentSessionLinkSendLiveness(
             observerEndpointIsLive: true,
             targetEndpointIsLive: false,
@@ -2347,7 +2459,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testUnavailableHostProbeAfterCommitDeliversNothing() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         var hostAvailable = true
 
         let outcome = await send(
@@ -2366,7 +2478,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testClaimLostDuringCommitReportsClaimWithoutDelivering() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let outcome = await send(fixture, commit: { [fixture] in
             fixture.session.activeComposerSubmitAttempt = nil
             return .committed
@@ -2382,7 +2494,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     /// The transaction runs on the target's view model, which cannot see its own window's teardown
     /// flag; it used to assert `isClosing: false` unconditionally.
     func testTargetWindowClosingAfterTheCommitFenceDeliversNothing() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         var windowIsClosing = false
 
         let outcome = await send(
@@ -2408,7 +2520,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     /// A window already closing at admission is refused with no mutation at all.
     func testTargetWindowAlreadyClosingRefusesBeforeTheCommitFence() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         var commitCalls = 0
 
         let outcome = await send(
@@ -2437,7 +2549,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     /// The row is already durably the target's, so drift retains the delivery and withholds only the
     /// turn — rolling back here would contradict the linearization point.
     func testEndpointLossDuringTheDeliveryFlushRetainsTheRowButStartsNoProvider() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         var observerIsLive = true
         fixture.driftHook.duringDeliveryFlush = { observerIsLive = false }
 
@@ -2462,7 +2574,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     /// The exact granted observer incarnation travels with the request, not just its session UUID.
     func testRequestCarriesTheExactObserverIncarnation() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let request = makeRequest()
 
         XCTAssertEqual(request.observerEndpoint, Self.observerEndpoint)
@@ -2482,7 +2594,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testRevocationAtTheCommitFenceLeavesTheTargetUntouched() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
 
         let outcome = await send(fixture, commit: { .linkRevoked })
 
@@ -2494,20 +2606,26 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testEnablingTurnLimitDuringDeliveryFlushWithholdsUncheckedProviderStart() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
-        defer {
-            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        let previousLimit = await MainActor.run {
+            let previous = GlobalSettingsStore.shared.automaticLinkTurnLimit()
+            _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false)
+            return previous
+        }
+        addTeardownBlock {
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            }
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+            }
         }
 
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         // Admitted while limit == 0 (no turn-budget debit), then user enables limit = 1 while
         // `flushSaveRequired` is awaiting -> durable row is kept, provider start MUST be withheld!
         fixture.driftHook.duringDeliveryFlush = {
-            settings.setAutomaticLinkTurnLimit(1, commit: false)
+            await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false) }
         }
         let outcome = await send(fixture, request: makeRequest())
         guard case let .delivered(delivery) = outcome else {
@@ -2522,13 +2640,19 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testEnablingTurnLimitDuringAsyncProviderStartupWithholdsSend() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
-        defer {
-            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        let previousLimit = await MainActor.run {
+            let previous = GlobalSettingsStore.shared.automaticLinkTurnLimit()
+            _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false)
+            return previous
+        }
+        addTeardownBlock {
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            }
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+            }
         }
 
         let provider = AgentSessionLinkCapturingACPProvider(
@@ -2536,15 +2660,15 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             commandPath: "/usr/bin/false",
             environment: [:]
         )
-        let fixture = try makeFixture(acpProvider: provider)
+        let fixture = try await makeFixture(acpProvider: provider)
         fixture.session.selectedAgent = .antigravity
         var augmentationReached = false
-        fixture.viewModel.test_afterProviderInputAugmentation = {
+        fixture.viewModel.test_linkExecution.commands.input.test_afterProviderInputAugmentation = {
             augmentationReached = true
             // Limit enabled AFTER persistence flush, during async provider startup preparation.
-            settings.setAutomaticLinkTurnLimit(1, commit: false)
+            await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false) }
         }
-        defer { fixture.viewModel.test_afterProviderInputAugmentation = nil }
+        defer { fixture.viewModel.test_linkExecution.commands.input.test_afterProviderInputAugmentation = nil }
 
         let outcome = await send(fixture, request: makeRequest())
         XCTAssertTrue(augmentationReached)
@@ -2560,34 +2684,40 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testUnpaidDirectSendClassifiesNewlyEnabledPolicyAndStorageUnavailableAccurately() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
-        defer {
-            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        let previousLimit = await MainActor.run {
+            let previous = GlobalSettingsStore.shared.automaticLinkTurnLimit()
+            _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false)
+            return previous
+        }
+        addTeardownBlock {
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            }
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+            }
         }
 
         // 1. Newly enabled limit with unheld pair -> retryable `.targetBusy`, NOT false `.turnBudgetExhausted`.
-        let fixture1 = try makeFixture()
+        let fixture1 = try await makeFixture()
         let newlyEnabled = await send(fixture1, request: makeRequest(), commit: {
-            settings.setAutomaticLinkTurnLimit(5, commit: false)
+            await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(5, commit: false) }
             return .committed
         })
         XCTAssertEqual(newlyEnabled, .blocked(.targetBusy))
         XCTAssertTrue(fixture1.session.items.isEmpty)
 
         // 2. Storage unavailable while limit is enabled -> `.turnBudgetUnavailable`, NOT `.turnBudgetExhausted`.
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false) }
         let brokenBacking = InMemoryAgentSessionLinkTurnBudgetBacking()
         brokenBacking.setInjectedError(OverseerTurnUsageError.incompatibleSchema)
         let coordinator = AgentSessionLinkRuntimeBridge.shared.turnBudget
         coordinator.test_installBacking(brokenBacking)
-        let fixture2 = try makeFixture()
+        let fixture2 = try await makeFixture()
         let pair2 = try XCTUnwrap(DomainAgentSessionLinkPairKey(Self.observerEndpoint.sessionID, fixture2.candidate.sessionID))
         let unavailable = await send(fixture2, request: makeRequest(), commit: {
-            settings.setAutomaticLinkTurnLimit(2, commit: false)
+            await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(2, commit: false) }
             _ = await coordinator.checkCapacityBeforeCutoff(pair: pair2)
             return .committed
         })
@@ -2596,8 +2726,9 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     /// Holds a run at its routing lease when `hold` is given; otherwise it is routed at once.
-    private func installRoutedClaudeRunService(_ fixture: Fixture, hold: TestReleaseFence? = nil) {
-        fixture.viewModel.test_initializeRunService(
+    @discardableResult
+    private func installRoutedClaudeRunService(_ fixture: Fixture, hold: TestReleaseFence? = nil) async -> AgentModeRunService {
+        let runService = await fixture.viewModel.test_initializeRunService(
             connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
                 await hold?.enterAndWait()
                 if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
@@ -2606,34 +2737,41 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         )
         let connectionID = UUID()
         let endpoint = fixture.candidate.domainEndpoint
-        fixture.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
+        fixture.viewModel.test_linkExecution.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
             guard windowID == endpoint.windowID, tabID == endpoint.tabID else { return nil }
             return .init(
                 runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
                 routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
             )
         }
-        fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, tabID in
+        fixture.viewModel.test_linkExecution.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, tabID in
             token.connectionID == connectionID && tabID == endpoint.tabID
         }
+        return runService
     }
 
     /// A compaction that has started but still waits for its routing lease goes no further once its
     /// link is removed.
     func testRemovingLinkWhileAStartedClaudeCompactionWaitsSendsNothing() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
-        defer { settings.setAutomaticLinkTurnLimit(previousLimit, commit: false) }
+        let previousLimit = await MainActor.run {
+            let previous = GlobalSettingsStore.shared.automaticLinkTurnLimit()
+            _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false)
+            return previous
+        }
+        addTeardownBlock {
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            }
+        }
 
         for removesLink in [false, true] {
-            let observer = try makeFixture(windowID: 2)
+            let observer = try await makeFixture(windowID: 2)
             observer.session.runState = .running
-            let fixture = try makeFixture(claudeSupportsPhysicalSend: true)
+            let fixture = try await makeFixture(claudeSupportsPhysicalSend: true)
             let session = fixture.session
             let hold = TestReleaseFence(name: "Claude routing lease")
             defer { hold.release() }
-            installRoutedClaudeRunService(fixture, hold: hold)
+            let runService = await installRoutedClaudeRunService(fixture, hold: hold)
             session.providerSessionID = "live-send-stub"
             let linked = try await LiveWindowEndpointHost.link(
                 observer: (observer.viewModel, observer.tabID),
@@ -2658,7 +2796,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 try await AsyncTestWait.waitUntil("linked compaction reaches the provider") {
                     fixture.events.contains(.providerMessageSent)
                 }
-                await fixture.viewModel.runService.cancelRun(
+                await runService.cancelRun(
                     tabID: fixture.tabID, session: session, completion: .terminalTeardownCompleted
                 )
             }
@@ -2666,13 +2804,19 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testRealCompactPropagatesTurnBudgetRefusalsAndWithholdsUncheckedStartup() async throws {
-        let settings = GlobalSettingsStore.shared
-        let previousLimit = settings.automaticLinkTurnLimit()
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
-        defer {
-            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
-            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        let previousLimit = await MainActor.run {
+            let previous = GlobalSettingsStore.shared.automaticLinkTurnLimit()
+            _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false)
+            return previous
+        }
+        addTeardownBlock {
+            await MainActor.run {
+                _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            }
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+            }
         }
 
         let compactRequest = AgentSessionLinkCompactRequest(
@@ -2685,9 +2829,9 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         // 1. Real `agentSessionLinkPerformCompact` propagates `.turnBudgetExhausted` and `.turnBudgetUnavailable`
         //    directly from `commitAuthorization` (never collapsing them to `.linkRevoked`).
         for expected in [AgentSessionLinkSendCommitOutcome.turnBudgetExhausted, .turnBudgetUnavailable] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             fixture.session.providerSessionID = "claude-live-session"
-            let outcome = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+            let outcome = await fixture.viewModel.test_linkExecution.agentSessionLinkPerformCompact(
                 to: fixture.candidate,
                 request: compactRequest,
                 liveness: { Self.liveLiveness },
@@ -2703,18 +2847,18 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         //    strictly the budget guard, not a session-ID mismatch!) withholds `/compact` silently
         //    with zero error rows.
         var controlCheckHit = false
-        let asyncCompactFixture = try makeFixture(
+        let asyncCompactFixture = try await makeFixture(
             claudeSupportsPhysicalSend: true,
             claudeOnStartOrResume: {
                 await MainActor.run {
-                    controlCheckHit = true
-                    settings.setAutomaticLinkTurnLimit(1, commit: false)
+                    _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false)
                 }
+                await AgentSessionActor.run { controlCheckHit = true }
             }
         )
-        installRoutedClaudeRunService(asyncCompactFixture)
+        await installRoutedClaudeRunService(asyncCompactFixture)
         asyncCompactFixture.session.providerSessionID = "live-send-stub"
-        let asyncCompactOutcome = await asyncCompactFixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+        let asyncCompactOutcome = await asyncCompactFixture.viewModel.test_linkExecution.agentSessionLinkPerformCompact(
             to: asyncCompactFixture.candidate,
             request: compactRequest,
             liveness: { Self.liveLiveness },
@@ -2737,15 +2881,15 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
         // 2b. Paid Claude compact completes through controller.sendUserMessage even after outer transaction
         //     releases its composer claim and unregisters `dispatchID`.
-        settings.setAutomaticLinkTurnLimit(1, commit: false)
-        let paidCompactFixture = try makeFixture(claudeSupportsPhysicalSend: true)
-        installRoutedClaudeRunService(paidCompactFixture)
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false) }
+        let paidCompactFixture = try await makeFixture(claudeSupportsPhysicalSend: true)
+        let paidCompactRunService = await installRoutedClaudeRunService(paidCompactFixture)
         paidCompactFixture.session.providerSessionID = "live-send-stub"
         let paidCompactDispatchID = "compact:paid-claude-\(UUID().uuidString)"
         AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(paidCompactDispatchID)
         var paidCompactRequest = compactRequest
         paidCompactRequest.turnBudgetDispatchID = paidCompactDispatchID
-        _ = await paidCompactFixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+        _ = await paidCompactFixture.viewModel.test_linkExecution.agentSessionLinkPerformCompact(
             to: paidCompactFixture.candidate,
             request: paidCompactRequest,
             liveness: { Self.liveLiveness },
@@ -2755,23 +2899,29 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         try await AsyncTestWait.waitUntil("paid Claude compact sends /compact") {
             paidCompactFixture.events.contains(.providerMessageSent)
         }
-        await paidCompactFixture.viewModel.runService.cancelRun(
+        await paidCompactRunService.cancelRun(
             tabID: paidCompactFixture.tabID, session: paidCompactFixture.session, completion: .terminalTeardownCompleted
         )
 
         // 3. Same post-recorder Claude async startup guard for ordinary `send` (unpaid aborts; paid completes
         //    even after outer bridge unregisters `dispatchID` before `agentTask` finishes).
-        settings.setAutomaticLinkTurnLimit(0, commit: false)
-        let unpaidSendFixture = try makeFixture(claudeSupportsPhysicalSend: true)
-        installRoutedClaudeRunService(unpaidSendFixture)
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(0, commit: false) }
         var sendBoundaryHit = false
-        unpaidSendFixture.viewModel.runService.testAtClaudeStartupBoundary = { boundary in
+        let unpaidSendFixture = try await makeFixture(
+            claudeSupportsPhysicalSend: true,
+            claudeOnStartOrResume: {
+                await MainActor.run {
+                    _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false)
+                }
+            }
+        )
+        let unpaidSendRunService = await installRoutedClaudeRunService(unpaidSendFixture)
+        unpaidSendRunService.testAtClaudeStartupBoundary = { boundary in
             if boundary == .providerInitializationStarted {
                 sendBoundaryHit = true
-                settings.setAutomaticLinkTurnLimit(1, commit: false)
             }
         }
-        defer { unpaidSendFixture.viewModel.runService.testAtClaudeStartupBoundary = nil }
+        defer { unpaidSendRunService.testAtClaudeStartupBoundary = nil }
         _ = await send(unpaidSendFixture, request: makeRequest())
         await unpaidSendFixture.session.agentTask?.value
         XCTAssertTrue(sendBoundaryHit)
@@ -2782,9 +2932,9 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
         // Paid Claude send: even if outer bridge unregisters `dispatchID` before `agentTask` completes,
         // the immutable guard keeps the paid send authorized through controller.sendUserMessage.
-        settings.setAutomaticLinkTurnLimit(1, commit: false)
-        let paidSendFixture = try makeFixture(claudeSupportsPhysicalSend: true)
-        installRoutedClaudeRunService(paidSendFixture)
+        await MainActor.run { _ = GlobalSettingsStore.shared.setAutomaticLinkTurnLimit(1, commit: false) }
+        let paidSendFixture = try await makeFixture(claudeSupportsPhysicalSend: true)
+        let paidSendRunService = await installRoutedClaudeRunService(paidSendFixture)
         let paidDispatchID = "send:paid-claude-\(UUID().uuidString)"
         AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(paidDispatchID)
         var paidRequest = makeRequest()
@@ -2794,7 +2944,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         try await AsyncTestWait.waitUntil("paid Claude send dispatches to provider") {
             paidSendFixture.events.contains(.providerMessageSent)
         }
-        await paidSendFixture.viewModel.runService.cancelRun(
+        await paidSendRunService.cancelRun(
             tabID: paidSendFixture.tabID, session: paidSendFixture.session, completion: .terminalTeardownCompleted
         )
     }
@@ -2825,8 +2975,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     func testNamedCommandsConcurrentBidirectionalSendsFinishWithOneChargeEach() async throws {
-        let fixtureA = try makeFixture(windowID: 10)
-        let fixtureB = try makeFixture(windowID: 11)
+        let fixtureA = try await makeFixture(windowID: 10)
+        let fixtureB = try await makeFixture(windowID: 11)
         defer {
             fixtureA.session.saveDebounceTask?.cancel()
             fixtureB.session.saveDebounceTask?.cancel()
@@ -2866,7 +3016,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             liveness: { Self.liveLiveness }
         )
 
-        async let outcomeAtoB = fixtureB.viewModel.linkExecutionRuntime.perform(cmdAtoB) {
+        async let outcomeAtoB = fixtureB.viewModel.test_linkExecution.perform(cmdAtoB) {
             await barrier.arrive()
             switch await budgetWriter.spendTurn(pair: pairAB, limit: 2) {
             case .success(.debited): return .committed
@@ -2874,7 +3024,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             case .failure: return .turnBudgetUnavailable
             }
         }
-        async let outcomeBtoA = fixtureA.viewModel.linkExecutionRuntime.perform(cmdBtoA) {
+        async let outcomeBtoA = fixtureA.viewModel.test_linkExecution.perform(cmdBtoA) {
             await barrier.arrive()
             switch await budgetWriter.spendTurn(pair: pairAB, limit: 2) {
             case .success(.debited): return .committed
@@ -2906,10 +3056,10 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     func testNamedTargetCommandsReverifyIdentityAndKeepTargetCleanOnDrift() async throws {
         // 1. SendCommand rejects post-commit target identity drift and releases its composer claim.
-        let sendFixture = try makeFixture(windowID: 20)
+        let sendFixture = try await makeFixture(windowID: 20)
         defer { sendFixture.session.saveDebounceTask?.cancel() }
         let sendBeforeCount = sendFixture.session.items.count
-        let sendOutcome = await sendFixture.viewModel.linkExecutionRuntime.perform(
+        let sendOutcome = await sendFixture.viewModel.test_linkExecution.perform(
             AgentSessionLinkExecutionRuntime.SendCommand(
                 candidate: sendFixture.candidate,
                 request: makeRequest(message: "Should not land after drift"),
@@ -2924,9 +3074,9 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertFalse(sendFixture.session.isComposerSubmissionInFlight)
 
         // 2. SteerCommand (idle handoff to SendCommand) also refuses target drift cleanly.
-        let steerFixture = try makeFixture(windowID: 21)
+        let steerFixture = try await makeFixture(windowID: 21)
         defer { steerFixture.session.saveDebounceTask?.cancel() }
-        let steerOutcome = await steerFixture.viewModel.linkExecutionRuntime.perform(
+        let steerOutcome = await steerFixture.viewModel.test_linkExecution.perform(
             AgentSessionLinkExecutionRuntime.SteerCommand(
                 candidate: steerFixture.candidate,
                 request: makeRequest(message: "Steer should refuse after drift"),
@@ -2940,7 +3090,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertFalse(steerFixture.session.isComposerSubmissionInFlight)
 
         // 3. StopCommand refuses target drift across commitAuthorization.
-        let stopFixture = try makeFixture(windowID: 22)
+        let stopFixture = try await makeFixture(windowID: 22)
         defer { stopFixture.session.saveDebounceTask?.cancel() }
         let stopRequest = AgentSessionLinkStopRequest(
             requestID: UUID(),
@@ -2949,7 +3099,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             observerEndpoint: Self.observerEndpoint,
             observerDisplayName: "Planning"
         )
-        let stopOutcome = await stopFixture.viewModel.linkExecutionRuntime.perform(
+        let stopOutcome = await stopFixture.viewModel.test_linkExecution.perform(
             AgentSessionLinkExecutionRuntime.StopCommand(
                 candidate: stopFixture.candidate,
                 request: stopRequest,
@@ -2964,7 +3114,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertEqual(stopOutcome, .blocked(.endpointInvalidated))
 
         // 4. CompactCommand refuses target drift across commitAuthorization and releases its claim.
-        let compactFixture = try makeFixture(windowID: 23)
+        let compactFixture = try await makeFixture(windowID: 23)
         defer { compactFixture.session.saveDebounceTask?.cancel() }
         compactFixture.session.providerSessionID = "conv-drift-check"
         let compactRequest = AgentSessionLinkCompactRequest(
@@ -2973,7 +3123,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             observerEndpoint: Self.observerEndpoint,
             observerDisplayName: "Planning"
         )
-        let compactOutcome = await compactFixture.viewModel.linkExecutionRuntime.perform(
+        let compactOutcome = await compactFixture.viewModel.test_linkExecution.perform(
             AgentSessionLinkExecutionRuntime.CompactCommand(
                 candidate: compactFixture.candidate,
                 request: compactRequest,
@@ -2995,9 +3145,9 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             "Enabled at the W4 @AgentSessionActor switch commit"
         )
 
-        let fixture = try makeFixture(windowID: 24)
+        let fixture = try await makeFixture(windowID: 24)
         defer { fixture.session.saveDebounceTask?.cancel() }
-        let runtime = fixture.viewModel.linkExecutionRuntime
+        let runtime = fixture.viewModel.test_linkExecution
         let candidate = fixture.candidate
         let request = makeRequest(message: "Off-main send command")
         let stopRequest = AgentSessionLinkStopRequest(
