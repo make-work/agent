@@ -12,7 +12,8 @@ import SwiftUI
 ///
 /// SEARCH-HELPER: Workspace Picker, workspace switcher, switch workspace menu
 struct WorkspacePickerMenu<Label: View>: View {
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    /// Observed only while the popover is open: it changes with every tab and workspace edit.
+    let workspaceManager: WorkspaceManagerViewModel
     var query: WorkspaceMenuQuery = .init()
     var includeSaveActions: Bool = false
     var includeExitAction: Bool = false
@@ -20,6 +21,35 @@ struct WorkspacePickerMenu<Label: View>: View {
     @ViewBuilder var label: () -> Label
 
     @State private var isPresented = false
+
+    var body: some View {
+        Button {
+            isPresented.toggle()
+        } label: {
+            label()
+        }
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            WorkspacePickerMenuContent(
+                workspaceManager: workspaceManager,
+                query: query,
+                includeSaveActions: includeSaveActions,
+                includeExitAction: includeExitAction,
+                onManageWorkspaces: onManageWorkspaces,
+                isPresented: $isPresented
+            )
+            .onAppear { workspaceManager.refreshWorkspaceOpeningAvailability() }
+        }
+    }
+}
+
+private struct WorkspacePickerMenuContent: View {
+    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    let query: WorkspaceMenuQuery
+    let includeSaveActions: Bool
+    let includeExitAction: Bool
+    let onManageWorkspaces: () -> Void
+    @Binding var isPresented: Bool
+
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
         fontScale.preset
@@ -76,17 +106,6 @@ struct WorkspacePickerMenu<Label: View>: View {
     }
 
     var body: some View {
-        Button {
-            isPresented.toggle()
-        } label: {
-            label()
-        }
-        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-            menuContent.onAppear { workspaceManager.refreshWorkspaceOpeningAvailability() }
-        }
-    }
-
-    private var menuContent: some View {
         VStack(alignment: .leading, spacing: 0) {
             workspaceList
 

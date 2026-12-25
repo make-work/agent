@@ -273,13 +273,16 @@ struct AgentSidebarTitlebarToolbar: View, Equatable {
 struct AgentSidebarCollapseAllControl: View {
     let agentModeVM: AgentModeViewModel
     @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
-    @ObservedObject var promptManager: PromptViewModel
+    /// Not observed: it changes with typing and file selections, which the button never shows.
+    let promptManager: PromptViewModel
+    @State private var tabSignatures: [AgentModeViewModel.AgentSessionSidebarTabMetadataSignature] = []
+    @State private var activeTabID: UUID?
     /// The live links last seen on the Overseers tab, the only tab that groups by them.
     @State private var liveRelations: Set<AgentSidebarOverseerRelation> = []
 
     var body: some View {
-        // Neither store publishes a link change, so reading this lets one update the button.
-        let _ = liveRelations
+        // Reading these lets a change to a tab, the active tab or a link update the button.
+        let _ = (tabSignatures, activeTabID, liveRelations)
         let searchText = sidebarUI.snapshot.searchText
         AgentSidebarCollapseAllButton(
             state: collapseAllState(diagnosticSource: "collapseAllButton.body"),
@@ -289,6 +292,11 @@ struct AgentSidebarCollapseAllControl: View {
         )
         .equatable()
         .onChange(of: sidebarUI.snapshot.sidebarTab, initial: true) { refreshLiveRelations() }
+        .onReceive(promptManager.$currentComposeTabs) { tabs in
+            let signatures = agentModeVM.makeSessionSidebarTabMetadataSignatures(for: tabs)
+            if signatures != tabSignatures { tabSignatures = signatures }
+        }
+        .onReceive(promptManager.$activeComposeTabID) { activeTabID = $0 }
         .onReceive(
             NotificationCenter.default.publisher(for: .agentSessionLinkOverseerProjectionDidChange, object: agentModeVM)
                 .receive(on: DispatchQueue.main)
