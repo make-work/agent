@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -414,7 +415,7 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
         private func exerciseScale() async throws {
             try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
             let manager = ServerNetworkManager.shared
-            let bridge = AgentSessionLinkRuntimeBridge.shared
+            let bridge = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared }
             let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
             var windows: [WindowState] = []
             var registrations: [MCPDomainToolRegistrationResult] = []
@@ -438,8 +439,11 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                 for policy in policies {
                     await manager.cleanupRunRoutingState(ownedBy: policy)
                 }
-                for (session, attempt) in attempts {
-                    _ = session.endRunAttempt(ifCurrent: attempt, source: "scale fixture cleanup")
+                let capturedAttempts = attempts
+                await AgentSessionActor.run {
+                    for (session, attempt) in capturedAttempts {
+                        _ = session.endRunAttempt(ifCurrent: attempt, source: "scale fixture cleanup")
+                    }
                 }
                 for window in windows {
                     await window.agentModeViewModel.test_retireAndCancelFixture()
@@ -491,8 +495,9 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                     window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: false)
                     for tab in workspace.composeTabs {
                         let session = await vm.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false)
+                        let permits = await AgentSessionActor.run { session.permitsBoundOperationAndSave }
                         _ = try XCTUnwrap(
-                            session.permitsBoundOperationAndSave ? session : nil,
+                            permits ? session : nil,
                             "Scale participants must be restored before installing monitor grants"
                         )
                         sessions.append((window, session))
@@ -502,8 +507,12 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                 let participants = [0, 100, 200, 1, 201, 2, 202, 101, 102, 203, 3, 103, 204, 104, 205].map { sessions[$0] }
                 // Exactly four outbound owners and ten grants; endpoint 1 is both-direction.
                 for (source, target) in [(0, 4), (0, 1), (1, 5), (1, 6), (2, 7), (2, 8), (2, 9), (3, 10), (3, 11), (3, 12)] {
-                    let sourceID = try XCTUnwrap(participants[source].1.activeAgentSessionID)
-                    let targetID = try XCTUnwrap(participants[target].1.activeAgentSessionID)
+                    let (sourceID, targetID) = try await AgentSessionActor.run {
+                        (
+                            try XCTUnwrap(participants[source].1.activeAgentSessionID),
+                            try XCTUnwrap(participants[target].1.activeAgentSessionID)
+                        )
+                    }
                     guard case .added = await bridge.addMonitorLink(observerSessionID: sourceID, rawTargetSessionID: targetID.uuidString) else {
                         throw MCPError.internalError("Scale setup grant failed")
                     }
@@ -515,19 +524,24 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                 // Identical warm request population on both heads, including an excluded route.
                 for index in [0, 1, 4, 13, 14] {
                     let (window, session) = participants[index]
+                    let vm = window.agentModeViewModel
                     let runID = UUID()
                     let clientName = [1, 4, 13].contains(index) ? AgentProviderKind.codexMCPClientID : AgentProviderKind.claudeMCPClientID
-                    session.installRunID(runID)
-                    attempts.append((session, session.beginRunAttempt(source: "scale catalog fixture")))
-                    let host = window.agentModeViewModel.runtimeHost
-                    XCTAssertNotEqual(host.routeID, window.windowID)
+                    let (attempt, hostRouteID, hostRoute, originatingSource) = await AgentSessionActor.run {
+                        session.installRunID(runID)
+                        let attempt = session.beginRunAttempt(source: "scale catalog fixture")
+                        let host = vm.test_runtimeHost
+                        return (attempt, host.routeID, host.route, host.originatingContextSource)
+                    }
+                    attempts.append((session, attempt))
+                    XCTAssertNotEqual(hostRouteID, window.windowID)
                     let policy = await manager.installClientConnectionPolicy(
-                        for: clientName, windowID: host.routeID,
+                        for: clientName, windowID: hostRouteID,
                         restrictedTools: AgentModeMCPToolPolicy.restrictedTools, oneShot: true,
                         reason: "Bounded role catalog scale", ttl: 60, tabID: session.tabID,
                         runID: runID, additionalTools: nil, purpose: .agentModeRun,
                         taskLabelKind: index == 14 ? .explore : nil, allowsAgentExternalControlTools: false,
-                        routingOwner: host.route, originatingContextSource: host.originatingContextSource
+                        routingOwner: hostRoute, originatingContextSource: originatingSource
                     )
                     try policies.append(XCTUnwrap(policy))
                     try await connections.append(PersistentMCPTestEndpoint.make(

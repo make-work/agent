@@ -1,10 +1,11 @@
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSelfCompactACPSettleTests: XCTestCase {
     private let note = "alpha\nβeta"
 
@@ -357,12 +358,12 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
             commandPath: scriptURL.path,
             environment: ["ACP_HOLD_METHOD": "session/set_config_option", "ACP_RESPONSE_GATE": gate.path]
         )
-        let harness = AgentSessionLinkRunnerHarness(
+        let harness = await AgentSessionLinkRunnerHarness(
             headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
             acpProviderFactory: { _, _ in provider },
             workspacePath: directory.path
         )
-        let session = try harness.makeBoundSession(agent: .openCode)
+        let session = try await harness.makeBoundSession(agent: .openCode)
         let runner = ACPIntegratedAgentModeRunner(
             hooks: harness.hooks,
             terminalCommitBarrier: AgentRunTerminalCommitBarrier(),
@@ -590,7 +591,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         }
     }
 
-    @MainActor private final class Fake {
+    @AgentSessionActor private final class Fake {
         var state = AgentSelfCompactState()
         var dispatchCount = 0
         var providerBoundTexts: [String] = []

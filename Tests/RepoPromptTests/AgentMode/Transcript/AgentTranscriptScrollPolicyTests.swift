@@ -1,6 +1,8 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
@@ -1211,8 +1213,10 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
 
         _ = NSApplication.shared
         // Retain 300 sessions while the selected transcript in each hidden window is laid out.
-        let contexts = (0 ..< 35).map { context in
-            stride(from: context, to: 300, by: 35).map { _ in AgentModeViewModel.TabSession(tabID: UUID()) }
+        let contexts = await AgentSessionActor.run {
+            (0 ..< 35).map { context in
+                stride(from: context, to: 300, by: 35).map { _ in AgentModeViewModel.TabSession(tabID: UUID()) }
+            }
         }
         XCTAssertEqual(contexts.flatMap(\.self).count, 300)
         let built = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
@@ -1836,49 +1840,60 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
             testWorkspacePath: NSTemporaryDirectory(),
             codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
         )
+        await viewModel.test_ensureRuntimeBootstrapped()
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(UUID())
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        session.runState = .running
-
-        let stream = viewModel.streamRuntime
+        let session = await viewModel.session(for: tabID)
         let backgroundDelayStarted = expectation(description: "Background assistant flush delay started")
         let backgroundDelayGate = AsyncStream<Void>.makeStream()
-        var presentedDelayCalls = 0
-        var backgroundDelayCalls = 0
-        stream.assistantFlushDelay = {
-            presentedDelayCalls += 1
-        }
-        stream.backgroundAssistantFlushDelay = {
-            backgroundDelayCalls += 1
-            backgroundDelayStarted.fulfill()
-            var iterator = backgroundDelayGate.stream.makeAsyncIterator()
-            _ = await iterator.next()
-            try Task.checkCancellation()
-        }
+        let presentedDelayCalls = OSAllocatedUnfairLock(initialState: 0)
+        let backgroundDelayCalls = OSAllocatedUnfairLock(initialState: 0)
+        let backgroundTask = try await AgentSessionActor.run { () throws -> Task<Void, Never> in
+            session.selectedAgent = .claudeCode
+            session.runState = .running
 
-        stream.enqueueAssistantDelta("background chunk ", session: session)
-        let backgroundTask = try XCTUnwrap(session.assistantDeltaFlushTask)
+            let stream = viewModel.test_stream
+            stream.assistantFlushDelay = {
+                presentedDelayCalls.withLock { $0 += 1 }
+            }
+            stream.backgroundAssistantFlushDelay = {
+                backgroundDelayCalls.withLock { $0 += 1 }
+                backgroundDelayStarted.fulfill()
+                var iterator = backgroundDelayGate.stream.makeAsyncIterator()
+                _ = await iterator.next()
+                try Task.checkCancellation()
+            }
+
+            stream.enqueueAssistantDelta("background chunk ", session: session)
+            return try XCTUnwrap(session.assistantDeltaFlushTask)
+        }
         await fulfillment(of: [backgroundDelayStarted], timeout: 3)
-        XCTAssertEqual(backgroundDelayCalls, 1)
-        XCTAssertEqual(presentedDelayCalls, 0)
-        XCTAssertEqual(session.pendingAssistantDelta, "background chunk ")
+        XCTAssertEqual(backgroundDelayCalls.withLock { $0 }, 1)
+        XCTAssertEqual(presentedDelayCalls.withLock { $0 }, 0)
+        let pendingBeforeSwitch = await AgentSessionActor.run { session.pendingAssistantDelta }
+        XCTAssertEqual(pendingBeforeSwitch, "background chunk ")
 
         // Switching presentation to this session flushes pending delta immediately.
         viewModel.test_setCurrentTabIDOverride(tabID)
         XCTAssertTrue(viewModel.canBuildOrPublishActiveTranscriptBindings(for: session))
         viewModel.applySessionToBindings(session)
-        XCTAssertTrue(session.pendingAssistantDelta.isEmpty)
-        XCTAssertEqual(session.items.last?.text, "background chunk ")
+        let (pendingAfterSwitch, textAfterSwitch) = await AgentSessionActor.run {
+            (session.pendingAssistantDelta, session.items.last?.text)
+        }
+        XCTAssertTrue(pendingAfterSwitch.isEmpty)
+        XCTAssertEqual(textAfterSwitch, "background chunk ")
         XCTAssertTrue(backgroundTask.isCancelled)
         backgroundDelayGate.continuation.finish()
         await backgroundTask.value
 
-        stream.enqueueAssistantDelta("foreground chunk", session: session)
-        let presentedTask = try XCTUnwrap(session.assistantDeltaFlushTask)
+        let presentedTask = try await AgentSessionActor.run { () throws -> Task<Void, Never> in
+            let stream = viewModel.test_stream
+            stream.enqueueAssistantDelta("foreground chunk", session: session)
+            return try XCTUnwrap(session.assistantDeltaFlushTask)
+        }
         await presentedTask.value
-        XCTAssertEqual(presentedDelayCalls, 1)
-        XCTAssertEqual(session.items.last?.text, "background chunk foreground chunk")
+        let finalText = await AgentSessionActor.run { session.items.last?.text }
+        XCTAssertEqual(presentedDelayCalls.withLock { $0 }, 1)
+        XCTAssertEqual(finalText, "background chunk foreground chunk")
     }
 }

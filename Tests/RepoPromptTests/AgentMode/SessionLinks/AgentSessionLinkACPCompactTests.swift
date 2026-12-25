@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
@@ -320,11 +321,12 @@ final class ACPAdvertisedCommandControllerTests: XCTestCase {
 
 // MARK: - Run service and ACP runner
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
-    override func setUp() {
-        super.setUp()
-        GlobalSettingsStore.installApplicationModelIdentityPolicy()
+    override func setUp() async throws {
+        await MainActor.run {
+            GlobalSettingsStore.installApplicationModelIdentityPolicy()
+        }
     }
 
     private var harnesses: [AgentSessionLinkRunnerHarness] = []
@@ -357,7 +359,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
         agent: AgentProviderKind = .antigravity,
         providerID: ACPProviderID = .antigravity,
         environment: [String: String] = ["ACP_ADVERTISE_COMMANDS": "compact"]
-    ) throws -> Fixture {
+    ) async throws -> Fixture {
         let workspace = try ACPCompactFixtures.makeTemporaryDirectory(tracking: &temporaryURLs)
         let scriptURL = try AgentSessionLinkACPServerScript.write(to: workspace)
         let promptLog = workspace.appendingPathComponent("prompts.jsonl")
@@ -368,13 +370,13 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
             commandPath: scriptURL.path,
             environment: environment
         )
-        let harness = AgentSessionLinkRunnerHarness(
+        let harness = await AgentSessionLinkRunnerHarness(
             headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
             acpProviderFactory: { _, _ in provider },
             workspacePath: workspace.path
         )
         harnesses.append(harness)
-        let session = try harness.makeBoundSession(agent: agent)
+        let session = try await harness.makeBoundSession(agent: agent)
         let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
         session.installPersistentSessionBinding(binding)
         XCTAssertNotNil(session.operationAdmissionFailureMessage, "Installing a binding alone does not restore it")
@@ -435,7 +437,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
     }
 
     func testTheCommandRunsOnTheLiveControllerAsTheBarePromptAndLeavesTheSupplementOwed() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.harness.publishInventory(revision: 1, targetCount: 1)
         await run(fixture, message: "acp initial")
         let liveController = try XCTUnwrap(fixture.session.acpController)
@@ -480,7 +482,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
     /// failed. The fake provider answers every prompt instantly with no stream events, which is
     /// exactly that signature.
     func testAnInstantlyEmptyCommandTurnLeavesABackgroundCompactionNote() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let itemsBeforeOrdinary = fixture.session.items.count
         await run(fixture, message: "acp initial")
         XCTAssertTrue(
@@ -527,7 +529,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
     }
 
     func testSelfCompactPreparationRefusalAfterPipelineStartSettlesTheBoundAttempt() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         await run(fixture, message: "acp initial")
         let controller = try XCTUnwrap(fixture.session.acpController)
         fixture.session.runState = .idle
@@ -592,7 +594,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
     }
 
     func testARefusalAfterARebindSendsNothingAndKeepsTheLiveSession() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         await run(fixture, message: "acp initial")
         let liveController = try XCTUnwrap(fixture.session.acpController)
         fixture.session.runState = .idle
@@ -614,7 +616,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
     }
 
     func testAWithdrawnAdvertisementIsRefusedBeforeARunStarts() async throws {
-        let fixture = try makeFixture(environment: [
+        let fixture = try await makeFixture(environment: [
             "ACP_ADVERTISE_COMMANDS": "compact",
             "ACP_ADVERTISE_AFTER_PROMPT": "review"
         ])
@@ -631,7 +633,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
     }
 
     func testACommandForAnotherProviderConversationIsRefusedBeforeARunStarts() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         await run(fixture, message: "acp initial")
         fixture.session.runState = .idle
 
@@ -642,7 +644,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
     }
 
     func testWithoutALiveSessionNoProcessIsLaunched() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.providerSessionID = ACPCompactFixtures.sessionID
 
         let outcome = await runCommand(fixture, compactCommand(fixture))
@@ -654,7 +656,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
 
     func testOpenCodeAndCursorNeverDispatchEvenWhileAdvertising() async throws {
         for (agent, providerID) in [(AgentProviderKind.openCode, ACPProviderID.openCode), (.cursor, .cursor)] {
-            let fixture = try makeFixture(agent: agent, providerID: providerID)
+            let fixture = try await makeFixture(agent: agent, providerID: providerID)
             await run(fixture, message: "acp initial")
             let controller = try XCTUnwrap(fixture.session.acpController, "\(agent)")
             XCTAssertTrue(
@@ -708,7 +710,7 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
         agent: AgentProviderKind = .grokBuild,
         providerID: ACPProviderID = .grokBuild,
         environment: [String: String] = ["ACP_ADVERTISE_COMMANDS": "compact"]
-    ) throws -> Fixture {
+    ) async throws -> Fixture {
         let directory = try ACPCompactFixtures.makeTemporaryDirectory(tracking: &temporaryURLs)
         let scriptURL = try AgentSessionLinkACPServerScript.write(to: directory)
         let promptLog = directory.appendingPathComponent("prompts.jsonl")
@@ -771,17 +773,23 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
             URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("\(UUID().uuidString).json")
         }
 
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = agent
-        session.hasLoadedPersistedState = true
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let session = await viewModel.session(for: tabID)
+        await AgentSessionActor.run {
+            session.selectedAgent = agent
+            session.hasLoadedPersistedState = true
+        }
         // Compaction owns an existing session, not the configuration and first save of a new one.
         let sessionID = UUID()
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+        let installedBinding = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, updateWorkspaceMetadata: true
-        ))
-        XCTAssertNotNil(session.operationAdmissionFailureMessage)
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        XCTAssertNil(session.operationAdmissionFailureMessage)
+        )
+        _ = try XCTUnwrap(installedBinding)
+        await AgentSessionActor.run {
+            XCTAssertNotNil(session.operationAdmissionFailureMessage)
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            XCTAssertNil(session.operationAdmissionFailureMessage)
+        }
         return Fixture(
             viewModel: viewModel,
             manager: manager,
@@ -804,14 +812,16 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
         _ fixture: Fixture,
         waitForAdvertisement: Bool = true
     ) async throws -> ACPAgentSessionController {
-        let request = try XCTUnwrap(fixture.session.acpRunInput.makeRequest(
-            workspacePath: fixture.workspacePath,
-            attachments: [],
-            runtimePermission: fixture.viewModel.providerBindingService.runtimePermission(
-                for: fixture.session.selectedAgent,
-                profile: fixture.session.permissionProfile
-            )
-        ))
+        let request = try await AgentSessionActor.run {
+            try XCTUnwrap(fixture.session.acpRunInput.makeRequest(
+                workspacePath: fixture.workspacePath,
+                attachments: [],
+                runtimePermission: fixture.viewModel.test_runtimeHost.providerBindingService.runtimePermission(
+                    for: fixture.session.selectedAgent,
+                    profile: fixture.session.permissionProfile
+                )
+            ))
+        }
         let controller = try ACPAgentSessionController(provider: fixture.provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
         liveControllers.append(controller)
         let bootstrap = try await controller.bootstrap()
@@ -820,13 +830,15 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
                 controller.currentAdvertisedCommands() != nil
             }
         }
-        fixture.session.acpController = controller
-        fixture.session.providerSessionID = bootstrap.sessionID
-        fixture.session.installRunID(UUID())
+        await AgentSessionActor.run {
+            fixture.session.acpController = controller
+            fixture.session.providerSessionID = bootstrap.sessionID
+            fixture.session.installRunID(UUID())
+        }
         return controller
     }
 
-    private static let liveLiveness = AgentSessionLinkSendLiveness(
+    nonisolated private static let liveLiveness = AgentSessionLinkSendLiveness(
         observerEndpointIsLive: true,
         targetEndpointIsLive: true,
         targetWindowIsClosing: false
@@ -854,7 +866,8 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
             tabName: "ACP lane",
             isWindowClosing: false
         ))
-        return await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+        let linkExecution = await AgentSessionActor.run { fixture.viewModel.test_linkExecution }
+        return await linkExecution.agentSessionLinkPerformCompact(
             to: candidate,
             request: request,
             liveness: { Self.liveLiveness },
@@ -863,40 +876,48 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
     }
 
     /// A live ACP occupancy report, so the count starts out vouched.
-    private func reportOccupancy(_ fixture: Fixture, used: Int, window: Int) {
-        _ = fixture.viewModel.usageRuntime.ingestNonCodexUsageReport(
-            promptTokens: nil,
-            completionTokens: nil,
-            contextUsedTokens: used,
-            modelContextWindow: window,
-            session: fixture.session
-        )
-        XCTAssertEqual(fixture.session.vouchedContextCount?.tokens, used)
+    private func reportOccupancy(_ fixture: Fixture, used: Int, window: Int) async {
+        let vouched = await AgentSessionActor.run { () -> Int? in
+            _ = fixture.viewModel.test_usage.ingestNonCodexUsageReport(
+                promptTokens: nil,
+                completionTokens: nil,
+                contextUsedTokens: used,
+                modelContextWindow: window,
+                session: fixture.session
+            )
+            return fixture.session.vouchedContextCount?.tokens
+        }
+        XCTAssertEqual(vouched, used)
     }
 
     func testSupportFollowsTheLiveAdvertisementForTheTargetsOwnProviderSession() async throws {
-        let advertising = try makeFixture()
-        var support = await advertising.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: advertising.session)
+        let advertising = try await makeFixture()
+        let advertisingLinks = await AgentSessionActor.run { advertising.viewModel.test_linkExecution }
+        var support = await advertisingLinks.agentSessionLinkCompactSupport(for: advertising.session)
         XCTAssertEqual(support, .noProviderSession)
         try await installLiveController(advertising)
-        support = await advertising.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: advertising.session)
+        support = await advertisingLinks.agentSessionLinkCompactSupport(for: advertising.session)
         XCTAssertEqual(support, .acpAdvertisedCommand)
-        advertising.session.providerSessionID = "restored-older-session"
-        support = await advertising.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: advertising.session)
+        await AgentSessionActor.run { advertising.session.providerSessionID = "restored-older-session" }
+        support = await advertisingLinks.agentSessionLinkCompactSupport(for: advertising.session)
         XCTAssertEqual(
             support,
             .notSupported,
             "An advertisement from another provider session never answers for this one"
         )
 
-        let silent = try makeFixture(environment: ["ACP_ADVERTISE_COMMANDS": "review"])
+        let silent = try await makeFixture(environment: ["ACP_ADVERTISE_COMMANDS": "review"])
         try await installLiveController(silent)
-        let silentSupport = await silent.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: silent.session)
+        let silentLinks = await AgentSessionActor.run { silent.viewModel.test_linkExecution }
+        let silentSupport = await silentLinks.agentSessionLinkCompactSupport(for: silent.session)
         XCTAssertEqual(silentSupport, .notSupported)
 
-        let relaunched = try makeFixture(agent: .devin, providerID: .devin)
-        relaunched.session.providerSessionID = ACPCompactFixtures.sessionID
-        let relaunchedSupport = await relaunched.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: relaunched.session)
+        let relaunched = try await makeFixture(agent: .devin, providerID: .devin)
+        let relaunchedLinks = await AgentSessionActor.run {
+            relaunched.session.providerSessionID = ACPCompactFixtures.sessionID
+            return relaunched.viewModel.test_linkExecution
+        }
+        let relaunchedSupport = await relaunchedLinks.agentSessionLinkCompactSupport(for: relaunched.session)
         XCTAssertEqual(
             relaunchedSupport,
             .noProviderSession,
@@ -904,14 +925,15 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
                 + "not incapable: one ordinary turn brings the provider session up"
         )
 
-        let openCode = try makeFixture(agent: .openCode, providerID: .openCode)
+        let openCode = try await makeFixture(agent: .openCode, providerID: .openCode)
         try await installLiveController(openCode)
-        let openCodeSupport = await openCode.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: openCode.session)
+        let openCodeLinks = await AgentSessionActor.run { openCode.viewModel.test_linkExecution }
+        let openCodeSupport = await openCodeLinks.agentSessionLinkCompactSupport(for: openCode.session)
         XCTAssertEqual(openCodeSupport, .notSupported)
     }
 
     func testDevinBootstrapAdvertisementBeforeNewResponseKeepsExistingCommandSupport() async throws {
-        let fixture = try makeFixture(agent: .devin, providerID: .devin, environment: [
+        let fixture = try await makeFixture(agent: .devin, providerID: .devin, environment: [
             "ACP_ADVERTISE_COMMANDS": "compact",
             "ACP_ADVERTISE_BEFORE_NEW_RESPONSE": "1"
         ])
@@ -920,7 +942,8 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
             controller.advertisesCommand("compact", inProviderSession: ACPCompactFixtures.sessionID),
             "Bootstrap metadata precedes installed session identity; quiet ingress must not discard it"
         )
-        let support = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: fixture.session)
+        let links = await AgentSessionActor.run { fixture.viewModel.test_linkExecution }
+        let support = await links.agentSessionLinkCompactSupport(for: fixture.session)
         XCTAssertEqual(support, .acpAdvertisedCommand)
     }
 
@@ -929,19 +952,21 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
     /// whose `available_commands_update` has not been seen — is the retryable `noProviderSession`.
     /// `notSupported` is reserved for a snapshot that provably lacks `compact`.
     func testOnlyALiveSessionsAdvertisementDecidesBetweenRetryableAndUnsupported() async throws {
-        let dead = try makeFixture(agent: .devin, providerID: .devin)
+        let dead = try await makeFixture(agent: .devin, providerID: .devin)
         let deadController = try await installLiveController(dead)
         await deadController.shutdown()
-        let deadSupport = await dead.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: dead.session)
+        let deadLinks = await AgentSessionActor.run { dead.viewModel.test_linkExecution }
+        let deadSupport = await deadLinks.agentSessionLinkCompactSupport(for: dead.session)
         XCTAssertEqual(
             deadSupport,
             .noProviderSession,
             "A closed controller leaves no live provider session; the next turn reopens one"
         )
 
-        let silent = try makeFixture(agent: .devin, providerID: .devin, environment: [:])
+        let silent = try await makeFixture(agent: .devin, providerID: .devin, environment: [:])
         try await installLiveController(silent, waitForAdvertisement: false)
-        let silentSupport = await silent.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: silent.session)
+        let silentLinks = await AgentSessionActor.run { silent.viewModel.test_linkExecution }
+        let silentSupport = await silentLinks.agentSessionLinkCompactSupport(for: silent.session)
         XCTAssertEqual(
             silentSupport,
             .noProviderSession,
@@ -950,9 +975,8 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
     }
 
     func testAnAcceptedCompactionRecordsTheRequestAndRunsOnlyOnTheLiveSession() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let controller = try await installLiveController(fixture)
-        let before = fixture.session.items.count
 
         let outcome = try await compact(fixture)
 
@@ -966,13 +990,14 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
         )
         // The command run may append its own rows concurrently; the request row is found by
         // identity rather than position.
-        let row = try XCTUnwrap(
-            fixture.session.items.first(where: { $0.id == delivery.targetItemID })
-        )
+        let (row, agentTask) = try await AgentSessionActor.run {
+            let row = try XCTUnwrap(fixture.session.items.first(where: { $0.id == delivery.targetItemID }))
+            return (row, fixture.session.agentTask)
+        }
         XCTAssertEqual(row.kind, .system, "RepoPrompt issued the command, not the target's user")
         XCTAssertEqual(row.text, AgentChatItem.overseerCompactionRequestText)
         XCTAssertEqual(row.crossSessionAttribution?.sourceName, "Planning")
-        await fixture.session.agentTask?.value
+        await agentTask?.value
 
         // The view model's MCP bootstrap lease cannot be satisfied in this suite (no routing server),
         // so whether the command reaches the wire here is environmental; the exact bytes are pinned
@@ -984,99 +1009,129 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
                 .allSatisfy { $0 == ACPCompactFixtures.bareCompactPrompt }
         )
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
-        XCTAssertTrue(fixture.session.acpController === controller)
+        let (sameController, awaitsOccupancy) = await AgentSessionActor.run {
+            (fixture.session.acpController === controller, fixture.session.contextCountVouchAwaitsOccupancyReport)
+        }
+        XCTAssertTrue(sameController)
         let reusable = await controller.hasReusableSession
         XCTAssertTrue(reusable)
-        XCTAssertFalse(fixture.session.contextCountVouchAwaitsOccupancyReport)
+        XCTAssertFalse(awaitsOccupancy)
     }
 
-    func testAVouchWithdrawnForAnUnsentCompactionIsRestoredOnlyWhileStillCurrent() throws {
-        let fixture = try makeFixture()
-        reportOccupancy(fixture, used: 900, window: 1000)
+    func testAVouchWithdrawnForAnUnsentCompactionIsRestoredOnlyWhileStillCurrent() async throws {
+        let fixture = try await makeFixture()
+        await reportOccupancy(fixture, used: 900, window: 1000)
 
-        let withdrawn = fixture.session.beginCompactionContextCountSuspension()
-        XCTAssertNil(fixture.session.vouchedContextCount)
-        fixture.session.restoreContextCountVouchAfterUnsentCompaction(withdrawn)
-        fixture.session.endCompactionContextCountSuspension()
-        XCTAssertEqual(fixture.session.vouchedContextCount?.tokens, 900, "Nothing was sent, so the count still stands")
+        await AgentSessionActor.run {
+            let withdrawn = fixture.session.beginCompactionContextCountSuspension()
+            XCTAssertNil(fixture.session.vouchedContextCount)
+            fixture.session.restoreContextCountVouchAfterUnsentCompaction(withdrawn)
+            fixture.session.endCompactionContextCountSuspension()
+            XCTAssertEqual(fixture.session.vouchedContextCount?.tokens, 900, "Nothing was sent, so the count still stands")
 
-        let second = fixture.session.beginCompactionContextCountSuspension()
-        reportOccupancy(fixture, used: 300, window: 1000)
-        fixture.session.restoreContextCountVouchAfterUnsentCompaction(second)
-        XCTAssertEqual(fixture.session.vouchedContextCount?.tokens, 300, "A newer vouch is never overwritten")
-        fixture.session.endCompactionContextCountSuspension()
+            let second = fixture.session.beginCompactionContextCountSuspension()
+            _ = fixture.viewModel.test_usage.ingestNonCodexUsageReport(
+                promptTokens: nil,
+                completionTokens: nil,
+                contextUsedTokens: 300,
+                modelContextWindow: 1000,
+                session: fixture.session
+            )
+            XCTAssertEqual(fixture.session.vouchedContextCount?.tokens, 300)
+            fixture.session.restoreContextCountVouchAfterUnsentCompaction(second)
+            XCTAssertEqual(fixture.session.vouchedContextCount?.tokens, 300, "A newer vouch is never overwritten")
+            fixture.session.endCompactionContextCountSuspension()
 
-        let withdrawnAgain = fixture.session.beginCompactionContextCountSuspension()
-        // A conflicting report withdraws the (already withdrawn) count while the stored figure stays 300.
-        fixture.session.noteLiveContextUsageReport(contextUsedTokens: 1200, promptTokens: nil, modelContextWindow: nil)
-        XCTAssertEqual(fixture.session.contextUsageSnapshot?.used, 300)
-        fixture.session.restoreContextCountVouchAfterUnsentCompaction(withdrawnAgain)
-        XCTAssertNil(fixture.session.vouchedContextCount, "A report that touched the count since the withdrawal wins")
-        fixture.session.endCompactionContextCountSuspension()
+            let withdrawnAgain = fixture.session.beginCompactionContextCountSuspension()
+            // A conflicting report withdraws the (already withdrawn) count while the stored figure stays 300.
+            fixture.session.noteLiveContextUsageReport(contextUsedTokens: 1200, promptTokens: nil, modelContextWindow: nil)
+            XCTAssertEqual(fixture.session.contextUsageSnapshot?.used, 300)
+            fixture.session.restoreContextCountVouchAfterUnsentCompaction(withdrawnAgain)
+            XCTAssertNil(fixture.session.vouchedContextCount, "A report that touched the count since the withdrawal wins")
+            fixture.session.endCompactionContextCountSuspension()
 
-        reportOccupancy(fixture, used: 300, window: 1000)
-        let third = fixture.session.beginCompactionContextCountSuspension()
-        fixture.session.contextUsageSnapshot = ContextUsageSnapshot(
-            used: 450,
-            window: 1000,
-            confidence: .bestEffort,
-            source: .turnFinalization,
-            compactedAt: nil
-        )
-        fixture.session.restoreContextCountVouchAfterUnsentCompaction(third)
-        XCTAssertNil(fixture.session.vouchedContextCount, "A vouch for a figure no longer stored is not restored")
-        fixture.session.endCompactionContextCountSuspension()
+            _ = fixture.viewModel.test_usage.ingestNonCodexUsageReport(
+                promptTokens: nil,
+                completionTokens: nil,
+                contextUsedTokens: 300,
+                modelContextWindow: 1000,
+                session: fixture.session
+            )
+            XCTAssertEqual(fixture.session.vouchedContextCount?.tokens, 300)
+            let third = fixture.session.beginCompactionContextCountSuspension()
+            fixture.session.contextUsageSnapshot = ContextUsageSnapshot(
+                used: 450,
+                window: 1000,
+                confidence: .bestEffort,
+                source: .turnFinalization,
+                compactedAt: nil
+            )
+            fixture.session.restoreContextCountVouchAfterUnsentCompaction(third)
+            XCTAssertNil(fixture.session.vouchedContextCount, "A vouch for a figure no longer stored is not restored")
+            fixture.session.endCompactionContextCountSuspension()
+        }
     }
 
     /// Exercises the view model's own usage ingestion across one compaction turn, in the order an ACP
     /// turn delivers it: dispatch, optional `usage_update`, then the prompt response's billed usage.
-    func testDuringACompactionTurnOnlyAnOccupancyReportVouchesForTheCount() throws {
-        let fixture = try makeFixture()
-        fixture.session.acpController = nil
-        reportOccupancy(fixture, used: 900, window: 1000)
+    func testDuringACompactionTurnOnlyAnOccupancyReportVouchesForTheCount() async throws {
+        let fixture = try await makeFixture()
+        await AgentSessionActor.run {
+            fixture.session.acpController = nil
+        }
+        await reportOccupancy(fixture, used: 900, window: 1000)
 
-        // The run's own turn accounting (what `startRun` calls) opens the turn.
-        fixture.viewModel.startNonCodexTurnAccountingIfNeeded(for: fixture.session, initialMessage: "/compact")
-        fixture.session.beginCompactionContextCountSuspension()
-        XCTAssertNil(fixture.session.vouchedContextCount, "Invalidated at dispatch")
-        XCTAssertEqual(fixture.session.vouchedContextWindow?.tokens, 1000, "The window is unchanged")
+        await AgentSessionActor.run {
+            // The run's own turn accounting (what `startRun` calls) opens the turn.
+            _ = fixture.viewModel.test_usage.startNonCodexTurnAccountingIfNeeded(for: fixture.session, initialMessage: "/compact")
+            fixture.session.beginCompactionContextCountSuspension()
+            XCTAssertNil(fixture.session.vouchedContextCount, "Invalidated at dispatch")
+            XCTAssertEqual(fixture.session.vouchedContextWindow?.tokens, 1000, "The window is unchanged")
 
-        _ = fixture.viewModel.usageRuntime.ingestNonCodexUsageReport(
-            promptTokens: 850,
-            completionTokens: nil,
-            contextUsedTokens: nil,
-            modelContextWindow: nil,
-            session: fixture.session
-        )
-        XCTAssertNil(fixture.session.vouchedContextCount, "A billed prompt count is not occupancy")
+            _ = fixture.viewModel.test_usage.ingestNonCodexUsageReport(
+                promptTokens: 850,
+                completionTokens: nil,
+                contextUsedTokens: nil,
+                modelContextWindow: nil,
+                session: fixture.session
+            )
+            XCTAssertNil(fixture.session.vouchedContextCount, "A billed prompt count is not occupancy")
 
-        fixture.viewModel.ingestNonCodexTurnFinalization(
-            promptTokens: 870,
-            completionTokens: 12,
-            contextUsedTokens: 870,
-            modelContextWindow: nil,
-            session: fixture.session
-        )
-        XCTAssertNil(
-            fixture.session.vouchedContextCount,
-            "The /compact turn's billed count describes the pre-compaction context"
-        )
-        fixture.session.endCompactionContextCountSuspension()
+            _ = fixture.viewModel.test_usage.ingestNonCodexTurnFinalization(
+                promptTokens: 870,
+                completionTokens: 12,
+                contextUsedTokens: 870,
+                modelContextWindow: nil,
+                session: fixture.session
+            )
+            XCTAssertNil(
+                fixture.session.vouchedContextCount,
+                "The /compact turn's billed count describes the pre-compaction context"
+            )
+            fixture.session.endCompactionContextCountSuspension()
 
-        // A later turn: the provider's occupancy report vouches again, as it always does.
-        fixture.viewModel.startNonCodexTurnAccountingIfNeeded(for: fixture.session, initialMessage: "/compact")
-        fixture.session.beginCompactionContextCountSuspension()
-        reportOccupancy(fixture, used: 120, window: 1000)
-        fixture.viewModel.ingestNonCodexTurnFinalization(
-            promptTokens: 870,
-            completionTokens: 12,
-            contextUsedTokens: 870,
-            modelContextWindow: nil,
-            session: fixture.session
-        )
-        XCTAssertEqual(fixture.session.vouchedContextCount?.tokens, 120, "The in-turn usage_update stands")
-        fixture.session.endCompactionContextCountSuspension()
-        XCTAssertFalse(fixture.session.contextCountVouchAwaitsOccupancyReport)
+            // A later turn: the provider's occupancy report vouches again, as it always does.
+            _ = fixture.viewModel.test_usage.startNonCodexTurnAccountingIfNeeded(for: fixture.session, initialMessage: "/compact")
+            fixture.session.beginCompactionContextCountSuspension()
+            _ = fixture.viewModel.test_usage.ingestNonCodexUsageReport(
+                promptTokens: nil,
+                completionTokens: nil,
+                contextUsedTokens: 120,
+                modelContextWindow: 1000,
+                session: fixture.session
+            )
+            XCTAssertEqual(fixture.session.vouchedContextCount?.tokens, 120)
+            _ = fixture.viewModel.test_usage.ingestNonCodexTurnFinalization(
+                promptTokens: 870,
+                completionTokens: 12,
+                contextUsedTokens: 870,
+                modelContextWindow: nil,
+                session: fixture.session
+            )
+            XCTAssertEqual(fixture.session.vouchedContextCount?.tokens, 120, "The in-turn usage_update stands")
+            fixture.session.endCompactionContextCountSuspension()
+            XCTAssertFalse(fixture.session.contextCountVouchAwaitsOccupancyReport)
+        }
     }
 }
 
@@ -1084,7 +1139,7 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
 /// next prompt cancels it. These prove the settle hold is enforced — not merely advised — on every
 /// admission surface that could start that cancelling turn, that `poll` names it, and that it lifts
 /// on its own (publishing the change parked work waits for) or when the session's own turn begins.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
     private func candidate(tabID: UUID) -> AgentSessionLinkEndpointCandidate {
         AgentSessionLinkEndpointCandidate(
