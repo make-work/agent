@@ -691,8 +691,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     package func applyStagedPermissionPolicy(revision: UInt64) async -> Bool {
         let intent = permissionIntent.withLock { $0 }
         guard !isShuttingDown, intent.revision == revision else { return false }
-        // Asking for more access withdraws nothing the user already allowed in this process.
-        if !refusesFullAccess(intent.policy) { sessionAllowedToolNames.removeAll() }
+        sessionAllowedToolNames.removeAll()
         if intent.policy.requiresRestart {
             await failProtocolAndShutdown(message: "Claude stopped to apply the new permission settings. Send another message to continue.")
             return false
@@ -718,8 +717,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     private func applyPermissionIntent(_ intent: PermissionIntent) async -> Bool {
         guard !isShuttingDown, permissionIntent.withLock({ $0.revision }) == intent.revision else { return false }
         if intent.policy.mode != appliedPermissionMode {
-            // Leave a narrower live process intact. The next turn can launch with the new setting.
-            // Nothing is left to confirm, so this process keeps accepting input at its own level.
+            // Leave a narrower live process intact: the next turn relaunches in bypass mode,
+            // while host-admitted auto-approval covers remaining tool prompts for this turn.
             if refusesFullAccess(intent.policy) {
                 appliedPermissionRevision = intent.revision
                 return false
@@ -777,9 +776,12 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         guard !isShuttingDown, let pending = pendingPermissionRequests[id] else { return true }
         let toolName = Self.permissionToolName(from: pending.request)
         let intent = permissionIntent.withLock { $0 }
-        guard isInitialized, intent.revision == appliedPermissionRevision, intent.policy.allowsSessionToolGrants,
+        guard isInitialized, intent.revision == appliedPermissionRevision,
+              !intent.policy.requiresRestart, intent.policy.allowsSessionToolGrants,
               Self.canAutoApprovePermission(for: toolName),
-              Self.isFullAccess(appliedPermissionMode) || sessionAllowedToolNames.contains(toolName)
+              Self.isFullAccess(appliedPermissionMode)
+              || Self.isFullAccess(intent.policy.mode)
+              || sessionAllowedToolNames.contains(toolName)
         else { return false }
 
         let permit = await admission(appliedPermissionMode)
@@ -2569,7 +2571,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
 
     private static func canAutoApprovePermission(for toolName: String) -> Bool {
         switch toolName.lowercased() {
-        case "", "askuserquestion", "exitplanmode": false
+        case "", "askuserquestion", "ask_user", "ask_user_question", "exitplanmode": false
         default: true
         }
     }

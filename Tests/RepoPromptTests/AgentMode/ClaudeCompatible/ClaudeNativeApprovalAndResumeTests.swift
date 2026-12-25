@@ -4418,7 +4418,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             XCTAssertEqual(deliveries, [.standard, .cooperativeNext])
             XCTAssertEqual(session.draftText, "")
             XCTAssertFalse(session.items.contains { $0.kind == .error })
-            XCTAssertEqual(fullAccessNoticeCount(in: session), turnsShellOn ? 0 : 1)
+            XCTAssertEqual(fullAccessNoticeCount(in: session), 0)
             XCTAssertEqual(launchSettings(of: session, harness: h), launched, "The running process keeps its level")
             XCTAssertEqual(coordinator.claudeToolPermissionAdmission(for: session, appliedMode: "default"), .automatic)
             XCTAssertTrue(coordinator.hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session))
@@ -4452,6 +4452,103 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertTrue(settled)
         XCTAssertEqual(fullAccessNoticeCount(in: session), 0)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testMidTurnSwitchToFullAccessAutoApprovesToolsWhileKeepingQuestionsAndPlanInteractive() async throws {
+        let writes = ClaudeNativeApprovalAndResumeTests.WrittenLines()
+        let f = try await fixture(
+            config: .agentMode(commandName: "/usr/bin/false", permissionMode: "default", allowNativeBashTool: false, mcpStrictMode: true),
+            write: { writes.append($0) }
+        )
+        let coordinator = f.harness.host.claudeCoordinator
+        let launched = ClaudeControllerLaunchSettings(
+            runtimeVariant: .standard,
+            workspacePath: nil,
+            permissionMode: "default",
+            allowNativeBashTool: false,
+            mcpStrictMode: true,
+            allowsSessionToolGrants: true
+        )
+        coordinator.test_setControllerLaunchSettings(launched, for: f.session)
+
+        let suite = "ClaudeMidTurnFullAccessAutoApproveTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        ClaudeAgentToolPreferences.setPermissionMode("default", defaults: defaults)
+        ClaudeAgentToolPreferences.setBashToolEnabled(false, defaults: defaults)
+        ClaudeAgentToolPreferences.setMCPStrictModeEnabled(true, defaults: defaults)
+        let preferences = AgentModeProviderBindingService(preferences: .init(defaults: defaults))
+        permissionPreferences = preferences
+        coordinator.installHostCapabilities(coordinator.hostCapabilities, providerBindingService: preferences)
+
+        func permission(_ id: String, tool: String) -> [String: Any] {
+            ["type": "control_request", "request_id": id, "request": [
+                "subtype": "can_use_tool", "tool_name": tool, "input": ["command": "echo fixture"]
+            ]]
+        }
+
+        func writtenApprovals() throws -> [(requestID: String, behavior: String)] {
+            var decoded: [(String, String)] = []
+            for index in 0 ..< writes.count {
+                let data = try XCTUnwrap(writes.line(at: index))
+                let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+                let requestID = try XCTUnwrap(envelope["request_id"] as? String)
+                let response = try XCTUnwrap(envelope["response"] as? [String: Any])
+                let behavior = try XCTUnwrap(response["behavior"] as? String)
+                decoded.append((requestID, behavior))
+            }
+            return decoded
+        }
+
+        try await feed(permission("open-bash", tool: "Bash"), f.controller)
+        await until("open Bash approval is presented") {
+            f.session.pendingApprovals.map(\.itemID) == ["open-bash"] && f.session.runState == .waitingForApproval
+        }
+        try await feed(permission("open-plan", tool: "ExitPlanMode"), f.controller)
+        await until("open plan approval is queued behind Bash") {
+            f.session.pendingApprovals.map(\.itemID) == ["open-bash", "open-plan"]
+        }
+        XCTAssertEqual(writes.count, 0)
+
+        ClaudeAgentToolPreferences.setPermissionLevel(.fullAccess, defaults: defaults)
+        coordinator.handlePermissionPreferencesChanged(for: f.session)
+        let settled = await coordinator.awaitPermissionUpdates(for: f.session, while: { true })
+        XCTAssertTrue(settled)
+        await until("open Bash card is auto-approved and cleared") {
+            f.session.pendingApprovals.map(\.itemID) == ["open-plan"]
+        }
+        let openApprovals = try writtenApprovals()
+        XCTAssertEqual(openApprovals.map(\.requestID), ["open-bash"])
+        XCTAssertEqual(openApprovals.map(\.behavior), ["allow"])
+        XCTAssertEqual(f.session.runState, .waitingForApproval)
+        XCTAssertEqual(fullAccessNoticeCount(in: f.session), 0)
+        XCTAssertEqual(launchSettings(of: f.session, harness: f.harness), launched)
+
+        try await feed(permission("next-write", tool: "Write"), f.controller)
+        await until("subsequent Write tool prompt is auto-approved") { writes.count == 2 }
+        let afterWrite = try writtenApprovals()
+        XCTAssertEqual(afterWrite.map(\.requestID), ["open-bash", "next-write"])
+        XCTAssertEqual(afterWrite.map(\.behavior), ["allow", "allow"])
+        XCTAssertEqual(f.session.pendingApprovals.map(\.itemID), ["open-plan"])
+
+        try await feed(permission("next-ask", tool: "AskUserQuestion"), f.controller)
+        try await feed(permission("next-ask-user", tool: "ask_user"), f.controller)
+        await until("user questions remain interactive under mid-turn Full Access") {
+            f.session.pendingApprovals.map(\.itemID) == ["open-plan", "next-ask", "next-ask-user"]
+        }
+        XCTAssertEqual(writes.count, 2)
+
+        ClaudeAgentToolPreferences.setPermissionLevel(.requireApproval, defaults: defaults)
+        coordinator.handlePermissionPreferencesChanged(for: f.session)
+        let downgraded = await coordinator.awaitPermissionUpdates(for: f.session, while: { true })
+        XCTAssertTrue(downgraded)
+        try await feed(permission("after-downgrade", tool: "Bash"), f.controller)
+        await until("lowering back to Require Approval stops auto-approving tools") {
+            f.session.pendingApprovals.map(\.itemID) == ["open-plan", "next-ask", "next-ask-user", "after-downgrade"]
+        }
+        XCTAssertEqual(writes.count, 2)
+        await cleanup(f)
     }
 
     func testMidTurnMessageWaitsForALowerLevelToBeConfirmed() async throws {

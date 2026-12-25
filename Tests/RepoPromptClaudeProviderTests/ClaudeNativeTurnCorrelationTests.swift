@@ -451,7 +451,7 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         XCTAssertEqual(writes.count, 2)
     }
 
-    func testRefusedSwitchToFullAccessKeepsAcceptingInputAtTheLowerLevel() async throws {
+    func testRefusedSwitchToFullAccessAutoApprovesToolsWhileKeepingQuestionsAndPlanInteractive() async throws {
         let controller = await controller()
         let writes = OwnerWrittenLines()
         await controller.test_installConfigurationTransport(write: { writes.append($0) })
@@ -468,13 +468,52 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         _ = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
         XCTAssertEqual(writes.count, 2)
 
-        try await feed(permissionFrame(id: "not-allowed", tool: "Write"), to: controller)
-        let request = try await nextApproval(controller)
-        let approved = await controller.autoApproveAdmittedPermissionRequest(
-            id: request.requestID.displayValue, admission: { _ in .automatic }
+        try await feed(permissionFrame(id: "tool-manual", tool: "Write"), to: controller)
+        let manualDenied = try await nextApproval(controller)
+        let rejectedByHost = await controller.autoApproveAdmittedPermissionRequest(
+            id: manualDenied.requestID.displayValue, admission: { _ in .manual }
         )
-        XCTAssertFalse(approved, "Only the running level or a session grant can answer a request")
+        XCTAssertFalse(rejectedByHost, "Host admission can still veto auto-approval (for example Safe Managed or model fallback)")
         XCTAssertEqual(writes.count, 2)
+
+        let approved = await controller.autoApproveAdmittedPermissionRequest(
+            id: manualDenied.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertTrue(approved, "Mid-turn Full Access auto-approves admitted tool prompts for the running turn")
+        XCTAssertEqual(writes.count, 3)
+        let allowFrame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 2))) as? [String: Any])
+        let allowEnvelope = try XCTUnwrap(allowFrame["response"] as? [String: Any])
+        XCTAssertEqual(allowEnvelope["request_id"] as? String, "tool-manual")
+        XCTAssertEqual((allowEnvelope["response"] as? [String: Any])?["behavior"] as? String, "allow")
+
+        var expectedCancellations = [manualDenied.requestID.displayValue]
+        for (id, tool) in [
+            ("ask-native", "AskUserQuestion"),
+            ("ask-bare", "ask_user"),
+            ("ask-legacy", "ask_user_question"),
+            ("plan-exit", "ExitPlanMode")
+        ] {
+            try await feed(permissionFrame(id: id, tool: tool), to: controller)
+            let interactive = try await nextApproval(controller, expectedCancellations: expectedCancellations)
+            expectedCancellations = []
+            XCTAssertEqual(interactive.sessionApprovalScope, .oneTime, tool)
+            let autoApproved = await controller.autoApproveAdmittedPermissionRequest(
+                id: interactive.requestID.displayValue, admission: { _ in .automatic }
+            )
+            XCTAssertFalse(autoApproved, "\(tool) must stay interactive under mid-turn Full Access")
+        }
+        XCTAssertEqual(writes.count, 3)
+
+        let safe = try XCTUnwrap(controller.stagePermissionPolicy(.init(mode: "bypassPermissions", allowsSessionToolGrants: false)))
+        let safeApplied = await controller.applyStagedPermissionPolicy(revision: safe)
+        XCTAssertFalse(safeApplied)
+        try await feed(permissionFrame(id: "safe-tool", tool: "Bash"), to: controller)
+        let safeRequest = try await nextApproval(controller)
+        let safeApproved = await controller.autoApproveAdmittedPermissionRequest(
+            id: safeRequest.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(safeApproved, "Safe defaults must never auto-approve")
+        XCTAssertEqual(writes.count, 3)
     }
 
     func testRefusedSwitchToFullAccessKeepsToolsAllowedForTheSession() async throws {

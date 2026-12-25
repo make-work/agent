@@ -710,18 +710,15 @@ final class ClaudeAgentModeCoordinator {
                 }
             }
             guard let session, sessionOwnsClaudeController(controller, for: session) else { return }
-            guard applied else {
-                // Without a running turn, the next message relaunches the process at the new level.
-                guard !policy.requiresRestart, choosesFullAccess(runtime, for: session), await controller.hasTurnInFlight,
-                      permissionUpdatesByTabID[tabID]?.id == updateID, sessionOwnsClaudeController(controller, for: session)
-                else { return }
-                session.appendItem(.system(ClaudeCoordinatorPolicy.fullAccessWaitsMessage, sequenceIndex: session.nextSequenceIndex))
-                hostCapabilities.requestUIRefresh(session, true)
-                hostCapabilities.scheduleSave(session)
-                return
+            let deferredFullAccess = !applied
+                && !policy.requiresRestart
+                && allowPrivilegeIncrease
+                && choosesFullAccess(runtime, for: session)
+            guard applied || deferredFullAccess else { return }
+            if applied {
+                lifecycleState.controllerLaunchSettingsByTabID[tabID]?.permissionMode = mode
+                lifecycleState.controllerLaunchSettingsByTabID[tabID]?.allowsSessionToolGrants = policy.allowsSessionToolGrants
             }
-            lifecycleState.controllerLaunchSettingsByTabID[tabID]?.permissionMode = mode
-            lifecycleState.controllerLaunchSettingsByTabID[tabID]?.allowsSessionToolGrants = policy.allowsSessionToolGrants
 
             let approvalReceipts = session.pendingApprovals.compactMap { approval -> String? in
                 guard case let .claudeControl(receipt) = approval.requestID else { return nil }
@@ -732,6 +729,7 @@ final class ClaudeAgentModeCoordinator {
                   let runID = session.runID, let owner = session.activeRunOwnership
             else { return }
             for receipt in approvalReceipts {
+                guard permissionUpdatesByTabID[tabID]?.id == updateID else { return }
                 _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { appliedMode in
                     guard self.sessionOwnsClaudeController(controller, for: session),
                           session.pendingApproval(matching: .claudeControl(receipt)) != nil,
@@ -747,8 +745,8 @@ final class ClaudeAgentModeCoordinator {
     func claudeToolPermissionAdmission(
         for session: AgentTabSession, appliedMode: String
     ) -> NativeAgentRuntimePermissionAdmission {
-        // A process launched at a lower level cannot enter Full Access. The controller still limits
-        // it to tools the user allowed for the session.
+        // A process launched at a lower level cannot enter bypass mode live, so host admission
+        // approves remaining auto-approvable tool prompts when the user chose Full Access.
         guard session.permissionProfile != .mcpSafeDefaults,
               choosesFullAccess(effectiveClaudeRuntimePermission(for: session), for: session)
               || effectiveClaudePermissionResolution(for: session, selectedModelRaw: session.selectedModelRaw).effectiveMode == appliedMode
