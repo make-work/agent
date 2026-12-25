@@ -270,6 +270,47 @@ final class AgentComposerQueueTests: XCTestCase {
         }
     }
 
+    /// The chat's own file has the returned message only after its next save.
+    func testAMessageReturnedByHandSurvivesAForceQuitUntilTheUserClearsIt() async throws {
+        for (tags, typed) in [([], ""), ([unreadableTag], ""), ([unreadableTag], "beside")] {
+            let fixture = try makeBusyFixture()
+            defer { fixture.cleanUp() }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("HandReturned-\(UUID())")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let session = fixture.session, vm = fixture.viewModel, tabID = session.tabID
+            let workspaceID = UUID()
+            let locate: AgentUnsentTextStore.Locate = {
+                WorkspaceSessionLocation(
+                    AgentSessionWorkspaceDescriptor(id: workspaceID, name: "Returned", customStoragePath: folder), root: folder
+                )
+            }
+            vm.persistenceRuntime.saver = { _, _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+            vm.draftRuntime.unsentTextStore = AgentUnsentTextStore()
+            await vm.draftRuntime.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: locate)?.value
+            func afterRestart() async -> [AgentQueuedDraft] {
+                await vm.draftRuntime.unsentTextStore.flushAll()
+                let store = AgentUnsentTextStore()
+                store.open(workspaceID, locate: locate)
+                await store.synchronize(workspaceID)
+                return store.claim(tabID, in: workspaceID, for: nil) { _ in true }.map(\.draft)
+            }
+
+            XCTAssertEqual(enqueue("waiting", .afterTurn, tags: tags, in: fixture), .queued)
+            vm.storeDraftText(for: tabID, typed)
+            let id = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn?.id)
+            XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tabID, id: id))
+            var saved = await afterRestart()
+            XCTAssertEqual(saved.filter { $0.text == "waiting" }.map(\.tags), [tags])
+
+            let shown = vm.draftRuntime.loadSnapshot(tabID: tabID)
+            vm.storeDraftText(for: tabID, "", acknowledgingThrough: shown.restorationSequence)
+            session.pendingTaggedFileAttachments = []
+            saved = await afterRestart()
+            XCTAssertEqual(saved, [], "Cleared text must not come back")
+        }
+    }
+
     func testAcceptedClaudeTaskRestoresUnwrittenQueuedTagsOnlyOnce() async throws {
         let fixture = try AgentComposerTestFixture()
         defer { fixture.cleanUp() }

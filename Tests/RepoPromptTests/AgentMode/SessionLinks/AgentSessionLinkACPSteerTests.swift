@@ -3849,6 +3849,38 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             XCTAssertNil(session.scheduledACPFollowUp)
         }
 
+        func testAQueuedMessageStaysSavedWhenItStartsAfterARevokedFollowUp() async throws {
+            let fixture = try await makeFixture()
+            let session = fixture.session
+            let continuation = fixture.viewModel.runtimeSessionStore.continuation
+            await fixture.viewModel.runService.test_publishNaturalCompletion(session)
+            let fence = AgentRunStartStopFence(session: session)
+            var expired = localSteeringInstruction(fixture, draft: "expired")
+            expired.runtimeInputAdmission = .init(isCurrent: { false }, ownsCleanup: { true })
+            let file = AgentFileAttachment(source: .url("https://example.invalid/next.png"))
+            session.pendingInstructions = [.init(
+                providerText: "next", localDraftText: "next", stopFence: fence,
+                queuedTurn: .init(displayText: "next", attachments: [file], tags: [], workflow: nil, workflowGeneration: 0)
+            )]
+            var saved: [String]?
+            continuation.scheduleTypedACPFollowUp(
+                session: session,
+                instruction: .init(
+                    providerText: "expired", localDraftText: "expired", stopFence: fence, acpManagedContext: .init(segments: [expired])
+                ),
+                launch: .init { target, _, outcome in
+                    // A chat file whose transcript does not have the message's row yet.
+                    var chat = AgentSession(name: "Chat")
+                    AgentSessionPayloadBuilder.refreshCreationConfiguration(from: target, name: chat.name, payload: &chat)
+                    saved = chat.pendingComposerQueueRecovery?.filter { $0.attachments == [file] }.map(\.text)
+                    outcome.recordAccepted()
+                }
+            )
+            await continuation.drainPendingStarts(for: session)
+            XCTAssertEqual(saved, ["next"])
+            XCTAssertTrue(session.composerState.dispatching.isEmpty)
+        }
+
         func testLocalSteersRevokedTogetherRestoreDraftsAndTagsInOrder() async throws {
             for viaCallback in [true, false] {
                 let fixture = try await makeFixture()
