@@ -20,11 +20,22 @@ package extension AgentSessionRuntimeStore {
     internal struct WriterChanges {
         fileprivate let subject = PassthroughSubject<Set<UUID>, Never>()
         fileprivate let immediate = PassthroughSubject<UUID, Never>()
+        fileprivate let liveState = PassthroughSubject<Void, Never>()
         fileprivate var pending: Set<UUID> = []
     }
 
     var writerRunStateChanges: AnyPublisher<Set<UUID>, Never> {
         writerChanges.subject.eraseToAnyPublisher()
+    }
+
+    /// Lightweight signal for live-state metadata changes that do not alter `runState`
+    /// (e.g. back-to-back pending interactions or a new turn while already active).
+    var writerLiveStateChanges: AnyPublisher<Void, Never> {
+        writerChanges.liveState.eraseToAnyPublisher()
+    }
+
+    func notifyWriterLiveStateChanged() {
+        writerChanges.liveState.send(())
     }
 
     /// Sent during the change itself, so a reader may only withdraw what it cached about the writer.

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -166,6 +167,8 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
             runState: AgentSessionRunState.idle.rawValue,
             hasPendingInteraction: false,
             pendingKind: nil,
+            pendingInteractionID: nil,
+            activeTurnID: nil,
             currentStep: nil,
             contextUsed: 12000,
             contextLimit: 200_000,
@@ -216,6 +219,8 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         XCTAssertEqual(session["run_state"] as? String, "idle")
         XCTAssertEqual(session["has_pending_interaction"] as? Bool, false)
         XCTAssertTrue(session["pending_kind"] is NSNull)
+        XCTAssertTrue(session["pending_interaction_id"] is NSNull)
+        XCTAssertTrue(session["active_turn_id"] is NSNull)
         XCTAssertTrue(session["current_step"] is NSNull)
         XCTAssertEqual(session["context_used"] as? Int, 12000)
         XCTAssertEqual(session["context_limit"] as? Int, 200_000)
@@ -232,6 +237,7 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         let workspaceID = UUID()
         let tabID = UUID()
         let turnID = UUID()
+        let userRequestID = UUID()
         let replyDate = Date(timeIntervalSince1970: 1_766_650_100)
         let secretUserText = "TOP_SECRET_USER_PROMPT_BODY_9911"
         let secretAssistantText = "TOP_SECRET_ASSISTANT_REPLY_BODY_8822"
@@ -243,7 +249,7 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         session.selectedReasoningEffortRaw = "high"
         session.draftText = secretDraftText
         session.items = [
-            .user(secretUserText, sequenceIndex: 0),
+            .user(secretUserText, id: userRequestID, sequenceIndex: 0),
             AgentChatItem(timestamp: replyDate, kind: .assistant, text: secretAssistantText, sequenceIndex: 1)
         ]
         session.transcript = AgentTranscript(turns: [
@@ -264,6 +270,9 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
             name: "Alpha"
         )
         XCTAssertEqual(runningEntry.runState, "running")
+        XCTAssertNil(runningEntry.pendingInteractionID)
+        XCTAssertEqual(runningEntry.activeTurnID, userRequestID.uuidString)
+        XCTAssertEqual(runningEntry.activeTurnID, AgentsMapDirectSendRouting.currentTurnRequestID(for: session)?.uuidString)
         XCTAssertEqual(runningEntry.currentStep, "Running tool read_file foo.swift")
         XCTAssertEqual(runningEntry.contextUsed, 4096)
         XCTAssertEqual(runningEntry.contextLimit, 128_000)
@@ -283,7 +292,7 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         XCTAssertFalse(jsonText.contains(secretAssistantText))
         XCTAssertFalse(jsonText.contains(secretDraftText))
 
-        // Once idle, current_step must become nil even if stale runningStatusText remained set.
+        // Once idle, current_step and active_turn_id must become nil even if stale runningStatusText remained set.
         session.runState = .idle
         let idleEntry = WindowStatesManager.makeAgentsMapLiveStateSessionEntry(
             session: session,
@@ -291,6 +300,157 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
             name: "Alpha"
         )
         XCTAssertNil(idleEntry.currentStep)
+        XCTAssertNil(idleEntry.activeTurnID)
+        XCTAssertNil(idleEntry.pendingInteractionID)
+    }
+
+    func testPendingInteractionIDActiveTurnIDAndBackToBackNotifications() async throws {
+        let dir = try makeTempDirectory()
+        let sessionURL = dir.appendingPathComponent("windowSessions.json")
+        let liveStateURL = dir.appendingPathComponent("AgentsMap/live-state.json")
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: sessionURL)
+        let window = WindowState(windowStatesManager: manager)
+        manager.registerWindowState(window)
+        let scope = window.agentModeViewModel.runtimeHost.scope
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let session = scope.makeSession(tabID: tabID)
+        scope.replaceSessions([tabID: session])
+
+        let notifications = OSAllocatedUnfairLock(initialState: 0)
+        let observations = manager.observeAgentsMapLiveStateChanges {
+            notifications.withLock { $0 += 1 }
+        }
+
+        let writer = AgentsMapLiveStateProjection(
+            fileURL: liveStateURL,
+            appEpoch: UUID(),
+            pid: 5150,
+            registerAsActive: false,
+            captureSnapshot: { nil }
+        )
+
+        // Waiting instruction alone does not produce a Direct-Send pending_interaction_id.
+        session.runState = .waitingForUser
+        session.waitingPrompt = "SECRET_WAITING_PROMPT"
+        let waitingEntry = WindowStatesManager.makeAgentsMapLiveStateSessionEntry(
+            session: session,
+            workspaceID: workspaceID,
+            name: "Atlas"
+        )
+        XCTAssertTrue(waitingEntry.hasPendingInteraction)
+        XCTAssertNil(waitingEntry.pendingInteractionID)
+        session.waitingPrompt = nil
+
+        // Back-to-back same-kind questions without leaving .waitingForQuestion must change
+        // pending_interaction_id, trigger live-state notification, and force a fresh write.
+        let turn1ID = UUID()
+        session.appendItem(.user("SECRET_TURN_1", id: turn1ID))
+        session.runState = .waitingForQuestion
+        let q1ID = UUID()
+        let q2ID = UUID()
+        session.pendingAskUser = AgentAskUserPendingState(
+            interaction: AgentAskUserInteraction(
+                id: q1ID,
+                questions: [AgentAskUserQuestion(id: "q1", question: "SECRET_QUESTION_1")]
+            )
+        )
+        let entry1 = WindowStatesManager.makeAgentsMapLiveStateSessionEntry(
+            session: session,
+            workspaceID: workspaceID,
+            name: "Atlas"
+        )
+        XCTAssertEqual(entry1.pendingInteractionID, q1ID.uuidString)
+        XCTAssertEqual(entry1.activeTurnID, turn1ID.uuidString)
+        XCTAssertTrue(await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: entry1])))
+        let countAfterQ1 = await writer.recordedWriteCount()
+        XCTAssertEqual(countAfterQ1, 1)
+
+        let notifyBeforeQ2 = notifications.withLock { $0 }
+        session.pendingAskUser = AgentAskUserPendingState(
+            interaction: AgentAskUserInteraction(
+                id: q2ID,
+                questions: [AgentAskUserQuestion(id: "q2", question: "SECRET_QUESTION_2")]
+            )
+        )
+        XCTAssertGreaterThan(notifications.withLock { $0 }, notifyBeforeQ2)
+        let entry2 = WindowStatesManager.makeAgentsMapLiveStateSessionEntry(
+            session: session,
+            workspaceID: workspaceID,
+            name: "Atlas"
+        )
+        XCTAssertEqual(entry2.pendingInteractionID, q2ID.uuidString)
+        XCTAssertTrue(await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: entry2])))
+        let countAfterQ2 = await writer.recordedWriteCount()
+        XCTAssertEqual(countAfterQ2, 2)
+
+        // pendingApplyEditsReview takes priority over pendingAskUser (matching Direct-Send v1.1).
+        let reviewID = UUID()
+        session.pendingApplyEditsReview = PendingApplyEditsReview(
+            id: reviewID,
+            scope: ApplyEditsApprovalScope(windowID: 1, tabID: tabID),
+            path: "Foo.swift",
+            unifiedDiff: "@@ -1 +1 @@"
+        )
+        let reviewEntry = WindowStatesManager.makeAgentsMapLiveStateSessionEntry(
+            session: session,
+            workspaceID: workspaceID,
+            name: "Atlas"
+        )
+        XCTAssertEqual(reviewEntry.pendingInteractionID, reviewID.uuidString)
+        session.pendingApplyEditsReview = nil
+        session.pendingAskUser = nil
+
+        // Appending a new turn while already .running notifies live-state observers and updates active_turn_id.
+        session.runState = .running
+        let notifyBeforeTurn2 = notifications.withLock { $0 }
+        let turn2ID = UUID()
+        session.appendItem(.user("SECRET_TURN_2", id: turn2ID))
+        XCTAssertGreaterThan(notifications.withLock { $0 }, notifyBeforeTurn2)
+        let turn2Entry = WindowStatesManager.makeAgentsMapLiveStateSessionEntry(
+            session: session,
+            workspaceID: workspaceID,
+            name: "Atlas"
+        )
+        XCTAssertEqual(turn2Entry.activeTurnID, turn2ID.uuidString)
+        XCTAssertEqual(turn2Entry.activeTurnID, AgentsMapDirectSendRouting.currentTurnRequestID(for: session)?.uuidString)
+        XCTAssertNil(turn2Entry.pendingInteractionID)
+        XCTAssertTrue(await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: turn2Entry])))
+
+        let data = try Data(contentsOf: liveStateURL)
+        let text = try String(contentsOf: liveStateURL, encoding: .utf8)
+        XCTAssertFalse(text.contains("SECRET_QUESTION_1"))
+        XCTAssertFalse(text.contains("SECRET_QUESTION_2"))
+        XCTAssertFalse(text.contains("SECRET_TURN_1"))
+        XCTAssertFalse(text.contains("SECRET_TURN_2"))
+        let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(raw["version"] as? Int, 1)
+        let sessions = try XCTUnwrap(raw["sessions"] as? [String: [String: Any]])
+        let encoded = try XCTUnwrap(sessions[sessionID.uuidString])
+        XCTAssertTrue(encoded["pending_interaction_id"] is NSNull)
+        XCTAssertEqual(encoded["active_turn_id"] as? String, turn2ID.uuidString)
+
+        session.runState = .idle
+        let idleEntry = WindowStatesManager.makeAgentsMapLiveStateSessionEntry(
+            session: session,
+            workspaceID: workspaceID,
+            name: "Atlas"
+        )
+        XCTAssertNil(idleEntry.activeTurnID)
+        XCTAssertNil(idleEntry.pendingInteractionID)
+        XCTAssertTrue(await writer.writeIfChanged(.init(windows: [], sessions: [sessionID.uuidString: idleEntry])))
+        let idleRaw = try XCTUnwrap(JSONSerialization.jsonObject(with: try Data(contentsOf: liveStateURL)) as? [String: Any])
+        let idleSessions = try XCTUnwrap(idleRaw["sessions"] as? [String: [String: Any]])
+        let idleEncoded = try XCTUnwrap(idleSessions[sessionID.uuidString])
+        XCTAssertTrue(idleEncoded["active_turn_id"] is NSNull)
+        XCTAssertTrue(idleEncoded["pending_interaction_id"] is NSNull)
+
+        withExtendedLifetime(observations) {}
+        manager.setTerminatingForTesting(true)
+        window.beginClose()
+        manager.unregisterWindowState(window)
+        await window.tearDown()
     }
 
     func testProjectionLifecycleDebouncesDeduplicatesAndStopsCleanly() async throws {

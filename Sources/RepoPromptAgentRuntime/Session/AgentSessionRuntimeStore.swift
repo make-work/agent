@@ -898,6 +898,7 @@ package final class AgentSessionRuntimeStore {
             session.withdrawStartupCatalog?()
             session.withdrawStartupCatalog = nil
             session.writerRunStateDidChange = nil
+            session.writerLiveStateDidChange = nil
             session.checkoutDidChange = nil
             session.persistentSessionBindingDidChange = nil
             session.permissionProfileDidChange = nil
@@ -931,6 +932,9 @@ package final class AgentSessionRuntimeStore {
             }
             refreshUnsettledExecutionSnapshot()
             enqueueDirectoryUpdate(for: session)
+        }
+        session.writerLiveStateDidChange = { [weak self] in
+            self?.notifyWriterLiveStateChanged()
         }
         session.checkoutDidChange = { [weak self, weak session] in
             guard let id = session?.activeAgentSessionID else { return }
