@@ -299,6 +299,62 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertTrue(send.controller.submittedTurns.isEmpty)
     }
 
+    /// From the moment the composer empties until the new chat is saved, only the unsent-text file has the message.
+    func testAForceQuitDuringAFirstSendKeepsItOnce() async throws {
+        enum Ending { case sent, noChat, noWorktree }
+        for ending in [Ending.sent, .noChat, .noWorktree] {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("FirstSend-\(UUID())")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let unsentID = UUID()
+            let locate: AgentUnsentTextStore.Locate = {
+                WorkspaceSessionLocation(
+                    AgentSessionWorkspaceDescriptor(id: unsentID, name: "First send", customStoragePath: folder), root: folder
+                )
+            }
+            let send = try makeFirstSend(presented: true) { viewModel, source in
+                viewModel.draftRuntime.unsentTextStore = AgentUnsentTextStore()
+                viewModel.draftRuntime.openUnsentText(in: unsentID, workflow: { _ in nil }, locate: locate)
+                if ending == .noWorktree { source.pendingInitialStartLocation = .newWorktree }
+            }
+            let drafts = send.viewModel.draftRuntime
+
+            /// Reads the file as a restarted app would.
+            func restart() async -> [[String]] {
+                await drafts.unsentTextStore.flushAll()
+                let store = AgentUnsentTextStore()
+                store.open(unsentID, locate: locate)
+                await store.synchronize(unsentID)
+                return [send.source, send.destination].map { session in
+                    store.claim(session.tabID, in: unsentID, for: nil) { _ in true }.map(\.draft.text)
+                }
+            }
+
+            var whilePreparing: [[String]] = []
+            let result = await send.viewModel.executePresentedComposerSubmitAttempt(text: send.text, claim: send.claim) {
+                whilePreparing = await restart()
+                return ending == .noChat ? nil : send.destination.tabID
+            }
+            XCTAssertEqual(whilePreparing, [[send.text], []], "\(ending)")
+            let settled = await restart()
+            guard ending == .sent else {
+                XCTAssertNotEqual(result, .submitted, "\(ending)")
+                XCTAssertEqual(settled, [[send.text], []], "\(ending)")
+                XCTAssertEqual(drafts.text(for: send.source.tabID), send.text)
+                continue
+            }
+            XCTAssertEqual(result, .submitted)
+            XCTAssertEqual(settled, [[], [send.text]], "The new chat is not saved yet")
+            let row = try XCTUnwrap(send.destination.items.first { $0.kind == .user })
+            XCTAssertEqual(row.id, send.claim.attempt.id)
+            var chat = AgentSession(name: "New chat")
+            chat.transcript = .init(turns: [.init(request: .init(from: row), startedAt: row.timestamp)])
+            drafts.chatSaved(chat, for: send.destination)
+            let saved = await restart()
+            XCTAssertEqual(saved, [[], []], "It would return after it was sent")
+        }
+    }
+
     func testLateExecutorOfACancelledSendKeepsTheRetrysClaim() async throws {
         let send = try makeFirstSend(presented: true)
         let viewModel = send.viewModel, tabID = send.source.tabID
@@ -351,7 +407,13 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertTrue(composer.pendingSubmissions.isEmpty)
         XCTAssertEqual(send.destination.items.filter { $0.kind == .user }.map(\.text), [send.text])
         XCTAssertEqual(viewModel.draftRuntime.text(for: send.source.tabID), "Next message")
+
+        // The run starts in the background and holds the claim until it has begun.
+        let claimEnded = await send.claim.cancellation.awaitFinalization(timeout: 5)
+        XCTAssertTrue(claimEnded)
         XCTAssertNil(send.source.activeComposerSubmitAttempt)
+        XCTAssertEqual(send.destination.items.filter { $0.kind == .user }.map(\.text), [send.text])
+        XCTAssertEqual(viewModel.draftRuntime.text(for: send.source.tabID), "Next message")
     }
 
     func testLocalInputOnlyComposerClaimGivesRetainedQueuedRowPositiveOrigin() async throws {
@@ -436,7 +498,9 @@ extension AgentComposerSubmissionAttemptTests {
     }
 
     /// A draft in an unbound tab, and the already bound chat that its first send will open.
-    private func makeFirstSend(presented: Bool = false) throws -> FirstSend {
+    private func makeFirstSend(
+        presented: Bool = false, prepare: @MainActor (AgentModeViewModel, AgentTabSession) -> Void = { _, _ in }
+    ) throws -> FirstSend {
         let controller = RecordingComposerCodexController()
         let viewModel = try makeSendingViewModel(codexController: controller)
         let source = viewModel.session(for: UUID())
@@ -445,6 +509,7 @@ extension AgentComposerSubmissionAttemptTests {
         source.selectedModelRaw = "gpt-6.1-sol-high"
         let destination = viewModel.session(for: UUID())
         try installRestoredWriter(viewModel: viewModel, session: destination)
+        prepare(viewModel, source)
         let text = "Open a new chat for this"
         viewModel.storeDraftText(for: source.tabID, text)
         return try .init(
@@ -2141,6 +2206,16 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let predecessorTicket = serialGate.issueTicket()
         defer { serialGate.finish(predecessorTicket) }
         let secondPrompt = "Second mid-turn input"
+        var sentID: UUID?
+        let workspaceID = try XCTUnwrap(agent.workspaceManager?.activeWorkspace?.id)
+        func unsentCopies() -> [AgentQueuedDraft] {
+            var copies: [AgentQueuedDraft] = []
+            _ = agent.draftRuntime.unsentTextStore.claim(session.tabID, in: workspaceID, for: nil) { entry in
+                if entry.draft.queuedID == sentID { copies.append(entry.draft) }
+                return false
+            }
+            return copies
+        }
         var presentedTarget: AgentComposerSubmitTarget?
         try await AsyncTestWait.waitUntil("canonical Codex Row 1 publishes submit target") {
             presentedTarget = agent.makeComposerSubmitTarget(tabID: session.tabID, session: session)
@@ -2151,6 +2226,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             XCTAssertEqual(agent.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: secondPrompt), .queued)
             XCTAssertTrue(session.pendingFileAttachments.isEmpty)
             let turn = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn)
+            sentID = turn.id
             XCTAssertEqual(turn.attachments, files)
             XCTAssertEqual(agent.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: turn.id), .submitted)
             XCTAssertTrue(session.pendingInstructions.isEmpty)
@@ -2163,6 +2239,8 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
                 return XCTFail("Canonical Codex composer failed to claim Row 1 second input")
             }
+            sentID = attempt.id
+            XCTAssertEqual(unsentCopies(), [.init(text: secondPrompt, attachments: files, tags: [], workflow: nil)])
             let submission = await agent.executePresentedComposerSubmitAttempt(text: secondPrompt, claim: claim)
             XCTAssertEqual(submission, .submitted)
             XCTAssertFalse(
@@ -2216,6 +2294,11 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" },
             "Valid mid-turn queued input must not suffer a fictitious owner-change refusal"
         )
+        session.isDirty = true
+        XCTAssertEqual(session.items.filter { $0.id == sentID }.map(\.text), [secondPrompt])
+        await agent.persistenceRuntime.flushSave(for: session.tabID)
+        // Otherwise it would return after a normal quit.
+        try await AsyncTestWait.waitUntil("a finished save has replaced the copy") { unsentCopies().isEmpty }
     }
 
     /// Defect #2 (#1877): A waiting-instruction reply queued on canonical Host A must complete on

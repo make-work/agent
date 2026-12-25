@@ -66,7 +66,6 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         var previousTranscript = AgentTranscriptIO.importLegacyItems(items, terminalState: .running)
         let initialBuild = AgentTranscriptProjectionBuilder.buildWithCaches(
             from: previousTranscript,
-            protection: .none,
             turnCaches: [:],
             excludingQuiet: true,
             replyPresentation: true
@@ -89,8 +88,6 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
                     previousTranscript: previousTranscript,
                     previousBaseProjection: previousBase,
                     previousWorkingProjection: previousWorking,
-                    previousProtection: .none,
-                    protection: .none,
                     turnCaches: previousCaches,
                     excludingQuiet: true,
                     replyPresentation: true
@@ -99,7 +96,6 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             )
             let full = AgentTranscriptProjectionBuilder.buildWithCaches(
                 from: updatedTranscript,
-                protection: .none,
                 turnCaches: previousCaches,
                 excludingQuiet: true,
                 replyPresentation: true
@@ -155,7 +151,7 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             AgentTranscriptProviderResponseSpan(startedAt: otherStart, activities: otherActivities)
         ]
         let previousBase = AgentTranscriptProjectionBuilder.buildWithCaches(
-            from: previousTranscript, protection: .none, turnCaches: [:], excludingQuiet: true, replyPresentation: true
+            from: previousTranscript, turnCaches: [:], excludingQuiet: true, replyPresentation: true
         ).projection
         let oldToolBlock = try XCTUnwrap(previousBase.workingBlocks.first(where: { $0.kind == .standaloneTool }))
         XCTAssertEqual(oldToolBlock.rows.map(\.sequenceIndex), [3, 5], "The tool block spans the cross-span row at sequence 4")
@@ -167,12 +163,10 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             previousTranscript: previousTranscript,
             previousBaseProjection: previousBase,
             previousWorkingProjection: AgentTranscriptProjectionBuilder.workingProjection(from: previousBase),
-            previousProtection: .none,
-            protection: .none,
             turnCaches: [:]
         ))
         let full = AgentTranscriptProjectionBuilder.buildWithCaches(
-            from: updatedTranscript, protection: .none, turnCaches: [:], excludingQuiet: true, replyPresentation: true
+            from: updatedTranscript, turnCaches: [:], excludingQuiet: true, replyPresentation: true
         ).projection
         XCTAssertEqual(full.workingRows.map(\.sequenceIndex), Array(0 ... 6))
         XCTAssertEqual(fast.baseProjection, full)
@@ -206,8 +200,6 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             previousTranscript: previous,
             previousBaseProjection: previousBase,
             previousWorkingProjection: AgentTranscriptProjectionBuilder.workingProjection(from: previousBase),
-            previousProtection: .none,
-            protection: .none,
             turnCaches: [:]
         ))
         let full = AgentTranscriptProjectionBuilder.buildWithCaches(

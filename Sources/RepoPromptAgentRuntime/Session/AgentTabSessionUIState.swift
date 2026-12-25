@@ -9,7 +9,6 @@ import RepoPromptDomainRuntime
 package struct AgentTabSessionUIState {
     // MARK: - Viewport & Expansion
 
-    package var transcriptViewportState: AgentTranscriptViewportState = .liveBottom
     package var transcriptAutoFollowArmingState: AgentTranscriptAutoFollowArmingState = .armed
     package var isCompressedHistoryRevealed: Bool = false
     package var isTranscriptWindowExpanded: Bool = false
@@ -30,7 +29,6 @@ package struct AgentTabSessionUIState {
 
     package var quietTranscriptDisplayCacheStorage: Any?
     package var quietTranscriptArchiveDisplayCacheStorage: Any?
-    package var transcriptProjectionProtection: AgentTranscriptProjectionProtection = .none
     package var transcriptCanonicalVisibleRowCount: Int = 0
     package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero
     package var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot = .init()
@@ -96,11 +94,6 @@ package struct AgentTabSessionUIState {
 
 @MainActor
 package extension AgentTabSession {
-    var transcriptViewportState: AgentTranscriptViewportState {
-        get { uiState.transcriptViewportState }
-        set { uiState.transcriptViewportState = newValue }
-    }
-
     var transcriptAutoFollowArmingState: AgentTranscriptAutoFollowArmingState {
         get { uiState.transcriptAutoFollowArmingState }
         set { uiState.transcriptAutoFollowArmingState = newValue }
@@ -145,11 +138,6 @@ package extension AgentTabSession {
     var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot {
         get { uiState.archivedTranscriptSnapshot }
         set { uiState.archivedTranscriptSnapshot = newValue }
-    }
-
-    var transcriptProjectionProtection: AgentTranscriptProjectionProtection {
-        get { uiState.transcriptProjectionProtection }
-        set { uiState.transcriptProjectionProtection = newValue }
     }
 
     var transcriptCanonicalVisibleRowCount: Int {

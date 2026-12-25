@@ -212,6 +212,7 @@ final class AgentSessionLinkRunnerHarness {
     /// Explicit opt-in for harness-backed overseer message proof and release (fail-closed by default).
     var allowsOverseerMessages = false
     private(set) var restoredDraftTexts: [String] = []
+    private(set) var returnedRowIDs: [UUID] = []
     private(set) var physicalNotAttemptedCount = 0
     private(set) var recoverUnwrittenProviderSwitchCount = 0
     var beforeProviderInputProof: (() async -> Void)?
@@ -329,7 +330,8 @@ final class AgentSessionLinkRunnerHarness {
             queuedWorkRecovery: .init(
                 restoreDraftText: { _, text, _, _ in
                     MainActor.assumeIsolated { harnessBox?.restoredDraftTexts.append(text) }
-                }
+                },
+                restoreRouteRefusedUnsentTurn: { _, rowID, _, _ in harnessBox?.returnedRowIDs.append(rowID) }
             ),
             persistence: .init(
                 scheduleSave: { _ in }
@@ -628,7 +630,18 @@ actor AgentSessionLinkCapturingHeadlessProvider: HeadlessAgentProvider {
 /// Records the `AgentMessage` the real `ACPAgentSessionController` passes to `buildPromptBlocks`,
 /// which is exactly the message that reached `controller.prompt`.
 final class AgentSessionLinkCapturingACPProvider: ACPAgentProvider, @unchecked Sendable {
-    let providerID: ACPProviderID
+    private let scriptedProviderID: ACPProviderID
+    private var providerIDHold: (@Sendable () -> Void)?
+    var providerID: ACPProviderID {
+        guard !Thread.isMainThread else { return scriptedProviderID }
+        let hold = lock.withLock {
+            defer { providerIDHold = nil }
+            return providerIDHold
+        }
+        hold?()
+        return scriptedProviderID
+    }
+
     let commandPath: String
     var environment: [String: String] = [:]
     /// Normalizes session updates with the shipped default normalizer instead of dropping them, so
@@ -636,6 +649,7 @@ final class AgentSessionLinkCapturingACPProvider: ACPAgentProvider, @unchecked S
     var usesDefaultNormalizer = false
     /// Classifies `session/prompt` errors with this provider's shipped rules (for example Devin's).
     var promptErrorClassifier: (any ACPAgentProvider)?
+    var launchKeyIsCurrent = true
 
     private let lock = NSLock()
     private var captured: [AgentMessage] = []
@@ -648,9 +662,14 @@ final class AgentSessionLinkCapturingACPProvider: ACPAgentProvider, @unchecked S
 
     init(providerID: ACPProviderID, commandPath: String, environment: [String: String] = [:], supportOperation: (@Sendable () async throws -> ACPSupportResult)? = nil) {
         self.supportOperation = supportOperation
-        self.providerID = providerID
+        scriptedProviderID = providerID
         self.commandPath = commandPath
         self.environment = environment
+    }
+
+    /// Runs `hold` when the controller next reads `providerID`, as it does to check a steer. Main thread reads never wait.
+    func holdNextProviderIDRead(_ hold: @escaping @Sendable () -> Void) {
+        lock.withLock { providerIDHold = hold }
     }
 
     var promptedMessages: [AgentMessage] {

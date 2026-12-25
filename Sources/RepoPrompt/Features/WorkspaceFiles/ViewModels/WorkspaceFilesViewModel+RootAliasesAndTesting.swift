@@ -278,7 +278,7 @@ extension WorkspaceFilesViewModel {
         let reorderedRoots = userRoots + systemRoots
         guard rootFolders.map(\.id) != reorderedRoots.map(\.id) else { return false }
         replaceRootFolders(reorderedRoots)
-        publishRootShellProjectionsChanged()
+        publishRootFoldersChanged()
         return true
     }
 

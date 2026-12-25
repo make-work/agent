@@ -22,7 +22,6 @@ included:
   - Sources/RepoPromptVCS
   - Sources/RepoPromptPersistence
   - Sources/RepoPromptSettingsCore
-  - Sources/RepoPromptProviderQuota
   - Sources/RepoPromptAIContracts
   - Sources/RepoPromptACPProviders
   - Sources/RepoPromptAgentProviderContracts
@@ -33,7 +32,6 @@ included:
   - Tests/RepoPromptVCSTests
   - Tests/RepoPromptPersistenceTests
   - Tests/RepoPromptSettingsCoreTests
-  - Tests/RepoPromptProviderQuotaTests
   - Tests/RepoPromptAIContractsTests
   - Tests/RepoPromptACPProvidersTests
   - Tests/RepoPromptAgentProviderContractsTests

@@ -42,8 +42,11 @@ struct AgentModeView: View {
         _sharedSession = ObservedObject(wrappedValue: agentModeVM.ui.sharedSession)
         _navigationController = StateObject(wrappedValue: AgentModeNavigationController())
         _rootsSidebarStore = StateObject(wrappedValue: AgentWorkspaceRootsSidebarStore(
-            rootProjections: { windowState.workspaceFilesViewModel.visibleRootShellProjections },
-            rootChanges: windowState.workspaceFilesViewModel.rootShellProjectionsChangedPublisher,
+            roots: { windowState.workspaceFileContextStore.shownRoots },
+            rootChanges: windowState.workspaceFilesViewModel.shownRootsPublisher
+                .map { _ in () }
+                .receive(on: DispatchQueue.main)
+                .eraseToAnyPublisher(),
             gitContextLookup: { promptManager.gitViewModel.gitWorktreeContext(forStandardizedRootPath: $0) },
             gitContextChanges: promptManager.gitViewModel.gitWorktreeContextChanges,
             workspaceManager: windowState.workspaceManager,

@@ -105,7 +105,7 @@ package struct ChatGlobalSettings: Codable, Equatable {
     /// Former workspace-scoped model selection. Runtime selection is global.
     package var contextBuilderAgentModelRaw: String? = nil
 
-    // MARK: - Recommendation Wizard (workspace-scoped)
+    // MARK: - Removed setup recommendations (kept so older versions still find them)
 
     /// IDs of recommendations that have been dismissed/muted in this workspace.
     package var mutedRecommendationIDs: Set<String>? = nil
@@ -193,7 +193,7 @@ package struct GlobalDefaults: Codable, Equatable {
     package var discoveryEnhancementMode: String?
     /// Former preferred context-builder agent retained for decoding compatibility.
     package var contextBuilderAgentRaw: String?
-    /// Schema version for recommendations (used to clear mutes on new best practices)
+    /// Removed setup recommendations: kept so older versions still find it.
     package var recommendationSchemaVersion: Int?
     /// Schema version for discovery token budget (used to reset to new defaults)
     package var tokenBudgetSchemaVersion: Int?
@@ -210,7 +210,7 @@ package struct GlobalDefaults: Codable, Equatable {
     package var contextBuilderModelParametersByAgent: [String: [ACPModelParameterSelection]]?
     /// One-time migration version for legacy workspace-scoped MCP role overrides.
     package var mcpAgentRoleOverridesMigrationVersion: Int?
-    /// Global provider filter used by recommendation generation. nil means all providers.
+    /// Removed setup recommendations: kept so older versions still find it. Nothing reads it.
     package var recommendationProviderFilterRaw: [String]?
     /// Cross-workspace override that disables Code Maps without mutating per-workspace modes.
     package var codeMapsGloballyDisabled: Bool?

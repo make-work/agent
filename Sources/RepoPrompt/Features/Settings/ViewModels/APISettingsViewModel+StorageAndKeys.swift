@@ -407,6 +407,11 @@ extension APISettingsViewModel {
         // A switch flipped during the load was left for now.
         isLoadingStoredKeys = false
         applyProviderSwitches()
+        let changed = accountsChangedDuringLoad
+        accountsChangedDuringLoad = []
+        for account in changed {
+            reloadStoredKey(in: account)
+        }
     }
 
     /// Methods to save custom models explicitly
@@ -862,7 +867,8 @@ extension APISettingsViewModel {
         turnOn(provider.optionalFeature, connecting: provider)
         let isValid = try await validationFunc()
         if isValid {
-            try await keyManager.saveAPIKey(trimmedKey, for: provider)
+            // `validateOpenAIKey()` has saved the key, after checking its address.
+            if provider != .openAI { try await keyManager.saveAPIKey(trimmedKey, for: provider) }
 
             switch provider {
             case .anthropic:

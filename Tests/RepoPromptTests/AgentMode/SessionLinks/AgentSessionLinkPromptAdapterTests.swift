@@ -4134,6 +4134,13 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             target.session.items.contains { $0.text == marker && $0.userInputOrigin == .localComposer }
         }
         XCTAssertEqual(codex.startedTurns.count, 1, "actual native Codex physical start")
+        // The last finished turn keeps its rows until the new turn ends.
+        codex.emit(.turnStarted(turnID: "turn-1"))
+        codex.emit(.assistantDelta("Answer to the correction"))
+        codex.emit(.turnCompleted(turnID: "turn-1", status: .completed))
+        try await AsyncTestWait.waitUntil("the old rows are trimmed", timeout: 10) {
+            !workingBefore.isSubset(of: target.session.items.map(\.id))
+        }
         let row = try XCTUnwrap(target.session.items.first { $0.text == marker })
         XCTAssertEqual(row.userInputOrigin, .localComposer)
         let after = try XCTUnwrap(target.viewModel.agentSessionLinkLocalInputSnapshot(for: targetEndpoint, includeRecords: true))
@@ -4231,7 +4238,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         session.transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
             existingTranscript: .empty, workingItems: history + session.items, terminalState: .idle,
             nextSequenceIndex: session.nextSequenceIndex,
-            policy: .liveSession(hidePendingQuestionToolCall: false), protection: .none
+            policy: .liveSession(hidePendingQuestionToolCall: false)
         )
         var seed = AgentSessionLinkRetainedLocalInputIndex.Seed(trackedIDs: [a.id])
         for request in session.transcript.turns.compactMap(\.request) {
@@ -4279,7 +4286,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             session.transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
                 existingTranscript: .empty, workingItems: session.items, terminalState: .idle,
                 nextSequenceIndex: session.nextSequenceIndex,
-                policy: .liveSession(hidePendingQuestionToolCall: false), protection: .none
+                policy: .liveSession(hidePendingQuestionToolCall: false)
             )
             session.installLocalInputSeed(.init())
             session.setItemsSilentlyForRetentionCompaction([])
@@ -4311,7 +4318,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         session.transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
             existingTranscript: .empty, workingItems: session.items, terminalState: .idle,
             nextSequenceIndex: session.nextSequenceIndex,
-            policy: .liveSession(hidePendingQuestionToolCall: false), protection: .none
+            policy: .liveSession(hidePendingQuestionToolCall: false)
         )
         func installCanonicalSeed() {
             var seed = AgentSessionLinkRetainedLocalInputIndex.Seed(trackedIDs: Set(session.localInputIndex.records.map(\.itemID)))
@@ -6346,6 +6353,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
     private(set) var permissionResponses: [(id: String, decision: AgentApprovalDecision)] = []
     private(set) var inputBoundaryCalls: [String] = []
     private var immediateReplyDuringSend = false
+    private var immediateReply = "immediate-steer-reply"
     private var rejectBeforeWrite = false
     private(set) var rejectedSendCount = 0
     private var cooperativeSteeringSupported = false
@@ -6391,8 +6399,9 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         await permissionAnswer.withLock { $0 }?() ?? false
     }
 
-    func setImmediateReplyDuringSend(_ enabled: Bool) {
+    func setImmediateReplyDuringSend(_ enabled: Bool, text: String = "immediate-steer-reply") {
         immediateReplyDuringSend = enabled
+        immediateReply = text
     }
 
     private var lastSentTurnID: UUID?
@@ -6553,7 +6562,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         if immediateReplyDuringSend {
             let id = UUID()
             lastSentTurnID = id
-            continuation?.yield(.stream(.init(type: "content", text: "immediate-steer-reply")))
+            continuation?.yield(.stream(.init(type: "content", text: immediateReply)))
             continuation?.yield(.turnsCompleted(turnIDs: [id], status: .completed))
             await sendSuspension?()
             return id

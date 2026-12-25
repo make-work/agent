@@ -81,8 +81,15 @@ extension AgentModeViewModel {
         from session: TabSession,
         revision: Int
     ) -> AgentTranscriptPresentationSnapshot {
-        let visibleProjection = session.transcriptProjection
-        let workingProjection = session.workingTranscriptProjection
+        let unbuiltTurns = AgentSessionTranscriptRuntime.unbuiltRequestTurns(for: session)
+        let visibleProjection = AgentTranscriptProjectionBuilder.appendingRequests(
+            of: unbuiltTurns, to: session.transcriptProjection
+        )
+        let workingProjection = AgentTranscriptProjectionBuilder.appendingRequests(
+            of: unbuiltTurns, to: session.workingTranscriptProjection
+        )
+        var transcript = session.transcript
+        if !unbuiltTurns.isEmpty { transcript.turns += unbuiltTurns }
         let archivedHistoryState = session.archivedTranscriptSnapshot.historyState
         let nextVisibleBlocks = visibleProjection.archivedBlocks.isEmpty
             ? visibleProjection.workingBlocks
@@ -111,7 +118,7 @@ extension AgentModeViewModel {
             metadata: Self.transcriptPresentationMetadata(
                 from: nextVisibleRows,
                 workingBlocks: workingProjection.workingBlocks,
-                transcript: session.transcript,
+                transcript: transcript,
                 runState: session.runState
             ),
             rawToolResultPayloadRenderRevisionByItemID: session.rawToolResultPayloadRenderRevisionByItemID
@@ -400,7 +407,6 @@ extension AgentModeViewModel {
     ) -> ActiveTranscriptFollowBindingState {
         ActiveTranscriptFollowBindingState(
             tabID: session.tabID,
-            viewportState: session.transcriptViewportState,
             armingState: session.transcriptAutoFollowArmingState
         )
     }
@@ -1272,11 +1278,7 @@ extension AgentModeViewModel {
             return
         }
         guard session.tabID == currentTabID || promptManager == nil else { return }
-        applyTranscriptViewportBindingState(
-            to: session,
-            viewportState: .liveBottom,
-            armingState: .armed
-        )
+        applyTranscriptAutoFollowArmingState(.armed, to: session)
         if session.tabID == currentTabID {
             syncActiveTranscriptFollowBindings(from: session)
         }
@@ -1286,37 +1288,7 @@ extension AgentModeViewModel {
         tabID: UUID,
         state: AgentTranscriptAutoFollowArmingState
     ) {
-        let session = session(for: tabID)
-        applyTranscriptViewportBindingState(
-            to: session,
-            viewportState: session.transcriptViewportState,
-            armingState: state
-        )
-    }
-
-    func setTranscriptDetachedFromLiveBottom(
-        tabID: UUID,
-        isDetached: Bool,
-        armingState: AgentTranscriptAutoFollowArmingState? = nil
-    ) {
-        let session = session(for: tabID)
-        if !isDetached {
-            applyTranscriptViewportBindingState(
-                to: session,
-                viewportState: .liveBottom,
-                armingState: .armed
-            )
-            return
-        }
-
-        applyTranscriptViewportBindingState(
-            to: session,
-            viewportState: AgentTranscriptViewportState(
-                isDetachedFromLiveBottom: true,
-                detachedAuthority: nil
-            ),
-            armingState: armingState
-        )
+        applyTranscriptAutoFollowArmingState(state, to: session(for: tabID))
     }
 
     func refreshDerivedTranscriptState(
@@ -1344,16 +1316,6 @@ extension AgentModeViewModel {
             // Retained cancelled-drift scope: publish this already-built local projection (§4.3).
             publishRetainedLocalProjection(session)
         }
-    }
-
-    private func markDerivedTranscriptSynchronized(
-        for session: TabSession,
-        projectionProtection: AgentTranscriptProjectionProtection
-    ) {
-        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(
-            for: session,
-            projectionProtection: projectionProtection
-        )
     }
 
     @discardableResult

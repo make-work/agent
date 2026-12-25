@@ -8,7 +8,7 @@ package struct AgentQueuedDraft: Codable, Equatable {
     package let tags: [AgentTaggedFileAttachment]
     package let workflowID: String?
     package let workflowName: String?
-    /// The queued turn this is a copy of. The chat's file and the unsent-text file can both hold one.
+    /// The queued or sent message this is a copy of. The chat's file and the unsent-text file can both hold one.
     /// Without it, this is what the composer itself holds.
     package var queuedID: UUID?
 
@@ -38,6 +38,10 @@ package struct AgentQueuedDraft: Codable, Equatable {
         workflowID = try values.decodeIfPresent(String.self, forKey: .workflowID)
         workflowName = try values.decodeIfPresent(String.self, forKey: .workflowName)
         queuedID = try values.decodeIfPresent(UUID.self, forKey: .queuedID)
+    }
+
+    package var isEmpty: Bool {
+        !text.contains { !$0.isWhitespace } && attachments.isEmpty && tags.isEmpty
     }
 
     /// Persisted paths cannot grant access to files outside the intake directory.
@@ -72,6 +76,31 @@ package struct AgentQueuedDraft: Codable, Equatable {
         queuedID = turn.id
     }
 }
+
+/// A message going back, and the other window that typed it, if any.
+package typealias AgentReturnedInput = (draft: AgentQueuedDraft, peer: AgentPeerInputOrigin?)
+
+/// A message sent during a run that its provider does not have yet.
+package protocol AgentSteeringInput {
+    var draftText: String { get }
+    var attachments: [AgentFileAttachment] { get }
+    var taggedFileAttachments: [AgentTaggedFileAttachment] { get }
+    var optimisticUserItemID: UUID? { get }
+    var peerOrigin: AgentPeerInputOrigin? { get }
+}
+
+package extension AgentSteeringInput {
+    var returnedInput: AgentReturnedInput {
+        let draft = AgentQueuedDraft(
+            text: draftText, attachments: attachments, tags: taggedFileAttachments, workflow: nil, queuedID: optimisticUserItemID ?? UUID()
+        )
+        return (draft: draft, peer: peerOrigin)
+    }
+}
+
+extension AgentTabSession.ACPSteeringInstruction: AgentSteeringInput {}
+extension AgentTabSession.ClaudeSteeringInstruction: AgentSteeringInput {}
+extension CodexTurnRuntimeState.FallbackQueueEntry: AgentSteeringInput {}
 
 package extension AgentChatItem {
     /// What goes back to the composer when this message was not sent. The row leaves out a skill's
@@ -214,10 +243,11 @@ package extension AgentRunPendingInstruction {
         acpManagedContext?.segments.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false } ?? []
     }
 
-    /// Unsent text, each with the other window that typed it, if any.
-    var restorableDrafts: [(draft: String, peer: AgentPeerInputOrigin?)] {
-        guard acpManagedContext != nil else { return localDraftText.map { [(draft: $0, peer: peerOrigin)] } ?? [] }
-        return localACPSegments.filter { !$0.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .map { (draft: $0.draftText, peer: $0.peerOrigin) }
+    /// The unsent messages in here.
+    var restorableDrafts: [AgentReturnedInput] {
+        guard acpManagedContext != nil else {
+            return localDraftText.map { [(draft: .init(text: $0, tags: [], workflow: nil, queuedID: rowID ?? UUID()), peer: peerOrigin)] } ?? []
+        }
+        return localACPSegments.map(\.returnedInput).filter { !$0.draft.isEmpty }
     }
 }

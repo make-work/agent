@@ -91,11 +91,6 @@ private struct OwnerHost: ClaudeNativeSessionHosting {
         false
     }
 
-    #if DEBUG
-        func debugStatusLineArguments(launchArguments _: [String], isFirstParty _: Bool, providerArguments: [String]) -> [String] {
-            providerArguments
-        }
-    #endif
     func isMCPServerRunning() async -> Bool {
         launchLease != nil
     }

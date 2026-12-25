@@ -87,7 +87,7 @@ enum AgentModelStableMenuItems {
     static func agentSubmenu(
         agentKind: AgentProviderKind,
         options: [AgentModelOption],
-        selectedAgent: AgentProviderKind,
+        selectedAgent: AgentProviderKind?,
         selectedModelRaw: String,
         includePlaceholderDefault: Bool = true,
         flattenSingleCodexGroups: Bool = false,
@@ -118,7 +118,7 @@ enum AgentModelStableMenuItems {
     static func modelItems(
         agentKind: AgentProviderKind,
         options: [AgentModelOption],
-        selectedAgent: AgentProviderKind,
+        selectedAgent: AgentProviderKind?,
         selectedModelRaw: String,
         includePlaceholderDefault: Bool = true,
         flattenSingleCodexGroups: Bool = false,
@@ -256,7 +256,7 @@ enum AgentModelStableMenuItems {
     private static func codexModelItems(
         agentKind: AgentProviderKind,
         options: [AgentModelOption],
-        selectedAgent: AgentProviderKind,
+        selectedAgent: AgentProviderKind?,
         selectedModelRaw: String,
         includePlaceholderDefault: Bool,
         flattenSingleGroups: Bool,
@@ -307,7 +307,7 @@ enum AgentModelStableMenuItems {
     private static func claudeModelItems(
         agentKind: AgentProviderKind,
         options: [AgentModelOption],
-        selectedAgent: AgentProviderKind,
+        selectedAgent: AgentProviderKind?,
         selectedModelRaw: String,
         onSelect: @escaping (AgentProviderKind, AgentModelOption) -> Void
     ) -> [StableMenuItem] {
@@ -357,7 +357,7 @@ enum AgentModelStableMenuItems {
     private static func openCodeModelItem(
         agentKind: AgentProviderKind,
         group: AgentModelCatalog.OpenCodeMenuGroup,
-        selectedAgent: AgentProviderKind,
+        selectedAgent: AgentProviderKind?,
         selectedModelRaw: String,
         onSelect: @escaping (AgentProviderKind, AgentModelOption) -> Void
     ) -> StableMenuItem {
@@ -393,7 +393,7 @@ enum AgentModelStableMenuItems {
         _ option: AgentModelOption,
         title: String? = nil,
         agentKind: AgentProviderKind,
-        selectedAgent: AgentProviderKind,
+        selectedAgent: AgentProviderKind?,
         selectedModelRaw: String,
         onSelect: @escaping (AgentProviderKind, AgentModelOption) -> Void
     ) -> StableMenuItem {

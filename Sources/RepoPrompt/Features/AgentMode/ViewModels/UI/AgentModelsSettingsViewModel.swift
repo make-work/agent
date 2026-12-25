@@ -11,12 +11,11 @@ import RepoPromptSettingsCore
 //  and MCP agent role defaults).
 //
 //  SEARCH-HELPER: Agent Models, Oracle Model, Built-in Chat Model,
-//  Context Builder Agent, Agent Role Defaults, Apply Recommended Setup,
-//  Planning Model, sync toggle, workspace overrides
+//  Context Builder Agent, Agent Role Defaults, Planning Model,
+//  sync toggle, workspace overrides
 //
 //  Related:
 //  - Page:          /RepoPrompt/Views/Settings/AgentModelsSettingsView.swift
-//  - Engine:        /RepoPrompt/Services/Recommendations/AutoRecommendationEngine.swift
 //  - Role defaults: /RepoPrompt/Services/MCP/Agent/MCPAgentRoleDefaultsService.swift
 //  - Sync key:      /RepoPrompt/Models/Settings/GlobalSettingsManager.swift
 //
@@ -34,7 +33,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     let apiSettingsVM: APISettingsViewModel
     private let settingsManager: any SettingsManaging
     private let notificationCenter: NotificationCenter
-    private let engine: AutoRecommendationEngine
 
     // MARK: - Published state
 
@@ -43,8 +41,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     @Published private(set) var inheritanceMode: AgentModelsInheritanceMode
     @Published private(set) var profileSnapshot: AgentModelsSettingsProfile
     @Published var oracleReconciliationGuidanceDraft: String
-    @Published private(set) var recommendations: RecommendationSet = .init()
-    @Published private(set) var isApplyingAll: Bool = false
     @Published var syncChatWithOracle: Bool {
         didSet {
             guard !isReloadingScopedState, oldValue != syncChatWithOracle else { return }
@@ -100,8 +96,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default
     ) {
-        let settingsStore = settingsStore ?? GlobalSettingsStore.shared
-        let settingsManager = settingsManager ?? settingsStore
+        let settingsManager: any SettingsManaging = settingsManager ?? settingsStore ?? GlobalSettingsStore.shared
         let initial = Self.liveScopedState(
             settingsManager: settingsManager,
             workspaceID: workspaceID
@@ -119,16 +114,10 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         self.settingsManager = settingsManager
         _ = defaults // Retained for initializer compatibility while storage lives in GlobalSettingsStore.
         self.notificationCenter = notificationCenter
-        engine = AutoRecommendationEngine(
-            settingsStore: settingsStore,
-            profileSettingsManager: settingsManager,
-            apiSettingsViewModel: apiSettingsVM
-        )
         syncChatWithOracle = initialProfile.syncChatModelWithOracle
         restrictMCPAgentDiscoveryToRoleLabels = initialProfile.restrictMCPAgentDiscoveryToRoleLabels
 
         observeNotifications()
-        refresh()
     }
 
     // MARK: - Public Derived Values
@@ -173,10 +162,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
     var noWorkspaceExplanation: String {
         "No workspace is active, so Agent Models edits apply to global settings. Open a workspace to create workspace-specific overrides."
-    }
-
-    var showsRecommendationActions: Bool {
-        hasWorkspace
     }
 
     var availability: AgentModelCatalog.AvailabilityContext {
@@ -229,9 +214,10 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     }
 
     var contextBuilderSavedSelectionWarning: String? {
+        guard apiSettingsVM.isContextBuilderProviderValidationComplete else { return nil }
         let agentRaw = profileSnapshot.contextBuilderAgentRaw
         let modelRaw = agentRaw.flatMap { profileSnapshot.contextBuilderModelsByAgent?[$0] }
-        guard let issue = AutoRecommendationEngine.contextBuilderSavedSelectionIssue(
+        guard let issue = ContextBuilderSelectionResolver.savedSelectionIssue(
             agentRaw: agentRaw,
             modelRaw: modelRaw,
             availability: apiSettingsVM.contextBuilderRestorationAvailabilityContext
@@ -240,54 +226,13 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         return "Saved choice: \(saved). \(issue) Context Builder can use a fallback without replacing the saved choice."
     }
 
-    var selectedContextBuilderSelection: AgentModelCatalog.NormalizedAgentSelection {
-        let selectedAgentRaw = profileSnapshot.contextBuilderAgentRaw
-        let selectedModelRaw = selectedAgentRaw.flatMap { profileSnapshot.contextBuilderModelsByAgent?[$0] }
-        return AgentModelCatalog.normalizeSelection(
-            agentRaw: selectedAgentRaw,
-            modelRaw: selectedModelRaw,
-            availability: availability,
-            surface: .contextBuilder
-        )
+    /// The agent and model a run uses, so Settings never names another provider.
+    var selectedContextBuilderSelection: AgentModelCatalog.NormalizedAgentSelection? {
+        apiSettingsVM.contextBuilderSelection(for: profileSnapshot)
     }
 
-    var selectedContextBuilderAgent: AgentProviderKind {
-        selectedContextBuilderSelection.agent
-    }
-
-    var selectedContextBuilderModelRaw: String {
-        selectedContextBuilderSelection.modelRaw
-    }
-
-    var selectedContextBuilderDisplayName: String {
-        AgentModelCatalog.displayName(
-            for: selectedContextBuilderModelRaw,
-            agentKind: selectedContextBuilderAgent,
-            availability: availability
-        )
-    }
-
-    var recommendedOracleModelName: String? {
-        guard let rec = recommendations.chatModel,
-              let option = rec.option(for: rec.defaultBackend) else { return nil }
-        let model = option.modelString ?? ""
-        if let resolved = AIModel.fromModelName(model) {
-            return resolved.displayName
-        }
-        return option.displayName
-    }
-
-    var recommendedContextBuilderDescription: String? {
-        guard let rec = recommendations.contextBuilder else { return nil }
-        return "\(rec.recommendedAgent.displayName) · \(rec.recommendedModel.displayName)"
-    }
-
-    var isOracleRecommendationSatisfied: Bool {
-        recommendations.chatModel?.alreadySatisfied ?? true
-    }
-
-    var isContextBuilderRecommendationSatisfied: Bool {
-        recommendations.contextBuilder?.alreadySatisfied ?? true
+    var selectedContextBuilderTitle: String {
+        apiSettingsVM.contextBuilderTitle(for: profileSnapshot)
     }
 
     var roleDefaultsResolutions: [MCPAgentRoleDefaultsService.RoleDefaultResolution] {
@@ -297,7 +242,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         )
         return MCPAgentRoleDefaultsService.resolutions(
             availability: availability,
-            recommendedAvailability: availability.filteredForRecommendationProviders(settingsManager.globalRecommendationProviderFilter()),
             settingsStore: profileStore
         )
     }
@@ -308,10 +252,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                 overrides: profileSnapshot.mcpAgentRoleOverrides
             )
         )
-    }
-
-    var hasUnsatisfiedRecommendations: Bool {
-        recommendations.hasUnsatisfied
     }
 
     // MARK: - Oracle reconciliation draft
@@ -338,7 +278,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// Explicitly discard the old draft and adopt the current live profile.
     func reloadOracleReconciliationGuidanceDraft() {
         reloadScopedState()
-        refresh()
         loadOracleGuidanceDraft()
     }
 
@@ -372,7 +311,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         self.workspaceID = workspaceID
         self.workspaceName = workspaceName
         reloadScopedState()
-        refresh()
     }
 
     func setInheritanceMode(_ mode: AgentModelsInheritanceMode) {
@@ -380,21 +318,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         guard inheritanceMode != mode else { return }
         settingsManager.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspaceID, mode: mode)
         reloadScopedState()
-        refresh()
-        postShouldRefresh(reason: "agent_models.inheritance_mode", scope: .workspace(workspaceID))
-    }
-
-    // MARK: - Refresh
-
-    /// Recompute the recommendation set.
-    func refresh() {
-        guard let workspaceID else {
-            recommendations = RecommendationSet()
-            return
-        }
-        let identity = AgentModelsOperationIdentity(sourceWorkspaceID: workspaceID, scope: editingScope)
-        let raw = engine.computeRecommendations(for: identity)
-        recommendations = engine.applyMutedFlags(raw, workspaceID: workspaceID)
     }
 
     // MARK: - Destinations
@@ -510,58 +433,23 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         guard let workspaceID else { return }
         settingsManager.copyAgentModelsProfile(from: .global, to: .workspace(workspaceID))
         reloadScopedState()
-        refresh()
-        postShouldRefresh(reason: "agent_models.copy_global_to_workspace", scope: .workspace(workspaceID))
     }
 
     func copyWorkspaceSettingsToGlobal() {
         guard let workspaceID else { return }
         settingsManager.copyAgentModelsProfile(from: .workspace(workspaceID), to: .global)
         reloadScopedState()
-        refresh()
-        postShouldRefresh(reason: "agent_models.copy_workspace_to_global", scope: .global)
     }
 
-    // MARK: - Row-level Apply
+    // MARK: - Role defaults
 
-    func applyOracleRecommendation() {
-        guard workspaceID != nil,
-              let rec = recommendations.chatModel,
-              let recommendedModelRaw = engine.recommendedChatModelRaw(rec, backend: rec.defaultBackend)
-        else {
-            return
-        }
-
-        let committed = updateSelectedProfile(reason: "agent_models.apply_oracle_recommendation") { profile in
-            profile.planningModelRaw = recommendedModelRaw
-            profile.preferredComposeModelRaw = recommendedModelRaw
-        }
-        guard committed else { return }
-        postRecommendationsDidApply(reason: "agent_models.apply_oracle_recommendation")
-    }
-
-    func applyContextBuilderRecommendation() {
-        guard let rec = recommendations.contextBuilder,
-              workspaceID != nil else { return }
-        let recommendedModelRaw = engine.recommendedContextBuilderModelRaw(rec)
-        let committed = updateSelectedProfile(
-            reason: "agent_models.apply_context_builder_recommendation",
-            contextBuilderWriteIntent: .userInitiated
-        ) { profile in
-            profile.contextBuilderAgentRaw = rec.recommendedAgent.rawValue
-            profile = profile.replacingContextBuilderModel(recommendedModelRaw, for: rec.recommendedAgent.rawValue)
-        }
-        guard committed else { return }
-        postRecommendationsDidApply(reason: "agent_models.apply_context_builder_recommendation")
-    }
-
-    func applyRoleDefault(_ resolution: MCPAgentRoleDefaultsService.RoleDefaultResolution) {
+    func clearRolePin(_ role: AgentModelCatalog.TaskLabelKind) {
         updateRoleDefaultOverrides { overrides in
-            overrides.removeValue(forKey: resolution.role.rawValue)
+            overrides.removeValue(forKey: role.rawValue)
         }
     }
 
-    func resetAllRoleDefaults() {
+    func clearAllRolePins() {
         updateRoleDefaultOverrides { overrides in
             overrides.removeAll()
         }
@@ -611,8 +499,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             scope: editingScope
         )
         reloadScopedState()
-        // `postAgentRoleDefaultsChanged()` already refreshes; calling it here too is dead weight.
-        postAgentRoleDefaultsChanged()
     }
 
     /// Set or clear the Context Builder agent's OpenCode effort pin, persisting the displayed
@@ -631,8 +517,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         // displayed selection come from cached state that a pending notification has not yet
         // refreshed.
         reloadScopedState()
-        let displayed = selectedContextBuilderSelection
         guard editingScope == expectedScope,
+              let displayed = selectedContextBuilderSelection,
               let providerID = displayed.agent.acpProviderID,
               providerID == expectedProviderID,
               ACPModelParameterIdentity.canonicalBaseModelRaw(
@@ -650,8 +536,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             scope: editingScope
         )
         reloadScopedState()
-        refresh()
-        postShouldRefresh(reason: "agent_models.context_builder_model_parameter", scope: expectedScope)
     }
 
     /// The saved `.thinking` pin value for the current Context Builder selection, if any.
@@ -663,7 +547,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// must agree with the model the chip is mounted for (availability fallback can make the
     /// displayed choice differ from the persisted one without writing back).
     var contextBuilderModelParameters: [ACPModelParameterSelection] {
-        let displayed = selectedContextBuilderSelection
+        guard let displayed = selectedContextBuilderSelection else { return [] }
         return profileSnapshot.contextBuilderModelParameterSelections(
             for: displayed.agent,
             modelRaw: displayed.modelRaw
@@ -678,81 +562,10 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             agentRaw: selection.agent.rawValue,
             modelRaw: selection.modelRaw
         )
-        // Keep explicit role picks durable even when they currently match the recommendation;
-        // `applyRoleDefault` / reset actions are the explicit path back to recommendation-tracking.
+        // Keep explicit role picks durable even when they currently match the automatic default;
+        // clearing the pin is the explicit path back to it.
         updateRoleDefaultOverrides { overrides in
             overrides[role.rawValue] = selectionID.rawValue
-        }
-    }
-
-    // MARK: - Bulk Apply
-
-    func applyAllRecommendations(includePresetExposure: Bool = false) {
-        guard showsRecommendationActions else { return }
-        guard let workspaceID else { return }
-        let scope = editingScope
-        isApplyingAll = true
-
-        // Resolve every recommendation up front, then apply them to the live base inside one
-        // guarded write. This used to build on `profileSnapshot` and persist directly, which kept
-        // the stale-whole-profile bug alive in the one action most likely to be clicked right
-        // after another surface wrote a pin.
-        let chatModelRaw = recommendations.chatModel.flatMap { chat in
-            engine.recommendedChatModelRaw(chat, backend: chat.defaultBackend)
-        }
-        let contextBuilder = recommendations.contextBuilder
-        let contextBuilderModelRaw = contextBuilder.map { engine.recommendedContextBuilderModelRaw($0) }
-        let clearsRoleOverrides = recommendations.mcpAgentDefaults != nil
-        let mutatesProfile = chatModelRaw != nil || contextBuilder != nil || clearsRoleOverrides
-
-        if mutatesProfile {
-            let committed = updateSelectedProfile(
-                reason: "agent_models.apply_all_recommendations",
-                contextBuilderWriteIntent: contextBuilder == nil
-                    ? .preserveExistingOwnership
-                    : .userInitiated
-            ) { profile in
-                if let chatModelRaw {
-                    profile.planningModelRaw = chatModelRaw
-                    profile.preferredComposeModelRaw = chatModelRaw
-                }
-                if let contextBuilder, let contextBuilderModelRaw {
-                    profile.contextBuilderAgentRaw = contextBuilder.recommendedAgent.rawValue
-                    profile = profile.replacingContextBuilderModel(
-                        contextBuilderModelRaw,
-                        for: contextBuilder.recommendedAgent.rawValue
-                    )
-                }
-                if clearsRoleOverrides {
-                    profile.mcpAgentRoleOverrides = nil
-                }
-            }
-            // These recommendations were computed against state that has since moved, so applying
-            // part of them would be wrong. The reject path already reloaded and refreshed, which
-            // produces a fresh set for the next click.
-            guard committed else {
-                isApplyingAll = false
-                return
-            }
-        } else {
-            reloadScopedState()
-            refresh()
-        }
-
-        // Use the global preset state refreshed by the guarded write, even after a workspace edit.
-        let presetExposure = includePresetExposure ? recommendations.mcpPresetExposure : nil
-        if let presetExposure {
-            engine.applyMCPPresetExposure(presetExposure)
-        }
-        RecommendationApplyNotification.post(
-            sourceWorkspaceID: workspaceID,
-            agentModelsScope: mutatesProfile ? scope : nil,
-            includesPresetExposure: presetExposure != nil,
-            reason: "agent_models.apply_all_recommendations",
-            notificationCenter: notificationCenter
-        )
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            self?.isApplyingAll = false
         }
     }
 
@@ -765,8 +578,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             AgentModelStableMenuItems.agentSubmenu(
                 agentKind: agent,
                 options: AgentModelCatalog.options(for: agent, availability: availability, surface: .contextBuilder),
-                selectedAgent: selection.agent,
-                selectedModelRaw: selection.modelRaw,
+                selectedAgent: selection?.agent,
+                selectedModelRaw: selection?.modelRaw ?? "",
                 cursorSelections: contextBuilderModelParameters,
                 onSelectCursorParameter: { [weak self] option, parameter in
                     guard let self else { return }
@@ -780,8 +593,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                         scope: expectedScope
                     )
                     reloadScopedState()
-                    refresh()
-                    postShouldRefresh(reason: "agent_models.context_builder_model_parameter", scope: expectedScope)
                 },
                 onClearCursorParameter: { [weak self] option, identity in
                     guard let self else { return }
@@ -795,8 +606,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                         scope: expectedScope
                     )
                     reloadScopedState()
-                    refresh()
-                    postShouldRefresh(reason: "agent_models.context_builder_model_parameter", scope: expectedScope)
                 }
             ) { [weak self] selectedAgent, selectedOption in
                 self?.setContextBuilderSelection(agent: selectedAgent, modelRaw: selectedOption.rawValue)
@@ -865,7 +674,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             scope: expectedScope
         )
         reloadScopedState()
-        postAgentRoleDefaultsChanged()
     }
 
     private static func inheritanceMode(
@@ -911,18 +719,10 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     }
 
     private func observeNotifications() {
-        notificationCenter.publisher(for: .recommendationsShouldRefresh)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refresh()
-            }
-            .store(in: &cancellables)
-
         notificationCenter.publisher(for: .recommendationsDidApply)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.reloadScopedState()
-                self?.refresh()
             }
             .store(in: &cancellables)
 
@@ -943,7 +743,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             return
         }
         reloadScopedState()
-        refresh()
     }
 
     private func reloadScopedState() {
@@ -1025,7 +824,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                 """
             )
             reloadScopedState()
-            refresh()
             return false
         }
 
@@ -1042,8 +840,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
         }
         reloadScopedState()
-        refresh()
-        postShouldRefresh(reason: reason, scope: liveScope)
         return true
     }
 
@@ -1053,17 +849,12 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// A wholesale stale replacement did not merely drop a key: profile coherence discards any
     /// effort pin whose role override disappears, so an unrelated role menu click could silently
     /// erase a pin written elsewhere.
-    @discardableResult
-    private func updateRoleDefaultOverrides(_ edit: (inout [String: String]) -> Void) -> Bool {
-        let committed = updateSelectedProfile(reason: "agent_models.role_defaults") { profile in
+    private func updateRoleDefaultOverrides(_ edit: (inout [String: String]) -> Void) {
+        updateSelectedProfile(reason: "agent_models.role_defaults") { profile in
             var overrides = profile.mcpAgentRoleOverrides ?? [:]
             edit(&overrides)
             profile.mcpAgentRoleOverrides = overrides.isEmpty ? nil : overrides
         }
-        if committed {
-            postAgentRoleDefaultsChanged()
-        }
-        return committed
     }
 
     private func setContextBuilderSelection(agent: AgentProviderKind, modelRaw: String) {
@@ -1074,53 +865,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             profile.contextBuilderAgentRaw = agent.rawValue
             profile = profile.replacingContextBuilderModel(modelRaw, for: agent.rawValue)
         }
-    }
-
-    private func postShouldRefresh(reason: String, scope: AgentModelsEditingScope) {
-        // A workspace switch before delivery must not redirect the accepted edit.
-        let sourceWorkspaceID = workspaceID
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            var userInfo = AgentModelsSettingsNotification.userInfo(
-                scope: scope,
-                sourceWorkspaceID: sourceWorkspaceID
-            )
-            userInfo["reason"] = reason
-            notificationCenter.post(
-                name: .recommendationsShouldRefresh,
-                object: nil,
-                userInfo: userInfo
-            )
-        }
-    }
-
-    private func postRecommendationsDidApply(reason: String) {
-        var userInfo = AgentModelsSettingsNotification.userInfo(
-            scope: editingScope,
-            sourceWorkspaceID: workspaceID
-        )
-        userInfo["reason"] = reason
-        notificationCenter.post(
-            name: .recommendationsDidApply,
-            object: nil,
-            userInfo: userInfo
-        )
-    }
-
-    private func postAgentRoleDefaultsChanged() {
-        var userInfo: [String: Any] = [
-            "reason": "agentRoleDefaultsChanged",
-            "scope": isEditingWorkspaceSettings ? "workspace" : "global"
-        ]
-        if let workspaceID {
-            userInfo["workspaceID"] = workspaceID
-        }
-        notificationCenter.post(
-            name: .recommendationsShouldRefresh,
-            object: nil,
-            userInfo: userInfo
-        )
-        refresh()
     }
 
     private func displayName(forChatModelRaw raw: String?, fallback: String) -> String {

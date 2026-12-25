@@ -168,7 +168,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         let session = window.addSession(UUID(), isBound: true)
         await open(window)?.value
         let queued = queue("yes", in: session)
-        window.drafts.keepQueued(queued, for: session)
+        window.drafts.keepCopy(.init(queued), for: session)
         window.drafts.store(tabID: session.tabID, text: "yes")
         await window.save()
         XCTAssertEqual(try saved()[session.tabID], ["yes", "yes"], "Equal text typed next is a second message")
@@ -180,18 +180,16 @@ final class AgentUnsentTextStoreTests: XCTestCase {
 
         let chat = payload(of: session)
         session.pendingInstructions = []
-        var sent = payload(of: session)
-        window.drafts.chatSaved(sent, for: session)
+        window.drafts.chatSaved(payload(of: session), for: session)
         await window.save()
         XCTAssertEqual(try saved()[session.tabID], ["yes"], "That save has neither the waiting message nor its row")
         let row = try AgentChatItem.user("yes", id: XCTUnwrap(queued.queuedTurn).id)
-        sent.transcript = .init(turns: [.init(request: .init(from: row), startedAt: row.timestamp)])
-        window.drafts.chatSaved(sent, for: session)
+        window.drafts.chatSaved(payload(of: session, sent: row), for: session)
         await window.save()
         XCTAssertEqual(try saved(), [:], "It was sent")
 
         session.pendingInstructions = [queued]
-        window.drafts.keepQueued(queued, for: session)
+        window.drafts.keepCopy(.init(queued), for: session)
         session.pendingInstructions = []
         window.returnMessage("yes", to: session)
         await window.save()
@@ -201,7 +199,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertEqual(try saved(), [:], "The user cleared it")
 
         session.pendingInstructions = [queued]
-        window.drafts.keepQueued(queued, for: session)
+        window.drafts.keepCopy(.init(queued), for: session)
         window.drafts.chatSaved(chat, for: session)
         await window.save()
         XCTAssertEqual(try saved(), [:], "The chat's own file has it")
@@ -212,7 +210,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         let window = Window(AgentUnsentTextStore())
         let session = window.addSession(tabID, isBound: true)
         await open(window)?.value
-        window.drafts.keepQueued(queue("continue", in: session), for: session)
+        window.drafts.keepCopy(.init(queue("continue", in: session)), for: session)
         window.drafts.store(tabID: tabID, text: "continue")
         window.scope.beginRetirement()
         let chat = payload(of: session)
@@ -424,7 +422,211 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertEqual(try saved()[session.tabID], ["Draft"])
     }
 
+    // MARK: - Ordinary Send
+
+    /// Send empties the composer at once. Until a finished save has the row, this file is the only place with the message.
+    func testASentMessagesCopyStaysUntilASaveHasItsRow() async throws {
+        let window = Window(AgentUnsentTextStore())
+        let session = window.addSession(UUID(), isBound: true)
+        await open(window)?.value
+        let tag = AgentTaggedFileAttachment(relativePath: "A.swift", displayName: "A.swift")
+        session.pendingTaggedFileAttachments = [tag]
+        let claim = try send("Do it", in: session, of: window)
+        session.pendingTaggedFileAttachments = []
+        window.drafts.store(tabID: session.tabID, text: "Next idea")
+        await window.save()
+        XCTAssertEqual(try saved()[session.tabID], ["Do it", "Next idea"], "The app can crash while it prepares the message")
+
+        let earlier = payload(of: session)
+        let row = publishRow(of: claim, in: session)
+        window.drafts.chatSaved(earlier, for: session)
+        await window.save()
+        XCTAssertEqual(try saved()[session.tabID], ["Do it", "Next idea"], "A save that began before the row does not count")
+        let next = Window(AgentUnsentTextStore(writeDelay: .seconds(60)))
+        let reopened = next.addSession(session.tabID, isBound: true)
+        await open(next)?.value
+        XCTAssertEqual(reopened.draftText, "Do it\nNext idea")
+        XCTAssertEqual(reopened.pendingTaggedFileAttachments, [tag])
+
+        window.drafts.chatSaved(payload(of: session, sent: row), for: session)
+        await window.save()
+        XCTAssertEqual(try saved()[session.tabID], ["Next idea"], "It was sent")
+    }
+
+    func testARefusedOrStoppedSendReturnsOnce() async throws {
+        for isStopped in [true, false] {
+            let window = Window(AgentUnsentTextStore())
+            let session = window.addSession(UUID(), isBound: true)
+            await open(window)?.value
+            let claim = try send("Do it", in: session, of: window)
+            if isStopped {
+                publishRow(of: claim, in: session)
+                XCTAssertTrue(claim.cancellation.withdraw(on: session))
+                XCTAssertEqual(session.items, [])
+            }
+            claim.cancellation.restoreOwedDraftIfNeeded()
+            XCTAssertEqual(session.draftText, "Do it")
+            await window.save()
+            XCTAssertEqual(try saved()[session.tabID], ["Do it"], "The chat is not saved yet, so the copy stays")
+
+            let chat = payload(of: session)
+            window.drafts.chatSaved(chat, for: session)
+            await window.save()
+            XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.text), ["Do it"])
+            XCTAssertNil(try saved()[session.tabID], "It would return twice")
+        }
+    }
+
+    /// The new chat gets the row, so it also gets the copy. A refusal brings both back to where the text was typed.
+    func testAFirstSendsCopyFollowsItsRowToTheNewChat() async throws {
+        for isStopped in [true, false] {
+            let window = Window(AgentUnsentTextStore())
+            let source = window.addSession(UUID()), destination = window.addSession(UUID(), isBound: true)
+            await open(window)?.value
+            let claim = try send("First idea", in: source, of: window)
+            XCTAssertTrue(window.scope.submissions.alias(claim, to: destination))
+            await window.save()
+            XCTAssertEqual(try saved()[source.tabID], ["First idea"], "The new chat may never open")
+
+            let row = publishRow(of: claim, in: destination)
+            await window.save()
+            XCTAssertNil(try saved()[source.tabID])
+            XCTAssertEqual(try saved()[destination.tabID], ["First idea"])
+
+            if isStopped {
+                XCTAssertTrue(claim.cancellation.withdraw(on: destination))
+                await window.save()
+                XCTAssertEqual(source.draftText, "First idea")
+                XCTAssertEqual(try saved()[source.tabID], ["First idea"])
+            } else {
+                window.drafts.chatSaved(payload(of: destination, sent: row), for: destination)
+                await window.save()
+                XCTAssertNil(try saved()[source.tabID])
+            }
+            XCTAssertNil(try saved()[destination.tabID])
+        }
+    }
+
+    func testRefusedTextFromAnotherWindowReturnsOnce() async throws {
+        for isOpen in [true, false] {
+            let window = Window(AgentUnsentTextStore())
+            let session = window.addSession(UUID(), isBound: true)
+            await open(window)?.value
+            let pane = Pane("Typed elsewhere", isOpen: isOpen)
+            let claim = try send(pane.text, in: session, of: window, from: pane)
+            window.drafts.store(tabID: session.tabID, text: "Mine")
+            await window.save()
+            XCTAssertEqual(try saved()[session.tabID], ["Typed elsewhere", "Mine"])
+
+            claim.cancellation.restoreOwedDraftIfNeeded()
+            window.scope.submissions.release(claim)
+            await window.save()
+            if isOpen {
+                XCTAssertEqual(session.draftText, "Mine")
+                XCTAssertEqual(try saved()[session.tabID], ["Mine"], "Its own window shows it")
+                continue
+            }
+            XCTAssertEqual(session.draftText, "Typed elsewhere\nMine")
+            XCTAssertEqual(try saved()[session.tabID], ["Typed elsewhere", "Mine"], "The chat is not saved yet")
+            let chat = payload(of: session)
+            window.drafts.chatSaved(chat, for: session)
+            await window.save()
+            XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.text), ["Typed elsewhere\nMine"])
+            XCTAssertNil(try saved()[session.tabID])
+        }
+    }
+
+    func testDeletingTheChatEndsTheCopyOfAMessageBeingSent() async throws {
+        let window = Window(AgentUnsentTextStore())
+        let session = window.addSession(UUID(), isBound: true)
+        await open(window)?.value
+        let claim = try send("Do it", in: session, of: window)
+        publishRow(of: claim, in: session)
+        window.drafts.unsentTextStore.discard(session.tabID, in: workspaceID)
+        window.scope.replaceSessions([:])
+        await window.save()
+        XCTAssertEqual(try saved(), [:])
+    }
+
+    /// A closing chat's composer is saved nowhere, and the app may end before the chat is saved again.
+    func testAMessageRefusedWhileQuittingReturnsOnceWithItsFiles() async throws {
+        let tag = AgentTaggedFileAttachment(relativePath: "A.swift", displayName: "A.swift")
+        for isChatSaved in [true, false] {
+            let tabID = UUID()
+            let window = Window(AgentUnsentTextStore())
+            let session = window.addSession(tabID, isBound: true)
+            await open(window)?.value
+            session.pendingTaggedFileAttachments = [tag]
+            let claim = try send("Do it", in: session, of: window)
+            session.pendingTaggedFileAttachments = []
+            window.scope.beginRetirement()
+            claim.cancellation.restoreOwedDraftIfNeeded()
+            let chat = payload(of: session)
+            XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.queuedID), [claim.attempt.id])
+            if isChatSaved { window.drafts.chatSaved(chat, for: session) }
+            await window.save()
+            XCTAssertEqual(try saved()[tabID], isChatSaved ? nil : ["Do it"])
+
+            let next = Window(AgentUnsentTextStore())
+            let reopened = next.addSession(tabID, isBound: true, isLoaded: false)
+            await open(next)?.value
+            if isChatSaved {
+                next.returnMessage("Do it", to: reopened)
+                reopened.pendingTaggedFileAttachments = [tag]
+                reopened.composerState.recoveredQueue = try XCTUnwrap(chat.pendingComposerQueueRecovery)
+            }
+            next.finishLoading(reopened)
+            XCTAssertEqual(reopened.draftText, "Do it", "saved: \(isChatSaved)")
+            XCTAssertEqual(reopened.pendingTaggedFileAttachments, [tag])
+        }
+    }
+
+    /// The failed turn hands its waiting messages back just after quitting began.
+    func testMessagesThatAFailedTurnReturnsWhileQuittingKeepTheirOrderAndFiles() async throws {
+        let window = Window(AgentUnsentTextStore())
+        let session = window.addSession(UUID(), isBound: true)
+        await open(window)?.value
+        queue("third", in: session)
+        window.scope.beginRetirement()
+        let tag = AgentTaggedFileAttachment(relativePath: "A.swift", displayName: "A.swift")
+        let messages: [(String, [AgentTaggedFileAttachment])] = [("first", [tag]), ("second", [])]
+        let steers = messages.map { text, tags in
+            AgentTabSession.ACPSteeringInstruction(
+                id: UUID(), targetRunID: nil, targetRunAttemptID: nil, providerText: text, attachments: [],
+                taggedFileAttachments: tags, draftText: text, optimisticUserItemID: UUID(), createdAt: Date()
+            )
+        }
+        XCTAssertEqual(window.drafts.takeLocalDrafts(steers.map(\.returnedInput), for: session), [], "Nothing is left for the composer")
+        let waiting = payload(of: session).pendingComposerQueueRecovery
+        XCTAssertEqual(waiting?.map(\.text), ["first", "second", "third"])
+        XCTAssertEqual(waiting?.first?.tags, [tag])
+        XCTAssertEqual(waiting?.prefix(2).map(\.queuedID), steers.map(\.optimisticUserItemID))
+    }
+
     // MARK: - Fixture
+
+    /// Another window's composer for the same chat.
+    @MainActor
+    private final class Pane: AgentPeerComposerInput {
+        let id = UUID()
+        let text: String
+        private let isOpen: Bool
+
+        init(_ text: String, isOpen: Bool) {
+            self.text = text
+            self.isOpen = isOpen
+        }
+
+        func isCurrent(for _: AgentTabSession) -> Bool {
+            isOpen
+        }
+
+        func accepted() {}
+
+        func restore() -> Bool {
+            isOpen
+        }
+    }
 
     /// One window. A new store and window on the same folder stand for a restarted app.
     @MainActor
@@ -492,10 +694,54 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         return instruction
     }
 
-    private func payload(of session: AgentTabSession) -> AgentSession {
+    /// `row` is a message this save has as sent.
+    private func payload(of session: AgentTabSession, sent row: AgentChatItem? = nil) -> AgentSession {
         var chat = AgentSession(name: "Chat")
         AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: "Chat", payload: &chat)
+        if let row { chat.transcript = .init(turns: [.init(request: .init(from: row), startedAt: row.timestamp)]) }
         return chat
+    }
+
+    /// Types `text` and presses Return, here or in another window's pane.
+    private func send(
+        _ text: String, in session: AgentTabSession, of window: Window, from pane: Pane? = nil
+    ) throws -> AgentSessionComposerSubmitClaim {
+        let submissions = window.scope.submissions
+        if pane == nil { window.drafts.store(tabID: session.tabID, text: text) }
+        var command: AgentSessionRuntimeStore.Command?
+        if let id = session.activeAgentSessionID, case let .unique(writer) = window.scope.resolveWriter(sessionID: id) {
+            command = try writer.admitCommand().get()
+        }
+        let target = command.flatMap { submissions.programmaticTarget($0) } ?? AgentComposerSubmitTarget(
+            tabID: session.tabID, route: .createAgentSessionFromSourceTab,
+            expectedSourceTabSessionIdentity: ObjectIdentifier(session), expectedSourceAgentSessionID: nil,
+            expectedPersistentBindingIdentity: nil, expectedBindingTransitionGeneration: session.bindingTransitionGeneration,
+            expectedRunState: .idle, expectedRunID: nil, expectedRunAttemptID: nil,
+            expectedSubmissionToken: session.composerSubmissionToken, expectedInitialStartLocation: .local
+        )
+        let attempt = AgentComposerSubmitAttempt(
+            id: pane?.id ?? UUID(), target: target, inputRevision: 0, noticeRevision: 0,
+            rawDraftSnapshot: text, draftOrigin: pane == nil ? .session : .peerWindow
+        )
+        guard case let .claimed(claim) = submissions.claim(attempt, command: command) else {
+            throw NSError(domain: "AgentUnsentTextStoreTests", code: 1)
+        }
+        if let pane {
+            claim.cancellation.peerInput = pane
+            submissions.keepCopy(claim)
+        } else {
+            submissions.captureSubmittedDraft(claim)
+        }
+        XCTAssertEqual(session.draftText, "")
+        return claim
+    }
+
+    @discardableResult
+    private func publishRow(of claim: AgentSessionComposerSubmitClaim, in session: AgentTabSession) -> AgentChatItem {
+        let row = AgentChatItem.user(claim.attempt.rawDraftSnapshot, id: claim.attempt.id, sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        claim.cancellation.recordOptimisticInput(row.id, on: session)
+        return row
     }
 
     private var location: WorkspaceSessionLocation? {

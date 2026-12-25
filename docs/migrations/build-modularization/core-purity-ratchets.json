@@ -19,7 +19,6 @@
     },
     "RepoPromptAgentRuntime": {
       "import_combine": 7,
-      "import_core_graphics": 1,
       "main_actor": 386,
       "userdefaults_standard": 3
     },
@@ -49,8 +48,8 @@
     },
     "RepoPromptSettingsCore": {
       "bundle_main": 1,
-      "import_combine": 4,
-      "main_actor": 17
+      "import_combine": 2,
+      "main_actor": 9
     },
     "RepoPromptShared": {
       "userdefaults_standard": 1
@@ -217,15 +216,11 @@
     },
     "Sources/RepoPrompt/App/OperatorPresence.swift": {
       "main_actor": 28,
-      "main_actor_assume_isolated": 7,
+      "main_actor_assume_isolated": 8,
       "main_queue": 1
     },
     "Sources/RepoPrompt/App/OptionalFeatureReconciler.swift": {
       "main_actor": 4
-    },
-    "Sources/RepoPrompt/App/ProviderQuotaRuntime.swift": {
-      "main_actor": 1,
-      "main_queue": 2
     },
     "Sources/RepoPrompt/App/RepoPromptApp.swift": {
       "main_actor": 1
@@ -318,9 +313,6 @@
       "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/Providers/ClaudeCompatible/ClaudeCompatibleNativeSessionAdapter.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPrompt/Features/AgentMode/Recommendations/AutoRecommendationEngine.swift": {
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentExternalMCPRunStarter.swift": {
@@ -990,7 +982,7 @@
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/UI/AgentModelsSettingsViewModel.swift": {
       "main_actor": 1,
-      "main_queue": 5
+      "main_queue": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/UI/AgentMonitorPillModels.swift": {
       "main_actor": 1,
@@ -1228,8 +1220,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/Prompt/ViewModels/PromptViewModel+StoredPromptsAndPresets.swift": {
-      "main_actor": 21,
-      "main_actor_run": 1
+      "main_actor": 20
     },
     "Sources/RepoPrompt/Features/Prompt/ViewModels/PromptViewModel+TabLifecycleAndStash.swift": {
       "main_actor": 35,
@@ -1249,7 +1240,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/Settings/Models/SettingsProviderRuntimeHost.swift": {
-      "main_actor": 5
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/Settings/Models/WindowSettingsManager.swift": {
       "main_actor": 2
@@ -1262,7 +1253,7 @@
       "main_actor_run": 3
     },
     "Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+ProviderSwitches.swift": {
-      "main_queue": 1
+      "main_queue": 2
     },
     "Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+ProviderValidationAndModels.swift": {
       "main_actor": 3,
@@ -1287,8 +1278,8 @@
     },
     "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/GitViewModel.swift": {
       "main_actor": 1,
-      "main_actor_run": 4,
-      "main_queue": 4
+      "main_actor_run": 2,
+      "main_queue": 1
     },
     "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel+AppliedIndexEvents.swift": {
       "main_actor": 23,
@@ -1322,7 +1313,7 @@
       "main_actor": 27
     },
     "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel.swift": {
-      "main_actor": 32,
+      "main_actor": 29,
       "main_actor_assume_isolated": 2
     },
     "Sources/RepoPrompt/Features/Workspaces/LegacyWorkspaceSessionMigration.swift": {
@@ -1374,7 +1365,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/Workspaces/ViewModels/WorkspaceManagerViewModel+CatalogReconciliation.swift": {
-      "main_actor": 4
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/Workspaces/ViewModels/WorkspaceManagerViewModel+DraftTabs.swift": {
       "main_actor": 1
@@ -1722,7 +1713,7 @@
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowRoutingService+ToolRegistration.swift": {
       "main_actor": 1,
-      "main_actor_run": 29
+      "main_actor_run": 28
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowRoutingService.swift": {
       "main_actor": 11,
@@ -2077,18 +2068,9 @@
     "Sources/RepoPromptInstrumentation/WorkspaceRestorePerfInstrumentation.swift": {
       "main_actor": 2
     },
-    "Sources/RepoPromptSettingsCore/ClaudeRunTelemetryDisplayBridge.swift": {
-      "main_actor": 2
-    },
     "Sources/RepoPromptSettingsCore/GlobalSettingsStore.swift": {
       "main_actor": 8,
       "main_queue": 1
-    },
-    "Sources/RepoPromptSettingsCore/ProviderQuotaIndicatorStore.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPromptSettingsCore/ProviderQuotaUIStore.swift": {
-      "main_actor": 5
     },
     "Sources/RepoPromptSettingsCore/SettingsCoreContracts.swift": {
       "main_actor": 1

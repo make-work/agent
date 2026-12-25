@@ -38,7 +38,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let existingTranscript = session.transcript
         let previousBaseProjection = session.baseTranscriptProjection
         let previousProjection = session.transcriptProjection
-        let previousProjectionProtection = session.transcriptProjectionProtection
         if !session.runState.isActive {
             let repairedCount = AgentTranscriptIO.finalizePendingToolCalls(
                 in: &workingItemsSnapshot,
@@ -64,10 +63,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 #endif
             }
         }
-        var projectionProtection = transcriptProjectionProtection(
-            for: session,
-            transcript: session.transcript
-        )
         let importPolicy = AgentTranscriptImportPolicy.liveSession(
             hidePendingQuestionToolCall: session.hasPendingQuestionUI
         )
@@ -77,16 +72,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
             let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? .liveMutation
             refreshDerivedTranscriptState(for: session, reason: scheduledReason)
             didRefreshDerivedState(session)
-            projectionProtection = transcriptProjectionProtection(
-                for: session,
-                transcript: session.transcript
-            )
         }
-        let canReusePresentation = !shouldRefreshAfterPreparation
-            && canReuseDerivedTranscriptForSave(
-                for: session,
-                projectionProtection: projectionProtection
-            )
+        let canReusePresentation = !shouldRefreshAfterPreparation && isDerivedTranscriptCurrent(for: session)
         let builtPresentation: AgentBuiltTranscriptPresentation?
         let persistableSnapshot: AgentPersistableTranscriptSnapshot
         if canReusePresentation {
@@ -98,8 +85,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 workingItems: workingItemsSnapshot,
                 terminalState: session.runState,
                 nextSequenceIndex: session.nextSequenceIndex,
-                policy: importPolicy,
-                protection: projectionProtection
+                policy: importPolicy
             )
             let appliedPresentation = applyTranscriptPresentation(
                 transcriptSnapshot,
@@ -126,8 +112,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 for: session,
                 workingItems: workingItemsSnapshot,
                 existingTranscript: existingTranscript,
-                importPolicy: importPolicy,
-                projectionProtection: projectionProtection
+                importPolicy: importPolicy
             )
             // The file now holds more than the applied transcript. Until a full rebuild is applied,
             // no periodic save may write that older transcript over it.
@@ -148,7 +133,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             session.transcript != existingTranscript
                 || session.baseTranscriptProjection != previousBaseProjection
                 || session.transcriptProjection != previousProjection
-                || session.transcriptProjectionProtection != previousProjectionProtection
         )
         if isActiveOwnedForSave, let builtPresentation {
             let shouldReconcileWorkingItems = session.items == workingItemsSnapshot
@@ -166,10 +150,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 )
                 if trimmedWorkingItems != session.items {
                     session.setItemsSilentlyForRetentionCompaction(trimmedWorkingItems)
-                    markDerivedTranscriptSynchronized(
-                        for: session,
-                        projectionProtection: builtPresentation.projectionProtection
-                    )
+                    markDerivedTranscriptSynchronized(for: session)
                     workingItemsSnapshot = trimmedWorkingItems
                     shouldRefreshAfterPreparation = true
                 }
@@ -192,8 +173,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
         #endif
     }
 
-    private static func markDerivedTranscriptSynchronized(for session: AgentTabSession, projectionProtection: AgentTranscriptProjectionProtection) {
-        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: projectionProtection)
+    private static func markDerivedTranscriptSynchronized(for session: AgentTabSession) {
+        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(for: session)
     }
 
     private static func retireScheduledRefresh(for session: AgentTabSession) {
@@ -220,7 +201,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let archivedSnapshot: AgentArchivedTranscriptSnapshot
         let analyticsSnapshot: AgentTranscriptAnalyticsSnapshot
         let turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache]
-        let previousProjectionProtection: AgentTranscriptProjectionProtection
         let performanceSnapshot: AgentTranscriptPerformanceSnapshot
         let isCompressedHistoryRevealed: Bool
         let quietDisplayCandidate: AgentRunQuietDisplayCandidate?
@@ -235,7 +215,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let fullDetailTurnEnvelopeChanged: Bool
         let containsExcludedLegacyItems: Bool
         /// A turn left full detail, so its rows must leave `session.items` in the same step.
-        /// Kept rows would return as a repeated turn at the next full rebuild.
+        /// Kept rows would return as a repeated turn at the next full rebuild. When newer output
+        /// has arrived since the copy, `itemsWithoutMovedTurns` finds the rows to keep.
         let movesTurnsOutOfFullDetail: Bool
     }
 
@@ -247,7 +228,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
     ) {
         retireScheduledRefresh(for: session)
         let input = copyRebuildInput(for: session, reason: reason)
-        applyRebuild(buildTranscript(from: input), from: input, newerOutput: nil, to: session)
+        applyRebuild(buildTranscript(from: input), from: input, newerOutput: nil, trimmedItems: nil, to: session)
     }
 
     /// Leaves the pending change summary in place: until a result is applied, the summary must
@@ -272,10 +253,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             reason: reason,
             items: session.items,
             mutationSummary: reason == .liveMutation ? session.pendingSourceItemsMutationSummary : nil,
-            syncState: AgentSessionTranscriptRuntime.syncState(
-                for: session,
-                projectionProtection: transcriptProjectionProtection(for: session)
-            ),
+            syncState: AgentSessionTranscriptRuntime.syncState(for: session),
             hasPendingAskUser: session.pendingAskUser != nil,
             payloadByItemID: session.ephemeralToolResultPayloadByItemID,
             payloadRevisionByItemID: session.ephemeralToolResultPayloadRevisionByItemID,
@@ -287,7 +265,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             archivedSnapshot: session.archivedTranscriptSnapshot,
             analyticsSnapshot: session.transcriptAnalyticsSnapshot,
             turnProjectionCaches: session.turnProjectionCaches,
-            previousProjectionProtection: session.transcriptProjectionProtection,
             performanceSnapshot: session.transcriptPerformanceSnapshot,
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             quietDisplayCandidate: session.quietDisplayCandidate,
@@ -302,7 +279,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let workingItemsSnapshot = input.items
         let existingTranscript = input.transcript
         let pendingMutationSummary = input.mutationSummary
-        let projectionProtection = input.syncState.projectionProtection
         #if DEBUG
             let debugMetricsEnabled = AgentTranscriptDebugInstrumentation.isEnabled
             let debugPendingMutationSummary: String?
@@ -336,7 +312,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
                     "runState=\(input.syncState.runState.rawValue)",
                     "agent=\(input.syncState.selectedAgent.rawValue)",
                     "hidePendingQuestion=\(input.syncState.hidePendingQuestionToolCall)",
-                    "projectionProtection=\(String(describing: projectionProtection))",
                     "compressedRevealed=\(input.isCompressedHistoryRevealed)"
                 ])
             } else {
@@ -388,8 +363,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 earliestChangedIndex: mutationSummary.earliestChangedIndex,
                 terminalState: input.syncState.runState,
                 nextSequenceIndex: input.syncState.nextSequenceIndex,
-                policy: importPolicy,
-                protection: projectionProtection
+                policy: importPolicy
             ) {
                 importedTranscript = incrementalUpdate.transcript
                 if incrementalUpdate.preservedAllPrecedingTurns,
@@ -418,8 +392,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                     workingItems: workingItemsSnapshot,
                     terminalState: input.syncState.runState,
                     nextSequenceIndex: input.syncState.nextSequenceIndex,
-                    policy: importPolicy,
-                    protection: projectionProtection
+                    policy: importPolicy
                 )
                 importedTranscript = rebuilt.transcript
                 if rebuilt.preservedFrozenPrefixTurnCount > 0 {
@@ -462,8 +435,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 workingItems: workingItemsSnapshot,
                 terminalState: input.syncState.runState,
                 nextSequenceIndex: input.syncState.nextSequenceIndex,
-                policy: importPolicy,
-                protection: projectionProtection
+                policy: importPolicy
             )
             importedTranscript = rebuilt.transcript
             if reason != .coldLoad, rebuilt.preservedFrozenPrefixTurnCount > 0 {
@@ -483,7 +455,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
                     nextSequenceIndex: input.syncState.nextSequenceIndex,
                     runState: input.syncState.runState.rawValue,
                     selectedAgent: input.syncState.selectedAgent.rawValue,
-                    projectionProtection: String(describing: projectionProtection),
                     pendingMutationSummary: debugPendingMutationSummary,
                     incrementalPath: debugIncrementalPath,
                     inputSignature: debugRefreshInputSignature
@@ -522,8 +493,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             previousArchivedSnapshot: input.archivedSnapshot,
             previousAnalyticsSnapshot: input.analyticsSnapshot,
             previousTurnProjectionCaches: input.turnProjectionCaches,
-            previousProjectionProtection: input.previousProjectionProtection,
-            projectionProtection: projectionProtection,
             isCompressedHistoryRevealed: input.isCompressedHistoryRevealed,
             isColdLoad: reason == .coldLoad,
             trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
@@ -564,16 +533,19 @@ package enum AgentSessionTranscriptRefreshRuntime {
 
     /// Whether a background result still belongs on the session. `newerOutput` holds what changed
     /// since the copy; added or updated output is fine, because the next rebuild covers it.
-    /// The caller checks projection protection, which scrolling changes.
+    /// A retry also accepts messages and inserted or removed rows, which a running agent can cause
+    /// faster than a long chat is built. The next rebuild is then a full one.
     static func canApplyRebuild(
         from input: RebuildInput,
         newerOutput: AgentPendingSourceItemsMutationSummary?,
+        isRetry: Bool,
         to session: AgentTabSession
     ) -> Bool {
         let copied = input.syncState
-        let onlyOutputChanged = newerOutput?.allowsIncrementalFinalTurnRebuild
-            ?? (session.sourceItemsRevision == copied.sourceItemsRevision)
-        guard onlyOutputChanged,
+        let rowChangesAllowResult = newerOutput.map {
+            $0.allowsIncrementalFinalTurnRebuild || (isRetry && !$0.containsReplaceAll)
+        } ?? (session.sourceItemsRevision == copied.sourceItemsRevision)
+        guard rowChangesAllowResult,
               session.remoteTranscriptMutationRevision == input.transcriptMutationRevision,
               session.currentRestorationBindingToken == input.binding,
               session.selectedAgent == copied.selectedAgent,
@@ -583,18 +555,45 @@ package enum AgentSessionTranscriptRefreshRuntime {
               session.quietDisplayCandidate == input.quietDisplayCandidate
         else { return false }
         guard let newerOutput else { return true }
+        let firstChanged = newerOutput.earliestChangedIndex
+        // A message whose start was refused is back in the composer. An old result would show it as sent.
+        let messageIDs = Set(session.items.dropFirst(firstChanged).lazy.filter { $0.kind == .user }.map(\.id))
+        guard input.items.dropFirst(firstChanged).allSatisfy({ $0.kind != .user || messageIDs.contains($0.id) })
+        else { return false }
         // Turn caches do not record quiet certificates, so an old result could keep hiding a row
         // that has since lost its certificate.
-        let firstChanged = newerOutput.earliestChangedIndex
-        return session.items.count >= input.items.count
-            && zip(input.items.dropFirst(firstChanged), session.items.dropFirst(firstChanged))
-            .allSatisfy { $0.quietCheckInWakeID == $1.quietCheckInWakeID }
+        let certificates = Dictionary(
+            session.items.dropFirst(firstChanged).compactMap { item in item.quietCheckInWakeID.map { (item.id, $0) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return input.items.dropFirst(firstChanged).allSatisfy { $0.quietCheckInWakeID == certificates[$0.id] }
+    }
+
+    /// The session's rows once the turns that left full detail are trimmed, for a result that is older
+    /// than its newest rows. The turns after the last trimmed one keep their rows as they are now; the
+    /// turns before them take their rebuilt rows. Nil if one of those earlier rows has changed since the copy.
+    static func itemsWithoutMovedTurns(
+        _ output: RebuildOutput,
+        from input: RebuildInput,
+        in session: AgentTabSession
+    ) -> [AgentChatItem]? {
+        var earlier = output.presentation.transcript
+        let kept = earlier.turns.reversed().prefix { $0.retentionTier == .full }
+        guard let firstKept = kept.last,
+              let start = firstKept.request?.sequenceIndex ?? firstKept.allActivities.first?.sequenceIndex,
+              input.items.lazy.filter({ $0.sequenceIndex < start })
+              .elementsEqual(session.items.lazy.filter { $0.sequenceIndex < start })
+        else { return nil }
+        earlier.turns.removeLast(kept.count)
+        return AgentTranscriptIO.workingSourceItems(from: earlier, preservingLiveInputFrom: input.items)
+            + session.items.filter { $0.sequenceIndex >= start }
     }
 
     static func applyRebuild(
         _ output: RebuildOutput,
         from input: RebuildInput,
         newerOutput: AgentPendingSourceItemsMutationSummary?,
+        trimmedItems: [AgentChatItem]?,
         to session: AgentTabSession
     ) {
         let workingItemsSnapshot = input.items
@@ -617,6 +616,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         #if DEBUG || EDIT_FLOW_PERF
             let livePerformanceSnapshot = session.transcriptPerformanceSnapshot
         #endif
+        let localInputs = (index: session.localInputIndex, isPending: session.localInputCanonicalCommitPending)
         applyBuiltTranscriptPresentation(
             builtPresentation,
             reconcilesQuietSourceRetirement: pendingMutationSummary?.containsStructuralMutation != false
@@ -625,6 +625,19 @@ package enum AgentSessionTranscriptRefreshRuntime {
             syncState: input.syncState,
             to: session
         )
+        if newerOutput?.allowsIncrementalFinalTurnRebuild == false {
+            // This result does not know the newest messages, so it must not mark them as deleted.
+            session.localInputIndex = localInputs.index
+            session.localInputCanonicalCommitPending = localInputs.isPending
+        }
+        if let trimmedItems {
+            let removedCount = session.items.count - trimmedItems.count
+            session.setItemsSilentlyForRetentionCompaction(trimmedItems)
+            // Trimming clears the pending changes, but the next rebuild still needs them.
+            remainingChanges?.shiftTowardsStart(by: removedCount)
+            session.pendingSourceItemsMutationSummary = remainingChanges
+            session.pendingDerivedTranscriptRefreshReason = .liveMutation
+        }
         let hasCompactedTranscriptPrefix = builtPresentation.transcript.compactionFrontier != nil
             || builtPresentation.transcript.turns.contains { $0.retentionTier != .full }
         let canReconcileForStandardRetention = (!session.runState.isActive || hasCompactedTranscriptPrefix)
@@ -677,10 +690,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             else {
                 return false
             }
-            markDerivedTranscriptSynchronized(
-                for: session,
-                projectionProtection: builtPresentation.projectionProtection
-            )
+            markDerivedTranscriptSynchronized(for: session)
             return true
         }()
         if !didApplyIncrementalSummaryOnlyCompaction,
@@ -697,10 +707,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 )
             if canApplyWorkingItems, trimmedWorkingItems != session.items {
                 session.setItemsSilentlyForRetentionCompaction(trimmedWorkingItems)
-                markDerivedTranscriptSynchronized(
-                    for: session,
-                    projectionProtection: builtPresentation.projectionProtection
-                )
+                markDerivedTranscriptSynchronized(for: session)
             }
         }
         #if DEBUG || EDIT_FLOW_PERF
@@ -824,27 +831,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         return nil
     }
 
-    package nonisolated static func transcriptProjectionProtection(
-        for transcript: AgentTranscript,
-        viewportState: AgentTranscriptViewportState
-    ) -> AgentTranscriptProjectionProtection {
-        guard !transcript.turns.isEmpty else { return .none }
-        return AgentTranscriptProjectionBuilder.projectionProtection(
-            for: transcript,
-            viewportState: viewportState
-        )
-    }
-
-    package static func transcriptProjectionProtection(
-        for session: AgentTabSession,
-        transcript: AgentTranscript? = nil
-    ) -> AgentTranscriptProjectionProtection {
-        transcriptProjectionProtection(
-            for: transcript ?? session.transcript,
-            viewportState: session.transcriptViewportState
-        )
-    }
-
     private nonisolated static func persistableSnapshot(
         from transcript: AgentTranscript,
         previousSanitizedTranscript: AgentTranscript?,
@@ -878,16 +864,14 @@ package enum AgentSessionTranscriptRefreshRuntime {
         for session: AgentTabSession,
         workingItems: [AgentChatItem],
         existingTranscript: AgentTranscript,
-        importPolicy: AgentTranscriptImportPolicy,
-        projectionProtection: AgentTranscriptProjectionProtection
+        importPolicy: AgentTranscriptImportPolicy
     ) -> AgentPersistableTranscriptSnapshot {
         let transcriptSnapshot = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
             existingTranscript: existingTranscript,
             workingItems: workingItems,
             terminalState: session.runState,
             nextSequenceIndex: session.nextSequenceIndex,
-            policy: importPolicy,
-            protection: projectionProtection
+            policy: importPolicy
         )
         return Self.persistableSnapshot(
             from: transcriptSnapshot,
@@ -896,18 +880,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
         )
     }
 
-    package static func canReuseDerivedTranscriptForSave(
-        for session: AgentTabSession,
-        projectionProtection: AgentTranscriptProjectionProtection
-    ) -> Bool {
-        session.derivedTranscriptSyncState == AgentSessionTranscriptRuntime.syncState(
-            for: session,
-            projectionProtection: projectionProtection
-        )
-    }
-
-    static func isDerivedTranscriptCurrent(for session: AgentTabSession) -> Bool {
-        canReuseDerivedTranscriptForSave(for: session, projectionProtection: transcriptProjectionProtection(for: session))
+    package static func isDerivedTranscriptCurrent(for session: AgentTabSession) -> Bool {
+        session.derivedTranscriptSyncState == AgentSessionTranscriptRuntime.syncState(for: session)
     }
 
     private static func appliedTranscriptSnapshot(for session: AgentTabSession) -> AgentPersistableTranscriptSnapshot {
@@ -930,7 +904,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             turnProjectionCaches: session.turnProjectionCaches,
             archivedSnapshot: session.archivedTranscriptSnapshot,
             reusesPreviousArchive: false,
-            projectionProtection: session.transcriptProjectionProtection,
             canonicalVisibleRowCount: session.transcriptCanonicalVisibleRowCount,
             projectionCounts: session.transcriptProjectionCounts,
             analyticsSnapshot: session.transcriptAnalyticsSnapshot,
@@ -972,10 +945,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         isColdLoad: Bool = false
     ) -> AgentBuiltTranscriptPresentation {
         let canonicalSourceItems = sourceItems ?? session.items
-        let projectionProtection = transcriptProjectionProtection(
-            for: session,
-            transcript: transcript
-        )
         let builtPresentation = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
             from: transcript,
             sourceItems: canonicalSourceItems,
@@ -987,8 +956,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             previousSanitizedTranscript: session.transcript,
             previousBaseProjection: session.baseTranscriptProjection,
             previousTurnProjectionCaches: session.turnProjectionCaches,
-            previousProjectionProtection: session.transcriptProjectionProtection,
-            projectionProtection: projectionProtection,
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             isColdLoad: isColdLoad,
             quietDisplayCandidate: session.quietDisplayCandidate

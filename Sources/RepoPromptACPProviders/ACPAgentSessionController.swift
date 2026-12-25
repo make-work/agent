@@ -161,7 +161,7 @@ package actor ACPAgentSessionController {
         }
     }
 
-    /// Why an advertised provider command was refused before anything was written to the provider.
+    /// Why a prompt or an advertised command was refused before anything was written to the provider.
     package struct ProviderCommandRefusal: LocalizedError, Equatable {
         package let reason: String
         /// False when the refusal is because this controller can no longer run turns (not open, no
@@ -742,6 +742,7 @@ package actor ACPAgentSessionController {
             return runRequest.autoApproveAllToolPermissions == request.autoApproveAllToolPermissions
         }
         if provider.providerID == .grokBuild {
+            guard provider.launchKeyIsCurrent else { return false }
             // Grok full access is a launch flag and "default" sends no model RPC, so a live
             // process can never move between permission profiles or back to the provider
             // default: those transitions must build a fresh controller.

@@ -286,7 +286,9 @@ final class CodexUserMCPImportTests: XCTestCase {
             XCTAssertTrue(key.unicodeScalars.allSatisfy { $0.value >= 32 && $0.value != 127 })
         }
         let command = MCPIntegrationHelper.serverCommand.replacingOccurrences(of: "/", with: #"\u002F"#)
-        let managed = #"[mcp_servers."\U00000052epoPromptCE"]"# + "\ncommand = \"\(command)\"\ntool_timeout_sec = 1\n"
+        let firstLetter = try XCTUnwrap(ownServer.unicodeScalars.first)
+        let escapedServer = String(format: #"\U%08X"#, firstLetter.value) + ownServer.dropFirst()
+        let managed = "[mcp_servers.\"\(escapedServer)\"]\ncommand = \"\(command)\"\ntool_timeout_sec = 1\n"
         let repaired = CodexIntegrationConfiguration.mutatedToolTimeoutConfigContent(from: managed)
         XCTAssertTrue(repaired.foundTarget)
         XCTAssertTrue(repaired.changed)

@@ -637,7 +637,10 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
                 let target = try XCTUnwrap(window.workspaceManager.workspace(withID: workspace.id))
                 _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "sharedRanges")
                 await window.awaitWorkspaceRuntimeSyncForTesting()
+                // The window that moves a tab's ranges passes them on to the other registered windows.
+                WindowStatesManager.shared.registerWindowState(window)
             }
+            defer { windows.forEach { WindowStatesManager.shared.unregisterWindowState($0) } }
             let store = try XCTUnwrap(windows[0].activeWorkspaceRuntime).fileContextStore
             XCTAssertTrue(windows[1].workspaceFileContextStore === store)
             let roots = await store.rootRecords(forRootFolderPaths: [repo.path])
@@ -666,6 +669,79 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
                 }
             }
             for window in windows {
+                await window.domainWorkspacePresentationBridgeForTesting?.stopAndJoinForTesting()
+                await window.tearDown()
+            }
+        }
+    #endif
+
+    #if DEBUG
+        func testSavedLineRangesSurviveOpeningASecondWindowAndSwitchingProjects() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let repo = fixture.root.appendingPathComponent("ranges-repo", isDirectory: true)
+            let otherRepo = fixture.root.appendingPathComponent("other-repo", isDirectory: true)
+            for directory in [repo, otherRepo] {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            let file = repo.appendingPathComponent("Ranges.swift")
+            try Data((1 ... 12).map { "line \($0)" }.joined(separator: "\n").utf8).write(to: file)
+
+            let runtime = fixture.makeRuntime()
+            try await runtime.start()
+            defer { Task { _ = await runtime.shutdown() } }
+            let ranges = [LineRange(start: 5, end: 6)]
+            var tab = ComposeTabState(name: "Ranges")
+            tab.selection = StoredSelection(selectedPaths: [file.path], slices: [file.path: ranges])
+            let project = WorkspaceModel(
+                name: "Ranges", repoPaths: [repo.path], isSavedWorkspace: true,
+                composeTabs: [tab], activeComposeTabID: tab.id
+            )
+            let other = WorkspaceModel(name: "Other", repoPaths: [otherRepo.path], isSavedWorkspace: true)
+            for workspace in [project, other] {
+                _ = try await fixture.create(workspace, in: runtime)
+            }
+            let sequence = await runtime.workspaceStore.snapshot().publicationSequence
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+            let identity = WorkspaceSelectionIdentity(workspaceID: project.id, tabID: tab.id)
+
+            func open(_ workspaceID: UUID, in window: WindowState) async throws {
+                let target = try XCTUnwrap(window.workspaceManager.workspace(withID: workspaceID))
+                // Leaving a project saves it, as in the app.
+                let result = await window.workspaceManager.switchWorkspace(to: target, saveState: true, reason: "lineRanges")
+                XCTAssertTrue(result.didSwitch)
+                await window.awaitWorkspaceRuntimeSyncForTesting()
+                await window.workspaceFilesViewModel.waitForPendingPresentationTasks()
+                // The app copies the window's selection into its open tab shortly after opening.
+                window.workspaceManager.publishActiveComposeTabSnapshot()
+            }
+            func assertRangesKept(in windows: [WindowState], _ step: String, line: UInt = #line) throws {
+                for window in windows {
+                    let shown = window.workspaceFilesViewModel.snapshotSelection().slices
+                    XCTAssertEqual(Array(shown.values), [ranges], "on screen after \(step)", line: line)
+                    let saved = try XCTUnwrap(window.workspaceManager.composeTab(for: identity), "tab missing", line: line)
+                    XCTAssertEqual(Array(saved.selection.slices.values), [ranges], "in the tab after \(step)", line: line)
+                }
+            }
+
+            let first = WindowState(domainRuntime: runtime)
+            let second = WindowState(domainRuntime: runtime)
+            for window in [first, second] {
+                _ = await window.domainWorkspacePresentationBridgeForTesting?.waitUntilProjected(through: sequence)
+            }
+            try await open(project.id, in: first)
+            try assertRangesKept(in: [first], "opening the project")
+            try await open(project.id, in: second)
+            try assertRangesKept(in: [first, second], "opening a second window")
+            try await open(other.id, in: first)
+            let away = try XCTUnwrap(first.workspaceManager.composeTab(for: identity))
+            XCTAssertEqual(Array(away.selection.slices.values), [ranges], "in the tab while another project is open")
+            try await open(project.id, in: first)
+            try assertRangesKept(in: [first, second], "switching away and back")
+
+            for window in [first, second] {
                 await window.domainWorkspacePresentationBridgeForTesting?.stopAndJoinForTesting()
                 await window.tearDown()
             }

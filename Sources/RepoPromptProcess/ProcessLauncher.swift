@@ -85,8 +85,7 @@ package enum ProcessLauncher {
         workingDirectory: String?,
         purpose: Purpose = .provider,
         allowsProviderProcessLaunchForTesting: Bool = false,
-        mergeStandardError: Bool = false,
-        terminalDescriptor: Int32? = nil
+        mergeStandardError: Bool = false
     ) throws -> SpawnedProcess {
         try spawn(
             command: command,
@@ -95,7 +94,6 @@ package enum ProcessLauncher {
             workingDirectory: workingDirectory,
             initializationFailure: nil,
             mergeStandardError: mergeStandardError,
-            terminalDescriptor: terminalDescriptor,
             purpose: purpose,
             allowsProviderProcessLaunchForTesting: allowsProviderProcessLaunchForTesting
         )
@@ -142,7 +140,6 @@ package enum ProcessLauncher {
         workingDirectory: String?,
         initializationFailure: InitializationFailure?,
         mergeStandardError: Bool = false,
-        terminalDescriptor: Int32? = nil,
         purpose: Purpose,
         allowsProviderProcessLaunchForTesting: Bool
     ) throws -> SpawnedProcess {
@@ -236,12 +233,12 @@ package enum ProcessLauncher {
             }
         }
 
-        try checkFileAction("adddup2(stdin)", result: posix_spawn_file_actions_adddup2(&fileActions, terminalDescriptor ?? stdinPipe[0], STDIN_FILENO))
-        try checkFileAction("adddup2(stdout)", result: posix_spawn_file_actions_adddup2(&fileActions, terminalDescriptor ?? stdoutPipe[1], STDOUT_FILENO))
+        try checkFileAction("adddup2(stdin)", result: posix_spawn_file_actions_adddup2(&fileActions, stdinPipe[0], STDIN_FILENO))
+        try checkFileAction("adddup2(stdout)", result: posix_spawn_file_actions_adddup2(&fileActions, stdoutPipe[1], STDOUT_FILENO))
         // Combined capture must share the child's actual pipe, preserving write order.
         // The returned stderr reader is an empty, independently owned pipe in this mode.
         let stderrWriter = mergeStandardError ? stdoutPipe[1] : stderrPipe[1]
-        try checkFileAction("adddup2(stderr)", result: posix_spawn_file_actions_adddup2(&fileActions, terminalDescriptor ?? stderrWriter, STDERR_FILENO))
+        try checkFileAction("adddup2(stderr)", result: posix_spawn_file_actions_adddup2(&fileActions, stderrWriter, STDERR_FILENO))
         try checkFileAction("addclose(stdin write)", result: posix_spawn_file_actions_addclose(&fileActions, stdinPipe[1]))
         try checkFileAction("addclose(stdout read)", result: posix_spawn_file_actions_addclose(&fileActions, stdoutPipe[0]))
         try checkFileAction("addclose(stderr read)", result: posix_spawn_file_actions_addclose(&fileActions, stderrPipe[0]))

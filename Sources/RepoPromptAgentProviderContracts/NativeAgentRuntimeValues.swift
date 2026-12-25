@@ -1,6 +1,5 @@
 import Foundation
 import RepoPromptDomainRuntime
-import RepoPromptProviderQuota
 
 package enum NativeAgentRuntimeTurnStatus: Equatable {
     case completed
@@ -135,7 +134,6 @@ package struct NativeAgentRuntimeRuntimeInitStatus: Equatable {
 
 package enum NativeAgentRuntimeEvent {
     case stream(RepoPromptDomainRuntime.AIStreamResult)
-    case rateLimit(ClaudeProviderQuotaObservation)
     case runtimeInit(NativeAgentRuntimeRuntimeInitStatus)
     case approvalRequest(AgentApprovalRequest)
     case approvalCancelled(requestID: String)
@@ -180,6 +178,7 @@ package enum NativeAgentRuntimeControllerError: Error, LocalizedError {
     case controlRequestTimedOut(requestID: String)
     case liveModelSwitchRequiresRestart
     case configurationNotCurrent
+    case launchKeyDeleted
     /// Cancellation observed at the proof-bearing send entry, before any user-message write.
     case cancelledBeforeWrite
     /// Cooperative mid-turn steering was requested on a runtime that has not negotiated support.
@@ -201,6 +200,8 @@ package enum NativeAgentRuntimeControllerError: Error, LocalizedError {
             "Claude dispatch was cancelled before writing. No message was sent."
         case .configurationNotCurrent:
             "Claude model configuration is not current. No message was sent; retry the turn."
+        case .launchKeyDeleted:
+            "The API key this chat was using has been deleted. Save a key in Settings and restart the app to continue."
         case .cooperativeSteeringUnsupported:
             "Claude cooperative steering is not supported by the current runtime. No message was sent; retry the turn."
         case .liveModelSwitchRequiresRestart:

@@ -105,6 +105,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
     private final class RunningChat {
         let f: Fixture
         var written: [[String]] = []
+        var writtenNames: [String] = []
         var onWorkspaceRead: () -> Void = {}
         var onWrite: () -> Void = {}
         /// The save prepares its transcript after this check, without a suspension in between.
@@ -126,6 +127,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             persistence.saver = { [unowned self] payload, workspace, count in
                 let transcript = try XCTUnwrap(payload.transcript)
                 written.append(AgentTranscriptIO.flattenFullTranscript(transcript).map(\.text))
+                writtenNames.append(payload.name)
                 onWrite()
                 return try await AgentSessionDataService.shared.saveAgentSession(
                     payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
@@ -169,6 +171,83 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         XCTAssertEqual(chat.written.first?.contains("Output 0"), true)
         XCTAssertFalse(chat.f.session.isDirty)
         try await chat.assertSaved(output)
+    }
+
+    func testOlderSaveHeldInAWorkspaceReadNeverReplacesANewerOne() async throws {
+        for renamesMeanwhile in [false, true] {
+            let chat = try RunningChat()
+            defer { chat.f.cleanUp() }
+            let f = chat.f
+            let tabID = f.session.tabID
+            f.placement.workspace.composeTabs = [ComposeTabState(id: tabID, name: "First name")]
+            try f.placement.writeDocument()
+            let read = TestReleaseFence(name: "older save checks its workspace before writing")
+            defer { read.release() }
+            var isPrepared = false
+            var hasHeldASave = false
+            f.scope.persistence.composition?.canonicalDisplayName = { workspace, tabID in
+                isPrepared = true
+                return (workspace as? WorkspaceModel)?.composeTabs.first { $0.id == tabID }?.name
+            }
+            f.scope.persistence.composition?.canonicalStorage = .init(workspaceID: f.placement.workspace.id, snapshot: { _ in
+                let snapshot = try? f.placement.snapshot()
+                if isPrepared, !hasHeldASave {
+                    hasHeldASave = true
+                    await read.enterAndWait()
+                }
+                return snapshot
+            })
+
+            chat.append("Older output")
+            await read.waitUntilEntered()
+            chat.append("Newer output")
+            if renamesMeanwhile {
+                f.placement.workspace.composeTabs[0].name = "Second name"
+                try f.placement.writeDocument()
+            }
+            // Only the older save is held, so without the queue this one would be written first.
+            _ = await f.scope.persistence.saveSession(for: tabID)
+            read.release()
+            try await f.settleSaves()
+
+            let name = renamesMeanwhile ? "Second name" : "First name"
+            XCTAssertEqual(Set(chat.writtenNames), [name], "A save prepared with an older name must not be written")
+            XCTAssertEqual(chat.written.map(\.count), chat.written.map(\.count).sorted(), "A later write must not have less output")
+            try await f.assertSaved(
+                name: name, messages: ["Persist me without a window", "A real saved response", "Older output", "Newer output"]
+            )
+        }
+    }
+
+    /// The test holds the main thread, so a read that needs it can only time out.
+    func testSaveDecodesTheNewestWorkspaceOffTheMainThread() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let older = try f.placement.snapshot()
+        f.placement.workspace.name = "Renamed during the first decode"
+        let newer = try f.placement.snapshot()
+        let reads = Reads()
+        let storage = AgentSessionPersistenceRuntime.CanonicalStorage(
+            workspaceID: f.placement.workspace.id, snapshot: { @Sendable _ in reads.next() == 1 ? older : newer }
+        )
+        let done = DispatchSemaphore(value: 0)
+        let workspaceID = f.placement.workspace.id
+        Task.detached {
+            reads.name = await storage.readWorkspace(workspaceID)?.name
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(reads.name, "Renamed during the first decode")
+    }
+
+    /// Used by one task at a time.
+    private final class Reads: @unchecked Sendable {
+        private var count = 0
+        var name: String?
+        func next() -> Int {
+            count += 1
+            return count
+        }
     }
 
     func testSecondStructuralChangeInARowGetsACompleteSave() async throws {
@@ -414,7 +493,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         await save.value
         XCTAssertNil(owner, "Completed source work does not retain a hidden owner")
         XCTAssertFalse(session.isDirty)
-        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session)))
+        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session))
         let saved = try await AgentSessionDataService.shared.loadAgentSession(id: XCTUnwrap(session.activeAgentSessionID), for: workspace)
         XCTAssertEqual(saved?.effectiveItemCount, 3)
     }
@@ -429,7 +508,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         session.appendItem(.init(kind: .assistant, text: "Second", sequenceIndex: 1))
         XCTAssertEqual(session.derivedTranscriptRefreshGeneration, generation)
         await refresh.value
-        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session)))
+        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session))
         session.appendItem(.init(kind: .assistant, text: "Old object", sequenceIndex: 2))
         let staleRefresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
         let replacement = scope.makeSession(tabID: session.tabID)
@@ -449,7 +528,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         session.appendItem(.init(kind: .assistant, text: "Readmitted", sequenceIndex: 4))
         let readmittedRefresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
         await readmittedRefresh.value
-        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: session)))
+        XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session))
     }
 
     func testObservedRunStateHonorsRestorationAndCanPersistDuringOriginatingDrain() async throws {
@@ -1160,7 +1239,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         ))
         let prepared = try await AgentSessionDataService.shared.preparePersistedHydration(AgentSessionHydrationRequest(
             workspace: f.placement.workspace, tabID: session.tabID, sessionID: sessionID,
-            resolvedDisplayName: f.placement.tabName, hasPendingQuestionUI: false, transcriptViewportState: .liveBottom,
+            resolvedDisplayName: f.placement.tabName, hasPendingQuestionUI: false,
             isCompressedHistoryRevealed: false, initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
         ))
         let payload = try XCTUnwrap(prepared)
@@ -1273,6 +1352,25 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         var tabName = "Headless persistence"
         init(_ workspace: WorkspaceModel) {
             self.workspace = workspace
+        }
+
+        /// A chat is only saved into a registered project whose document is on disk.
+        func writeDocument() throws {
+            let document = try snapshot().document
+            try FileManager.default.createDirectory(
+                at: document.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            try document.documentBytes.write(to: document.fileURL, options: .atomic)
+        }
+
+        func snapshot() throws -> DomainWorkspaceSnapshot {
+            let root = try XCTUnwrap(workspace.customStoragePath)
+            return try .init(
+                document: .decode(
+                    documentBytes: JSONEncoder().encode(workspace), fileURL: root.appendingPathComponent("workspace.json")
+                ),
+                revisions: .init(workingRevision: 1, savedRevision: 1, dirtyRevision: nil), health: .writable, contexts: []
+            )
         }
     }
 

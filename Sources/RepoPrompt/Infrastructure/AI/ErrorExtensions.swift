@@ -8,6 +8,7 @@ import Foundation
 import RepoPromptAIContracts
 import RepoPromptFoundation
 import RepoPromptSecureStorage
+import RepoPromptShared
 import SwiftAnthropic
 import SwiftOpenAI
 
@@ -57,7 +58,8 @@ extension Error {
 
         // Secure-storage errors already provide sanitized, actionable messages.
         if let keychainError = self as? KeychainService.KeychainError {
-            return [keychainError.errorDescription, keychainError.recoverySuggestion]
+            let appName = MCPFilesystemIdentity.current.productDisplayName
+            return [keychainError.errorDescription, keychainError.recoverySuggestion(appName: appName)]
                 .compactMap(\.self)
                 .joined(separator: " ")
         }

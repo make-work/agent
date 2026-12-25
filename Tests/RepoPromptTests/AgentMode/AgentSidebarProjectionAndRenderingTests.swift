@@ -1870,7 +1870,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
     private func sidebar(for state: WindowState, tabID: UUID) -> AgentModeSessionsSidebarView {
         AgentModeSessionsSidebarView(
             rootsStore: AgentWorkspaceRootsSidebarStore(
-                rootProjections: { [] }, rootChanges: Empty<Void, Never>().eraseToAnyPublisher(),
+                roots: { [] }, rootChanges: Empty<Void, Never>().eraseToAnyPublisher(),
                 workspaceManager: state.workspaceManager, windowID: state.windowID
             ),
             agentModeVM: state.agentModeViewModel, sidebarUI: state.agentModeViewModel.ui.sessionSidebar,

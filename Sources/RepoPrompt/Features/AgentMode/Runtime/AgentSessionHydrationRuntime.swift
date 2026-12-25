@@ -278,8 +278,7 @@ enum AgentSessionHydrationRuntime {
                 nextSequenceIndex: payload.transcript.nextSequenceIndex,
                 runState: payload.normalizedRunState,
                 selectedAgent: payload.normalizedSelection.agent,
-                hidePendingQuestionToolCall: payload.preparedWithPendingQuestionUI,
-                projectionProtection: payload.builtPresentation.projectionProtection
+                hidePendingQuestionToolCall: payload.preparedWithPendingQuestionUI
             )
         } else {
             nil

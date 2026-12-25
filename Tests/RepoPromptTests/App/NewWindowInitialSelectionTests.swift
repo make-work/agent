@@ -2154,6 +2154,9 @@ import XCTest
                     let id = child.command.identity.sessionID
                     let session = child.command.writer.session
                     fixture.ownSavedHostForCleanup(child.host, sessionID: id)
+                    // The app releases a finished child without an owner, or hands it to the window that
+                    // shows it. An open preparation holds that back until the retirement below.
+                    WindowStatesManager.shared.beginPreparedOversightPreparation(id)
                     do {
                         try await fixture.awaitCaughtUpWithCatalogBaseline(window)
                         let tabs = try XCTUnwrap(manager.activeWorkspace?.composeTabs)
@@ -2191,9 +2194,11 @@ import XCTest
                         XCTAssertNil(vm.sessions[session.tabID])
                         XCTAssertTrue(child.command.writer.isCurrent)
                     } catch {
+                        WindowStatesManager.shared.endPreparedOversightPreparation(id)
                         await child.discardIfProvisional()
                         throw error
                     }
+                    WindowStatesManager.shared.endPreparedOversightPreparation(id)
                     let drain = WindowStatesManager.shared.startSavedHostRetirement(child.host, sessionID: id, destructive: false)
                     let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
                     XCTAssertEqual(outcome, .released)

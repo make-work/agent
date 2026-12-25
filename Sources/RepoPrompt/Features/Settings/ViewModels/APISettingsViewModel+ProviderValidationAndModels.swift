@@ -29,13 +29,24 @@ extension APISettingsViewModel {
         {
             throw ProviderEndpointConsent.ValidationError.invalidEndpoint
         }
-        let base = normalizedOpenAIBaseURL(openAIBaseURL)
+        let (base, version) = normalizedOpenAIBaseURLAndVersion(openAIBaseURL)
+        /// Only the key is saved here, and chats send it to the saved address. The field shows no saved version.
+        func requireSavedAddress() throws {
+            let saved = normalizedOpenAIBaseURLAndVersion(UserDefaults.standard.string(forKey: "customBaseURLOpenAI"))
+            let savedVersion = UserDefaults.standard.string(forKey: "customOpenAIVersionOverride") ?? saved.1 ?? "v1"
+            guard base == saved.0, version == nil || version == savedVersion else {
+                throw AIProviderError.invalidConfiguration(detail: "Save the new Base URL first, then the key.")
+            }
+        }
+        try requireSavedAddress()
         let ok = try await aiQueriesService.testOpenAIAPI(
             with: trimmed,
             baseURL: base.isEmpty ? nil : base,
             httpCredentialConsentEndpoint: openAIHTTPConsentEndpoint
         )
         if ok {
+            // Another window can save a different address during the test.
+            try requireSavedAddress()
             try await keyManager.saveAPIKey(trimmed, for: .openAI)
             openAIApiKey = trimmed
             isOpenAIKeyValid = true
@@ -215,23 +226,12 @@ extension APISettingsViewModel {
         }
 
         turnOn(.openRouter, connecting: .openRouter)
-        do {
-            try await keyManager.saveAPIKey(trimmedKey, for: .openRouter)
-            await fetchOpenRouterModels()
-
-            if fetchedOpenRouterModels.isEmpty {
-                isOpenRouterKeyValid = false
-                try? await keyManager.deleteAPIKey(for: .openRouter)
-                return false
-            } else {
-                isOpenRouterKeyValid = true
-                return true
-            }
-        } catch {
-            isOpenRouterKeyValid = false
-            try? await keyManager.deleteAPIKey(for: .openRouter)
-            throw error
-        }
+        await fetchOpenRouterModels()
+        isOpenRouterKeyValid = false
+        guard !fetchedOpenRouterModels.isEmpty else { return false }
+        try await keyManager.saveAPIKey(trimmedKey, for: .openRouter)
+        isOpenRouterKeyValid = true
+        return true
     }
 
     /// Method to update OpenRouter configuration
@@ -856,11 +856,6 @@ extension APISettingsViewModel {
     // MARK: - Remote-model fetch helpers
 
     // SEARCH-HELPER: OpenAI Base URL, Custom Base URL, Normalization
-    func normalizedOpenAIBaseURL(_ raw: String) -> String {
-        let (base, _) = normalizedOpenAIBaseURLAndVersion(raw)
-        return base
-    }
-
     func normalizedOpenAIBaseURLAndVersion(_ raw: String?) -> (String, String?) {
         let (u, v) = OpenAIURLHelper.splitBaseURLAndVersion(raw)
         return (u?.absoluteString ?? "", v)

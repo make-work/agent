@@ -451,7 +451,6 @@ extension AgentModeViewModel {
 
     struct ActiveTranscriptFollowBindingState: Equatable {
         var tabID: UUID?
-        var viewportState: AgentTranscriptViewportState = .liveBottom
         var armingState: AgentTranscriptAutoFollowArmingState = .armed
     }
 

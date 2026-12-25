@@ -350,10 +350,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             break
         case .userInitiated:
             globalDefaults.didUserSetDiscoverAgentDefaults = true
-        case .automaticSeed:
-            if globalDefaults.didUserSetDiscoverAgentDefaults != true {
-                globalDefaults.didUserSetDiscoverAgentDefaults = false
-            }
         }
 
         recordAgentModelsProfileWriteDiagnostic(
@@ -536,12 +532,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     ) {
         // The write durably commits the displayed Context Builder agent+model alongside the pin,
         // so it must claim user ownership exactly as the existing Context Builder model setters
-        // do. With `.preserveExistingOwnership` the global ownership flag stays false, automatic
-        // recommendation application stays eligible, it moves the Context Builder model, and
-        // profile coherence then drops the bucket — silently erasing the pin the user just set.
-        // Skip a no-op. `.userInitiated` claims user ownership of the Context Builder defaults,
-        // so writing it for a click that changes nothing would silently revoke automatic
-        // recommendation eligibility.
+        // do. Skip a no-op: a click that changes nothing must not claim ownership.
         let current = agentModelsProfile(for: scope)
         let next = current.replacingContextBuilderModelParameter(
             selections,
@@ -1169,89 +1160,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         updateAgentModeScalar(commit: commit) { settings in
             settings.codexToolSuggestionsEnabled = enabled
         }
-    }
-
-    package func codexUsageQuotaEnabled() -> Bool {
-        scalarPreferences.agentMode?.codexUsageQuotaEnabled ?? false
-    }
-
-    package func setCodexUsageQuotaEnabled(_ enabled: Bool, commit: Bool = true) {
-        updateAgentModeScalar(commit: commit) { $0.codexUsageQuotaEnabled = enabled }
-    }
-
-    package func antigravityUsageQuotaEnabled() -> Bool {
-        scalarPreferences.agentMode?.antigravityUsageQuotaEnabled ?? false
-    }
-
-    package func setAntigravityUsageQuotaEnabled(_ enabled: Bool) {
-        updateAgentModeScalar(commit: true) { $0.antigravityUsageQuotaEnabled = enabled }
-    }
-
-    package func claudeUsageQuotaEnabled() -> Bool {
-        scalarPreferences.agentMode?.claudeUsageQuotaEnabled ?? false
-    }
-
-    package func setClaudeUsageQuotaEnabled(_ enabled: Bool, commit: Bool = true) {
-        updateAgentModeScalar(commit: commit) { $0.claudeUsageQuotaEnabled = enabled }
-    }
-
-    /// Master presentation switch. An explicit choice wins; otherwise users who opted into
-    /// either legacy per-provider surface keep seeing usage. This is a pure read: it neither
-    /// persists the derived value nor authorizes any acquisition source.
-    package func usageLimitsDisplayEnabled() -> Bool {
-        Self.resolvedUsageLimitsDisplayEnabled(scalarPreferences.agentMode)
-    }
-
-    package nonisolated static func resolvedUsageLimitsDisplayEnabled(
-        _ settings: GlobalScalarPreferences.AgentModeSettings?
-    ) -> Bool {
-        if let explicit = settings?.usageLimitsDisplayEnabled { return explicit }
-        return settings?.codexUsageQuotaEnabled == true || settings?.claudeUsageQuotaEnabled == true
-    }
-
-    package func setUsageLimitsDisplayEnabled(_ enabled: Bool, commit: Bool = true) {
-        updateAgentModeScalar(commit: commit) { $0.usageLimitsDisplayEnabled = enabled }
-    }
-
-    /// UI-only consent record. Deliberately has no MCP writer.
-    package func claudeCLIUsageGrant() -> ClaudeCLIUsageGrant? {
-        scalarPreferences.agentMode?.claudeCLIUsageGrant
-    }
-
-    package func setClaudeCLIUsageGrant(_ grant: ClaudeCLIUsageGrant?, commit: Bool = true) {
-        updateAgentModeScalar(commit: commit) { $0.claudeCLIUsageGrant = grant }
-    }
-
-    /// The Claude usage display the user already set up: usage display on, and a ready CLI
-    /// usage grant for this credential profile. This is the consent that lets passive run
-    /// telemetry refresh the *displayed* Claude usage.
-    package func claudeUsageDisplayConsented(profileID: String) -> Bool {
-        guard usageLimitsDisplayEnabled(), let grant = claudeCLIUsageGrant() else { return false }
-        return grant.isReady && grant.applies(toProfileID: profileID)
-    }
-
-    /// Whether first-party Claude runs record their own SDK `rate_limit_event` stream output.
-    ///
-    /// Either the diagnostics toggle (`claudeUsageQuotaEnabled`, unchanged meaning) or the
-    /// connected Claude usage display is sufficient. The events are part of the run's own
-    /// output: recording them starts no read, process, or request and touches no credential,
-    /// so the display connection the user already granted covers showing them. They remain
-    /// display-only; routing and balancing never consume SDK telemetry.
-    package func claudeRunTelemetryRecordingEnabled(profileID: String) -> Bool {
-        claudeUsageQuotaEnabled() || claudeUsageDisplayConsented(profileID: profileID)
-    }
-
-    /// UI-only, separately disclosed background acquisition consent. Not routing policy.
-    package func setClaudeBalancingRefreshGrant(_ grant: ClaudeCLIUsageGrant?, commit: Bool = true) {
-        updateAgentModeScalar(commit: commit) { $0.claudeBalancingRefreshGrant = grant }
-    }
-
-    package func claudeAccountUsageGrant() -> ClaudeAccountUsageGrant? {
-        scalarPreferences.agentMode?.claudeAccountUsageGrant
-    }
-
-    package func setClaudeAccountUsageGrant(_ grant: ClaudeAccountUsageGrant?, commit: Bool = true) {
-        updateAgentModeScalar(commit: commit) { $0.claudeAccountUsageGrant = grant }
     }
 
     package func globalCodexHookApprovalStrictModeEnabled() -> Bool {
@@ -1936,8 +1844,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     /// Publishes `objectWillChange` when `globalDefaults` changed and persists if `commit`.
     /// Centralizes the publish-on-mutate contract for the global-defaults surface (Context
-    /// Builder agent, MCP role overrides, recommendation provider filter) so any change
-    /// propagates to every observing window; route all `globalDefaults` mutations through here.
+    /// Builder agent, MCP role overrides) so any change propagates to every observing window;
+    /// route all `globalDefaults` mutations through here.
     package func persistGlobalDefaultsChange(before: GlobalDefaults, commit: Bool) {
         // Direct `globalDefaults` writers (the legacy Context Builder selection setters, reached
         // from `app_settings` and window settings) bypass profile normalization. Normalization
@@ -1960,7 +1868,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     /// Returns the raw persisted global Context Builder selection without synthesizing a fallback.
     /// Startup restoration needs to distinguish a real saved value from the catalog's historical
-    /// Claude Code / Opus default so it can validate availability and use recommendations instead.
+    /// Claude Code / Opus default so it can validate availability and use a fallback instead.
     package func persistedGlobalContextBuilderAgentSelection() -> (agentRaw: String?, modelRaw: String?) {
         guard let agentRaw = globalDefaults.discoverAgentRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !agentRaw.isEmpty
@@ -1972,26 +1880,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         return (agentRaw, modelRaw?.isEmpty == false ? modelRaw : nil)
     }
 
-    /// Returns whether the user has explicitly set the global Context Builder agent defaults.
-    /// Used by recommendation engine to determine if auto-apply should be allowed.
-    /// NOTE: For existing installs, `didUserSetDiscoverAgentDefaults` will be nil but
-    /// they may already have a configured selection. We treat nil + existing selection
-    /// as "user-defined" to avoid overwriting their settings via auto-apply.
-    package var hasUserSetGlobalContextBuilderAgentDefaults: Bool {
-        // Explicit true = definitely user-set
-        if globalDefaults.didUserSetDiscoverAgentDefaults == true {
-            return true
-        }
-        // nil (legacy) + existing selection = treat as user-set to be safe
-        if globalDefaults.didUserSetDiscoverAgentDefaults == nil,
-           globalDefaults.discoverAgentRaw != nil
-        {
-            return true
-        }
-        // false (seeded/new) or nil + no selection = not user-set
-        return false
-    }
-
     // MARK: - Helper Methods
 
     // MARK: - Global MCP Agent Role Defaults (Single Source of Truth)
@@ -2001,10 +1889,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     package func globalMCPAgentRoleOverrides() -> [String: String]? {
         normalizedRoleOverrides(globalDefaults.mcpAgentRoleOverrides)
     }
-
-    /// Updates global MCP Agent Mode role-default overrides.
-    /// Empty dictionaries are normalized to nil.
-    // MARK: - Recommendation Provider Filter (Global)
 
     private func normalizedRoleOverrides(_ overrides: [String: String]?) -> [String: String]? {
         Self.normalizedMCPAgentRoleOverrides(overrides)
@@ -2019,24 +1903,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             result[key] = value
         }
         return normalized.isEmpty ? nil : normalized
-    }
-
-    /// Check if recommendation schema version is current; if not, clear mutes across all workspaces.
-    /// Returns true if schema was updated (mutes cleared).
-    @discardableResult
-    package func ensureLatestRecommendationSchema(currentVersion: Int) -> Bool {
-        if globalDefaults.recommendationSchemaVersion != currentVersion {
-            // Clear all mutedRecommendationIDs and completion timestamps across workspaces
-            for (id, var s) in chatSettings {
-                s.mutedRecommendationIDs = nil
-                s.lastRecommendationWizardCompletedAt = nil
-                chatSettings[id] = s
-            }
-            globalDefaults.recommendationSchemaVersion = currentVersion
-            save()
-            return true
-        }
-        return false
     }
 
     private func agentModelsProfile(for scope: AgentModelsEditingScope) -> AgentModelsSettingsProfile {
@@ -2211,7 +2077,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
                 oldGlobalProfile: oldGlobalProfile,
                 oldWorkspaceSettings: oldWorkspaceSettings
             )
-            emit(.settingsInstalled)
         }
     }
 
@@ -2320,7 +2185,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
                 oldGlobalProfile: oldGlobalProfile,
                 oldWorkspaceSettings: oldWorkspaceSettings
             )
-            emit(.settingsInstalled)
             return true
         } catch {
             print("⚠️ Failed to reload global settings JSON at \(fileStore.fileURL.path): \(error)")

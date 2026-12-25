@@ -276,17 +276,26 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var acpModelParameterTracker = AgentACPModelParameterSelectionTracker()
 
     package var ephemeralToolResultPayloadByItemID: [UUID: String] {
-        get { ephemeralToolResultPayloads.payloadByItemID }
+        get {
+            ephemeralToolResultPayloads.checkChangedResults()
+            return ephemeralToolResultPayloads.payloadByItemID
+        }
         set { ephemeralToolResultPayloads.payloadByItemID = newValue }
     }
 
     package var ephemeralToolResultPayloadRevisionByItemID: [UUID: Int] {
-        get { ephemeralToolResultPayloads.revisionByItemID }
+        get {
+            ephemeralToolResultPayloads.checkChangedResults()
+            return ephemeralToolResultPayloads.revisionByItemID
+        }
         set { ephemeralToolResultPayloads.revisionByItemID = newValue }
     }
 
     package var nextEphemeralToolResultPayloadRevision: Int {
-        get { ephemeralToolResultPayloads.nextRevision }
+        get {
+            ephemeralToolResultPayloads.checkChangedResults()
+            return ephemeralToolResultPayloads.nextRevision
+        }
         set { ephemeralToolResultPayloads.nextRevision = newValue }
     }
 

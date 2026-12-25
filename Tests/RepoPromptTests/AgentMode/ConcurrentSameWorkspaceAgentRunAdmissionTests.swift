@@ -1231,6 +1231,8 @@ import XCTest
             let session = try XCTUnwrap(shared.writer.agentModeViewModel.sessions[shared.tab])
             let workspace = try XCTUnwrap(shared.writer.workspaceManager.activeWorkspace)
             session.selectedAgent = .codexExec
+            // The writer refuses a provider that is not connected, and tests have no saved connection.
+            shared.writer.apiSettingsViewModel.isCodexConnected = true
             session.installRunID(UUID())
             let run = session.beginRunAttempt(source: "closed-reader-refusal")
             session.runState = .running

@@ -93,43 +93,6 @@ extension AgentTranscriptProjectionBuilder {
         return min(standaloneToolBlockCount(for: turn), globalDetailedToolTailLimit)
     }
 
-    package static func projectionProtection(
-        for transcript: AgentTranscript,
-        viewportState: AgentTranscriptViewportState
-    ) -> AgentTranscriptProjectionProtection {
-        guard viewportState.isDetachedFromLiveBottom,
-              let authority = viewportState.effectiveDetachedAuthority
-        else {
-            return .none
-        }
-        if let targetTurnID = authority.targetID.flatMap({ turnID(for: $0, in: transcript) }) {
-            return .protectedTurn(targetTurnID)
-        }
-        if let anchorTurnID = authority.anchor.map(turnID(for:)) {
-            return .protectedTurn(anchorTurnID)
-        }
-        if let sequenceIndex = authority.sequenceIndex,
-           let sequenceTurnID = turnID(containingSequenceIndex: sequenceIndex, in: transcript)
-        {
-            return .protectedTurn(sequenceTurnID)
-        }
-        return .none
-    }
-
-    static func turnID(
-        for targetID: AgentTranscriptViewportTargetID,
-        in transcript: AgentTranscript
-    ) -> UUID? {
-        switch targetID {
-        case let .row(rowID):
-            transcript.turns.first { turn in
-                turn.request?.id == rowID || turn.allActivities.contains(where: { $0.id == rowID })
-            }?.id
-        case .block:
-            nil
-        }
-    }
-
     static func turnID(for anchor: AgentTranscriptAnchor) -> UUID {
         switch anchor {
         case let .request(turnID), let .summary(turnID), let .groupedHistory(turnID, _):
@@ -137,18 +100,6 @@ extension AgentTranscriptProjectionBuilder {
         case let .activity(turnID, _, _), let .conclusion(turnID, _):
             turnID
         }
-    }
-
-    static func turnID(
-        containingSequenceIndex sequenceIndex: Int,
-        in transcript: AgentTranscript
-    ) -> UUID? {
-        transcript.turns.first { turn in
-            if turn.request?.sequenceIndex == sequenceIndex {
-                return true
-            }
-            return turn.allActivities.contains(where: { $0.sequenceIndex == sequenceIndex })
-        }?.id
     }
 
     static func preferredDetailedToolTailLimit(for turn: AgentTranscriptTurn) -> Int {
@@ -213,40 +164,30 @@ extension AgentTranscriptProjectionBuilder {
         _ turn: AgentTranscriptTurn,
         archived: Bool,
         detailedToolTailLimit: Int,
-        context: AgentTranscriptProjectionBuildContext,
-        protectDetachedFocus: Bool
+        context: AgentTranscriptProjectionBuildContext
     ) -> [AgentTranscriptRenderBlock] {
-        let unsortedBlocks: [AgentTranscriptRenderBlock] = if protectDetachedFocus, turn.retentionTier != .archived {
+        let unsortedBlocks: [AgentTranscriptRenderBlock] = switch turn.retentionTier {
+        case .full:
             fullBlocks(
                 for: turn,
                 archived: archived,
-                detailedToolTailLimit: standaloneToolBlockCount(for: turn),
+                detailedToolTailLimit: detailedToolTailLimit,
                 context: context
             )
-        } else {
-            switch turn.retentionTier {
-            case .full:
-                fullBlocks(
-                    for: turn,
-                    archived: archived,
-                    detailedToolTailLimit: detailedToolTailLimit,
-                    context: context
-                )
-            case .condensed, .summary:
-                compactTierBlocks(
-                    for: turn,
-                    archived: archived,
-                    context: context
-                )
-            case .archived:
-                if context.replyPresentation {
-                    archivedReplyBlocks(for: turn, archived: archived, context: context)
-                } else {
-                    compactedBlocks(for: turn, archived: archived, context: context)
-                }
+        case .condensed, .summary:
+            compactTierBlocks(
+                for: turn,
+                archived: archived,
+                context: context
+            )
+        case .archived:
+            if context.replyPresentation {
+                archivedReplyBlocks(for: turn, archived: archived, context: context)
+            } else {
+                compactedBlocks(for: turn, archived: archived, context: context)
             }
         }
-        if context.replyPresentation, turn.retentionTier != .full, !protectDetachedFocus { return unsortedBlocks }
+        if context.replyPresentation, turn.retentionTier != .full { return unsortedBlocks }
         guard unsortedBlocks.count > 1 else { return unsortedBlocks }
         let sequences = unsortedBlocks.map(blockSequenceIndex)
         return unsortedBlocks.indices.sorted { lhs, rhs in

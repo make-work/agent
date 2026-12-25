@@ -1199,17 +1199,6 @@ extension WorkspaceManagerViewModel {
                     tabID: snapshot.id
                 ) ?? liveUISelection
             }
-            // Expansion comes from a Set. Equal UI emissions and saves must retain the
-            // stored order instead of treating incidental enumeration order as a content edit.
-            let expandedFolders = fileManager.snapshotExpandedFolderFullPaths()
-            if let base,
-               expandedFolders == base.expandedFolders
-               || Set(expandedFolders) == Set(base.expandedFolders)
-            {
-                snapshot.expandedFolders = base.expandedFolders
-            } else {
-                snapshot.expandedFolders = expandedFolders
-            }
             snapshot.promptText = promptViewModel.promptText
             snapshot.selectedMetaPromptIDs = promptViewModel.getSelectedPromptIDsSnapshot()
             snapshot.activeSubView = promptViewModel.storedActiveSubView
@@ -1246,20 +1235,12 @@ extension WorkspaceManagerViewModel {
         return (route.workspaceID, snapshot)
     }
 
-    /// Returns the current expanded folder paths for creating a new tab.
-    /// Inherits from live UI if active workspace, otherwise from stored tab state.
-    @MainActor
+    /// Saved expanded folders a new tab inherits. No view shows them; they are only carried through.
     func expandedFoldersSnapshotForNewTab(workspaceIndex: Int) -> [String] {
         guard workspaces.indices.contains(workspaceIndex) else { return [] }
 
         let ws = workspaces[workspaceIndex]
 
-        // Active workspace: use live snapshot from file manager
-        if ws.id == activeWorkspaceID {
-            return fileManager.snapshotExpandedFolderFullPaths()
-        }
-
-        // Inactive workspace: use stored tab state
         let activeID = ws.activeComposeTabID
         let tab = ws.composeTabs.first(where: { $0.id == activeID }) ?? ws.composeTabs.first
         return tab?.expandedFolders ?? []

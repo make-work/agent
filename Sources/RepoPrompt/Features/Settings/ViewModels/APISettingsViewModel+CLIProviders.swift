@@ -421,7 +421,6 @@ extension APISettingsViewModel {
     func testClaudeCodeConnection(
         probe: @MainActor (ClaudeCodeProvider) async throws -> Bool = { try await $0.testConnection(timeout: 30) }
     ) async throws -> Bool {
-        let wasConnected = isClaudeCodeConnected
         let previousStatus = claudeCodeCLIStatus
         let collector = CLIProcessLogCollector()
         collector.append("Claude Code connection test started")
@@ -444,9 +443,6 @@ extension APISettingsViewModel {
                 return false
             }
             isClaudeCodeConnected = true
-            if !wasConnected {
-                await SettingsProviderRuntimeAccess.current?.invalidateClaudeQuota()
-            }
             setContextBuilderProviderVerified(.claudeCode, verified: true)
             setClaudeCodeCLIStatus(.binaryPresent)
             notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)

@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 
 enum ACPAgentProviderFactory {
@@ -26,6 +27,8 @@ enum ACPAgentProviderFactory {
         grokAPIKeyProvider: GrokAPIKeyProvider = storedGrokAPIKey
     ) async throws -> (any ACPAgentProvider)? {
         try GlobalSettingsStore.sharedOptionalFeatures().require(agentKind.optionalFeature)
+        // Taken before the key is read, so a change during the read counts.
+        let grokKey = SecureKeysService.changes(in: .grokAPI)
         return switch agentKind {
         case .openCode:
             OpenCodeACPAgentProvider(
@@ -54,7 +57,8 @@ enum ACPAgentProviderFactory {
                     alwaysApproveTools: false,
                     apiKey: grokAPIKeyProvider(),
                     backgroundFeatureEnvironment: GrokBuildAgentConfig.managedBackgroundFeatureEnvironment
-                )
+                ),
+                keyIsCurrent: { SecureKeysService.changes(in: .grokAPI) == grokKey }
             )
         case .antigravity:
             AntigravityACPAgentProvider()

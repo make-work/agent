@@ -16,7 +16,7 @@ package struct AgentTabSessionComposerState {
             text: draftText, attachments: pendingFileAttachments, tags: pendingTaggedFileAttachments, workflow: selectedWorkflow
         )
         // A chosen workflow alone is not input the user would miss.
-        return draft.text.contains { !$0.isWhitespace } || !draft.attachments.isEmpty || !draft.tags.isEmpty ? draft : nil
+        return draft.isEmpty ? nil : draft
     }
 
     package var recoveredQueue: [AgentQueuedDraft] = []

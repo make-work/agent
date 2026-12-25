@@ -408,14 +408,6 @@ extension PromptViewModel {
                 isUserEdited: $0.isUserEdited
             )
         }
-        let rootOrder = fileManager.visibleRootFolders.map {
-            RootTokenBaselineKey(
-                id: $0.id,
-                fullPath: $0.fullPath,
-                name: $0.name,
-                isSystemRoot: $0.isSystemRoot
-            )
-        }
 
         return ChatContextTokenBaselineCacheKey(
             workspaceID: currentWorkspaceID,
@@ -436,7 +428,7 @@ extension PromptViewModel {
             hasManualChatPromptSelection: hasManualChatPromptSelection,
             storedPrompts: storedPromptKeys,
             hierarchyGenerationSignature: fileManager.currentHierarchyGenerationSignature(),
-            rootOrder: rootOrder,
+            rootOrder: workspaceFileContextStore.shownRoots,
             selectionVersion: chatSelectionVersion,
             slicesVersion: chatSlicesVersion,
             fileSystemDeltaVersion: chatFileSystemDeltaVersion

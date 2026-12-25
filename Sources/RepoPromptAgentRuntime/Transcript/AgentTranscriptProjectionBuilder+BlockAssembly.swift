@@ -27,6 +27,23 @@ extension AgentTranscriptProjectionBuilder {
         )]
     }
 
+    /// Adds the requests of turns that no rebuild has included yet, built as the rebuild will build them.
+    package static func appendingRequests(
+        of turns: [AgentTranscriptTurn],
+        to projection: AgentTranscriptProjection
+    ) -> AgentTranscriptProjection {
+        var result = projection
+        for turn in turns {
+            let blocks = requestBlocks(for: turn, archived: false)
+            result.workingBlocks += blocks
+            result.workingRows += blocks.flatMap(\.rows)
+            registerAnchors(for: turn, blocks: blocks, into: &result.rowAnchorIndex)
+            registerBlockAnchors(for: turn, blocks: blocks, replyPresentation: false, into: &result.anchorBlockIndex)
+            result.workingUnitCount += blocks.count
+        }
+        return result
+    }
+
     static func conclusionBlock(row: AgentChatItem, turn: AgentTranscriptTurn, archived: Bool) -> AgentTranscriptRenderBlock {
         let activityID = turn.conclusionActivityID ?? row.id
         return .init(

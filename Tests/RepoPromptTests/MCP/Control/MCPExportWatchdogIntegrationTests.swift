@@ -4468,7 +4468,7 @@ import XCTest
                     )
                     let manager = fixture.networkManager
                     let endpoint = try fixture.endpointA()
-                    let traceDefaults = UserDefaults.standard
+                    let traceDefaults = MCPFilesystemIdentity.current.preferences
                     let traceKey = "enableMCPResponseDeliveryTrace"
                     let priorTraceValue = traceDefaults.object(forKey: traceKey)
                     let clock = MCPExportWatchdogManualClock()
@@ -6671,6 +6671,12 @@ import XCTest
                 workspace,
                 syncPromptText: true
             )
+            // Finding the workspace's chats makes a tool list that is being built out of date.
+            let agent = context.window.agentModeViewModel
+            try await AsyncTestWait.waitUntil("the window has found the workspace's chats", timeout: 10) {
+                let discovery = agent.agentSessionLinkDiscoveryState
+                return discovery.isComplete && discovery.epoch.workspaceID == context.workspaceID
+            }
         }
 
         private static func waitUntil(

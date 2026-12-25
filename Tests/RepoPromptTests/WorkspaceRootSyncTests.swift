@@ -1,4 +1,3 @@
-import Combine
 @testable import RepoPromptApp
 import RepoPromptFileSystem
 import RepoPromptShared
@@ -104,70 +103,6 @@ final class WorkspaceRootSyncTests: XCTestCase {
         )
     }
 
-    func testRootShellProjectionsMirrorRootOrderAndHideSystemRootsForVisibleProjection() {
-        let viewModel = WorkspaceFilesViewModel()
-        let rootA = makeRoot(name: "A", path: "/tmp/A")
-        let rootB = makeRoot(name: "B", path: "/tmp/B")
-        let gitData = makeRoot(name: "_git_data", path: "/tmp/_git_data", isSystemRoot: true)
-        viewModel.addRootFolder(rootA)
-        viewModel.addRootFolder(gitData)
-        viewModel.addRootFolder(rootB)
-
-        XCTAssertEqual(viewModel.rootShellProjections.map(\.id), [rootA.id, gitData.id, rootB.id])
-        XCTAssertEqual(viewModel.visibleRootShellProjections.map(\.id), [rootA.id, rootB.id])
-        XCTAssertEqual(
-            viewModel.rootShellProjections[0],
-            WorkspaceRootShellProjection(
-                id: rootA.id,
-                name: rootA.name,
-                fullPath: rootA.fullPath,
-                standardizedFullPath: rootA.standardizedFullPath,
-                isSystemRoot: false
-            )
-        )
-        XCTAssertTrue(viewModel.rootShellProjections[1].isSystemRoot)
-    }
-
-    func testRootShellProjectionPublisherIgnoresUnrelatedPublishedChanges() {
-        let viewModel = WorkspaceFilesViewModel()
-        var changeCount = 0
-        var cancellables = Set<AnyCancellable>()
-        viewModel.rootShellProjectionsChangedPublisher
-            .sink { changeCount += 1 }
-            .store(in: &cancellables)
-
-        viewModel.currentSortMethod = .dateNewest
-        viewModel.codemapAutoEnabled = false
-
-        XCTAssertEqual(changeCount, 0)
-    }
-
-    func testRootShellProjectionBatchPublishesOneFinalNotification() {
-        let viewModel = WorkspaceFilesViewModel()
-        var changeCount = 0
-        var snapshots: [[UUID]] = []
-        var cancellables = Set<AnyCancellable>()
-        viewModel.rootShellProjectionsChangedPublisher
-            .sink {
-                changeCount += 1
-                snapshots.append(viewModel.visibleRootShellProjections.map(\.id))
-            }
-            .store(in: &cancellables)
-        let rootA = makeRoot(name: "A", path: "/tmp/A")
-        let rootB = makeRoot(name: "B", path: "/tmp/B")
-
-        viewModel.beginRootShellProjectionChangeBatch()
-        viewModel.addRootFolder(rootA)
-        viewModel.addRootFolder(rootB)
-        XCTAssertEqual(changeCount, 0)
-        _ = viewModel.reorderRootFolders(to: ["/tmp/B", "/tmp/A"])
-
-        viewModel.endRootShellProjectionChangeBatch()
-
-        XCTAssertEqual(changeCount, 1)
-        XCTAssertEqual(snapshots, [[rootB.id, rootA.id]])
-    }
-
     func testValidatedSessionSelectorFiltersSafelyWithoutDuplicateIDTrapOrRoleLeakage() {
         let viewModel = WorkspaceFilesViewModel()
         let root = makeRoot(name: "Visible", path: "/tmp/validated-ui-root")
@@ -256,30 +191,61 @@ final class WorkspaceRootSyncTests: XCTestCase {
         XCTAssertFalse(encoded.contains("discoveryInstructions"), encoded)
     }
 
-    func testLoadFolderPublishesRootShellProjectionWhenReorderIsNoOp() async throws {
-        let tempRoot = FileManager.default.temporaryDirectory
+    func testShownRootsFollowTheWorkspaceOrderAndTheBoundStore() async throws {
+        let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("RepoPromptRootSyncTests")
             .appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
-        try "hello".write(to: tempRoot.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urls = ["A", "B"].map { directory.appendingPathComponent($0) }
+        for url in urls {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
         let viewModel = WorkspaceFilesViewModel()
-        let workspace = WorkspaceModel(name: "Load Folder", repoPaths: [tempRoot.path])
-        var changeCount = 0
-        var snapshots: [[UUID]] = []
-        var cancellables = Set<AnyCancellable>()
-        viewModel.rootShellProjectionsChangedPublisher
-            .sink {
-                changeCount += 1
-                snapshots.append(viewModel.visibleRootShellProjections.map(\.id))
-            }
-            .store(in: &cancellables)
+        let workspace = WorkspaceModel(name: "Shown Roots", repoPaths: urls.map(\.path))
+        let store = viewModel.workspaceFileContextStore
+        await store.setRootOrder(workspace.repoPaths)
+        // B loads first, but the workspace lists A first.
+        try await viewModel.loadFolder(at: urls[1], for: workspace)
+        try await viewModel.loadFolder(at: urls[0], for: workspace)
+        XCTAssertEqual(store.shownRoots.map(\.name), ["A", "B"])
+        XCTAssertEqual(store.shownRoots.map(\.id), viewModel.visibleRootFolders.map(\.id))
 
-        try await viewModel.loadFolder(at: tempRoot, for: workspace)
+        let showsRoots = expectation(description: "A late reader gets the current roots")
+        let showsOtherStore = expectation(description: "The reader follows the window to its new store")
+        var names: [[String]] = []
+        let subscription = viewModel.shownRootsPublisher.receive(on: DispatchQueue.main).sink { roots in
+            names.append(roots.map(\.name))
+            (names.count == 1 ? showsRoots : showsOtherStore).fulfill()
+        }
+        await fulfillment(of: [showsRoots], timeout: 10)
+        _ = viewModel.bindFileStore(WorkspaceFileContextStore(), viewportID: nil)
+        await fulfillment(of: [showsOtherStore], timeout: 10)
+        XCTAssertEqual(names, [["A", "B"], []])
+        subscription.cancel()
+        await store.unloadRoots(ids: store.shownRoots.map(\.id))
+    }
 
-        XCTAssertEqual(changeCount, 1)
-        XCTAssertEqual(snapshots, [viewModel.visibleRootShellProjections.map(\.id)])
-        XCTAssertEqual(viewModel.visibleRootShellProjections.map(\.fullPath), [tempRoot.path])
+    func testRefreshWithAnOlderCopyKeepsTheCurrentRootOrder() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RepoPromptRootSyncTests")
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urls = ["A", "B"].map { directory.appendingPathComponent($0) }
+        let viewModel = WorkspaceFilesViewModel()
+        let store = viewModel.workspaceFileContextStore
+        let olderCopy = WorkspaceModel(name: "Refresh", repoPaths: urls.map(\.path))
+        for url in urls {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try await viewModel.loadFolder(at: url, for: olderCopy)
+        }
+        // Another window has reordered the project since this copy was taken.
+        await store.setRootOrder(olderCopy.repoPaths.reversed())
+
+        for forceRefresh in [false, true] {
+            await viewModel.refreshContents(model: olderCopy, forceRefresh: forceRefresh)
+            XCTAssertEqual(store.shownRoots.map(\.name), ["B", "A"])
+        }
+        await store.unloadRoots(ids: store.shownRoots.map(\.id))
     }
 
     func testWorkspaceFolderLoadConcurrencyLimitIsBounded() {

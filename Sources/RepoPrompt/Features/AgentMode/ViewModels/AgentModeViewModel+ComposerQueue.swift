@@ -159,7 +159,7 @@ extension AgentModeViewModel {
             skipsSlashExpansion: activeWorkflow != nil, queuedTurn: turn
         )
         session.pendingInstructions.insert(instruction, at: firstAfterTurn ?? session.pendingInstructions.endIndex)
-        draftRuntime.keepQueued(instruction, for: session)
+        draftRuntime.keepCopy(.init(instruction), for: session)
         session.composerState.recoveredQueue.removeAll()
         session.noteAcceptedTaskInput()
         let fileIDs = Set(files.map(\.id))

@@ -433,6 +433,7 @@ extension WorkspaceFileContextStore {
         let lifetime = RetainedRootLifetime(rootID: root.id, lifetimeID: state.lifetimeID)
         rootPresentations[lifetime, default: .init()].deliveryGeneration &+= 1
         deferredRootUnloads.remove(lifetime)
+        publishShownRoots()
     }
 
     package func settleRootPresentation(
@@ -452,6 +453,9 @@ extension WorkspaceFileContextStore {
             deferredRootUnloads.remove(lifetime)
         }
         rootPresentations[lifetime] = presentation
+        if attached {
+            publishShownRoots()
+        }
         guard !attached, detachIfUnowned, presentation.pendingHandoffs.isEmpty else { return }
         if presentation.attachmentGeneration == handoff.attachmentGeneration {
             await detachRootPresentations(ids: [lifetime.rootID])
@@ -606,6 +610,7 @@ extension WorkspaceFileContextStore {
            waiterTracker.hasDepartedOwningPresentation()
         {
             deferredRootUnloads.insert(lifetime)
+            publishShownRoots()
         }
         // An existing deferred intent can also come from a presentation that explicitly left
         // while a shared bridge was still delivering. The final cancelled waiter settles it.
@@ -1031,6 +1036,7 @@ extension WorkspaceFileContextStore {
         for lifetime in lifetimes {
             rootRetentionCounts[lifetime, default: 0] += 1
         }
+        publishShownRoots()
         return token
     }
 
@@ -1144,7 +1150,10 @@ extension WorkspaceFileContextStore {
             deferredRootUnloads.remove(lifetime)
             return true
         }
-        guard !orderedRootIDs.isEmpty else { return }
+        guard !orderedRootIDs.isEmpty else {
+            publishShownRoots()
+            return
+        }
 
         var statesToUnload: [(rootID: UUID, state: RootState)] = []
         var seededAuthorityFencesToRelease: [GitWorkspacePendingInitializationAuthorityFence] = []
@@ -1229,6 +1238,7 @@ extension WorkspaceFileContextStore {
             closeMutationLane(rootEpoch: WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID))
             statesToUnload.append((rootID, state))
         }
+        publishShownRoots()
         for claim in seededAuthorityClaimsToRelease {
             await claim.release()
         }

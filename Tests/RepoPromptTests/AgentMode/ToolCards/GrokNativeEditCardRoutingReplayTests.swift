@@ -122,7 +122,7 @@
             XCTAssertEqual(transcript.turns.first?.terminalState, .completed)
             let presentation = AgentSessionRestoreSupport.buildTranscriptPresentation(
                 from: transcript, sourceItems: loaded.items.map { $0.toItem() }, selectedAgent: .grokBuild,
-                previousPerformanceSnapshot: .init(), projectionProtection: .none,
+                previousPerformanceSnapshot: .init(),
                 isCompressedHistoryRevealed: true, isColdLoad: true
             )
             let restoredRows = presentation.fullProjection.workingRows + presentation.fullProjection.archivedRows

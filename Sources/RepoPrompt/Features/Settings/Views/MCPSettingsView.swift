@@ -355,7 +355,7 @@ struct MCPSettingsView: View {
                                 Image(systemName: "info.circle.fill")
                                     .foregroundColor(.orange)
                                     .font(.system(size: 12))
-                                Text("Presets hidden by an applied recommendation.")
+                                Text("Model presets are hidden.")
                                     .font(fontPreset.captionFont)
                                     .foregroundColor(.secondary)
                                 Button("Show presets") {
@@ -414,7 +414,7 @@ struct MCPSettingsView: View {
                         .frame(width: 18, alignment: .center)
                         .foregroundColor(.accentColor)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(promptVM.contextBuilderAgent.displayName) · \(promptVM.contextBuilderAgentModelDisplayName)")
+                        Text(promptVM.contextBuilderTitle)
                             .font(fontPreset.font).bold()
                             .foregroundColor(.primary)
                         Text("Used by the context_builder MCP tool. Configure in Agent Models.")

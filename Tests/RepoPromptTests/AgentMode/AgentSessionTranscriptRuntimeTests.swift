@@ -22,9 +22,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
             XCTAssertEqual(session.workingTranscriptProjection, payload.builtPresentation.workingProjection)
             XCTAssertEqual(session.archivedTranscriptSnapshot, payload.builtPresentation.archivedSnapshot)
             XCTAssertEqual(session.transcriptProjectionCounts, payload.builtPresentation.projectionCounts)
-            XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(
-                for: session, projectionProtection: payload.builtPresentation.projectionProtection
-            ))
+            XCTAssertEqual(session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: session))
             XCTAssertEqual(session.items.map(\.id), payload.canonicalLiveItems.map(\.id))
             XCTAssertFalse(
                 session.qualifiedRestorationReadiness.isAuthoritative,
@@ -174,9 +172,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         ))
         XCTAssertTrue(applied.commitReadiness())
         XCTAssertNil(session.derivedTranscriptSyncState)
-        XCTAssertFalse(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
-            for: session, projectionProtection: session.transcriptProjectionProtection
-        ))
+        XCTAssertFalse(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: session))
         let owner = session.beginRunAttempt(source: "restored quiet wake")
         XCTAssertNil(session.quietLedger.baseline(owner: owner))
         return session
@@ -209,14 +205,9 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
                 nextSequenceIndex: payload.transcript.nextSequenceIndex,
                 runState: .completed,
                 selectedAgent: agent,
-                hidePendingQuestionToolCall: preparedWithPendingQuestion,
-                projectionProtection: payload.builtPresentation.projectionProtection
+                hidePendingQuestionToolCall: preparedWithPendingQuestion
             ), "Prepared provenance must match for \(agent)")
-            let sync = AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: session.transcriptProjectionProtection)
-            XCTAssertEqual(session.derivedTranscriptSyncState == sync, !preparedWithPendingQuestion)
-            XCTAssertEqual(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
-                for: session, projectionProtection: session.transcriptProjectionProtection
-            ), !preparedWithPendingQuestion)
+            XCTAssertEqual(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: session), !preparedWithPendingQuestion)
             let turn = try XCTUnwrap(session.transcript.turns.last)
             XCTAssertEqual(turn.retentionTier, .full)
             XCTAssertNotNil(turn.completedAt)
@@ -451,7 +442,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         }
         let payload = try await service.preparePersistedHydration(.init(
             workspace: workspace, tabID: tabID, sessionID: sessionID, resolvedDisplayName: "Saved transcript",
-            hasPendingQuestionUI: hasPendingQuestionUI, transcriptViewportState: .init(isDetachedFromLiveBottom: false), isCompressedHistoryRevealed: false,
+            hasPendingQuestionUI: hasPendingQuestionUI, isCompressedHistoryRevealed: false,
             initialPerformanceSnapshot: .empty
         ))
         try body(XCTUnwrap(payload))
@@ -499,10 +490,7 @@ final class AgentSessionObservationRuntimeTests: XCTestCase {
             XCTAssertNil(f.session.pendingDerivedTranscriptRefreshReason)
             XCTAssertTrue(writer.isCurrent)
             XCTAssertFalse(f.scope.presentation.isActiveUISyncSuppressed)
-            let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: f.session)
-            XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
-                for: f.session, projectionProtection: protection
-            ))
+            XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: f.session))
             let generation = f.session.derivedTranscriptRefreshGeneration
             f.scope.observation.prepareTerminalPublication(for: f.session)
             XCTAssertEqual(f.session.derivedTranscriptRefreshGeneration, generation, "Already-current terminal projection is reused")

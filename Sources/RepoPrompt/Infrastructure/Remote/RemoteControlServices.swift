@@ -423,10 +423,7 @@ enum RemoteDetachedCanonicalHostResolver {
             existingTranscript: session.transcript,
             workingItems: session.items,
             terminalState: session.runState,
-            nextSequenceIndex: session.nextSequenceIndex,
-            protection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(
-                for: session, transcript: session.transcript
-            )
+            nextSequenceIndex: session.nextSequenceIndex
         )
         return (derived, combinedRevision)
     }

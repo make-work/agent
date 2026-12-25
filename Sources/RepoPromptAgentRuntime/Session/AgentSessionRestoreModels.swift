@@ -67,7 +67,6 @@ package struct AgentSessionHydrationRequest {
     package let sessionID: UUID
     package let resolvedDisplayName: String
     package let hasPendingQuestionUI: Bool
-    package let transcriptViewportState: AgentTranscriptViewportState
     package let isCompressedHistoryRevealed: Bool
     package let initialPerformanceSnapshot: AgentTranscriptPerformanceSnapshot
 
@@ -77,7 +76,6 @@ package struct AgentSessionHydrationRequest {
         sessionID: UUID,
         resolvedDisplayName: String,
         hasPendingQuestionUI: Bool,
-        transcriptViewportState: AgentTranscriptViewportState,
         isCompressedHistoryRevealed: Bool,
         initialPerformanceSnapshot: AgentTranscriptPerformanceSnapshot
     ) {
@@ -86,7 +84,6 @@ package struct AgentSessionHydrationRequest {
         self.sessionID = sessionID
         self.resolvedDisplayName = resolvedDisplayName
         self.hasPendingQuestionUI = hasPendingQuestionUI
-        self.transcriptViewportState = transcriptViewportState
         self.isCompressedHistoryRevealed = isCompressedHistoryRevealed
         self.initialPerformanceSnapshot = initialPerformanceSnapshot
     }

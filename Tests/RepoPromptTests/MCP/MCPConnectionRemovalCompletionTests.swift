@@ -101,7 +101,7 @@ import XCTest
             let delivered = expectation(description: "standard progress delivered")
             let connection = TestMCPServerConnection(onProgress: { _ in delivered.fulfill() })
             await manager.debugInstallDirectAdmissionConnectionForTesting(
-                connectionID: id, connection: connection, pendingClientID: "RepoPrompt CLI test"
+                connectionID: id, connection: connection, pendingClientID: "\(MCPFilesystemIdentity.current.cliClientNamePrefix) test"
             )
             let candidate = await host.beginRequestProgress(
                 connectionID: id, connectionGeneration: 1, invocationID: UUID(), token: .unique()

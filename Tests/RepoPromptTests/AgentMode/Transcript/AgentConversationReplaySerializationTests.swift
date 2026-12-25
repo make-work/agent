@@ -657,24 +657,6 @@ final class AgentTranscriptTurnCacheGroupingTests: XCTestCase {
         XCTAssertNil(caches[activeTurn.id])
     }
 
-    func testProtectedTurnKeepsItsExistingCacheVerbatim() {
-        let protected = makeFullTurn(index: 0)
-        let other = makeFullTurn(index: 1)
-        let transcript = AgentTranscript(turns: [protected, other], nextSequenceIndex: 6)
-        let projection = AgentTranscriptProjectionBuilder.build(from: transcript)
-        let existing = makeCache(turnID: protected.id)
-
-        let caches = AgentTranscriptProjectionBuilder.updatedTurnCaches(
-            for: transcript,
-            projection: projection,
-            protection: .protectedTurn(protected.id),
-            existingTurnCaches: [protected.id: existing]
-        )
-
-        XCTAssertEqual(caches[protected.id], existing)
-        XCTAssertNotNil(caches[other.id])
-    }
-
     func testCachesForTurnsAbsentFromTranscriptAreDropped() {
         let turn = makeFullTurn(index: 0)
         let transcript = AgentTranscript(turns: [turn], nextSequenceIndex: 3)

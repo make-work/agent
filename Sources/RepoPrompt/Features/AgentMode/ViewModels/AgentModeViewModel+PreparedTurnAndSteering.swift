@@ -554,7 +554,7 @@ extension AgentModeViewModel {
 
         var userItem = AgentChatItem.user(
             bubbleText,
-            id: rowID ?? UUID(),
+            id: rowID ?? providerSwitchClaim?.attempt.id ?? UUID(),
             attachments: attachmentsToSend,
             taggedFileAttachments: taggedFilesToSend,
             sequenceIndex: session.nextSequenceIndex,

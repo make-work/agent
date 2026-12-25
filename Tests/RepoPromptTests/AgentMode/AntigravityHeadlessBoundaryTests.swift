@@ -31,12 +31,12 @@ final class AntigravityHeadlessBoundaryTests: XCTestCase {
         XCTAssertEqual(AgentModelCatalog.AgentSelectionSurface.general.eligibility(for: .antigravity, availability: availability), .eligible)
         XCTAssertEqual(AgentModelCatalog.AgentSelectionSurface.general.eligibility(for: .antigravity, availability: .none), .unavailableModel)
         XCTAssertEqual(AgentModelCatalog.AgentSelectionSurface.headless.eligibility(for: .openCode, availability: .none), .unavailableModel)
-        XCTAssertNotNil(AutoRecommendationEngine.contextBuilderSavedSelectionIssue(
+        XCTAssertNotNil(ContextBuilderSelectionResolver.savedSelectionIssue(
             agentRaw: AgentProviderKind.antigravity.rawValue,
             modelRaw: "gemini-test-model",
             availability: availability
         ))
-        XCTAssertNil(AutoRecommendationEngine.contextBuilderSavedSelectionIssue(
+        XCTAssertNil(ContextBuilderSelectionResolver.savedSelectionIssue(
             agentRaw: AgentProviderKind.openCode.rawValue,
             modelRaw: AgentModel.defaultModel.rawValue,
             availability: availability
@@ -185,13 +185,13 @@ final class AntigravityHeadlessBoundaryTests: XCTestCase {
         XCTAssertEqual(discovery.defaults.modelRaw, defaultModel)
         XCTAssertEqual(discovery.models.map(\.id), [defaultModel])
 
-        let restored = try XCTUnwrap(AutoRecommendationEngine.resolveContextBuilderSelection(
+        let restored = try XCTUnwrap(ContextBuilderSelectionResolver.resolve(
             persistedAgentRaw: AgentProviderKind.antigravity.rawValue,
             persistedModelRaw: " DeFaUlT ",
             availability: standalone
         ))
         XCTAssertEqual(restored, .init(agent: .antigravity, modelRaw: defaultModel))
-        XCTAssertNil(AutoRecommendationEngine.resolveContextBuilderSelection(
+        XCTAssertNil(ContextBuilderSelectionResolver.resolve(
             persistedAgentRaw: nil,
             persistedModelRaw: nil,
             availability: standalone

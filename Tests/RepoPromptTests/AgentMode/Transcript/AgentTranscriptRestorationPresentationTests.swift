@@ -3144,7 +3144,7 @@ extension AgentTranscriptRestorationLifecycleTests {
         }
     }
 
-    /// A chat that was never sent has no session after a restart until its tab shows the saved text.
+    /// A chat that was never sent has no session after a restart until its tab is selected.
     func testSelectingAChatThatWasNeverSentShowsItsSavedText() async throws {
         let other = ComposeTabState(name: "Other new chat")
         try await withSavedSelectedTab(bound: false, additionalTabs: [other]) { fixture in
@@ -3153,6 +3153,8 @@ extension AgentTranscriptRestorationLifecycleTests {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: folder) }
             var workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+            // A temporary workspace keeps no unsent text.
+            workspace.ephemeralFlag = false
             workspace.customStoragePath = folder
             fixture.manager.workspaces = [workspace]
             fixture.manager.activeWorkspace = workspace
@@ -3163,7 +3165,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             try JSONEncoder().encode(saved).write(to: folder.appendingPathComponent(AgentUnsentTextStore.filename))
             viewModel.draftRuntime.unsentTextStore = AgentUnsentTextStore()
             viewModel.setAgentModeActive(true)
-            XCTAssertNil(viewModel.sessions[fixture.tabID], "precondition: selected before its text is read")
+            XCTAssertEqual(viewModel.draftRuntime.text(for: fixture.tabID), "", "precondition: selected before its text is read")
 
             let owner = try XCTUnwrap(viewModel.sessionIndexOwner)
             await viewModel.openUnsentText(for: owner)?.value

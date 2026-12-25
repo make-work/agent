@@ -443,12 +443,9 @@ extension AgentModeChatDetailView {
         return true
     }
 
-    func clearLiveTranscriptViewportCaptureState(shouldResetDetachedRebaseTracking: Bool) {
+    func clearLiveTranscriptViewportCaptureState() {
         clearPendingDetachedSettleCaptureState()
         detachedPresentationRevisionCheckToken &+= 1
-        if shouldResetDetachedRebaseTracking {
-            resetDetachedRebaseTracking()
-        }
         #if DEBUG
             assertScrollStateInvariants()
         #endif
@@ -718,13 +715,6 @@ extension AgentModeChatDetailView {
                 pinnedMaintenanceGeneration: requestToFlush.generation
             )
         }
-    }
-
-    func resetDetachedRebaseTracking() {
-        detachedRebase.candidateKey = nil
-        detachedRebase.candidateFirstSeenAt = nil
-        detachedRebase.lastRestoreKey = nil
-        detachedRebase.missingLiveAuthorityCount = 0
     }
 
     func debugDescription(for strategy: AgentTranscriptCompressionRestoreStrategy?) -> String {

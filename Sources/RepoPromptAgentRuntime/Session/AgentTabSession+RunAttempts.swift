@@ -32,9 +32,7 @@ package extension AgentTabSession {
 
     private func currentQuietBaseline() -> AgentRunQuietLedger.Baseline? {
         guard !runState.isActive,
-              derivedTranscriptSyncState == AgentSessionTranscriptRuntime.syncState(
-                  for: self, projectionProtection: transcriptProjectionProtection
-              ),
+              derivedTranscriptSyncState == AgentSessionTranscriptRuntime.syncState(for: self),
               let turn = transcript.turns.last, turn.retentionTier == .full else { return nil }
         let local = turn.quietLocal ?? AgentTranscriptQuietLocalTurn(summary: nil, conclusionActivityID: turn.conclusionActivityID, completedAt: turn.completedAt)
         guard local.completedAt != nil else { return nil }

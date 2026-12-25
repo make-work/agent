@@ -122,15 +122,22 @@ package final class AgentSessionDraftRuntime {
         return isUnshown
     }
 
-    /// Queuing empties the composer. This copy stays until a finished save has the message.
-    package func keepQueued(_ instruction: AgentRunPendingInstruction, for session: AgentTabSession) {
-        guard let workspaceID, let draft = AgentQueuedDraft(instruction) else { return }
+    /// Queuing or sending empties the composer. This copy stays until a finished save has the message.
+    package func keepCopy(_ draft: AgentQueuedDraft?, for session: AgentTabSession) {
+        guard let workspaceID, let draft, !draft.isEmpty else { return }
         unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self)
     }
 
-    /// Waiting, on its way out, or sent. Otherwise a queued message went back to the composer.
+    /// While closing, only a finished save ends a copy: whatever else has the text by now may go with the app.
+    package func dropCopy(_ id: UUID, of tabID: UUID) {
+        guard let workspaceID, let scope, !scope.isRetiring else { return }
+        unsentTextStore.drop(tabID, in: workspaceID) { $0.draft.queuedID == id }
+    }
+
+    /// Waiting, on its way out, or sent. Otherwise the message went back to the composer.
     private static func isInChat(_ id: UUID, _ session: AgentTabSession) -> Bool {
-        (session.pendingInstructions + session.composerState.dispatching).contains { $0.queuedTurn?.id == id }
+        if let send = session.composerStartCancellation, send.attemptID == id, !send.didRestoreDraft { return true }
+        return (session.pendingInstructions + session.composerState.dispatching).contains { $0.queuedTurn?.id == id }
             || session.items.contains { $0.id == id }
     }
 
@@ -144,6 +151,8 @@ package final class AgentSessionDraftRuntime {
         }
         // A closed chat's last save must not remove what its tab holds by now. Quitting parks other messages
         // beside the composer's own text, and one can have the same words.
+        // Returned messages are merged into the composer's one entry, which cannot name them all. A crash
+        // before this drop reaches the disk therefore shows them twice. Nothing is lost or sent twice.
         guard (scope?.sessions[session.tabID] ?? session) === session, pendingTabDrafts[session.tabID] == nil,
               let draft = session.composerState.unsentDraft, savesReturnedInput(session),
               [session.composerState.recoveredQueue, chat.pendingComposerQueueRecovery ?? []].allSatisfy({ queue in
@@ -176,7 +185,7 @@ package final class AgentSessionDraftRuntime {
         savesReturnedInput(session) && session.composerState.recoveredQueue.contains(draft)
     }
 
-    private func savesReturnedInput(_ session: AgentTabSession) -> Bool {
+    package func savesReturnedInput(_ session: AgentTabSession) -> Bool {
         session.hasLoadedPersistedState && session.qualifiedRestorationReadiness.isAuthoritative
     }
 
@@ -186,11 +195,19 @@ package final class AgentSessionDraftRuntime {
     /// ahead of its still-queued siblings and leave the retiring editor untouched.
     @discardableResult
     package func recoverRetiringTurn(_ instruction: AgentRunPendingInstruction, for session: AgentTabSession) -> Bool {
-        guard let scope, scope.isRetiring, scope.membership(of: session)?.isCurrent == true,
+        guard let scope, scope.membership(of: session)?.isCurrent == true,
               let fence = instruction.stopFence, fence.binding == session.persistentSessionBindingIdentity,
               let draft = AgentQueuedDraft(instruction) else { return false }
-        session.composerState.recoveredQueue.insert(draft, at: 0)
-        session.isDirty = true
+        return park(draft, for: session)
+    }
+
+    /// The composer of a closing chat is saved nowhere, so a message that returns there goes to the chat's own file.
+    package func park(_ draft: AgentQueuedDraft, for session: AgentTabSession) -> Bool {
+        guard let scope, scope.isRetiring else { return false }
+        if !draft.isEmpty, !session.composerState.recoveredQueue.contains(where: { $0.queuedID == draft.queuedID }) {
+            session.composerState.recoveredQueue.insert(draft, at: 0)
+            session.isDirty = true
+        }
         return true
     }
 
@@ -244,20 +261,21 @@ package final class AgentSessionDraftRuntime {
 
     /// Another window's text goes back to that window. Once it is gone, keep the text with this writer and save it.
     package func returnToPeer(_ peer: any AgentPeerComposerInput, for session: AgentTabSession) {
-        guard !peer.restore(), let scope, !scope.hasReleasedWriterClaims else { return }
+        guard !peer.restore() else { return dropCopy(peer.id, of: session.tabID) }
+        guard let scope, !scope.hasReleasedWriterClaims else { return }
         if !scope.isRetiring, scope.sessions[session.tabID] === session {
             restore(tabID: session.tabID, text: peer.text, message: "Restored a message from a closed window", strategy: .prependAlways)
             Self.preserveQueuedEditor(session)
             scope.persistence.scheduleSave(for: session)
         } else {
-            session.composerState.recoveredQueue.insert(.init(text: peer.text, tags: [], workflow: nil, queuedID: UUID()), at: 0)
+            session.composerState.recoveredQueue.insert(.init(text: peer.text, tags: [], workflow: nil, queuedID: peer.id), at: 0)
             session.isDirty = true
         }
     }
 
     /// Returns other windows' text to them and leaves the text this writer's own composer should get back.
     package func takeLocalDrafts(
-        _ queued: [(draft: String, peer: AgentPeerInputOrigin?)], for session: AgentTabSession
+        _ queued: [AgentReturnedInput], for session: AgentTabSession
     ) -> [String] {
         let editorIsOpen = scope.map { !$0.isRetiring && !$0.hasReleasedWriterClaims && $0.sessions[session.tabID] === session } == true
         var local: [String] = []
@@ -270,11 +288,14 @@ package final class AgentSessionDraftRuntime {
                     continue
                 }
                 // A closed window's text keeps its place among the messages returned here.
-                guard !peer.restore() else { continue }
+                guard !peer.restore() else {
+                    dropCopy(peer.id, of: session.tabID)
+                    continue
+                }
                 keptClosedWindowText = true
                 local.append(peer.text)
-            } else {
-                local.append(item.draft)
+            } else if !park(item.draft, for: session) {
+                local.append(item.draft.text)
             }
         }
         if keptClosedWindowText {
@@ -282,7 +303,7 @@ package final class AgentSessionDraftRuntime {
             expectReturnedText(in: session)
             scope?.persistence.scheduleSave(for: session)
         }
-        return local.reversed()
+        return local.reversed().filter { $0.contains { !$0.isWhitespace } }
     }
 
     package func makeRunHooks() -> AgentQueuedWorkRecoveryHooks {
@@ -310,7 +331,7 @@ package final class AgentSessionDraftRuntime {
     /// instruction. A reused tab cannot inherit another binding's draft.
     package static func restoreLocalFollowUpInputs(
         _ session: AgentTabSession, where included: (AgentRunPendingInstruction) -> Bool = { _ in true }
-    ) -> [(draft: String, peer: AgentPeerInputOrigin?)] {
+    ) -> [AgentReturnedInput] {
         let all = session.pendingInstructions.filter {
             $0.stopFence == nil || $0.stopFence?.binding == session.persistentSessionBindingIdentity
         }
@@ -335,7 +356,7 @@ package final class AgentSessionDraftRuntime {
         }
         return local.flatMap { instruction in
             guard let draft = AgentQueuedDraft(instruction) else { return instruction.restorableDrafts }
-            return [(draft: draft.reviewText(selecting: nil), peer: nil)]
+            return [(draft: .init(text: draft.reviewText(selecting: nil), tags: [], workflow: nil, queuedID: draft.queuedID), peer: nil)]
         }
     }
 
@@ -517,9 +538,11 @@ package final class AgentSessionDraftRuntime {
             scope.presentation.bindingChanged(session)
         }
         // It goes above any newer draft.
-        for text in takeLocalDrafts([(draft: item.returnedText(typed: context.typedText), peer: context.peer)], for: session)
-            where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
+        let returned = AgentQueuedDraft(
+            text: item.returnedText(typed: context.typedText), attachments: item.attachments, tags: item.taggedFileAttachments,
+            workflow: nil, queuedID: userItemID
+        )
+        for text in takeLocalDrafts([(draft: returned, peer: context.peer)], for: session) {
             restore(tabID: session.tabID, text: text, message: message, strategy: .prependAlways)
         }
         scope.presentation.requestUIRefresh(for: session, urgent: true)

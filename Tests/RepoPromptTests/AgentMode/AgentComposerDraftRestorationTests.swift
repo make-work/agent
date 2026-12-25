@@ -9,6 +9,7 @@ import XCTest
 /// Another window's composer: an open one takes its text back, a closed one refuses it.
 @MainActor
 final class StubPeerComposerInput: AgentPeerComposerInput {
+    let id = UUID()
     let text: String
     private let isOpen: Bool
     private(set) var returned = 0
@@ -385,7 +386,9 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         let hooks = scope.drafts.makeRunHooks()
 
         let drafts = hooks.takeLocalDrafts(session, [
-            (draft: "A", peer: .init(input: closed)), (draft: "B", peer: nil), (draft: "C", peer: .init(input: open))
+            (draft: .init(text: "A", tags: [], workflow: nil), peer: .init(input: closed)),
+            (draft: .init(text: "B", tags: [], workflow: nil), peer: nil),
+            (draft: .init(text: "C", tags: [], workflow: nil), peer: .init(input: open))
         ])
         XCTAssertEqual(drafts, ["A", "B"])
         hooks.restoreDraftText(session, drafts.joined(separator: "\n"), "Restored", .prependAlways)

@@ -1197,9 +1197,6 @@ enum SettingsTab: String, CaseIterable {
                 "engineer",
                 "pair",
                 "design",
-                "recommended models",
-                "apply recommended",
-                "model recommendations",
                 "oracle model presets",
                 "model selection",
                 "model destinations"

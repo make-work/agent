@@ -142,7 +142,9 @@ extension ACPAgentSessionController {
             // Latched when the response arrived; only the preserved branch below sets it again.
             lastPromptFailurePreservedSession = false
             // Local admission refused before construction or transport; the connection is intact.
-            if refusedUnsupportedImages || error is PromptTextBudgetExceeded || writeReceipt?.isRevokedBeforeWrite == true {
+            if refusedUnsupportedImages || error is PromptTextBudgetExceeded || error is ProviderCommandRefusal
+                || writeReceipt?.isRevokedBeforeWrite == true
+            {
                 if let replacementToken {
                     abandonSteeringReplacement(token: replacementToken)
                 }

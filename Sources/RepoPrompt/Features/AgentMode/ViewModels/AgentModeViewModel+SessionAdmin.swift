@@ -72,11 +72,7 @@ extension AgentModeViewModel {
         // Clear Codex-native identifiers and usage
         codexCoordinator.clearCodexSessionState(session)
 
-        applyTranscriptViewportBindingState(
-            to: session,
-            viewportState: .liveBottom,
-            armingState: .armed
-        )
+        applyTranscriptAutoFollowArmingState(.armed, to: session)
         if tabID == currentTabID {
             updateBindingsFromSession(session)
         }

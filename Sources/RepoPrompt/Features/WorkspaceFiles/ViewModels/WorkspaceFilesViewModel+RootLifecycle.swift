@@ -17,30 +17,6 @@ import SwiftUI
 extension WorkspaceFilesViewModel {
     // MARK: - Expansion Management
 
-    /// Current set of expanded folders is kept in `expandedFolderPaths`
-    /// Return snapshot of all expanded folders from the cached set
-    func snapshotExpandedFolderFullPaths() -> [String] {
-        Array(expandedFolderPaths)
-    }
-
-    /// Legacy name kept for call sites
-    func gatherExpandedFolderPaths() -> [String] {
-        snapshotExpandedFolderFullPaths()
-    }
-
-    /// Return cached expanded folder paths relative to their roots
-    func gatherExpandedFolderPathsRelative() -> [String] {
-        var results: [String] = []
-        for path in expandedFolderPaths {
-            if let root = rootFolders.first(where: { path.hasPrefix($0.standardizedFullPath) }) {
-                var rel = String(path.dropFirst(root.standardizedFullPath.count))
-                if rel.hasPrefix("/") { rel.removeFirst() }
-                results.append(rel)
-            }
-        }
-        return results
-    }
-
     /// Recursively register expansion tracking for the given folder and its subtree.
     func registerExpansionTracking(for folder: FolderViewModel) {
         var visitedFolderIDs = Set<UUID>()
@@ -314,7 +290,7 @@ extension WorkspaceFilesViewModel {
             setCurrentWorkspaceID(workspaceID)
         }
         if notifyRootChange {
-            publishRootShellProjectionsChanged()
+            publishRootFoldersChanged()
         }
         return RootShellAttachment(folder: rootFolderVM, didAppend: true)
     }
@@ -402,7 +378,7 @@ extension WorkspaceFilesViewModel {
         }
         invalidateStaticSnapshot(forRootFullPath: stdRoot)
         removeHierarchyGenerationEntry(forRootFullPath: stdRoot)
-        publishRootShellProjectionsChanged()
+        publishRootFoldersChanged()
         if rootFolders.isEmpty {
             allFoldersUnloadedPublisher.send(())
         }
@@ -418,7 +394,7 @@ extension WorkspaceFilesViewModel {
         fileHierarchyIndex.insertFolder(folder, rootKey: rootKey)
         registerExpansionTracking(for: folder)
         invalidateStaticSnapshot(forRootFullPath: folder.standardizedFullPath)
-        publishRootShellProjectionsChanged()
+        publishRootFoldersChanged()
     }
 
     /// When refreshRootFolderStateAfterLoad is false, the caller must perform a later
@@ -538,8 +514,6 @@ extension WorkspaceFilesViewModel {
                 #endif
                 let rootShellAttachment: RootShellAttachment
                 do {
-                    beginRootShellProjectionChangeBatch()
-                    defer { endRootShellProjectionChangeBatch() }
                     rootShellAttachment = try attachRootShellInternal(
                         for: workspaceRootRecord,
                         workspaceID: workspace.id,
@@ -898,7 +872,7 @@ extension WorkspaceFilesViewModel {
         }
         invalidateStaticSnapshot(forRootFullPath: nil)
         if removedRootFolder {
-            publishRootShellProjectionsChanged()
+            publishRootFoldersChanged()
         }
     }
 
@@ -996,7 +970,7 @@ extension WorkspaceFilesViewModel {
         // If this refresh genuinely unloaded/reloaded roots, emit one final broad
         // invalidation after the in-place work settles. Pure soft refreshes and
         if didStructurallyRefreshRoots && !didReorderRoots {
-            publishRootShellProjectionsChanged()
+            publishRootFoldersChanged()
         }
         return didStructurallyRefreshRoots || didReorderRoots
     }

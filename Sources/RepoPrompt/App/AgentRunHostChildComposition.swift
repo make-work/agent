@@ -47,11 +47,9 @@ enum AgentRunHostChildComposition {
                 displayName: { displayName($0) }, isSuppressed: { AppLaunchConfiguration.current.suppressesAgentSessionPersistence },
                 attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
             )
-            let canonical = AgentSessionPersistenceRuntime.CanonicalStorage(workspaceID: workspace.id) { id in
-                guard let snapshot = await activation.authority.canonicalWorkspaceSnapshot(id),
-                      snapshot.document.workspaceID == id, snapshot.health != .removed else { return nil }
-                return try? WorkspaceModel.sessionWorkspace(from: snapshot.document)
-            }
+            let canonical = AgentSessionPersistenceRuntime.CanonicalStorage(
+                workspaceID: workspace.id, snapshot: activation.authority.canonicalWorkspaceSnapshot
+            )
             var persistence = storage.persistenceComposition(scope: child.scope, canonicalStorage: canonical)
             persistence.canonicalDisplayName = { workspace, tabID in
                 guard let workspace = workspace as? WorkspaceModel else { return nil }

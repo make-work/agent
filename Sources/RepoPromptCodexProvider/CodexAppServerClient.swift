@@ -5,12 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPCore
 import RepoPromptProcess
-import RepoPromptProviderQuota
 import RepoPromptShared
-
-/// Preserve the app's transport vocabulary while sharing the same typed boundary value
-/// with the app-free quota runtime. Encoding/decoding behavior is unchanged.
-package typealias CodexJSONValue = RepoPromptProviderQuota.CodexJSONValue
 
 package actor CodexAppServerClient {
     package nonisolated let instanceID = UUID()
@@ -556,7 +551,7 @@ package actor CodexAppServerClient {
             throw ClientError.executableUnavailable(resolution.userMessage)
         }
         guard let runtime = resolution.runtime else {
-            throw ClientError.executableUnavailable("RepoPrompt could not start Codex: runtime resolution completed without runtime metadata.")
+            throw ClientError.executableUnavailable("\(CodexProviderRuntime.launchFailurePrefix) runtime resolution completed without runtime metadata.")
         }
         try prepareState(for: runtime)
         environment.merge(resolution.environmentOverrides) { _, ownedValue in ownedValue }
@@ -572,7 +567,7 @@ package actor CodexAppServerClient {
             try launchHost.prepareState(for: runtime)
         } catch {
             throw ClientError.executableUnavailable(
-                "RepoPrompt could not start Codex: unable to prepare its isolated Codex state (\(error.localizedDescription))."
+                "\(CodexProviderRuntime.launchFailurePrefix) unable to prepare its isolated Codex state (\(error.localizedDescription))."
             )
         }
     }
@@ -1628,11 +1623,11 @@ package actor CodexAppServerClient {
         return switch failure.code {
         case Int(ENOENT):
             .executableUnavailable(
-                "RepoPrompt could not start Codex: the selected runtime could not be started. Reinstall \(MCPFilesystemIdentity.current.productDisplayName) or configure a valid explicit override."
+                "\(CodexProviderRuntime.launchFailurePrefix) the selected runtime could not be started. Reinstall \(MCPFilesystemIdentity.current.productDisplayName) or configure a valid explicit override."
             )
         case Int(EACCES):
             .executableUnavailable(
-                "RepoPrompt could not start Codex: permission was denied when starting the selected runtime. Reinstall \(MCPFilesystemIdentity.current.productDisplayName) or configure a valid explicit override."
+                "\(CodexProviderRuntime.launchFailurePrefix) permission was denied when starting the selected runtime. Reinstall \(MCPFilesystemIdentity.current.productDisplayName) or configure a valid explicit override."
             )
         default:
             nil
@@ -1643,7 +1638,7 @@ package actor CodexAppServerClient {
         try ProviderProcessLaunchPolicy.check()
         let runtime = try await prepareRuntimeForLaunch()
         guard let launchContext = preparedRuntimeLaunchContext else {
-            throw ClientError.executableUnavailable("RepoPrompt could not start Codex: prepared runtime launch context was unavailable.")
+            throw ClientError.executableUnavailable("\(CodexProviderRuntime.launchFailurePrefix) prepared runtime launch context was unavailable.")
         }
         let resolution = launchContext.resolution
         let filtered = await launchHost.filterEnvironment(

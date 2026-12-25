@@ -575,8 +575,8 @@ package struct AgentQueuedWorkRecoveryHooks {
 
     /// Returns text typed in other windows to them, and what is left for this session's own composer.
     package var takeLocalDrafts: @MainActor (
-        _ session: AgentTabSession, _ queued: [(draft: String, peer: AgentPeerInputOrigin?)]
-    ) -> [String] = { _, queued in queued.map { $0.draft } }
+        _ session: AgentTabSession, _ queued: [AgentReturnedInput]
+    ) -> [String] = { _, queued in queued.map { $0.draft.text } }
 
     /// Withdraws a run's initial user row whose send was refused by route verification before
     /// any provider dispatch, returning it to the window that typed it or above this composer's draft (see
@@ -594,8 +594,8 @@ package struct AgentQueuedWorkRecoveryHooks {
             fence.binding == session.persistentSessionBindingIdentity
         },
         takeLocalDrafts: @escaping @MainActor (
-            _ session: AgentTabSession, _ queued: [(draft: String, peer: AgentPeerInputOrigin?)]
-        ) -> [String] = { _, queued in queued.map { $0.draft } },
+            _ session: AgentTabSession, _ queued: [AgentReturnedInput]
+        ) -> [String] = { _, queued in queued.map { $0.draft.text } },
         restoreRouteRefusedUnsentTurn: @escaping @MainActor (
             _ session: AgentTabSession,
             _ userItemID: UUID,

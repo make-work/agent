@@ -150,7 +150,9 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
 
     private static func makeSnapshot(_ writer: AgentSessionRuntimeStore.Writer) -> Snapshot {
         let session = writer.session
-        let working = session.workingTranscriptProjection
+        let working = AgentTranscriptProjectionBuilder.appendingRequests(
+            of: AgentSessionTranscriptRuntime.unbuiltRequestTurns(for: session), to: session.workingTranscriptProjection
+        )
         let archive = session.archivedTranscriptSnapshot
         let hidden = session.quietLedger.hiddenSourceIDs
         let host = writer.currentCanonicalHost

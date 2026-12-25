@@ -13824,6 +13824,37 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
     }
 
     func testUnlinkedKeepAliveReachesNativeProviderWithoutCatalog() async throws {
+        let (session, _, sends) = try await runUnlinkedClaudeKeepAlive()
+        XCTAssertEqual(sends, [AgentSessionLinkExecutionRuntime.periodicWakeMessage])
+        XCTAssertNil(session.oversight.lastOversightWakeDispatch)
+    }
+
+    /// A turn that ends on a tool result keeps the whole output until the next run starts.
+    func testClaudeKeepAliveAfterATurnEndingInAToolHidesTheTokenReply() async throws {
+        let token = AgentQuietCheckInMode.token
+        let raw = #"{"status":"success","output":"Synthetic raw tool output","exit_code":0}"#
+        let (session, wakeID, sends) = try await runUnlinkedClaudeKeepAlive(reply: token) { viewModel, session in
+            session.providerSessionID = "monitor-native-session"
+            session.runState = .completed
+            session.appendItem(.user("Read the file", sequenceIndex: session.nextSequenceIndex))
+            session.appendItem(.toolResult(
+                name: "read_file", invocationID: UUID(), resultJSON: raw, isError: false, sequenceIndex: session.nextSequenceIndex
+            ))
+            viewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+            XCTAssertEqual(session.items.last?.toolResultJSON, raw, "The finished turn must still hold its whole tool output")
+        }
+        XCTAssertEqual(sends.count, 1)
+        XCTAssertTrue(sends.first?.contains("Nothing needed? Reply only \(token), without tools.") == true)
+        let replies = session.items.filter { $0.kind == .assistant }
+        XCTAssertEqual(replies.map(\.text), [token])
+        XCTAssertEqual(replies.first?.quietCheckInWakeID, wakeID, "An uncertified reply shows the literal token")
+    }
+
+    /// Fires a due Keep-alive through the real deadline, start and native send.
+    private func runUnlinkedClaudeKeepAlive(
+        reply: String = "immediate-steer-reply",
+        history: (AgentModeViewModel, AgentTabSession) -> Void = { _, _ in }
+    ) async throws -> (session: AgentTabSession, wakeID: UUID, sends: [String]) {
         // Startup can reload connection flags. Use the test runner's isolated defaults, never
         // a real CLI connection or the user's defaults, and restore the fixture flag on exit.
         let defaults = UserDefaults.standard
@@ -13832,13 +13863,16 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         defer { defaults.set(previousConnection, forKey: "ClaudeCodeConnected") }
         let tabID = UUID()
         let controller = MonitorFakeNativeController()
-        await controller.setImmediateReplyDuringSend(true)
+        await controller.setImmediateReplyDuringSend(true, text: reply)
         let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: tabID, name: "Unlinked Keep-alive")
         let viewModel = AgentModeViewModel(
             testWindowID: 41,
             codexControllerFactory: { _, _, _, _, _, _ in fatalError("Unexpected Codex startup") },
             claudeControllerFactory: { _, _, _, _ in controller },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            // Stands in for the provider's own connection, which a run waits for before it reads the reply.
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+                if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+            },
             mcpServerEnabler: { true },
             testPromptManager: manager.promptViewModel,
             testWorkspaceManager: manager
@@ -13853,6 +13887,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let sessionID = UUID()
         _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        history(viewModel, session)
         let runtime = viewModel.linkExecutionRuntime
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
         viewModel.agentSessionLinkPeriodicObserverIsLive = { $0 == endpoint }
@@ -13870,9 +13905,11 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertTrue(reservation.isPeriodic)
         let task = try XCTUnwrap(reservation.task)
         await task.value
-        let sends = await controller.sentMessages
-        XCTAssertEqual(sends, [AgentSessionLinkExecutionRuntime.periodicWakeMessage])
-        XCTAssertNil(session.oversight.lastOversightWakeDispatch)
+        // The Keep-alive settles when the message is accepted, before the run reads the reply.
+        try await AsyncTestWait.waitUntil("the Keep-alive turn ends", timeout: 10) {
+            !session.runState.isActive && session.lastTerminalCommitRevision != nil
+        }
+        return await (session, reservation.wakeID, controller.sentMessages)
     }
 
     func testKeepAliveProjectionDoesNotArmOrReplaceDeadlinesAcross300Chats() throws {
@@ -14694,6 +14731,9 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         fixture.session.oversight.pendingAutoWake?.periodicComposerAttemptID = submission.id
         let origin = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: XCTUnwrap(fixture.session.activeAgentSessionID)))
         return Task { @MainActor in
+            // The app does this before it starts a check-in, and this helper starts the runner directly.
+            fixture.session.compactFinishedToolResultsIfNeeded()
+            fixture.viewModel.runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(for: fixture.session, reason: .liveMutation)
             _ = await harness.composition.startRun(
                 tabID: fixture.tabID, session: fixture.session, origin: origin,
                 initialUserMessage: AgentSessionLinkExecutionRuntime.periodicWakeMessage,

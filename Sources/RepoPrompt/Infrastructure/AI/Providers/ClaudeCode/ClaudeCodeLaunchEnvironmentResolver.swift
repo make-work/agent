@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 
 /// Core facade for GLM/Z.ai Claude-compatible helpers.
@@ -123,6 +124,10 @@ struct ClaudeCodeLaunchEnvironmentResolver: ClaudeCodeLaunchEnvironmentResolving
             try await store.secret(for: id)
         }
         self.backendStore = store
+    }
+
+    func keyDeletions(for variant: ClaudeCodeRuntimeVariant) -> Int {
+        variant.compatibleBackendID.map { SecureKeysService.changes(in: $0.secureStorageAccount).deletions } ?? 0
     }
 
     func resolve(

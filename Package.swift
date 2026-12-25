@@ -51,7 +51,6 @@ var repoPromptAppDependencies: [Target.Dependency] = [
     "RepoPromptVCS",
     "RepoPromptPersistence",
     "RepoPromptSettingsCore",
-    "RepoPromptProviderQuota",
     "RepoPromptRegexCore",
     "RepoPromptWorkspaceCore",
     "RepoPromptShared",
@@ -105,7 +104,6 @@ var repoPromptTestDependencies: [Target.Dependency] = [
     "RepoPromptVCS",
     "RepoPromptPersistence",
     "RepoPromptSettingsCore",
-    "RepoPromptProviderQuota",
     "RepoPromptDomainRuntime",
     "RepoPromptAgentRuntime",
     "RepoPromptMCPCore",
@@ -154,7 +152,6 @@ let package = Package(
                 "RepoPromptDomainRuntime",
                 "RepoPromptFoundation",
                 "RepoPromptProcess",
-                "RepoPromptProviderQuota",
                 "RepoPromptClaudeCompatibleProvider"
             ],
             path: "Sources/RepoPromptClaudeProvider"
@@ -166,7 +163,7 @@ let package = Package(
         ),
         .target(
             name: "RepoPromptAgentProviderContracts",
-            dependencies: ["RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptProviderQuota"],
+            dependencies: ["RepoPromptAIContracts", "RepoPromptDomainRuntime"],
             path: "Sources/RepoPromptAgentProviderContracts",
             swiftSettings: swift6LanguageMode
         ),
@@ -196,7 +193,7 @@ let package = Package(
         ),
         .target(
             name: "RepoPromptCodexProvider",
-            dependencies: ["CCodexZstdDecoder", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptMCPCore", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptShared", "RepoPromptAgentProviderContracts", "RepoPromptFoundation"],
+            dependencies: ["CCodexZstdDecoder", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptMCPCore", "RepoPromptProcess", "RepoPromptShared", "RepoPromptAgentProviderContracts", "RepoPromptFoundation"],
             path: "Sources/RepoPromptCodexProvider",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
@@ -226,18 +223,6 @@ let package = Package(
             name: "RepoPromptAIContractsTests",
             dependencies: ["RepoPromptAIContracts"],
             path: "Tests/RepoPromptAIContractsTests",
-            swiftSettings: swift6LanguageMode
-        ),
-        .target(
-            name: "RepoPromptProviderQuota",
-            dependencies: [],
-            path: "Sources/RepoPromptProviderQuota",
-            swiftSettings: swift6LanguageMode
-        ),
-        .testTarget(
-            name: "RepoPromptProviderQuotaTests",
-            dependencies: ["RepoPromptProviderQuota"],
-            path: "Tests/RepoPromptProviderQuotaTests",
             swiftSettings: swift6LanguageMode
         ),
         .target(
@@ -374,13 +359,13 @@ let package = Package(
         ),
         .testTarget(
             name: "RepoPromptSettingsCoreTests",
-            dependencies: ["RepoPromptSettingsCore", "RepoPromptProviderQuota"],
+            dependencies: ["RepoPromptSettingsCore"],
             path: "Tests/RepoPromptSettingsCoreTests",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(
             name: "RepoPromptSettingsCore",
-            dependencies: ["RepoPromptAIContracts", "RepoPromptFoundation", "RepoPromptDomainRuntime", "RepoPromptProviderQuota", "RepoPromptShared"],
+            dependencies: ["RepoPromptAIContracts", "RepoPromptFoundation", "RepoPromptDomainRuntime", "RepoPromptShared"],
             path: "Sources/RepoPromptSettingsCore",
             swiftSettings: repoPromptSettingsCoreSwiftSettings
         ),

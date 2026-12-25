@@ -477,13 +477,11 @@ package enum AgentTranscriptCompactor {
     package static func compact(
         _ transcript: AgentTranscript,
         mode: AgentTranscriptCompactionMode = .recomputeAll,
-        protection: AgentTranscriptProjectionProtection = .none,
         enforceActualByteBackstop: Bool = true
     ) -> AgentTranscript {
         compactWithOutcome(
             transcript,
             mode: mode,
-            protection: protection,
             enforceActualByteBackstop: enforceActualByteBackstop
         ).transcript
     }
@@ -491,7 +489,6 @@ package enum AgentTranscriptCompactor {
     static func compactWithOutcome(
         _ transcript: AgentTranscript,
         mode: AgentTranscriptCompactionMode = .recomputeAll,
-        protection: AgentTranscriptProjectionProtection = .none,
         enforceActualByteBackstop: Bool = true,
         alreadyTrimmedPrecedingTurns: Bool = false,
         validatedFrozenPrefixTurnCount: Int? = nil
@@ -502,7 +499,6 @@ package enum AgentTranscriptCompactor {
             let result = recomputedCompaction(
                 transcript,
                 mode: mode,
-                protection: protection,
                 trimStartIndex: trimStart
             )
             let normalized: AgentTranscript = if alreadyTrimmedPrecedingTurns,
@@ -525,7 +521,6 @@ package enum AgentTranscriptCompactor {
                 return compactWithOutcome(
                     transcript,
                     mode: .recomputeAll,
-                    protection: protection,
                     enforceActualByteBackstop: enforceActualByteBackstop,
                     alreadyTrimmedPrecedingTurns: alreadyTrimmedPrecedingTurns
                 )
@@ -536,7 +531,6 @@ package enum AgentTranscriptCompactor {
             let result = recomputedCompaction(
                 transcript,
                 mode: mode,
-                protection: protection,
                 trimStartIndex: trimStart,
                 preservedFrozenPrefixTurnCount: frozenPrefixTurnCount
             )
@@ -578,7 +572,6 @@ package enum AgentTranscriptCompactor {
     private static func recomputedCompaction(
         _ transcript: AgentTranscript,
         mode: AgentTranscriptCompactionMode,
-        protection: AgentTranscriptProjectionProtection,
         trimStartIndex: Int = 0,
         preservedFrozenPrefixTurnCount: Int = 0
     ) -> RecomputedCompactionResult {
@@ -601,7 +594,6 @@ package enum AgentTranscriptCompactor {
         #if DEBUG
             let initialWorkingUnitCount = pressure.workingUnitCount
         #endif
-        let protectedTurnID = protection.protectedTurnID
         guard pressure.exceedsSoftLimit else {
             let trimmed = structurallyTrimmedTranscript(copy, startingAt: trimStartIndex)
             #if DEBUG
@@ -635,7 +627,6 @@ package enum AgentTranscriptCompactor {
                 to: &copy,
                 startingAt: &nextDownshiftIndex,
                 lastTurnIndex: lastTurnIndex,
-                protectedTurnID: protectedTurnID,
                 activeContinuationProtectedIDs: activeContinuationProtectedIDs,
                 protectedToolTailTurnIDs: protectedToolTailTurnIDs,
                 tailLimits: &tailLimits,
@@ -655,7 +646,6 @@ package enum AgentTranscriptCompactor {
             let archivedThisPass = archiveOldestEligibleSummariesIfNeeded(
                 in: &copy,
                 pressure: &pressure,
-                protectedTurnID: protectedTurnID,
                 protectedToolTailTurnIDs: protectedToolTailTurnIDs,
                 modifiedFrozenPrefix: &modifiedFrozenPrefix,
                 preservedFrozenPrefixTurnCount: preservedFrozenPrefixTurnCount
@@ -700,7 +690,6 @@ package enum AgentTranscriptCompactor {
         to transcript: inout AgentTranscript,
         startingAt nextDownshiftIndex: inout Int,
         lastTurnIndex: Int,
-        protectedTurnID: UUID?,
         activeContinuationProtectedIDs: Set<UUID>,
         protectedToolTailTurnIDs: Set<UUID>,
         tailLimits: inout [UUID: Int],
@@ -710,7 +699,6 @@ package enum AgentTranscriptCompactor {
             let turn = transcript.turns[nextDownshiftIndex]
             let eligible = turn.isCompleted
                 && (turn.retentionTier == .full || turn.retentionTier == .condensed)
-                && turn.id != protectedTurnID
                 && !activeContinuationProtectedIDs.contains(turn.id)
                 && !protectedToolTailTurnIDs.contains(turn.id)
             if !eligible {
@@ -750,7 +738,6 @@ package enum AgentTranscriptCompactor {
     private static func archiveOldestEligibleSummariesIfNeeded(
         in transcript: inout AgentTranscript,
         pressure: inout CompactionPressure,
-        protectedTurnID: UUID?,
         protectedToolTailTurnIDs: Set<UUID>,
         modifiedFrozenPrefix: inout Bool,
         preservedFrozenPrefixTurnCount: Int
@@ -766,7 +753,6 @@ package enum AgentTranscriptCompactor {
                 turn,
                 at: index,
                 lastTurnIndex: lastTurnIndex,
-                protectedTurnID: protectedTurnID,
                 protectedToolTailTurnIDs: protectedToolTailTurnIDs
             ) else {
                 continue
@@ -811,28 +797,9 @@ package enum AgentTranscriptCompactor {
         }
     }
 
-    /// Returns the index of the oldest turn eligible for tier downshifting.
-    /// The newest turn is always excluded — its inline activities must survive compaction.
     /// While the newest turn is active/pending, keep the latest full-detail continuation suffix
     /// intact so a restored response turn and subsequent steering/user rows do not collapse
     /// before the agent has a chance to answer.
-    private static func oldestTierDownshiftableTurnIndex(
-        in turns: [AgentTranscriptTurn],
-        protectedTurnID: UUID?,
-        protectedToolTailTurnIDs: Set<UUID>
-    ) -> Int? {
-        let lastTurnIndex = turns.count - 1
-        let activeContinuationProtectedTurnIDs = activeContinuationProtectedTurnIDs(in: turns)
-        return turns.enumerated().first(where: { index, turn in
-            index != lastTurnIndex
-                && turn.isCompleted
-                && (turn.retentionTier == .full || turn.retentionTier == .condensed)
-                && turn.id != protectedTurnID
-                && !activeContinuationProtectedTurnIDs.contains(turn.id)
-                && !protectedToolTailTurnIDs.contains(turn.id)
-        })?.offset
-    }
-
     private static func activeContinuationProtectedTurnIDs(in turns: [AgentTranscriptTurn]) -> Set<UUID> {
         guard turns.count >= 2 else { return [] }
         let newestIndex = turns.count - 1
@@ -878,13 +845,11 @@ package enum AgentTranscriptCompactor {
         _ turn: AgentTranscriptTurn,
         at index: Int,
         lastTurnIndex: Int,
-        protectedTurnID: UUID?,
         protectedToolTailTurnIDs: Set<UUID>
     ) -> Bool {
         index != lastTurnIndex
             && turn.isCompleted
             && turn.retentionTier == .summary
-            && turn.id != protectedTurnID
             && !protectedToolTailTurnIDs.contains(turn.id)
     }
 

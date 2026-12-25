@@ -61,15 +61,7 @@ enum ContextBuilderExecutionService {
     }
 
     static func discoverySelection(availability: AgentModelCatalog.AvailabilityContext, workspaceID: UUID?, settingsManager: GlobalSettingsStore) -> AgentModelCatalog.NormalizedAgentSelection? {
-        let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: workspaceID)
-        let agentRaw = profile.contextBuilderAgentRaw
-        let modelRaw = agentRaw.flatMap { profile.contextBuilderModelsByAgent?[$0] }
-        return AutoRecommendationEngine.resolveContextBuilderSelection(
-            persistedAgentRaw: agentRaw,
-            persistedModelRaw: modelRaw,
-            availability: availability,
-            enabledRecommendationProviders: settingsManager.globalRecommendationProviderFilter()
-        )
+        ContextBuilderSelectionResolver.resolve(settingsManager.effectiveAgentModelsProfile(workspaceID: workspaceID), availability: availability)
     }
 
     static func resolveAuthority(

@@ -419,7 +419,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             let request = try AgentSessionHydrationRequest(
                 workspace: XCTUnwrap(fixture.manager.activeWorkspace), tabID: session.tabID,
                 sessionID: sessionID, resolvedDisplayName: "Commit hydration",
-                hasPendingQuestionUI: false, transcriptViewportState: .liveBottom,
+                hasPendingQuestionUI: false,
                 isCompressedHistoryRevealed: false, initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
             )
             let prepared = try await fixture.writer.preparePersistedHydration(request)
@@ -500,7 +500,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let request = AgentSessionHydrationRequest(
             workspace: workspace, tabID: session.tabID, sessionID: sessionID,
             resolvedDisplayName: fixture.vm.resolvedSessionDisplayName(for: session.tabID),
-            hasPendingQuestionUI: false, transcriptViewportState: .liveBottom,
+            hasPendingQuestionUI: false,
             isCompressedHistoryRevealed: false, initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
         )
         let prepared = try await fixture.writer.preparePersistedHydration(request)
@@ -548,7 +548,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 let request = try AgentSessionHydrationRequest(
                     workspace: XCTUnwrap(fixture.manager.activeWorkspace), tabID: session.tabID,
                     sessionID: sessionID, resolvedDisplayName: "Runtime hydration",
-                    hasPendingQuestionUI: false, transcriptViewportState: .liveBottom,
+                    hasPendingQuestionUI: false,
                     isCompressedHistoryRevealed: false, initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
                 )
                 if disk == "missing" { try FileManager.default.removeItem(at: sessionFile(root: fixture.root, sessionID: sessionID)) }
@@ -642,7 +642,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 tabID: mismatch == "tab" ? UUID() : session.tabID,
                 sessionID: mismatch == "session" ? UUID() : sessionID,
                 resolvedDisplayName: "Refused read", hasPendingQuestionUI: false,
-                transcriptViewportState: .liveBottom, isCompressedHistoryRevealed: false,
+                isCompressedHistoryRevealed: false,
                 initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
             )
             guard case .obsolete = await AgentSessionHydrationRuntime.read(request, attempt: attempt, dataService: .shared) else {

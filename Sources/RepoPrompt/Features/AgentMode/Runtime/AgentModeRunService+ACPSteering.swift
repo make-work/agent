@@ -380,8 +380,7 @@ extension AgentModeRunService {
                     guard !contentRefused, flushIsCurrent else {
                         withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
                         restoreLocalACPSteeringDrafts(
-                            steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence,
-                            removeUnsentRows: refusalMessage != nil
+                            steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence
                         )
                         if let refusalMessage, flushIsCurrent {
                             session.appendItem(.error(refusalMessage, sequenceIndex: session.nextSequenceIndex))
@@ -479,7 +478,7 @@ extension AgentModeRunService {
             if !allUnwritten.isEmpty {
                 withdrawManagedACPSteering(allUnwritten, session: session, stopFence: stopFence)
                 restoreLocalACPSteeringDrafts(
-                    allUnwritten, tabID: session.tabID, session: session, stopFence: stopFence, removeUnsentRows: true
+                    allUnwritten, tabID: session.tabID, session: session, stopFence: stopFence
                 )
             }
             // These entries already passed through steering. Once their successor fails,
@@ -490,7 +489,7 @@ extension AgentModeRunService {
                 withdrawManagedACPSteering(entry.acpManagedContext?.segments ?? [], session: session, stopFence: entry.stopFence)
             }
             let local = rollovers.filter { $0.stopFence?.binding == session.persistentSessionBindingIdentity }.flatMap(\.localACPSegments)
-            restoreLocalACPSteeringDrafts(local, tabID: session.tabID, session: session, stopFence: stopFence, removeUnsentRows: true)
+            restoreLocalACPSteeringDrafts(local, tabID: session.tabID, session: session, stopFence: stopFence)
         }
     }
 
@@ -799,7 +798,7 @@ extension AgentModeRunService {
             }
             if !localFiles.isEmpty {
                 restoreLocalACPSteeringDrafts(
-                    localFiles, tabID: tabID, session: session, stopFence: stopFence, removeUnsentRows: true
+                    localFiles, tabID: tabID, session: session, stopFence: stopFence
                 )
                 let restoredIDs = Set(localFiles.map(\.id))
                 current.removeAll { restoredIDs.contains($0.id) }
@@ -868,12 +867,12 @@ extension AgentModeRunService {
         hooks.persistence.scheduleSave(session)
     }
 
+    /// For messages the provider never got. A row left here would look sent beside the returned text.
     func restoreLocalACPSteeringDrafts(
         _ instructions: [AgentTabSession.ACPSteeringInstruction],
         tabID: UUID,
         session: AgentTabSession,
-        stopFence: AgentRunStartStopFence? = nil,
-        removeUnsentRows: Bool = false
+        stopFence: AgentRunStartStopFence? = nil
     ) {
         if let stopFence,
            !hooks.queuedWorkRecovery.isCurrentSessionBinding(session, stopFence)
@@ -882,7 +881,7 @@ extension AgentModeRunService {
         }
         let local = instructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
         let held = !local.isEmpty && session.holdWaitingMessages()
-        let removed = removeUnsentRows && session.withdrawUnsentRows(Set(local.compactMap(\.optimisticUserItemID)))
+        let removed = session.withdrawUnsentRows(Set(local.compactMap(\.optimisticUserItemID)))
         if AgentSessionDraftRuntime.restoreAttachments(
             session: session, attachments: local.flatMap(\.attachments), taggedFiles: local.flatMap(\.taggedFileAttachments)
         ) || removed || held {
@@ -890,7 +889,7 @@ extension AgentModeRunService {
             hooks.bindingObservation.updateBindings(session)
             hooks.persistence.scheduleSave(session)
         }
-        let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, local.map { (draft: $0.draftText, peer: $0.peerOrigin) })
+        let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, local.map(\.returnedInput))
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !drafts.isEmpty else { return }
         hooks.queuedWorkRecovery.restoreDraftText(

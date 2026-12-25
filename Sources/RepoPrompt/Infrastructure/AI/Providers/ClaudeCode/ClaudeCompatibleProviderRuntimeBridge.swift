@@ -3,7 +3,6 @@ import RepoPromptAIContracts
 import RepoPromptClaudeCompatibleProvider
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
-import RepoPromptProviderQuota
 
 /// App-only configuration adapters for the infrastructure bridge.
 extension ClaudeCompatibleProviderRuntimeBridge {

@@ -34,11 +34,7 @@ import RepoPromptAgentRuntime
             session.waitingPrompt = nil
             session.runningStatusText = "Stress harness running"
             session.runState = .running
-            applyTranscriptViewportBindingState(
-                to: session,
-                viewportState: .liveBottom,
-                armingState: .armed
-            )
+            applyTranscriptAutoFollowArmingState(.armed, to: session)
             session.hasLoadedPersistedState = true
             requestUIRefresh(tabID: tabID, urgent: true)
         }
@@ -109,11 +105,7 @@ import RepoPromptAgentRuntime
             session.pendingHandoff = .init()
             session.nextSequenceIndex = 0
             session.hasSentFirstMessage = false
-            applyTranscriptViewportBindingState(
-                to: session,
-                viewportState: .liveBottom,
-                armingState: .armed
-            )
+            applyTranscriptAutoFollowArmingState(.armed, to: session)
             requestUIRefresh(tabID: tabID, urgent: true)
         }
 
@@ -282,11 +274,7 @@ import RepoPromptAgentRuntime
             append(.assistant(Self.testLongAssistantText(label: "recent-assistant-one", includeCodeFence: false), sequenceIndex: session.nextSequenceIndex), bucket: "assistant")
             append(.assistant(Self.testLongAssistantText(label: "recent-assistant-two", includeCodeFence: true), sequenceIndex: session.nextSequenceIndex), bucket: "assistant")
 
-            applyTranscriptViewportBindingState(
-                to: session,
-                viewportState: .liveBottom,
-                armingState: .armed
-            )
+            applyTranscriptAutoFollowArmingState(.armed, to: session)
             session.clearDerivedTranscriptCaches()
             requestUIRefresh(tabID: tabID, urgent: true)
             return appended
@@ -488,11 +476,7 @@ import RepoPromptAgentRuntime
                     cancelPersistedLoad(for: liveSession)
                     removePendingUIRefresh(for: tabID)
                     liveSession.hasLoadedPersistedState = false
-                    applyTranscriptViewportBindingState(
-                        to: liveSession,
-                        viewportState: .liveBottom,
-                        armingState: .armed
-                    )
+                    applyTranscriptAutoFollowArmingState(.armed, to: liveSession)
                     liveSession.selectedAgent = AgentModelCatalog.normalizeSelection(
                         agentRaw: agentSession.agentKind,
                         modelRaw: agentSession.agentModel

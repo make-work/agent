@@ -655,10 +655,6 @@ package extension AgentSessionDataService {
             let canReusePreparedTranscript = !didRepairWorkingSourceIDs
                 && compactedTranscript.nextSequenceIndex >= minimumNextSequenceIndex
             compactedTranscript.nextSequenceIndex = max(compactedTranscript.nextSequenceIndex, minimumNextSequenceIndex)
-            let projectionProtection = AgentSessionRestoreSupport.transcriptProjectionProtection(
-                for: compactedTranscript,
-                viewportState: request.transcriptViewportState
-            )
             #if DEBUG
                 if let transcriptStartMS {
                     transcriptDurationMS = restorePerfRecorder.elapsedMS(since: transcriptStartMS)
@@ -674,7 +670,6 @@ package extension AgentSessionDataService {
                 sourceItems: canonicalLiveItems,
                 selectedAgent: normalizedSelection.agent,
                 previousPerformanceSnapshot: request.initialPerformanceSnapshot,
-                projectionProtection: projectionProtection,
                 isCompressedHistoryRevealed: request.isCompressedHistoryRevealed,
                 isColdLoad: true
             )

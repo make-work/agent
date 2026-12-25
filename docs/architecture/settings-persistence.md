@@ -500,7 +500,6 @@ The following runtime surfaces use this effective profile:
 - `PromptViewModel` for Oracle/Built-in Chat model settings.
 - `ContextBuilderAgentViewModel` for Context Builder agent/model selection.
 - `MCPAgentRoleDefaultsService` and MCP agent tools for role-label defaults in the active workspace.
-- `AutoRecommendationEngine` for recommendation satisfaction and apply targets.
 
 Context Builder agent/model selection follows the effective Agent Models profile. The seven Context Builder behavioral controls use the app-wide scalar authority described in [Context Builder behavior](#context-builder-behavior).
 

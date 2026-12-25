@@ -120,13 +120,7 @@ preference	Sources/RepoPromptDesignSystem/Components/NotificationsButtonView.swi
 preference	Sources/RepoPromptSecureStorage/IdentityTransitionDiagnostics.swift	1	package static let updateChannelUserDefaultsKey =	RepoPromptUpdateChannel
 preference	Sources/RepoPromptSettingsCore/GlobalSettingsStore.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.gatewayEnabled
 preference	Sources/RepoPromptShared/MCP/MCPFilesystemIdentity+Product.swift	1	static let authorityPreferencePrefix =	b15.
-quota	Sources/RepoPrompt/Infrastructure/AI/Providers/Antigravity/AntigravityCLIUsageSource.swift	1	static let flag =	--rpce-antigravity-usage-collector
-quota	Sources/RepoPromptProviderQuota/Adapters/ClaudeAccountUsageMapper.swift	1	ProviderQuotaBucketID(rawValue:	rpce.claude.account-plan
-quota	Sources/RepoPromptProviderQuota/Adapters/ClaudeAccountUsageMapper.swift	1	ProviderQuotaBucketID(rawValue:	rpce.claude.limit.
-quota	Sources/RepoPromptProviderQuota/Adapters/ClaudeCLIUsageRecord.swift	1	package static let flag =	--rpce-claude-usage-collector
-quota	Sources/RepoPromptProviderQuota/ProviderQuotaModels.swift	1	ProviderQuotaBucketID(rawValue:	rpce.synthesized.default
 scratch	Sources/RepoPrompt/Infrastructure/AI/Providers/Antigravity/AntigravityACPAgentProviderAppAdapters.swift	1	.appendingPathComponent(	RepoPromptAntigravity-
-scratch	Sources/RepoPrompt/Infrastructure/AI/Providers/Antigravity/AntigravityCLIUsageSource.swift	1	FileManager.default.temporaryDirectory.appendingPathComponent(	RPCE-AgyUsage-
 scratch	Sources/RepoPrompt/Infrastructure/AI/Providers/Devin/DevinIntegrationConfiguration.swift	1	private static let directoryPrefix =	RepoPromptDevinACP-
 scratch	Sources/RepoPrompt/Infrastructure/AI/Providers/Devin/DevinIntegrationConfiguration.swift	1	private static let preparedSettingsMarkerName =	.repoprompt-prepared-devin-settings.json
 scratch	Sources/RepoPrompt/Infrastructure/AI/Providers/Devin/DevinIntegrationConfiguration.swift	1	private static let sourceDevinPathMarkerName =	.repoprompt-source-devin-path

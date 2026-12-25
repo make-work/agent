@@ -170,6 +170,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             origin: origin, workspace: .init(fallbackWorkspacePath: FileManager.default.temporaryDirectory.path), bindings: [],
             resourcesAreCurrent: { true }, validateResources: { false }
         )
+        // A first turn starts in a chat that isn't running yet.
+        session.runState = .idle
 
         let outcome = try await fixture.coordinator.sendCodexNativeMessage(
             session: session, writerReceipt: XCTUnwrap(AgentSessionRuntimeStore.WriterReceipt(origin)),

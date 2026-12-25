@@ -51,7 +51,7 @@ final class AgentTranscriptActivationRepaintRemountPolicyTests: XCTestCase {
             oldSignal: oldSignal,
             newSignal: newSignal,
             currentTabID: tabID,
-            rehydratePhase: .awaitingHydration(tabID: tabID, target: .detached(nil)),
+            rehydratePhase: .awaitingHydration(tabID: tabID, target: .detached),
             lastRemountKey: nil,
             remountCount: 0,
             layoutPassToken: 0
@@ -310,7 +310,7 @@ final class AgentTranscriptScrollPolicyTests: XCTestCase {
         XCTAssertFalse(holds(live, token: nil))
         XCTAssertFalse(holds(live, token: 3))
         XCTAssertFalse(holds(live, scrolling: true))
-        XCTAssertFalse(holds(.driving(tabID: tab, presentationRevision: 1, target: .detached(nil))))
+        XCTAssertFalse(holds(.driving(tabID: tab, presentationRevision: 1, target: .detached)))
         XCTAssertFalse(holds(.awaitingLayout(tabID: tab, presentationRevision: 1, target: .liveBottom)))
         XCTAssertFalse(holds(.idle))
     }

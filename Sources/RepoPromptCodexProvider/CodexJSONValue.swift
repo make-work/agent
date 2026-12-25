@@ -1,8 +1,7 @@
 import CoreFoundation
 import Foundation
 
-/// Lossless typed JSON at the Codex transport boundary. Shared with the app adapter so
-/// quota actors never exchange non-Sendable `[String: Any]` responses.
+/// Lossless typed JSON at the Codex transport boundary, used instead of the non-Sendable `[String: Any]`.
 package enum CodexJSONValue: Equatable {
     case string(String)
     case number(Double)
@@ -47,23 +46,4 @@ package enum CodexJSONValue: Equatable {
             return nil
         }
     }
-}
-
-package struct CodexQuotaNotification {
-    package let method: String
-    package let params: [String: CodexJSONValue]
-
-    package init(method: String, params: [String: CodexJSONValue]) {
-        self.method = method
-        self.params = params
-    }
-}
-
-/// Only the account-read/notification operations quota needs. App composition owns the
-/// real process client; owning-module tests inject a fake with the same lifecycle.
-package protocol CodexQuotaAppServerClient: Sendable {
-    func startIfNeeded() async throws
-    func subscribeNotifications() async -> AsyncStream<CodexQuotaNotification>
-    func request(method: String, params: [String: CodexJSONValue]?, timeout: TimeInterval?) async throws -> [String: CodexJSONValue]
-    func stop() async
 }

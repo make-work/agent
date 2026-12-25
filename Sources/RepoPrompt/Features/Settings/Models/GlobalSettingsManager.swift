@@ -383,38 +383,6 @@ extension GlobalSettingsStore {
         }
     }
 
-    /// Returns the global provider filter for recommendation generation. Absence means all providers.
-    func globalRecommendationProviderFilter() -> Set<RecommendationProviderKind> {
-        Self.normalizedRecommendationProviderFilter(raw: globalDefaults.recommendationProviderFilterRaw)
-    }
-
-    /// Normalizes persisted provider filters across recommendation-provider list changes.
-    ///
-    /// Older builds could persist the previous "all providers" set, which included Anthropic API
-    /// and did not include Cursor CLI. Treat that legacy all-providers shape as the current all
-    /// providers so newly supported providers are not silently hidden from recommendations/UI.
-    static func normalizedRecommendationProviderFilter(raw stored: [String]?) -> Set<RecommendationProviderKind> {
-        guard let stored else {
-            return Set(RecommendationProviderKind.allCases)
-        }
-        let storedSet = Set(stored)
-        let legacyAllProviders: Set<String> = [
-            RecommendationProviderKind.claudeCode.rawValue,
-            RecommendationProviderKind.codex.rawValue,
-            RecommendationProviderKind.openAI.rawValue,
-            "anthropic",
-            "geminiCLI"
-        ]
-        if storedSet.isSuperset(of: legacyAllProviders) {
-            return Set(RecommendationProviderKind.allCases)
-        }
-        let normalized = Set(stored.compactMap(RecommendationProviderKind.init(rawValue:)))
-        if normalized.isEmpty, !stored.isEmpty {
-            return Set(RecommendationProviderKind.allCases)
-        }
-        return normalized
-    }
-
     func normalizeDisabledOpenAIServiceTierVariants() {
         normalizeDisabledOpenAIServiceTierVariants(normalizeModelRaw: AIModel.rawValueWithoutOpenAIServiceTier)
     }
@@ -449,12 +417,6 @@ extension GlobalSettingsStore {
                     name: .agentModelsSettingsDidChange,
                     object: store,
                     userInfo: AgentModelsSettingsNotification.userInfo(scope: scope)
-                )
-            case .settingsInstalled:
-                notificationCenter.post(
-                    name: .recommendationsShouldRefresh,
-                    object: store,
-                    userInfo: ["reason": "globalSettingsInstalled"]
                 )
             case .worktreeLocationLabelsChanged:
                 AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: nil)

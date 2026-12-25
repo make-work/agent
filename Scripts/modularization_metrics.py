@@ -103,7 +103,7 @@ _LAYER_RULES: Tuple[Tuple[re.Pattern, int], ...] = tuple(
         (r"^Infrastructure/AI", 5),
         (r"^Infrastructure/MCP/ViewModels", 9),
         (r"^Infrastructure/MCP", 6),
-        (r"^Features/AgentMode/(Models|Routing|Providers|Runtime|Services|History|Recommendations)$", 7),
+        (r"^Features/AgentMode/(Models|Routing|Providers|Runtime|Services|History)$", 7),
         (r"^Features/Settings/Models", 8),
         (r"^Features/Chat/(Models|Services)", 8),
         (r"^Features/(Prompt|ContextBuilder|WorkspaceFiles|Workspaces)$", 8),
