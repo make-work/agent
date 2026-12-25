@@ -60,6 +60,11 @@ package actor SelectionSliceCoordinator {
 
     // MARK: - Loading
 
+    package func listScopes(forRootPath rootPath: String) async -> [PartitionScope] {
+        let standardizedRoot = (rootPath as NSString).standardizingPath
+        return await store.listScopes(forRoot: standardizedRoot)
+    }
+
     package func loadSlices(
         forRootPath rootPath: String,
         scope: PartitionScope
