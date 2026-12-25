@@ -35,7 +35,6 @@ package actor WorkspaceFileContextStore {
         var sessionWorktreeDrainLoadFlightWaiterCount = 0
         var rootLoadDidJoinInFlightHandler: (@Sendable (String) async -> Void)?
         var rootUnloadDidDetachHandler: (@Sendable ([String]) async -> Void)?
-        var ensureIndexedFilesEligibilityDidResolveHandler: (@Sendable (UUID, String) async -> Void)?
         var contextBuilderSelectionCandidateEligibilityDidResolveHandler: (@Sendable (UUID) async -> Void)?
         var contextBuilderSelectionCandidateDidRegisterHandler: (@Sendable (UUID, String) async -> Void)?
         var publishedGitArtifactIngressDidRegisterHandler: (@Sendable (UUID, String) async -> Void)?

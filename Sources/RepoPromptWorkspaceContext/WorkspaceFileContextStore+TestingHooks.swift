@@ -708,10 +708,6 @@ extension WorkspaceFileContextStore {
             rootUnloadDidDetachHandler = handler
         }
 
-        func setEnsureIndexedFilesEligibilityDidResolveHandler(_ handler: (@Sendable (UUID, String) async -> Void)?) {
-            ensureIndexedFilesEligibilityDidResolveHandler = handler
-        }
-
         func setContextBuilderSelectionCandidateEligibilityDidResolveHandler(
             _ handler: (@Sendable (UUID) async -> Void)?
         ) {
