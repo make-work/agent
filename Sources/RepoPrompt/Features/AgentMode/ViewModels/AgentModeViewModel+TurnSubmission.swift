@@ -1041,7 +1041,7 @@ extension AgentModeViewModel {
         guard let membership = scope.membership(of: session),
               let index = session.items.firstIndex(where: { $0.id == itemID })
         else { return }
-        session.dropUnsentTurns([itemID])
+        session.retireRequestTurn(itemID)
         _ = session.removeItem(at: index)
         Self.steeringDebugLog(
             "[AgentRunSteeringWake] removed unconfirmed Codex optimistic item tab=\(session.tabID) itemID=\(itemID) reason=\(reason)"

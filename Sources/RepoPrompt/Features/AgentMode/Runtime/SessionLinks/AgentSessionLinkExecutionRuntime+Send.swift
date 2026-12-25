@@ -1088,6 +1088,7 @@ extension AgentSessionLinkExecutionRuntime {
         anchorRollback: AgentTurnUserAnchorRollbackState
     ) {
         if let index = session.items.firstIndex(where: { $0.id == itemID }) {
+            session.retireRequestTurn(itemID)
             _ = session.removeItem(at: index)
         }
         // The accepting() proof pointed at the removed row; a .ready handover must not keep it,

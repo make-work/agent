@@ -64,6 +64,7 @@ extension AgentModeViewModel {
         anchorRollback: AgentTurnUserAnchorRollbackState
     ) {
         if let index = session.items.firstIndex(where: { $0.id == userItemID }) {
+            session.retireRequestTurn(userItemID)
             _ = session.removeItem(at: index)
         }
         rollbackAgentTurnUserAnchor(anchorRollback, session: session)
@@ -676,7 +677,7 @@ extension AgentModeViewModel {
                   preparedTurnIsCurrent()
             else { return }
             if let index = session.items.firstIndex(where: { $0.id == userItem.id }) {
-                session.dropUnsentTurns([userItem.id])
+                session.retireRequestTurn(userItem.id)
                 _ = session.removeItem(at: index)
             }
             guard preparedTurnIsCurrent() else { return }

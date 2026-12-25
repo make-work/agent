@@ -329,7 +329,7 @@ extension AgentSessionComposerSubmitRuntime {
               session.sourceItemsRevision == receipt.expectedSourceRevision,
               session.items.indices.contains(index), session.items[index] == receipt.item else { return false }
         guard !savedHandover || ownsUnsentTail() else { return false }
-        session.dropUnsentTurns([receipt.item.id])
+        session.retireRequestTurn(receipt.item.id)
         guard session.removeItem(at: index) != nil else { return false }
         guard owner.membership(of: session)?.identity == receipt.membership.identity else { return true }
         owner.presentation.requestUIRefresh(for: session, urgent: true)

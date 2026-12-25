@@ -313,16 +313,45 @@
             XCTAssertEqual(chat.transcript.turns.compactMap { $0.request?.id }, [question.id])
         }
 
-        func testWithdrawingARequestKeepsATurnWithActivity() {
-            let chat = makeFixture().twin
-            let request = AgentChatItem.user("Reached the agent")
-            append([request, .assistant("Working on it")], to: chat)
-            rebuildDirectly(chat)
-            let turns = chat.transcript.turns
-            XCTAssertEqual(turns.map(\.hasOnlyItsRequest), [false])
+        func testOutputBelowAWithdrawnRequestMovesToTheEarlierTurnOnce() {
+            let waiting = AgentChatItem.user("Never delivered")
+            assertWithdrawing(
+                waiting, from: [.user("Earlier"), .assistant("First"), waiting, .assistant("Second")],
+                leaves: [["Earlier", "First", "Second"]]
+            )
+        }
 
-            chat.dropUnsentTurns([request.id])
-            XCTAssertEqual(chat.transcript.turns, turns)
+        func testOutputBelowAWithdrawnFirstRequestStaysAboveTheNextMessage() {
+            let waiting = AgentChatItem.user("Never delivered")
+            assertWithdrawing(
+                waiting, from: [waiting, .assistant("Output"), .user("Later")],
+                leaves: [["Output"], ["Later"]]
+            )
+        }
+
+        /// Compares the message and output texts of each turn, in the next save and after the next rebuild.
+        private func assertWithdrawing(
+            _ request: AgentChatItem, from items: [AgentChatItem], leaves expected: [[String]],
+            file: StaticString = #filePath, line: UInt = #line
+        ) {
+            func texts(_ transcript: AgentTranscript) -> [[String]] {
+                transcript.turns.map { turn in
+                    (turn.request.map { [$0.text] } ?? []) + turn.allActivities.map(\.text)
+                }
+            }
+            let chat = makeFixture().twin
+            append(items, to: chat)
+            rebuildDirectly(chat)
+            XCTAssertTrue(chat.transcript.hasRequest(request.id), file: file, line: line)
+            XCTAssertTrue(chat.transcript.turns.allSatisfy { $0.retentionTier == .full }, file: file, line: line)
+
+            XCTAssertTrue(chat.withdrawUnsentRows([request.id]), file: file, line: line)
+            let saved = AgentSessionTranscriptRefreshRuntime.persistableTranscriptSnapshot(
+                for: chat, workingItems: chat.items, existingTranscript: chat.transcript, importPolicy: .canonical
+            )
+            XCTAssertEqual(texts(saved.transcript), expected, file: file, line: line)
+            rebuildDirectly(chat)
+            XCTAssertEqual(texts(chat.transcript), expected, file: file, line: line)
         }
 
         func testRefusedMessageDoesNotReturnWithALateResult() async {
