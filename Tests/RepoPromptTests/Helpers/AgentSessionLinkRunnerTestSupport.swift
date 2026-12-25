@@ -47,7 +47,7 @@ func assertAgentsMapRecoveryAfterRestart(_ text: String, in session: AgentTabSes
     XCTAssertFalse(reopened.hasDirectFollowUps)
     XCTAssertFalse(reopened.composerState.recoveredQueue.contains { $0.pendingAgentsMapMessage == true })
     XCTAssertFalse(AgentTranscriptIO.buildConversationHistory(from: reopened.transcript).contains(text))
-    XCTAssertEqual(reopened.items.count(where: { $0.kind == .system && $0.text.contains("from Agents Map was not sent") }), 1)
+    XCTAssertEqual(reopened.items.count(where: { $0.kind == .system && $0.text.contains("from Agents Map") && $0.text.contains("not sent") }), 1)
 }
 
 /// Fixed-identity transport fixtures only. Authority and withdrawal tests use the issuing actor.

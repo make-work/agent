@@ -1791,6 +1791,30 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         try await assertAgentsMapRecoveryAfterRestart("Do not send", in: session)
     }
 
+    func testQueuedDirectSendReturnsWhenNeitherItsSaveNorItsRollbackIsConfirmed() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let text = "Return after failed saves"
+        var savesFail = false
+        let directory = fixture.directory
+        fixture.viewModel.test_setAgentSessionSaver { saved, _, _ in
+            if saved.toLiveItems().contains(where: { $0.text == text }) { savesFail = true }
+            if savesFail { throw CocoaError(.fileWriteUnknown) }
+            return directory.appendingPathComponent("\(UUID()).json")
+        }
+        try await queueDirectSend(text, in: fixture)
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("Unsaved row withdrawn", timeout: 4) {
+            session.runState == .completed && !session.hasDirectFollowUps
+        }
+        XCTAssertTrue(savesFail, "The follow-up reached its required save")
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertFalse(session.items.contains { $0.text == text })
+        try await assertAgentsMapRecoveryAfterRestart(text, in: session)
+    }
+
     func testProtectedPromptAtSettlementBlocksQueuedDirectSend() async throws {
         let fixture = try await makeRealFixture(providerID: .antigravity)
         let session = fixture.session
@@ -1933,8 +1957,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let session = fixture.session
         fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
-        let text = "Only for the original checkout"
-        try await queueDirectSend(text, in: fixture)
+        let messages = ["Only for the original checkout", "Also for the original checkout"]
+        for message in messages { try await queueDirectSend(message, in: fixture) }
 
         // An execution-location change holds the queue until the old run ends and the new binding is published.
         session.isChangingExecutionLocation = true
@@ -1951,9 +1975,9 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         session.isChangingExecutionLocation = false
         try await AsyncTestWait.waitUntil("checkout refusal settled") { !session.hasDirectFollowUps }
         XCTAssertFalse(fixture.scheduler.hasPrompt(2))
-        XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == text })
+        XCTAssertFalse(session.items.contains { $0.kind == .user && messages.contains($0.text) })
         XCTAssertEqual(session.items.count(where: { $0.kind == .system && $0.text.contains("checkout changed") }), 1)
-        try await assertAgentsMapRecoveryAfterRestart(text, in: session)
+        try await assertAgentsMapRecoveryAfterRestart(messages.joined(separator: "\n"), in: session)
     }
 
     func testStopWithdrawsQueuedDirectSend() async throws {

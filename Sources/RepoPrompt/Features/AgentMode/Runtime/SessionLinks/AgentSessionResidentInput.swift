@@ -256,7 +256,7 @@ struct AgentSessionResidentInput {
                         let recovery = owner.drafts.makeRunHooks()
                         let checkoutChanged = session.worktreeBindings != checkout
                         switch outcome {
-                        case .active, .idle(.blocked(.persistenceIndeterminate), _): return
+                        case .active: return
                         case let .idle(.delivered(delivery), _):
                             guard delivery.deliveryState == .persisted || delivery.physicalDispatch == .notAttempted else { return }
                             session.withdrawUnsentRows([delivery.targetItemID], recoveringWith: recovery, checkoutChanged: checkoutChanged)
@@ -265,7 +265,11 @@ struct AgentSessionResidentInput {
                             guard session.takeDirectFollowUp(message.id) else { return }
                             fallthrough
                         case .idle(.blocked, _):
-                            session.recoverUndeliveredMessages([message], with: recovery, checkoutChanged: checkoutChanged)
+                            // Even an unconfirmed save ends before dispatch. It keeps the row if its writer changed meanwhile.
+                            let hadRow = session.withdrawUnsentRows([message.id], recoveringWith: recovery, checkoutChanged: checkoutChanged)
+                            // A new checkout refuses every waiting message. Returning them together keeps their order.
+                            let waiting = checkoutChanged ? session.takeDirectFollowUps() : []
+                            session.recoverUndeliveredMessages((hadRow ? [] : [message]) + waiting, with: recovery, checkoutChanged: checkoutChanged)
                         }
                         runtime.scheduleSave(for: session)
                         runtime.requestUIRefresh(tabID: session.tabID, urgent: true)
