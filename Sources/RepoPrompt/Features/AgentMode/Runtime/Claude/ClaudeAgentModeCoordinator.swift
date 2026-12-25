@@ -43,7 +43,7 @@ final class ClaudeAgentModeCoordinator {
         typealias SessionUIRefresh = @MainActor (_ session: AgentTabSession, _ urgent: Bool) -> Void
         typealias SessionAction = @MainActor (_ session: AgentTabSession) -> Void
         typealias ProviderRunCleanup = @MainActor (AgentSessionRuntimeHost.RunRoutingCleanup) async -> Void
-        typealias AdoptedRunRoutePreparer = @MainActor (AgentTabSession, UUID, UUID, AgentSessionRuntimeHost.RunRoutingCleanup) -> ClaudeAdoptedRunRoutePreparation
+        typealias AdoptedRunRoutePreparer = @MainActor (AgentTabSession, UUID, UUID, AgentSessionRuntimeHost.RunRoutingCleanup?) -> ClaudeAdoptedRunRoutePreparation
         typealias AsyncSessionQuery = @MainActor (_ session: AgentTabSession) async -> Bool
         typealias HandoffPrepender = @MainActor (_ text: String, _ session: AgentTabSession) -> String
         typealias RouteQualifier = @MainActor (
@@ -76,7 +76,10 @@ final class ClaudeAgentModeCoordinator {
         let requestUIRefresh: SessionUIRefresh
         let scheduleSave: SessionAction
         var cleanupProviderRun: ProviderRunCleanup = { _ in }
-        var prepareAdoptedRunRoute: AdoptedRunRoutePreparer = { _, _, _, _ in .refused }
+        var prepareAdoptedRunRoute: AdoptedRunRoutePreparer = { session, runID, _, cleanup in
+            guard cleanup == nil, session.runID == runID else { return .refused }
+            return .unchanged
+        }
 
         var reusedProcessLostRoute: AsyncSessionQuery = { _ in false }
 
@@ -339,7 +342,7 @@ final class ClaudeAgentModeCoordinator {
         reserveEventsForHostPreparation(for: session)
     }
 
-    func prepareAdoptedRunRoute(session: AgentTabSession, runID: UUID, attemptID: UUID, cleanup: AgentSessionRuntimeHost.RunRoutingCleanup) -> ClaudeAdoptedRunRoutePreparation {
+    func prepareAdoptedRunRoute(session: AgentTabSession, runID: UUID, attemptID: UUID, cleanup: AgentSessionRuntimeHost.RunRoutingCleanup?) -> ClaudeAdoptedRunRoutePreparation {
         hostCapabilities.prepareAdoptedRunRoute(session, runID, attemptID, cleanup)
     }
 

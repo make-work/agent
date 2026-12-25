@@ -401,11 +401,21 @@ final class AgentSessionRuntimeHost {
         capabilities.sessionRuntime = scope
         capabilities.reusedProcessLostRoute = { await links.reusedProviderProcessLostRoute(for: $0) }
         capabilities.prepareAdoptedRunRoute = { [weak scope, route] session, runID, attemptID, cleanup in
+            guard session.runID == runID, !route.isClosing, let scope,
+                  let command = try? scope.admit(session: session)
+            else { return .refused }
             switch cleanup {
+            case nil:
+                // A process without registered MCP routing cleanup (for example a non-MCP or
+                // reconnected Claude session, or injected test routing) cannot adopt over an
+                // active or pending MCP route, nor can turn adoption create or grant one.
+                let hasBoundRoute = route.runRouteBindings.withStableMappings {
+                    !route.runRouteBindings.connectionIDs(forRunID: runID).isEmpty
+                        || route.runRouteBindings.pendingPolicyTokenIDByRunID[runID] != nil
+                }
+                return hasBoundRoute ? .refused : .unchanged
             case let .registered(receipts):
-                guard session.runID == runID, !route.isClosing, let scope,
-                      let command = try? scope.admit(session: session),
-                      receipts.contains(where: { !$0.isConsumed && $0.routeOwner === route && $0.routeID == route.identity.routeID && $0.runID == runID })
+                guard receipts.contains(where: { !$0.isConsumed && $0.routeOwner === route && $0.routeID == route.identity.routeID && $0.runID == runID })
                 else { return .refused }
                 // Owning a still-pending cleanup receipt does not mean the process has opened
                 // MCP. Leave its route absent; turn adoption cannot issue a connection or grant.

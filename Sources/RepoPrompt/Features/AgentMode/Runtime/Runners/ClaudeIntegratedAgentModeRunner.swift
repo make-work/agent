@@ -72,9 +72,10 @@ final class ClaudeIntegratedAgentModeRunner {
         guard let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session),
               session.claudeController != nil, listener.pendingProviderTurnID == turnID,
               listener.subscription == nil, listener.isCurrent(),
-              let cleanup = listener.routingCleanup as? AgentSessionRuntimeHost.RunRoutingCleanup,
+              listener.routingCleanup == nil || listener.routingCleanup is AgentSessionRuntimeHost.RunRoutingCleanup,
               let subscription = listener.reserve()
         else { return false }
+        let cleanup = listener.routingCleanup as? AgentSessionRuntimeHost.RunRoutingCleanup
         let attemptID = UUID()
         if case .refused = claudeCoordinator.prepareAdoptedRunRoute(session: session, runID: runID, attemptID: attemptID, cleanup: cleanup) {
             listener.close(subscription, returningTail: false)
@@ -95,10 +96,12 @@ final class ClaudeIntegratedAgentModeRunner {
         session.setRunningStatus("Thinking…", source: .transport)
         session.runState = .running
         session.recordRunProgress(ownership: owner, kind: .providerEvent, stage: .running)
-        session.installRunAttemptTerminalResources(ownership: owner) { [weak session, claudeCoordinator] state in
-            {
-                guard let session, state == .cancelled || state == .failed else { return }
-                await claudeCoordinator.cleanupAdoptedRun(session: session, runID: runID, cleanup: cleanup)
+        if let cleanup {
+            session.installRunAttemptTerminalResources(ownership: owner) { [weak session, claudeCoordinator] state in
+                {
+                    guard let session, state == .cancelled || state == .failed else { return }
+                    await claudeCoordinator.cleanupAdoptedRun(session: session, runID: runID, cleanup: cleanup)
+                }
             }
         }
         hooks.presentation.setAgentRunActive(session, true)
