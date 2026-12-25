@@ -1024,7 +1024,7 @@ extension AgentModeChatDetailView {
             .transition(.opacity)
         }
         AgentPendingComposerSubmissionView(composerUI: agentModeVM.ui.composer, tabID: currentTabID) { id in
-            Task { await agentModeVM.cancelPresentedComposerSubmission(id: id) }
+            agentModeVM.cancelPresentedComposerSubmission(id: id)
         }
         bottomTarget
         versionedBottomSentinel

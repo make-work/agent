@@ -7,13 +7,9 @@ package enum AgentRepromptModelPreference {
     }
 }
 
-package enum AgentRepromptMode: String, Codable, CaseIterable {
+package enum AgentRepromptMode: String, Codable {
     case review
     case sendAutomatically
-
-    package var displayName: String {
-        self == .review ? "Review before sending" : "Send automatically"
-    }
 
     package init(from decoder: Decoder) throws {
         self = try Self(rawValue: decoder.singleValueContainer().decode(String.self)) ?? .review

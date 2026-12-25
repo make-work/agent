@@ -31,7 +31,6 @@ struct AgentComposerActions {
     var sendTitle: String?
     /// Retained closures must refresh when an unbound draft changes destination without changing ID.
     var presentationIdentity: AnyHashable?
-    var prepareReprompt: (AgentComposerSubmitTarget, String) -> Bool = { _, _ in false }
     var queueMessage: (AgentComposerSubmitTarget, String, AgentQueuedComposerTurn.Delivery) -> AgentModeViewModel.QueueComposerMessageResult = { _, _, _ in .notEligible }
     var cancelQueuedMessage: (_ tabID: UUID, _ id: UUID) -> Bool = { _, _ in false }
     var promoteQueuedMessage: (_ tabID: UUID, _ id: UUID) -> AgentModeViewModel.UserTurnSubmissionResult = { _, _ in .blocked(message: "") }
@@ -41,7 +40,6 @@ struct AgentComposerActions {
     let send: (_ attempt: AgentComposerSubmitAttempt, _ text: String) -> Submission
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
-    let cancelRouting: (_ tabID: UUID) async -> Void
     var beginAttachmentPaste: (UUID) -> AnyCancellable? = { _ in nil }
     let prepareFileAttachment: (_ tabID: UUID) -> (([URL]) async -> Void)?
     var acknowledgeAttachmentNotice: (AgentImageAttachmentNoticeProps) -> Void = { _ in }
@@ -137,7 +135,6 @@ struct AgentInputBar: View {
     @Binding var transcriptBottomClearance: CGFloat
 
     @FocusState var isFocused: Bool
-    @StateObject private var detachedRepromptStore = AgentRepromptUIStore()
     @State private var providerSwitchBannerHeight: CGFloat = 0
     @State private var composerOnlyBottomInset: CGFloat = 0
     @State private var composerOnlyBottomClearance: CGFloat = 0
@@ -212,9 +209,8 @@ struct AgentInputBar: View {
             selectionCoordinator: selectionCoordinator,
             windowID: windowID,
             currentTabID: currentTabID,
-            repromptViewModel: subject.isDraft ? nil : agentModeVM,
+            viewModel: subject.isDraft ? nil : agentModeVM,
             subject: subject,
-            repromptStore: agentModeVM?.repromptUIStore ?? detachedRepromptStore,
             pendingSubmissionStore: composerUI,
             resetTextFieldTrigger: $resetTextFieldTrigger,
             composerBottomInset: $composerOnlyBottomInset,

@@ -180,8 +180,7 @@ extension AgentModeViewModel {
     func configureCodexRuntime(_ coordinator: CodexAgentModeCoordinator) {
         runtimeHost.installCodexRuntime(
             coordinator, routeID: windowID, approvalStore: applyEditsApprovalStore,
-            links: linkExecutionRuntime, mcpServerEnabler: mcpServerEnabler,
-            modelRouterSettingsStore: modelRouterSettingsStore
+            links: linkExecutionRuntime, mcpServerEnabler: mcpServerEnabler
         )
     }
 
@@ -573,7 +572,7 @@ extension AgentModeViewModel {
             )
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.handleModelRouterAvailabilityChanged()
+                self?.syncAllActiveUIState()
             }
             .store(in: &cancellables)
         }
@@ -1417,10 +1416,6 @@ extension AgentModeViewModel {
     #endif
 
     private func retireAndCancelRuntime() async {
-        autoWorkflowJudgments.values.forEach { $0.cancel() }
-        autoWorkflowJudgments.removeAll()
-        cancelReprompt()
-        repromptUIStore.recoveries.removeAll()
         if let task = windowCloseState.preparationTask {
             await task.value
             return

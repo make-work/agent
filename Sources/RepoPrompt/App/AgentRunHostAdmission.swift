@@ -77,49 +77,16 @@ struct AgentRunHostAdmission {
             == rootLease.snapshot.document.metadata.canonicalLoadableRepoPathSet
     }
 
-    #if DEBUG
-        static var test_didRequestStartRouting: (() -> Void)?
-    #endif
-
     func resolveStartSelection(
-        arguments: [String: Value], resolvedTabID: UUID?, message: String
-    ) async throws -> AgentRunMCPToolService.StartSelection {
+        arguments: [String: Value], resolvedTabID: UUID?
+    ) async throws -> AgentMCPSelectionResolver.ResolvedSelection {
         try await requireCurrent()
-        guard let initialAvailability = activation.modelAvailability else { throw MCPFileToolAuthorityFailure.superseded }
-        let selection = try await AgentRunMCPToolService.resolveStartSelection(
-            requestedModelID: AgentMCPToolHelpers.normalizedString(arguments["model_id"]),
-            hasExplicitModelParameters: arguments["model_parameters"] != nil,
-            resolvedTabID: resolvedTabID,
-            message: message,
-            workspaceID: workspaceID,
-            availability: { activation.modelAvailability ?? initialAvailability },
-            usageBalancingEnabled: { host.modelRouterSettingsStore.modelRouterConfiguration().usageBalancing.enabled }
-        ) { task, baseline, allowUsageBalance in
-            #if DEBUG
-                Self.test_didRequestStartRouting?()
-            #endif
-            return try await routeSubagentTargetIfEnabled(task: task, baseline: baseline, allowUsageBalance: allowUsageBalance)
-        }
-        try await requireCurrent()
-        return selection
-    }
-
-    private func routeSubagentTargetIfEnabled(
-        task: String, baseline: AgentRoutingExecutableTarget?, allowUsageBalance: Bool
-    ) async throws -> AgentRoutingExecutableTarget? {
-        try await requireCurrent()
-        guard let initialAvailability = activation.modelAvailability else { throw MCPFileToolAuthorityFailure.superseded }
-        let policy = AgentTaskRoutingPolicy(
-            modelRouterSettingsStore: host.modelRouterSettingsStore,
-            modelRouterRuntime: WindowStatesManager.shared.modelRouterRuntime,
-            availability: { activation.modelAvailability ?? initialAvailability },
-            workspaceID: { workspaceID }
+        guard let availability = activation.modelAvailability else { throw MCPFileToolAuthorityFailure.superseded }
+        return try AgentMCPSelectionResolver.resolve(
+            modelID: AgentMCPToolHelpers.normalizedString(arguments["model_id"]),
+            defaultTaskLabel: AgentRunMCPToolService.defaultTaskLabelForStart(resolvedTabID: resolvedTabID),
+            availability: availability, workspaceID: workspaceID
         )
-        let selection = try await policy.routeSubagentTargetIfEnabled(
-            task: task, surface: .general, baseline: baseline, allowUsageBalance: allowUsageBalance
-        )
-        try await requireCurrent()
-        return selection
     }
 
     /// Capture from the admitted carrier before child publication or routing can suspend.
@@ -151,15 +118,6 @@ struct AgentRunHostAdmission {
         case .steer: try await executeControlSteer(args)
         case .respond: try await executeControlResponse(args)
         }
-    }
-
-    func autoEffortPolicy(for targetHost: AgentSessionRuntimeHost, command: AgentSessionRuntimeStore.Command) -> AgentAutoEffortTurnPolicy {
-        .init(
-            modelRouterSettingsStore: targetHost.modelRouterSettingsStore,
-            modelRouterRuntime: WindowStatesManager.shared.modelRouterRuntime,
-            codexCoordinator: targetHost.codexCoordinator, claudeCoordinator: targetHost.claudeCoordinator,
-            ownsSession: { $0 === command.writer.session && command.isCurrent }
-        )
     }
 
     func captureContinuationProviderEnvironment() throws -> AppSavedAgentSessionExecution.ProviderEnvironment {

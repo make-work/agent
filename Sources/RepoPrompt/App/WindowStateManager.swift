@@ -129,9 +129,6 @@ class WindowStatesManager: ObservableObject {
     /// credentials and availability services out of ordinary window/test setup.
     lazy var remoteGatewayController = RemoteGatewayController()
 
-    /// App-global bundled router registry plus shared backend credential/readiness authorities.
-    let modelRouterRuntime = AgentTaskRouterRuntime()
-
     /// Default-off, app-scoped usage observers; construction starts no provider process.
     let providerQuotaRuntime = ProviderQuotaRuntime()
 
@@ -169,7 +166,6 @@ class WindowStatesManager: ObservableObject {
         self.openMainWindowTimeout = openMainWindowTimeout
         windowSessionWriter = WindowSessionDiskWriter(fileURL: windowSessionFileURL, readBytes: windowSessionReadBytes)
         restoreCoordinator = WindowRestoreCoordinator(configuration: restoreConfiguration)
-        modelRouterRuntime.usageBalancer = providerQuotaRuntime.usageAdvisor
         self.launchMigration = launchMigration
         // Until the load starts, nothing else keeps a save from replacing the saved windows.
         if launchMigration.isProtectedChooser { suppressSessionWritesForRun = true }
@@ -1501,7 +1497,6 @@ class WindowStatesManager: ObservableObject {
             self.resumeWorkspaceLinkRestoreWaitersIfReady()
             _ = (oracleInvocations ?? .shared).beginShutdown()
             self.preparedOversightCleanupTask?.cancel()
-            self.modelRouterRuntime.cancelAll()
             // Cancel any pending focus/workspace change notifications that might trigger updates
             self.cancellablesDuringTermination()
         }

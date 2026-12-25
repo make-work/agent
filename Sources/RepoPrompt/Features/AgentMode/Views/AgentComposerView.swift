@@ -30,9 +30,8 @@ struct AgentComposerView: View, Equatable {
     let selectionCoordinator: WorkspaceSelectionCoordinator?
     let windowID: Int
     let currentTabID: UUID?
-    var repromptViewModel: AgentModeViewModel?
+    var viewModel: AgentModeViewModel?
     var subject = AgentComposerSubject.currentTab
-    @ObservedObject var repromptStore = AgentRepromptUIStore()
     @ObservedObject var pendingSubmissionStore = AgentComposerUIStore()
 
     @Binding var resetTextFieldTrigger: Bool
@@ -51,9 +50,8 @@ struct AgentComposerView: View, Equatable {
         selectionCoordinator: WorkspaceSelectionCoordinator?,
         windowID: Int,
         currentTabID: UUID?,
-        repromptViewModel: AgentModeViewModel? = nil,
+        viewModel: AgentModeViewModel? = nil,
         subject: AgentComposerSubject = .currentTab,
-        repromptStore: AgentRepromptUIStore,
         pendingSubmissionStore: AgentComposerUIStore,
         resetTextFieldTrigger: Binding<Bool>,
         composerBottomInset: Binding<CGFloat>,
@@ -69,9 +67,8 @@ struct AgentComposerView: View, Equatable {
         self.selectionCoordinator = selectionCoordinator
         self.windowID = windowID
         self.currentTabID = currentTabID
-        self.repromptViewModel = repromptViewModel
+        self.viewModel = viewModel
         self.subject = subject
-        _repromptStore = ObservedObject(wrappedValue: repromptStore)
         _pendingSubmissionStore = ObservedObject(wrappedValue: pendingSubmissionStore)
         _resetTextFieldTrigger = resetTextFieldTrigger
         _composerBottomInset = composerBottomInset
@@ -88,13 +85,13 @@ struct AgentComposerView: View, Equatable {
         pendingInteractionHandoffTask?.cancel()
         guard let tabID else { return }
         let overridable = overridesLiveText ? nativeComposerEditor.currentTextEntry : nil
-        guard subject.isCurrent, let repromptViewModel else {
+        guard subject.isCurrent, let viewModel else {
             composerFocusActivationRequest = .init(overridableTextEntry: overridable)
             return
         }
-        let store = repromptViewModel.ui.runInteraction
+        let store = viewModel.ui.runInteraction
         store.clearPendingCardFocus()
-        guard repromptViewModel.hasPendingQuestionForFocus(tabID: tabID) else {
+        guard viewModel.hasPendingQuestionForFocus(tabID: tabID) else {
             composerFocusActivationRequest = .init(overridableTextEntry: overridable)
             return
         }
@@ -115,7 +112,7 @@ struct AgentComposerView: View, Equatable {
         guard previous.tabID == snapshot.currentTabID, let tabID = snapshot.currentTabID, tabID == currentTabID,
               previous.keys != keys else { return }
         // A focus request for a card that has since changed must not fire later on another card.
-        let store = repromptViewModel?.ui.runInteraction
+        let store = viewModel?.ui.runInteraction
         store?.clearPendingCardFocus()
         pendingInteractionHandoffTask?.cancel()
         let handoff = AgentPendingInteractionFocusHandoff.evaluate(previousKeys: previous.keys, keys: keys)
@@ -140,14 +137,10 @@ struct AgentComposerView: View, Equatable {
     }
 
     var pendingInteractionSnapshots: AnyPublisher<AgentRunInteractionUISnapshot, Never> {
-        subject.isCurrent ? (repromptViewModel?.ui.runInteraction.$snapshot.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) : Empty().eraseToAnyPublisher()
+        subject.isCurrent ? (viewModel?.ui.runInteraction.$snapshot.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) : Empty().eraseToAnyPublisher()
     }
 
     func flushDraftOnDeparture(tabID: UUID) {
-        guard AgentRepromptUIStore.shouldFlushDraftOnDeparture(
-            tabID: tabID, presentation: repromptStore.presentations[tabID], publication: repromptStore.draftUpdate,
-            acknowledged: acknowledgedRepromptPublicationsByTab[tabID]
-        ) else { return }
         actions.storeDraft(tabID, localInputText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
     }
 
@@ -159,8 +152,6 @@ struct AgentComposerView: View, Equatable {
     @State var externalTextUpdateTick: Int = 0
     @State var submissionLatch = AgentComposerSubmissionLatch()
     @State var acknowledgedDraftRestorationSequenceByTab: [UUID: UInt64] = [:]
-    @State var acknowledgedRepromptPublicationsByTab: [UUID: AgentRepromptUIStore.PublicationIdentity] = [:]
-    @State var repromptStripHeight: CGFloat = 0
     @State private var queuedStripHeight: CGFloat = 0
     @State var composerFocusRestoreRequest: UUID?
     @State var composerFocusActivationRequest: TextFieldFocusActivationRequest?
@@ -251,40 +242,16 @@ struct AgentComposerView: View, Equatable {
               target.tabID == props.currentTabID,
               target.tabID == currentTabID
         else { return nil }
-        if let viewModel = repromptViewModel {
+        if let viewModel {
             guard subject.isCurrent ? viewModel.currentTabID == target.tabID : subject == .tab(target.tabID), let session = viewModel.sessions[target.tabID],
                   viewModel.makeComposerSubmitTarget(tabID: target.tabID, session: session) == target else { return nil }
         }
         return target
     }
 
-    var repromptPresentation: AgentRepromptUIStore.Presentation? {
-        subject.isCurrent ? currentTabID.flatMap { repromptStore.presentations[$0] } : nil
-    }
-
-    /// A rewrite that finished in a session not on screen waits here until its composer is back,
-    /// has loaded that text and can dispatch it.
-    var repromptAutoSendReadyID: UUID? {
-        subject.isCurrent ? repromptStore.autoSendReadyID(tabID: currentTabID, visibleDraft: localInputText, canSubmit: canSubmitToRenderedTarget) : nil
-    }
-
-    var repromptUndoRecovery: AgentRepromptUIStore.Recovery? {
-        guard repromptPresentation == nil, let tabID = currentTabID,
-              let recovery = repromptStore.recoveries[tabID], recovery.reason == "Original restored",
-              localInputText == recovery.originalDraft else { return nil }
-        return recovery
-    }
-
-    var repromptEditTransaction: TextFieldExternalEditTransaction? {
-        if let presentation = repromptPresentation {
-            return .init(id: presentation.id, isComplete: presentation.phase == .completed)
-        }
-        return repromptUndoRecovery.map { .init(id: $0.id, isComplete: true) }
-    }
-
     var isSubmissionPending: Bool {
         if draftSubmissionPending { return true }
-        if let viewModel = repromptViewModel, let tabID = currentTabID {
+        if let viewModel, let tabID = currentTabID {
             // Cancel releases admission immediately, even if the old backend call is settling.
             return pendingSubmissionStore.hasPendingSubmission(tabID: tabID)
                 || viewModel.sessions[tabID]?.activeComposerSubmitAttempt != nil
@@ -294,7 +261,7 @@ struct AgentComposerView: View, Equatable {
     }
 
     func retireUnownedSubmissionLatch() {
-        guard let viewModel = repromptViewModel, let tabID = currentTabID,
+        guard let viewModel, let tabID = currentTabID,
               !isSubmissionPending, let attempt = submissionLatch.activeAttemptsByTabID[tabID],
               viewModel.sessions[tabID]?.activeComposerSubmitAttempt?.id != attempt.id else { return }
         submissionLatch.cancel(attempt)
@@ -320,7 +287,7 @@ struct AgentComposerView: View, Equatable {
             get: { localInputText },
             set: { text in
                 guard let tabID = currentTabID,
-                      repromptViewModel == nil || subject.ownsEditor(tabID: tabID, ownerCurrentTabID: repromptViewModel?.currentTabID) else { return }
+                      viewModel == nil || subject.ownsEditor(tabID: tabID, ownerCurrentTabID: viewModel?.currentTabID) else { return }
                 setLocalInputText(text)
                 actions.storeDraft(tabID, text, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
             }
@@ -376,7 +343,7 @@ struct AgentComposerView: View, Equatable {
         editorTextFieldHeight + AgentAttachmentStripLayout.reservedHeight(
             hasAttachments: hasPendingFileAttachments,
             hasTaggedFiles: hasPendingTaggedFileAttachments
-        ) + steeringUnsupportedInfoBoxReservedHeight + repromptStripHeight + queuedStripReservedHeight
+        ) + steeringUnsupportedInfoBoxReservedHeight + queuedStripReservedHeight
     }
 
     var composerChromeVerticalPadding: CGFloat {
@@ -522,31 +489,9 @@ struct AgentComposerView: View, Equatable {
             guard !subject.isCurrent, let text, text != localInputText, let tabID = currentTabID else { return }
             loadDraftFromSession(for: tabID)
         }
-        .onChange(of: repromptStore.composerFocusRestoreRequest) { _, request in
-            guard subject.isCurrent, let request, request.tabID == currentTabID,
-                  repromptViewModel?.currentTabID == request.tabID else { return }
-            composerFocusRestoreRequest = request.id
-        }
-        .onReceive(repromptStore.$draftUpdate) { update in
-            guard let update, update.tabID == currentTabID else { return }
-            // Read the canonical draft, not a queued older payload, and acknowledge restoration fragments.
-            loadDraftFromSession(for: update.tabID)
-            // @Published delivers before the stored property changes; acknowledge the incoming revision.
-            acknowledgedRepromptPublicationsByTab[update.tabID] = update.identity
-        }
-        .task(id: repromptAutoSendReadyID) { @MainActor in
-            // Submit after publication commits, never reentrantly inside @Published.willSet.
-            // Automatic mode sends the operation-owned draft, not a possibly older native
-            // streaming chunk. Native edits already revoke the operation before mutation.
-            await Task.yield()
-            guard !Task.isCancelled, let tabID = currentTabID, let request = repromptStore.autoSendRequests[tabID],
-                  repromptAutoSendReadyID == request.operationID,
-                  let viewModel = repromptViewModel,
-                  viewModel.consumeRepromptAutoSend(
-                      request, tabID: currentTabID, visibleDraft: localInputText,
-                      hasMarkedText: nativeComposerEditor.snapshot(matching: AnyHashable(request.tabID))?.hasMarkedText == true
-                  ) else { return }
-            submitMessage(rawDraftSnapshot: request.text, restoreFocus: false)
+        .onReceive(pendingSubmissionStore.focusRequests) { tabID in
+            guard subject.isCurrent, tabID == currentTabID, viewModel?.currentTabID == tabID else { return }
+            composerFocusRestoreRequest = UUID()
         }
         .onChange(of: props.draftRestorationEvent) { _, event in
             guard let event, event.tabID == currentTabID else { return }
@@ -643,26 +588,6 @@ struct AgentComposerView: View, Equatable {
 
     var mainContent: some View {
         VStack(alignment: .leading, spacing: AgentAttachmentStripLayout.composerVerticalSpacingWhenPresent) {
-            if subject.isCurrent, let repromptViewModel {
-                VStack(alignment: .leading, spacing: 6) {
-                    AgentRepromptQuestionsView(viewModel: repromptViewModel, store: repromptStore, tabID: currentTabID, onReturnToComposer: { [tabID = currentTabID] in
-                        guard repromptViewModel.currentTabID == tabID else { return }
-                        repromptStore.requestComposerFocus(tabID: tabID)
-                    })
-                    AgentRepromptComposerStrip(
-                        viewModel: repromptViewModel,
-                        store: repromptStore,
-                        tabID: currentTabID,
-                        onUndo: { undoRepromptDraft(expectedID: $0) },
-                        onSendOriginal: { sendRepromptOriginal(expectedID: $0) }
-                    )
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                .background(GeometryReader { geometry in
-                    Color.clear.onAppear { repromptStripHeight = geometry.size.height }
-                        .onChange(of: geometry.size.height) { _, height in repromptStripHeight = height }
-                })
-            }
             if hasSteeringUnsupportedNotice {
                 steeringUnsupportedInfoBox
             }
@@ -708,32 +633,6 @@ struct AgentComposerView: View, Equatable {
                 },
                 features: editorFeatures,
                 externalUpdateTick: externalTextUpdateTick,
-                externalEditTransaction: repromptEditTransaction,
-                onUndoExternalEdit: { [id = repromptPresentation?.id, recoveryID = repromptUndoRecovery?.id, tabID = currentTabID] in
-                    if let id {
-                        undoRepromptDraft(expectedID: id)
-                    } else if let tabID, let recoveryID, repromptStore.recoveries[tabID]?.id == recoveryID {
-                        _ = repromptViewModel?.restoreRepromptRecovery(tabID: tabID, confirmedReplacement: false)
-                    }
-                },
-                onBeginUserEditing: repromptViewModel == nil ? nil : { [tabID = currentTabID] text, yieldedID in
-                    guard let tabID, let viewModel = repromptViewModel,
-                          viewModel.currentTabID == tabID, let operation = viewModel.repromptOperation,
-                          operation.sourceTabID == tabID, operation.id != yieldedID, operation.beginUserEditing() else { return nil }
-                    setLocalInputText(text)
-                    actions.storeDraft(tabID, text, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-                    return .init(id: operation.id, revision: externalTextUpdateTick)
-                },
-                onEscape: repromptPresentation == nil ? nil : { [id = repromptPresentation?.id] in
-                    guard let id, let operation = repromptViewModel?.repromptOperation, operation.id == id else { return }
-                    if operation.phase == .completed {
-                        undoRepromptDraft(expectedID: id)
-                    } else {
-                        operation.cancel()
-                    }
-                },
-                onCommandReturn: repromptViewModel == nil ? nil : repromptAgain,
-                commandReturnMatcher: { LocalKeyboardShortcut.matches($0, .repromptDraft) },
                 onQueueReturn: queueComposerMessageFromEditor,
                 queueReturnMatcher: { LocalKeyboardShortcut.matches($0, .queueMessage) },
                 focusRestoreRequest: composerFocusRestoreRequest,
@@ -772,24 +671,12 @@ struct AgentComposerView: View, Equatable {
                         mcpControlChip
                     }
                     if props.hasAvailableAgentProviders {
-                        if props.isGlobalModelRouterControllingFreshTask {
-                            automaticRouterTargetChip
-                            if let autoEffortServiceName = props.autoEffortServiceName {
-                                automaticEffortChip(serviceName: autoEffortServiceName)
-                            }
-                        } else {
-                            agentProviderModelPicker
-                            acpModelParameterPickers
-                            reasoningEffortPicker
-                            claudeEffortPicker
-                            if let autoEffortServiceName = props.autoEffortServiceName,
-                               props.manualEffortControl != nil
-                            {
-                                automaticEffortChip(serviceName: autoEffortServiceName)
-                            }
-                            codexToolsButton
-                            claudeToolsButton
-                        }
+                        agentProviderModelPicker
+                        acpModelParameterPickers
+                        reasoningEffortPicker
+                        claudeEffortPicker
+                        codexToolsButton
+                        claudeToolsButton
                     } else {
                         connectAgentProvidersButton
                     }
@@ -821,9 +708,7 @@ struct AgentComposerView: View, Equatable {
                     queueMessageChip
                 }
 
-                if props.isRoutingFreshTask, let tabID = props.currentTabID {
-                    CancelButton(action: { Task { await actions.cancelRouting(tabID) } })
-                } else if let cancelTarget = props.cancelTarget {
+                if let cancelTarget = props.cancelTarget {
                     CancelButton(action: { cancelRun(cancelTarget) })
                 } else if let target = props.backgroundStopTarget(inputText: localInputText) {
                     CancelButton(source: .agentInput, tooltip: "Stop background Oracle requests") {
@@ -837,7 +722,7 @@ struct AgentComposerView: View, Equatable {
                         hasMessages: false, // Disable resend in agent mode - just show greyed send button
                         sendWhenEmpty: hasPendingAttachments,
                         isDisabled: !canSubmitToRenderedTarget,
-                        sendTooltip: actions.sendTitle ?? (repromptPresentation == nil ? "Send Message (Return)" : "Send Current Text (Return)"),
+                        sendTooltip: actions.sendTitle ?? "Send Message (Return)",
                         disabledTooltip: disabledSendTooltip,
                         foregroundColor: .accentColor,
                         sendAction: sendMessage,
@@ -947,7 +832,7 @@ struct AgentComposerView: View, Equatable {
     func displayedPresence(for tabID: UUID) -> WindowOperatorPresence? {
         guard subject.isCurrent, currentTabID == tabID,
               let presence = WindowOperatorPresence.lookup(windowID: windowID),
-              presence.target?.tabID == tabID, presence.viewModel === repromptViewModel else { return nil }
+              presence.target?.tabID == tabID, presence.viewModel === viewModel else { return nil }
         return presence
     }
 

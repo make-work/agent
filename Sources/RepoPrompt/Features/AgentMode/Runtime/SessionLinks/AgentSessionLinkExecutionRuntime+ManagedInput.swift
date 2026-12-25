@@ -153,12 +153,9 @@ extension AgentSessionLinkExecutionRuntime {
         let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
         session.appendItem(row)
         turn.sink.noteAppended(itemID: row.id)
-        let router = environment.settings.modelRouterConfiguration().enabled
-        let effort = environment.settings.autoEffortEnabled()
         session.appendAutomationAudit(.init(
             turnID: row.id, createdAt: row.timestamp,
-            router: .init(configured: router, eligible: false, judgmentRequested: false, decision: router ? .ineligible : .disabled),
-            autoEffort: .init(configured: effort, eligible: false, judgmentRequested: false, decision: effort ? .ineligible : .disabled),
+            router: .disabled, autoEffort: .disabled,
             acceptedProviderRaw: session.selectedAgent.rawValue, acceptedModelRaw: session.selectedModelRaw,
             acceptedEffortRaw: session.selectedReasoningEffortRaw
         ))

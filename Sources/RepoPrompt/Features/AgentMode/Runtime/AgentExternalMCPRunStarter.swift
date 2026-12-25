@@ -94,12 +94,11 @@ enum AgentExternalMCPRunStarter {
         agentModeVM: AgentModeViewModel,
         agentRaw: String?,
         modelRaw: String?,
-        reasoningEffortRaw: String?,
+        reasoningEffortRaw: String? = nil,
         taskLabelKind: AgentModelCatalog.TaskLabelKind? = nil,
         workflow: AgentWorkflowDefinition? = nil,
         expectedParentSessionID: UUID? = nil,
         oracleReviewSource: AgentRunOracleReviewSource? = nil,
-        preserveRoutedInitialEffort: Bool = false,
         dispatchInstruction: DispatchInstruction? = nil,
         startExpiry: AgentRunStartExpiry? = nil,
         remoteAttachments: [AgentFileAttachment]? = nil,
@@ -120,7 +119,6 @@ enum AgentExternalMCPRunStarter {
             workflow: workflow,
             expectedParentSessionID: expectedParentSessionID,
             oracleReviewSource: oracleReviewSource,
-            preserveRoutedInitialEffort: preserveRoutedInitialEffort,
             dispatchInstruction: dispatchInstruction,
             startExpiry: startExpiry,
             remoteAttachments: remoteAttachments,
@@ -138,12 +136,11 @@ enum AgentExternalMCPRunStarter {
         agentModeVM: AgentModeViewModel,
         agentRaw: String?,
         modelRaw: String?,
-        reasoningEffortRaw: String?,
+        reasoningEffortRaw: String? = nil,
         taskLabelKind: AgentModelCatalog.TaskLabelKind? = nil,
         workflow: AgentWorkflowDefinition? = nil,
         expectedParentSessionID: UUID? = nil,
         oracleReviewSource: AgentRunOracleReviewSource? = nil,
-        preserveRoutedInitialEffort: Bool = false,
         dispatchInstruction: DispatchInstruction? = nil,
         startExpiry: AgentRunStartExpiry? = nil
     ) async throws -> StartOutcome {
@@ -160,7 +157,6 @@ enum AgentExternalMCPRunStarter {
             workflow: workflow,
             expectedParentSessionID: expectedParentSessionID,
             oracleReviewSource: oracleReviewSource,
-            preserveRoutedInitialEffort: preserveRoutedInitialEffort,
             dispatchInstruction: dispatchInstruction,
             startExpiry: startExpiry
         )
@@ -179,7 +175,6 @@ enum AgentExternalMCPRunStarter {
         workflow: AgentWorkflowDefinition?,
         expectedParentSessionID: UUID?,
         oracleReviewSource: AgentRunOracleReviewSource?,
-        preserveRoutedInitialEffort: Bool,
         dispatchInstruction: DispatchInstruction?,
         startExpiry: AgentRunStartExpiry?,
         remoteAttachments: [AgentFileAttachment]? = nil,
@@ -303,7 +298,7 @@ enum AgentExternalMCPRunStarter {
                         }
                         return try await agentModeVM.mcpDispatchInstruction(
                             sessionID: sessionID, text: message, allowStartingRun: true, workflow: workflow,
-                            preserveRoutedInitialEffort: preserveRoutedInitialEffort, remoteAttachments: remoteAttachments,
+                            remoteAttachments: remoteAttachments,
                             remoteInterviewFirst: remoteInterviewFirst,
                             validateInitialStart: requirePendingStart
                         )

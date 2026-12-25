@@ -48,8 +48,7 @@ struct AgentModelsSettingsView: View {
         workspaceName: String? = nil,
         settingsManager: (any SettingsManaging)? = nil,
         onNavigate: ((SettingsTab) -> Void)? = nil,
-        viewModel: AgentModelsSettingsViewModel? = nil,
-        repromptCurrentProvider: @escaping () -> AgentProviderKind? = { nil }
+        viewModel: AgentModelsSettingsViewModel? = nil
     ) {
         self.promptVM = promptVM
         self.apiSettingsVM = apiSettingsVM
@@ -61,8 +60,7 @@ struct AgentModelsSettingsView: View {
             apiSettingsVM: apiSettingsVM,
             workspaceID: workspaceID,
             workspaceName: workspaceName,
-            settingsManager: settingsManager,
-            repromptCurrentProvider: repromptCurrentProvider
+            settingsManager: settingsManager
         ))
     }
 
@@ -382,8 +380,6 @@ struct AgentModelsSettingsView: View {
 
                 Divider()
                 oracleReconciliationGuidanceEditor
-                Divider()
-                AgentRepromptSettingsEditor(viewModel: viewModel)
             }
         }
     }

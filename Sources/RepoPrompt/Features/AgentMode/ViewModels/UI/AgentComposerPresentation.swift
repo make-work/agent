@@ -78,10 +78,6 @@ enum AgentComposerProjection {
         let controlled = session.map { $0.isMCPOriginated || $0.mcpControlContext != nil } ?? false
         let availability = vm?.agentAvailabilityContext ?? .current
         let available = AgentModelCatalog.isAgentAvailable(agent, availability: availability)
-        let router = session.map { vm?.isGlobalModelRouterControllingFreshTask($0) == true } ?? false
-        let settings = vm?.modelRouterSettingsStore ?? .shared
-        let routerID = router ? settings.modelRouterConfiguration().selectedBackendID : nil
-        let autoEffort = settings.autoEffortConfiguration()
         let controls = vm?.providerBindingService ?? providerBindings
         // OpenCode observations are keyed to a workspace. A catalog donor from another
         // project may supply global models, never that project's discovered parameters.
@@ -104,7 +100,7 @@ enum AgentComposerProjection {
             isWaitingForInstruction: current ? (vm?.isWaitingForInstruction ?? false) : state == .waitingForUser,
             canUseLinkedAgentSession: vm?.hasLinkedAgentSession(for: tabID) ?? false,
             isCurrentTabMCPControlled: current ? (vm?.isMCPControlled(tabID: tabID) ?? false) : controlled,
-            areModelControlsDisabled: (current ? (vm?.isMCPControlled(tabID: tabID) ?? false) : controlled) || (session?.runState.isActive == true && (agent == .cursor || !acp.isEmpty)) || router || (!current && state.isActive),
+            areModelControlsDisabled: (current ? (vm?.isMCPControlled(tabID: tabID) ?? false) : controlled) || (session?.runState.isActive == true && (agent == .cursor || !acp.isEmpty)) || (!current && state.isActive),
             providerControls: current ? vm?.activeProviderControlsBinding : controls.controlsBinding(
                 selectedAgent: agent, selectedModelRaw: model,
                 claudeEffortLevel: session.flatMap { vm?.claudeCoordinator.currentClaudeEffortLevel(for: $0) } ?? ClaudeCodeEffortLevel.parse(draft?.effort),
@@ -114,10 +110,6 @@ enum AgentComposerProjection {
             isCodexRunActive: agent == .codexExec && (tabID.map { vm?.isTabRunning($0) == true } ?? false),
             hasAvailableAgentProviders: vm?.hasAvailableAgentProviders ?? true,
             canSendWithCurrentProvider: current ? (vm?.canSendWithCurrentProvider ?? false) : available && !(agent == .codexExec && CodexManagedSessionFence.shared.isFenced),
-            isRoutingFreshTask: tabID.map { vm?.composerSubmitRuntime[freshTaskRouting: $0] != nil } ?? false,
-            isGlobalModelRouterControllingFreshTask: router,
-            automaticRouterServiceName: routerID.flatMap { vm?.modelRouterRuntime?.serviceDisplayNamesByID[$0] },
-            autoEffortServiceName: autoEffort.enabled ? autoEffort.selectedBackendID.flatMap { vm?.modelRouterRuntime?.serviceDisplayNamesByID[$0] } ?? "Unavailable service" : nil,
             unavailableSelectedAgentMessage: current ? vm?.unavailableSelectedAgentMessage : (available ? nil : "Connect \(agent.displayName) in Settings before sending."),
             selectedAgent: agent, selectedModelRaw: model,
             selectedModelDisplayName: current ? (vm?.selectedModelDisplayName ?? model) : (vm?.inputBarModelDisplayName(rawModel: model, agentKind: agent) ?? model),

@@ -966,28 +966,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     let sessionLifecycleAuthority = AgentSessionLifecycleAuthority()
-    var modelRouterSettingsStore: GlobalSettingsStore = .shared {
-        didSet { codexCoordinator.installModelRouterSettingsStore(modelRouterSettingsStore) }
-    }
-
-    var modelRouterRuntime: AgentTaskRouterRuntime?
-    typealias StagedTaskRoutingResult = AgentTaskRoutingPolicy.StagedTaskRoutingResult
-
-    typealias FreshTaskRoutingOwnership = AgentFreshTaskRoutingOwnership<StagedTaskRoutingResult>
+    var modelRouterSettingsStore: GlobalSettingsStore = .shared
 
     var composerSubmitRuntime: AgentSessionComposerSubmitRuntime {
         runtimeSessionStore.submissions
     }
-
-    var freshTaskRoutingByTabID: [UUID: FreshTaskRoutingOwnership] {
-        get { composerSubmitRuntime.freshTaskRoutingByTabID }
-        set { composerSubmitRuntime.freshTaskRoutingByTabID = newValue }
-    }
-
-    var autoWorkflowJudgments: [UUID: Task<DecisionOutcome, Never>] = [:]
-    #if DEBUG
-        var test_autoWorkflowCatalog: [AgentWorkflowDefinition]?
-    #endif
 
     var isRestoringState = false
     var isActiveUISyncSuppressed: Bool {
@@ -1306,27 +1289,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     // MARK: - Initialization
 
     weak var oracleViewModel: OracleViewModel?
-    var repromptService: AgentRepromptService?
-    let repromptUIStore = AgentRepromptUIStore()
-    /// Unsaved tabs without a workspace keep activation only for this window.
-    var unscopedRepromptEnabled = false
-    var repromptDispatchTexts: [UUID: String] = [:]
-    var repromptDispatchOriginals: [UUID: String] = [:]
     /// Monotonic uptime of the most recent `syncRuntimeMetricsUIState()` push, used to
     /// throttle 40Hz token-estimate UI churn during active streaming.
     var lastStreamingRuntimeMetricsSyncUptime: TimeInterval = 0
-    /// One preparation per composer tab, so a rewrite outlives a switch to another session.
-    var repromptOperations: [UUID: AgentRepromptOperation] = [:]
-    /// The preparation owned by the visible composer.
-    var repromptOperation: AgentRepromptOperation? {
-        currentTabID.flatMap { repromptOperations[$0] }
-    }
-
-    var repromptSpeculations: [UUID: RepromptSpeculation] = [:]
-    var repromptAudits: [UUID: AgentAutomationTurnAudit.Reprompt] = [:]
-    var repromptAvailability: ((AIModel) -> Bool)?
-    var repromptDefaultModel: (provider: AgentProviderKind?, model: AIModel)?
-
     private func makeClaudeCoordinatorHostCapabilities() -> ClaudeAgentModeCoordinator.HostCapabilities {
         _ = persistenceRuntime
         _ = mcpRuntime
@@ -1351,7 +1316,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         clearConsumedAttachmentsAfterProviderConsumption: Bool = true,
         skillCatalog: AgentSkillCatalog? = nil,
         modelRouterSettingsStore: GlobalSettingsStore = .shared,
-        modelRouterRuntime: AgentTaskRouterRuntime? = nil,
         usesProductionAgentDefaultsAndModelPolling: Bool = true,
         catalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink = NoopAgentSessionLinkCatalogEventSink(),
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
@@ -1369,7 +1333,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         self.oracleViewModel = oracleViewModel
         self.applyEditsApprovalStore = applyEditsApprovalStore
         self.modelRouterSettingsStore = modelRouterSettingsStore
-        self.modelRouterRuntime = modelRouterRuntime
         self.catalogDiagnosticsSink = catalogDiagnosticsSink
         self.restorePerfRecorder = restorePerfRecorder
         self.perfRecorder = perfRecorder
@@ -1435,11 +1398,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         setupObservers()
         runtimeSessionStore.store.writerRunStateChanges
             .sink { [weak self] in self?.refreshSidebarWriters($0) }
-            .store(in: &cancellables)
-        observeRepromptModelCatalog()
-        modelRouterRuntime?.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.handleModelRouterRuntimeChanged() }
             .store(in: &cancellables)
         modelRouterSettingsStore.objectWillChange
             .receive(on: RunLoop.main)
@@ -1617,8 +1575,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 },
                 hasActiveChildAgentRunWaits: { [tools = testMCPServer?.toolExecutionRuntime] runID in
                     tools?.hasActiveChildAgentRunWaits(runID: runID) ?? false
-                },
-                autoEffortConfigurationProvider: { [testModelRouterSettingsStore] in testModelRouterSettingsStore.autoEffortConfiguration() }
+                }
             )
             let testRuntimeHost = AgentSessionRuntimeHost(
                 route: testMCPServer?.routeResources ?? MCPHostRouteResources(identity: .legacyWindow(testWindowID), coordinator: nil),
@@ -1632,7 +1589,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             workspaceHostBinding = WorkspaceHostBinding(testRuntimeHost)
             self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
-            observeRepromptModelCatalog()
             installAdministrationComposition(runtimeSessionStore.administration)
             installWorktreeComposition(runtimeSessionStore.worktrees)
             installLegacyLinkExecution()

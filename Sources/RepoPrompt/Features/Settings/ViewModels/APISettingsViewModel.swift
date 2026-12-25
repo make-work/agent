@@ -151,8 +151,7 @@ public class APISettingsViewModel: ObservableObject {
     @Published private(set) var availableGrokBuildModelOptions: [AgentModelOption] = []
     var grokBuildLogCollector: CLIProcessLogCollector?
 
-    /// Installed-runtime inputs are refreshed when CLI Providers or Agent Decisions is shown.
-    /// They intentionally remain separate from current-process Router verification.
+    /// Installed-runtime inputs are refreshed when CLI Providers is shown.
     @Published private(set) var isAntigravityRuntimeInstalled = false
     @Published private(set) var isAntigravityCLIInstalled = false
     @Published private(set) var isAntigravityConnected = false
@@ -442,28 +441,18 @@ public class APISettingsViewModel: ObservableObject {
     /// check succeeds. Compatible backends are loaded from their actual config/secret state
     /// before the validation pass completes.
     var contextBuilderRestorationAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        verifiedAgentAvailability(antigravityCLIAvailable: isAntigravityCLIInstalled)
-    }
-
-    func verifiedAgentAvailability(antigravityCLIAvailable: Bool) -> AgentModelCatalog.AvailabilityContext {
         AgentModelCatalog.AvailabilityContext(
             claudeCodeAvailable: isVerifiedContextBuilderProvider(.claudeCode) && isClaudeCodeConnected,
             codexAvailable: isVerifiedContextBuilderProvider(.codexExec) && isCodexConnected,
             openCodeAvailable: isVerifiedContextBuilderProvider(.openCode) && isOpenCodeConnected,
             cursorAvailable: isVerifiedContextBuilderProvider(.cursor) && isCursorConnected,
             grokBuildAvailable: isVerifiedContextBuilderProvider(.grokBuild) && isGrokBuildConnected,
-            antigravityCLIAvailable: antigravityCLIAvailable,
+            antigravityCLIAvailable: isAntigravityCLIInstalled,
             devinAvailable: isDevinRuntimeInstalled,
             zaiConfigured: compatibleBackendIsActive(.glmZAI),
             kimiConfigured: compatibleBackendIsActive(.kimi),
             customClaudeCompatibleConfigured: compatibleBackendIsActive(.custom)
         ).masked(by: featureSettings.optionalFeatures())
-    }
-
-    /// Provider availability safe for automatic routing. Persisted connection flags are only
-    /// configuration hints; Router may choose a provider only after this process has verified it.
-    var modelRouterAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        verifiedAgentAvailability(antigravityCLIAvailable: false)
     }
 
     var recommendationProviderStatusSnapshot: ProviderStatusSnapshot {
@@ -969,7 +958,7 @@ extension APISettingsViewModel {
 
 extension APISettingsViewModel {
     func oracleModelIsAvailable(_ model: AIModel) -> Bool {
-        AgentOperationEligibility.AIOperation.oracle.eligibility(for: model, available: isProviderConfigured(for: model)).isEligible
+        isProviderConfigured(for: model)
     }
 
     func isProviderConfigured(for model: AIModel) -> Bool {

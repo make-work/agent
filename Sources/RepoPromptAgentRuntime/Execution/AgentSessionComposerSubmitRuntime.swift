@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// A peer editor owns its own text. The writer keeps this receipt until queued input
@@ -69,9 +70,40 @@ package struct AgentSessionComposerSubmitClaim {
         self.foregroundDraftCarrierStorage = foregroundDraftCarrierStorage
     }
 
+    /// Only a local composer send records its selection, so other claims always pass.
+    package func keepsModelSelection(of session: AgentTabSession) -> Bool {
+        cancellation.modelAtSend.map { $0 == AgentComposerModelSelection(session) } ?? true
+    }
+
     package func ownsInput(to session: AgentTabSession) -> Bool {
         scope.submissions.isCurrent(self) && cancellation.runTarget === session && scope.sessions[session.tabID] === session
             && cancellation.peerInput?.isCurrent(for: session) != false
+    }
+}
+
+/// The agent, model and effort the composer showed when the user pressed send.
+package struct AgentComposerModelSelection: Equatable {
+    private let agent: AgentProviderKind
+    private let modelRaw: String
+    private let reasoningEffortRaw: String?
+    private let claudeEffortRaw: String?
+    private let acpModelParameters: [ACPModelParameterSelection]
+
+    @MainActor package init(_ session: AgentTabSession) {
+        agent = session.selectedAgent
+        modelRaw = session.selectedModelRaw
+        reasoningEffortRaw = session.selectedReasoningEffortRaw
+        claudeEffortRaw = session.selectedClaudeEffortRaw
+        acpModelParameters = session.acpModelParameterSelections
+    }
+
+    /// Changing the agent or model resets the Claude effort, so the effort goes last.
+    @MainActor package func apply(to session: AgentTabSession) {
+        session.selectedAgent = agent
+        session.selectedModelRaw = modelRaw
+        session.selectedReasoningEffortRaw = reasoningEffortRaw
+        session.acpModelParameterSelections = acpModelParameters
+        session.selectedClaudeEffortRaw = claudeEffortRaw
     }
 }
 
@@ -106,7 +138,6 @@ package enum AgentSessionComposerSubmitClaimResult {
 @MainActor
 package final class AgentSessionComposerSubmitRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
-    package var freshTaskRoutingStorageByTabID: [UUID: (requestID: UUID, payload: Any)] = [:]
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
@@ -143,9 +174,6 @@ package final class AgentSessionComposerSubmitRuntime {
         let target = attempt.target
         guard let scope, let session = scope.sessions[target.tabID] else { return .rejected(.missingSession) }
         guard ObjectIdentifier(session) == attempt.sourceTabSessionIdentity else { return .rejected(.sourceSessionIdentityMismatch) }
-        if let routing = freshTaskRoutingStorageByTabID[target.tabID] {
-            return .rejected(.activeAttemptExists(activeAttemptID: routing.requestID))
-        }
         if let pending = session.composerStartCancellation { return .rejected(.activeAttemptExists(activeAttemptID: pending.attemptID)) }
         if let active = session.activeComposerSubmitAttempt { return .rejected(.activeAttemptExists(activeAttemptID: active.id)) }
         guard !scope.isRetiring, !scope.hasReleasedWriterClaims else { return .rejected(.targetRejected(reason: "writer_retiring")) }
@@ -433,6 +461,7 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
     fileprivate let sourceWorkflowGeneration: UInt64
     private var owedDraft: String?
     package var peerInput: (any AgentPeerComposerInput)?
+    package var modelAtSend: AgentComposerModelSelection?
     private var stopFence: AgentRunStartStopFence
     package private(set) var optimisticUserItemID: UUID?
     private var executorEntered: Bool

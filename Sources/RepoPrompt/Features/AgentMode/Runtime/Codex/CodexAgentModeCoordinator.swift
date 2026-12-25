@@ -156,7 +156,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     private(set) var draftRecovery: AgentModeRunService.QueuedWorkRecoveryHooks?
     private(set) var mcpServerEnabler: AgentRunExecutionContracts.MCPServerEnabler = { false }
-    private(set) var modelRouterSettingsStore: GlobalSettingsStore = .shared
     private(set) var usageRuntime = AgentSessionUsageRuntime()
     private(set) var presentationRuntime = AgentSessionPresentationRuntime()
     private(set) var persistenceRuntime: AgentSessionPersistenceRuntime?
@@ -343,16 +342,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     func installExecutionServices(
         drafts: AgentSessionDraftRuntime,
-        mcpServerEnabler: @escaping AgentRunExecutionContracts.MCPServerEnabler,
-        modelRouterSettingsStore: GlobalSettingsStore
+        mcpServerEnabler: @escaping AgentRunExecutionContracts.MCPServerEnabler
     ) {
         draftRecovery = drafts.makeRunHooks()
         self.mcpServerEnabler = mcpServerEnabler
-        self.modelRouterSettingsStore = modelRouterSettingsStore
-    }
-
-    func installModelRouterSettingsStore(_ store: GlobalSettingsStore) {
-        modelRouterSettingsStore = store
     }
 
     func installUsageRuntime(_ runtime: AgentSessionUsageRuntime) {

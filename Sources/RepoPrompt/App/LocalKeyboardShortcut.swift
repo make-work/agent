@@ -7,12 +7,12 @@ import SwiftUI
 
 /// User-assignable bindings that are dispatched by the focused view instead of Carbon.
 ///
-/// Carbon hot keys swallow their key everywhere in the app, so contextual commands (Re-prompt in the
-/// composer, Send original while a rewrite is shown) would break ordinary typing if registered there.
+/// Carbon hot keys swallow their key everywhere in the app, so contextual commands (Queue message in
+/// the composer) would break ordinary typing if registered there.
 /// These names live in the Settings catalog like every other binding, but the coordinator keeps them
 /// unregistered and the owning view matches the current assignment itself.
 enum LocalKeyboardShortcut {
-    static let names: [KeyboardShortcuts.Name] = [.repromptDraft, .repromptSendOriginal, .queueMessage]
+    static let names: [KeyboardShortcuts.Name] = [.queueMessage]
 
     /// Local bindings honor the Settings master switch like every other catalog row.
     @MainActor

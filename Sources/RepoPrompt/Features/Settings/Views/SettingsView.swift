@@ -245,7 +245,7 @@ struct SettingsView: View {
             // Overview (formerly "Behavior") is the top-level entry point that
             // deep-links into each of the other Agent Mode settings surfaces, so
             // it sits first in the sidebar.
-            [.agentMode, .cliProviders, .agentModels, .agentPermissions, .agentWorkflows, .modelRouter, .contextBuilder, .operatorPresence]
+            [.agentMode, .cliProviders, .agentModels, .agentPermissions, .agentWorkflows, .contextBuilder, .operatorPresence]
         case .mcp:
             [.mcp, .mcpTools, .permissions, .modelPresets]
         case .api:
@@ -263,28 +263,14 @@ struct SettingsView: View {
         }
     }
 
-    @ViewBuilder
     private var selectedDetailContent: some View {
-        if selectedTab == .modelRouter {
-            routerSettingsContent
-        } else {
-            SettingsObservingContent(
-                fileManager: fileManager,
-                promptViewModel: promptViewModel,
-                apiSettingsViewModel: apiSettingsViewModel
-            ) {
-                nonRouterContentView
-            }
+        SettingsObservingContent(
+            fileManager: fileManager,
+            promptViewModel: promptViewModel,
+            apiSettingsViewModel: apiSettingsViewModel
+        ) {
+            contentView
         }
-    }
-
-    private var nonRouterContentView: some View {
-        contentView
-    }
-
-    private var routerSettingsContent: some View {
-        RouterSettingsView(viewModel: windowState.routerSettingsViewModel, onNavigate: { selectedTab = $0 })
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
     }
 
     @ViewBuilder
@@ -431,8 +417,6 @@ struct SettingsView: View {
                 onNavigate: { tab in selectedTab = tab }
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
-        case .modelRouter:
-            routerSettingsContent
         case .agentModels:
             AgentModelsSettingsView(
                 promptVM: promptViewModel,
@@ -441,10 +425,7 @@ struct SettingsView: View {
                 workspaceID: windowState.workspaceManager.activeWorkspace?.id,
                 workspaceName: windowState.workspaceManager.activeWorkspace?.name,
                 settingsManager: windowState.settingsManager,
-                onNavigate: { tab in selectedTab = tab },
-                repromptCurrentProvider: { [weak agentModeVM = windowState.agentModeViewModel] in
-                    agentModeVM?.activeSession?.selectedAgent ?? agentModeVM?.selectedAgent
-                }
+                onNavigate: { tab in selectedTab = tab }
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .agentPermissions:
@@ -617,7 +598,6 @@ enum SettingsTab: String, CaseIterable {
     case contextBuilder // Context builder settings
     case operatorPresence
     case agentMode // Agent Mode "Overview" tab (formerly labeled "Agent Mode Behavior")
-    case modelRouter // Agent Decisions settings (Model Router, Auto Effort, decision services)
     case agentModels // NEW: Unified model config shell (Phase 1 IA scaffolding)
     case agentPermissions // NEW: Unified permissions shell (Phase 1 IA scaffolding)
     case agentWorkflows // Agent Mode workflow prompts and featured/custom workflows
@@ -650,7 +630,6 @@ enum SettingsTab: String, CaseIterable {
         case .contextBuilder: "Context Builder"
         case .operatorPresence: "Operator Presence"
         case .agentMode: "Overview"
-        case .modelRouter: "Agent Decisions"
         case .agentModels: "Agent Models"
         case .agentPermissions: "Agent Permissions"
         case .agentWorkflows: "Agent Workflows"
@@ -685,7 +664,6 @@ enum SettingsTab: String, CaseIterable {
         case .contextBuilder: "sparkles"
         case .operatorPresence: "person.wave.2"
         case .agentMode: "brain.head.profile"
-        case .modelRouter: "point.3.connected.trianglepath.dotted"
         case .agentModels: "brain"
         case .agentPermissions: "lock.shield"
         case .agentWorkflows: "bolt.fill"
@@ -699,7 +677,6 @@ enum SettingsTab: String, CaseIterable {
              .agentModels,
              .agentPermissions,
              .agentWorkflows,
-             .modelRouter,
              .contextBuilder,
              .operatorPresence,
              .agentMode:
@@ -823,7 +800,7 @@ enum SettingsTab: String, CaseIterable {
             ]
         case .experimental:
             [
-                "toolbar buttons", "interview", "re-prompt", "reprompt", "model router", "auto effort", "code maps", "computer use",
+                "toolbar buttons", "interview", "code maps", "computer use",
                 "@-mention", "mention menu"
             ]
         case .telemetry:
@@ -1215,19 +1192,6 @@ enum SettingsTab: String, CaseIterable {
                 "sessionless compose tabs",
                 "show compose tabs",
                 "agent session visibility"
-            ]
-        case .modelRouter:
-            [
-                "agent decisions",
-                "model router",
-                "router",
-                "jev",
-                "typesafe",
-                "automatic model selection",
-                "route this task",
-                "routing backend",
-                "provider allowlist",
-                "privacy"
             ]
         case .agentModels:
             [

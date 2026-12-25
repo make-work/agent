@@ -648,10 +648,6 @@ extension AgentModeViewModel {
         promptManager?.apiSettingsViewModel?.agentModeAvailabilityContext ?? .current
     }
 
-    var modelRouterAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        promptManager?.apiSettingsViewModel?.modelRouterAvailabilityContext ?? .current
-    }
-
     var hasAvailableAgentProviders: Bool {
         !availableAgents.isEmpty
     }

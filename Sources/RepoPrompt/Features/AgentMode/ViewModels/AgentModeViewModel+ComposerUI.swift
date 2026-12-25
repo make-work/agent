@@ -21,7 +21,6 @@ extension AgentModeViewModel {
     func composerOracleBackgroundCancelTarget(tabID: UUID?) -> OracleBackgroundCancelTarget? {
         guard let tabID, let session = sessions[tabID], !session.runState.isActive,
               session.activeRunAttemptID == nil, !session.bindingTransitionInProgress,
-              composerSubmitRuntime[freshTaskRouting: tabID] == nil,
               let owner = session.oracleBackgroundOwner,
               session.persistentSessionBindingIdentity == owner.binding,
               workspaceManager?.activeWorkspaceID == owner.workspaceID,
@@ -222,7 +221,6 @@ extension AgentModeViewModel {
     }
 
     func syncComposerUIState(tabID: UUID? = nil) {
-        invalidateRepromptIfNeeded()
         #if DEBUG
             test_syncComposerCallCount += 1
         #endif

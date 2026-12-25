@@ -76,15 +76,8 @@ enum KeyboardShortcutCatalog {
         KeyboardShortcutCatalogSection(
             id: "composer",
             title: "Composer",
-            blurb: "Not global: Re-prompt works while the message composer has focus, and Send original only while a Re-prompt is shown. A matching shortcut elsewhere in this list wins.",
+            blurb: "Not global: this works while the message composer has focus. A matching shortcut elsewhere in this list wins.",
             bindings: [
-                .init(id: "composer-reprompt", title: "Re-prompt draft again", detail: nil, name: .repromptDraft),
-                .init(
-                    id: "composer-send-original",
-                    title: "Send original (during Re-prompt)",
-                    detail: "Sends your original text instead of the rewrite.",
-                    name: .repromptSendOriginal
-                ),
                 .init(
                     id: "composer-queue-message",
                     title: "Queue message while running",

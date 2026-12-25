@@ -48,14 +48,9 @@ extension AgentComposerActions {
         let attachmentAdmission: @MainActor (UUID) -> Bool = { [weak agentModeVM, weak composerUI] tabID in
             guard let agentModeVM, let composerUI, isCurrent() else { return false }
             return !composerUI.hasPendingSubmission(tabID: tabID)
-                && agentModeVM.repromptUIStore.allowsAttachmentMutation(tabID: tabID, currentTabID: active ? agentModeVM.currentTabID : currentTabID)
+                && tabID == (active ? agentModeVM.currentTabID : currentTabID)
         }
         return AgentComposerActions(
-            prepareReprompt: { target, text in
-                guard isCurrent() else { return false }
-                if !active { return false }
-                return agentModeVM.prepareRepromptForComposerSend(target: target, text: text)
-            },
             queueMessage: { target, rawDraftSnapshot, delivery in
                 let tabID = target.tabID
                 // Return keeps its ordinary admission checks unless this message has to wait.
@@ -67,9 +62,6 @@ extension AgentComposerActions {
                       cursorSession.draftText.utf8.elementsEqual(rawDraftSnapshot.utf8)
                 else {
                     return .refused(message: AgentModeViewModel.staleComposerSubmitTargetMessage)
-                }
-                if delivery == .steerWhenReady, agentModeVM.repromptOperations[tabID] != nil || agentModeVM.repromptUIStore.recoveries[tabID] != nil {
-                    return .notEligible
                 }
                 return agentModeVM.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: rawDraftSnapshot, delivery: delivery)
             },
@@ -90,11 +82,6 @@ extension AgentComposerActions {
             storeDraft: { tabID, text, sequence in
                 guard isCurrent() else { return }
                 guard sequence >= (agentModeVM.draftRuntime.ledger.tabs[tabID]?.replacementSequence ?? 0) else { return }
-                // A departing current-tab editor can deliver a delayed draft write after selection
-                // changes. It no longer has edit authority over a running rewrite's draft.
-                if active, tabID != agentModeVM.currentTabID, agentModeVM.repromptOperations[tabID]?.phase.isBusy == true {
-                    return
-                }
                 agentModeVM.storeDraftText(for: tabID, text, acknowledgingThrough: sequence)
             },
             loadDraft: { tabID in guard isCurrent() else { return .init(text: "", restorationSequence: 0) }
@@ -109,9 +96,6 @@ extension AgentComposerActions {
             },
             cancelBackground: { target in guard isCurrent() else { return }
                 _ = await agentModeVM.cancelOracleBackground(target: target)
-            },
-            cancelRouting: { tabID in guard isCurrent() else { return }
-                await agentModeVM.cancelFreshTaskRouting(tabID: tabID)
             },
             beginAttachmentPaste: { tabID in
                 guard agentModeVM.sessions[tabID] === exactSession, attachmentAdmission(tabID) else { return nil }
@@ -236,7 +220,6 @@ extension AgentComposerActions {
             send: { _, _ in .rejected(.missingSession) },
             cancelRun: { _ in notify("No session is running for this draft.") },
             cancelBackground: { _ in notify("No background work belongs to this unbound draft.") },
-            cancelRouting: { _ in notify("No routing operation belongs to this draft.") },
             prepareFileAttachment: { _ in
                 guard isCurrent() else { return nil }
                 return { urls in if isCurrent() { attach(urls) } }

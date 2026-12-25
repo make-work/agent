@@ -15,10 +15,6 @@ extension AgentSessionComposerSubmitRuntime {
         let steeringDraftText: String
         let workflow: AgentWorkflowDefinition?
         let workflowMutationGeneration: UInt64?
-        let autoEffortSelection: AutoEffortTurnSelection?
-        let routerAudit: AgentAutomationTurnAudit.Feature?
-        let autoEffortAudit: AgentAutomationTurnAudit.Feature?
-        let repromptAudit: AgentAutomationTurnAudit.Reprompt?
         let steeringMessage: String?
         let skipsSlashExpansion: Bool
         let registersLocalComposerOrigin: Bool
@@ -76,7 +72,6 @@ extension AgentSessionComposerSubmitRuntime {
                     taggedFiles: row.taggedFileAttachments, providerTaggedFiles: request.providerTaggedFiles,
                     userItemID: row.id, draftText: request.restorationDraftText, workflow: request.workflow,
                     workflowMutationGeneration: request.workflowMutationGeneration, anchorRollback: accepted.anchorRollback,
-                    autoEffortSelection: request.autoEffortSelection,
                     options: .init(
                         skipsSlashExpansion: request.skipsSlashExpansion, stopFence: stop,
                         localComposerCandidate: accepted.localComposerCandidate, initialUserItemID: row.id,
@@ -165,16 +160,11 @@ extension AgentSessionComposerSubmitRuntime {
         host: AgentSessionRuntimeHost, links: AgentSessionLinkExecutionRuntime
     ) {
         let owner = host.scope
-        let settings = host.modelRouterSettingsStore
-        func defaultAudit(_ enabled: Bool) -> AgentAutomationTurnAudit.Feature {
-            .init(configured: enabled, eligible: false, judgmentRequested: false, decision: enabled ? .ineligible : .disabled)
-        }
         session.appendAutomationAudit(.init(
             turnID: row.id, createdAt: row.timestamp,
-            router: request.routerAudit ?? defaultAudit(settings.modelRouterConfiguration().enabled),
-            autoEffort: request.autoEffortAudit ?? defaultAudit(settings.autoEffortEnabled()),
+            router: .disabled, autoEffort: .disabled,
             acceptedProviderRaw: session.selectedAgent.rawValue, acceptedModelRaw: session.selectedModelRaw,
-            acceptedEffortRaw: session.selectedReasoningEffortRaw, reprompt: request.repromptAudit
+            acceptedEffortRaw: session.selectedReasoningEffortRaw
         ))
         session.clearAgentSessionLinkWaitingOnAfterAcceptedTurn()
         owner.persistence.scheduleSave(for: session)
@@ -277,7 +267,6 @@ extension AgentSessionComposerSubmitRuntime {
         let workflow: AgentWorkflowDefinition?
         let workflowMutationGeneration: UInt64?
         let anchorRollback: AgentTurnUserAnchorRollbackState
-        let autoEffortSelection: AutoEffortTurnSelection?
         let options: AgentDirectRunStartOptions
         let providerSwitchPreparation: AgentProviderSwitchSendPreparation?
     }
@@ -488,7 +477,7 @@ extension AgentSessionComposerSubmitRuntime {
         let outcome = await host.startCanonicalRequest(
             command: turn.publication.command, message: turn.message, attachments: turn.attachments,
             taggedFileAttachments: turn.providerTaggedFiles, codexFallbackContext: fallback,
-            autoEffortSelection: turn.autoEffortSelection, options: options, outcome: startup,
+            options: options, outcome: startup,
             providerSwitchPreparation: turn.providerSwitchPreparation
         )
         if startup.returnedInput {

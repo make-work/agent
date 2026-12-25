@@ -295,7 +295,6 @@ final class AgentModeRunService {
         initialMessageForRun: String,
         attachments: [AgentFileAttachment],
         codexFallbackContext: AgentTabSession.CodexFallbackSubmissionContext? = nil,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         startOutcome: AgentRunStartOutcomeRecorder? = nil,
@@ -405,7 +404,6 @@ final class AgentModeRunService {
                 initialMessageForRun: initialMessageForRun,
                 attachments: attachments,
                 fallbackContext: codexFallbackContext,
-                autoEffortSelection: autoEffortSelection,
                 selfCompactDispatchID: selfCompactDispatchID,
                 stopFence: stopFence,
                 startOutcome: startOutcome
@@ -469,7 +467,6 @@ final class AgentModeRunService {
                 initialMessageForRun: initialMessageForRun,
                 attachments: attachments,
                 makeLease: makeLease,
-                autoEffortSelection: autoEffortSelection,
                 providerControlCommand: providerControlCommand,
                 selfCompactDispatchID: selfCompactDispatchID,
                 stopFence: stopFence,

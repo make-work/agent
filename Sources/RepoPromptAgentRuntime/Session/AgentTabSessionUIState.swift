@@ -49,12 +49,8 @@ package struct AgentTabSessionUIState {
     package var derivedTranscriptRefreshGeneration: UInt64 = 0
     package var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState?
 
-    // MARK: - Transient Auto-Effort Feedback, Running Status & Streaming Display Buffers
+    // MARK: - Running Status & Streaming Display Buffers
 
-    /// Last Auto Effort service choice submitted for this tab, plus a transient in-flight indication.
-    /// Neither changes the user's manual model/effort selection or persisted session state.
-    package var autoEffortFeedback: AutoEffortTurnFeedback?
-    package var autoEffortJudgmentID: UUID?
     package var runningStatusSource: AgentRunningStatusSource?
     package var nativeControlProgressID: UUID?
     package var claudeReasoningStatusBuffer: String = ""
@@ -215,16 +211,6 @@ package extension AgentTabSession {
     var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState? {
         get { uiState.derivedTranscriptSyncState }
         set { uiState.derivedTranscriptSyncState = newValue }
-    }
-
-    var autoEffortFeedback: AutoEffortTurnFeedback? {
-        get { uiState.autoEffortFeedback }
-        set { uiState.autoEffortFeedback = newValue }
-    }
-
-    var autoEffortJudgmentID: UUID? {
-        get { uiState.autoEffortJudgmentID }
-        set { uiState.autoEffortJudgmentID = newValue }
     }
 
     var runningStatusSource: RunningStatusSource? {

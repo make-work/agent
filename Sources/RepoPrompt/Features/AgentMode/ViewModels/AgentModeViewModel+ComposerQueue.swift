@@ -29,11 +29,9 @@ extension AgentModeViewModel {
 
     private func canEditQueue(_ session: TabSession) -> Bool {
         guard !runtimeSessionStore.isRetiring, !runtimeSessionStore.hasReleasedWriterClaims else { return false }
-        let rewrite = repromptOperations[session.tabID]?.phase
         // A handover keeps its marker until the new provider accepts the first prompt. Input can wait behind it.
         let handover = session.pendingHandoff.providerSwitchDelivery
-        return rewrite?.isBusy != true && rewrite != .clarifying
-            && !session.isComposerSubmissionInFlight && !session.terminalCommitInProgress
+        return !session.isComposerSubmissionInFlight && !session.terminalCommitInProgress
             && !session.mcpFollowUpRunPending && !session.isPreparingInitialWorktree
             && !session.isChangingExecutionLocation && !session.bindingTransitionInProgress
             && !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity)

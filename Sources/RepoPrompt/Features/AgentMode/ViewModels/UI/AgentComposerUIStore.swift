@@ -19,6 +19,9 @@ final class AgentComposerUIStore: ObservableObject {
         willSet { objectWillChange.send() }
     }
 
+    /// Asks this tab's composer to take keyboard focus.
+    let focusRequests = PassthroughSubject<UUID, Never>()
+
     init(props: AgentComposerProps = .empty) {
         self.props = props
     }

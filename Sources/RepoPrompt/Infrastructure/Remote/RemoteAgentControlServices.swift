@@ -266,7 +266,6 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 reasoningEffortRaw: selection.reasoningEffortRaw,
                 taskLabelKind: .pair,
                 workflow: workflow,
-                preserveRoutedInitialEffort: voiceContext != nil && request.reasoningEffort != nil,
                 remoteAttachments: attachments,
                 remoteInterviewFirst: request.interviewFirst == true,
                 validateDispatch: authorizeDispatch,
@@ -557,7 +556,6 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 sessionID: sessionID,
                 text: message,
                 allowStartingRun: true,
-                preserveRequestedReasoningEffort: voiceSelection != nil && request.reasoningEffort != nil,
                 remoteAttachments: attachments,
                 validateInitialStart: validateTarget
             )
