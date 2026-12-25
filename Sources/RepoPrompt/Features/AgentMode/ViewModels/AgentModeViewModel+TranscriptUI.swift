@@ -27,38 +27,100 @@ struct AgentQuietTranscriptDisplayCache {
 
 @MainActor
 extension AgentModeViewModel {
-    private func quietDisplayKey(_ session: AgentTabSession, base: AgentTranscriptPresentationSnapshot) -> AgentQuietTranscriptDisplayCache.Key {
+    func w25TranscriptFacts(
+        for tabID: UUID?,
+        session: TabSession?
+    ) -> AgentW25TranscriptSessionFacts? {
+        guard let tabID else { return nil }
+        if let cached = ui.statusPills.cachedTranscriptFacts(for: tabID) {
+            if let session {
+                if cached.sessionIdentity == ObjectIdentifier(session) {
+                    return cached
+                }
+            } else {
+                return cached
+            }
+        }
+        guard let session else { return nil }
+        let directoryEntry = w25DirectoryEntriesByTabIDForCurrentScope()[tabID]
+        let bindingIdentity = directoryEntry?.writerIdentity?.restoration.bindingIdentity
+        let transitionGeneration = directoryEntry?.bindingTransitionGeneration ?? 0
+        let restorationToken = directoryEntry?.writerIdentity?.restoration
+        let readiness: AgentSessionRestorationReadiness = if let restorationToken,
+                                                             directoryEntry?.hasLoadedPersistedState == true
+        {
+            .authoritative(restorationToken, .persistedPayloadApplied)
+        } else if let restorationToken {
+            .pending(restorationToken)
+        } else {
+            .unbound
+        }
+        return AgentW25TranscriptSessionFacts(
+            tabID: tabID,
+            sessionIdentity: ObjectIdentifier(session),
+            activeAgentSessionID: directoryEntry?.sessionID,
+            persistentSessionBindingIdentity: bindingIdentity,
+            bindingTransitionGeneration: transitionGeneration,
+            restorationBindingToken: restorationToken,
+            hasLoadedPersistedState: directoryEntry?.hasLoadedPersistedState ?? false,
+            bindingTransitionInProgress: false,
+            sourceItemsRevision: 0,
+            archivedTranscriptSnapshot: .empty,
+            qualifiedRestorationReadiness: readiness,
+            localConversationOrigin: directoryEntry?.isUnsentForegroundDraft == true ? .foregroundDraft : nil,
+            hasSentFirstMessage: directoryEntry?.hasConversationContent ?? false,
+            isComposerStartPending: false,
+            runState: directoryEntry?.runState ?? .idle,
+            hasBindingBlockingInteraction: directoryEntry?.hasPendingInteraction ?? false,
+            displayMaskRevision: 0,
+            hiddenSourceIDs: [],
+            terminalCommitInProgress: false,
+            transcriptAutoFollowArmingState: activeTranscriptFollowBindingState.tabID == tabID
+                ? activeTranscriptFollowBindingState.armingState
+                : .armed,
+            restorationRecoveryNotice: nil
+        )
+    }
+
+    private func quietDisplayKey(
+        _ facts: AgentW25TranscriptSessionFacts,
+        base: AgentTranscriptPresentationSnapshot
+    ) -> AgentQuietTranscriptDisplayCache.Key {
         .init(
-            session: ObjectIdentifier(session),
-            binding: session.currentRestorationBindingToken,
+            session: facts.sessionIdentity,
+            binding: facts.restorationBindingToken,
             tabID: base.tabID,
             presentationRevision: base.revision,
-            maskRevision: session.quietLedger.displayMaskRevision
+            maskRevision: facts.displayMaskRevision
         )
     }
 
     /// Owning UI sync only. Snapshot getters never populate/invalidate this cache.
     @discardableResult
     func prepareQuietTranscriptDisplay() -> Bool {
-        guard let session = activeSession else { return true }
+        guard let tabID = currentTabID,
+              let session = activeSession,
+              let facts = w25TranscriptFacts(for: tabID, session: session)
+        else { return true }
         // Inline run-state publication can reenter UI sync while the terminal barrier owns the
         // actor. Its existing phase-end callback requests the scoped refresh after that phase.
-        if session.deferQuietDisplayForTerminalCommitIfNeeded() {
+        if facts.terminalCommitInProgress {
+            ui.statusPills.setCachedQuietDisplay(nil, for: tabID)
+            let host = runtimeHost
+            Task { _ = await host.w25DeferQuietDisplayForTerminalCommitIfNeeded(tabID: tabID) }
             return false
         }
-        let base = scopedActiveTranscriptPresentation(for: currentTabID)
-        let key = quietDisplayKey(session, base: base)
-        guard session.quietTranscriptDisplayCache?.key != key else { return true }
-        let hidden = session.quietLedger.hiddenSourceIDs
-        let reusable = session.quietTranscriptArchiveDisplayCache.flatMap { $0.matches(key) ? $0.region : nil }
-        // Archive replacement/reset and mask/binding retirement clear this part in AgentTabSession.
-        // Base assignment clears only the presentation part, including same-revision hydration (A3).
+        let base = scopedActiveTranscriptPresentation(for: tabID)
+        let key = quietDisplayKey(facts, base: base)
+        guard ui.statusPills.cachedQuietDisplay(for: tabID)?.key != key else { return true }
+        let hidden = facts.hiddenSourceIDs
+        let reusable = ui.statusPills.cachedQuietArchiveDisplay(for: tabID).flatMap { $0.matches(key) ? $0.region : nil }
         let archive = hidden.isEmpty ? nil : reusable ?? AgentTranscriptProjectionBuilder.maskArchiveForLocalDisplay(
-            session.archivedTranscriptSnapshot, hiddenSourceIDs: hidden
+            facts.archivedTranscriptSnapshot, hiddenSourceIDs: hidden
         )
-        session.quietTranscriptArchiveDisplayCache = archive.map { .init(key: key, region: $0) }
+        ui.statusPills.setCachedQuietArchiveDisplay(archive.map { .init(key: key, region: $0) }, for: tabID)
         var result = AgentTranscriptProjectionBuilder.maskForLocalDisplay(
-            base, archivedBlocks: session.archivedTranscriptSnapshot.blocks, hiddenSourceIDs: hidden, reusableArchive: archive
+            base, archivedBlocks: facts.archivedTranscriptSnapshot.blocks, hiddenSourceIDs: hidden, reusableArchive: archive
         )
         if reusable == nil, let archive {
             // Charge the initial archive traversal to this owner sync, not just the helper call.
@@ -68,20 +130,23 @@ extension AgentModeViewModel {
                 anchorVisits: result.anchorVisits, archiveBlockVisits: archive.blockVisits, archiveRowVisits: archive.rowVisits
             )
         }
-        let previousRenderEntries = session.quietTranscriptDisplayCache?.renderEntries
-            ?? (ui.transcript.snapshot.presentation.tabID == session.tabID ? ui.transcript.snapshot.renderEntries : nil)
-        session.quietTranscriptDisplayCache = .init(
-            key: key,
-            result: result,
-            renderEntries: .init(
-                blocks: result.presentation.visibleBlocks,
-                recentAssistantItemIDs: result.presentation.metadata.recentAssistantItemIDs,
-                reusing: previousRenderEntries
-            )
+        let previousRenderEntries = ui.statusPills.cachedQuietDisplay(for: tabID)?.renderEntries
+            ?? (ui.transcript.snapshot.presentation.tabID == tabID ? ui.transcript.snapshot.renderEntries : nil)
+        ui.statusPills.setCachedQuietDisplay(
+            .init(
+                key: key,
+                result: result,
+                renderEntries: .init(
+                    blocks: result.presentation.visibleBlocks,
+                    recentAssistantItemIDs: result.presentation.metadata.recentAssistantItemIDs,
+                    reusing: previousRenderEntries
+                )
+            ),
+            for: tabID
         )
         #if DEBUG
-            perfRecorder.increment("quiet.display.cache.build", tabID: session.tabID)
-            perfRecorder.event("quiet.display.work", tabID: session.tabID, fields: [
+            perfRecorder.increment("quiet.display.cache.build", tabID: tabID)
+            perfRecorder.event("quiet.display.work", tabID: tabID, fields: [
                 "blocks": String(result.blockVisits), "rows": String(result.rowVisits), "anchors": String(result.anchorVisits),
                 "archiveBlocks": String(result.archiveBlockVisits), "archiveRows": String(result.archiveRowVisits)
             ])
@@ -102,8 +167,9 @@ extension AgentModeViewModel {
         } else {
             nil
         }
+        let facts = w25TranscriptFacts(for: tabID, session: session)
         let scope = authorizedOwner.flatMap { owner in
-            session.flatMap(transcriptPresentationScope(for:)).flatMap { $0.owner == owner ? $0 : nil }
+            facts.flatMap { transcriptPresentationScope(for: $0) }.flatMap { $0.owner == owner ? $0 : nil }
         }
         let targetWorkspaceID: UUID? = switch paneOwner {
         case let .owner(owner): owner.workspaceID
@@ -122,11 +188,11 @@ extension AgentModeViewModel {
             return AgentTranscriptPaneContentFacts(
                 scope: contentScope,
                 hasUsableContent: !presentation.visibleRows.isEmpty || !presentation.workingRows.isEmpty,
-                hasArchivedHistory: !(session?.archivedTranscriptSnapshot.blocks.isEmpty ?? true)
+                hasArchivedHistory: !(facts?.archivedTranscriptSnapshot.blocks.isEmpty ?? true)
             )
         }
-        let runtimeUnavailable: AgentTranscriptPanePresentation.UnavailableReason? = if scope?.binding != nil, let session {
-            switch session.qualifiedRestorationReadiness {
+        let runtimeUnavailable: AgentTranscriptPanePresentation.UnavailableReason? = if scope?.binding != nil, let facts {
+            switch facts.qualifiedRestorationReadiness {
             case .interrupted: .interrupted
             case .terminal(_, .missingPayload): .missing
             case .terminal: .loadFailed
@@ -144,16 +210,16 @@ extension AgentModeViewModel {
             ),
             content: content,
             localConversation: scope.flatMap { scope in
-                guard let session, let origin = session.localConversationOrigin else { return nil }
+                guard let facts, let origin = facts.localConversationOrigin else { return nil }
                 return .init(
                     scope: scope,
                     origin: origin,
-                    isSendingFirstMessage: !session.hasSentFirstMessage && session.isComposerStartPending
+                    isSendingFirstMessage: !facts.hasSentFirstMessage && facts.isComposerStartPending
                 )
             },
-            liveRunScope: session.flatMap { $0.runState.isActive || $0.hasBindingBlockingInteraction ? scope : nil },
+            liveRunScope: facts.flatMap { $0.runState.isActive || $0.hasBindingBlockingInteraction ? scope : nil },
             isDiscoveryPending: isDiscoveryPending,
-            record: scope.flatMap { transcriptRestoration.record(for: $0.tabID) },
+            record: scope.flatMap { ui.statusPills.cachedRestorationRecord(for: $0.tabID) },
             runtimeUnavailable: runtimeUnavailable
         )
     }
@@ -170,10 +236,15 @@ extension AgentModeViewModel {
     func makeTranscriptUISnapshot() -> AgentTranscriptUISnapshot {
         let tabID = currentTabID
         let session = activeSession
+        let facts = w25TranscriptFacts(for: tabID, session: session)
         let paneInput = transcriptPaneInput(tabID: tabID, session: session)
         let scopedBase = scopedActiveTranscriptPresentation(for: tabID)
-        let cached = session.flatMap { session in
-            session.quietTranscriptDisplayCache.flatMap { $0.key == quietDisplayKey(session, base: scopedBase) ? $0 : nil }
+        let cached = tabID.flatMap { id in
+            facts.flatMap { facts in
+                ui.statusPills.cachedQuietDisplay(for: id).flatMap {
+                    $0.key == quietDisplayKey(facts, base: scopedBase) ? $0 : nil
+                }
+            }
         }
         let scopedPresentation = cached?.result.presentation ?? scopedBase
         // Existing rows/history survive a rejected operation, not a content-identity replacement.
@@ -188,16 +259,16 @@ extension AgentModeViewModel {
             renderEntries: contentScopeMismatches && !canPresentExistingTranscript ? nil : cached?.renderEntries,
             isHydrated: isActiveTranscriptPresentationHydrated(for: tabID),
             presentationRevision: activeTranscriptPresentationRevision(for: tabID),
-            displayMaskRevision: session?.quietLedger.displayMaskRevision ?? 0,
+            displayMaskRevision: facts?.displayMaskRevision ?? 0,
             followBindingState: activeTranscriptFollowBindingState,
             activeSessionLoadInProgressTabID: activeSessionLoadInProgressTabID,
             activeBashLiveExecutionByItemID: activeBashLiveExecutionByItemID,
             runtimeFooterByItemID: agentMessageRuntimeFooters(for: tabID),
-            fallbackFollowArmingState: session?.transcriptAutoFollowArmingState ?? .armed,
-            archivedBlocks: canPresentExistingTranscript ? cached?.result.archivedBlocks ?? session?.archivedTranscriptSnapshot.blocks ?? [] : [],
+            fallbackFollowArmingState: facts?.transcriptAutoFollowArmingState ?? .armed,
+            archivedBlocks: canPresentExistingTranscript ? cached?.result.archivedBlocks ?? facts?.archivedTranscriptSnapshot.blocks ?? [] : [],
             panePresentation: AgentTranscriptPanePresentation.resolve(paneInput),
             paneTarget: paneInput.target,
-            restorationRecoveryNotice: session?.restorationRecoveryNotice
+            restorationRecoveryNotice: facts?.restorationRecoveryNotice
         )
     }
 }

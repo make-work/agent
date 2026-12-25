@@ -21,6 +21,8 @@ package extension AgentSessionRuntimeStore {
         fileprivate let subject = PassthroughSubject<Set<UUID>, Never>()
         fileprivate let immediate = PassthroughSubject<UUID, Never>()
         fileprivate var pending: Set<UUID> = []
+        fileprivate var changeContinuations: [UUID: AsyncStream<Set<UUID>>.Continuation] = [:]
+        fileprivate var indexCommitTokens: [UUID: AnyCancellable] = [:]
     }
 
     var writerRunStateChanges: AnyPublisher<Set<UUID>, Never> {
@@ -30,6 +32,23 @@ package extension AgentSessionRuntimeStore {
     /// Sent during the change itself, so a reader may only withdraw what it cached about the writer.
     var writerInvalidations: AnyPublisher<UUID, Never> {
         writerChanges.immediate.eraseToAnyPublisher()
+    }
+
+    /// Observe coalesced writer run-state changes as an `AsyncStream` across actors.
+    func observeWriterRunStateChanges() -> AsyncStream<Set<UUID>> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Set<UUID>>.makeStream(bufferingPolicy: .unbounded)
+        writerChanges.changeContinuations[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { [weak self] in
+                await self?.removeWriterRunStateObserver(id)
+            }
+        }
+        return stream
+    }
+
+    private func removeWriterRunStateObserver(_ id: UUID) {
+        writerChanges.changeContinuations.removeValue(forKey: id)
     }
 
     /// Deliver after synchronous replacement/rebinding has finished, including both sides of a conflict.
@@ -45,6 +64,9 @@ package extension AgentSessionRuntimeStore {
             let changed = writerChanges.pending
             writerChanges.pending = []
             writerChanges.subject.send(changed)
+            for continuation in writerChanges.changeContinuations.values {
+                continuation.yield(changed)
+            }
         }
     }
 }
@@ -197,10 +219,161 @@ package final class AgentSessionPresentationRuntime {
         }
     }
 
+    /// Immutable value snapshot captured at presentation-event emission time so UI
+    /// observers never receive a live `AgentTabSession` across actor boundaries.
+    // swiftformat:disable:next redundantSendable
+    package struct SessionEventSnapshot: Equatable, Sendable {
+        package let tabID: UUID
+        package let sessionID: UUID?
+        package let workspaceID: UUID?
+        package let runState: AgentSessionRunState
+        package let runningStatusText: String?
+        package let activeAgentRunStartedAt: Date?
+        package let selectedAgentRaw: String
+        package let selectedModelRaw: String
+        package let selectedReasoningEffortRaw: String?
+        package let isMCPControlled: Bool
+        package let hasLoadedPersistedState: Bool
+        package let bindingTransitionGeneration: UInt64
+        package let sourceItemsRevision: Int
+        package let terminalCommitInProgress: Bool
+
+        package init(
+            tabID: UUID,
+            sessionID: UUID?,
+            workspaceID: UUID?,
+            runState: AgentSessionRunState,
+            runningStatusText: String?,
+            activeAgentRunStartedAt: Date?,
+            selectedAgentRaw: String,
+            selectedModelRaw: String,
+            selectedReasoningEffortRaw: String?,
+            isMCPControlled: Bool,
+            hasLoadedPersistedState: Bool,
+            bindingTransitionGeneration: UInt64,
+            sourceItemsRevision: Int,
+            terminalCommitInProgress: Bool
+        ) {
+            self.tabID = tabID
+            self.sessionID = sessionID
+            self.workspaceID = workspaceID
+            self.runState = runState
+            self.runningStatusText = runningStatusText
+            self.activeAgentRunStartedAt = activeAgentRunStartedAt
+            self.selectedAgentRaw = selectedAgentRaw
+            self.selectedModelRaw = selectedModelRaw
+            self.selectedReasoningEffortRaw = selectedReasoningEffortRaw
+            self.isMCPControlled = isMCPControlled
+            self.hasLoadedPersistedState = hasLoadedPersistedState
+            self.bindingTransitionGeneration = bindingTransitionGeneration
+            self.sourceItemsRevision = sourceItemsRevision
+            self.terminalCommitInProgress = terminalCommitInProgress
+        }
+    }
+
+    /// Value-only presentation events delivered asynchronously across the session-actor boundary.
+    // swiftformat:disable:next redundantSendable
+    package enum Event: Equatable, Sendable {
+        case activityChanged(SessionEventSnapshot, isActive: Bool)
+        case refresh(SessionEventSnapshot, urgent: Bool, scope: AgentSessionPresentationRefreshScope)
+        case turnComplete(SessionEventSnapshot)
+        case turnFailed(SessionEventSnapshot, errorText: String?)
+        case assistantDelta(SessionEventSnapshot, sourceItemsRevision: Int, flushGeneration: UInt64)
+        case derivedTranscript(SessionEventSnapshot)
+        case prepareTerminal(SessionEventSnapshot)
+        case composerClaim(SessionEventSnapshot)
+        case composerStartWithdrawal(SessionEventSnapshot, attemptID: UUID)
+        case steerReady(SessionEventSnapshot)
+        case binding(SessionEventSnapshot)
+        case interaction(SessionEventSnapshot)
+        case elapsedTime(SessionEventSnapshot)
+        case runState(SessionEventSnapshot)
+        case oversightBinding(SessionEventSnapshot)
+        case oversightProjection(SessionEventSnapshot)
+        case oversightPolicy(SessionEventSnapshot)
+        case permissions(SessionEventSnapshot)
+        case providerSwitchSummary(tabID: UUID)
+        case worktreeOperations(SessionEventSnapshot)
+        case draftChanged(SessionEventSnapshot, previousText: String)
+        case draftRestored(SessionEventSnapshot, eventID: UUID, tabID: UUID, text: String, message: String)
+        case modelConfiguration(SessionEventSnapshot, agentKindRaw: String, modelRaw: String, reasoningEffortRaw: String?)
+        case reasoningEffort(SessionEventSnapshot)
+        case mcpControl(SessionEventSnapshot, controlled: Bool)
+        case hydrationSortDate(SessionEventSnapshot, Date?)
+        case hydrationRestored(SessionEventSnapshot, sessionID: UUID, tabID: UUID)
+        case saveCommitted(SessionEventSnapshot, savedSessionID: UUID, acknowledgedCreation: Bool, canonicalItemCount: Int)
+        case codexSelection(SessionEventSnapshot)
+        case detachedStateChanged
+    }
+
+    /// Actor-safe value sink for presenters observing session events without holding `AgentTabSession`.
+    // swiftformat:disable:next redundantSendable
+    package struct EventSink: Sendable {
+        package typealias DeliverAction = @Sendable (Event) -> Void
+        package typealias Predicate = @Sendable () -> Bool
+        package typealias TabPredicate = @Sendable (UUID) -> Bool
+        package typealias TabDisplayNameProvider = @Sendable (UUID) -> String?
+
+        package let deliver: DeliverAction
+        package var isAvailable: Predicate?
+        package var admitsNewWork: Predicate?
+        package var isActivelyPresentingTab: TabPredicate?
+        package var canPublishActiveTranscriptBindingsForTab: TabPredicate?
+        package var sessionDisplayNameForTab: TabDisplayNameProvider?
+
+        package init(
+            deliver: @escaping DeliverAction,
+            isAvailable: Predicate? = nil,
+            admitsNewWork: Predicate? = nil,
+            isActivelyPresentingTab: TabPredicate? = nil,
+            canPublishActiveTranscriptBindingsForTab: TabPredicate? = nil,
+            sessionDisplayNameForTab: TabDisplayNameProvider? = nil
+        ) {
+            self.deliver = deliver
+            self.isAvailable = isAvailable
+            self.admitsNewWork = admitsNewWork
+            self.isActivelyPresentingTab = isActivelyPresentingTab
+            self.canPublishActiveTranscriptBindingsForTab = canPublishActiveTranscriptBindingsForTab
+            self.sessionDisplayNameForTab = sessionDisplayNameForTab
+        }
+    }
+
+    /// App-only value sink for detached run notifications without passing `AgentTabSession`.
+    // swiftformat:disable:next redundantSendable
+    package struct DetachedEventSink: Sendable {
+        package let deliver: EventSink.DeliverAction
+
+        package init(deliver: @escaping EventSink.DeliverAction) {
+            self.deliver = deliver
+        }
+    }
+
+    package static func eventSnapshot(for session: AgentTabSession) -> SessionEventSnapshot {
+        SessionEventSnapshot(
+            tabID: session.tabID,
+            sessionID: session.activeAgentSessionID,
+            workspaceID: session.persistentSessionBindingIdentity?.workspaceID,
+            runState: session.runState,
+            runningStatusText: session.runningStatusText,
+            activeAgentRunStartedAt: session.activeAgentRunStartedAt,
+            selectedAgentRaw: session.selectedAgent.rawValue,
+            selectedModelRaw: session.selectedModelRaw,
+            selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
+            isMCPControlled: session.mcpControlContext != nil,
+            hasLoadedPersistedState: session.hasLoadedPersistedState,
+            bindingTransitionGeneration: session.bindingTransitionGeneration,
+            sourceItemsRevision: session.sourceItemsRevision,
+            terminalCommitInProgress: session.terminalCommitInProgress
+        )
+    }
+
     package var detachedSink: DetachedSink?
+    package var detachedEventSink: DetachedEventSink?
     package var onTranscriptObserverAttached: Sink.SessionAction?
     private let transcriptChanges = PassthroughSubject<ObjectIdentifier?, Never>()
     private let transcriptObserverCounts = OSAllocatedUnfairLock<[ObjectIdentifier: Int]>(initialState: [:])
+    private var transcriptChangeContinuations: [UUID: (identity: ObjectIdentifier, continuation: AsyncStream<Void>.Continuation)] = [:]
+    private var eventStreamObservers: [UUID: (identity: ObjectIdentifier?, continuation: AsyncStream<Event>.Continuation)] = [:]
 
     package func hasTranscriptObserver(for session: AgentTabSession) -> Bool {
         let identity = ObjectIdentifier(session)
@@ -250,41 +423,106 @@ package final class AgentSessionPresentationRuntime {
         .eraseToAnyPublisher()
     }
 
+    /// Actor-safe stream equivalent of `transcriptChanges(for:)` for cross-actor readers.
+    package func observeTranscriptChanges(for session: AgentTabSession) -> AsyncStream<Void> {
+        let identity = ObjectIdentifier(session)
+        let observerID = UUID()
+        let counts = transcriptObserverCounts
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        counts.withLock { $0[identity, default: 0] += 1 }
+        transcriptChangeContinuations[observerID] = (identity, continuation)
+        Task { [weak self, weak session] in
+            guard let self, let session else { return }
+            await notifyTranscriptObserverAttached(session)
+        }
+        continuation.onTermination = { [weak self] _ in
+            counts.withLock {
+                let next = ($0[identity] ?? 1) - 1
+                if next > 0 { $0[identity] = next } else { $0.removeValue(forKey: identity) }
+            }
+            Task { [weak self] in
+                await self?.removeTranscriptChangeContinuation(observerID)
+            }
+        }
+        return stream
+    }
+
+    private func removeTranscriptChangeContinuation(_ id: UUID) {
+        transcriptChangeContinuations.removeValue(forKey: id)
+    }
+
+    /// Observe pure `Sendable` presentation events for one session (or all sessions when `nil`).
+    package func observeEvents(for session: AgentTabSession? = nil) -> AsyncStream<Event> {
+        let observerID = UUID()
+        let identity = session.map(ObjectIdentifier.init)
+        let (stream, continuation) = AsyncStream<Event>.makeStream(bufferingPolicy: .unbounded)
+        eventStreamObservers[observerID] = (identity, continuation)
+        continuation.onTermination = { [weak self] _ in
+            Task { [weak self] in
+                await self?.removeEventStreamObserver(observerID)
+            }
+        }
+        return stream
+    }
+
+    private func removeEventStreamObserver(_ id: UUID) {
+        eventStreamObservers.removeValue(forKey: id)
+    }
+
     private func notifyTranscriptObserverAttached(_ session: AgentTabSession) {
         onTranscriptObserverAttached?(session)
     }
 
     package func transcriptSnapshotChanged(_ session: AgentTabSession) {
-        transcriptChanges.send(ObjectIdentifier(session))
+        let identity = ObjectIdentifier(session)
+        transcriptChanges.send(identity)
+        for entry in transcriptChangeContinuations.values where entry.identity == identity {
+            entry.continuation.yield(())
+        }
     }
 
     package func notifyTranscriptReaders() {
         transcriptChanges.send(nil)
+        for entry in transcriptChangeContinuations.values {
+            entry.continuation.yield(())
+        }
     }
 
     package func hasPresenter(for session: AgentTabSession) -> Bool {
-        sink(for: session) != nil
+        sink(for: session) != nil || eventSink(for: session) != nil
     }
 
     package func isActivelyPresenting(_ session: AgentTabSession) -> Bool {
-        sink(for: session)?.isActivelyPresenting?(session) == true
+        if let legacy = sink(for: session), let result = legacy.isActivelyPresenting?(session) {
+            return result
+        }
+        return eventSink(for: session)?.isActivelyPresentingTab?(session.tabID) == true
     }
 
     package func canPublishActiveTranscriptBindings(for session: AgentTabSession) -> Bool {
-        sink(for: session)?.canPublishActiveTranscriptBindings?(session) ?? true
+        if let legacy = sink(for: session), let result = legacy.canPublishActiveTranscriptBindings?(session) {
+            return result
+        }
+        return eventSink(for: session)?.canPublishActiveTranscriptBindingsForTab?(session.tabID) ?? true
     }
 
     package func codexSelectionChanged(_ session: AgentTabSession) {
         sink(for: session)?.codexSelection?(session)
+        emitEvent(.codexSelection(Self.eventSnapshot(for: session)), for: session)
     }
 
     package func sessionDisplayName(for session: AgentTabSession) -> String? {
-        sink(for: session)?.sessionDisplayName?(session)
+        if let legacy = sink(for: session), let name = legacy.sessionDisplayName?(session) {
+            return name
+        }
+        return eventSink(for: session)?.sessionDisplayNameForTab?(session.tabID)
     }
 
     package func refreshDetachedState() {
         detachedSink?.stateChanged()
-        transcriptChanges.send(nil)
+        detachedEventSink?.deliver(.detachedStateChanged)
+        broadcastEvent(.detachedStateChanged, sessionIdentity: nil)
+        notifyTranscriptReaders()
     }
 
     package struct Attachment: Equatable, Sendable {
@@ -298,53 +536,123 @@ package final class AgentSessionPresentationRuntime {
         package let sink: Sink
     }
 
+    private struct EventEntry {
+        weak var session: AgentTabSession?
+        let attachment: Attachment
+        let sink: EventSink
+    }
+
     private var entries: [ObjectIdentifier: Entry] = [:]
-    private var activeUISyncSuppressionDepth = 0
+    private var eventEntries: [ObjectIdentifier: EventEntry] = [:]
+    private nonisolated static let mainActorUISyncSuppressionDepth = OSAllocatedUnfairLock(initialState: 0)
+    private nonisolated let activeUISyncSuppressionDepth = OSAllocatedUnfairLock<Int>(initialState: 0)
     /// The bridge's display state for this host. A presenter can attach at any time
     /// and read the same generation-qualified rows.
     package var monitorProjectionStorage: [DomainAgentSessionLinkEndpointIdentity: Any] = [:]
 
     package func oversightProjectionChanged(_ session: AgentTabSession) {
         sink(for: session)?.oversightProjection?(session)
+        emitEvent(.oversightProjection(Self.eventSnapshot(for: session)), for: session)
     }
 
     package func oversightPolicyChanged(_ session: AgentTabSession) {
         sink(for: session)?.oversightPolicy?(session)
+        emitEvent(.oversightPolicy(Self.eventSnapshot(for: session)), for: session)
     }
 
-    package var isActiveUISyncSuppressed: Bool {
-        activeUISyncSuppressionDepth > 0
+    package nonisolated static var isMainActorUISyncSuppressed: Bool {
+        mainActorUISyncSuppressionDepth.withLock { $0 > 0 }
     }
 
     @discardableResult
-    package func withActiveUISyncSuppressed<T>(_ body: () throws -> T) rethrows -> T {
-        activeUISyncSuppressionDepth += 1
-        defer { activeUISyncSuppressionDepth -= 1 }
+    package nonisolated static func withMainActorUISyncSuppressed<T>(_ body: () throws -> T) rethrows -> T {
+        mainActorUISyncSuppressionDepth.withLock { $0 += 1 }
+        defer { mainActorUISyncSuppressionDepth.withLock { $0 -= 1 } }
+        return try body()
+    }
+
+    package nonisolated var isActiveUISyncSuppressed: Bool {
+        activeUISyncSuppressionDepth.withLock { $0 > 0 } || Self.isMainActorUISyncSuppressed
+    }
+
+    @discardableResult
+    package nonisolated func withActiveUISyncSuppressed<T>(_ body: () throws -> T) rethrows -> T {
+        activeUISyncSuppressionDepth.withLock { $0 += 1 }
+        defer { activeUISyncSuppressionDepth.withLock { $0 -= 1 } }
         return try body()
     }
 
     package func composerStartWithdrawn(_ session: AgentTabSession, attemptID: UUID) {
         sink(for: session)?.composerStartWithdrawal?(session, attemptID)
+        emitEvent(.composerStartWithdrawal(Self.eventSnapshot(for: session), attemptID: attemptID), for: session)
     }
 
     package func steerWhenReady(_ session: AgentTabSession) {
         sink(for: session)?.steerReady?(session)
+        emitEvent(.steerReady(Self.eventSnapshot(for: session)), for: session)
     }
 
     package func composerClaimChanged(_ session: AgentTabSession) {
         sink(for: session)?.composerClaim?(session)
+        emitEvent(.composerClaim(Self.eventSnapshot(for: session)), for: session)
         requestUIRefresh(for: session, urgent: true)
     }
 
     package func prepareTerminalPublication(_ session: AgentTabSession) {
         sink(for: session)?.prepareTerminal?(session)
+        emitEvent(.prepareTerminal(Self.eventSnapshot(for: session)), for: session)
     }
 
     package func attach(_ session: AgentTabSession, sink: Sink) -> Attachment {
         entries = entries.filter { $0.value.session != nil }
         let attachment = Attachment(sessionIdentity: ObjectIdentifier(session), generation: UUID())
         entries[attachment.sessionIdentity] = Entry(session: session, attachment: attachment, sink: sink)
+        eventEntries.removeValue(forKey: attachment.sessionIdentity)
         refreshDetachedState()
+        return attachment
+    }
+
+    package func attach(_ session: AgentTabSession, eventSink: EventSink) -> Attachment {
+        eventEntries = eventEntries.filter { $0.value.session != nil }
+        let attachment = Attachment(sessionIdentity: ObjectIdentifier(session), generation: UUID())
+        eventEntries[attachment.sessionIdentity] = EventEntry(session: session, attachment: attachment, sink: eventSink)
+        entries.removeValue(forKey: attachment.sessionIdentity)
+        refreshDetachedState()
+        return attachment
+    }
+
+    /// Seed only the exact attachment that survives both authority checks, delivering an
+    /// immutable snapshot to the caller instead of handing out a live `AgentTabSession`.
+    package func attachCurrent(
+        _ session: AgentTabSession,
+        eventSink: EventSink,
+        isDestinationCurrent: @escaping EventSink.Predicate,
+        seed: (@Sendable (SessionEventSnapshot) -> Void)? = nil
+    ) -> Attachment? {
+        guard isDestinationCurrent(), eventSink.isAvailable?() != false else { return nil }
+        var qualifiedSink = eventSink
+        qualifiedSink.isAvailable = { isDestinationCurrent() && eventSink.isAvailable?() != false }
+        let identity = ObjectIdentifier(session)
+        let incumbent = eventEntries[identity]
+        let attachment = attach(session, eventSink: qualifiedSink)
+        func candidateIsCurrent() -> Bool {
+            qualifiedSink.isAvailable?() == true && eventEntries[identity]?.attachment == attachment
+        }
+        func rollBackCandidate() {
+            let validIncumbent = incumbent?.session === session && incumbent?.sink.isAvailable?() != false
+            guard eventEntries[identity]?.attachment == attachment else { return }
+            eventEntries[identity] = validIncumbent ? incumbent : nil
+            refreshDetachedState()
+        }
+        guard candidateIsCurrent() else {
+            rollBackCandidate()
+            return nil
+        }
+        seed?(Self.eventSnapshot(for: session))
+        guard candidateIsCurrent() else {
+            rollBackCandidate()
+            return nil
+        }
         return attachment
     }
 
@@ -384,21 +692,37 @@ package final class AgentSessionPresentationRuntime {
     }
 
     package func detach(_ attachment: Attachment) {
-        guard entries[attachment.sessionIdentity]?.attachment == attachment else { return }
-        entries.removeValue(forKey: attachment.sessionIdentity)
+        var didDetach = false
+        if entries[attachment.sessionIdentity]?.attachment == attachment {
+            entries.removeValue(forKey: attachment.sessionIdentity)
+            didDetach = true
+        }
+        if eventEntries[attachment.sessionIdentity]?.attachment == attachment {
+            eventEntries.removeValue(forKey: attachment.sessionIdentity)
+            didDetach = true
+        }
+        guard didDetach else { return }
         refreshDetachedState()
     }
 
     package func currentAttachment(for session: AgentTabSession) -> Attachment? {
-        qualifiedEntry(for: session)?.attachment
+        qualifiedEntry(for: session)?.attachment ?? qualifiedEventEntry(for: session)?.attachment
     }
 
     /// A closing presenter can still receive terminal projection without admitting work.
     package func admissionAttachment(for session: AgentTabSession) -> Attachment? {
         let identity = ObjectIdentifier(session)
-        guard let entry = qualifiedEntry(for: session), entry.sink.admitsNewWork?() != false,
-              entries[identity]?.attachment == entry.attachment else { return nil }
-        return entry.attachment
+        if let entry = qualifiedEntry(for: session), entry.sink.admitsNewWork?() != false,
+           entries[identity]?.attachment == entry.attachment
+        {
+            return entry.attachment
+        }
+        if let entry = qualifiedEventEntry(for: session), entry.sink.admitsNewWork?() != false,
+           eventEntries[identity]?.attachment == entry.attachment
+        {
+            return entry.attachment
+        }
+        return nil
     }
 
     private func qualifiedEntry(for session: AgentTabSession) -> Entry? {
@@ -409,18 +733,54 @@ package final class AgentSessionPresentationRuntime {
         return entry
     }
 
+    private func qualifiedEventEntry(for session: AgentTabSession) -> EventEntry? {
+        let identity = ObjectIdentifier(session)
+        guard let entry = eventEntries[identity], entry.session === session,
+              entry.sink.isAvailable?() != false,
+              eventEntries[identity]?.attachment == entry.attachment else { return nil }
+        return entry
+    }
+
     private func sink(for session: AgentTabSession) -> Sink? {
         qualifiedEntry(for: session)?.sink
     }
 
+    private func eventSink(for session: AgentTabSession) -> EventSink? {
+        qualifiedEventEntry(for: session)?.sink
+    }
+
+    private func emitEvent(_ event: Event, for session: AgentTabSession) {
+        eventSink(for: session)?.deliver(event)
+        broadcastEvent(event, sessionIdentity: ObjectIdentifier(session))
+    }
+
+    private func broadcastEvent(_ event: Event, sessionIdentity: ObjectIdentifier?) {
+        for observer in eventStreamObservers.values {
+            if observer.identity == nil || sessionIdentity == nil || observer.identity == sessionIdentity {
+                observer.continuation.yield(event)
+            }
+        }
+    }
+
     package func assistantDeltaApplied(_ session: AgentTabSession, sourceItemsRevision: Int, flushGeneration: UInt64) {
         sink(for: session)?.assistantDelta?(session, sourceItemsRevision, flushGeneration)
+        emitEvent(
+            .assistantDelta(
+                Self.eventSnapshot(for: session),
+                sourceItemsRevision: sourceItemsRevision,
+                flushGeneration: flushGeneration
+            ),
+            for: session
+        )
         transcriptSnapshotChanged(session)
     }
 
     package func mcpControlChanged(_ session: AgentTabSession, controlled: Bool) {
-        if let sink = sink(for: session) {
-            sink.mcpControl?(session, controlled)
+        let legacySink = sink(for: session)
+        let valueSink = eventSink(for: session)
+        if legacySink != nil || valueSink != nil {
+            legacySink?.mcpControl?(session, controlled)
+            emitEvent(.mcpControl(Self.eventSnapshot(for: session), controlled: controlled), for: session)
             transcriptSnapshotChanged(session)
         } else {
             refreshDetachedState()
@@ -429,49 +789,92 @@ package final class AgentSessionPresentationRuntime {
 
     package func hydrationProjected(_ session: AgentTabSession, event: AgentSessionHydrationProjection) {
         sink(for: session)?.hydration?(session, event)
+        let snapshot = Self.eventSnapshot(for: session)
+        switch event {
+        case let .sortDate(date):
+            emitEvent(.hydrationSortDate(snapshot, date), for: session)
+        case let .restored(entry):
+            emitEvent(.hydrationRestored(snapshot, sessionID: entry.id, tabID: entry.tabID), for: session)
+        }
         transcriptSnapshotChanged(session)
     }
 
     package func sessionSaveCommitted(_ session: AgentTabSession, receipt: AgentSessionSaveRuntime.Receipt, canonicalItemCount: Int) {
         sink(for: session)?.saveCommitted?(session, receipt, canonicalItemCount)
+        emitEvent(
+            .saveCommitted(
+                Self.eventSnapshot(for: session),
+                savedSessionID: receipt.payload.id,
+                acknowledgedCreation: receipt.acknowledgedCreation,
+                canonicalItemCount: canonicalItemCount
+            ),
+            for: session
+        )
         transcriptSnapshotChanged(session)
     }
 
     package func permissionsChanged(_ session: AgentTabSession) {
         sink(for: session)?.permissions?(session)
+        emitEvent(.permissions(Self.eventSnapshot(for: session)), for: session)
         transcriptSnapshotChanged(session)
     }
 
     package func worktreeOperationsChanged(_ session: AgentTabSession) {
         sink(for: session)?.worktreeOperations?(session)
+        emitEvent(.worktreeOperations(Self.eventSnapshot(for: session)), for: session)
         transcriptSnapshotChanged(session)
     }
 
     package func draftChanged(_ session: AgentTabSession, previousText: String) {
         sink(for: session)?.draftChanged?(session, previousText)
+        emitEvent(.draftChanged(Self.eventSnapshot(for: session), previousText: previousText), for: session)
     }
 
     package func draftRestored(_ session: AgentTabSession, event: AgentComposerDraftRestorationEvent) {
         sink(for: session)?.draftRestored?(session, event)
+        emitEvent(
+            .draftRestored(
+                Self.eventSnapshot(for: session),
+                eventID: event.id,
+                tabID: event.tabID,
+                text: event.text,
+                message: event.message
+            ),
+            for: session
+        )
     }
 
     package func modelConfigurationChanged(_ session: AgentTabSession, selection: AgentModelCatalogSelection) {
         sink(for: session)?.modelConfiguration?(session, selection)
+        emitEvent(
+            .modelConfiguration(
+                Self.eventSnapshot(for: session),
+                agentKindRaw: selection.agent.rawValue,
+                modelRaw: selection.option.rawValue,
+                reasoningEffortRaw: selection.reasoningEffortRaw
+            ),
+            for: session
+        )
         transcriptSnapshotChanged(session)
     }
 
     package func reasoningEffortChanged(_ session: AgentTabSession) {
         sink(for: session)?.reasoningEffort?(session)
+        emitEvent(.reasoningEffort(Self.eventSnapshot(for: session)), for: session)
         transcriptSnapshotChanged(session)
     }
 
     package func oversightBindingChanged(_ session: AgentTabSession) {
         sink(for: session)?.oversightBinding?(session)
+        emitEvent(.oversightBinding(Self.eventSnapshot(for: session)), for: session)
     }
 
     package func runStateChanged(_ session: AgentTabSession) {
-        if let sink = sink(for: session) {
-            sink.runState?(session)
+        let legacySink = sink(for: session)
+        let valueSink = eventSink(for: session)
+        if legacySink != nil || valueSink != nil {
+            legacySink?.runState?(session)
+            emitEvent(.runState(Self.eventSnapshot(for: session)), for: session)
             transcriptSnapshotChanged(session)
         } else {
             refreshDetachedState()
@@ -480,15 +883,20 @@ package final class AgentSessionPresentationRuntime {
 
     package func elapsedTimeChanged(_ session: AgentTabSession) {
         sink(for: session)?.elapsedTime?(session)
+        emitEvent(.elapsedTime(Self.eventSnapshot(for: session)), for: session)
     }
 
     package func providerSwitchSummaryChanged(_ session: AgentTabSession) {
         sink(for: session)?.providerSwitchSummary?(session.tabID)
+        emitEvent(.providerSwitchSummary(tabID: session.tabID), for: session)
     }
 
     package func bindingChanged(_ session: AgentTabSession) {
-        if let sink = sink(for: session) {
-            sink.binding?(session)
+        let legacySink = sink(for: session)
+        let valueSink = eventSink(for: session)
+        if legacySink != nil || valueSink != nil {
+            legacySink?.binding?(session)
+            emitEvent(.binding(Self.eventSnapshot(for: session)), for: session)
             transcriptSnapshotChanged(session)
         } else {
             refreshDetachedState()
@@ -496,8 +904,11 @@ package final class AgentSessionPresentationRuntime {
     }
 
     package func interactionChanged(_ session: AgentTabSession) {
-        if let sink = sink(for: session) {
-            sink.interaction?(session)
+        let legacySink = sink(for: session)
+        let valueSink = eventSink(for: session)
+        if legacySink != nil || valueSink != nil {
+            legacySink?.interaction?(session)
+            emitEvent(.interaction(Self.eventSnapshot(for: session)), for: session)
             transcriptSnapshotChanged(session)
         } else {
             refreshDetachedState()
@@ -506,6 +917,7 @@ package final class AgentSessionPresentationRuntime {
 
     package func derivedTranscriptChanged(_ session: AgentTabSession) {
         sink(for: session)?.derivedTranscript?(session)
+        emitEvent(.derivedTranscript(Self.eventSnapshot(for: session)), for: session)
         transcriptSnapshotChanged(session)
     }
 
@@ -521,10 +933,12 @@ package final class AgentSessionPresentationRuntime {
     package func setAgentRunActive(_ session: AgentTabSession, isActive: Bool) {
         Self.applyRunActivity(to: session, isActive: isActive)
         sink(for: session)?.activityChanged(session, isActive)
+        emitEvent(.activityChanged(Self.eventSnapshot(for: session), isActive: isActive), for: session)
     }
 
     package func requestUIRefresh(for session: AgentTabSession, urgent: Bool = false, scope: AgentSessionPresentationRefreshScope = .full) {
         sink(for: session)?.refresh(session, urgent, scope)
+        emitEvent(.refresh(Self.eventSnapshot(for: session), urgent: urgent, scope: scope), for: session)
         transcriptSnapshotChanged(session)
     }
 
@@ -535,12 +949,28 @@ package final class AgentSessionPresentationRuntime {
             },
             requestUIRefresh: { [self] session, urgent in requestUIRefresh(for: session, urgent: urgent) },
             notifyAgentTurnComplete: { [self] session in
-                if let sink = sink(for: session) { sink.turnComplete(session) }
-                else { detachedSink?.turnComplete(session) }
+                let event = Event.turnComplete(Self.eventSnapshot(for: session))
+                if let sink = sink(for: session) {
+                    sink.turnComplete(session)
+                } else if let valueSink = eventSink(for: session) {
+                    valueSink.deliver(event)
+                } else {
+                    detachedSink?.turnComplete(session)
+                    detachedEventSink?.deliver(event)
+                }
+                broadcastEvent(event, sessionIdentity: ObjectIdentifier(session))
             },
             notifyAgentTurnFailed: { [self] session, error in
-                if let sink = sink(for: session) { sink.turnFailed(session, error) }
-                else { detachedSink?.turnFailed(session, error) }
+                let event = Event.turnFailed(Self.eventSnapshot(for: session), errorText: error)
+                if let sink = sink(for: session) {
+                    sink.turnFailed(session, error)
+                } else if let valueSink = eventSink(for: session) {
+                    valueSink.deliver(event)
+                } else {
+                    detachedSink?.turnFailed(session, error)
+                    detachedEventSink?.deliver(event)
+                }
+                broadcastEvent(event, sessionIdentity: ObjectIdentifier(session))
             }
         )
     }
@@ -567,5 +997,25 @@ package extension AgentSessionRuntimeStore {
             guard self?.indexedRetainedChild(workspaceID: identity.workspaceID, sessionID: entry.id)?.identity == identity else { return }
             receive(identity, entry)
         }
+    }
+
+    /// Observe peer index commits as an `AsyncStream` across actors without Combine callbacks.
+    func observeIndexCommitsStream() -> AsyncStream<(WriterIdentity, AgentSessionIndexEntry)> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<(WriterIdentity, AgentSessionIndexEntry)>.makeStream(bufferingPolicy: .unbounded)
+        writerChanges.indexCommitTokens[id] = indexCommits.sink { [weak self] identity, entry in
+            guard self?.indexedRetainedChild(workspaceID: identity.workspaceID, sessionID: entry.id)?.identity == identity else { return }
+            continuation.yield((identity, entry))
+        }
+        continuation.onTermination = { [weak self] _ in
+            Task { [weak self] in
+                await self?.removeIndexCommitStreamObserver(id)
+            }
+        }
+        return stream
+    }
+
+    private func removeIndexCommitStreamObserver(_ id: UUID) {
+        writerChanges.indexCommitTokens.removeValue(forKey: id)
     }
 }

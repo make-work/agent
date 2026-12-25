@@ -5,14 +5,74 @@ import RepoPromptInstrumentation
 
 @MainActor
 extension AgentModeViewModel {
-    /// Single read-only value adapter for sidebar session state; ready to read from `AgentSessionDirectory`.
-    func sidebarLiveSessionSnapshot(for tabID: UUID) -> AgentSidebarLiveSessionSnapshot? {
-        sessions[tabID].map(AgentModeSidebarSessionBuilder.liveSessionSnapshot(for:))
+    func w25EnsureScopeIDCached() -> UUID? {
+        let host = runtimeHost
+        let hostID = ObjectIdentifier(host)
+        if let cached = ui.statusPills.cachedScopeID(forHost: hostID) {
+            return cached
+        }
+        Task { [weak self] in
+            let scopeID = await host.w25ScopeID()
+            let activation = await host.w25WorkspaceActivationInfo()
+            guard let self else { return }
+            ui.statusPills.cacheScopeID(scopeID, forHost: hostID)
+            ui.statusPills.cacheWorkspaceActivation(
+                hasActivation: activation.hasActivation,
+                workspaceID: activation.workspaceID,
+                forHost: hostID
+            )
+        }
+        return nil
     }
 
-    /// Single read-only value adapter for all live sidebar session states; ready for `AgentSessionDirectory`.
+    func w25DirectoryEntriesByTabIDForCurrentScope() -> [UUID: AgentSessionDirectory.Entry] {
+        _ = sessionDirectory.flushPendingBatch()
+        if let scopeID = w25EnsureScopeIDCached() {
+            return sessionDirectory.entriesByTabID(inScope: scopeID)
+        }
+        let localTabIDs = Set(sessions.keys)
+        guard !localTabIDs.isEmpty else { return [:] }
+        let preferredWorkspaceID = activeWorkspaceIDForSessionIndexOwnership
+            ?? sidebarRuntimeWorkspaceID
+            ?? workspaceManager?.activeWorkspaceID
+        var entriesByTabID: [UUID: AgentSessionDirectory.Entry] = [:]
+        for entry in sessionDirectory.snapshot.entriesByKey.values where localTabIDs.contains(entry.tabID) {
+            if let preferredWorkspaceID,
+               let entryWorkspaceID = entry.workspaceID,
+               entryWorkspaceID != preferredWorkspaceID
+            {
+                continue
+            }
+            if let existing = entriesByTabID[entry.tabID] {
+                if !existing.isUniqueLiveWriter, entry.isUniqueLiveWriter {
+                    entriesByTabID[entry.tabID] = entry
+                }
+            } else {
+                entriesByTabID[entry.tabID] = entry
+            }
+        }
+        return entriesByTabID
+    }
+
+    /// Single read-only value adapter for sidebar session state backed by `AgentSessionDirectory`.
+    func sidebarLiveSessionSnapshot(for tabID: UUID) -> AgentSidebarLiveSessionSnapshot? {
+        guard sessions[tabID] != nil else { return nil }
+        return w25DirectoryEntriesByTabIDForCurrentScope()[tabID].map(AgentSidebarLiveSessionSnapshot.init(directoryEntry:))
+    }
+
+    /// Single read-only value adapter for all live sidebar session states backed by `AgentSessionDirectory`.
     func sidebarLiveSessionSnapshots() -> [UUID: AgentSidebarLiveSessionSnapshot] {
-        sessions.mapValues(AgentModeSidebarSessionBuilder.liveSessionSnapshot(for:))
+        let localTabIDs = Set(sessions.keys)
+        guard !localTabIDs.isEmpty else { return [:] }
+        let entriesByTabID = w25DirectoryEntriesByTabIDForCurrentScope()
+        var snapshots: [UUID: AgentSidebarLiveSessionSnapshot] = [:]
+        snapshots.reserveCapacity(localTabIDs.count)
+        for tabID in localTabIDs {
+            if let entry = entriesByTabID[tabID] {
+                snapshots[tabID] = AgentSidebarLiveSessionSnapshot(directoryEntry: entry)
+            }
+        }
+        return snapshots
     }
 
     /// Side-effect-free sort date used by the session sidebar.
@@ -111,9 +171,18 @@ extension AgentModeViewModel {
         guard let workspaceManager, workspaceManager.activeWorkspaceID == workspaceID else { return nil }
         let entries = sessionIndexStore.ownerValidatedEntries(forTabID: tabID)
         let candidateIDs = Set(entries.map(\.id))
+        _ = sessionDirectory.flushPendingBatch()
+        let localScopeID = w25EnsureScopeIDCached()
         var liveTabIDs: Set<UUID> = []
         for id in candidateIDs {
-            liveTabIDs.formUnion(runtimeSessionStore.liveSessionTabIDs(for: id))
+            for entry in sessionDirectory.entries(forSessionID: id) {
+                if let localScopeID {
+                    guard entry.scopeID == localScopeID else { continue }
+                } else {
+                    guard sessions[entry.tabID] != nil else { continue }
+                }
+                liveTabIDs.insert(entry.tabID)
+            }
         }
         var presentedElsewhere: Set<UUID> = []
         for carrier in workspaceManager.sessionCarriers(sessionIDs: candidateIDs, tabIDs: liveTabIDs) {
