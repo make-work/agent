@@ -11,10 +11,11 @@ package extension ToolOutputFormatter {
     static func formatPrompt(value: Value) -> [MCP.Tool.Content] {
         // Try envelope first (new format)
         if let envelope = value.decode(ToolResultDTOs.PromptToolEnvelope.self) {
+            let note: [MCP.Tool.Content] = envelope.note.map { [.text(text: $0, annotations: nil, _meta: nil)] } ?? []
             if let exportReply = envelope.export {
-                return formatPromptExport(exportReply)
+                return note + formatPromptExport(exportReply)
             } else if let promptReply = envelope.prompt {
-                return formatPromptReply(promptReply)
+                return note + formatPromptReply(promptReply)
             } else if let presetsList = envelope.presetsList {
                 return formatPresetsList(presetsList.presets)
             } else if let selectedPreset = envelope.selectedPreset {

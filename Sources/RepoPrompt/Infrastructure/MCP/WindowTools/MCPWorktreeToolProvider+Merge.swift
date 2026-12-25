@@ -316,6 +316,17 @@ extension MCPWorktreeToolProvider {
             }
             return .init(sessionID: captured.identity.sessionID, isRoutedAgentMode: true, command: captured, admission: admission)
         }
+        if let tab = tabClient?.tab {
+            guard tab.hasTab else {
+                throw MCPError.invalidParams(MCPServerViewModel.tabContextRoutingErrorMessage(toolName: MCPWindowToolName.manageWorktree))
+            }
+            guard let raw = trimmedString(args["session_id"]) else { throw MCPError.invalidParams("session_id is required for plain MCP callers.") }
+            guard let id = UUID(uuidString: raw) else { throw MCPError.invalidParams("session_id must be a UUID. Received: \(raw)") }
+            guard let command = Self.openChat(id, of: tab) else { throw Self.chatUnavailable }
+            let admission = needsResources ? try await ExecutionAdmission(command).resolve() : nil
+            try await tab.requireCurrent()
+            return .init(sessionID: id, isRoutedAgentMode: false, command: command, admission: admission)
+        }
         let dependencies = try physicalDependencies()
         let metadata = await dependencies.context.captureRequestMetadata()
         let resolved = try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageWorktree)
@@ -328,7 +339,7 @@ extension MCPWorktreeToolProvider {
             guard let sessionID,
                   let command = try dependencies.execution.requireTargetWindow().agentModeViewModel.runtimeCommand(sessionID: sessionID)
             else {
-                throw MCPError.invalidParams("The requested agent session is not currently available.")
+                throw Self.chatUnavailable
             }
             return (command, needsResources ? ExecutionAdmission(command) : nil)
         }

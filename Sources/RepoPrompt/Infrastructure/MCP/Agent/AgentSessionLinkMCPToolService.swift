@@ -150,7 +150,12 @@ struct AgentSessionLinkMCPToolService {
     var resolveModelObserverEndpoint: (RequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity? = { _ in nil }
     typealias MessageOrigin = @MainActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
     var captureMessageOrigin: @MainActor () -> MessageOrigin? = { nil }
-    var bridge: AgentSessionLinkRuntimeBridge = .shared
+    var bridge: AgentSessionLinkRuntimeBridge?
+
+    func resolvedBridge() async -> AgentSessionLinkRuntimeBridge {
+        if let bridge { return bridge }
+        return await AgentSessionLinkRuntimeBridge.shared
+    }
 
     // MARK: - Entry point
 
@@ -266,6 +271,7 @@ struct AgentSessionLinkMCPToolService {
         case .managementNotGranted:
             return AgentSessionLinkResponseRenderer.managementNotGrantedValue(targetSessionID: sessionID)
         }
+        let bridge = await resolvedBridge()
         switch await bridge.setModel(target: target, modelID: modelID) {
         case let .accepted(receipt):
             var reply: [String: Value] = [
@@ -360,6 +366,7 @@ struct AgentSessionLinkMCPToolService {
                 "agent_session_link set_waiting_on requires exactly one of non-empty summary or clear: true."
             )
         }
+        let bridge = await resolvedBridge()
         guard await bridge.setWaitingOn(summary: clear ? nil : summary, for: endpoint) else {
             throw Self.unavailableError
         }
@@ -387,6 +394,7 @@ struct AgentSessionLinkMCPToolService {
             observerSessionID = nil
         }
 
+        let bridge = await resolvedBridge()
         switch await bridge.requestAttention(
             targetEndpoint: targetEndpoint,
             observerSessionID: observerSessionID
@@ -440,6 +448,7 @@ struct AgentSessionLinkMCPToolService {
             observerSessionID = nil
         }
 
+        let bridge = await resolvedBridge()
         switch await bridge.messageOverseer(
             targetEndpoint: targetEndpoint,
             observerSessionID: observerSessionID,
@@ -499,6 +508,7 @@ struct AgentSessionLinkMCPToolService {
         }
         let message = try Self.parseCrossSessionMessage(args["message"], op: "message")
 
+        let bridge = await resolvedBridge()
         switch await bridge.sendPeerMessage(
             senderEndpoint: senderEndpoint,
             destinationSessionID: destinationSessionID,
@@ -568,6 +578,7 @@ struct AgentSessionLinkMCPToolService {
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetSessionID: UUID
     ) async throws -> ManagedAuthorization {
+        let bridge = await resolvedBridge()
         switch await bridge.authorizeTarget(
             operation: operation,
             observerEndpoint: observerEndpoint,
@@ -609,6 +620,7 @@ struct AgentSessionLinkMCPToolService {
         case .managementNotGranted:
             return AgentSessionLinkResponseRenderer.managementNotGrantedValue(targetSessionID: targetSessionID)
         }
+        let bridge = await resolvedBridge()
         switch await bridge.respondToInteraction(
             target: target,
             request: AgentSessionLinkInteractionResponseRequest(interactionID: interactionID, payload: payload)
@@ -657,6 +669,7 @@ struct AgentSessionLinkMCPToolService {
         case .managementNotGranted:
             return AgentSessionLinkResponseRenderer.managementNotGrantedValue(targetSessionID: targetSessionID)
         }
+        let bridge = await resolvedBridge()
         let outcome = await bridge.steer(
             target: target,
             message: message,
@@ -693,6 +706,7 @@ struct AgentSessionLinkMCPToolService {
             return AgentSessionLinkResponseRenderer.managementNotGrantedValue(targetSessionID: targetSessionID)
         }
         let metadata = await captureRequestMetadata()
+        let bridge = await resolvedBridge()
         return try await withHeartbeat(
             metadata.connectionID, toolName, "stop", "Stopping overseen session run"
         ) {
@@ -804,6 +818,7 @@ struct AgentSessionLinkMCPToolService {
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetSessionID: UUID
     ) async throws -> AgentSessionLinkRuntimeBridge.AuthorizedTarget {
+        let bridge = await resolvedBridge()
         switch await bridge.authorizeTarget(
             operation: operation,
             observerEndpoint: observerEndpoint,
@@ -821,6 +836,7 @@ struct AgentSessionLinkMCPToolService {
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetSessionIDs: [UUID]
     ) async throws -> [AgentSessionLinkRuntimeBridge.AuthorizedTarget] {
+        let bridge = await resolvedBridge()
         switch await bridge.authorizeTargets(
             operation: operation,
             observerEndpoint: observerEndpoint,
@@ -844,6 +860,7 @@ struct AgentSessionLinkMCPToolService {
     /// The bridge owns authority and sequencing; this surface owns only parsing and receipts.
     func executeCreateLane(args: [String: Value]) async throws -> Value {
         let observerEndpoint = try await resolveCallerEndpointIdentity()
+        let bridge = await resolvedBridge()
         if let refusal = await bridge.laneCreationCallerPreflight(
             observerEndpoint,
             idempotencyKey: args["idempotency_key"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -926,6 +943,7 @@ struct AgentSessionLinkMCPToolService {
     func executeRetireLane(args: [String: Value]) async throws -> Value {
         let observerEndpoint = try await resolveCallerEndpointIdentity()
         let targetSessionID = try Self.parseSingleSessionID(args["session_id"], op: "retire_lane")
+        let bridge = await resolvedBridge()
         let outcome = await bridge.retireLane(
             observerEndpoint: observerEndpoint,
             targetSessionID: targetSessionID
@@ -948,6 +966,7 @@ struct AgentSessionLinkMCPToolService {
             return try await executeListPeers(args: args)
         }
         let observerEndpoint = try await resolveCallerEndpointIdentity()
+        let bridge = await resolvedBridge()
         let inventory: DomainAgentSessionLinkInventory
         switch await bridge.inventory(forObserverEndpoint: observerEndpoint) {
         case let .success(value):
@@ -982,7 +1001,7 @@ struct AgentSessionLinkMCPToolService {
         }
 
         let page = inventory.items.dropFirst(offset).prefix(maxItems)
-        let createdByYou = Set(
+        let createdByYou = await Set(
             bridge.laneAnnotatedPromptInventory(inventory).items
                 .filter(\.createdByYou).map(\.targetSessionID)
         )
@@ -1031,6 +1050,7 @@ struct AgentSessionLinkMCPToolService {
         }
 
         let requestedOffset = decodedCursor?.offset ?? 0
+        let bridge = await resolvedBridge()
         let firstAttempt = await bridge.listPeers(
             for: callerEndpoint,
             offset: requestedOffset,
@@ -1115,6 +1135,7 @@ struct AgentSessionLinkMCPToolService {
         )
 
         let startedAt = Date()
+        let bridge = await resolvedBridge()
         await bridge.refreshLaneBoardCensus(for: targets)
 
         var states: [DomainAgentSessionLinkTargetState] = []
@@ -1128,7 +1149,7 @@ struct AgentSessionLinkMCPToolService {
             states.append(state)
             // Read through this caller's own lease, so the queue state one observer staged is
             // structurally unreachable from another observer of the same target.
-            pendingSends[state.sessionID] = bridge.pendingSendProjection(for: target.lease)
+            pendingSends[state.sessionID] = await bridge.pendingSendProjection(for: target.lease)
             // Observational: the read removes no elapsed record, arms no deadline, and never
             // re-enters the wake pipeline. All-or-nothing like every other multi-target field — a
             // lane whose exact projection cannot be resolved denies the whole call rather than
@@ -1156,8 +1177,8 @@ struct AgentSessionLinkMCPToolService {
             if bridge.isFrozenForShutdown { throw MCPError.internalError("RepoPrompt is shutting down.") }
             throw Self.denialError(targetSessionID: request.isSingle ? request.sessionIDs.first : nil)
         }
-        bridge.activityRecorder?.record(.watch, links: leases.map(\.activityLink), at: startedAt)
-        let statusWake = bridge.statusWakeReferences(leases: leases, states: states)
+        await bridge.activityRecorder?.record(.watch, links: leases.map(\.activityLink), at: startedAt)
+        let statusWake = await bridge.statusWakeReferences(leases: leases, states: states)
         return AgentSessionLinkResponseRenderer.pollValue(
             states, isSingle: request.isSingle, pendingSends: pendingSends, snoozes: snoozes,
             inspections: inspections, statusWake: statusWake
@@ -1197,6 +1218,7 @@ struct AgentSessionLinkMCPToolService {
             observerEndpoint: observerEndpoint,
             targetSessionIDs: request.sessionIDs
         )
+        let bridge = await resolvedBridge()
         await bridge.refreshLaneBoardCensus(for: targets)
         let waitRequests = targets.map { target in
             DomainAgentSessionLinkWaitRequest(
@@ -1320,6 +1342,7 @@ struct AgentSessionLinkMCPToolService {
             }
         }
         guard !opaqueCursors.isEmpty else { return args }
+        let bridge = await resolvedBridge()
         let sessionIDs = try await bridge.resolveWaitCursorTargets(
             observerEndpoint: observerEndpoint, cursors: opaqueCursors
         ).get()
@@ -1353,6 +1376,7 @@ struct AgentSessionLinkMCPToolService {
 
         var anchor: AgentSessionLinkTranscriptAnchor?
         var direction = try Self.parseDirection(args["from"])
+        let bridge = await resolvedBridge()
         if let rawCursor = AgentMCPToolHelpers.normalizedString(args["cursor"]) {
             switch await bridge.resolveReadCursor(lease: target.lease, opaqueCursor: rawCursor) {
             case let .resolved(state):
@@ -1446,7 +1470,7 @@ struct AgentSessionLinkMCPToolService {
         ) {
         case let .success(state):
             cursorState = state
-            bridge.activityRecorder?.record(.watch, links: [target.lease.activityLink], at: startedAt)
+            await bridge.activityRecorder?.record(.watch, links: [target.lease.activityLink], at: startedAt)
         case let .failure(error):
             // Same indistinguishable denial as an unlinked UUID, and the same shutdown wording every
             // other op uses. A revoked link and a link that never existed must read alike.

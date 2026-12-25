@@ -8,9 +8,8 @@ extension Notification.Name {
 enum CodexReasoningSummaries {
     static let defaultsKey = "enableCodexReasoningSummaries"
 
-    @MainActor
     static var isEnabled: Bool {
-        GlobalSettingsStore.shared.codexReasoningSummariesEnabled()
+        isEnabled(persistedValue: GlobalSettingsStore.sharedSessionSettings().codexReasoningSummariesEnabledStored)
     }
 
     static func isEnabled(defaults: UserDefaults) -> Bool {

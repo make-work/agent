@@ -21,7 +21,6 @@ extension AgentSessionRuntimeHost {
         let readHandle = try await route.fileReadHandle(for: parent)
         let highWater = try await route.readSideEffectCoordinator.highWaterRevision(for: readHandle, effectClass: .selection)
         try await route.readSideEffectCoordinator.drain(handle: readHandle, effectClass: .selection, through: highWater)
-        try await route.drainFileReadSelection(for: parent, requirement: .mirroredSelectionAndMetrics)
         guard route.fileReadConnectionIsCurrent(parent) else { throw MCPFileToolAuthorityFailure.superseded }
         let origin = try await captureHostFileInvocation(invocation)
         guard let activation = workspaceActivation, let settings = activation.providerSettings, let runID = parent.runID else {
@@ -78,9 +77,8 @@ extension AgentSessionRuntimeHost {
             try await settings.awaitInitialCLIAvailability()
             try await origin.requireCurrent()
         }
-        let authority: ContextBuilderResolvedRunAuthority
-        do {
-            authority = try await ContextBuilderExecutionService.resolveAuthority(
+        let authority = try await ContextBuilderExecutionService.reportingModelErrors {
+            try await ContextBuilderExecutionService.resolveAuthority(
                 identity: identity,
                 nestedTabContext: initial,
                 workspaceContext: context,
@@ -93,9 +91,7 @@ extension AgentSessionRuntimeHost {
                 oraclePreset: request.oraclePreset,
                 resolver: resolver
             )
-        } catch OracleExecutionResolutionError.missingConfiguredOracleModel {
-            throw MCPError.invalidParams(ContextBuilderExecutionService.missingConfiguredOracleModelMessage)
-        } catch let error as OracleExecutionResolutionError { throw MCPError.invalidParams(error.localizedDescription) }
+        }
         try await origin.requireCurrent()
         guard !route.contextBuilderRuns.values.contains(where: { $0.blocksSettlement(of: ObjectIdentifier(origin.command.writer.session)) }) else {
             throw MCPError.invalidRequest("Context Builder is already running for this Agent session")
@@ -117,7 +113,7 @@ extension AgentSessionRuntimeHost {
         ) {
             try await run.perform(
                 request, destination: destination, contextSource: run.providerContextSource(),
-                callBudget: invocation.budget, makeProvider: run.makeProvider, commitCarrier: run.commitCarrier,
+                callBudget: invocation.budget, makeProvider: run.discoveryProvider, commitCarrier: run.commitCarrier,
                 validateCommit: { exact in try await run.validateCommit(exact: exact) }
             ) { execution, mode, prompt in
                 try await run.generate(execution: execution, mode: mode, prompt: prompt, workspace: workspace, resolver: resolver, settings: settings, invocation: invocation)
@@ -128,24 +124,12 @@ extension AgentSessionRuntimeHost {
 
 extension AgentSessionRuntimeHost.HostFileInvocation {
     func copyContext(workspace: WorkspaceModel) throws -> CapturedSelectionContext {
-        let settings = GlobalSettingsStore.shared
-        let copy = settings.copySettings(for: workspace.id)
-        let preset = workspace.copyPresetId.flatMap(CopyPresetManager.shared.preset(with:)) ?? BuiltInCopyPresets.standard
-        let manual = preset.builtInKind == .manual
-        let config = PromptViewModel.resolvePromptContext(
-            preset,
-            custom: workspace.copyCustomizations,
-            fileTreeOption: (manual ? copy.manualFileTreeOption : nil) ?? copy.fileTreeOption,
-            gitMode: (manual ? copy.manualGitInclusion : nil) ?? copy.gitInclusion
-        )
-        let ids = Set(config.storedPromptIds?.isEmpty == false ? config.storedPromptIds! : config.includeMetaPrompts ? tab.selectedMetaPromptIDs : [])
-        let prompts = try ids.isEmpty ? [] : OraclePromptPackaging.storedPrompts().filter { ids.contains($0.id) }
-        return .init(
-            config: config,
-            metaText: prompts.map(\.content).joined(separator: "\n\n"),
-            missingMeta: !ids.isSubset(of: Set(prompts.map(\.id))),
-            duplicatePrompt: settings.duplicateUserInstructionsAtTop(),
-            onlyIncludeSelectedRoots: UserDefaults.standard.object(forKey: "onlyIncludeRootsWithSelectedFiles") as? Bool ?? true
+        try .init(
+            workspaceID: workspace.id,
+            preset: workspace.copyPresetId.flatMap(CopyPresetManager.shared.preset(with:)) ?? BuiltInCopyPresets.standard,
+            customizations: workspace.copyCustomizations,
+            selectedPromptIDs: tab.selectedMetaPromptIDs,
+            settings: .shared
         )
     }
 
@@ -158,12 +142,17 @@ extension AgentSessionRuntimeHost.HostFileInvocation {
 final class AppHostContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistration {
     let host: AgentSessionRuntimeHost
     let origin: AgentSessionRuntimeHost.HostFileInvocation
+    var workspaceContext: ContextBuilderWorkspaceContext {
+        didSet { reviewGitContext = workspaceContext.reviewGitContext }
+    }
+
     private var committedRevision: UInt64?
     private var committedSavedRevision: UInt64?
 
     init(copyContext: CapturedSelectionContext, host: AgentSessionRuntimeHost, origin: AgentSessionRuntimeHost.HostFileInvocation, workspaceContext: ContextBuilderWorkspaceContext, authority: ContextBuilderResolvedRunAuthority) {
         self.host = host
         self.origin = origin
+        self.workspaceContext = workspaceContext
         super.init(
             copyContext: copyContext,
             route: host.route,
@@ -173,14 +162,14 @@ final class AppHostContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistr
             parentConnectionID: origin.connection.connectionID,
             originIsCurrent: { origin.lease.rootsAreCurrent && host.hostFileCommand(origin.connection)?.identity == origin.command.identity },
             requireCurrent: origin.requireCurrent,
-            workspaceContext: workspaceContext,
+            reviewGitContext: workspaceContext.reviewGitContext,
+            restrictsGit: workspaceContext.reviewTargetResolution.restrictsGitToExplicitReadOnly,
             authority: authority
         )
     }
 
     func accepts(_ connection: MCPHostRouteResources.FileReadConnection) -> Bool {
-        current && !closedDiscovery && admittedConnectionID == connection.connectionID && detachedConnectionID == nil && connection.writerAtBinding == origin.command.identity
-            && route.runRouteBindings.connectionIDByRunID[id] == connection.connectionID
+        admits(connection.connectionID) && connection.writerAtBinding == origin.command.identity
     }
 
     func blocksSettlement(of owner: ObjectIdentifier) -> Bool {
@@ -193,20 +182,12 @@ final class AppHostContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistr
     }
 
     func providerContextSource() -> MCPHostRouteResources.ProviderContextSource {
-        { [weak self] runID, tabID in
-            guard let self, runID == id, tabID == tab.id, current, !closedDiscovery else { return nil }
-            return { [weak self] in
-                guard let self, current, !closedDiscovery, await (try? origin.requireCurrent()) != nil else { return nil }
-                var snapshot = workspaceContext.nestedDiscoveryTabContext(runID: id)
-                snapshot.savedCarrierSessionID = origin.connection.savedCarrierSessionID
-                snapshot.runAttemptIDAtBinding = origin.connection.runAttemptIDAtBinding
-                snapshot.modelWriterAtBinding = .captured(origin.command.identity)
-                return .init(
-                    snapshot: snapshot,
-                    isCurrent: { self.current && !self.closedDiscovery },
-                    validateCarrier: { await (try? self.origin.requireCurrent()) != nil && self.current && !self.closedDiscovery }
-                )
-            }
+        providerContextSource { [unowned self] in
+            var snapshot = workspaceContext.nestedDiscoveryTabContext(runID: id)
+            snapshot.savedCarrierSessionID = origin.connection.savedCarrierSessionID
+            snapshot.runAttemptIDAtBinding = origin.connection.runAttemptIDAtBinding
+            snapshot.modelWriterAtBinding = .captured(origin.command.identity)
+            return snapshot
         }
     }
 
@@ -263,18 +244,11 @@ final class AppHostContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistr
         guard revision >= committedRevision, !exact || equal, !equal || live.selection == tab.selection else { throw MCPFileToolAuthorityFailure.superseded }
     }
 
-    func makeProvider(_ receipt: MCPRunRoutingCleanupReceipt, replacement: @escaping @MainActor @Sendable () async throws -> MCPRunRoutingCleanupReceipt) -> HeadlessAgentProvider {
-        let model = authority.modelRaw == AgentModel.defaultModel.rawValue ? nil : authority.modelRaw
+    func discoveryProvider(_ receipt: MCPRunRoutingCleanupReceipt, replacement: @escaping @MainActor @Sendable () async throws -> MCPRunRoutingCleanupReceipt) -> HeadlessAgentProvider {
         #if DEBUG
             if let factory = host.discoveryProviderForTesting { return factory(authority, receipt, replacement) }
         #endif
-        return AgentRuntimeProviderService.shared.makeProvider(
-            for: authority.agentKind,
-            modelString: model,
-            workspacePath: authority.configuration.providerWorkspacePath,
-            modelParameterSelections: authority.modelParameterSelections,
-            discoveryRegistration: receipt, replacementRegistration: replacement
-        )
+        return makeProvider(receipt, replacement: replacement)
     }
 
     func generate(
@@ -290,8 +264,6 @@ final class AppHostContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistr
         try await validateCommit(exact: exact)
         guard let committedRevision, let runID = origin.connection.runID else { throw MCPFileToolAuthorityFailure.superseded }
         try execution.validateAvailability(using: settings.oracleModelIsAvailable)
-        let userPrompt = execution.roster.count > 1 ? ContextBuilderFrozenOraclePack.prompt(for: mode, prompt: prompt) : prompt
-        let files = origin.lease.resources.files
         let finalAuthorization = try await exact ? workspaceContext.authorizeFinalReviewSelection(
             tab.selection,
             workspaceID: workspace.id,
@@ -299,62 +271,25 @@ final class AppHostContextBuilderRun: HostContextBuilderRun, MCPDiscoveryRegistr
             selectionRevision: committedRevision,
             store: files
         ) : nil
-        try await validateCommit(exact: exact)
-        func packaging(_ message: AIMessage?) -> OracleSendPackagingContext {
-            .init(
-                sourceTabID: tab.id,
-                sourceWorkspaceID: workspace.id,
-                sourceSelectionRevision: committedRevision,
-                sourceAgentSessionID: origin.command.identity.sessionID,
-                sourceAgentRunID: runID,
-                promptText: userPrompt,
-                selection: tab.selection,
-                lookupContext: origin.lookup,
-                reviewGitContext: workspaceContext.reviewGitContext,
-                prebuiltAIMessage: message,
-                provenance: .direct
-            )
-        }
-        let message = try await OraclePromptPackaging.package(
-            execution.promptConfiguration,
-            source: packaging(nil),
-            store: files,
-            conversation: [.init(role: .user, content: userPrompt)],
-            contextBuilderMode: mode,
-            finalReviewAuthorization: finalAuthorization
+        return try await answer(
+            execution, mode: mode, prompt: prompt,
+            history: OracleConversationHistory(
+                workspace: workspace,
+                data: ChatDataService(workspaceStorageDirectory: route.workspaceStorageDirectory),
+                tabID: tab.id,
+                sessionID: origin.command.identity.sessionID,
+                runID: runID
+            ),
+            resolver: resolver, runtime: OracleHeadlessRuntime(aiQueriesService: settings.aiQueriesService),
+            selectionRevision: committedRevision, finalReviewAuthorization: finalAuthorization,
+            toolSettlement: host.scope.execution?.oracleToolSettlementCallbacks(
+                session: origin.command.writer.session,
+                invocationID: invocation.invocationID,
+                toolName: MCPWindowToolName.contextBuilder,
+                isOwnerCurrent: { self.current }
+            ),
+            requireCommit: { try await self.validateCommit(exact: exact) }
         )
-        let history = OracleConversationHistory(
-            workspace: workspace,
-            data: ChatDataService(workspaceStorageDirectory: route.workspaceStorageDirectory),
-            tabID: tab.id,
-            sessionID: origin.command.identity.sessionID,
-            runID: runID
-        )
-        let executor = OracleConversationExecution(
-            store: AppDomainRuntimeComposition.shared.oracleConversationStore,
-            groupRuntime: AppDomainRuntimeComposition.shared.oracleGroupRuntime,
-            history: history,
-            resolver: resolver,
-            runtime: OracleHeadlessRuntime(aiQueriesService: settings.aiQueriesService),
-            files: files,
-            requireCurrent: { try await self.validateCommit(exact: exact) }
-        )
-        var context = OracleSendTabContext(
-            tabID: tab.id,
-            workspaceID: workspace.id,
-            origin: .askOracle,
-            agentModeSessionID: origin.command.identity.sessionID,
-            agentModeRunID: runID,
-            activationPolicy: .background,
-            packaging: packaging(message)
-        )
-        context.toolSettlement = host.scope.execution?.oracleToolSettlementCallbacks(
-            session: origin.command.writer.session,
-            invocationID: invocation.invocationID,
-            toolName: MCPWindowToolName.contextBuilder,
-            isOwnerCurrent: { self.current }
-        )
-        return try await executor.sendContextBuilder(execution, mode: mode, context: context)
     }
 
     func execute(name: String, args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {

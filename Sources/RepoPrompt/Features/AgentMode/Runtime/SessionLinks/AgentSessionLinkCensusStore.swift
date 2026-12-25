@@ -183,14 +183,21 @@ final class AgentSessionLinkCensusStore {
         }
         if reconcile {
             for session in sessions {
-                observe(session.$parentSessionID.removeDuplicates())
-                session.$runState.map(\.isActive).removeDuplicates().dropFirst()
-                    .receive(on: DispatchQueue.main)
+                session.parentSessionIDDidChangeSignal
+                    .sink { [weak self] _ in
+                        Task { [weak self] in
+                            self?.rebuild()
+                        }
+                    }.store(in: &subscriptions)
+                session.runStateDidChangeSignal
+                    .map(\.isActive)
+                    .prepend(session.runState.isActive)
+                    .removeDuplicates()
+                    .dropFirst()
                     .sink { [weak self, weak session] _ in
-                        MainActor.assumeIsolated {
-                            guard let self, let session, let id = session.activeAgentSessionID,
-                                  let parent = self.census.updateRunning(session.runState.isActive, for: id, activity: session.lastActivityAt) else { return }
-                            self.changed.send([parent])
+                        Task { [weak self, weak session] in
+                            guard let self, let session else { return }
+                            handleSessionRunStateChanged(session)
                         }
                     }.store(in: &subscriptions)
             }
@@ -207,9 +214,18 @@ final class AgentSessionLinkCensusStore {
         else if !parents.isEmpty { changed.send(parents) }
     }
 
+    private func handleSessionRunStateChanged(_ session: AgentTabSession) {
+        guard let id = session.activeAgentSessionID,
+              let parent = census.updateRunning(session.runState.isActive, for: id, activity: session.lastActivityAt)
+        else { return }
+        changed.send([parent])
+    }
+
     private func observe<P: Publisher>(_ publisher: P) where P.Failure == Never {
-        publisher.dropFirst().map { _ in () }.receive(on: DispatchQueue.main).sink { [weak self] in
-            MainActor.assumeIsolated { self?.rebuild() }
+        publisher.dropFirst().sink { [weak self] _ in
+            Task { [weak self] in
+                self?.rebuild()
+            }
         }.store(in: &subscriptions)
     }
 }

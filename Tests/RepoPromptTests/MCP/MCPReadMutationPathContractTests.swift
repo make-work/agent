@@ -32,10 +32,10 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         await approvals.setAutoEditEnabled(true, for: scope, updateGlobalDefault: false)
         do {
             _ = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(noWrite) {
-                try await MCPApplyEditsToolProvider.executeHost(args: [
+                try await MCPApplyEditsToolProvider.execute(args: [
                     "path": .string(target.path),
                     "edits": .array([.object(["search": .string("absent line"), "replace": .string("replacement")])])
-                ], context: context)
+                ]) { context }
             }
             XCTFail("An unmatched batch must refuse before effects with its own reply")
         } catch let refusal as DomainMutationRefusedBeforeEffects {
@@ -61,7 +61,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         }
         let reviewed = Task {
             try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(noWrite) {
-                try await MCPApplyEditsToolProvider.executeHost(args: args, context: context)
+                try await MCPApplyEditsToolProvider.execute(args: args) { context }
             }
         }
         await fulfillment(of: [reviewHandled], timeout: 5)
@@ -86,7 +86,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         let committed = expectation(description: "the real write reached the commit fence")
         let controller = DomainMutationCommitController(willCommit: { committed.fulfill() })
         let written = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
-            try await MCPApplyEditsToolProvider.executeHost(args: args, context: context)
+            try await MCPApplyEditsToolProvider.execute(args: args) { context }
         }
         await fulfillment(of: [committed], timeout: 2)
         XCTAssertEqual(written.objectValue?["edits_applied"], .int(1))
@@ -105,9 +105,9 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         let acceptedCommit = expectation(description: "the accepted write reached the commit fence")
         let acceptedController = DomainMutationCommitController(willCommit: { acceptedCommit.fulfill() })
         let accepted = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(acceptedController) {
-            try await MCPApplyEditsToolProvider.executeHost(
-                args: ["path": .string(target.path), "rewrite": .string("accepted token\n")], context: context
-            )
+            try await MCPApplyEditsToolProvider.execute(
+                args: ["path": .string(target.path), "rewrite": .string("accepted token\n")]
+            ) { context }
         }
         await approvals.unsubscribe(scope: scope, id: accepting.id)
         let didAccept = await accept.value
@@ -115,6 +115,38 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         await fulfillment(of: [acceptedCommit], timeout: 2)
         XCTAssertEqual(accepted.objectValue?["review_status"], .string("accepted"))
         XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "accepted token\n")
+    }
+
+    /// Calls through one window run one at a time, calls through two windows don't.
+    @MainActor
+    func testAnEditNeverUndoesAChangeMadeThroughAnotherWindow() async throws {
+        let root = try makeTemporaryDirectory(name: "EditsThroughTwoWindows")
+        let target = root.appendingPathComponent("Target.swift")
+        let store = WorkspaceFileContextStore()
+        // Decoding drops the byte order mark, which must not count as a change.
+        try write("\u{FEFF}first\nsecond\n", to: target)
+        _ = try await store.loadRoot(path: root.path)
+        let context = MCPApplyEditsToolProvider.ExecutionContext(
+            metadata: .init(connectionID: nil, clientName: nil, windowID: 1),
+            workspaceID: UUID(), tabID: UUID(), store: store, lookup: .visibleWorkspace, selectCreated: { _ in nil }
+        )
+        let edit: [String: Value] = ["path": .string(target.path), "search": .string("first"), "replace": .string("edited")]
+        let written = try await MCPApplyEditsToolProvider.execute(args: edit) { context }
+        XCTAssertEqual(written.objectValue?["mutation_state"], .string("applied"))
+
+        try write("first\nsecond\n", to: target)
+        let otherWindow = DomainMutationCommitController(willCommit: {
+            try "first\nother window\n".write(to: target, atomically: true, encoding: .utf8)
+        })
+        do {
+            _ = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(otherWindow) {
+                try await MCPApplyEditsToolProvider.execute(args: edit) { context }
+            }
+            XCTFail("The edit was worked out from text that is gone")
+        } catch let refusal as DomainMutationRefusedBeforeEffects {
+            XCTAssertTrue(refusal.localizedDescription.contains("nothing was written"), refusal.localizedDescription)
+        }
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "first\nother window\n")
     }
 
     func testApplyEditsMissingTargetPolicyFailsClosedAcrossProjectedNamespace() {
@@ -233,8 +265,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             store: store,
             target: .create(path: translatedAbsolutePath),
             lookupRootScope: .visibleWorkspace,
-            createPathResolutionPolicy: .canonicalAliasFirst,
-            selectCreatedFiles: false
+            createPathResolutionPolicy: .canonicalAliasFirst
         )
         let absoluteResult = try await ApplyEditsService(engine: .default, host: absoluteHost).run(
             ApplyEditsRequest(
@@ -256,8 +287,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             store: store,
             target: .create(path: "Created.swift"),
             lookupRootScope: .visibleWorkspace,
-            createPathResolutionPolicy: .canonicalAliasFirst,
-            selectCreatedFiles: false
+            createPathResolutionPolicy: .canonicalAliasFirst
         )
         let result = try await ApplyEditsService(engine: .default, host: host).run(
             ApplyEditsRequest(
@@ -311,8 +341,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             store: store,
             target: .create(path: translatedOutsidePath),
             lookupRootScope: .visibleWorkspace,
-            createPathResolutionPolicy: .canonicalAliasFirst,
-            selectCreatedFiles: false
+            createPathResolutionPolicy: .canonicalAliasFirst
         )
         do {
             _ = try await ApplyEditsService(engine: .default, host: host).run(
@@ -803,8 +832,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 }
                 let host = WorkspaceFileEditHost(
                     store: fixture.store,
-                    target: .existing(match.file),
-                    selectCreatedFiles: false
+                    target: .existing(match.file)
                 )
                 let result = try await ApplyEditsService(engine: .default, host: host).run(
                     ApplyEditsRequest(
@@ -2415,8 +2443,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 store: store,
                 target: .existing(applyMatch.file),
                 lookupRootScope: .visibleWorkspace,
-                createPathResolutionPolicy: .canonicalAliasFirst,
-                selectCreatedFiles: false
+                createPathResolutionPolicy: .canonicalAliasFirst
             )
             let result = try await ApplyEditsService(engine: .default, host: host).run(
                 ApplyEditsRequest(
@@ -3010,8 +3037,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             let host = WorkspaceFileEditHost(
                 store: store,
                 target: .create(path: destination.path),
-                lookupRootScope: .visibleWorkspace,
-                selectCreatedFiles: false
+                lookupRootScope: .visibleWorkspace
             )
             do {
                 try await host.writeText(
@@ -3043,8 +3069,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         let host = WorkspaceFileEditHost(
             store: store,
             target: .create(path: destination.path),
-            lookupRootScope: .visibleWorkspace,
-            selectCreatedFiles: false
+            lookupRootScope: .visibleWorkspace
         )
         do {
             try await host.writeText(
@@ -3090,8 +3115,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         let host = WorkspaceFileEditHost(
             store: store,
             target: .create(path: destination.path),
-            lookupRootScope: .visibleWorkspace,
-            selectCreatedFiles: false
+            lookupRootScope: .visibleWorkspace
         )
         do {
             try await host.writeText(
@@ -3402,8 +3426,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         let host = WorkspaceFileEditHost(
             store: store,
             target: target,
-            lookupRootScope: .visibleWorkspace,
-            selectCreatedFiles: false
+            lookupRootScope: .visibleWorkspace
         )
         if let forcedRenameError {
             await service.setCreateFileExclusiveRenameForTesting { _, _ in

@@ -55,6 +55,7 @@ package struct AgentSessionComposerSubmitClaim {
     package let attempt: AgentComposerSubmitAttempt
     package let sourceSession: AgentTabSession
     package let draftMutationGeneration: UInt64
+    package let composerTextVersion: UInt64
     package let scope: AgentSessionRuntimeStore.Scope
     package let command: AgentSessionRuntimeStore.Command?
     package let cancellation: AgentComposerStartCancellation
@@ -67,11 +68,13 @@ package struct AgentSessionComposerSubmitClaim {
         scope: AgentSessionRuntimeStore.Scope,
         command: AgentSessionRuntimeStore.Command?,
         cancellation: AgentComposerStartCancellation,
-        foregroundDraftCarrierStorage: Any? = nil
+        foregroundDraftCarrierStorage: Any? = nil,
+        composerTextVersion: UInt64 = 0
     ) {
         self.attempt = attempt
         self.sourceSession = sourceSession
         self.draftMutationGeneration = draftMutationGeneration
+        self.composerTextVersion = composerTextVersion
         self.scope = scope
         self.command = command
         self.cancellation = cancellation
@@ -225,13 +228,14 @@ package final class AgentSessionComposerSubmitRuntime {
         if session.isChangingExecutionLocation { return .rejected(.executionLocationChangeInProgress) }
         // Install the exact cancellation capability before either observer-visible publication.
         let cancellation = AgentComposerStartCancellation(attempt: attempt, source: session, runtime: self, awaitsExecutor: awaitsExecutor, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal)
+        let claim = AgentSessionComposerSubmitClaim(
+            attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration,
+            scope: scope, command: command, cancellation: cancellation, foregroundDraftCarrierStorage: foregroundDraftCarrierStorage,
+            composerTextVersion: scope.drafts.composerTextVersion(for: session.tabID)
+        )
         session.composerStartCancellation = cancellation
         session.activeComposerSubmitAttempt = attempt
         session.composerSubmissionToken = UUID()
-        let claim = AgentSessionComposerSubmitClaim(
-            attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration,
-            scope: scope, command: command, cancellation: cancellation, foregroundDraftCarrierStorage: foregroundDraftCarrierStorage
-        )
         if publishesPresentation { scope.presentation.composerClaimChanged(session) }
         return .claimed(claim)
     }
@@ -298,10 +302,17 @@ package final class AgentSessionComposerSubmitRuntime {
     package func clearSubmittedDraft(_ claim: AgentSessionComposerSubmitClaim) -> Bool {
         guard claim.attempt.draftOrigin == .session, let scope, isCurrent(claim), claim.scope === scope,
               claim.sourceSession.draftMutationGeneration == claim.draftMutationGeneration,
+              scope.drafts.composerTextVersion(for: claim.sourceSession.tabID) == claim.composerTextVersion,
               claim.sourceSession.draftText == claim.attempt.rawDraftSnapshot else { return false }
         claim.cancellation.oweDraftRestoration(claim.attempt.rawDraftSnapshot)
-        scope.drafts.write(tabID: claim.sourceSession.tabID, text: "")
-        return true
+        return scope.drafts.clearComposerIfMatchingVersion(
+            tabID: claim.sourceSession.tabID, acceptedVersion: claim.composerTextVersion, acceptedText: claim.attempt.rawDraftSnapshot
+        )
+    }
+
+    package func shouldClearWindowComposer(for claim: AgentSessionComposerSubmitClaim, currentVersion: UInt64, currentText: String) -> Bool {
+        claim.attempt.draftOrigin == .session && currentVersion == claim.attempt.inputRevision
+            && currentText == claim.attempt.rawDraftSnapshot
     }
 
     /// Cleanup never requires new-command admission. It may release a retired or replaced

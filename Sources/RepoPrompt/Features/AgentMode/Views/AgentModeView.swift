@@ -297,9 +297,29 @@ struct AgentColumnWitness: NSViewRepresentable {
 // Transcript scroll types extracted to Components/AgentTranscriptScrollTypes.swift
 
 struct AgentModeChatDetailView: View {
+    typealias BottomReveal = AgentTranscriptPaneView.BottomReveal
+    static let scrollButtonVisibilityThreshold = AgentTranscriptPaneView.scrollButtonVisibilityThreshold
+
+    private struct TranscriptHostInputs: Equatable {
+        let agentModeVMID: ObjectIdentifier
+        let transcriptUIID: ObjectIdentifier
+        let runInteractionUIID: ObjectIdentifier
+        let statusPillsUIID: ObjectIdentifier
+        let contextBuilderAgentVMID: ObjectIdentifier
+        let isContextBuilderQuestionPresented: Bool
+        let oracleViewModelID: ObjectIdentifier
+        let promptManagerID: ObjectIdentifier
+        let stressHarnessID: ObjectIdentifier?
+        let windowID: Int
+        let currentTabID: UUID?
+        let codexManagedLoginAction: CodexManagedLoginAction
+        let composerBottomInset: CGFloat
+        let transcriptBottomClearance: CGFloat
+    }
+
     let agentModeVM: AgentModeViewModel
-    @ObservedObject var transcriptUI: AgentTranscriptUIStore
-    @ObservedObject var runInteractionUI: AgentRunInteractionUIStore
+    let transcriptUI: AgentTranscriptUIStore
+    let runInteractionUI: AgentRunInteractionUIStore
     let statusPillsUI: AgentStatusPillsUIStore
     let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let isContextBuilderQuestionPresented: Bool
@@ -314,6 +334,365 @@ struct AgentModeChatDetailView: View {
     let windowID: Int
     let currentTabID: UUID?
     let codexManagedLoginAction: CodexManagedLoginAction
+
+    @State private var composerBottomInset: CGFloat = 0
+    @State private var transcriptBottomClearance: CGFloat = 0
+    @State private var resetTextFieldTrigger = false
+    // Held without observation so drag updates re-render only the overlay, not the pane.
+    @State private var attachmentDropController = AgentAttachmentDropController()
+    @FocusState private var isInputFocused: Bool
+
+    @State private var unavailableRemovalTarget: AgentUnavailableTabClose?
+    @State private var showsUnavailableRemovalConfirmation = false
+    @State private var unavailableRemovalNotice = ""
+    @State private var showsUnavailableRemovalNotice = false
+
+    private var baseInputBarHeight: CGFloat {
+        ComposerChrome<EmptyView, EmptyView>.baseBarHeight + AgentInputBar.footerHeight
+    }
+
+    private var stressHarnessID: ObjectIdentifier? {
+        #if DEBUG
+            stressHarness.map(ObjectIdentifier.init)
+        #else
+            nil
+        #endif
+    }
+
+    private var transcriptHostInputs: TranscriptHostInputs {
+        TranscriptHostInputs(
+            agentModeVMID: ObjectIdentifier(agentModeVM),
+            transcriptUIID: ObjectIdentifier(transcriptUI),
+            runInteractionUIID: ObjectIdentifier(runInteractionUI),
+            statusPillsUIID: ObjectIdentifier(statusPillsUI),
+            contextBuilderAgentVMID: ObjectIdentifier(contextBuilderAgentVM),
+            isContextBuilderQuestionPresented: isContextBuilderQuestionPresented,
+            oracleViewModelID: ObjectIdentifier(oracleViewModel),
+            promptManagerID: ObjectIdentifier(promptManager),
+            stressHarnessID: stressHarnessID,
+            windowID: windowID,
+            currentTabID: currentTabID,
+            codexManagedLoginAction: codexManagedLoginAction,
+            composerBottomInset: composerBottomInset,
+            transcriptBottomClearance: transcriptBottomClearance
+        )
+    }
+
+    #if DEBUG
+        init(
+            agentModeVM: AgentModeViewModel,
+            transcriptUI: AgentTranscriptUIStore,
+            runInteractionUI: AgentRunInteractionUIStore,
+            statusPillsUI: AgentStatusPillsUIStore,
+            contextBuilderAgentVM: ContextBuilderAgentViewModel,
+            isContextBuilderQuestionPresented: Bool,
+            oracleViewModel: OracleViewModel,
+            promptManager: PromptViewModel,
+            workspaceSearchService: WorkspaceSearchService,
+            selectionCoordinator: WorkspaceSelectionCoordinator,
+            stressHarness: AgentChatStressHarness?,
+            runtimeVM: AgentRuntimeSidebarViewModel,
+            windowID: Int,
+            currentTabID: UUID?,
+            codexManagedLoginAction: CodexManagedLoginAction
+        ) {
+            self.agentModeVM = agentModeVM
+            self.transcriptUI = transcriptUI
+            self.runInteractionUI = runInteractionUI
+            self.statusPillsUI = statusPillsUI
+            self.contextBuilderAgentVM = contextBuilderAgentVM
+            self.isContextBuilderQuestionPresented = isContextBuilderQuestionPresented
+            self.oracleViewModel = oracleViewModel
+            self.promptManager = promptManager
+            self.workspaceSearchService = workspaceSearchService
+            self.selectionCoordinator = selectionCoordinator
+            self.stressHarness = stressHarness
+            self.runtimeVM = runtimeVM
+            self.windowID = windowID
+            self.currentTabID = currentTabID
+            self.codexManagedLoginAction = codexManagedLoginAction
+        }
+    #else
+        init(
+            agentModeVM: AgentModeViewModel,
+            transcriptUI: AgentTranscriptUIStore,
+            runInteractionUI: AgentRunInteractionUIStore,
+            statusPillsUI: AgentStatusPillsUIStore,
+            contextBuilderAgentVM: ContextBuilderAgentViewModel,
+            isContextBuilderQuestionPresented: Bool,
+            oracleViewModel: OracleViewModel,
+            promptManager: PromptViewModel,
+            workspaceSearchService: WorkspaceSearchService,
+            selectionCoordinator: WorkspaceSelectionCoordinator,
+            runtimeVM: AgentRuntimeSidebarViewModel,
+            windowID: Int,
+            currentTabID: UUID?,
+            codexManagedLoginAction: CodexManagedLoginAction
+        ) {
+            self.agentModeVM = agentModeVM
+            self.transcriptUI = transcriptUI
+            self.runInteractionUI = runInteractionUI
+            self.statusPillsUI = statusPillsUI
+            self.contextBuilderAgentVM = contextBuilderAgentVM
+            self.isContextBuilderQuestionPresented = isContextBuilderQuestionPresented
+            self.oracleViewModel = oracleViewModel
+            self.promptManager = promptManager
+            self.workspaceSearchService = workspaceSearchService
+            self.selectionCoordinator = selectionCoordinator
+            self.runtimeVM = runtimeVM
+            self.windowID = windowID
+            self.currentTabID = currentTabID
+            self.codexManagedLoginAction = codexManagedLoginAction
+        }
+    #endif
+
+    func requestUnavailableTabRemoval(tabID: UUID, retry: AgentTranscriptRetryTarget? = nil) {
+        Task {
+            let target = await agentModeVM.prepareUnavailableTabClose(tabID: tabID, retry: retry)
+            guard agentModeVM.currentTabID == tabID else { return }
+            guard let target else {
+                unavailableRemovalNotice = "Couldn’t verify that this tab can close safely. Check for drafts or active work in Chat and Context Builder, then try again."
+                showsUnavailableRemovalNotice = true
+                return
+            }
+            unavailableRemovalTarget = target
+            showsUnavailableRemovalConfirmation = true
+        }
+    }
+
+    func requestUnavailableTabRemoval(_ session: AgentTabSession, retry: AgentTranscriptRetryTarget? = nil) {
+        Task {
+            let target = await agentModeVM.prepareUnavailableTabClose(for: session, retry: retry)
+            guard agentModeVM.currentTabID == session.tabID, agentModeVM.sessions[session.tabID] === session else { return }
+            guard let target else {
+                unavailableRemovalNotice = "Couldn’t verify that this tab can close safely. Check for drafts or active work in Chat and Context Builder, then try again."
+                showsUnavailableRemovalNotice = true
+                return
+            }
+            unavailableRemovalTarget = target
+            showsUnavailableRemovalConfirmation = true
+        }
+    }
+
+    private func confirmUnavailableTabRemoval(_ close: AgentUnavailableTabClose) {
+        unavailableRemovalTarget = nil
+        Task {
+            switch await agentModeVM.removeUnavailableTab(close.target, savedChatProof: close.chatProof) {
+            case .removed:
+                return
+            case .refused:
+                unavailableRemovalNotice = "The tab changed or has work that would be lost. Review it before removing it."
+            case .workspaceSaveUnconfirmed:
+                unavailableRemovalNotice = "The workspace save could not be confirmed. Check whether the tab is still present."
+            }
+            showsUnavailableRemovalNotice = true
+        }
+    }
+
+    var body: some View {
+        #if DEBUG
+            let _ = agentModeVM.perfRecorder.increment("ui.body.agentChatDetail", tabID: currentTabID)
+        #endif
+        VStack(spacing: 0) {
+            AgentSessionRestorationRecoverySlot(
+                agentModeVM: agentModeVM,
+                transcriptUI: transcriptUI,
+                currentTabID: currentTabID,
+                onRemove: { requestUnavailableTabRemoval(tabID: $0) }
+            )
+            // Main content area with floating input bar
+            ZStack(alignment: .bottom) {
+                // Background layer: fixed-size transcript host + fixed spacer for the base bar
+                VStack(spacing: 0) {
+                    AgentTranscriptFixedSizeHost(inputs: transcriptHostInputs) { environment in
+                        transcriptPane
+                            .applyingTranscriptHostEnvironment(environment)
+                    }
+                    Color.clear
+                        .frame(height: baseInputBarHeight)
+                }
+
+                // Floating input bar isolated behind Equatable so transcript delta publishes
+                // do not re-evaluate AgentComposerView/ComposerChrome on every stream flush.
+                AgentIsolatedInputBar(
+                    agentModeVM: agentModeVM,
+                    composerUI: agentModeVM.ui.composer,
+                    statusPillsUI: agentModeVM.ui.statusPills,
+                    oracleViewModel: oracleViewModel,
+                    promptManager: promptManager,
+                    workspaceSearchService: workspaceSearchService,
+                    selectionCoordinator: selectionCoordinator,
+                    runtimeVM: runtimeVM,
+                    windowID: windowID,
+                    currentTabID: currentTabID,
+                    resetTextFieldTrigger: $resetTextFieldTrigger,
+                    resetTextFieldValue: resetTextFieldTrigger,
+                    composerBottomInset: $composerBottomInset,
+                    transcriptBottomClearance: $transcriptBottomClearance,
+                    isFocused: _isInputFocused
+                )
+                .equatable()
+            }
+            .frame(maxHeight: .infinity)
+            .overlay {
+                AgentAttachmentDropOverlay(controller: attachmentDropController)
+            }
+            .onDrop(of: AgentAttachmentPaneDropDelegate.acceptedTypes, delegate: attachmentPaneDropDelegate)
+            .environment(\.agentAttachmentDropController, attachmentDropController)
+            .environment(\.agentAttachmentDropHandler, .init(
+                tabID: currentTabID, perform: attachmentPaneDropDelegate.performDrop(pasteboard:)
+            ))
+        }
+        .alert(
+            unavailableRemovalTarget?.target.archiving == true ? "Archive this tab?" : "Remove this tab from the workspace?",
+            isPresented: $showsUnavailableRemovalConfirmation,
+            presenting: unavailableRemovalTarget
+        ) { close in
+            Button("Cancel", role: .cancel) { unavailableRemovalTarget = nil }
+            Button(close.target.archiving ? "Archive Tab" : "Remove Tab") { confirmUnavailableTabRemoval(close) }
+        } message: { close in
+            if close.target.archiving {
+                Text("This tab has saved chats. Archiving removes it from the active list and keeps those chats with the tab in Archived.")
+            } else {
+                Text("This won't delete any saved conversation files or revoke oversight links.")
+            }
+        }
+        .alert("Close Unavailable Tab", isPresented: $showsUnavailableRemovalNotice) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(unavailableRemovalNotice)
+        }
+    }
+
+    private var transcriptPane: AgentTranscriptPaneView {
+        #if DEBUG
+            AgentTranscriptPaneView(
+                agentModeVM: agentModeVM,
+                transcriptUI: transcriptUI,
+                runInteractionUI: runInteractionUI,
+                statusPillsUI: statusPillsUI,
+                contextBuilderAgentVM: contextBuilderAgentVM,
+                isContextBuilderQuestionPresented: isContextBuilderQuestionPresented,
+                oracleViewModel: oracleViewModel,
+                promptManager: promptManager,
+                stressHarness: stressHarness,
+                windowID: windowID,
+                currentTabID: currentTabID,
+                codexManagedLoginAction: codexManagedLoginAction,
+                composerBottomInset: composerBottomInset,
+                transcriptBottomClearance: transcriptBottomClearance,
+                onFocusInput: { isInputFocused = true },
+                onRequestUnavailableTabRemoval: { session, retry in
+                    requestUnavailableTabRemoval(session, retry: retry)
+                }
+            )
+        #else
+            AgentTranscriptPaneView(
+                agentModeVM: agentModeVM,
+                transcriptUI: transcriptUI,
+                runInteractionUI: runInteractionUI,
+                statusPillsUI: statusPillsUI,
+                contextBuilderAgentVM: contextBuilderAgentVM,
+                isContextBuilderQuestionPresented: isContextBuilderQuestionPresented,
+                oracleViewModel: oracleViewModel,
+                promptManager: promptManager,
+                windowID: windowID,
+                currentTabID: currentTabID,
+                codexManagedLoginAction: codexManagedLoginAction,
+                composerBottomInset: composerBottomInset,
+                transcriptBottomClearance: transcriptBottomClearance,
+                onFocusInput: { isInputFocused = true },
+                onRequestUnavailableTabRemoval: { session, retry in
+                    requestUnavailableTabRemoval(session, retry: retry)
+                }
+            )
+        #endif
+    }
+
+    var attachmentPaneDropDelegate: AgentAttachmentPaneDropDelegate {
+        let tabID = currentTabID
+        let agentModeVM = agentModeVM
+        return AgentAttachmentPaneDropDelegate(
+            controller: attachmentDropController,
+            currentTabID: { tabID },
+            prepareAttach: { tabID in
+                let attach = agentModeVM.prepareAttachmentIntake(tabID: tabID)
+                let hold = agentModeVM.beginDraftAttachmentIntake(tabID: tabID)
+                return { urls, failures in
+                    defer { hold?.cancel() }
+                    await attach(urls, failures)
+                }
+            }
+        )
+    }
+}
+
+/// Keeps the recovery banner slot out of `transcriptUI` streaming invalidations and decoupled from live sessions.
+private struct AgentSessionRestorationRecoverySlot: View {
+    let agentModeVM: AgentModeViewModel
+    let transcriptUI: AgentTranscriptUIStore
+    let currentTabID: UUID?
+    let onRemove: @MainActor (UUID) -> Void
+    @State private var visibleNotice: AgentSessionRestorationRecoveryNotice?
+
+    private static func visibleNotice(
+        for snapshot: AgentTranscriptUISnapshot,
+        tabID: UUID?
+    ) -> AgentSessionRestorationRecoveryNotice? {
+        guard let tabID, snapshot.currentTabID == tabID else { return nil }
+        if case .unavailable(_, .some) = snapshot.panePresentation {
+            return nil
+        }
+        return snapshot.restorationRecoveryNotice
+    }
+
+    var body: some View {
+        Group {
+            if let currentTabID, let visibleNotice {
+                AgentSessionRestorationRecoveryView(
+                    tabID: currentTabID,
+                    notice: visibleNotice,
+                    viewModel: agentModeVM,
+                    onRemove: { onRemove(currentTabID) }
+                )
+            }
+        }
+        .onChange(of: currentTabID, initial: true) { _, tabID in
+            visibleNotice = Self.visibleNotice(for: transcriptUI.snapshot, tabID: tabID)
+        }
+        .onReceive(
+            transcriptUI.$snapshot
+                .map { Self.visibleNotice(for: $0, tabID: currentTabID) }
+                .removeDuplicates()
+        ) { next in
+            if next != visibleNotice {
+                visibleNotice = next
+            }
+        }
+    }
+}
+
+/// Hosted inside `AgentTranscriptFixedSizeHost` so streaming transcript and run-interaction
+/// updates stay inside the child `NSHostingView` and never invalidate the enclosing window.
+struct AgentTranscriptPaneView: View {
+    let agentModeVM: AgentModeViewModel
+    @ObservedObject var transcriptUI: AgentTranscriptUIStore
+    @ObservedObject var runInteractionUI: AgentRunInteractionUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
+    let contextBuilderAgentVM: ContextBuilderAgentViewModel
+    let isContextBuilderQuestionPresented: Bool
+    let oracleViewModel: OracleViewModel
+    let promptManager: PromptViewModel
+    #if DEBUG
+        let stressHarness: AgentChatStressHarness?
+    #endif
+    let windowID: Int
+    let currentTabID: UUID?
+    let codexManagedLoginAction: CodexManagedLoginAction
+    let composerBottomInset: CGFloat
+    let transcriptBottomClearance: CGFloat
+    let onFocusInput: @MainActor () -> Void
+    let onRequestUnavailableTabRemoval: @MainActor (AgentTabSession, AgentTranscriptRetryTarget?) -> Void
     @ObservedObject var workflowToolSettings = ToolAvailabilityStore.shared
     @ObservedObject var workflowStore: AgentWorkflowStore = .shared
     @ObservedObject var fontScale = FontScaleManager.shared
@@ -326,11 +705,6 @@ struct AgentModeChatDetailView: View {
     @State var scrollViewState = AgentTranscriptScrollViewState()
     @State var lastPresentedPendingSendByTab: [UUID: UUID] = [:]
     @StateObject var scrollEngine = AgentTranscriptScrollEngine()
-
-    /// Non-grouped state
-    @State var resetTextFieldTrigger = false
-    // Held without observation so drag updates re-render only the overlay, not the pane.
-    @State var attachmentDropController = AgentAttachmentDropController()
     @State var isTranscriptWindowExpanded = false
 
     // MARK: - Computed Shims (bridge existing references to struct members)
@@ -440,16 +814,6 @@ struct AgentModeChatDetailView: View {
     var activationRepaintRemountCount: Int {
         get { scrollEngine.rehydrate.activationRepaintRemountCount }
         nonmutating set { scrollEngine.rehydrate.activationRepaintRemountCount = newValue }
-    }
-
-    var composerBottomInset: CGFloat {
-        get { presentation.composerBottomInset }
-        nonmutating set { presentation.composerBottomInset = newValue }
-    }
-
-    var transcriptBottomClearance: CGFloat {
-        get { presentation.transcriptBottomClearance }
-        nonmutating set { presentation.transcriptBottomClearance = newValue }
     }
 
     var showCompressedHistory: Bool {
@@ -688,7 +1052,6 @@ struct AgentModeChatDetailView: View {
 
         @State var visibleToolCardRenderStatesByID: [UUID: AgentToolCardRenderState] = [:]
     #endif
-    @FocusState var isInputFocused: Bool
 
     /// Reserved layout height for the running status row.
     /// Keeping this slot stable prevents scroll-jumps when status appears/disappears.
@@ -736,13 +1099,14 @@ struct AgentModeChatDetailView: View {
             isContextBuilderQuestionPresented: Bool,
             oracleViewModel: OracleViewModel,
             promptManager: PromptViewModel,
-            workspaceSearchService: WorkspaceSearchService,
-            selectionCoordinator: WorkspaceSelectionCoordinator,
             stressHarness: AgentChatStressHarness?,
-            runtimeVM: AgentRuntimeSidebarViewModel,
             windowID: Int,
             currentTabID: UUID?,
-            codexManagedLoginAction: CodexManagedLoginAction
+            codexManagedLoginAction: CodexManagedLoginAction,
+            composerBottomInset: CGFloat,
+            transcriptBottomClearance: CGFloat,
+            onFocusInput: @escaping @MainActor () -> Void,
+            onRequestUnavailableTabRemoval: @escaping @MainActor (AgentTabSession, AgentTranscriptRetryTarget?) -> Void
         ) {
             self.agentModeVM = agentModeVM
             _transcriptUI = ObservedObject(wrappedValue: transcriptUI)
@@ -752,13 +1116,14 @@ struct AgentModeChatDetailView: View {
             self.isContextBuilderQuestionPresented = isContextBuilderQuestionPresented
             self.oracleViewModel = oracleViewModel
             self.promptManager = promptManager
-            self.workspaceSearchService = workspaceSearchService
-            self.selectionCoordinator = selectionCoordinator
             self.stressHarness = stressHarness
-            self.runtimeVM = runtimeVM
             self.windowID = windowID
             self.currentTabID = currentTabID
             self.codexManagedLoginAction = codexManagedLoginAction
+            self.composerBottomInset = composerBottomInset
+            self.transcriptBottomClearance = transcriptBottomClearance
+            self.onFocusInput = onFocusInput
+            self.onRequestUnavailableTabRemoval = onRequestUnavailableTabRemoval
         }
     #else
         init(
@@ -770,12 +1135,13 @@ struct AgentModeChatDetailView: View {
             isContextBuilderQuestionPresented: Bool,
             oracleViewModel: OracleViewModel,
             promptManager: PromptViewModel,
-            workspaceSearchService: WorkspaceSearchService,
-            selectionCoordinator: WorkspaceSelectionCoordinator,
-            runtimeVM: AgentRuntimeSidebarViewModel,
             windowID: Int,
             currentTabID: UUID?,
-            codexManagedLoginAction: CodexManagedLoginAction
+            codexManagedLoginAction: CodexManagedLoginAction,
+            composerBottomInset: CGFloat,
+            transcriptBottomClearance: CGFloat,
+            onFocusInput: @escaping @MainActor () -> Void,
+            onRequestUnavailableTabRemoval: @escaping @MainActor (AgentTabSession, AgentTranscriptRetryTarget?) -> Void
         ) {
             self.agentModeVM = agentModeVM
             _transcriptUI = ObservedObject(wrappedValue: transcriptUI)
@@ -785,203 +1151,74 @@ struct AgentModeChatDetailView: View {
             self.isContextBuilderQuestionPresented = isContextBuilderQuestionPresented
             self.oracleViewModel = oracleViewModel
             self.promptManager = promptManager
-            self.workspaceSearchService = workspaceSearchService
-            self.selectionCoordinator = selectionCoordinator
-            self.runtimeVM = runtimeVM
             self.windowID = windowID
             self.currentTabID = currentTabID
             self.codexManagedLoginAction = codexManagedLoginAction
+            self.composerBottomInset = composerBottomInset
+            self.transcriptBottomClearance = transcriptBottomClearance
+            self.onFocusInput = onFocusInput
+            self.onRequestUnavailableTabRemoval = onRequestUnavailableTabRemoval
         }
     #endif
 
-    @State private var unavailableRemovalTarget: AgentUnavailableTabClose?
-    @State private var showsUnavailableRemovalConfirmation = false
-    @State private var unavailableRemovalNotice = ""
-    @State private var showsUnavailableRemovalNotice = false
-
-    func requestUnavailableTabRemoval(_ session: AgentTabSession, retry: AgentTranscriptRetryTarget? = nil) {
-        Task {
-            let target = await agentModeVM.prepareUnavailableTabClose(for: session, retry: retry)
-            guard agentModeVM.currentTabID == session.tabID, agentModeVM.sessions[session.tabID] === session else { return }
-            guard let target else {
-                unavailableRemovalNotice = "Couldn’t verify that this tab can close safely. Check for drafts or active work in Chat and Context Builder, then try again."
-                showsUnavailableRemovalNotice = true
-                return
-            }
-            unavailableRemovalTarget = target
-            showsUnavailableRemovalConfirmation = true
-        }
-    }
-
-    private func confirmUnavailableTabRemoval(_ close: AgentUnavailableTabClose) {
-        unavailableRemovalTarget = nil
-        Task {
-            switch await agentModeVM.removeUnavailableTab(close.target, savedChatProof: close.chatProof) {
-            case .removed:
-                return
-            case .refused:
-                unavailableRemovalNotice = "The tab changed or has work that would be lost. Review it before removing it."
-            case .workspaceSaveUnconfirmed:
-                unavailableRemovalNotice = "The workspace save could not be confirmed. Check whether the tab is still present."
-            }
-            showsUnavailableRemovalNotice = true
-        }
-    }
-
     var body: some View {
         #if DEBUG
-            let _ = agentModeVM.perfRecorder.increment("ui.body.agentChatDetail", tabID: currentTabID)
+            let _ = agentModeVM.perfRecorder.increment("ui.body.agentTranscriptPane", tabID: currentTabID)
         #endif
-        VStack(spacing: 0) {
-            if case .unavailable(_, .some) = transcriptSnapshot.panePresentation {
-                // The empty pane owns recovery actions when it has a qualified retry.
-                EmptyView()
-            } else if let currentTabID, let session = agentModeVM.sessions[currentTabID] {
-                AgentSessionRestorationRecoveryView(
-                    session: session, viewModel: agentModeVM, onRemove: { requestUnavailableTabRemoval(session) }
-                )
-            }
-            // Main content area with floating input bar
-            ZStack(alignment: .bottom) {
-                // Background layer: scroll view + fixed spacer for the base bar
-                VStack(spacing: 0) {
-                    chatTranscript
-                    Color.clear
-                        .frame(height: baseInputBarHeight)
-                }
-
-                // Floating input bar isolated behind Equatable so transcript delta publishes
-                // do not re-evaluate AgentComposerView/ComposerChrome on every stream flush.
-                AgentIsolatedInputBar(
-                    agentModeVM: agentModeVM,
-                    composerUI: agentModeVM.ui.composer,
-                    statusPillsUI: agentModeVM.ui.statusPills,
-                    oracleViewModel: oracleViewModel,
-                    promptManager: promptManager,
-                    workspaceSearchService: workspaceSearchService,
-                    selectionCoordinator: selectionCoordinator,
-                    runtimeVM: runtimeVM,
-                    windowID: windowID,
-                    currentTabID: currentTabID,
-                    resetTextFieldTrigger: $resetTextFieldTrigger,
-                    resetTextFieldValue: resetTextFieldTrigger,
-                    composerBottomInset: Binding(
-                        get: { composerBottomInset },
-                        set: { composerBottomInset = $0 }
-                    ),
-                    transcriptBottomClearance: Binding(
-                        get: { transcriptBottomClearance },
-                        set: { transcriptBottomClearance = $0 }
-                    ),
-                    isFocused: _isInputFocused
-                )
-                .equatable()
-            }
-            .frame(maxHeight: .infinity)
-            .overlay {
-                AgentAttachmentDropOverlay(controller: attachmentDropController)
-            }
-            .onDrop(of: AgentAttachmentPaneDropDelegate.acceptedTypes, delegate: attachmentPaneDropDelegate)
-            .environment(\.agentAttachmentDropController, attachmentDropController)
-            .environment(\.agentAttachmentDropHandler, .init(
-                tabID: currentTabID, perform: attachmentPaneDropDelegate.performDrop(pasteboard:)
-            ))
-        }
-        .alert(
-            unavailableRemovalTarget?.target.archiving == true ? "Archive this tab?" : "Remove this tab from the workspace?",
-            isPresented: $showsUnavailableRemovalConfirmation,
-            presenting: unavailableRemovalTarget
-        ) { close in
-            Button("Cancel", role: .cancel) { unavailableRemovalTarget = nil }
-            Button(close.target.archiving ? "Archive Tab" : "Remove Tab") { confirmUnavailableTabRemoval(close) }
-        } message: { close in
-            if close.target.archiving {
-                Text("This tab has saved chats. Archiving removes it from the active list and keeps those chats with the tab in Archived.")
-            } else {
-                Text("This won't delete any saved conversation files or revoke oversight links.")
-            }
-        }
-        .alert("Close Unavailable Tab", isPresented: $showsUnavailableRemovalNotice) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(unavailableRemovalNotice)
-        }
+        chatTranscript
     }
-
-    var attachmentPaneDropDelegate: AgentAttachmentPaneDropDelegate {
-        let tabID = currentTabID
-        let agentModeVM = agentModeVM
-        return AgentAttachmentPaneDropDelegate(
-            controller: attachmentDropController,
-            currentTabID: { tabID },
-            prepareAttach: { tabID in
-                let attach = agentModeVM.prepareAttachmentIntake(tabID: tabID)
-                let hold = agentModeVM.sessions[tabID]?.beginDraftAttachmentIntake()
-                return { urls, failures in
-                    defer { hold?.cancel() }
-                    await attach(urls, failures)
-                }
-            }
-        )
-    }
-
-    // MARK: - Chat Transcript
 }
 
 /// A failed restore must remain visible and recoverable without overwriting its original identity.
 struct AgentSessionRestorationRecoveryView: View {
-    private enum Notice: Equatable {
-        case restoration(message: String, offersClose: Bool)
-        case initialSaveFailed
-        case configurationFailed(message: String)
-    }
-
-    /// Not observed: it changes with every transcript item, and this is almost always empty.
-    let session: AgentTabSession
+    let tabID: UUID
+    private let staticNotice: AgentSessionRestorationRecoveryNotice?
+    private let observesTranscriptStore: Bool
     let viewModel: AgentModeViewModel
     let onRemove: () -> Void
-    @State private var shownNotice: Notice?
+    @State private var observedNotice: AgentSessionRestorationRecoveryNotice?
 
-    private var notice: Notice? {
-        let readiness = session.qualifiedRestorationReadiness
-        switch readiness.terminalFailure {
-        case .missingPayload?:
-            return .restoration(
-                message: "This session's saved conversation is unavailable. Its identity has been preserved.", offersClose: true
-            )
-        case .some:
-            return .restoration(
-                message: "This session could not be restored. Its saved data has not been replaced.", offersClose: false
-            )
-        case nil:
-            break
-        }
-        if readiness.isInterrupted {
-            return .restoration(
-                message: "This session's restoration was interrupted. Its saved data has not been replaced.", offersClose: false
-            )
-        }
-        guard let creation = session.creationState, !session.isSavingInitialConfiguration,
-              session.composerStartCancellation == nil else { return nil }
-        switch creation.phase {
-        case .preparing: return nil
-        case .readyToPersist: return .initialSaveFailed
-        case let .failedBeforeConfiguration(message): return .configurationFailed(message: message)
-        }
+    init(
+        tabID: UUID,
+        notice: AgentSessionRestorationRecoveryNotice?,
+        viewModel: AgentModeViewModel,
+        onRemove: @escaping () -> Void
+    ) {
+        self.tabID = tabID
+        staticNotice = notice
+        observesTranscriptStore = false
+        self.viewModel = viewModel
+        self.onRemove = onRemove
+        _observedNotice = State(initialValue: notice)
+    }
+
+    /// Transitional compatibility initializer for callers still passing a session handle; observes
+    /// `AgentTranscriptUIStore` values rather than `AgentTabSession.objectWillChange`.
+    init(
+        session: AgentTabSession,
+        viewModel: AgentModeViewModel,
+        onRemove: @escaping () -> Void
+    ) {
+        tabID = session.tabID
+        staticNotice = nil
+        observesTranscriptStore = true
+        self.viewModel = viewModel
+        self.onRemove = onRemove
+        _observedNotice = State(initialValue: session.restorationRecoveryNotice)
+    }
+
+    private var displayedNotice: AgentSessionRestorationRecoveryNotice? {
+        observesTranscriptStore ? observedNotice : staticNotice
     }
 
     var body: some View {
-        // Reading this lets a changed notice redraw the view.
-        let _ = shownNotice
-        let current = notice
         VStack(spacing: 0) {
-            switch current {
+            switch displayedNotice {
             case let .restoration(message, offersClose)?:
                 restorationRow(message, offersClose: offersClose)
             case .initialSaveFailed?:
                 recoveryRow("Couldn’t save this chat.", actionTitle: "Retry Saving") {
-                    guard let handle = viewModel.captureSessionCreationRetry(for: session) else { return }
-                    Task { await viewModel.retrySessionInitialSave(handle) }
+                    Task { _ = await viewModel.retrySessionInitialSave(tabID: tabID) }
                 }
             case let .configurationFailed(message)?:
                 recoveryRow(message, actionTitle: "New Session") {
@@ -991,11 +1228,17 @@ struct AgentSessionRestorationRecoveryView: View {
                 EmptyView()
             }
         }
-        .onChange(of: current, initial: true) { shownNotice = current }
-        // The session signals before it changes, so compare on a later turn.
-        .onReceive(session.objectWillChange.receive(on: DispatchQueue.main)) { _ in
-            let next = notice
-            if next != shownNotice { shownNotice = next }
+        .onReceive(
+            viewModel.ui.transcript.recoveryNoticeChanges
+                .filter { [observesTranscriptStore, tabID] event in
+                    observesTranscriptStore && event.tabID == tabID
+                }
+                .map(\.notice)
+                .removeDuplicates()
+        ) { next in
+            if next != observedNotice {
+                observedNotice = next
+            }
         }
     }
 
@@ -1007,8 +1250,7 @@ struct AgentSessionRestorationRecoveryView: View {
             Spacer(minLength: 8)
             Menu("Recovery") {
                 Button("Retry Loading") {
-                    let expectedSession = session
-                    Task { await viewModel.retrySessionRestoration(tabID: expectedSession.tabID, expectedSession: expectedSession) }
+                    Task { _ = await viewModel.retrySessionRestoration(tabID: tabID) }
                 }
                 if offersClose {
                     Button("Close Tab…", action: onRemove)

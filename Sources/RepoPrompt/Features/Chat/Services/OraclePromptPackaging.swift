@@ -40,8 +40,8 @@ enum OraclePromptPackaging {
         )
     }
 
-    static func storedPrompts() throws -> [StoredPromptRecord] {
-        var prompts = try StoredPromptPersistenceService().loadPrompts().get()
+    nonisolated static func storedPrompts() throws -> [StoredPromptRecord] {
+        var prompts = try PromptStorage.shared.loadPrompts().get()
         let defaults = [PromptViewModel.defaultArchitectPrompt, PromptViewModel.defaultReviewPrompt, PromptViewModel.defaultEngineerPrompt, PromptViewModel.defaultMcpAgentPrompt, PromptViewModel.defaultMcpPairProgramPrompt]
         prompts += defaults.filter { builtin in !prompts.contains(where: { $0.id == builtin.id }) }
         return prompts
@@ -88,7 +88,7 @@ enum OraclePromptPackaging {
         )
     }
 
-    static func resolveCompleteGitDiff(
+    nonisolated static func resolveCompleteGitDiff(
         rootPath: String,
         compareIntent: ReviewGitCompareIntent,
         requiresExactRoot: Bool = false

@@ -69,7 +69,6 @@ struct MCPMutationRetryableFailure: Error, Equatable {
         return .worktreeScopeHydrating()
     }
 
-    @MainActor
     static func mutationScopeFailure(
         for lookupContext: WorkspaceLookupContext,
         store: WorkspaceFileContextStore

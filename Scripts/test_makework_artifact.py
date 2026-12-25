@@ -118,9 +118,16 @@ class DistributionNameTests(unittest.TestCase):
         self.assertEqual((mw.EXECUTABLE, mw.HELPER, mw.PRODUCT, mw.FINAL), ('MinibrainAgent', 'repoprompt-mcp', 'Minibrain Agent', 'Minibrain Agent.app'))
         self.assertEqual(mw.CANDIDATE_BUNDLE, 'dev.minibrain.agent.candidate')
         self.assertIn('BUNDLE_ID="$BUNDLE_ID.candidate"', (mw.SCRIPTS / 'package_app.sh').read_text())
+        self.assertIn('install_product_app_icon', (mw.SCRIPTS / 'package_app.sh').read_text())
+        self.assertEqual(mw.product_identity.IDENTITIES[mw.product_identity.MINIBRAIN_AGENT, 'release'].icon_source,
+                         'AppBundle/AppIconMinibrainAgent.icns')
+        self.assertEqual(mw.product_identity.IDENTITIES[mw.product_identity.MINIBRAIN_AGENT, 'debug'].icon_source,
+                         'AppBundle/AppIconMinibrainAgentDebug.icns')
+        for icon in ('AppIconMinibrainAgent.icns', 'AppIconMinibrainAgentDebug.icns'):
+            self.assertEqual((mw.ROOT / 'AppBundle' / icon).read_bytes()[:4], b'icns')
         self.assertIn('BUNDLE_ID="$IDENTITY_BUNDLE_ID.candidate"', (mw.SCRIPTS / 'validate_staged_release.sh').read_text())
         self.assertIn(f'APP_EXECUTABLE={mw.EXECUTABLE}\n', (mw.SCRIPTS / 'sign_staged_release.sh').read_text())
-        self.assertEqual((mw.ZIP, mw.DMG, mw.DMG_ID), ('MakeWork-signed.zip', 'MakeWork-Agent-arm64.dmg', 'dev.minibrain.agent.dmg'))
+        self.assertEqual((mw.ZIP, mw.DMG, mw.DMG_ID), ('MakeWork-signed.zip', 'Minibrain-Agent-arm64.dmg', 'dev.minibrain.agent.dmg'))
         # The credentialed scripts keep literals so that signing starts no extra process.
         self.assertIn(f'app="$RUNNER_TEMP/{mw.FINAL}"\n', (mw.SCRIPTS / 'makework_ci.sh').read_text())
         workflow = (mw.ROOT / '.github/workflows/makework-qa.yml').read_text()
@@ -147,14 +154,14 @@ class DistributionNameTests(unittest.TestCase):
         self.assertIn('url="https://github.com/make-work/agent/releases/download/v1.10.0-b67-abcdabcd/MakeWork-signed.zip"', feed)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / 'MakeWork-Agent-arm64.dmg').write_bytes(b'image')
+            (root / 'Minibrain-Agent-arm64.dmg').write_bytes(b'image')
             sha = hashlib.sha256(b'image').hexdigest()
             (root / 'receipt.json').write_text(json.dumps(dict(dmg=sha)))
             self.assertEqual(mw.render_cask(root, 'v1'), f"""cask "minibrain-agent" do
   version "v1"
   sha256 "{sha}"
 
-  url "https://github.com/make-work/agent/releases/download/#{{version}}/MakeWork-Agent-arm64.dmg"
+  url "https://github.com/make-work/agent/releases/download/#{{version}}/Minibrain-Agent-arm64.dmg"
   name "Minibrain Agent"
   desc "Minibrain Agent for Apple Silicon"
   homepage "https://github.com/make-work/agent"
@@ -559,7 +566,7 @@ class SigningTests(unittest.TestCase):
             cask = mw.render_cask(root, 'v1.0_test-1')
             self.assertEqual(cask, mw.render_cask(root, 'v1.0_test-1'))
             for line in ('auto_updates true', 'version "v1.0_test-1"', f'sha256 "{sha}"', 'depends_on arch: :arm64',
-                         'https://github.com/make-work/agent/releases/download/#{version}/MakeWork-Agent-arm64.dmg',
+                         'https://github.com/make-work/agent/releases/download/#{version}/Minibrain-Agent-arm64.dmg',
                          'name "Minibrain Agent"', 'app "Minibrain Agent.app"'):
                 self.assertIn(line, cask)
             # Uninstalling must never remove user data or anything RepoPrompt CE owns.
@@ -785,9 +792,14 @@ esac''',
         sign, rest = rest.split('\n  sign_updates:\n')
         updates, rest = rest.split('\n  qualify:\n')
         qualify, publish = rest.split('\n  publish:\n')
-        self.assertEqual(workflow.count('actions/upload-artifact@'), 5)
+        self.assertEqual(workflow.count('actions/upload-artifact@'), 6)
         self.assertIn('path: ${{ runner.temp }}/xml/appcast.xml\n          if-no-files-found: error\n          retention-days: 7', updates)
         self.assertIn('path: ${{ runner.temp }}/stage.zip', build)
+        self.assertIn(f'name: MakeWork-dSYMs-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}\n'
+                      f'          path: ${{{{ runner.temp }}}}/{mw.DSYMS}\n'
+                      '          if-no-files-found: error\n'
+                      '          compression-level: 0\n'
+                      '          retention-days: 90', build)
         self.assertEqual(mw.ZIP, 'MakeWork-signed.zip')
         self.assertEqual(mw.MANIFEST, 'RepoPrompt-artifact-manifest.json')
         for job, label, days in [(sign, 'UNVERIFIED', 1), (qualify, 'QA', 7)]:
@@ -801,6 +813,24 @@ esac''',
                     '${{ runner.temp }}/return/' + name for name in (mw.ZIP, mw.DMG, mw.MANIFEST, 'SHA256SUMS', 'receipt.json')
                 ])
         self.assertNotIn('MakeWork-QA-', sign)
+
+    def test_archive_dsyms_verifies_uuids_and_writes_archive(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / mw.DSYMS
+            def fake_run(*args, **kwargs):
+                calls.append(args)
+                if args[0] == 'ditto':
+                    args[-1].write_bytes(b'synthetic-dsym-zip')
+            with patch.object(mw, 'reviewed'), patch.object(mw, 'run', fake_run):
+                mw.archive_dsyms(destination, 'a' * 40)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][0], 'bash')
+            self.assertIn('verify_release_dsym_uuids_before_signing', calls[0][2])
+            self.assertEqual(calls[0][5], mw.EXECUTABLE)
+            self.assertEqual(calls[1], ('ditto', '-c', '-k', '--norsrc', mw.ROOT / mw.DEBUG_SYMBOLS, destination))
+            with patch.object(mw, 'reviewed'), self.assertRaisesRegex(SystemExit, 'existing debug symbols archive'):
+                mw.archive_dsyms(destination, 'a' * 40)
 
 
 class UpdateTests(unittest.TestCase):
@@ -966,7 +996,8 @@ class UpdateTests(unittest.TestCase):
         genesis = save()
         # The anchor is the last release `main` serves. Builds after it exist only on the new branch.
         feed = self.root / up.STABLE
-        last = dict(record, build=50, tag='v0', predecessor=genesis)
+        historical_assets = {k: dict(size=1, sha256=hashlib.sha256(b'x').hexdigest()) for k in up.HISTORICAL_FILES}
+        last = dict(record, build=50, tag='v0', predecessor=genesis, assets=historical_assets)
         state.update(highWater=50, pending=last)
         save()
         state.update(stable=last, pending=None)
@@ -978,6 +1009,15 @@ class UpdateTests(unittest.TestCase):
         with patch.object(subprocess,'check_output',local), patch.object(up,'verify'), \
                 patch.multiple(up, GENESIS=genesis, ANCHOR=start, ANCHOR_BUILD=50, ANCHOR_XML_SHA256=hashlib.sha256(b'x').hexdigest()):
             yield start, state, save
+
+    def test_historical_dmg_replays_while_new_releases_require_current_dmg(self):
+        historical = dict(self.record, assets={k: dict(size=1, sha256=hashlib.sha256(b'x').hexdigest()) for k in up.HISTORICAL_FILES})
+        up.validate(historical, allow_historical=True)
+        with self.assertRaisesRegex(SystemExit, 'release record'):
+            up.validate(historical)
+        up.validate(self.record)
+        with self.metadata_repo():
+            up.snapshot(51)
 
     def test_lowered_floor_cannot_be_reused(self):
         with self.metadata_repo() as (_, state, save):
@@ -1222,7 +1262,7 @@ compgen -G "$RUNNER_TEMP/makework.*/key.p8" >/dev/null || exit 79
 case "$2" in
     info|log) [[ $3 == "$EXPECTED_ID" ]] || exit 73 ;;
     submit) [[ $* == *"--wait --timeout 90m"* ]] || exit 74
-        if [[ $DMG_TEST == true ]]; then [[ $3 == "$RUNNER_TEMP/return/MakeWork-Agent-arm64.dmg" ]] || exit 76; fi ;;
+        if [[ $DMG_TEST == true ]]; then [[ $3 == "$RUNNER_TEMP/return/Minibrain-Agent-arm64.dmg" ]] || exit 76; fi ;;
     *) exit 75 ;;
 esac
 echo "$2" >> "$RUNNER_TEMP/events"

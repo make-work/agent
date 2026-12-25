@@ -161,7 +161,7 @@ extension CopyPreset: Codable {
 
 /// A resolved, runtime config after merging preset + workspace overrides + capability checks.
 /// Used by both copy and chat prompt builders.
-struct PromptContextResolved {
+struct PromptContextResolved: Equatable {
     var includeFiles: Bool
     var includeUserPrompt: Bool
     var includeMetaPrompts: Bool

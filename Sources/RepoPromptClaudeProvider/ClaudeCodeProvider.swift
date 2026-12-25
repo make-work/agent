@@ -11,11 +11,14 @@ package protocol ClaudeCLIConfigPreparing: Actor {
     func prepareClaudeEmptyLaunchConfig() throws -> any ClaudeCLIConfigLease
 }
 
-package struct ClaudeCLIPromptDelivery {
-    package let sendsRepoPromptAsUserMessage: () -> Bool
-    package let nativeSystemPromptOverride: (String) -> String?
+package struct ClaudeCLIPromptDelivery: Sendable {
+    package let sendsRepoPromptAsUserMessage: @Sendable () -> Bool
+    package let nativeSystemPromptOverride: @Sendable (String) -> String?
 
-    package init(sendsRepoPromptAsUserMessage: @escaping () -> Bool, nativeSystemPromptOverride: @escaping (String) -> String?) {
+    package init(
+        sendsRepoPromptAsUserMessage: @escaping @Sendable () -> Bool,
+        nativeSystemPromptOverride: @escaping @Sendable (String) -> String?
+    ) {
         self.sendsRepoPromptAsUserMessage = sendsRepoPromptAsUserMessage
         self.nativeSystemPromptOverride = nativeSystemPromptOverride
     }

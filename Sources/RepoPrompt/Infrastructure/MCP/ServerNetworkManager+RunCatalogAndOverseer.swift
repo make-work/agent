@@ -173,8 +173,11 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
     private func hasCurrentEndpoint(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         if let registration = independentRegistration {
             guard let owner = registration.routeOwner,
-                  ObjectIdentifier(owner) == windowIdentity.windowStateIdentity,
+                  !owner.isClosing,
                   ObjectIdentifier(owner) == windowIdentity.serverViewModelIdentity,
+                  (ObjectIdentifier(owner) == windowIdentity.windowStateIdentity
+                      || WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID)
+                          .map { $0.mcpServer.routeResources === owner && ObjectIdentifier($0) == windowIdentity.windowStateIdentity } == true),
                   owner.catalogHandle == windowIdentity.catalogRegistrationHandle else { return false }
             return owner.registeredModelObserverEndpoint(
                 registration: registration, connectionID: routeToken.connectionID,
@@ -183,7 +186,10 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
         }
         guard let window = WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID),
               ObjectIdentifier(window) == windowIdentity.windowStateIdentity,
-              ObjectIdentifier(window.mcpServer) == windowIdentity.serverViewModelIdentity,
+              (ObjectIdentifier(window.mcpServer) == windowIdentity.serverViewModelIdentity
+                  || (!window.mcpServer.routeResources.isClosing
+                      && ObjectIdentifier(window.mcpServer.routeResources) == windowIdentity.serverViewModelIdentity
+                      && window.mcpServer.routeResources.catalogHandle == windowIdentity.catalogRegistrationHandle)),
               window.mcpServer.runRouteBindings.hasCurrentMapping(
                   runID: routeToken.runID, connectionID: routeToken.connectionID, expectedTabID: endpoint.tabID
               ) else { return false }
@@ -748,9 +754,7 @@ extension ServerNetworkManager {
         #if DEBUG
             await debugSuspendRunCatalogPublicationBeforeMainActorIfRequested()
         #endif
-        await MainActor.run {
-            WindowStatesManager.shared.agentSessionLinkPublishRunCatalogProjection(projection)
-        }
+        await WindowStatesManager.shared.agentSessionLinkPublishRunCatalogProjection(projection)
         guard runCatalogObservationByRunID[runID]?.projectionRevision == projection.projectionRevision else {
             return
         }
@@ -1009,19 +1013,30 @@ extension ServerNetworkManager {
             return isCurrentAgentSessionRelistRecipient(recipient) ? recipient : nil
         }
         guard !candidates.isEmpty else { return }
-        let matching = await MainActor.run {
-            candidates.filter { recipient in
-                if let owner = recipient.routeOwner, owner.identity.kind == .independent {
-                    let bindings = owner.runRouteBindings
-                    guard owner.identity.routeID == recipient.routeID, !owner.isClosing,
-                          bindings.connectionID(forRunID: recipient.runID) == recipient.connectionID,
-                          bindings.cleanupOwnership(for: recipient.connectionID)?.policyID == recipient.policyID,
-                          let context = bindings.tabContextByConnectionID[recipient.connectionID],
-                          context.runID == recipient.runID, context.tabID == recipient.tabID else { return false }
-                    return context.activeAgentSessionID == sessionID
-                }
-                return WindowStatesManager.shared.window(withID: recipient.routeID)?
-                    .agentModeViewModel.sessions[recipient.tabID]?.activeAgentSessionID == sessionID
+        var matching: [AgentSessionRelistRecipient] = []
+        var windowCandidates: [AgentSessionRelistRecipient] = []
+        for recipient in candidates {
+            if let owner = recipient.routeOwner, owner.identity.kind == .independent {
+                let bindings = owner.runRouteBindings
+                guard owner.identity.routeID == recipient.routeID, !owner.isClosing,
+                      bindings.connectionID(forRunID: recipient.runID) == recipient.connectionID,
+                      bindings.cleanupOwnership(for: recipient.connectionID)?.policyID == recipient.policyID,
+                      let context = bindings.tabContextByConnectionID[recipient.connectionID],
+                      context.runID == recipient.runID, context.tabID == recipient.tabID,
+                      context.activeAgentSessionID == sessionID
+                else { continue }
+                matching.append(recipient)
+            } else {
+                windowCandidates.append(recipient)
+            }
+        }
+        if !windowCandidates.isEmpty {
+            let candidateKeys = windowCandidates.map { (routeID: $0.routeID, tabID: $0.tabID) }
+            let matchedFlags = await WindowStatesManager.shared.agentSessionLinkMatchWindowRelistCandidates(
+                candidateKeys, sessionID: sessionID
+            )
+            for (recipient, matched) in zip(windowCandidates, matchedFlags) where matched {
+                matching.append(recipient)
             }
         }
         for recipient in matching {
@@ -1416,12 +1431,17 @@ extension ServerNetworkManager {
         case .none:
             // The window was chosen as the only one. Save it only while that is still true.
             let inventory = MCPRoutingInventory.shared.snapshot
-            guard inventory.hasSoleScene, inventory.window(withID: windowID)?.isClosing == false,
+            guard inventory.hasSoleScene,
+                  let window = inventory.window(withID: windowID),
+                  !window.isClosing, window.toolsEnabled,
                   liveRunAffinity(for: connectionID) == nil,
                   presentationWindowByConnection[connectionID] == nil else { return false }
             setConnectionWindowMapping(connectionID, windowID: windowID)
             return true
         case let .resolved(preferredWindowID) where preferredWindowID == windowID:
+            if let window = MCPRoutingInventory.shared.snapshot.window(withID: windowID), window.isClosing {
+                return false
+            }
             setConnectionWindowMapping(connectionID, windowID: windowID)
             return true
         case .resolved, .unresolved:
@@ -1526,25 +1546,19 @@ extension ServerNetworkManager {
         runID: UUID, windowID: Int, tabID: UUID, workspaceID: UUID?,
         registration: MCPRunRoutingCleanupReceipt?
     ) async -> RunCatalogEndpointProjection? {
-        await MainActor.run {
-            if let registration, let owner = registration.routeOwner {
-                guard let workspaceID, let connectionID = owner.runRouteBindings.connectionID(forRunID: runID),
-                      let endpoint = owner.registeredModelObserverEndpoint(
-                          registration: registration, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
-                      )
-                else { return nil }
-                return .init(connectionID: connectionID, endpoint: endpoint)
-            }
-            guard let window = WindowStatesManager.shared.window(withID: windowID),
-                  let connectionID = window.mcpServer.runRouteBindings.connectionID(forRunID: runID),
-                  window.mcpServer.runRouteBindings.hasCurrentMapping(
-                      runID: runID, connectionID: connectionID, expectedTabID: tabID
-                  ),
-                  let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID),
-                  endpoint.windowID == windowID
+        if let registration, let owner = registration.routeOwner {
+            guard let workspaceID,
+                  let connectionID = await owner.runRouteBindings.connectionID(forRunID: runID),
+                  let endpoint = await owner.registeredModelObserverEndpoint(
+                      registration: registration, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+                  )
             else { return nil }
             return .init(connectionID: connectionID, endpoint: endpoint)
         }
+        guard let fallback = await WindowStatesManager.shared.agentSessionLinkLegacyRunCatalogEndpoint(
+            runID: runID, windowID: windowID, tabID: tabID
+        ) else { return nil }
+        return .init(connectionID: fallback.connectionID, endpoint: fallback.endpoint)
     }
 
     func overseerWorkspaceOpenRouteToken(

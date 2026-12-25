@@ -27,29 +27,6 @@ extension AgentSessionRuntimeHost {
         let currentWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot
         var worktreeScopeIsCurrent: (@MainActor @Sendable () async -> Bool)?
 
-        func mutationController(_ outer: DomainMutationCommitController) -> DomainMutationCommitController {
-            DomainMutationCommitController(
-                admitPhysicalTargets: { paths, mappings in
-                    try await requireCurrent()
-                    try await outer.admitPhysicalTargets(paths, rootMappings: mappings)
-                    try await requireCurrent()
-                }, physicalMutationGuard: {
-                    try await requireCurrent()
-                    let guardReceipt = try await outer.physicalMutationGuard()
-                    try await requireCurrent()
-                    return guardReceipt
-                }, physicalMutationCapability: {
-                    try await requireCurrent()
-                    let capability = try await outer.physicalMutationCapability()
-                    try await requireCurrent()
-                    return capability
-                }, willCommit: {
-                    try await requireCurrent()
-                    try await outer.willCommit()
-                }
-            )
-        }
-
         var requireCurrent: @MainActor @Sendable () async throws -> Void {
             let read = currentWorkspace
             return { _ = try await read() }
@@ -225,7 +202,7 @@ extension AgentSessionRuntimeHost {
 
     func executeHostApplyEdits(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
         guard let activation = workspaceActivation, let interactions = scope.installedInteractions,
-              let outer = MCPDomainMutationCommitContext.controller
+              MCPDomainMutationCommitContext.controller != nil
         else {
             throw MCPFileToolAuthorityFailure.unavailable
         }
@@ -234,13 +211,12 @@ extension AgentSessionRuntimeHost {
             throw MCPFileToolAuthorityFailure.unavailable
         }
         let requireCurrent = origin.requireCurrent
-        let controller = origin.mutationController(outer)
         let selection = origin.lookup.physicalizeSelection(origin.tab.selection)
         let context = MCPApplyEditsToolProvider.ExecutionContext(
             metadata: invocation.metadata, workspaceID: origin.command.identity.workspaceID, tabID: origin.tab.id,
             store: origin.lease.resources.files, lookup: origin.lookup, approvalStore: interactions.approvalStore,
             approvalScope: ApplyEditsApprovalScope(windowID: routeID, tabID: origin.tab.id),
-            capturedSelectedPaths: Set(selection.selectedPaths), requireCurrent: requireCurrent,
+            selectedPaths: { Set(selection.selectedPaths) }, requireCurrent: requireCurrent,
             selectCreated: { file in
                 guard let file else { return "The file was written, but it is not yet indexed for selection." }
                 let path = file.standardizedFullPath
@@ -264,8 +240,6 @@ extension AgentSessionRuntimeHost {
                 } catch { return "The file was written, but the originating selection changed before it could be updated." }
             }
         )
-        return try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
-            try await MCPApplyEditsToolProvider.executeHost(args: args, context: context)
-        }
+        return try await MCPApplyEditsToolProvider.execute(args: args) { context }
     }
 }

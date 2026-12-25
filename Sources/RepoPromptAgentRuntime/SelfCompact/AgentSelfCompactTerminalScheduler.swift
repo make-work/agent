@@ -70,7 +70,7 @@ package final class AgentSelfCompactTerminalScheduler {
         case .rejected:
             // A duplicate commit may retry this exact revision, but an unretired rejection must
             // not block readiness forever if no retry comes.
-            return Task { @MainActor [self] in
+            return Task { [self] in
                 await settleRejectedIfUnresolved(requestID: attempt.id, owner: owner)
             }
         case .stale:
@@ -96,7 +96,7 @@ package final class AgentSelfCompactTerminalScheduler {
         store(state)
         // The barrier has finished publication but may still be inside its own stack. A new task is
         // the earliest place provider preparation may begin, and this task owns the bounded drain.
-        return Task { @MainActor [self] in
+        return Task { [self] in
             await run(requestID: attempt.id, owner: owner, teardownSettled: teardownSettled)
         }
     }

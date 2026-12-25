@@ -166,11 +166,10 @@ enum AgentSessionLinkTurnBudgetWiring {
     static func immutableDirectReleaseGuard(dispatchID: String?) -> @Sendable () -> Bool {
         let wasPaid = dispatchID.map { paidDirectTransactionIDs.contains($0) } ?? false
         let linkProof = dispatchID.flatMap { linkProofs[$0] }
+        let turnBudget = AgentSessionLinkRuntimeBridge.shared.turnBudget
         return {
             guard linkProof?.linkWasRemoved != true else { return false }
-            return wasPaid || MainActor.assumeIsolated {
-                AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() == 0
-            }
+            return wasPaid || turnBudget.cachedEffectiveLimit == 0
         }
     }
 

@@ -1,8 +1,11 @@
 import Foundation
 import MCP
 import RepoPromptFoundation
+import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 struct WorkspaceGitDiffArtifactSelectionMergeResult: Equatable {
     let selection: StoredSelection
@@ -44,59 +47,83 @@ struct WorkspaceGitDiffArtifactSelectionService {
 }
 
 extension MCPServerViewModel {
-    @MainActor
-    func selectCreatedFile(
+    /// Selects what an outside app just read, before its reply returns. `tab` is the one the read
+    /// started on. Best effort: nothing is selected when that tab, its binding or its checkout
+    /// changed since, or when the lines may still move because of an earlier edit.
+    func selectReadFile(
         route routeResources: MCPHostRouteResources,
-        _ file: WorkspaceFileRecord?,
-        resolvedContext: MCPResolvedTabContextSnapshot,
+        reply: ToolResultDTOs.ReadFileReply,
+        requestedPath: String,
+        physicalPath: String,
         metadata: MCPRequestMetadata,
-        lookupContext: WorkspaceLookupContext
-    ) async -> String? {
-        let warning = "The file was created, but its selection was not confirmed. Retry manage_selection for the same context_id."
-        let context = resolvedContext.snapshot
-        guard !Task.isCancelled,
-              let file,
-              let workspaceID = context.workspaceID,
-              let selectionCoordinator
-        else { return warning }
+        tab: MCPResolvedTabContextSnapshot,
+        authority: MCPFrozenFileToolAuthority
+    ) async throws {
+        guard let connectionID = metadata.connectionID else {
+            throw MCPError.invalidParams("read_file auto-selection requires an admitted MCP connection")
+        }
+        guard !tab.isRunlessOneShotHint else { return }
+        var purpose = metadata.runPurpose
+        if purpose == nil { purpose = await ServerNetworkManager.shared.runPurpose(for: connectionID) }
+        guard purpose == .unknown, let workspaceManager,
+              let read = MCPTabFiles.SelectedRead(reply, requestedPath: requestedPath, physicalPath: physicalPath)
+        else { return }
 
+        let lookup = authority.lookupContext
+        // A rebase still pending from an earlier edit would shift the lines this read reported.
+        let fence = await workspaceManager.fileManager.waitForPendingSliceRebasesAndCaptureFence(
+            affectingCandidatePaths: read.linePaths(lookup)
+        )
+        var context = tab.snapshot
+        context.worktreeBindingState = context.activeAgentSessionID.map {
+            agentWorktreeBindingStateProvider?($0, context.tabID) ?? .unhydrated
+        } ?? .notApplicable
+        let source = AgentWorkspaceLookupContextSource(
+            activeAgentSessionID: context.activeAgentSessionID, worktreeBindingState: context.worktreeBindingState
+        )
+        guard source.authorityIdentity == authority.sourceIdentity,
+              (try? authority.performIfCurrent(workspaceManager: workspaceManager) {}) == true
+        else { return }
+
+        _ = await commitToolSelection(route: routeResources, for: context, connectionID: connectionID) { latest in
+            guard workspaceManager.fileManager.isSliceRebaseFenceCurrent(fence) else { return latest }
+            return read.added(to: latest, lookup: lookup)
+        }
+    }
+
+    /// Changes the latest selection of the tab a call works on and refreshes the connection's copy.
+    /// Returns nil when the call, its tab or its checkout is no longer current.
+    func commitToolSelection(
+        route routeResources: MCPHostRouteResources,
+        for context: MCPTabContextSnapshot,
+        connectionID: UUID?,
+        _ change: (StoredSelection) -> StoredSelection
+    ) async -> StoredSelection? {
+        guard let workspaceID = context.workspaceID, let selectionCoordinator else { return nil }
         let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: context.tabID)
-        let connectionID = fileToolAuthorityConnectionID(metadata: metadata, routed: resolvedContext)
         let source = AgentWorkspaceLookupContextSource(
             activeAgentSessionID: context.activeAgentSessionID,
             worktreeBindingState: context.worktreeBindingState
         )
-        let addedPaths = lookupContext.logicalizeSelection(
-            StoredSelection(selectedPaths: [file.standardizedFullPath])
-        ).selectedPaths
         var accepted = false
         guard let transaction = await selectionCoordinator.transformSelection(
             for: identity,
             source: .mcpTabContext,
             mirrorToUIIfActive: context.worktreeBindings.isEmpty,
-            { latestSelection in
+            { latest in
                 guard !Task.isCancelled,
                       fileToolLookupSnapshotIsCurrent(route: routeResources, context, connectionID: connectionID),
                       fileToolBindingSourceIsCurrent(source, for: context)
-                else { return latestSelection }
+                else { return latest }
                 accepted = true
-                return mutatePreResolvedFullFilePaths(
-                    base: latestSelection,
-                    absolutePaths: addedPaths,
-                    mode: .add
-                )
+                return change(latest)
             }
         ), accepted,
         let canonical = selectionCoordinator.selectionSnapshot(
             for: identity,
             flushPendingUIIfActive: false
         )?.selection
-        else { return warning }
-
-        let canonicalPaths = Set(StoredSelectionPathNormalization.standardizedPaths(canonical.selectedPaths))
-        guard addedPaths.allSatisfy({ canonicalPaths.contains($0) && canonical.slices[$0] == nil }) else {
-            return warning
-        }
+        else { return nil }
 
         if let connectionID,
            var latest = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
@@ -109,54 +136,9 @@ extension MCPServerViewModel {
             ) ?? transaction.revision
             routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = latest
         }
-        return nil
+        return canonical
     }
 
-    @MainActor
-    private func mcpSelectionMutationService() -> WorkspaceSelectionMutationService {
-        WorkspaceSelectionMutationService(store: promptVM.workspaceFileContextStore)
-    }
-
-    @MainActor
-    func mutatePreResolvedFullFilePaths(
-        base: StoredSelection,
-        absolutePaths: [String],
-        mode: WorkspacePreResolvedFullFileMutationMode
-    ) -> StoredSelection {
-        mcpSelectionMutationService().mutatePreResolvedFullFilePaths(
-            base: base,
-            absolutePaths: absolutePaths,
-            mode: mode
-        )
-    }
-
-    @MainActor
-    func mutateStoredSelectionSlices(
-        base: StoredSelection,
-        entries: [WorkspaceSelectionSliceInput],
-        mode: SliceMutationMode,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> (selection: StoredSelection, result: MCPSelectionSlicesMutationResult, mutated: Bool) {
-        let mutation = await mcpSelectionMutationService().mutateSlices(
-            base: base,
-            entries: entries,
-            mode: mode,
-            rootScope: lookupRootScope
-        )
-        var snapshot: [UUID: [LineRange]] = [:]
-        for (full, ranges) in mutation.selection.slices where !ranges.isEmpty {
-            if let file = await promptVM.workspaceFileContextStore.lookupFiles(atPaths: [full], rootScope: lookupRootScope)[full] {
-                snapshot[file.id] = ranges
-            }
-        }
-        return (
-            mutation.selection,
-            MCPSelectionSlicesMutationResult(invalidPaths: mutation.invalidPaths, resolvedMap: mutation.resolvedMap, snapshot: snapshot),
-            mutation.mutated
-        )
-    }
-
-    @MainActor
     func mergePrimaryGitDiffArtifactsIntoSelection(
         existing: StoredSelection,
         candidates: [GitDiffPublishedArtifact]
@@ -164,21 +146,6 @@ extension MCPServerViewModel {
         WorkspaceGitDiffArtifactSelectionService().mergePrimaryArtifacts(
             existing: existing,
             candidates: candidates
-        )
-    }
-
-    @MainActor
-    func addStoredSelectionPaths(
-        existing: StoredSelection,
-        paths: [String],
-        rawPaths: [String],
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> WorkspaceAddSelectionResult {
-        await mcpSelectionMutationService().addPaths(
-            existing: existing,
-            paths: paths,
-            rawPaths: rawPaths,
-            rootScope: lookupRootScope
         )
     }
 }

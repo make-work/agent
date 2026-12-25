@@ -36,9 +36,8 @@ package enum CodexCapabilityPreference: CaseIterable {
 package enum CodexMemories {
     package static let defaultsKey = "enableCodexMemories"
 
-    @MainActor
     package static var isEnabled: Bool {
-        isEnabled(persistedValue: GlobalSettingsStore.shared.scalarPreferences.agentMode?.codexMemoriesEnabled)
+        isEnabled(persistedValue: GlobalSettingsStore.sharedSessionSettings().codexMemoriesEnabledStored)
     }
 
     package static func isEnabled(defaults: UserDefaults) -> Bool {

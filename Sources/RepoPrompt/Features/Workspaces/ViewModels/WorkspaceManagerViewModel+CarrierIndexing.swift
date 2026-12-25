@@ -112,10 +112,13 @@ extension WorkspaceManagerViewModel {
         if let leavingWorkspaceID, activeWorkspaceID != nil, promptViewModel.windowID > 0,
            !isPreparingForWindowClose, !workspaceActivityCoordinator.isDeleting(workspaceID: leavingWorkspaceID)
         {
-            AgentSessionLinkRuntimeBridge.shared.noteOversightWorkspaceSwitching(
-                windowID: promptViewModel.windowID,
-                workspaceID: leavingWorkspaceID
-            )
+            let windowID = promptViewModel.windowID
+            Task {
+                await AgentSessionLinkRuntimeBridge.shared.noteOversightWorkspaceSwitching(
+                    windowID: windowID,
+                    workspaceID: leavingWorkspaceID
+                )
+            }
         }
         let sources = Dictionary(
             (activeWorkspace?.composeTabs ?? []).compactMap { tab -> (UUID, AgentSessionCreatorNames.Source)? in
@@ -128,10 +131,13 @@ extension WorkspaceManagerViewModel {
         let oldIdentities = agentCreatorNameSource.mapValues { [$0.workspaceID, $0.sessionID] }
         let newIdentities = sources.mapValues { [$0.workspaceID, $0.sessionID] }
         agentCreatorNameSource = sources
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        bridge.noteCreatorNameSourceChanged(windowID: promptViewModel.windowID, sources: sources)
-        if oldIdentities != newIdentities {
-            bridge.noteTopologyMayHaveChanged()
+        let windowID = promptViewModel.windowID
+        let topologyChanged = oldIdentities != newIdentities
+        Task {
+            await AgentSessionLinkRuntimeBridge.shared.noteCreatorNameSourceChanged(windowID: windowID, sources: sources)
+            if topologyChanged {
+                await AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
+            }
         }
     }
 
@@ -150,9 +156,13 @@ extension WorkspaceManagerViewModel {
             }
         }
         if changed {
-            AgentSessionLinkRuntimeBridge.shared.noteCreatorNameSourceChanged(
-                windowID: promptViewModel.windowID, sources: agentCreatorNameSource
-            )
+            let windowID = promptViewModel.windowID
+            let sources = agentCreatorNameSource
+            Task {
+                await AgentSessionLinkRuntimeBridge.shared.noteCreatorNameSourceChanged(
+                    windowID: windowID, sources: sources
+                )
+            }
             onSpotlightCarrierChange?(.tabPresentation(workspaceID: workspaceID, tabIDs: changedTabIDs))
         }
     }

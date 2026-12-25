@@ -1445,4 +1445,35 @@ extension AgentQuietCheckInLifecycleTests {
             XCTAssertEqual(shown.workingRows.contains { $0.text.contains(token) }, !quiet, label)
         }
     }
+
+    /// Prepared blocked-main test for M4 3B quiet-check accounting (`[rp:noop]`).
+    /// Skipped until W4 switches sessions and links from `@MainActor` to `@AgentSessionActor`.
+    func testOffMainQuietCheckInAccountingWhileMainThreadIsBlocked() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Enabled at the W4 @AgentSessionActor switch commit"
+        )
+
+        let (h, s, owner, _) = fixture()
+        defer { s.saveDebounceTask?.cancel() }
+        let token = AgentQuietCheckInMode.token
+        s.appendItem(.assistant(token, sequenceIndex: s.nextSequenceIndex))
+        s.quietLedger.noteAssistantMessage(owner: owner, text: token)
+
+        let facts = await Task.detached(priority: .userInitiated) {
+            let releaseMain = DispatchSemaphore(value: 0)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                    releaseMain.wait()
+                }
+            }
+            defer { releaseMain.signal() }
+
+            _ = await self.commit(h, s, owner, normal: true)
+            return await s.quietLedger.facts
+        }.value
+
+        XCTAssertEqual(facts, AgentRunQuietFacts(settledThrough: 1, ordinaryThrough: 0))
+    }
 }

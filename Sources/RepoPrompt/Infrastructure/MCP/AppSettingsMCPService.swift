@@ -66,13 +66,13 @@ final class AppSettingsMCPService: Service {
 
         switch op {
         case .list:
-            return try await list(args)
+            return try list(args)
         case .get:
-            return try await get(args)
+            return try get(args)
         case .set:
             return try await set(args)
         case .options:
-            return try await options(args)
+            return try options(args)
         }
     }
 
@@ -82,15 +82,13 @@ final class AppSettingsMCPService: Service {
         }
     #endif
 
-    private func list(_ args: [String: Value]) async throws -> Value {
+    private func list(_ args: [String: Value]) throws -> Value {
         let group = try parseOptionalString(args["group"], parameter: "group")
         let detailed = try parseOptionalBool(args["detailed"], parameter: "detailed") ?? true
         let definitions = try AppSettingsMCPRegistry.definitions(inGroup: group)
 
-        let settings: [Value] = await MainActor.run {
-            definitions.map { definition in
-                definition.catalogValue(value: definition.read(store), detailed: detailed, writable: !Self.humanOnlySettingKeys.contains(definition.key))
-            }
+        let settings: [Value] = definitions.map { definition in
+            definition.catalogValue(value: definition.read(store), detailed: detailed, writable: !Self.humanOnlySettingKeys.contains(definition.key))
         }
 
         return .object([
@@ -105,7 +103,7 @@ final class AppSettingsMCPService: Service {
         ])
     }
 
-    private func get(_ args: [String: Value]) async throws -> Value {
+    private func get(_ args: [String: Value]) throws -> Value {
         let key = try parseOptionalString(args["key"], parameter: "key")
         let keys = try parseOptionalStringArray(args["keys"], parameter: "keys")
         let group = try parseOptionalString(args["group"], parameter: "group")
@@ -127,10 +125,8 @@ final class AppSettingsMCPService: Service {
             definitions = try AppSettingsMCPRegistry.definitions(inGroup: group)
         }
 
-        let values = await MainActor.run {
-            definitions.reduce(into: [String: Value]()) { result, definition in
-                result[definition.key] = definition.read(store)
-            }
+        let values = definitions.reduce(into: [String: Value]()) { result, definition in
+            result[definition.key] = definition.read(store)
         }
 
         return .object([
@@ -189,7 +185,7 @@ final class AppSettingsMCPService: Service {
         return .object(response)
     }
 
-    private func options(_ args: [String: Value]) async throws -> Value {
+    private func options(_ args: [String: Value]) throws -> Value {
         // op=options accepts exactly one `key`. Reject list/get-style selectors and write fields.
         guard args["keys"] == nil else {
             throw MCPError.invalidParams("app_settings op='options' does not accept 'keys'; pass exactly one 'key'.")
@@ -211,13 +207,7 @@ final class AppSettingsMCPService: Service {
         }
 
         let requestedAgent = try parseOptionalAgent(args["agent"], parameter: "agent")
-        let agent: AgentProviderKind? = if let requestedAgent {
-            requestedAgent
-        } else if let resolver = definition.defaultOptionsAgent {
-            await MainActor.run { resolver(store) }
-        } else {
-            nil
-        }
+        let agent = requestedAgent ?? definition.defaultOptionsAgent?(store)
         let detailed = try parseOptionalBool(args["detailed"], parameter: "detailed") ?? true
         let requestedLimit = try parseOptionalInt(args["limit"], parameter: "limit")
         let limit: Int
@@ -241,9 +231,7 @@ final class AppSettingsMCPService: Service {
             availability: .current
         )
 
-        let result = try await MainActor.run { () throws -> AppSettingCandidatesResult in
-            try candidateProvider(request)
-        }
+        let result = try candidateProvider(request)
 
         var envelope: [String: Value] = [
             "op": .string("options"),
@@ -475,6 +463,11 @@ private struct AppSettingCandidatesResult {
 }
 
 private struct AppSettingDefinition: @unchecked Sendable {
+    /// Settings observes the store, so a change and what follows it stay on the main actor.
+    typealias Write = @MainActor (GlobalSettingsStore, Value) throws -> Void
+    typealias AfterWrite = @MainActor (GlobalSettingsStore, Value, NotificationCenter) -> Void
+    typealias AfterSet = @MainActor (GlobalSettingsStore, Value, Bool, NotificationCenter) -> Void
+
     let key: String
     let group: String
     let valueType: AppSettingValueType
@@ -483,17 +476,17 @@ private struct AppSettingDefinition: @unchecked Sendable {
     let allowedValues: [String]?
     let valueFormat: String?
     let allowedItems: [String]?
-    let read: @MainActor (GlobalSettingsStore) -> Value
+    let read: (GlobalSettingsStore) -> Value
     let validate: (Value) throws -> Value
-    let write: @MainActor (GlobalSettingsStore, Value) throws -> Void
-    let afterWrite: (@MainActor (GlobalSettingsStore, Value, NotificationCenter) -> Void)?
-    let afterSet: (@MainActor (GlobalSettingsStore, Value, Bool, NotificationCenter) -> Void)?
-    let candidateProvider: (@MainActor (AppSettingCandidateRequest) throws -> AppSettingCandidatesResult)?
+    let write: Write
+    let afterWrite: AfterWrite?
+    let afterSet: AfterSet?
+    let candidateProvider: ((AppSettingCandidateRequest) throws -> AppSettingCandidatesResult)?
     /// Optional resolver used by `op=options` to pick a default agent filter when the
     /// caller omits `agent=`. Only settings that opt in (currently `context_builder.model`)
     /// scope their default candidates to a specific backend; other model settings
     /// continue to return candidates across all available backends.
-    let defaultOptionsAgent: (@MainActor (GlobalSettingsStore) -> AgentProviderKind?)?
+    let defaultOptionsAgent: ((GlobalSettingsStore) -> AgentProviderKind?)?
 
     init(
         key: String,
@@ -504,13 +497,13 @@ private struct AppSettingDefinition: @unchecked Sendable {
         allowedValues: [String]?,
         valueFormat: String? = nil,
         allowedItems: [String]? = nil,
-        read: @escaping @MainActor (GlobalSettingsStore) -> Value,
+        read: @escaping (GlobalSettingsStore) -> Value,
         validate: @escaping (Value) throws -> Value,
-        write: @escaping @MainActor (GlobalSettingsStore, Value) throws -> Void,
-        afterWrite: (@MainActor (GlobalSettingsStore, Value, NotificationCenter) -> Void)?,
-        afterSet: (@MainActor (GlobalSettingsStore, Value, Bool, NotificationCenter) -> Void)? = nil,
-        candidateProvider: (@MainActor (AppSettingCandidateRequest) throws -> AppSettingCandidatesResult)? = nil,
-        defaultOptionsAgent: (@MainActor (GlobalSettingsStore) -> AgentProviderKind?)? = nil
+        write: @escaping Write,
+        afterWrite: AfterWrite?,
+        afterSet: AfterSet? = nil,
+        candidateProvider: ((AppSettingCandidateRequest) throws -> AppSettingCandidatesResult)? = nil,
+        defaultOptionsAgent: ((GlobalSettingsStore) -> AgentProviderKind?)? = nil
     ) {
         self.key = key
         self.group = group
@@ -1029,9 +1022,9 @@ private enum AppSettingsMCPRegistry {
         group: String,
         label: String? = nil,
         description: String,
-        read: @escaping @MainActor (GlobalSettingsStore) -> Value,
-        write: @escaping @MainActor (GlobalSettingsStore, Value) throws -> Void,
-        afterWrite: (@MainActor (GlobalSettingsStore, Value, NotificationCenter) -> Void)? = nil
+        read: @escaping (GlobalSettingsStore) -> Value,
+        write: @escaping AppSettingDefinition.Write,
+        afterWrite: AppSettingDefinition.AfterWrite? = nil
     ) -> AppSettingDefinition {
         AppSettingDefinition(
             key: key,
@@ -1053,9 +1046,9 @@ private enum AppSettingsMCPRegistry {
         label: String? = nil,
         description: String,
         allowedValues: [String],
-        read: @escaping @MainActor (GlobalSettingsStore) -> Value,
-        write: @escaping @MainActor (GlobalSettingsStore, Value) throws -> Void,
-        afterWrite: (@MainActor (GlobalSettingsStore, Value, NotificationCenter) -> Void)? = nil
+        read: @escaping (GlobalSettingsStore) -> Value,
+        write: @escaping AppSettingDefinition.Write,
+        afterWrite: AppSettingDefinition.AfterWrite? = nil
     ) -> AppSettingDefinition {
         AppSettingDefinition(
             key: key,
@@ -1077,9 +1070,9 @@ private enum AppSettingsMCPRegistry {
         label: String? = nil,
         description: String,
         allowedValues: [Int],
-        read: @escaping @MainActor (GlobalSettingsStore) -> Value,
-        write: @escaping @MainActor (GlobalSettingsStore, Value) throws -> Void,
-        afterWrite: (@MainActor (GlobalSettingsStore, Value, NotificationCenter) -> Void)? = nil
+        read: @escaping (GlobalSettingsStore) -> Value,
+        write: @escaping AppSettingDefinition.Write,
+        afterWrite: AppSettingDefinition.AfterWrite? = nil
     ) -> AppSettingDefinition {
         let allowedValueStrings = allowedValues.map(String.init)
         return AppSettingDefinition(
@@ -1102,9 +1095,9 @@ private enum AppSettingsMCPRegistry {
         label: String? = nil,
         description: String,
         maxLength: Int,
-        read: @escaping @MainActor (GlobalSettingsStore) -> Value,
-        write: @escaping @MainActor (GlobalSettingsStore, Value) throws -> Void,
-        afterWrite: (@MainActor (GlobalSettingsStore, Value, NotificationCenter) -> Void)? = nil
+        read: @escaping (GlobalSettingsStore) -> Value,
+        write: @escaping AppSettingDefinition.Write,
+        afterWrite: AppSettingDefinition.AfterWrite? = nil
     ) -> AppSettingDefinition {
         AppSettingDefinition(
             key: key,
@@ -1127,9 +1120,9 @@ private enum AppSettingsMCPRegistry {
         description: String,
         maxLength: Int,
         allowEmpty: Bool,
-        read: @escaping @MainActor (GlobalSettingsStore) -> Value,
-        write: @escaping @MainActor (GlobalSettingsStore, Value) throws -> Void,
-        afterWrite: (@MainActor (GlobalSettingsStore, Value, NotificationCenter) -> Void)? = nil
+        read: @escaping (GlobalSettingsStore) -> Value,
+        write: @escaping AppSettingDefinition.Write,
+        afterWrite: AppSettingDefinition.AfterWrite? = nil
     ) -> AppSettingDefinition {
         AppSettingDefinition(
             key: key,
@@ -1146,10 +1139,10 @@ private enum AppSettingsMCPRegistry {
     }
 
     private static func oracleRosterSetting(
-        read: @escaping @MainActor (GlobalSettingsStore) -> Value,
-        write: @escaping @MainActor (GlobalSettingsStore, Value) throws -> Void,
-        afterWrite: (@MainActor (GlobalSettingsStore, Value, NotificationCenter) -> Void)? = nil,
-        candidateProvider: (@MainActor (AppSettingCandidateRequest) throws -> AppSettingCandidatesResult)? = nil
+        read: @escaping (GlobalSettingsStore) -> Value,
+        write: @escaping AppSettingDefinition.Write,
+        afterWrite: AppSettingDefinition.AfterWrite? = nil,
+        candidateProvider: ((AppSettingCandidateRequest) throws -> AppSettingCandidatesResult)? = nil
     ) -> AppSettingDefinition {
         let descriptor = OracleRosterSettingsDescriptor.additional
         return AppSettingDefinition(
@@ -1182,11 +1175,11 @@ private enum AppSettingsMCPRegistry {
         group: String,
         label: String? = nil,
         description: String,
-        read: @escaping @MainActor (GlobalSettingsStore) -> Value,
-        write: @escaping @MainActor (GlobalSettingsStore, Value) throws -> Void,
-        afterWrite: (@MainActor (GlobalSettingsStore, Value, NotificationCenter) -> Void)? = nil,
-        candidateProvider: (@MainActor (AppSettingCandidateRequest) throws -> AppSettingCandidatesResult)? = nil,
-        defaultOptionsAgent: (@MainActor (GlobalSettingsStore) -> AgentProviderKind?)? = nil
+        read: @escaping (GlobalSettingsStore) -> Value,
+        write: @escaping AppSettingDefinition.Write,
+        afterWrite: AppSettingDefinition.AfterWrite? = nil,
+        candidateProvider: ((AppSettingCandidateRequest) throws -> AppSettingCandidatesResult)? = nil,
+        defaultOptionsAgent: ((GlobalSettingsStore) -> AgentProviderKind?)? = nil
     ) -> AppSettingDefinition {
         AppSettingDefinition(
             key: key,
@@ -1210,8 +1203,8 @@ private enum AppSettingsMCPRegistry {
         label: String? = nil,
         description: String,
         range: ClosedRange<Double>,
-        read: @escaping @MainActor (GlobalSettingsStore) -> Value,
-        write: @escaping @MainActor (GlobalSettingsStore, Value) throws -> Void
+        read: @escaping (GlobalSettingsStore) -> Value,
+        write: @escaping AppSettingDefinition.Write
     ) -> AppSettingDefinition {
         AppSettingDefinition(
             key: key,
@@ -1454,7 +1447,7 @@ private enum AppSettingsMCPRegistry {
 
     private static func fileSystemPreferencesDidChangeHook(
         key: String
-    ) -> @MainActor (GlobalSettingsStore, Value, NotificationCenter) -> Void {
+    ) -> AppSettingDefinition.AfterWrite {
         { store, _, notificationCenter in
             store.postFileSystemPreferencesDidChange(key: key, notificationCenter: notificationCenter)
         }
@@ -1505,7 +1498,6 @@ private enum AppSettingsMCPRegistry {
         }
     }
 
-    @MainActor
     static func fontScaleCandidates(
         request: AppSettingCandidateRequest
     ) throws -> AppSettingCandidatesResult {
@@ -1535,7 +1527,6 @@ private enum AppSettingsMCPRegistry {
 
     /// Returns raw-value candidates for app-level compose/planning model settings.
     /// These settings store `AIModel.rawValue` strings, not agent-run model IDs.
-    @MainActor
     static func aiModelRawCandidates(
         request: AppSettingCandidateRequest
     ) throws -> AppSettingCandidatesResult {
@@ -1626,7 +1617,6 @@ private enum AppSettingsMCPRegistry {
     /// `AgentModelCatalog` discovery data. Task labels such as explore/engineer/pair/design
     /// are intentionally excluded — they are higher-level `agent_run model_id` aliases and
     /// are not valid values for these settings.
-    @MainActor
     static func agentModelRawCandidates(
         request: AppSettingCandidateRequest
     ) throws -> AppSettingCandidatesResult {

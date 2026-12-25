@@ -10,12 +10,6 @@ import RepoPromptWorkspaceContext
 // MARK: - MCP Tool helpers (moved from MCPServerViewModel)
 
 extension OracleViewModel {
-    private static let iso8601Formatter: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
-
     @MainActor
     func resolveOracleStartExecution(
         mode: String,
@@ -1003,57 +997,21 @@ extension OracleViewModel {
         )
     }
 
-    /// Full implementation of **chat_list** MCP tool.
+    /// Chats that `oracle_utils` lists.
     @MainActor
-    func tool_chatList(args: [String: Value]) async throws -> [String: Value] {
-        let limit = args["limit"]?.intValue ?? 10
-
-        // Get active workspace
+    func tool_chatList(_ request: MCPOracleToolService.SessionsRequest) async throws -> [String: Value] {
         guard let workspace = workspaceManager.activeWorkspace else {
-            return ["chats": .array([])]
+            return ["chats": .array([]), "action": .string("list")]
         }
-
-        let scope = requestedChatInspectionScope(from: args)
-        let resolvedTabID = try resolvedInspectionTabID(from: args)
-        if scope == .tab, resolvedTabID == nil {
+        let tabID = request.inTab ? request.tabID ?? promptViewModel.activeComposeTabID : nil
+        if request.inTab, tabID == nil {
             throw ChatToolError.invalidParams("scope=tab requires an active compose tab or an explicit context_id")
         }
-
-        // Get recent sessions from ChatDataService
-        let metadataList = try await chatData.recentSessions(
-            for: workspace,
-            limit: limit,
-            composeTabID: resolvedTabID
+        let chats = try await chatData.recentSessions(for: workspace, limit: request.limit, composeTabID: tabID)
+        return MCPOracleToolService.sessionsReply(
+            chats, inTab: request.inTab, tabID: tabID, shown: currentSessionID,
+            active: { workspaceManager.activeChatSessionID(forTabID: $0) }
         )
-
-        let formatter = Self.iso8601Formatter
-
-        // Convert to Value array - only expose short IDs
-        let chatsArray = metadataList.map { meta -> Value in
-            let activeForTab = meta.composeTabID.flatMap { workspaceManager.activeChatSessionID(forTabID: $0) } == meta.id
-            var chatDict: [String: Value] = [
-                "id": .string(meta.shortID), // Only expose short ID
-                "name": .string(meta.name),
-                "last_modified": .string(formatter.string(from: meta.lastModified)),
-                "message_count": .int(meta.messageCount),
-                "selected_files": .array(meta.selectedFilePaths.map { path in Value.string(path) }),
-                "is_current": .bool(meta.id == currentSessionID),
-                "is_active_for_tab": .bool(activeForTab)
-            ]
-            if let tabID = meta.composeTabID {
-                chatDict["context_id"] = .string(tabID.uuidString)
-            }
-            return .object(chatDict)
-        }
-
-        var result: [String: Value] = [
-            "chats": .array(chatsArray),
-            "scope": .string(scope.rawValue)
-        ]
-        if let resolvedTabID {
-            result["context_id"] = .string(resolvedTabID.uuidString)
-        }
-        return result
     }
 
     // MARK: - Headless Generation (Plan & Question)

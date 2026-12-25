@@ -74,6 +74,48 @@ final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
         diagnostics.isSecurePermissionStorageDegraded
     }
 
+    struct DirectProviderPermissionSummary: Equatable {
+        let label: String
+        let levelTitle: String
+        let isWarning: Bool
+
+        var text: String {
+            "\(label): \(levelTitle)"
+        }
+    }
+
+    /// Lightweight one-line summary of a provider's effective direct-agent permission level
+    /// without reading MCP server configs from disk.
+    func directPermissionSummary(for providerID: AgentProviderBindingID) -> DirectProviderPermissionSummary {
+        _ = revision
+        let resolvedDefaults = bindingService?.preferences.defaults ?? defaults
+        let resolvedSecure = bindingService?.preferences.securePermissions ?? securePermissions
+        let label = (providerID == .codex || providerID == .claude)
+            ? "Permissions & Runtime"
+            : "Permissions"
+        let level: AgentProviderPermissionLevelID = switch providerID {
+        case .codex:
+            .codex(CodexAgentToolPreferences.permissionLevel(defaults: resolvedDefaults, secureStore: resolvedSecure))
+        case .claude:
+            .claude(ClaudeAgentToolPreferences.permissionLevel(defaults: resolvedDefaults, secureStore: resolvedSecure))
+        case .openCode:
+            .openCode(OpenCodeAgentToolPreferences.permissionLevel(defaults: resolvedDefaults, secureStore: resolvedSecure))
+        case .antigravity:
+            .antigravity(AntigravityAgentToolPreferences.permissionLevel(defaults: resolvedDefaults, secureStore: resolvedSecure))
+        case .cursor:
+            .cursor(CursorAgentToolPreferences.permissionLevel(defaults: resolvedDefaults, secureStore: resolvedSecure))
+        case .grokBuild:
+            .grokBuild(GrokBuildAgentToolPreferences.permissionLevel(defaults: resolvedDefaults, secureStore: resolvedSecure))
+        case .devin:
+            .devin(DevinAgentToolPreferences.permissionLevel(defaults: resolvedDefaults, secureStore: resolvedSecure))
+        }
+        return DirectProviderPermissionSummary(
+            label: label,
+            levelTitle: level.displayName,
+            isWarning: level.isWarning
+        )
+    }
+
     /// Provider-native controls snapshot for editable direct-agent settings rows.
     /// Returns `nil` when the VM was constructed without a binding service (preview /
     /// unit-test fallback contexts).

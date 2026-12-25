@@ -454,6 +454,24 @@ extension AgentModeViewModel {
         var armingState: AgentTranscriptAutoFollowArmingState = .armed
     }
 
+    /// Immutable value snapshot of the currently visible tab's presentation state fetched across
+    /// the session boundary during display refresh (at most one in-flight request per window).
+    struct AgentVisibleTabPresentationSnapshot: Equatable {
+        let tabID: UUID
+        let sessionActivationGeneration: Int
+        let presentationScope: AgentSessionPresentationScope?
+        let presentation: AgentTranscriptPresentationSnapshot
+        let followBindingState: ActiveTranscriptFollowBindingState
+        let activeBashLiveExecutionByItemID: [UUID: BashLiveExecutionState]
+        let runtimeFooterByItemID: [UUID: AgentMessageRuntimeFooter]
+        let archivedBlocks: [AgentTranscriptRenderBlock]
+        let displayMaskRevision: UInt64
+        let restorationRecoveryNotice: AgentSessionRestorationRecoveryNotice?
+        let runState: AgentSessionRunState
+        let runningStatusText: String?
+        let activeAgentRunStartedAt: Date?
+    }
+
     struct ActivePermissionChromeState: Equatable {
         let permissionProfile: AgentPermissionProfile
         let isSubagent: Bool
@@ -628,15 +646,6 @@ extension AgentModeViewModel {
         case unchanged
         case confirmationRequired(ExecutionLocationChangeConfirmation)
         case blocked(String)
-    }
-
-    /// Exact routed provider request that initiated an external binding mutation.
-    /// This is transient execution identity, never durable binding authority.
-    struct WorktreeBindingMutationInvocationIdentity: Equatable {
-        let connectionID: UUID
-        let sessionID: UUID
-        let runID: UUID
-        let provider: AgentProviderKind
     }
 
     typealias WorktreeBindingTransitionIntent = AgentSessionWorktreeRuntime.Intent

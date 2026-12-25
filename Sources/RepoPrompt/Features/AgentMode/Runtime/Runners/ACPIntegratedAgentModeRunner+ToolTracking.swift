@@ -667,13 +667,38 @@ extension ACPIntegratedAgentModeRunner {
 
         static func testExplicitSelectedModel(
             agentKind: AgentProviderKind,
-            modelString: String?
+            modelString: String?,
+            resolvedModelSnapshot: ModelSnapshotResolver = {
+                AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: $0)
+            }
         ) throws -> String? {
-            try explicitSelectedModel(agentKind: agentKind, modelString: modelString)
+            try explicitSelectedModel(
+                agentKind: agentKind,
+                modelString: modelString,
+                resolvedModelSnapshot: resolvedModelSnapshot
+            )
         }
     #endif
 
     // MARK: - Provider Stream Tool Event Handling
+
+    private static func fallbackDefaultModelRaw(
+        for agentKind: AgentProviderKind,
+        snapshot: ACPDiscoveredSessionModels
+    ) -> String {
+        switch agentKind {
+        case .antigravity, .devin:
+            snapshot.preferredModelRaw ?? ""
+        case .grokBuild:
+            AgentModel.defaultModel.rawValue
+        case .openCode:
+            snapshot.preferredModelRaw ?? AgentModel.defaultModel.rawValue
+        case .cursor:
+            AgentModel.cursorAuto.rawValue
+        default:
+            AgentModel.defaultModel.rawValue
+        }
+    }
 
     func syncACPSelectedModelFromRegistryIfNeeded(
         agentKind: AgentProviderKind,
@@ -681,7 +706,7 @@ extension ACPIntegratedAgentModeRunner {
     ) -> Bool {
         guard let providerID = agentKind.acpProviderID,
               providerID != .cursor,
-              let snapshot = AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: providerID)
+              let snapshot = resolvedModelSnapshot(providerID)
         else {
             return false
         }
@@ -698,7 +723,7 @@ extension ACPIntegratedAgentModeRunner {
             return true
         }
         if !snapshot.contains(rawModel: session.selectedModelRaw) {
-            session.selectedModelRaw = AgentModelCatalog.defaultModelRaw(for: agentKind)
+            session.selectedModelRaw = Self.fallbackDefaultModelRaw(for: agentKind, snapshot: snapshot)
             return true
         }
         return false

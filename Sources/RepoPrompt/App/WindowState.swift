@@ -430,7 +430,10 @@ class WindowState: ObservableObject {
         guard !isClosing else { return }
         let manager = windowStatesManager ?? WindowStatesManager.shared
         if !manager.isTerminating, preservingOversightIntent {
-            AgentSessionLinkRuntimeBridge.shared.noteOversightWindowClosing(windowID: windowID)
+            let closingWindowID = windowID
+            Task {
+                await AgentSessionLinkRuntimeBridge.shared.noteOversightWindowClosing(windowID: closingWindowID)
+            }
         }
         isClosing = true
         // Runs a waiting refresh while this window still has its sessions.
@@ -694,13 +697,18 @@ class WindowState: ObservableObject {
         windowStatesManager = manager
 
         let compositionSpan = StartupPhaseLog.begin(.windowComposition, window: windowID)
+        let savedRestoreEntry = manager.restoreCoordinator.savedEntry(windowID: windowID)
+        let restoredToolsExplicitlyDisabled = savedRestoreEntry.map { entry in
+            entry.mcpToolsEnabled == false && !(entry.lastFocusedAt == nil && (entry.isMiniaturized == true || entry.isSelectedTab == false))
+        } ?? false
         let composition = WindowStateCompositionFactory.make(
             windowID: windowID,
             sharedMCPService: mcpTransport ?? Self.sharedMCPService,
             deferWindowTools: sceneSample != nil,
-            restoredToolsRequest: manager.restoreCoordinator.savedEntry(windowID: windowID).map {
+            restoredToolsRequest: savedRestoreEntry.map {
                 $0.mcpToolsEnabled ?? GlobalSettingsStore.shared.mcpAutoStart()
             },
+            restoredToolsExplicitlyDisabled: restoredToolsExplicitlyDisabled,
             domainRuntime: domainRuntimeOverride,
             contextBuilderProviderFactory: contextBuilderProviderFactory,
             keyManager: injectedKeyManager ?? manager.keyManager,
@@ -752,7 +760,8 @@ class WindowState: ObservableObject {
         promptManager.resolveClosedTabMCPContextPurge = { [weak self] in
             guard let self, WindowStatesManager.shared.hasWindow(id: windowID) else { return nil }
             return { [window = self] tabID in
-                window.mcpServer.purgeClosedTabContext(route: window.mcpServer.routeResources, tabID: tabID)
+                window.mcpServer.gitArtifactAdvertisementRegistry.removeTab(tabID: tabID)
+                window.mcpServer.routeResources.purgeClosedTabBindings(tabID: tabID)
             }
         }
 

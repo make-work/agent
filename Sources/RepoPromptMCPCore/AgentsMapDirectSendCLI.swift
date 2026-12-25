@@ -4,7 +4,7 @@ import RepoPromptShared
 
 enum AgentsMapSendMethod: MCP.Method {
     static let name = AgentsMapDirectSend.method
-    typealias Parameters = AgentsMapDirectSend.Request
+    typealias Parameters = AgentsMapDirectSend.Document
     typealias Result = AgentsMapDirectSend.Response
 }
 
@@ -19,6 +19,11 @@ package enum AgentsMapDirectSendCLI {
         case notSent
         case unsupportedMethod
         case outcomeUnknown
+    }
+
+    enum OutboundRequest: Sendable {
+        case agentsMap(AgentsMapDirectSend.Document)
+        case externalClient(ExternalClientSend.Request)
     }
 
     package static func run(validArguments: Bool, externalClient: Bool = false) async -> Int32 {
@@ -52,17 +57,75 @@ package enum AgentsMapDirectSendCLI {
         return document
     }
 
-    private static func exchange(_ document: Data, externalClient: Bool) async -> AgentsMapDirectSend.Response {
-        let request: AgentsMapDirectSend.Request
-        let externalRequest: ExternalClientSend.Request?
+    private enum ReplyShape {
+        case lookup
+        case pending
+        case receipt
+    }
+
+    private struct OperationShape {
+        enum Kind {
+            case resolve
+            case revoke
+            case pending
+            case receiptShaped
+        }
+
+        let id: UUID?
+        let kind: Kind
+        let unknownBeforeSend: Bool
+        let unknownOnUncertainOutcome: Bool
+
+        var replyShape: ReplyShape {
+            switch kind {
+            case .resolve, .revoke: .lookup
+            case .pending: .pending
+            case .receiptShaped: .receipt
+            }
+        }
+
+        func accepts(_ reply: AgentsMapDirectSend.Response) -> Bool {
+            switch (kind, reply) {
+            case let (.resolve, .resolve(status, _, _)):
+                status != .revoked
+            case let (.revoke, .resolve(status, _, _)):
+                status != .ready
+            case (.pending, .pending):
+                true
+            case let (.receiptShaped, .receipt(replyID, _, _, _, _, _, _, _)):
+                replyID == id
+            default:
+                false
+            }
+        }
+    }
+
+    static func exchange(
+        _ document: Data,
+        externalClient: Bool,
+        send: (@Sendable (OutboundRequest) async throws -> AgentsMapDirectSend.Response)? = nil
+    ) async -> AgentsMapDirectSend.Response {
+        let outbound: OutboundRequest
+        let shape: OperationShape
         do {
             if externalClient {
                 let decoded = try ExternalClientSend.Request.decodeDocument(document)
-                externalRequest = decoded
-                request = decoded.legacyIdentity
+                outbound = .externalClient(decoded)
+                shape = operationShape(for: decoded.legacyIdentity)
             } else {
-                externalRequest = nil
-                request = try .decodeDocument(document)
+                let decoded = try AgentsMapDirectSend.Document.decodeDocument(document)
+                outbound = .agentsMap(decoded)
+                switch decoded {
+                case let .request(request, _):
+                    shape = operationShape(for: request)
+                case .revoke:
+                    shape = OperationShape(
+                        id: nil,
+                        kind: .revoke,
+                        unknownBeforeSend: false,
+                        unknownOnUncertainOutcome: true
+                    )
+                }
             }
         } catch {
             let code: AgentsMapDirectSend.Reason.Code = if case AgentsMapDirectSend.ValidationError.unsupportedVersion = error {
@@ -75,23 +138,24 @@ package enum AgentsMapDirectSendCLI {
                   let object = (try? JSONSerialization.jsonObject(with: document)) as? [String: Any]
             else { return failure(code) }
             let id = (object["request_id"] as? String).flatMap(UUID.init(uuidString:))
-            return failure(code, id: id, resolve: object["op"] as? String == "resolve", unknown: object["op"] as? String == "receipt")
+            let op = object["op"] as? String
+            let replyShape: ReplyShape = if op == "resolve" || (!externalClient && op == "revoke") {
+                .lookup
+            } else if !externalClient && op == "pending" {
+                .pending
+            } else {
+                .receipt
+            }
+            return failure(code, id: id, shape: replyShape, unknown: op == "receipt")
         }
 
-        let id: UUID?
-        let resolve: Bool
-        let receipt: Bool
-        switch request {
-        case .resolve:
-            (id, resolve, receipt) = (nil, true, false)
-        case let .submit(requestID, _, _):
-            (id, resolve, receipt) = (requestID, false, false)
-        case let .receipt(requestID, _):
-            (id, resolve, receipt) = (requestID, false, true)
+        if let send {
+            return await executeSend(outbound: outbound, shape: shape, send: send)
         }
 
         let session = InteractiveMCPClientSession(
-            sessionToken: UUID().uuidString, clientName: externalClient ? ExternalClientSend.clientName : AgentsMapDirectSend.clientName
+            sessionToken: UUID().uuidString,
+            clientName: externalClient ? ExternalClientSend.clientName : AgentsMapDirectSend.clientName
         )
         do {
             try await session.connect(fetchInitialTools: false, deadline: ContinuousClock.now.advanced(by: .seconds(5)))
@@ -106,45 +170,79 @@ package enum AgentsMapDirectSendCLI {
             default:
                 .transportNotSent
             }
-            return failure(code, id: id, resolve: resolve, unknown: receipt)
+            return failure(code, id: shape.id, shape: shape.replyShape, unknown: shape.unknownBeforeSend)
         }
 
-        let response: AgentsMapDirectSend.Response
-        do {
-            let reply = if let externalRequest {
+        let response = await executeSend(outbound: outbound, shape: shape) { request in
+            switch request {
+            case let .agentsMap(document):
+                try await session.sendAgentsMapRequest(document)
+            case let .externalClient(externalRequest):
                 try await session.sendExternalClientRequest(externalRequest)
-            } else {
-                try await session.sendAgentsMapRequest(request)
             }
-            switch reply {
-            case .resolve where resolve:
-                response = reply
-            case let .receipt(replyID, _, _, _, _, _, _, _) where !resolve && replyID == id:
-                response = reply
-            default:
-                response = failure(.outcomeUnknown, id: id, resolve: resolve, unknown: !resolve)
-            }
-        } catch MCPError.methodNotFound {
-            response = failure(.unsupportedMethod, id: id, resolve: resolve, unknown: receipt)
-        } catch CallFailure.notSent {
-            response = failure(.transportNotSent, id: id, resolve: resolve, unknown: receipt)
-        } catch {
-            response = failure(.outcomeUnknown, id: id, resolve: resolve, unknown: !resolve)
         }
         await session.disconnect()
         return response
     }
 
+    private static func executeSend(
+        outbound: OutboundRequest,
+        shape: OperationShape,
+        send: (OutboundRequest) async throws -> AgentsMapDirectSend.Response
+    ) async -> AgentsMapDirectSend.Response {
+        do {
+            let reply = try await send(outbound)
+            if shape.accepts(reply) {
+                return reply
+            }
+            return failure(
+                .outcomeUnknown,
+                id: shape.id,
+                shape: shape.replyShape,
+                unknown: shape.unknownOnUncertainOutcome
+            )
+        } catch MCPError.methodNotFound {
+            return failure(.unsupportedMethod, id: shape.id, shape: shape.replyShape, unknown: shape.unknownBeforeSend)
+        } catch CallFailure.notSent {
+            return failure(.transportNotSent, id: shape.id, shape: shape.replyShape, unknown: shape.unknownBeforeSend)
+        } catch {
+            return failure(
+                .outcomeUnknown,
+                id: shape.id,
+                shape: shape.replyShape,
+                unknown: shape.unknownOnUncertainOutcome
+            )
+        }
+    }
+
+    private static func operationShape(for request: AgentsMapDirectSend.Request) -> OperationShape {
+        switch request {
+        case .resolve:
+            OperationShape(id: nil, kind: .resolve, unknownBeforeSend: false, unknownOnUncertainOutcome: false)
+        case .pending:
+            OperationShape(id: nil, kind: .pending, unknownBeforeSend: false, unknownOnUncertainOutcome: false)
+        case let .submit(requestID, _, _, _), let .respond(requestID, _, _, _),
+             let .stop(requestID, _, _), let .create(requestID, _, _):
+            OperationShape(id: requestID, kind: .receiptShaped, unknownBeforeSend: false, unknownOnUncertainOutcome: true)
+        case let .receipt(requestID, _):
+            OperationShape(id: requestID, kind: .receiptShaped, unknownBeforeSend: true, unknownOnUncertainOutcome: true)
+        }
+    }
+
     private static func failure(
-        _ code: AgentsMapDirectSend.Reason.Code, id: UUID? = nil, resolve: Bool = false, unknown: Bool = false
+        _ code: AgentsMapDirectSend.Reason.Code, id: UUID? = nil, shape: ReplyShape = .receipt, unknown: Bool = false
     ) -> AgentsMapDirectSend.Response {
         let reason = AgentsMapDirectSend.Reason(code, acceptanceUnknown: unknown)
-        if resolve {
+        switch shape {
+        case .lookup:
             return .resolve(status: .error, target: nil, reason: reason)
+        case .pending:
+            return .pending(status: .error, target: nil, interaction: nil, reason: reason)
+        case .receipt:
+            return .receipt(
+                id: id, status: .error, accepted: false, persisted: false, dispatched: false,
+                transcriptItemID: nil, target: nil, reason: reason
+            )
         }
-        return .receipt(
-            id: id, status: .error, accepted: false, persisted: false, dispatched: false,
-            transcriptItemID: nil, target: nil, reason: reason
-        )
     }
 }

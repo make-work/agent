@@ -466,12 +466,12 @@ package final class OracleBackgroundInvocationRegistry {
     private var activeSingles: [UUID: UUID] = [:]
     private var singleInvocations: [SingleHandle: UUID] = [:]
     private var singleHandlesByChat: [UUID: Set<SingleHandle>] = [:]
-    private let now: () -> Date
+    private let now: @Sendable () -> Date
 
     private let deletionFence: DeletionFence?
 
     package init(
-        now: @escaping () -> Date = Date.init,
+        now: @escaping @Sendable () -> Date = Date.init,
         deletionFence: DeletionFence? = nil
     ) {
         self.now = now

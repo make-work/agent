@@ -72,16 +72,16 @@ package enum AgentRunCancellationOrigin: Equatable {
 ///
 /// Authority: usage accounting (host-side projection of provider activity).
 package struct AgentRunUsageAccountingHooks {
-    package let estimateRuntimeTokens: (String) -> Int
-    package let addUserInputTokensToActiveNonCodexTurn: (Int, AgentTabSession) -> Void
-    package let startNonCodexTurnAccountingIfNeeded: (AgentTabSession, String, _ consumesQueuedEstimate: Bool) -> Void
-    package let finalizeNonCodexTurnUsage: (AgentTabSession, Int?, Int?, Int?) -> Void
+    package let estimateRuntimeTokens: @MainActor (String) -> Int
+    package let addUserInputTokensToActiveNonCodexTurn: @MainActor (Int, AgentTabSession) -> Void
+    package let startNonCodexTurnAccountingIfNeeded: @MainActor (AgentTabSession, String, _ consumesQueuedEstimate: Bool) -> Void
+    package let finalizeNonCodexTurnUsage: @MainActor (AgentTabSession, Int?, Int?, Int?) -> Void
 
     package init(
-        estimateRuntimeTokens: @escaping (String) -> Int,
-        addUserInputTokensToActiveNonCodexTurn: @escaping (Int, AgentTabSession) -> Void,
-        startNonCodexTurnAccountingIfNeeded: @escaping (AgentTabSession, String, Bool) -> Void,
-        finalizeNonCodexTurnUsage: @escaping (AgentTabSession, Int?, Int?, Int?) -> Void
+        estimateRuntimeTokens: @escaping @MainActor (String) -> Int,
+        addUserInputTokensToActiveNonCodexTurn: @escaping @MainActor (Int, AgentTabSession) -> Void,
+        startNonCodexTurnAccountingIfNeeded: @escaping @MainActor (AgentTabSession, String, Bool) -> Void,
+        finalizeNonCodexTurnUsage: @escaping @MainActor (AgentTabSession, Int?, Int?, Int?) -> Void
     ) {
         self.estimateRuntimeTokens = estimateRuntimeTokens
         self.addUserInputTokensToActiveNonCodexTurn = addUserInputTokensToActiveNonCodexTurn
@@ -94,21 +94,21 @@ package struct AgentRunUsageAccountingHooks {
 ///
 /// Authority: persistence/durable turn resources.
 package struct AgentRunAttachmentLifecycleHooks {
-    package let reserveAttachmentsForTurn: ([AgentFileAttachment], AgentTabSession) -> UUID?
-    package let markAttachmentsConsumed: (AgentTabSession, UUID?) -> Void
-    package let stageConsumedAttachmentFilesForDeferredCleanup: ([AgentFileAttachment], AgentTabSession) -> Void
-    package let consumeDeferredAttachmentCleanup: (AgentTabSession, Bool) -> Void
-    package let finalizeAttachmentsForTurn: (AgentTabSession, UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void
+    package let reserveAttachmentsForTurn: @MainActor ([AgentFileAttachment], AgentTabSession) -> UUID?
+    package let markAttachmentsConsumed: @MainActor (AgentTabSession, UUID?) -> Void
+    package let stageConsumedAttachmentFilesForDeferredCleanup: @MainActor ([AgentFileAttachment], AgentTabSession) -> Void
+    package let consumeDeferredAttachmentCleanup: @MainActor (AgentTabSession, Bool) -> Void
+    package let finalizeAttachmentsForTurn: @MainActor (AgentTabSession, UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void
     /// Capture before a steer's write; call once the provider may have received its files.
-    package let steerFilesConsumer: ([AgentFileAttachment], AgentTabSession, AgentRunOwnership) -> @MainActor () -> Void
+    package let steerFilesConsumer: @MainActor ([AgentFileAttachment], AgentTabSession, AgentRunOwnership) -> @MainActor () -> Void
 
     package init(
-        reserveAttachmentsForTurn: @escaping ([AgentFileAttachment], AgentTabSession) -> UUID?,
-        markAttachmentsConsumed: @escaping (AgentTabSession, UUID?) -> Void,
-        stageConsumedAttachmentFilesForDeferredCleanup: @escaping ([AgentFileAttachment], AgentTabSession) -> Void,
-        consumeDeferredAttachmentCleanup: @escaping (AgentTabSession, Bool) -> Void,
-        finalizeAttachmentsForTurn: @escaping (AgentTabSession, UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void,
-        steerFilesConsumer: @escaping ([AgentFileAttachment], AgentTabSession, AgentRunOwnership) -> @MainActor () -> Void = { _, _, _ in {} }
+        reserveAttachmentsForTurn: @escaping @MainActor ([AgentFileAttachment], AgentTabSession) -> UUID?,
+        markAttachmentsConsumed: @escaping @MainActor (AgentTabSession, UUID?) -> Void,
+        stageConsumedAttachmentFilesForDeferredCleanup: @escaping @MainActor ([AgentFileAttachment], AgentTabSession) -> Void,
+        consumeDeferredAttachmentCleanup: @escaping @MainActor (AgentTabSession, Bool) -> Void,
+        finalizeAttachmentsForTurn: @escaping @MainActor (AgentTabSession, UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void,
+        steerFilesConsumer: @escaping @MainActor ([AgentFileAttachment], AgentTabSession, AgentRunOwnership) -> @MainActor () -> Void = { _, _, _ in {} }
     ) {
         self.reserveAttachmentsForTurn = reserveAttachmentsForTurn
         self.markAttachmentsConsumed = markAttachmentsConsumed
@@ -128,12 +128,12 @@ package struct AgentRunAttachmentLifecycleHooks {
 /// Authority: host binding/state observation projection. Never
 /// authoritative for run lifecycle decisions.
 package struct AgentRunBindingObservationHooks {
-    package let updateBindings: (AgentTabSession) -> Void
-    package let providerResolvedDefaultModel: (_ session: AgentTabSession, _ sourceRowID: UUID, _ previousModel: String, _ ownership: AgentRunOwnership) -> Void
+    package let updateBindings: @MainActor (AgentTabSession) -> Void
+    package let providerResolvedDefaultModel: @MainActor (_ session: AgentTabSession, _ sourceRowID: UUID, _ previousModel: String, _ ownership: AgentRunOwnership) -> Void
 
     package init(
-        updateBindings: @escaping (AgentTabSession) -> Void,
-        providerResolvedDefaultModel: @escaping (_ session: AgentTabSession, _ sourceRowID: UUID, _ previousModel: String, _ ownership: AgentRunOwnership) -> Void
+        updateBindings: @escaping @MainActor (AgentTabSession) -> Void,
+        providerResolvedDefaultModel: @escaping @MainActor (_ session: AgentTabSession, _ sourceRowID: UUID, _ previousModel: String, _ ownership: AgentRunOwnership) -> Void
     ) {
         self.updateBindings = updateBindings
         self.providerResolvedDefaultModel = providerResolvedDefaultModel
@@ -144,22 +144,22 @@ package struct AgentRunBindingObservationHooks {
 ///
 /// Authority: transcript projection.
 package struct AgentRunTranscriptProjectionHooks {
-    package let handleHeadlessStreamResult: (AIStreamResult, AgentTabSession, UUID, UUID) async -> Void
-    package let finalizeStreamingItems: (AgentTabSession) -> Void
-    package let finalizePendingToolCalls: (AgentTabSession, AgentSessionRunState) -> Void
-    package let finalizePendingToolCallsWithUpperBound: (AgentTabSession, AgentSessionRunState, Int?) -> Void
-    package let flushPendingAssistantDelta: (AgentTabSession) -> Void
-    package let beginClaudeProviderOutputSegment: (AgentTabSession) -> Void
-    package let clearPendingAssistantDelta: (AgentTabSession) -> Void
+    package let handleHeadlessStreamResult: @MainActor (AIStreamResult, AgentTabSession, UUID, UUID) async -> Void
+    package let finalizeStreamingItems: @MainActor (AgentTabSession) -> Void
+    package let finalizePendingToolCalls: @MainActor (AgentTabSession, AgentSessionRunState) -> Void
+    package let finalizePendingToolCallsWithUpperBound: @MainActor (AgentTabSession, AgentSessionRunState, Int?) -> Void
+    package let flushPendingAssistantDelta: @MainActor (AgentTabSession) -> Void
+    package let beginClaudeProviderOutputSegment: @MainActor (AgentTabSession) -> Void
+    package let clearPendingAssistantDelta: @MainActor (AgentTabSession) -> Void
 
     package init(
-        handleHeadlessStreamResult: @escaping (AIStreamResult, AgentTabSession, UUID, UUID) async -> Void,
-        finalizeStreamingItems: @escaping (AgentTabSession) -> Void,
-        finalizePendingToolCalls: @escaping (AgentTabSession, AgentSessionRunState) -> Void,
-        finalizePendingToolCallsWithUpperBound: @escaping (AgentTabSession, AgentSessionRunState, Int?) -> Void,
-        flushPendingAssistantDelta: @escaping (AgentTabSession) -> Void,
-        beginClaudeProviderOutputSegment: @escaping (AgentTabSession) -> Void,
-        clearPendingAssistantDelta: @escaping (AgentTabSession) -> Void
+        handleHeadlessStreamResult: @escaping @MainActor (AIStreamResult, AgentTabSession, UUID, UUID) async -> Void,
+        finalizeStreamingItems: @escaping @MainActor (AgentTabSession) -> Void,
+        finalizePendingToolCalls: @escaping @MainActor (AgentTabSession, AgentSessionRunState) -> Void,
+        finalizePendingToolCallsWithUpperBound: @escaping @MainActor (AgentTabSession, AgentSessionRunState, Int?) -> Void,
+        flushPendingAssistantDelta: @escaping @MainActor (AgentTabSession) -> Void,
+        beginClaudeProviderOutputSegment: @escaping @MainActor (AgentTabSession) -> Void,
+        clearPendingAssistantDelta: @escaping @MainActor (AgentTabSession) -> Void
     ) {
         self.handleHeadlessStreamResult = handleHeadlessStreamResult
         self.finalizeStreamingItems = finalizeStreamingItems
@@ -202,20 +202,20 @@ package struct AgentSessionLinkDecoratedAgentMessage {
 ///
 /// Authority: approval/interaction brokerage.
 package struct AgentRunInteractionHooks {
-    package let cancelPendingQuestion: (AgentTabSession) -> Void
-    package let cancelPendingApproval: (AgentTabSession) -> Void
-    package let cancelPendingApplyEditsReview: (AgentTabSession, String) -> Void
-    package let cancelPendingWorktreeMergeReview: (AgentTabSession, String) -> Void
-    package let publishPendingApprovalChange: (AgentTabSession) -> Void
-    package var drainPendingEffects: (AgentTabSession) async -> Void
+    package let cancelPendingQuestion: @MainActor (AgentTabSession) -> Void
+    package let cancelPendingApproval: @MainActor (AgentTabSession) -> Void
+    package let cancelPendingApplyEditsReview: @MainActor (AgentTabSession, String) -> Void
+    package let cancelPendingWorktreeMergeReview: @MainActor (AgentTabSession, String) -> Void
+    package let publishPendingApprovalChange: @MainActor (AgentTabSession) -> Void
+    package var drainPendingEffects: @MainActor (AgentTabSession) async -> Void
 
     package init(
-        cancelPendingQuestion: @escaping (AgentTabSession) -> Void,
-        cancelPendingApproval: @escaping (AgentTabSession) -> Void,
-        cancelPendingApplyEditsReview: @escaping (AgentTabSession, String) -> Void,
-        cancelPendingWorktreeMergeReview: @escaping (AgentTabSession, String) -> Void,
-        publishPendingApprovalChange: @escaping (AgentTabSession) -> Void = { _ in },
-        drainPendingEffects: @escaping (AgentTabSession) async -> Void = { _ in }
+        cancelPendingQuestion: @escaping @MainActor (AgentTabSession) -> Void,
+        cancelPendingApproval: @escaping @MainActor (AgentTabSession) -> Void,
+        cancelPendingApplyEditsReview: @escaping @MainActor (AgentTabSession, String) -> Void,
+        cancelPendingWorktreeMergeReview: @escaping @MainActor (AgentTabSession, String) -> Void,
+        publishPendingApprovalChange: @escaping @MainActor (AgentTabSession) -> Void = { _ in },
+        drainPendingEffects: @escaping @MainActor (AgentTabSession) async -> Void = { _ in }
     ) {
         self.cancelPendingQuestion = cancelPendingQuestion
         self.cancelPendingApproval = cancelPendingApproval
@@ -232,15 +232,15 @@ package struct AgentRunInteractionHooks {
 /// Authority: canonical lifecycle command/event adaptation. The terminal
 /// commit barrier drives these exactly once per settled run attempt.
 package struct AgentRunTerminalSettlementHooks {
-    package let prepareTerminalPublication: (AgentTabSession) -> Void
-    package let makeTerminalPublicationEnvelope: (
+    package let prepareTerminalPublication: @MainActor (AgentTabSession) -> Void
+    package let makeTerminalPublicationEnvelope: @MainActor (
         AgentTabSession,
         AgentRunOwnership,
         AgentSessionRunState,
         UUID?,
         DomainAgentRunSnapshot.FailureReason?
     ) -> AgentRunTerminalPublicationEnvelope?
-    package let publishTerminalCommit: (
+    package let publishTerminalCommit: @MainActor (
         AgentTabSession,
         AgentRunTerminalCommitRevision,
         AgentRunEpochTransitionKind?
@@ -253,15 +253,15 @@ package struct AgentRunTerminalSettlementHooks {
     ) -> Void
 
     package init(
-        prepareTerminalPublication: @escaping (AgentTabSession) -> Void,
-        makeTerminalPublicationEnvelope: @escaping (
+        prepareTerminalPublication: @escaping @MainActor (AgentTabSession) -> Void,
+        makeTerminalPublicationEnvelope: @escaping @MainActor (
             AgentTabSession,
             AgentRunOwnership,
             AgentSessionRunState,
             UUID?,
             DomainAgentRunSnapshot.FailureReason?
         ) -> AgentRunTerminalPublicationEnvelope?,
-        publishTerminalCommit: @escaping (
+        publishTerminalCommit: @escaping @MainActor (
             AgentTabSession,
             AgentRunTerminalCommitRevision,
             AgentRunEpochTransitionKind?
@@ -284,15 +284,15 @@ package struct AgentRunTerminalSettlementHooks {
 ///
 /// Authority: lifecycle command issuance back into the host.
 package struct AgentRunContinuationHooks {
-    package let startFollowUpRun: (AgentTabSession, AgentTabSession.PendingInstruction) -> Void
-    package let startTypedACPFollowUpRun: (AgentTabSession, AgentTabSession.PendingInstruction) -> Void
+    package let startFollowUpRun: @MainActor (AgentTabSession, AgentTabSession.PendingInstruction) -> Void
+    package let startTypedACPFollowUpRun: @MainActor (AgentTabSession, AgentTabSession.PendingInstruction) -> Void
     /// Wakes MCP waiters once a steering instruction has actually been delivered to the provider.
-    package let signalMCPInstructionDelivered: (_ session: AgentTabSession) async -> Void
+    package let signalMCPInstructionDelivered: @MainActor (_ session: AgentTabSession) async -> Void
 
     package init(
-        startFollowUpRun: @escaping (AgentTabSession, AgentTabSession.PendingInstruction) -> Void,
-        startTypedACPFollowUpRun: @escaping (AgentTabSession, AgentTabSession.PendingInstruction) -> Void,
-        signalMCPInstructionDelivered: @escaping (_ session: AgentTabSession) async -> Void
+        startFollowUpRun: @escaping @MainActor (AgentTabSession, AgentTabSession.PendingInstruction) -> Void,
+        startTypedACPFollowUpRun: @escaping @MainActor (AgentTabSession, AgentTabSession.PendingInstruction) -> Void,
+        signalMCPInstructionDelivered: @escaping @MainActor (_ session: AgentTabSession) async -> Void
     ) {
         self.startFollowUpRun = startFollowUpRun
         self.startTypedACPFollowUpRun = startTypedACPFollowUpRun
@@ -368,7 +368,7 @@ package extension AgentRunCoreHooks {
         barrier: AgentRunTerminalCommitBarrier,
         opening: AgentRunOpeningInput? = nil,
         returnWaiting: @MainActor () -> Void = {},
-        prepareProviderState: @escaping () -> (@MainActor () async -> Void)? = { nil }
+        prepareProviderState: @escaping @MainActor () -> (@MainActor () async -> Void)? = { nil }
     ) async {
         await commitUnsent(.init(
             binding: bindTerminalSession(session),

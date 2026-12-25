@@ -21,15 +21,63 @@ final class AgentSessionAttachmentRuntime {
         }
     }
 
+    /// Returns whether the failures were shown as a composer notice rather than transcript rows.
+    static func presentAttachmentFailures(_ messages: [String], to session: AgentTabSession) -> Bool {
+        // Streaming providers can still own the last transcript row during settlement.
+        if session.runState.isActive || session.activeRunOwnership != nil || session.terminalCommitInProgress {
+            session.attachmentNotice = (UUID(), messages.joined(separator: "\n"))
+            return true
+        }
+        for message in messages {
+            session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
+        }
+        return false
+    }
+
+    static func acknowledgeAttachmentNotice(_ id: UUID, for session: AgentTabSession) -> Bool {
+        guard session.attachmentNotice?.id == id else { return false }
+        session.attachmentNotice = nil
+        return true
+    }
+
+    static func removePendingFileAttachments(for session: AgentTabSession, where shouldRemove: (AgentFileAttachment) -> Bool) -> Bool {
+        let kept = session.pendingFileAttachments.filter { !shouldRemove($0) }
+        guard kept.count != session.pendingFileAttachments.count else { return false }
+        session.pendingFileAttachments = kept
+        session.isDirty = true
+        return true
+    }
+
+    static func removePendingTaggedFiles(for session: AgentTabSession, where shouldRemove: (AgentTaggedFileAttachment) -> Bool) -> Bool {
+        let kept = session.pendingTaggedFileAttachments.filter { !shouldRemove($0) }
+        guard kept.count != session.pendingTaggedFileAttachments.count else { return false }
+        session.pendingTaggedFileAttachments = kept
+        session.isDirty = true
+        return true
+    }
+
+    static func syncPendingTaggedFiles(for session: AgentTabSession, withDraft text: String) -> Bool {
+        guard !session.pendingTaggedFileAttachments.isEmpty else { return false }
+        let tokens = Set(AgentSessionProviderInputRuntime.extractTaggedPaths(from: text).map(AgentSessionProviderInputRuntime.unescapeTaggedPath(_:)))
+        return removePendingTaggedFiles(for: session) { attachment in
+            let normalizedPath = AgentSessionProviderInputRuntime.unescapeTaggedPath(attachment.relativePath)
+            let normalizedDisplayName = AgentSessionProviderInputRuntime.unescapeTaggedPath(attachment.displayName)
+            return !tokens.contains(normalizedPath) && !tokens.contains(normalizedDisplayName)
+        }
+    }
+
     struct Configuration {
-        let location: (AgentTabSession) -> AgentSessionAttachmentLocation?
-        let locationIsCurrent: (AgentSessionAttachmentLocation, AgentTabSession) async -> Bool
+        typealias LocationProvider = @MainActor (AgentTabSession) -> AgentSessionAttachmentLocation?
+        typealias LocationValidator = @MainActor (AgentSessionAttachmentLocation, AgentTabSession) async -> Bool
+
+        let location: LocationProvider
+        let locationIsCurrent: LocationValidator
         /// Legacy reservations already own their move destination, even after presentation
         /// changes. Canonical storage additionally requires a fresh authority read before IO.
         var requiresCurrentLocationBeforeIO = false
 
         static func canonical(
-            location: @escaping (AgentTabSession) -> AgentSessionAttachmentLocation?
+            location: @escaping LocationProvider
         ) -> Self {
             .init(location: location, locationIsCurrent: { captured, session in
                 guard let current = location(session) else { return false }
@@ -42,7 +90,7 @@ final class AgentSessionAttachmentRuntime {
     var configuration: Configuration?
     var clearsConsumedFiles = true
     var limits: AgentSessionAttachmentStore.Limits = .standard
-    var invalidatePreviews: (([String]) -> Void)?
+    var invalidatePreviews: (@Sendable ([String]) -> Void)?
     private struct Retention {
         let task: Task<Void, Never>
         let sessionID: UUID
@@ -159,7 +207,7 @@ final class AgentSessionAttachmentRuntime {
         let store = AgentSessionAttachmentStore(rootURL: root, limits: limits)
         let restoration = session.currentRestorationBindingToken
         let token = UUID()
-        let task = Task { @MainActor [self, scope, session] in
+        let task = Task { [self, scope, session] in
             defer {
                 retentionTasks[token] = nil
                 scope.noteSettlementChanged()
@@ -206,7 +254,7 @@ final class AgentSessionAttachmentRuntime {
         let binding = session.persistentSessionBindingIdentity
         let restoration = session.currentRestorationBindingToken
         let token = UUID()
-        let task = Task { @MainActor [self, scope, session] in
+        let task = Task { [self, scope, session] in
             defer {
                 retentionTasks[token] = nil
                 scope.noteSettlementChanged()

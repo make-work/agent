@@ -139,7 +139,7 @@ package struct AgentSessionLinkCompactRequest: Equatable {
 /// sessions. Observer liveness and the target window's real teardown state are therefore facts the
 /// cross-window host must supply; the target view model previously asserted `isClosing: false`
 /// unconditionally, which is exactly the fact it cannot know.
-package struct AgentSessionLinkSendLiveness: Equatable {
+package struct AgentSessionLinkSendLiveness: Equatable, Sendable {
     /// The granted observer incarnation still exists byte-for-byte.
     package let observerEndpointIsLive: Bool
     /// The granted target incarnation still exists byte-for-byte.
@@ -179,7 +179,7 @@ package typealias AgentSessionLinkSendLivenessProbe = @MainActor () -> AgentSess
 
 /// Result of the authorization linearization fence, mirrored into the app layer so the target's
 /// MainActor never awaits the domain actor's own types.
-package enum AgentSessionLinkSendCommitOutcome: Equatable {
+package enum AgentSessionLinkSendCommitOutcome: Equatable, Sendable {
     case committed
     case linkRevoked
     /// A managed delivery lost the user's management delegation before the fence.
@@ -214,7 +214,7 @@ package enum AgentSessionLinkSendCommitOutcome: Equatable {
 // MARK: - Outcomes
 
 /// Why a send settled without delivering. Raw values are the wire-stable `result` strings.
-package enum AgentSessionLinkSendFailure: String, Equatable, Error {
+package enum AgentSessionLinkSendFailure: String, Equatable, Error, Sendable {
     case workflowUnavailable = "workflow_unavailable"
     case endpointInvalidated = "endpoint_invalidated"
     case endpointHost = "endpoint_host"
@@ -469,7 +469,7 @@ package enum AgentSessionLinkSendTransactionOutcome: Equatable {
 // MARK: - Provider envelope
 
 /// Which fixed RepoPrompt-authored framing surrounds one cross-session body.
-package enum AgentSessionLinkMessageFraming: Equatable {
+package enum AgentSessionLinkMessageFraming: Equatable, Sendable {
     /// Ordinary attributed coordination (`send`). Byte-for-byte the historical envelope.
     case coordination
     /// Direction from an overseer the user delegated management of this session to (`steer`).
@@ -810,5 +810,58 @@ package enum AgentSessionLinkMessageDigest {
         SHA256.hash(data: Data("agent_session_link.stop/v1".utf8))
             .map { String(format: "%02x", $0) }
             .joined()
+    }
+}
+
+// MARK: - Target commands
+
+/// Named target-side command for one attributed cross-session send.
+package struct AgentSessionLinkSendCommand {
+    package let candidate: AgentSessionLinkEndpointCandidate
+    package let request: AgentSessionLinkSendRequest
+    package let liveness: AgentSessionLinkSendLivenessProbe
+
+    package init(
+        candidate: AgentSessionLinkEndpointCandidate,
+        request: AgentSessionLinkSendRequest,
+        liveness: @escaping AgentSessionLinkSendLivenessProbe
+    ) {
+        self.candidate = candidate
+        self.request = request
+        self.liveness = liveness
+    }
+}
+
+/// Named target-side command for one managed cross-session steer.
+package struct AgentSessionLinkSteerCommand {
+    package let candidate: AgentSessionLinkEndpointCandidate
+    package let request: AgentSessionLinkSendRequest
+    package let liveness: AgentSessionLinkSendLivenessProbe
+
+    package init(
+        candidate: AgentSessionLinkEndpointCandidate,
+        request: AgentSessionLinkSendRequest,
+        liveness: @escaping AgentSessionLinkSendLivenessProbe
+    ) {
+        self.candidate = candidate
+        self.request = request
+        self.liveness = liveness
+    }
+}
+
+/// Named target-side command for one overseer-requested context compaction.
+package struct AgentSessionLinkCompactCommand {
+    package let candidate: AgentSessionLinkEndpointCandidate
+    package let request: AgentSessionLinkCompactRequest
+    package let liveness: AgentSessionLinkSendLivenessProbe
+
+    package init(
+        candidate: AgentSessionLinkEndpointCandidate,
+        request: AgentSessionLinkCompactRequest,
+        liveness: @escaping AgentSessionLinkSendLivenessProbe
+    ) {
+        self.candidate = candidate
+        self.request = request
+        self.liveness = liveness
     }
 }

@@ -88,7 +88,7 @@ extension CodexAgentModeCoordinator {
                 state: .durablyQueued(queueID: submission.queueID)
             )
         } else if session.mcpControlContext != nil {
-            Task { @MainActor [mcpRuntime, weak session] in
+            Task { [mcpRuntime, weak session] in
                 guard let session else { return }
                 await mcpRuntime?.signalMCPInstructionDelivered(for: session)
             }
@@ -107,7 +107,7 @@ extension CodexAgentModeCoordinator {
         queueID: UUID
     ) {
         guard session.codexFallbackPumpTask == nil else { return }
-        session.codexFallbackPumpTask = Task { @MainActor [weak self, weak session] in
+        session.codexFallbackPumpTask = Task { [weak self, weak session] in
             defer { session?.codexFallbackPumpTask = nil }
             guard let self, let session else { return }
             await pumpCodexFallbackIfAuthoritativelyIdle(session: session, queueID: queueID)
@@ -1338,7 +1338,7 @@ extension CodexAgentModeCoordinator {
               head.id == providerSuccessor.id,
               case .eligibleForSuccessor = head.state
         else { return }
-        session.codexFallbackSuccessorRetryTask = Task { @MainActor [weak self, weak session] in
+        session.codexFallbackSuccessorRetryTask = Task { [weak self, weak session] in
             defer { session?.codexFallbackSuccessorRetryTask = nil }
             var retryDelayNanos: UInt64 = 10_000_000
             var attempts = 0
@@ -1399,9 +1399,9 @@ extension CodexAgentModeCoordinator {
         case .compact:
             !session.runState.isActive && hasKnownCodexThread(session)
         case .goal:
-            CodexGoalSupport.isEnabled
+            featurePreferences().goalSupportEnabled
         case .computerUse:
-            CodexComputerUseWorkflow.isEnabled
+            featurePreferences().computerUseEnabled
         }
     }
 

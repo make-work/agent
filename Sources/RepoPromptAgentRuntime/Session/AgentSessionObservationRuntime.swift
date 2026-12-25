@@ -2,7 +2,7 @@ import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-package enum AgentSourceItemsMutation {
+package enum AgentSourceItemsMutation: Sendable {
     case append(index: Int, itemKind: AgentChatItemKind)
     case replace(index: Int, previousKind: AgentChatItemKind, currentKind: AgentChatItemKind)
     case mutate(index: Int, itemKind: AgentChatItemKind)
@@ -50,7 +50,7 @@ package enum AgentSourceItemsMutation {
     }
 }
 
-package struct AgentPendingSourceItemsMutationSummary: Equatable {
+package struct AgentPendingSourceItemsMutationSummary: Equatable, Sendable {
     package var earliestChangedIndex: Int
     package var latestChangedIndex: Int
     package var containsRemoval: Bool
@@ -118,7 +118,7 @@ package struct AgentPendingSourceItemsMutationSummary: Equatable {
 @MainActor
 package final class AgentSessionObservationRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
-    package var coalescesDerivedRefresh: () -> Bool = { true }
+    package var coalescesDerivedRefresh: @MainActor () -> Bool = { true }
 
     private struct RunningRebuild {
         let build: Task<AgentSessionTranscriptRefreshRuntime.RebuildOutput, Never>

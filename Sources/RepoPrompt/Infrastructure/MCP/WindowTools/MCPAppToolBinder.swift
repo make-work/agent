@@ -26,7 +26,7 @@ final class MCPAppToolBinder {
     private let windowID: Int
     private let executeTool: ExecuteTool
 
-    init(windowID: Int, executeTool: @escaping ExecuteTool) {
+    nonisolated init(windowID: Int, executeTool: @escaping ExecuteTool) {
         self.windowID = windowID
         self.executeTool = executeTool
     }

@@ -55,7 +55,116 @@ extension WorkspaceFileContextStore {
         if shown != shownRootsSubject.value {
             shownRootsSubject.send(shown)
         }
+        if !shown.isEmpty {
+            ensureSliceRebaseWorkerStarted()
+        }
     }
+
+    /// Ensures this store's single off-main `WorkspaceSliceRebaseWorker` is running and bound to its lifetime.
+    @discardableResult
+    package func ensureSliceRebaseWorkerStarted() -> WorkspaceSliceRebaseWorker {
+        let storeID = ObjectIdentifier(self)
+        let installed = WorkspaceSliceRebaseWorkerRegistry.installIfAbsent(storeID: storeID) {
+            WorkspaceSliceRebaseWorker(store: self)
+        }
+        if installed.didInstall {
+            attachSliceRebaseWorkerStream(
+                worker: installed.worker,
+                storeID: storeID,
+                workerID: installed.workerID
+            )
+        }
+        return installed.worker
+    }
+
+    /// Returns this store's off-main slice-rebase worker if it has already been started.
+    package func sliceRebaseWorkerIfStarted() -> WorkspaceSliceRebaseWorker? {
+        WorkspaceSliceRebaseWorkerRegistry.existingWorker(for: ObjectIdentifier(self))
+    }
+
+    /// Waits off-main until the store's slice-rebase worker has processed `throughGeneration` for `rootID`.
+    /// Clamps to the store's actual applied-index generation so synthetic test events never block.
+    package func waitForSliceRebaseWorker(
+        rootID: UUID,
+        rootLifetimeID: UUID? = nil,
+        throughGeneration: UInt64
+    ) async -> WorkspaceSliceRebaseBatchSummary? {
+        guard let worker = sliceRebaseWorkerIfStarted() else { return nil }
+        let publishedGeneration = appliedIndexGenerationsByRootID[rootID] ?? 0
+        let targetGeneration = min(throughGeneration, publishedGeneration)
+        guard targetGeneration > 0 else { return nil }
+        return await worker.waitForHandled(
+            rootID: rootID,
+            rootLifetimeID: rootLifetimeID,
+            throughGeneration: targetGeneration
+        )
+    }
+
+    /// Waits off-main until the store's slice-rebase worker has processed `throughGeneration`
+    /// for `rootID`, returning all cached summaries in `(afterGeneration ... throughGeneration]`
+    /// in generation order.
+    package func waitForSliceRebaseWorkerSummaries(
+        rootID: UUID,
+        rootLifetimeID: UUID? = nil,
+        afterGeneration: UInt64,
+        throughGeneration: UInt64
+    ) async -> [WorkspaceSliceRebaseBatchSummary] {
+        guard let worker = sliceRebaseWorkerIfStarted() else { return [] }
+        let publishedGeneration = appliedIndexGenerationsByRootID[rootID] ?? 0
+        let targetGeneration = min(throughGeneration, publishedGeneration)
+        guard targetGeneration > 0 else { return [] }
+        return await worker.waitForHandledSummaries(
+            rootID: rootID,
+            rootLifetimeID: rootLifetimeID,
+            afterGeneration: afterGeneration,
+            throughGeneration: targetGeneration
+        )
+    }
+
+    private func attachSliceRebaseWorkerStream(
+        worker: WorkspaceSliceRebaseWorker,
+        storeID: ObjectIdentifier,
+        workerID: UUID
+    ) {
+        let streamID = UUID()
+        let stream = AsyncStream<WorkspaceAppliedIndexBatchEvent> { continuation in
+            appliedIndexContinuations[streamID] = continuation
+            continuation.onTermination = { [weak self, worker, storeID, workerID] _ in
+                WorkspaceSliceRebaseWorkerRegistry.remove(storeID: storeID, workerID: workerID)
+                Task {
+                    await worker.stop()
+                    await self?.removeAppliedIndexContinuation(id: streamID)
+                }
+            }
+        }
+        Task(priority: .utility) {
+            await worker.start(stream: stream)
+        }
+    }
+
+    #if DEBUG
+        @discardableResult
+        package func configureSliceRebaseWorkerForTesting(
+            sliceCoordinator: SelectionSliceCoordinator
+        ) async -> WorkspaceSliceRebaseWorker {
+            let storeID = ObjectIdentifier(self)
+            let worker = WorkspaceSliceRebaseWorker(store: self, sliceCoordinator: sliceCoordinator)
+            let replacement = WorkspaceSliceRebaseWorkerRegistry.replace(storeID: storeID, worker: worker)
+            if let previous = replacement.previous {
+                await previous.stop()
+            }
+            attachSliceRebaseWorkerStream(
+                worker: worker,
+                storeID: storeID,
+                workerID: replacement.workerID
+            )
+            return worker
+        }
+
+        package func hasRegisteredSliceRebaseWorkerForTesting() -> Bool {
+            WorkspaceSliceRebaseWorkerRegistry.hasRegisteredWorker(for: ObjectIdentifier(self))
+        }
+    #endif
 
     package func rootRecords(forRootFolderPaths rootFolderPaths: [String], includeSystemRoots: Bool = true) -> [WorkspaceRootRecord] {
         let standardizedRootPaths = Set(rootFolderPaths.map { ($0 as NSString).standardizingPath })
@@ -116,6 +225,7 @@ extension WorkspaceFileContextStore {
     }
 
     package func startWatchingRoot(id rootID: UUID) async throws {
+        ensureSliceRebaseWorkerStarted()
         let state = try state(for: rootID)
         let key = WatcherInfrastructureKey(rootID: rootID, lifetimeID: state.lifetimeID)
         let demandGeneration = (explicitWatcherDemandGenerationByKey[key] ?? 0) &+ 1
@@ -506,6 +616,7 @@ extension WorkspaceFileContextStore {
         key: WatcherInfrastructureKey
     ) async throws -> WorkspaceFileSystemIngressCoordinator.Subscription? {
         guard isRootLifetimeCurrent(rootID: key.rootID, expectedLifetimeID: key.lifetimeID) else { return nil }
+        ensureSliceRebaseWorkerStarted()
         let root = state.root
         let diagnosticRootToken = state.service.diagnosticRootToken
         let publisherIngressCoordinator = publisherIngressCoordinator
@@ -1285,6 +1396,7 @@ extension WorkspaceFileContextStore {
     }
 
     func observeRepositoryExcludes(rootID: UUID) async throws {
+        ensureSliceRebaseWorkerStarted()
         guard let state = rootStatesByID[rootID],
               let layout = try repositoryExcludeLayout(for: state)
         else { return }

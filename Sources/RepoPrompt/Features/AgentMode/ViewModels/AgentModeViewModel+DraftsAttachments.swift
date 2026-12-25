@@ -124,7 +124,7 @@ extension AgentModeViewModel {
         let session = sessions[tabID]
         let targetAgent = session?.selectedAgent ?? (tabID == currentTabID ? selectedAgent : nil)
         guard targetAgent == .codexExec else { return nil }
-        let draftText = draftTextOverride ?? session?.draftText ?? tabDraftText[tabID] ?? ""
+        let draftText = draftTextOverride ?? session?.draftText ?? tabDraftText[tabID]?.text ?? ""
         guard let token = AgentSessionProviderInputRuntime.extractSlashSkillTokens(from: draftText).first else { return nil }
         let normalizedName = token.name.lowercased()
         guard normalizedName == CodexAgentModeCoordinator.NativeSlashCommand.goal.rawValue else { return nil }
@@ -197,25 +197,22 @@ extension AgentModeViewModel {
         let binding = session.persistentSessionBindingIdentity
         let bindingGeneration = session.bindingTransitionGeneration
         let hold = session.beginDraftAttachmentIntake()
-        let intake = Task { @MainActor [weak self, weak session] in
+        // Holds the session until the import ends: a file added while its chat is deleted goes to the tab.
+        let intake = Task { @MainActor [weak self] in
             defer { hold.cancel() }
             var succeeded = false
             defer { completion?(succeeded) }
             await previousIntake?.value
-            guard let self, let session, admission(), sessions[tabID] === session,
-                  session.persistentSessionBindingIdentity == binding,
-                  session.bindingTransitionGeneration == bindingGeneration,
+            guard let self, admission(), acceptsAttachments(session, binding, bindingGeneration),
                   attachmentWorkspaceDirectoryURL() == workspaceDirectory else { return }
-            let pending = session.pendingFileAttachments
+            let pending = (sessions[tabID] ?? session).pendingFileAttachments + (tabDraftText[tabID]?.attachments ?? [])
             let outcome = await Task.detached(priority: .userInitiated) {
                 Self.importAttachments(urls: urls, pending: pending, store: store, workspaceDirectory: workspaceDirectory)
             }.value
             #if DEBUG
                 await Self.attachmentIntakeDidImportForTesting?(tabID)
             #endif
-            guard admission(), sessions[tabID] === session,
-                  session.persistentSessionBindingIdentity == binding,
-                  session.bindingTransitionGeneration == bindingGeneration,
+            guard admission(), acceptsAttachments(session, binding, bindingGeneration),
                   attachmentWorkspaceDirectoryURL() == workspaceDirectory
             else {
                 store.clearConsumedLocalFiles(outcome.imported, workspaceDirectory: workspaceDirectory)
@@ -246,28 +243,28 @@ extension AgentModeViewModel {
 
     private func publishAttachmentFailures(_ messages: [String], to session: TabSession) {
         guard !messages.isEmpty else { return }
-        // Streaming providers can still own the last transcript row during settlement.
-        if session.runState.isActive || session.activeRunOwnership != nil || session.terminalCommitInProgress {
-            session.attachmentNotice = (UUID(), messages.joined(separator: "\n"))
+        if AgentSessionAttachmentRuntime.presentAttachmentFailures(messages, to: session) {
             if session.tabID == currentTabID { syncComposerUIState(tabID: session.tabID) }
             return
-        }
-        for message in messages {
-            session.appendItem(AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex))
         }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: session)
     }
 
-    /// Publishes into the exact session the admission fence just revalidated; it never looks the tab up
-    /// again, so it cannot create or reach a replacement runtime.
+    /// The composer a file was added in is still there. While its chat is deleted, the tab is enough.
+    private func acceptsAttachments(
+        _ session: TabSession, _ binding: AgentPersistentSessionBindingIdentity?, _ generation: UInt64
+    ) -> Bool {
+        if draftRuntime.isLeaving(session) { return workspaceManager?.composeTab(with: session.tabID) != nil }
+        return sessions[session.tabID] === session && session.persistentSessionBindingIdentity == binding
+            && session.bindingTransitionGeneration == generation
+    }
+
+    /// Follows the admission fence without a wait, so it cannot create or reach a replacement runtime.
     private func commitAttachmentIntake(_ outcome: AgentAttachmentIntakeOutcome, loaderMessages: [String], to session: TabSession) {
-        publishAttachmentFailures(loaderMessages + outcome.failures.map(Self.attachmentFailureMessage), to: session)
+        publishAttachmentFailures(loaderMessages + outcome.failures.map(Self.attachmentFailureMessage), to: sessions[session.tabID] ?? session)
         guard !outcome.imported.isEmpty else { return }
-        session.pendingFileAttachments.append(contentsOf: outcome.imported)
-        session.isDirty = true
-        updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: session)
+        draftRuntime.attach(outcome.imported, tabID: session.tabID)
     }
 
     private nonisolated static func importAttachments(
@@ -356,13 +353,11 @@ extension AgentModeViewModel {
         guard allowsAttachmentIntake(session) else { return nil }
         let binding = session.persistentSessionBindingIdentity
         let generation = session.bindingTransitionGeneration
-        let isCurrent: @MainActor () -> Bool = { [weak self, weak session] in
-            guard let self, let session else { return false }
-            return sessions[tabID] === session
+        let isCurrent: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return acceptsAttachments(session, binding, generation)
                 && workspaceManager?.activeWorkspaceID == workspaceID
                 && attachmentWorkspaceDirectoryURL() == workspaceDirectory
-                && session.persistentSessionBindingIdentity == binding
-                && session.bindingTransitionGeneration == generation
                 && allowsAttachmentIntake(session)
                 && admission()
         }
@@ -385,17 +380,17 @@ extension AgentModeViewModel {
         admission: @escaping @MainActor () -> Bool = { true }
     ) async -> Bool {
         // A delayed intake must not recreate a tab removed while its files loaded.
-        guard !urls.isEmpty || !failures.isEmpty,
-              let session = sessions[tabID], allowsAttachmentIntake(session), admission()
+        guard !urls.isEmpty || !failures.isEmpty, admission(),
+              let session = sessions[tabID] ?? workspaceManager?.composeTab(with: tabID).map({ _ in self.session(for: tabID) }),
+              allowsAttachmentIntake(session)
         else { return false }
         if let reason = imageAttachmentBlockReason(tabID: tabID) {
             reportImageAttachmentBlocked(reason, tabID: tabID)
             return false
         }
-        await attachFiles(tabID: tabID, urls: urls, failures: failures, admission: { [weak self, weak session] in
-            guard let self, let session else { return false }
-            return sessions[tabID] === session
-                && allowsAttachmentIntake(session)
+        await attachFiles(tabID: tabID, urls: urls, failures: failures, admission: { [weak self] in
+            guard let self else { return false }
+            return allowsAttachmentIntake(session)
                 && admission()
                 && imageAttachmentBlockReason(tabID: tabID) == nil
         }).value
@@ -403,8 +398,8 @@ extension AgentModeViewModel {
     }
 
     func acknowledgeAttachmentNotice(_ notice: AgentImageAttachmentNoticeProps, session: TabSession) {
-        guard sessions[notice.tabID] === session, session.attachmentNotice?.id == notice.id else { return }
-        session.attachmentNotice = nil
+        guard sessions[notice.tabID] === session,
+              AgentSessionAttachmentRuntime.acknowledgeAttachmentNotice(notice.id, for: session) else { return }
         if notice.tabID == currentTabID { syncComposerUIState(tabID: notice.tabID) }
     }
 
@@ -415,23 +410,14 @@ extension AgentModeViewModel {
 
     func removePendingFileAttachment(tabID: UUID, attachmentID: UUID) {
         let session = session(for: tabID)
-        let beforeCount = session.pendingFileAttachments.count
-        session.pendingFileAttachments.removeAll { $0.id == attachmentID }
-        guard session.pendingFileAttachments.count != beforeCount else {
-            return
-        }
-        session.isDirty = true
+        guard AgentSessionAttachmentRuntime.removePendingFileAttachments(for: session, where: { $0.id == attachmentID }) else { return }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
     }
 
     func clearPendingFileAttachments(tabID: UUID) {
         let session = session(for: tabID)
-        guard !session.pendingFileAttachments.isEmpty else {
-            return
-        }
-        session.pendingFileAttachments.removeAll()
-        session.isDirty = true
+        guard AgentSessionAttachmentRuntime.removePendingFileAttachments(for: session, where: { _ in true }) else { return }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
     }
@@ -441,17 +427,9 @@ extension AgentModeViewModel {
         guard !trimmedPath.isEmpty else { return }
         let normalizedPath = AgentSessionProviderInputRuntime.unescapeTaggedPath(trimmedPath)
         let session = session(for: tabID)
-        if session.pendingTaggedFileAttachments.contains(where: { $0.relativePath == normalizedPath }) {
-            return
-        }
         let name = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? normalizedPath
-        session.pendingTaggedFileAttachments.append(
-            AgentTaggedFileAttachment(relativePath: normalizedPath, displayName: name)
-        )
-        session.isDirty = true
-        updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: tabID)
+        draftRuntime.addPendingTaggedFile(.init(relativePath: normalizedPath, displayName: name), to: session)
     }
 
     @MainActor
@@ -467,28 +445,14 @@ extension AgentModeViewModel {
 
     func removePendingTaggedFile(tabID: UUID, attachmentID: UUID) {
         let session = session(for: tabID)
-        let beforeCount = session.pendingTaggedFileAttachments.count
-        session.pendingTaggedFileAttachments.removeAll { $0.id == attachmentID }
-        guard session.pendingTaggedFileAttachments.count != beforeCount else {
-            return
-        }
-        session.isDirty = true
+        guard AgentSessionAttachmentRuntime.removePendingTaggedFiles(for: session, where: { $0.id == attachmentID }) else { return }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
     }
 
     func syncPendingTaggedFilesFromDraft(tabID: UUID, text: String) {
         let session = session(for: tabID)
-        guard !session.pendingTaggedFileAttachments.isEmpty else { return }
-        let tokens = Set(AgentSessionProviderInputRuntime.extractTaggedPaths(from: text).map(AgentSessionProviderInputRuntime.unescapeTaggedPath(_:)))
-        let beforeCount = session.pendingTaggedFileAttachments.count
-        session.pendingTaggedFileAttachments.removeAll { attachment in
-            let normalizedPath = AgentSessionProviderInputRuntime.unescapeTaggedPath(attachment.relativePath)
-            let normalizedDisplayName = AgentSessionProviderInputRuntime.unescapeTaggedPath(attachment.displayName)
-            return !tokens.contains(normalizedPath) && !tokens.contains(normalizedDisplayName)
-        }
-        guard session.pendingTaggedFileAttachments.count != beforeCount else { return }
-        session.isDirty = true
+        guard AgentSessionAttachmentRuntime.syncPendingTaggedFiles(for: session, withDraft: text) else { return }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
     }

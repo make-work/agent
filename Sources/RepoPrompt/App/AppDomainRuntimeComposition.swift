@@ -33,10 +33,13 @@ private enum AppDomainRuntimeMetrics {
 /// Read providers and protected mutations remain app-owned until later milestones.
 final class AppDomainRuntimeComposition: Sendable {
     static let shared = AppDomainRuntimeComposition()
+    static let appEpoch = UUID()
 
-    @MainActor
-    static func makeAgentsMapDirectSendService() -> AgentsMapDirectSendService {
-        AgentsMapDirectSendService(resolve: AgentsMapDirectSendRouting.resolve, submit: AgentsMapDirectSendRouting.submit)
+    static func makeAgentsMapDirectSendService(
+        epoch: UUID = appEpoch,
+        connection: AgentsMapConnection = .shared
+    ) -> AgentsMapDirectSendService {
+        AgentsMapDirectSendService(epoch: epoch, connection: connection, backend: AgentsMapDirectSendRoutingBackend())
     }
 
     private static let legacyRuntimeDefaultKeys = [
@@ -149,7 +152,7 @@ final class AppDomainRuntimeComposition: Sendable {
             // their fallback references cannot accidentally retain the first fixture's runtime.
             let network = ServerNetworkManager.shared
             _ = AppGlobalMCPServiceComposition.shared
-            _ = AgentSessionLinkRuntimeBridge.shared
+            _ = await AgentSessionLinkRuntimeBridge.shared
             guard await !(network.isRunning()),
                   !WindowStatesManager.shared.allWindows.contains(where: \.mcpServer.windowToolsEnabled)
             else { throw RuntimeScopeError.ownersActive }

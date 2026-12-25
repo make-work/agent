@@ -99,3 +99,40 @@ package final class AgentSessionLinkStopSignal<Value> {
         return await withCheckedContinuation { continuations.append($0) }
     }
 }
+
+/// Named target-side command for one managed cross-session Stop.
+package struct AgentSessionLinkStopCommand {
+    package let candidate: AgentSessionLinkEndpointCandidate
+    package let request: AgentSessionLinkStopRequest
+    package let liveness: AgentSessionLinkSendLivenessProbe
+    package let queueHasCommittedDrain: AgentSessionLinkMainPredicate
+    package let withdrawInbound: AgentSessionLinkMainPredicate
+    package var teardownDeadlineSeconds: TimeInterval
+    package var auditDeadlineSeconds: TimeInterval
+    package var deadlineSleep: AgentSessionLinkDeadlineSleep
+    package var beforeCleanupTask: AgentSessionLinkMainVoid
+
+    package init(
+        candidate: AgentSessionLinkEndpointCandidate,
+        request: AgentSessionLinkStopRequest,
+        liveness: @escaping AgentSessionLinkSendLivenessProbe,
+        queueHasCommittedDrain: @escaping AgentSessionLinkMainPredicate,
+        withdrawInbound: @escaping AgentSessionLinkMainPredicate,
+        teardownDeadlineSeconds: TimeInterval = 30,
+        auditDeadlineSeconds: TimeInterval = 5,
+        deadlineSleep: @escaping AgentSessionLinkDeadlineSleep = { seconds in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+        },
+        beforeCleanupTask: @escaping AgentSessionLinkMainVoid = {}
+    ) {
+        self.candidate = candidate
+        self.request = request
+        self.liveness = liveness
+        self.queueHasCommittedDrain = queueHasCommittedDrain
+        self.withdrawInbound = withdrawInbound
+        self.teardownDeadlineSeconds = teardownDeadlineSeconds
+        self.auditDeadlineSeconds = auditDeadlineSeconds
+        self.deadlineSleep = deadlineSleep
+        self.beforeCleanupTask = beforeCleanupTask
+    }
+}

@@ -5,16 +5,13 @@ import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 extension AgentSessionLinkExecutionRuntime {
-    enum PeriodicIdleWakeChange {
-        case enabled(Bool)
-        case intervalSeconds(Int)
-    }
+    typealias PeriodicIdleWakeChange = AgentSessionLinkPeriodicIdleWakeChange
+    typealias WakePolicyChange = AgentSessionLinkWakePolicyChange
+    typealias WakePolicyCommand = AgentSessionLinkWakePolicyCommand
 
-    enum WakePolicyChange {
-        case automaticUpdates(Bool)
-        case selectedTargets(Set<UUID>)
-        case routineInterval(enabled: Bool, seconds: Int)
-        case periodicIdle(PeriodicIdleWakeChange)
+    @discardableResult
+    func perform(_ command: WakePolicyCommand) -> Bool {
+        setWakePolicy(command.change, for: command.endpoint)
     }
 
     /// Policy writes and the matching admission fences belong to the session's writer.
@@ -149,6 +146,7 @@ extension AgentSessionLinkExecutionRuntime {
         outbound: DomainAgentSessionLinkOutboundCommit?,
         isRouteCurrent: @MainActor () -> Bool
     ) async -> [String: Value]? {
+        let disabledTools = await ToolAvailability.disabledTools()
         let endpoint = origin.endpoint
         let bridge = AgentSessionLinkRuntimeBridge.shared
         guard !Task.isCancelled, !bridge.isFrozenForShutdown, isRouteCurrent(),
@@ -157,8 +155,8 @@ extension AgentSessionLinkExecutionRuntime {
               }), session.parentSessionID == nil, session.runState == .running, !session.terminalCommitInProgress,
               session.hasLoadedPersistedState,
               let command = admit(endpoint: endpoint), command.writer.session === session, command.isCurrent,
-              settings.allowsSelfWakeConfiguration(),
-              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.selfConfigureWake)
+              settings.sessionSettings().allowsSelfWakeConfiguration(),
+              !disabledTools.contains(MCPWindowToolName.selfConfigureWake)
         else { return nil }
         let routineSelection = patch.routineSeconds.map {
             AgentSessionLinkRoutineWakeInterval.pickerSelection($0, retaining: session.oversight.routineWakeIntervalSeconds)

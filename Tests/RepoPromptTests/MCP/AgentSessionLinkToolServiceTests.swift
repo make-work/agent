@@ -5136,7 +5136,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         func testDashboardProjectionTracksSourceReplacementRemovalAndWindowMode() async throws {
             try await withFixture { fixture in
                 let server = fixture.contextA.window.mcpServer
-                _ = await server.setWindowToolsEnabled(true)
+                XCTAssertTrue(server.windowToolsEnabled)
                 let windowID = fixture.contextA.window.windowID
                 func connection(window: Int?, tool: String?, sequence: UInt64 = 1) -> MCPService.DashboardConnection {
                     let scopes = tool.map { [ConnectionDashboardActiveToolScope(windowID: windowID, toolName: $0, sequence: sequence)] } ?? []
@@ -5183,7 +5183,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         func testCloseSafetyTracksRegistrationCompletionRunRevocationAndConnectionRemoval() async throws {
             try await withFixture { fixture in
                 let server = fixture.contextA.window.mcpServer
-                _ = await server.setWindowToolsEnabled(true)
+                XCTAssertTrue(server.windowToolsEnabled)
                 server.debugSetDashboardForTesting(nil)
                 let connectionID = UUID()
                 let runID = UUID()

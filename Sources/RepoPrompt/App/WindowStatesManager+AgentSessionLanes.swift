@@ -68,7 +68,7 @@ extension WindowStatesManager {
             AgentSessionLaneRetirement.liveChildRecords(in: $0.scope)
         }
         let localRecords = allWindows.filter {
-            !$0.isClosing && $0.agentModeViewModel.runtimeHost.route.identity.kind != .independent
+            !$0.isClosing && !$0.agentModeViewModel.runtimeHost.isCanonicalIndependentHost
         }.flatMap {
             $0.agentModeViewModel.agentSessionLinkChildRetirementRecords()
         }

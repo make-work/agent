@@ -2,16 +2,16 @@ import Foundation
 import RepoPromptDomainRuntime
 
 /// Owned composer draft, workflow, and pending-attachment state for an `AgentTabSession`.
-/// Kept explicitly separate from authoritative run/persistence/oversight state, and intentionally
-/// NOT `@Published` as a whole so `draftText` keystrokes do not emit `session.objectWillChange`.
+/// Kept explicitly separate from authoritative run/persistence/oversight state so `draftText`
+/// keystrokes never emit session-level change signals; attachment setters signal explicitly.
 @MainActor
 package struct AgentTabSessionComposerState {
-    var hasDraft: Bool {
+    package var hasDraft: Bool {
         !draftText.isEmpty || !pendingFileAttachments.isEmpty || !pendingTaggedFileAttachments.isEmpty || !recoveredQueue.isEmpty
     }
 
     /// What a restart would lose, or `nil` when there is nothing to keep.
-    var unsentDraft: AgentQueuedDraft? {
+    package var unsentDraft: AgentQueuedDraft? {
         let draft = AgentQueuedDraft(
             text: draftText, attachments: pendingFileAttachments, tags: pendingTaggedFileAttachments, workflow: selectedWorkflow
         )
@@ -125,28 +125,26 @@ package extension AgentTabSession {
             return (notice.id, notice.message)
         }
         set {
-            objectWillChange.send()
             composerState.attachmentNotice = newValue.map { ($0.id, $0.message, bindingTransitionGeneration) }
+            stateChangeSignal.send(())
         }
     }
 
     /// Pending image attachments for the next user turn.
-    /// Emits `objectWillChange` before mutation to preserve `@Published` `willSet` semantics.
     var pendingFileAttachments: [AgentFileAttachment] {
         get { composerState.pendingFileAttachments }
         set {
-            objectWillChange.send()
             composerState.pendingFileAttachments = newValue
+            stateChangeSignal.send(())
         }
     }
 
     /// Pending tagged-file attachments for the next user turn.
-    /// Emits `objectWillChange` before mutation to preserve `@Published` `willSet` semantics.
     var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] {
         get { composerState.pendingTaggedFileAttachments }
         set {
-            objectWillChange.send()
             composerState.pendingTaggedFileAttachments = newValue
+            stateChangeSignal.send(())
         }
     }
 
@@ -172,6 +170,33 @@ package extension AgentTabSession {
     var pendingInitialStartLocation: AgentInitialStartLocation {
         get { composerState.pendingInitialStartLocation }
         set { composerState.pendingInitialStartLocation = newValue }
+    }
+
+    func takeQueuedComposerInstruction(_ id: UUID) -> AgentRunPendingInstruction? {
+        guard let index = pendingInstructions.firstIndex(where: { $0.queuedTurn?.id == id }),
+              pendingInstructions[index].stopFence?.binding == persistentSessionBindingIdentity else { return nil }
+        return pendingInstructions.remove(at: index)
+    }
+
+    func beginQueuedComposerDispatch(_ instruction: AgentRunPendingInstruction) -> Bool {
+        guard let id = instruction.queuedTurn?.id,
+              let index = pendingInstructions.firstIndex(where: { $0.queuedTurn?.id == id }),
+              instruction.stopFence?.permitsStart(of: self) == true else { return false }
+        // Keep the saved copy until the message has its row or returns to the editor.
+        composerState.dispatching.append(instruction)
+        pendingInstructions.remove(at: index)
+        return true
+    }
+
+    func requeueComposerDispatch(_ instruction: AgentRunPendingInstruction, id: UUID) {
+        composerState.endDispatch(id)
+        let firstQueued = pendingInstructions.firstIndex { $0.queuedTurn != nil }
+        pendingInstructions.insert(instruction, at: firstQueued ?? pendingInstructions.endIndex)
+    }
+
+    func finishQueuedComposerDispatch(_ id: UUID, holdWaiting: () -> Bool) {
+        composerState.endDispatch(id)
+        if holdWaiting() { holdWaitingMessages() }
     }
 
     var composerSubmissionToken: UUID {

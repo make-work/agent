@@ -515,6 +515,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeHost.scope
     }
 
+    /// Read-only main-actor directory of live session metadata; never used for command admission.
+    var sessionDirectory: AgentSessionDirectory {
+        runtimeSessionStore.store.directory
+    }
+
     func presentsRuntimeScope(_ scope: AgentSessionRuntimeStore.Scope) -> Bool {
         runtimeSessionStore === scope
     }
@@ -536,6 +541,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             for tabID in previous.keys where shouldClearDisclosure(tabID) {
                 ui.transcript.clearDisclosureChoices(for: tabID)
             }
+        }
+        for (tabID, oldSession) in previous where sessions[tabID] !== oldSession {
+            clearRestorationRecoveryObserver(on: oldSession)
+            if sessions[tabID] == nil {
+                ui.transcript.updateRestorationRecoveryNotice(nil, for: tabID)
+            }
+        }
+        for (tabID, newSession) in sessions where previous[tabID] !== newSession {
+            installRestorationRecoveryObserver(on: newSession)
         }
         synchronizeRunPresentationAttachments(previous: previous)
         rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
@@ -989,6 +1003,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var pendingUIRefreshScopesByTabID: [UUID: Set<UIRefreshScope>] = [:]
     var pendingAssistantPresentationByTabID: [UUID: AssistantPresentationRequest] = [:]
     var uiRefreshTask: Task<Void, Never>?
+    var visibleTabSnapshotFetchTask: Task<Void, Never>?
+    var visibleTabSnapshotFetchNeedsRerun = false
+    #if DEBUG
+        var test_visibleTabSnapshotFetchCount = 0
+        var test_visibleTabSnapshotInFlightCount = 0
+        var test_visibleTabSnapshotMaxInFlightCount = 0
+        var test_beforeVisibleTabSnapshotFetchCommit: (@Sendable () async -> Void)?
+    #endif
     var codexModelsSubscriptionTask: Task<Void, Never>?
     var openCodeModelsSubscriptionTask: Task<Void, Never>?
     /// Latest demand-scoped OpenCode model-parameter observation for the composer's current
@@ -1148,7 +1170,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeSessionStore.drafts
     }
 
-    var tabDraftText: [UUID: String] {
+    var tabDraftText: [UUID: AgentQueuedDraft] {
         get { draftRuntime.pendingTabDrafts }
         set { draftRuntime.pendingTabDrafts = newValue }
     }
@@ -1224,7 +1246,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var tabIDsOpeningFromLink: Set<UUID> = []
     var providerSwitchExactOwnerProbe: (@MainActor (TabSession) -> Bool)?
     let windowCloseState = WindowCloseState()
-    static let uiRefreshCoalesceDelayNanos: UInt64 = 75_000_000
     /// The restore service has already loaded and projected all metadata before
     /// it begins yielding preferred rows. Publishing those rows in fixed-size
     /// batches therefore adds no I/O overlap; it only forces the main actor to
@@ -1380,7 +1401,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #else
             installBootstrapPlaceholderLinkExecution()
         #endif
-        observeCodexComputerUseSetting()
+        observeOverseerProjection()
         mcpServer.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
             guard let self else { return .unavailable }
             return mcpWorktreeBindingState(sessionID: sessionID, tabID: tabID)
@@ -1398,6 +1419,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         setupObservers()
+        ui.screenUpdates.shown
+            .sink { [weak self] in self?.flushPendingUIRefresh() }
+            .store(in: &cancellables)
         runtimeSessionStore.store.writerRunStateChanges
             .sink { [weak self] in self?.refreshSidebarWriters($0) }
             .store(in: &cancellables)
@@ -1578,14 +1602,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             )
             let testRuntimeHost = AgentSessionRuntimeHost(
-                route: testMCPServer?.routeResources ?? MCPHostRouteResources(identity: .legacyWindow(testWindowID), coordinator: nil),
+                route: testMCPServer?.routeResources ?? MCPHostRouteResources(identity: .independent(testWindowID), coordinator: nil),
                 codexCoordinator: codexCoordinator, claudeCoordinator: claudeCoordinator,
                 providerResources: .init(headless: headlessProviderFactory, acp: acpProviderFactory, controller: acpControllerFactory),
                 runRoutingCleaner: mcpRunRoutingCleaner,
                 runToolCanceller: mcpRunToolCanceller ?? { [tools = testMCPServer?.toolExecutionRuntime] runID, reason in
                     tools?.cancelActiveToolsForRun(runID: runID, reason: reason) ?? 0
                 },
-                activeAgentRunWaitDrain: testCodexActiveAgentRunWaitDrain
+                activeAgentRunWaitDrain: testCodexActiveAgentRunWaitDrain,
+                usesInjectedTestRouting: true
             )
             workspaceHostBinding = WorkspaceHostBinding(testRuntimeHost)
             self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
@@ -1593,7 +1618,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             installWorktreeComposition(runtimeSessionStore.worktrees)
             installLegacyLinkExecution()
             configureCodexRuntime(codexCoordinator)
-            observeCodexComputerUseSetting()
+            observeOverseerProjection()
             claudeCoordinator.installHostCapabilities(
                 makeClaudeCoordinatorHostCapabilities(),
                 providerBindingService: providerBindingService
@@ -1611,6 +1636,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 restoreLastUsedAgentSelectionIfNeeded()
                 updateDynamicModelPolling(startCursorPolling: false)
             }
+            ui.screenUpdates.shown
+                .sink { [weak self] in self?.flushPendingUIRefresh() }
+                .store(in: &cancellables)
             syncAllActiveUIState()
             scheduleInitialSkillCatalogRefresh()
             sessionIndexStore.delegate = self
@@ -1634,6 +1662,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // `WindowState` (deinit skips MainActor work).
         cancellables.removeAll()
         uiRefreshTask?.cancel()
+        visibleTabSnapshotFetchTask?.cancel()
         codexModelsSubscriptionTask?.cancel()
         openCodeModelsSubscriptionTask?.cancel()
         cursorModelsSubscriptionTask?.cancel()

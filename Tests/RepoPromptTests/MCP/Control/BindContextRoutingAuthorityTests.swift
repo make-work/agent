@@ -623,6 +623,7 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
         assertExplicitOnly()
 
         // Hold the eager switch after assignment, when the last unclaimed row has gone.
+        third.windowStatesManager = owner
         owner.allWindows = [first, second, third]
         var finish: (@MainActor () -> Void)?
         owner.restoreCoordinator.applyEntry = { _, _, _, completion in finish = completion }
@@ -745,6 +746,342 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
         }
         XCTAssertEqual(staleWindow.workspaceManager.activeWorkspaceID, unrelated.id)
     }
+
+    func testRoutingAndBindResolutionFinishWhileMainThreadIsBlocked() async throws {
+        let contextID = UUID()
+        let activeTarget = workspace(name: "OffMain Target", root: "/tmp/repoprompt-offmain-target", contextID: contextID)
+        let otherWorkspace = workspace(name: "OffMain Other", root: "/tmp/repoprompt-offmain-other", contextID: UUID())
+        let setup: @MainActor () async throws -> (WindowStatesManager, WindowState, WindowState) = {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            manager.restoreCoordinator.disable()
+            let first = try await self.makeWindow(activeWorkspace: activeTarget)
+            let second = try await self.makeWindow(activeWorkspace: otherWorkspace)
+            first.windowStatesManager = manager
+            second.windowStatesManager = manager
+            manager.allWindows = [first, second]
+            first.mcpServer.updateWindowToolsEnabled(true)
+            second.mcpServer.updateWindowToolsEnabled(false)
+            manager.publishRoutingInventory()
+            return (manager, first, second)
+        }
+        let (owner, windowA, windowB) = try await setup()
+        let windowAID = await windowA.windowID
+        let windowBID = await windowB.windowID
+        addTeardownBlock { @MainActor in
+            windowA.mcpServer.updateWindowToolsEnabled(false)
+            await windowA.tearDown()
+            await windowB.tearDown()
+        }
+
+        let network = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)
+        let routing = WindowRoutingService(windowStates: owner, networkMgr: network)
+        let connectionID = UUID()
+        let mainBlocked = DispatchSemaphore(value: 0)
+        let releaseMain = DispatchSemaphore(value: 0)
+        let mainFinished = DispatchSemaphore(value: 0)
+        var didReleaseMain = false
+        defer {
+            if !didReleaseMain {
+                releaseMain.signal()
+            }
+            _ = mainFinished.wait(timeout: .now() + .seconds(5))
+        }
+
+        DispatchQueue.main.async {
+            mainBlocked.signal()
+            _ = releaseMain.wait(timeout: .now() + .seconds(5))
+            mainFinished.signal()
+        }
+        XCTAssertEqual(mainBlocked.wait(timeout: .now() + .seconds(5)), .success, "Main thread must enter blocked barrier")
+
+        let offMainOutcome = try await Task.detached(priority: .userInitiated) { () async throws -> (Int, UUID, [Int], String?, [UUID: Set<Int>]) in
+            XCTAssertFalse(Thread.isMainThread)
+            let routable = try routing.routableWindow(windowID: windowAID)
+            let resolved = try routing.resolveContextIDBindTarget(
+                contextID: contextID,
+                windowID: nil,
+                connectionPreferredWindowID: nil
+            )
+            let binding = await routing.currentBindingSummary(for: connectionID)
+            let rows = try routing.listBindContextWindows(
+                filterWindowID: nil,
+                currentWindowID: windowAID,
+                bindingSummary: binding,
+                presenceState: { _, _, _ in nil }
+            )
+            let note = routing.bindContextWindowNote(windowID: windowAID)
+            let owners = routing.workspaceOwners()
+            return (routable.windowID, resolved.tabID, rows.map(\.windowID), note, owners)
+        }.value
+
+        didReleaseMain = true
+        releaseMain.signal()
+        XCTAssertEqual(mainFinished.wait(timeout: .now() + .seconds(5)), .success)
+
+        XCTAssertEqual(offMainOutcome.0, windowAID)
+        XCTAssertEqual(offMainOutcome.1, contextID)
+        XCTAssertEqual(offMainOutcome.2, [windowAID, windowBID])
+        XCTAssertNil(offMainOutcome.3)
+        XCTAssertEqual(offMainOutcome.4[activeTarget.id], [windowAID])
+        XCTAssertEqual(offMainOutcome.4[otherWorkspace.id], [windowBID])
+    }
+
+    #if DEBUG
+        @MainActor
+        func testSecondWindowOpeningAfterSingleWindowReadRefusesAndSavesNothing() async throws {
+            let first = try await makeWindow(activeWorkspace: workspace(name: "Sole", root: "/tmp/repoprompt-sole", contextID: UUID()))
+            let second = try await makeWindow(activeWorkspace: workspace(name: "Second", root: "/tmp/repoprompt-second", contextID: UUID()))
+            addTeardownBlock { @MainActor in
+                _ = await first.mcpServer.setWindowToolsEnabled(false)
+                await first.tearDown()
+                await second.tearDown()
+            }
+            _ = installWindows([first])
+            let enabled = await first.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(enabled)
+            let network = ServerNetworkManager.shared
+            let connection = try await makeProductionMCPConnection()
+            addTeardownBlock { await connection.cleanup() }
+
+            let gate = RoutingBarrierGate()
+            let firstID = first.windowID
+            let bindTask = Task {
+                try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(connection.connectionID) {
+                    try await network.withValidatedWindowBinding(
+                        windowID: firstID,
+                        connectionID: connection.connectionID,
+                        validateBeforeSave: {
+                            let snapshot = MCPRoutingInventory.shared.snapshot
+                            return snapshot.hasSoleScene && snapshot.window(withID: firstID)?.isClosing == false
+                        }
+                    ) {
+                        await gate.enterAndWait()
+                        return true
+                    }
+                }
+            }
+            await gate.waitUntilEntered()
+            WindowStatesManager.shared.allWindows = [first, second]
+            await gate.release()
+
+            do {
+                _ = try await bindTask.value
+                XCTFail("Opening a second window after a single-window read must refuse and save nothing")
+            } catch {}
+
+            let selected = await network.selectedWindow(for: connection.connectionID)
+            XCTAssertNil(selected)
+            let autoSaved = await network.setAutomaticConnectionWindowMapping(connection.connectionID, windowID: firstID)
+            XCTAssertFalse(autoSaved)
+            let selectedAfterAuto = await network.selectedWindow(for: connection.connectionID)
+            XCTAssertNil(selectedAfterAuto)
+        }
+
+        @MainActor
+        func testOneOfTwoWindowsOnSameWorkspaceClosingMidCallInvalidatesOnlyClosingWindow() async throws {
+            let sharedWorkspace = workspace(name: "Shared", root: "/tmp/repoprompt-shared-ws", contextID: UUID())
+            let closing = try await makeWindow(activeWorkspace: sharedWorkspace)
+            let staying = try await makeWindow(activeWorkspace: sharedWorkspace)
+            addTeardownBlock { @MainActor in
+                _ = await closing.mcpServer.setWindowToolsEnabled(false)
+                _ = await staying.mcpServer.setWindowToolsEnabled(false)
+                await closing.tearDown()
+                await staying.tearDown()
+            }
+            _ = installWindows([closing, staying])
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            let closingEnabled = await closing.mcpServer.setWindowToolsEnabled(true)
+            let stayingEnabled = await staying.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(closingEnabled)
+            XCTAssertTrue(stayingEnabled)
+
+            let network = ServerNetworkManager.shared
+            let connection = try await makeProductionMCPConnection()
+            addTeardownBlock { await connection.cleanup() }
+
+            func makeContext(for window: WindowState) async throws -> ToolInvocationContext {
+                let handle = try XCTUnwrap(window.mcpServer.routeResources.catalogHandle)
+                let resolutionCandidate = await network.connectionCallLimiterResolution(for: connection.connectionID)
+                let resolution = try XCTUnwrap(resolutionCandidate)
+                let visibleWorkspace = await network.visibleWorkspaceUsed(
+                    byConnection: connection.connectionID,
+                    windowID: window.windowID,
+                    hasTabHint: false
+                )
+                let identityCandidate = await network.captureWindowToolDispatchIdentity(
+                    windowID: window.windowID,
+                    catalogRegistrationHandle: handle,
+                    workspaceID: visibleWorkspace
+                )
+                let identity = try XCTUnwrap(identityCandidate)
+                let authorization = await network.toolDispatchAuthorization(
+                    connectionID: connection.connectionID,
+                    resolution: resolution,
+                    windowIdentity: identity,
+                    policyAdmissionToken: nil
+                )
+                let invocationID = UUID()
+                return ToolInvocationContext(
+                    origin: .network,
+                    invocationID: invocationID,
+                    requestID: nil,
+                    toolName: MCPWindowToolName.workspaceContext,
+                    metadata: MCPRequestMetadata(
+                        connectionID: connection.connectionID,
+                        clientName: "BindContextRoutingAuthorityTests",
+                        windowID: window.windowID,
+                        invocationID: invocationID
+                    ),
+                    dispatchAuthorization: authorization
+                )
+            }
+
+            let closingContext = try await makeContext(for: closing)
+            let stayingContext = try await makeContext(for: staying)
+            let closingBefore = await network.validateToolInvocationContext(
+                closingContext,
+                expectedWindowID: closing.windowID,
+                expectedServerViewModelIdentity: ObjectIdentifier(closing.mcpServer)
+            )
+            let stayingBefore = await network.validateToolInvocationContext(
+                stayingContext,
+                expectedWindowID: staying.windowID,
+                expectedServerViewModelIdentity: ObjectIdentifier(staying.mcpServer)
+            )
+            XCTAssertTrue(closingBefore)
+            XCTAssertTrue(stayingBefore)
+
+            closing.beginClose()
+
+            let closingAfter = await network.validateToolInvocationContext(
+                closingContext,
+                expectedWindowID: closing.windowID,
+                expectedServerViewModelIdentity: ObjectIdentifier(closing.mcpServer)
+            )
+            let stayingAfter = await network.validateToolInvocationContext(
+                stayingContext,
+                expectedWindowID: staying.windowID,
+                expectedServerViewModelIdentity: ObjectIdentifier(staying.mcpServer)
+            )
+            XCTAssertFalse(closingAfter)
+            XCTAssertTrue(stayingAfter)
+        }
+
+        @MainActor
+        func testWindowChangingWorkspaceMidCallInvalidatesVisibleWorkspaceInvocation() async throws {
+            let initialWorkspace = workspace(name: "Initial", root: "/tmp/repoprompt-initial-ws", contextID: UUID())
+            let switchedWorkspace = workspace(name: "Switched", root: "/tmp/repoprompt-switched-ws", contextID: UUID())
+            let target = try await makeWindow(activeWorkspace: initialWorkspace, savedWorkspaces: [switchedWorkspace])
+            addTeardownBlock { @MainActor in
+                _ = await target.mcpServer.setWindowToolsEnabled(false)
+                await target.tearDown()
+            }
+            _ = installWindows([target])
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            let enabled = await target.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(enabled)
+
+            let network = ServerNetworkManager.shared
+            let connection = try await makeProductionMCPConnection()
+            addTeardownBlock { await connection.cleanup() }
+
+            let handle = try XCTUnwrap(target.mcpServer.routeResources.catalogHandle)
+            let resolutionCandidate = await network.connectionCallLimiterResolution(for: connection.connectionID)
+            let resolution = try XCTUnwrap(resolutionCandidate)
+            let visibleWorkspace = await network.visibleWorkspaceUsed(
+                byConnection: connection.connectionID,
+                windowID: target.windowID,
+                hasTabHint: false
+            )
+            XCTAssertEqual(visibleWorkspace, initialWorkspace.id)
+            let identityCandidate = await network.captureWindowToolDispatchIdentity(
+                windowID: target.windowID,
+                catalogRegistrationHandle: handle,
+                workspaceID: visibleWorkspace
+            )
+            let identity = try XCTUnwrap(identityCandidate)
+            let authorization = await network.toolDispatchAuthorization(
+                connectionID: connection.connectionID,
+                resolution: resolution,
+                windowIdentity: identity,
+                policyAdmissionToken: nil
+            )
+            let invocationID = UUID()
+            let context = ToolInvocationContext(
+                origin: .network,
+                invocationID: invocationID,
+                requestID: nil,
+                toolName: MCPWindowToolName.workspaceContext,
+                metadata: MCPRequestMetadata(
+                    connectionID: connection.connectionID,
+                    clientName: "BindContextRoutingAuthorityTests",
+                    windowID: target.windowID,
+                    invocationID: invocationID
+                ),
+                dispatchAuthorization: authorization
+            )
+            let validBeforeSwitch = await network.validateToolInvocationContext(
+                context,
+                expectedWindowID: target.windowID,
+                expectedServerViewModelIdentity: ObjectIdentifier(target.mcpServer)
+            )
+            XCTAssertTrue(validBeforeSwitch)
+
+            try await configureWindow(target, activeWorkspace: switchedWorkspace, savedWorkspaces: [initialWorkspace])
+            let validAfterSwitch = await network.validateToolInvocationContext(
+                context,
+                expectedWindowID: target.windowID,
+                expectedServerViewModelIdentity: ObjectIdentifier(target.mcpServer)
+            )
+            XCTAssertFalse(validAfterSwitch)
+        }
+
+        @MainActor
+        func testWindowClosingJustBeforeMappingSaveRefusesAndSavesNothing() async throws {
+            let closing = try await makeWindow(activeWorkspace: workspace(name: "Closing", root: "/tmp/repoprompt-closing-save", contextID: UUID()))
+            addTeardownBlock { @MainActor in
+                _ = await closing.mcpServer.setWindowToolsEnabled(false)
+                await closing.tearDown()
+            }
+            _ = installWindows([closing])
+            let enabled = await closing.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(enabled)
+
+            let network = ServerNetworkManager.shared
+            let connection = try await makeProductionMCPConnection()
+            addTeardownBlock { await connection.cleanup() }
+
+            let gate = RoutingBarrierGate()
+            let closingID = closing.windowID
+            let bindTask = Task {
+                try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(connection.connectionID) {
+                    try await network.withValidatedWindowBinding(
+                        windowID: closingID,
+                        connectionID: connection.connectionID,
+                        validateBeforeSave: {
+                            MCPRoutingInventory.shared.snapshot.window(withID: closingID)?.isClosing == false
+                        }
+                    ) {
+                        await gate.enterAndWait()
+                        return true
+                    }
+                }
+            }
+            await gate.waitUntilEntered()
+            closing.beginClose()
+            await gate.release()
+
+            do {
+                _ = try await bindTask.value
+                XCTFail("A window closing just before mapping save must refuse and save nothing")
+            } catch {}
+
+            let selected = await network.selectedWindow(for: connection.connectionID)
+            XCTAssertNil(selected)
+        }
+    #endif
 
     #if DEBUG
         @MainActor
@@ -940,4 +1277,32 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
 
 private enum BindContextRoutingFixtureError: Error {
     case workspaceActivationFailed
+}
+
+private actor RoutingBarrierGate {
+    private var entered = false
+    private var released = false
+    private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait() async {
+        entered = true
+        let waiters = enterWaiters
+        enterWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        guard !released else { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func waitUntilEntered() async {
+        guard !entered else { return }
+        await withCheckedContinuation { enterWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
 }

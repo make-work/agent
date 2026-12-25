@@ -11,22 +11,66 @@ final class AgentSessionRunStartRuntime {
     typealias BindingAdmission = AgentSessionPersistenceRuntime.Admission
 
     struct Environment {
-        let currentWorkspaceID: () -> UUID?
-        let prepareSession: (AgentTabSession) async -> Void
-        let availabilityFailure: (AgentProviderKind) -> String?
-        let bindSession: (AgentTabSession) -> BindingAdmission?
-        let providerSwitchRefusal: (AgentTabSession) -> String
+        let currentWorkspaceID: @MainActor () -> UUID?
+        let prepareSession: @MainActor (AgentTabSession) async -> Void
+        let availabilityFailure: @MainActor (AgentProviderKind) -> String?
+        let bindSession: @MainActor (AgentTabSession) -> BindingAdmission?
+        let providerSwitchRefusal: @MainActor (AgentTabSession) -> String
         let input: AgentSessionProviderInputRuntime
-        let workspacePaths: () -> [String]
-        let inputWorkspace: (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
-        let initialThreadInput: (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
-        let composition: () -> AgentModeRunComposition
+        let workspacePaths: @MainActor () -> [String]
+        let inputWorkspace: @MainActor (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
+        let initialThreadInput: @MainActor (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
+        let composition: @MainActor () -> AgentModeRunComposition
         var hostResources: AgentSessionHostStartupResources?
-        var captureVisualProviderLaunchInput: ((AgentSessionRuntimeStore.Command) throws -> AgentProviderLaunchInput)?
+        var captureVisualProviderLaunchInput: (@MainActor (AgentSessionRuntimeStore.Command) throws -> AgentProviderLaunchInput)?
         var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder = .beforeSkillExpansion
         #if DEBUG
-            var test_startOverride: ((AgentTabSession, String, String) async -> Bool)?
+            var test_startOverride: (@MainActor (AgentTabSession, String, String) async -> Bool)?
         #endif
+    }
+
+    static func retireTimedOutManagedStop(for session: AgentTabSession) -> Bool {
+        guard !session.runState.isActive,
+              session.stopState.forceRetireUnclaimedStop(
+                  binding: session.persistentSessionBindingIdentity, runIsTerminal: session.runState.isTerminalForCommit
+              ) else { return false }
+        session.noteMonitorObservationInputsChanged()
+        return true
+    }
+
+    static func appendSharedThoughts(_ thoughts: String, title: String?, to session: AgentTabSession) -> Bool {
+        guard session.operationAdmissionFailureMessage == nil else { return false }
+        let text = if let title, !title.isEmpty { "**\(title)**\n\n\(thoughts)" } else { thoughts }
+        session.appendItem(.thinking(text, sequenceIndex: session.nextSequenceIndex))
+        return true
+    }
+
+    static func dequeueWaitingInstruction(for session: AgentTabSession) -> AgentRunPendingInstruction? {
+        guard let index = session.pendingInstructions.firstIndex(where: \.canDeliverThroughInstructionWait) else { return nil }
+        return session.pendingInstructions.remove(at: index)
+    }
+
+    static func requeueWaitingInstruction(_ instruction: AgentRunPendingInstruction, for session: AgentTabSession) {
+        session.pendingInstructions.insert(instruction, at: 0)
+        session.isDirty = true
+    }
+
+    static func withdrawPendingComposerStart(
+        for session: AgentTabSession, prepareStop: () -> Void, execution: () -> AgentModeRunService
+    ) -> AgentComposerStartCancellation? {
+        guard let start = session.composerStartCancellation, start.canWithdraw(on: session) else { return nil }
+        prepareStop()
+        execution().withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
+        return start
+    }
+
+    static func matchesPendingComposerStop(_ target: AgentRunCancelTarget, attemptID: UUID, session: AgentTabSession) -> Bool {
+        guard ObjectIdentifier(session) == target.expectedPendingComposerSession,
+              let start = session.composerStartCancellation, start.attemptID == attemptID else { return false }
+        let matchesSessionID = target.expectedActiveAgentSessionID == session.activeAgentSessionID
+            || (target.expectedActiveAgentSessionID == nil && start.source === session
+                && start.sourceWriterIdentity?.sessionID == session.activeAgentSessionID)
+        return matchesSessionID && start.canWithdraw(on: session)
     }
 
     private weak var scope: AgentSessionRuntimeStore.Scope?
@@ -513,7 +557,7 @@ final class AgentSessionRunStartRuntime {
         attachments: [AgentFileAttachment], taggedFiles: [AgentTaggedFileAttachment],
         draftText: String, userItem: AgentChatItem, localComposerCandidate: UUID?,
         skipsSlashExpansion: Bool, providerTaggedFiles: [AgentTaggedFileAttachment]? = nil,
-        waitedForAdoption: Bool = false, accepted: (() -> Void)? = nil,
+        waitedForAdoption: Bool = false, accepted: (@MainActor () -> Void)? = nil,
         inputAdmission: AgentSessionProviderInputRuntime.Admission? = nil
     ) -> Bool {
         guard let owner = scope, owner.sessions[session.tabID] === session,

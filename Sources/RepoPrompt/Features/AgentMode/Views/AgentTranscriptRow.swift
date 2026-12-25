@@ -437,12 +437,8 @@ struct AgentCrossSessionAttributionBadgePresentation: Equatable {
     let iconSystemName: String
 
     static func make(attribution: AgentCrossSessionAttribution) -> Self {
-        let name = attribution.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayName = (name?.isEmpty == false)
-            ? name!
-            : AgentMonitorSessionIDFormatter.short(attribution.sourceSessionID)
-        return Self(
-            label: "From \(displayName)",
+        Self(
+            label: "From \(attribution.sourceDisplayName)",
             detail: "Received from session \(attribution.sourceSessionID.uuidString) via a session link (recorded at delivery; does not indicate current permissions).",
             iconSystemName: "link"
         )

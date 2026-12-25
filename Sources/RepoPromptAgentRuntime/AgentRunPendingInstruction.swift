@@ -11,6 +11,8 @@ package struct AgentQueuedDraft: Codable, Equatable {
     /// The queued or sent message this is a copy of. The chat's file and the unsent-text file can both hold one.
     /// Without it, this is what the composer itself holds.
     package var queuedID: UUID?
+    /// A restart returns this waiting message to the editor and explains why it is there.
+    package var pendingAgentsMapMessage: Bool?
 
     /// The same input, whichever file it came from.
     package static func == (lhs: Self, rhs: Self) -> Bool {
@@ -38,6 +40,7 @@ package struct AgentQueuedDraft: Codable, Equatable {
         workflowID = try values.decodeIfPresent(String.self, forKey: .workflowID)
         workflowName = try values.decodeIfPresent(String.self, forKey: .workflowName)
         queuedID = try values.decodeIfPresent(UUID.self, forKey: .queuedID)
+        pendingAgentsMapMessage = try values.decodeIfPresent(Bool.self, forKey: .pendingAgentsMapMessage)
     }
 
     package var isEmpty: Bool {
@@ -103,6 +106,15 @@ extension AgentTabSession.ClaudeSteeringInstruction: AgentSteeringInput {}
 extension CodexTurnRuntimeState.FallbackQueueEntry: AgentSteeringInput {}
 
 package extension AgentChatItem {
+    var agentsMapDraft: AgentQueuedDraft? {
+        guard crossSessionAttribution == nil,
+              externalInputMetadata?.origin == .agentsMap || externalInputMetadata?.origin == .connectedAgentsMap
+        else { return nil }
+        var draft = AgentQueuedDraft(text: text, attachments: attachments, tags: taggedFileAttachments, workflow: nil, queuedID: id)
+        draft.pendingAgentsMapMessage = true
+        return draft
+    }
+
     /// What goes back to the composer when this message was not sent. The row leaves out a skill's
     /// command, and says how many files were sent when nothing was typed.
     func returnedText(typed: String?) -> String {

@@ -97,6 +97,7 @@ package struct AgentBashLiveExecutionState: Equatable {
 
     package let executionKey: String
     package let transcriptItemID: UUID
+    package var rowWasTrimmed = false
     package let toolName: String
     package let invocationID: UUID?
     package let fallbackSignature: String

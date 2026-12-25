@@ -1769,20 +1769,50 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
     }
 
-    func testQueuedDirectSendWithdrawnWhenWindowCloses() async throws {
+    func testQueuedDirectSendWithdrawnWhenTargetChangesDuringSave() async throws {
         let fixture = try await makeRealFixture(providerID: .antigravity)
         let session = fixture.session
         fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
-        var open = true
-        try await queueDirectSend("Do not send", in: fixture) { open }
-        open = false
+        var current = true
+        let directory = fixture.directory
+        fixture.viewModel.test_setAgentSessionSaver { saved, _, _ in
+            if saved.toLiveItems().contains(where: { $0.text == "Do not send" }) { current = false }
+            return directory.appendingPathComponent("\(UUID()).json")
+        }
+        try await queueDirectSend("Do not send", in: fixture) { current }
         fixture.scheduler.complete(1, stopReason: "end_turn")
-        try await AsyncTestWait.waitUntil("Closed target withdrawn", timeout: 4) {
+        try await AsyncTestWait.waitUntil("Saved row withdrawn", timeout: 4) {
             session.runState == .completed && !session.hasDirectFollowUps
         }
+        XCTAssertFalse(current, "The follow-up reached persistence before its target changed")
         XCTAssertFalse(fixture.scheduler.hasPrompt(2))
         XCTAssertFalse(session.items.contains { $0.text == "Do not send" })
+        try await assertAgentsMapRecoveryAfterRestart("Do not send", in: session)
+    }
+
+    func testQueuedDirectSendReturnsWhenNeitherItsSaveNorItsRollbackIsConfirmed() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let text = "Return after failed saves"
+        var savesFail = false
+        let directory = fixture.directory
+        fixture.viewModel.test_setAgentSessionSaver { saved, _, _ in
+            if saved.toLiveItems().contains(where: { $0.text == text }) { savesFail = true }
+            if savesFail { throw CocoaError(.fileWriteUnknown) }
+            return directory.appendingPathComponent("\(UUID()).json")
+        }
+        try await queueDirectSend(text, in: fixture)
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("Unsaved row withdrawn", timeout: 4) {
+            session.runState == .completed && !session.hasDirectFollowUps
+        }
+        XCTAssertTrue(savesFail, "The follow-up reached its required save")
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertFalse(session.items.contains { $0.text == text })
+        try await assertAgentsMapRecoveryAfterRestart(text, in: session)
     }
 
     func testProtectedPromptAtSettlementBlocksQueuedDirectSend() async throws {
@@ -1876,7 +1906,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(runtime.agentSessionLinkPeriodicPreparationIsUnblocked(session))
         let release = AgentSessionLinkStopSignal<Void>()
         defer { release.finish(()) }
-        XCTAssertTrue(session.enqueueDirectFollowUp { @MainActor in await release.value() })
+        XCTAssertTrue(session.enqueueDirectFollowUp(.user("Pending")) { @MainActor in await release.value() })
         XCTAssertNil(runtime.agentSessionLinkAutoWakeRoute(session))
         XCTAssertFalse(AgentSessionLinkDeliveryReadiness.periodicWakeSessionIsIdle(session))
         XCTAssertFalse(runtime.agentSessionLinkPeriodicPreparationIsUnblocked(session))
@@ -1922,6 +1952,34 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Original", "First"])
     }
 
+    func testCheckoutChangeReturnsQueuedDirectSendOnlyToTheComposer() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let messages = ["Only for the original checkout", "Also for the original checkout"]
+        for message in messages { try await queueDirectSend(message, in: fixture) }
+
+        // An execution-location change holds the queue until the old run ends and the new binding is published.
+        session.isChangingExecutionLocation = true
+        session.stopState.invalidateScheduledStarts()
+        fixture.scheduler.complete(1)
+        try await AsyncTestWait.waitUntil("old run settled") {
+            !session.runState.isActive && session.activeRunOwnership == nil
+        }
+        XCTAssertTrue(session.hasDirectFollowUps)
+        session.worktreeBindings = [.init(
+            id: "binding", repositoryID: "repo", repoKey: "repo", logicalRootPath: fixture.directory.path,
+            worktreeID: "other", worktreeRootPath: fixture.directory.appendingPathComponent("other").path, source: "test"
+        )]
+        session.isChangingExecutionLocation = false
+        try await AsyncTestWait.waitUntil("checkout refusal settled") { !session.hasDirectFollowUps }
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertFalse(session.items.contains { $0.kind == .user && messages.contains($0.text) })
+        XCTAssertEqual(session.items.count(where: { $0.kind == .system && $0.text.contains("checkout changed") }), 1)
+        try await assertAgentsMapRecoveryAfterRestart(messages.joined(separator: "\n"), in: session)
+    }
+
     func testStopWithdrawsQueuedDirectSend() async throws {
         let fixture = try await makeRealFixture(providerID: .antigravity)
         let session = fixture.session
@@ -1933,6 +1991,102 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertFalse(session.hasDirectFollowUps)
         XCTAssertFalse(fixture.scheduler.hasPrompt(2))
         XCTAssertFalse(session.items.contains { $0.text == "Withdraw" })
+        try await assertAgentsMapRecoveryAfterRestart("Withdraw", in: session)
+    }
+
+    func testArchivingARunningChatKeepsWaitingMessagesOnlyInItsFile() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session, model = fixture.viewModel
+        model.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        var saved: AgentSession?
+        let directory = fixture.directory
+        model.test_setAgentSessionSaver { chat, _, _ in
+            saved = chat
+            return directory.appendingPathComponent("\(chat.id).json")
+        }
+        try await queueDirectSend("From Map", in: fixture)
+        XCTAssertEqual(model.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "From chat"), .queued)
+
+        var workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+        let decision = await model.preflightComposeTabsRemoval([session.tabID], reason: .stash, workspaceID: workspace.id)
+        guard case .proceed = decision else { return XCTFail("The archive save failed: \(decision)") }
+        workspace.composeTabs.removeAll { $0.id == session.tabID }
+        fixture.manager.workspaces = [workspace]
+        fixture.manager.activeWorkspace = workspace
+        _ = await model.handleComposeTabsDidRemove([session.tabID], reason: .stash, workspaceID: workspace.id)
+
+        XCTAssertFalse(session.runState.isActive)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertEqual(saved?.pendingComposerQueueRecovery?.map(\.text), ["From chat", "From Map"])
+        XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "", "Reopening adds the saved queue to this text")
+    }
+
+    func testQuitParksDirectSendOnceBeforeCancellingTheRun() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        try await queueDirectSend("Review on restart", in: fixture)
+        fixture.viewModel.runtimeSessionStore.beginRetirement()
+        XCTAssertFalse(session.hasDirectFollowUps)
+        await fixture.viewModel.runService.cancelRun(
+            tabID: session.tabID, session: session, intent: .runtimeShutdown, completion: .terminalTeardownCompleted
+        )
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["Review on restart"])
+        try await assertAgentsMapRecoveryAfterRestart("Review on restart", in: session, parked: true)
+    }
+
+    func testBusyDirectSendIsSavedBeforeTheTurnEndsAndConsumedByItsOwnRow() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        var saved: AgentSession?
+        let directory = fixture.directory
+        fixture.viewModel.test_setAgentSessionSaver { chat, _, _ in
+            saved = chat
+            return directory.appendingPathComponent("\(chat.id).json")
+        }
+        let text = "Review before sending"
+        try await queueDirectSend(text, in: fixture)
+        try await AsyncTestWait.waitUntil("Direct send saved during the active turn") {
+            saved?.pendingComposerQueueRecovery?.map(\.text) == [text]
+        }
+        let id = try XCTUnwrap(saved?.pendingComposerQueueRecovery?.first?.queuedID)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        try await assertAgentsMapRecoveryAfterRestart(text, in: session, parked: true)
+
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        let prompt = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(prompt.text.contains(text))
+        XCTAssertEqual(saved?.toLiveItems().filter { $0.text == text }.map(\.id), [id])
+        XCTAssertNil(saved?.pendingComposerQueueRecovery)
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("Direct send consumed") { session.runState == .completed && !session.hasDirectFollowUps }
+        XCTAssertEqual(session.draftText, "")
+        XCTAssertEqual(readRPCMethods(from: fixture.rpcLogURL).count(where: { $0 == "session/prompt" }), 2)
+    }
+
+    func testQueuedComposerTurnStillPrecedesWaitingDirectSend() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        fixture.viewModel.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        try await queueDirectSend("From Map", in: fixture)
+        XCTAssertEqual(fixture.viewModel.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "From chat"), .queued)
+        XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session)?.map(\.text), ["From chat", "From Map"])
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        let local = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(local.text.contains("From chat"))
+        XCTAssertFalse(local.text.contains("From Map"))
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        let direct = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(direct.text.contains(AgentModeViewModel.externalClientMessageFrame("From Map", context: nil)))
+        fixture.scheduler.complete(3, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("Both turns finished") { session.runState == .completed && !session.hasDirectFollowUps }
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Original", "From chat", "From Map"])
     }
 
     func testExistingRoutesAndUnavailableStateStayUnchanged() async throws {
@@ -2379,40 +2533,38 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     func testConsecutiveComposerSteersRolloverWhileBOutstanding() async throws {
-        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let fixture = try await makeRealFixture(providerID: .openCode)
         let vm = fixture.viewModel
         let session = fixture.session
         let tabID = session.tabID
 
-        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
-        try await AsyncTestWait.waitUntil("Antigravity prompt 1 or failure", timeout: 3.0) {
+        vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
+        try await AsyncTestWait.waitUntil("OpenCode prompt 1 or failure", timeout: 3.0) {
             fixture.scheduler.hasPrompt(1) || session.runState == .failed
         }
         if session.runState == .failed {
             let errorText = session.items.last(where: { $0.kind == .error })?.text ?? "unknown"
-            XCTFail("Antigravity prompt A failed before wire: \(errorText)")
+            XCTFail("OpenCode prompt A failed before wire: \(errorText)")
             return
         }
         let promptA = try await fixture.scheduler.waitForPrompt(1)
-        XCTAssertTrue(promptA.text.contains("Antigravity Prompt A"))
+        XCTAssertTrue(promptA.text.contains("OpenCode Prompt A"))
         let originalRunID = try XCTUnwrap(session.runID)
         let attemptA = try XCTUnwrap(session.activeRunAttemptID)
 
-        // B overlaps A without cancelling.
-        vm.submitUserTurn(text: "Antigravity Steer B", tabID: tabID)
+        // Cancel-first B interrupts A and holds the single steer slot until B finishes.
+        vm.submitUserTurn(text: "OpenCode Steer B", tabID: tabID)
         let promptB = try await fixture.scheduler.waitForPrompt(2)
-        XCTAssertTrue(promptB.text.contains("Antigravity Steer B"))
+        XCTAssertTrue(promptB.text.contains("OpenCode Steer B"))
 
         // C arrives while B is still outstanding.
-        vm.submitUserTurn(text: "Antigravity Follow-up C", tabID: tabID)
+        vm.submitUserTurn(text: "OpenCode Follow-up C", tabID: tabID)
 
-        // Complete A late (superseded), then complete B.
-        fixture.scheduler.complete(1, stopReason: "end_turn")
+        // Complete B so C rolls over cleanly into a new attempt on the same process.
         fixture.scheduler.complete(2, stopReason: "end_turn")
 
-        // C must roll over cleanly into a new attempt on the same process.
         let promptC = try await fixture.scheduler.waitForPrompt(3)
-        XCTAssertTrue(promptC.text.contains("Antigravity Follow-up C"))
+        XCTAssertTrue(promptC.text.contains("OpenCode Follow-up C"))
         XCTAssertEqual(session.runID, originalRunID, "Rollover must reuse healthy process runID")
         XCTAssertNotEqual(session.activeRunAttemptID, attemptA, "Rollover must start a distinct attempt")
 
@@ -2422,7 +2574,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
 
         let methods = readRPCMethods(from: fixture.rpcLogURL)
-        XCTAssertFalse(methods.contains("session/cancel"), "Antigravity must never send session/cancel")
+        XCTAssertEqual(methods.count(where: { $0 == "session/cancel" }), 1, "Only B interrupts A; rollover C must not cancel")
     }
 
     func testWithdrawnManagedPredecessorNeverFramedIntoSuccessor() async throws {
@@ -2487,12 +2639,12 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     func testProviderErrorAfterWritingBWithdrawsQueuedCWithoutReplayingB() async throws {
-        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let fixture = try await makeRealFixture(providerID: .openCode)
         let vm = fixture.viewModel
         let session = fixture.session
         let tabID = session.tabID
 
-        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
 
         // Managed B is written to wire and held.
@@ -2639,12 +2791,12 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     func testManagedCRetainedAcrossLongBResponse() async throws {
-        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let fixture = try await makeRealFixture(providerID: .openCode)
         let vm = fixture.viewModel
         let session = fixture.session
         let tabID = session.tabID
 
-        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
         let originalRunID = try XCTUnwrap(session.runID)
         let attemptA = try XCTUnwrap(session.activeRunAttemptID)
@@ -2676,8 +2828,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
         XCTAssertTrue(session.pendingInstructions.isEmpty)
 
-        // Complete A and B cleanly; C must roll over onto the same healthy process with a new attempt.
-        fixture.scheduler.complete(1, stopReason: "end_turn")
+        // Complete B cleanly; C must roll over onto the same healthy process with a new attempt.
         fixture.scheduler.complete(2, stopReason: "end_turn")
         let promptC = try await fixture.scheduler.waitForPrompt(3)
         XCTAssertTrue(promptC.text.contains("Managed C rollover"))
@@ -2873,14 +3024,35 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         _ = try await fixture.scheduler.waitForPrompt(1)
         vm.submitUserTurn(text: "First steer", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(2)
+        try await AsyncTestWait.waitUntil("first steer confirmed write releases slot", timeout: 3.0) {
+            !session.acpSteerSlotIsTaken
+        }
+
+        // Hold the second steer behind an active MCP tool so it rolls over when the live turn finishes.
+        let idleEntered = expectation(description: "file steer waits for MCP tool idle")
+        var releaseIdle: CheckedContinuation<Void, Never>?
+        vm.test_beforeACPToolIdleWait = {
+            idleEntered.fulfill()
+            await withCheckedContinuation { releaseIdle = $0 }
+        }
+        defer {
+            vm.test_beforeACPToolIdleWait = nil
+            let continuation = releaseIdle
+            releaseIdle = nil
+            continuation?.resume()
+        }
 
         let image = try managedFile(fixture, .image)
         session.pendingFileAttachments = [image.file]
         XCTAssertEqual(vm.submitUserTurn(text: "", tabID: tabID), .submitted)
+        await fulfillment(of: [idleEntered], timeout: 3.0)
         fixture.scheduler.complete(1, stopReason: "end_turn")
         fixture.scheduler.complete(2, stopReason: "end_turn")
 
         _ = try await fixture.scheduler.waitForPrompt(3)
+        let continuation = releaseIdle
+        releaseIdle = nil
+        continuation?.resume()
         XCTAssertEqual(try imagePayloads(fixture, prompt: 3), [image.data])
         fixture.scheduler.complete(3, stopReason: "end_turn")
         try await AsyncTestWait.waitUntil("the file's turn completes", timeout: 4.0) { session.runState == .completed }
@@ -3183,7 +3355,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     func testSecondReturnWaitsVisiblyWhileSteerIsInFlight() async throws {
-        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let fixture = try await makeRealFixture(providerID: .openCode)
         let vm = fixture.viewModel
         let session = fixture.session
         vm.submitUserTurn(text: "Start working", tabID: session.tabID)
@@ -3201,7 +3373,6 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let turn = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn)
         XCTAssertFalse(vm.canPromoteQueuedComposerMessage(turn, for: session))
 
-        fixture.scheduler.complete(1, stopReason: "end_turn")
         fixture.scheduler.complete(2, stopReason: "end_turn")
         let prompt = try await fixture.scheduler.waitForPrompt(3)
         XCTAssertTrue(prompt.text.contains("Second message"))
@@ -3210,6 +3381,178 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         fixture.scheduler.complete(3, stopReason: "end_turn")
         try await AsyncTestWait.waitUntil("the next turn completes", timeout: 4.0) { session.runState == .completed }
         XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == "Second message" }), 1)
+    }
+
+    func testAntigravitySecondAndThirdMidTurnSteersDeliverWithoutWaitingForTurnEnd() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+        let root = fixture.directory.appendingPathComponent("retained", isDirectory: true)
+        vm.sessionAttachmentsRootOverride = { root }
+
+        vm.submitUserTurn(text: "Start working", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let attempt = try XCTUnwrap(session.activeRunAttemptID)
+
+        // Queue an .afterTurn message so we can also verify ↑ promotion stays enabled after each steer write.
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "Later", delivery: .afterTurn), .queued)
+        let afterTurn = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn)
+
+        // 1st mid-turn steer
+        let file1 = try managedFile(fixture, .image)
+        XCTAssertEqual(pressReturn("First steer", files: [file1.file], in: fixture), .notEligible)
+        XCTAssertEqual(vm.submitUserTurn(text: "First steer", tabID: tabID), .submitted)
+        let prompt2 = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(prompt2.text.contains("First steer"))
+        XCTAssertEqual(try imagePayloads(fixture, prompt: 2), [file1.data])
+        try await AsyncTestWait.waitUntil("slot opens after first steer wire write", timeout: 3.0) {
+            !session.acpSteerSlotIsTaken && !vm.returnMustWait(for: session)
+        }
+        XCTAssertTrue(vm.canPromoteQueuedComposerMessage(afterTurn, for: session))
+
+        // 2nd mid-turn steer delivers immediately without completing Prompt 1 or Prompt 2.
+        let file2 = try managedFile(fixture, .image)
+        session.pendingFileAttachments = [file2.file]
+        XCTAssertEqual(vm.submitUserTurn(text: "Second steer", tabID: tabID), .submitted)
+        let prompt3 = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(prompt3.text.contains("Second steer"))
+        XCTAssertEqual(try imagePayloads(fixture, prompt: 3), [file2.data])
+        XCTAssertEqual(session.activeRunAttemptID, attempt)
+        try await AsyncTestWait.waitUntil("slot opens after second steer wire write", timeout: 3.0) {
+            !session.acpSteerSlotIsTaken && !vm.returnMustWait(for: session)
+        }
+        XCTAssertTrue(vm.canPromoteQueuedComposerMessage(afterTurn, for: session))
+
+        // 3rd mid-turn steer delivers immediately without completing Prompt 1, 2, or 3.
+        let file3 = try managedFile(fixture, .image)
+        session.pendingFileAttachments = [file3.file]
+        XCTAssertEqual(vm.submitUserTurn(text: "Third steer", tabID: tabID), .submitted)
+        let prompt4 = try await fixture.scheduler.waitForPrompt(4)
+        XCTAssertTrue(prompt4.text.contains("Third steer"))
+        XCTAssertEqual(try imagePayloads(fixture, prompt: 4), [file3.data])
+        XCTAssertEqual(session.activeRunAttemptID, attempt)
+        XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
+
+        // Remove the .afterTurn probe before completing only the final owning prompt (prompts 1-3 un-replied).
+        XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tabID, id: afterTurn.id))
+        fixture.scheduler.complete(4, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("multi-steer turn completes cleanly", timeout: 4.0) {
+            session.runState == .completed
+        }
+        try await assertRetained([file1.file, file2.file, file3.file], in: root, fixture: fixture)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(5))
+        XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
+    }
+
+    func testAntigravityQueuedSteerWhenReadyPromotesSecondAndThirdOnConfirmedWrite() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Start working", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let attempt = try XCTUnwrap(session.activeRunAttemptID)
+
+        // Hold 1st steer before its wire write so Return queues 2nd steer as .steerWhenReady.
+        let steer1Held = expectation(description: "first steer paused before write")
+        let releaseSteer1 = AgentSessionLinkStopSignal<Void>()
+        addTeardownBlock { releaseSteer1.finish(()) }
+        vm.test_afterProviderInputAugmentation = {
+            vm.test_afterProviderInputAugmentation = nil
+            steer1Held.fulfill()
+            await releaseSteer1.value()
+        }
+        defer { vm.test_afterProviderInputAugmentation = nil }
+
+        XCTAssertEqual(vm.submitUserTurn(text: "First steer", tabID: tabID), .submitted)
+        await fulfillment(of: [steer1Held], timeout: 3.0)
+        XCTAssertTrue(session.acpSteerSlotIsTaken)
+        XCTAssertEqual(pressReturn("Second steer", in: fixture), .queued)
+        let secondTurn = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn)
+        XCTAssertEqual(secondTurn.delivery, .steerWhenReady)
+        XCTAssertFalse(vm.canPromoteQueuedComposerMessage(secondTurn, for: session))
+
+        // Hold 2nd steer before its wire write too so Return queues 3rd steer as .steerWhenReady.
+        let steer2Held = expectation(description: "second steer paused before write")
+        let releaseSteer2 = AgentSessionLinkStopSignal<Void>()
+        addTeardownBlock { releaseSteer2.finish(()) }
+        vm.test_afterProviderInputAugmentation = {
+            vm.test_afterProviderInputAugmentation = nil
+            steer2Held.fulfill()
+            await releaseSteer2.value()
+        }
+
+        // Releasing 1st steer confirms its write and must auto-promote 2nd steer immediately without completing Prompt 1 or 2.
+        releaseSteer1.finish(())
+        let prompt2 = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(prompt2.text.contains("First steer"))
+        await fulfillment(of: [steer2Held], timeout: 3.0)
+        XCTAssertEqual(pressReturn("Third steer", in: fixture), .queued)
+        let thirdTurn = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn)
+        XCTAssertEqual(thirdTurn.delivery, .steerWhenReady)
+        XCTAssertFalse(vm.canPromoteQueuedComposerMessage(thirdTurn, for: session))
+
+        // Releasing 2nd steer confirms its write and must auto-promote 3rd steer immediately without completing Prompt 1, 2, or 3.
+        releaseSteer2.finish(())
+        let prompt3 = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(prompt3.text.contains("Second steer"))
+        let prompt4 = try await fixture.scheduler.waitForPrompt(4)
+        XCTAssertTrue(prompt4.text.contains("Third steer"))
+        XCTAssertEqual(session.activeRunAttemptID, attempt)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+
+        fixture.scheduler.complete(4, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("queued multi-steers complete", timeout: 4.0) {
+            session.runState == .completed
+        }
+        XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
+    }
+
+    func testAntigravityMultiSteerWaitsForActiveMCPToolAndStopRecoversUnwrittenSecondSteer() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Start working", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        XCTAssertEqual(vm.submitUserTurn(text: "First steer", tabID: tabID), .submitted)
+        _ = try await fixture.scheduler.waitForPrompt(2)
+        try await AsyncTestWait.waitUntil("first steer confirmed write releases slot", timeout: 3.0) {
+            !session.acpSteerSlotIsTaken
+        }
+
+        // Simulate an active MCP tool blocking the 2nd steer until idle.
+        let idleEntered = expectation(description: "second steer waits for active MCP tool")
+        var releaseIdle: CheckedContinuation<Void, Never>?
+        vm.test_beforeACPToolIdleWait = {
+            idleEntered.fulfill()
+            await withCheckedContinuation { releaseIdle = $0 }
+        }
+        defer {
+            vm.test_beforeACPToolIdleWait = nil
+            let continuation = releaseIdle
+            releaseIdle = nil
+            continuation?.resume()
+        }
+
+        XCTAssertEqual(vm.submitUserTurn(text: "Second steer", tabID: tabID), .submitted)
+        await fulfillment(of: [idleEntered], timeout: 3.0)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(3), "Second steer must wait for active MCP tools")
+
+        // Explicit Stop restores unwritten 2nd steer without replaying already-written 1st steer.
+        let stop = Task { await vm.cancelAgentRun(tabID: tabID, completion: .terminalTeardownCompleted) }
+        try await AsyncTestWait.waitUntil("Stop restores unwritten second steer", timeout: 4.0) {
+            session.draftText == "Second steer"
+        }
+        let continuation = releaseIdle
+        releaseIdle = nil
+        continuation?.resume()
+        await stop.value
+        XCTAssertEqual(session.draftText, "Second steer")
+        XCTAssertFalse(fixture.scheduler.hasPrompt(3))
     }
 
     func testReturnBeforeTheProviderIsConnectedSteersOnceItIs() async throws {
@@ -3907,7 +4250,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
         func testRefusedFileRolloverLeavesFileInPlaceForComposer() async throws {
             let fixture = try await makeRealFixture(
-                providerID: .antigravity, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"],
+                providerID: .openCode, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"],
                 diagnosticSink: { event in
                     // Refuse the successor's own prompt before its bytes reach the pipe.
                     guard case let .outboundJSON(line) = event, line.contains("Unwritten file steer"),
@@ -3927,7 +4270,6 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             let image = try managedFile(fixture, .image)
             session.pendingFileAttachments = [image.file]
             XCTAssertEqual(vm.submitUserTurn(text: "Unwritten file steer", tabID: tabID), .submitted)
-            fixture.scheduler.complete(1, stopReason: "end_turn")
             fixture.scheduler.complete(2, stopReason: "end_turn")
 
             try await AsyncTestWait.waitUntil("the unwritten file returns", timeout: 5.0) { !session.pendingFileAttachments.isEmpty }
@@ -4148,12 +4490,12 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
 
         func testRolloverRevokedAtPromptProofRecoversLocalSiblingAfterTaskHandoff() async throws {
-            let fixture = try await makeRealFixture(providerID: .antigravity)
+            let fixture = try await makeRealFixture(providerID: .openCode)
             let vm = fixture.viewModel
             let session = fixture.session
             let tabID = session.tabID
 
-            vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+            vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
             _ = try await fixture.scheduler.waitForPrompt(1)
             vm.submitUserTurn(text: "Replacement B", tabID: tabID)
             _ = try await fixture.scheduler.waitForPrompt(2)
@@ -4178,7 +4520,6 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 if case .providerInputProved = point { live = false }
             }
             defer { vm.runService.testAtACPStartupBoundary = nil }
-            fixture.scheduler.complete(1, stopReason: "end_turn")
             fixture.scheduler.complete(2, stopReason: "end_turn")
             try await AsyncTestWait.waitUntil("the unwritten sibling returns to the editor", timeout: 5) {
                 !live && session.draftText == "Local sibling C"
@@ -4192,16 +4533,16 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     #endif
 
     func testRevokingOneManagedRolloverSiblingPreservesHealthySiblings() async throws {
-        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let fixture = try await makeRealFixture(providerID: .openCode)
         let vm = fixture.viewModel
         let session = fixture.session
         let tabID = session.tabID
 
-        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
 
         // Hold B on wire so C1 (managed, later revoked) and C2 (managed, stays live) roll over together.
-        vm.submitUserTurn(text: "Antigravity Steer B", tabID: tabID)
+        vm.submitUserTurn(text: "OpenCode Steer B", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(2)
 
         var c1Live = true
@@ -4245,7 +4586,6 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
         defer { vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil }
 
-        fixture.scheduler.complete(1, stopReason: "end_turn")
         fixture.scheduler.complete(2, stopReason: "end_turn")
         await fulfillment(of: [followUpEntered], timeout: 4.0)
 
@@ -4269,15 +4609,15 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     func testStopWithdrawsManagedEntriesOwnedByScheduledACPFollowUp() async throws {
-        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let fixture = try await makeRealFixture(providerID: .openCode)
         let vm = fixture.viewModel
         let session = fixture.session
         let tabID = session.tabID
 
-        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
 
-        vm.submitUserTurn(text: "Antigravity Steer B", tabID: tabID)
+        vm.submitUserTurn(text: "OpenCode Steer B", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(2)
 
         let managedC = Task {
@@ -4301,7 +4641,6 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
         defer { vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil }
 
-        fixture.scheduler.complete(1, stopReason: "end_turn")
         fixture.scheduler.complete(2, stopReason: "end_turn")
         await fulfillment(of: [followUpEntered], timeout: 4.0)
 
@@ -4356,15 +4695,15 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     func testFullyRevokedManagedScheduledHeadAdvancesToHealthyNextInstruction() async throws {
-        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let fixture = try await makeRealFixture(providerID: .openCode)
         let vm = fixture.viewModel
         let session = fixture.session
         let tabID = session.tabID
 
-        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
 
-        vm.submitUserTurn(text: "Antigravity Steer B", tabID: tabID)
+        vm.submitUserTurn(text: "OpenCode Steer B", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(2)
 
         var headLive = true
@@ -4395,7 +4734,6 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
         defer { vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil }
 
-        fixture.scheduler.complete(1, stopReason: "end_turn")
         fixture.scheduler.complete(2, stopReason: "end_turn")
         await fulfillment(of: [followUpEntered], timeout: 4.0)
 
@@ -4752,15 +5090,15 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     private func checkRevokedHeadSuccessor(isComposer: Bool) async throws {
-        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let fixture = try await makeRealFixture(providerID: .openCode)
         let vm = fixture.viewModel
         let session = fixture.session
         let tabID = session.tabID
 
-        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
 
-        vm.submitUserTurn(text: "Antigravity Steer B", tabID: tabID)
+        vm.submitUserTurn(text: "OpenCode Steer B", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(2)
 
         var headLive = true
@@ -4791,7 +5129,6 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
         defer { vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil }
 
-        fixture.scheduler.complete(1, stopReason: "end_turn")
         fixture.scheduler.complete(2, stopReason: "end_turn")
         await fulfillment(of: [followUpEntered], timeout: 4.0)
 

@@ -7,15 +7,15 @@ import RepoPromptWorkspaceContext
 
 extension AgentSessionRuntimeHost {
     func executeHostFileActions(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
-        try await MCPFileActionExecution.reply(args: args) { [self] action, path, content, newPath, ifExists, operationID in
+        try await MCPFileActionExecution.reply(args: args) { @MainActor [self] action, path, content, newPath, ifExists, operationID in
             guard let connectionID = invocation.connectionID,
                   await ServerNetworkManager.shared.runPurpose(for: connectionID) == .agentModeRun,
-                  let outer = MCPDomainMutationCommitContext.controller else { throw MCPFileToolAuthorityFailure.unavailable }
+                  MCPDomainMutationCommitContext.controller != nil else { throw MCPFileToolAuthorityFailure.unavailable }
 
             let origin = try await captureHostFileInvocation(invocation)
             let selection = origin.lookup.physicalizeSelection(origin.tab.selection)
-            let execution = MCPFileActionExecution(store: origin.lease.resources.files, capturedSelectedPaths: Set(selection.selectedPaths))
-            return try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(origin.mutationController(outer)) {
+            let execution = MCPFileActionExecution(store: origin.lease.resources.files, selectedPaths: { Set(selection.selectedPaths) })
+            return try await MCPDomainMutationCommitContext.checking(origin.requireCurrent) {
                 try await execution.perform(action: action, path: path, content: content, newPath: newPath, ifExists: ifExists, operationID: operationID, lookupContext: origin.lookup) { change in
                     let next: StoredSelection
                     switch change {

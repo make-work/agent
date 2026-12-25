@@ -302,9 +302,9 @@ final class AgentSessionLifecycleAuthority {
     )
 
     #if DEBUG
-        private static var eventObserver: ((Event) -> Void)?
+        private static var eventObserver: (@MainActor (Event) -> Void)?
 
-        static func setEventObserverForTesting(_ observer: ((Event) -> Void)?) {
+        static func setEventObserverForTesting(_ observer: (@MainActor (Event) -> Void)?) {
             eventObserver = observer
         }
     #endif

@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
@@ -21,6 +20,7 @@ extension AgentSessionLinkRuntimeBridge {
     func publishPersistencePresentation() {
         persistencePresentation.hasPendingCleanupRetry = launchCoordinator?.hasPendingCleanup ?? false
         host?.agentSessionLinkPublishPersistencePresentation(persistencePresentation)
+        publishLinkPresentation()
     }
 
     /// Records a bounded, identifier-free warning and repaints every window.
@@ -83,17 +83,37 @@ extension AgentSessionLinkRuntimeBridge {
     /// oversee — MCP control attaching, the effective task-label role changing — without its endpoint
     /// identity changing at all, so neither the stale-endpoint sweep nor identity revalidation would
     /// ever notice.
-    func noteCandidateReadinessChanged(sessionID: UUID? = nil, toolDisabled: Bool = false) {
+    func noteCandidateReadinessChanged(
+        sessionID: UUID? = nil,
+        toolDisabled: Bool = false,
+        preSampledWithdrawal: DomainAgentSessionCommunicationReadiness.Sample? = nil
+    ) {
         guard !isFrozenForTermination else { return }
         launchCoordinator?.markDirty()
         requestCandidatePresentationRefresh()
         let ids = communicationAuditIDs(sessionID: sessionID)
-        guard !ids.isEmpty else { return }
-        // Capture the negative edge in this didSet turn, not in the queued audit. A
-        // same-turn recovery must not make a previously issued proof usable again.
-        let sample = authority.communicationReadiness.sample(
-            toolDisabled ? Dictionary(uniqueKeysWithValues: ids.map { ($0, nil) }) : communicationEligibility(for: ids)
-        )
+        let sample: DomainAgentSessionCommunicationReadiness.Sample
+        if let preSampledWithdrawal {
+            let extraIDs = ids.filter { !preSampledWithdrawal.containsSessionID($0) }
+            if !extraIDs.isEmpty {
+                let extraChanges: [UUID: DomainAgentSessionLinkEndpointIdentity?] = Dictionary(
+                    uniqueKeysWithValues: extraIDs.map { ($0, nil) }
+                )
+                let extraSample = authority.communicationReadiness.sample(extraChanges)
+                Task { @MainActor [weak self] in
+                    let touched = await self?.authority.applyCommunicationReadiness(extraSample) ?? []
+                    if !touched.isEmpty { await self?.refreshCommunicationProjection(for: touched) }
+                }
+            }
+            sample = preSampledWithdrawal
+        } else {
+            guard !ids.isEmpty else { return }
+            // Capture the negative edge in this didSet turn, not in the queued audit. A
+            // same-turn recovery must not make a previously issued proof usable again.
+            sample = authority.communicationReadiness.sample(
+                toolDisabled ? Dictionary(uniqueKeysWithValues: ids.map { ($0, nil) }) : communicationEligibility(for: ids)
+            )
+        }
         Task { @MainActor [weak self] in
             await self?.auditObserverEligibility(sample, sessionID: sessionID)
         }
@@ -212,8 +232,8 @@ extension AgentSessionLinkRuntimeBridge {
 
     // MARK: - Termination freeze and bounded settlement
 
-    /// Whether the process has entered its synchronous termination freeze.
-    var isFrozenForShutdown: Bool {
+    /// Whether the process has entered its synchronous termination freeze. Readable from any thread.
+    nonisolated var isFrozenForShutdown: Bool {
         isFrozenForTermination
     }
 

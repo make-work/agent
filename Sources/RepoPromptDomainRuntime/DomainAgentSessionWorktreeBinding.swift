@@ -86,6 +86,18 @@ package struct AgentSessionWorktreeBinding: Codable, Equatable, Identifiable, Se
     }
 }
 
+package enum AgentSessionWorktreeBindingState: Equatable, Sendable {
+    case notApplicable
+    case hydrated([AgentSessionWorktreeBinding])
+    case unhydrated
+    case unavailable
+
+    package var bindings: [AgentSessionWorktreeBinding]? {
+        guard case let .hydrated(bindings) = self else { return nil }
+        return bindings
+    }
+}
+
 /// Lightweight worktree-binding data copied into session-list/index records so callers can show
 /// identity without loading full transcripts.
 package struct AgentSessionWorktreeBindingSummary: Codable, Equatable, Identifiable, Sendable {

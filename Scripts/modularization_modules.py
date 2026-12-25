@@ -17,10 +17,26 @@ CATALOG = Path('Scripts/modularization/modules.json')
 
 def added_swift_paths(root: Path) -> set[str]:
     """New files in the PR range and working tree; clean main has no PR additions."""
-    base = subprocess.run(
-        ['git', 'merge-base', 'HEAD', 'origin/main'], cwd=root,
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
+    candidates = ['origin/main', 'upstream/main', 'main']
+    remote_mains = subprocess.run(
+        ['git', 'for-each-ref', '--format=%(refname)', 'refs/remotes/*/main'], cwd=root,
+        capture_output=True, text=True, check=False,
+    )
+    if remote_mains.returncode == 0:
+        for ref in remote_mains.stdout.splitlines():
+            if ref and ref not in candidates:
+                candidates.append(ref)
+    base = ''
+    for ref in candidates:
+        probe = subprocess.run(
+            ['git', 'merge-base', 'HEAD', ref], cwd=root,
+            capture_output=True, text=True, check=False,
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            base = probe.stdout.strip()
+            break
+    if not base:
+        raise subprocess.CalledProcessError(1, ['git', 'merge-base', 'HEAD', 'origin/main'])
     changed = subprocess.run(
         ['git', 'diff', '--name-status', '-M', base], cwd=root,
         capture_output=True, text=True, check=True,

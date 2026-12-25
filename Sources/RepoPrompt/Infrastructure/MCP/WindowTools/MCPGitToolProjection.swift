@@ -18,7 +18,6 @@ enum MCPGitToolProjection {
         let publishedArtifacts: GitDiffPublishedArtifactSet
     }
 
-    @MainActor
     static func makeLogDTO(_ commits: [VCSCommitSummary]) async throws -> Reply.LogDTO {
         try await MCPProviderProjectionWorker.run(toolName: MCPWindowToolName.git, phase: "log_dto") {
             let state = EditFlowPerf.begin(EditFlowPerf.Stage.Git.dtoConstruction)
@@ -38,7 +37,6 @@ enum MCPGitToolProjection {
         }
     }
 
-    @MainActor
     static func makeShowDTO(
         commitInfo: VCSCommitInfo,
         changedFiles: [VCSUncommittedFile],
@@ -75,7 +73,6 @@ enum MCPGitToolProjection {
         }
     }
 
-    @MainActor
     static func makeBlameDTO(path: String, lines: [VCSBlameLine]) async throws -> Reply.BlameDTO {
         try await MCPProviderProjectionWorker.run(toolName: MCPWindowToolName.git, phase: "blame_dto") {
             let state = EditFlowPerf.begin(EditFlowPerf.Stage.Git.dtoConstruction)
@@ -95,7 +92,6 @@ enum MCPGitToolProjection {
         }
     }
 
-    @MainActor
     static func makeDiffDTO(
         compare: String,
         detail: String,
@@ -155,7 +151,6 @@ enum MCPGitToolProjection {
         }
     }
 
-    @MainActor
     static func makeArtifactProjection(
         snapshotDirURL: URL,
         snapshotDir: String,
@@ -229,7 +224,6 @@ enum MCPGitToolProjection {
         }
     }
 
-    @MainActor
     static func makePrimaryArtifactsDTO(
         snapshotDir: String,
         artifacts: Reply.ArtifactsDTO,
@@ -246,7 +240,6 @@ enum MCPGitToolProjection {
         }
     }
 
-    @MainActor
     static func decorateArtifactRepoResults(
         _ repoResults: [Reply.RepoResultDTO],
         manifestsBySnapshotDir: [String: GitDiffSnapshotManifest],
@@ -302,7 +295,6 @@ enum MCPGitToolProjection {
         }
     }
 
-    @MainActor
     static func makeAggregateDTO(from repoDiffs: [Reply.DiffDTO], repoCount: Int) async throws -> Reply.AggregateDTO {
         try await MCPProviderProjectionWorker.run(toolName: MCPWindowToolName.git, phase: "aggregate_dto") {
             let totals = repoDiffs.reduce(into: (files: 0, insertions: 0, deletions: 0)) { result, diff in

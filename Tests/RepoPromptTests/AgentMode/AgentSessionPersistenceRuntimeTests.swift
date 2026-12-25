@@ -135,7 +135,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             }
             let workspace = f.placement.workspace
             persistence.composition?.canonicalStorage = .init(workspaceID: workspace.id) { [unowned self] _ in
-                onWorkspaceRead()
+                await MainActor.run { self.onWorkspaceRead() }
                 return workspace
             }
             persistence.composition?.saveAdmission = { [unowned self] _ in onAdmission() }
@@ -183,15 +183,15 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             try f.placement.writeDocument()
             let read = TestReleaseFence(name: "older save checks its workspace before writing")
             defer { read.release() }
-            var isPrepared = false
+            let preparedFlag = SendableFlagBox()
             var hasHeldASave = false
             f.scope.persistence.composition?.canonicalDisplayName = { workspace, tabID in
-                isPrepared = true
+                preparedFlag.set()
                 return (workspace as? WorkspaceModel)?.composeTabs.first { $0.id == tabID }?.name
             }
             f.scope.persistence.composition?.canonicalStorage = .init(workspaceID: f.placement.workspace.id, snapshot: { _ in
-                let snapshot = try? f.placement.snapshot()
-                if isPrepared, !hasHeldASave {
+                let snapshot = try? await f.placement.snapshot()
+                if preparedFlag.get(), !hasHeldASave {
                     hasHeldASave = true
                     await read.enterAndWait()
                 }
@@ -238,6 +238,24 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
         XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
         XCTAssertEqual(reads.name, "Renamed during the first decode")
+    }
+
+    /// Thread-safe boolean flag for `@Sendable` storage test closures.
+    private final class SendableFlagBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+
+        func set() {
+            lock.lock()
+            value = true
+            lock.unlock()
+        }
+
+        func get() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
     }
 
     /// Used by one task at a time.
@@ -445,15 +463,15 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
 
         let originalText = try XCTUnwrap(session.workingTranscriptProjection.workingRows.last?.text)
         let updatedText = originalText + " while detached"
-        var readWorkspace = false
+        let readWorkspace = SendableFlagBox()
         var pendingRefresh: Task<Void, Never>?
         persistence.composition?.canonicalStorage = .init(workspaceID: workspace.id) { _ in
-            readWorkspace = true
+            readWorkspace.set()
             return workspace
         }
         persistence.composition?.saveAdmission = { session in
             // Queue a source refresh after the canonical read, with no suspension before save folds it.
-            if readWorkspace, pendingRefresh == nil {
+            if readWorkspace.get(), pendingRefresh == nil {
                 session.updateLastItem { $0.text = updatedText }
                 pendingRefresh = session.derivedTranscriptRefreshTask
             }
@@ -885,17 +903,32 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
                 defer { f.cleanUp() }
                 let sessionID = try XCTUnwrap(f.session.activeAgentSessionID)
                 let entered = expectation(description: "Canonical workspace read \(heldRead)")
-                var release: CheckedContinuation<Void, Never>?
-                var reads = 0
-                var writes = 0
-                f.scope.persistence.composition?.canonicalStorage = .init(workspaceID: f.placement.workspace.id) { _ in
-                    reads += 1
-                    if reads == heldRead {
-                        await withCheckedContinuation { release = $0
-                            entered.fulfill()
+                @MainActor
+                final class CanonicalReadGate {
+                    let entered: XCTestExpectation
+                    var reads = 0
+                    var release: CheckedContinuation<Void, Never>?
+
+                    init(entered: XCTestExpectation) {
+                        self.entered = entered
+                    }
+
+                    func recordRead(heldRead: Int) async {
+                        reads += 1
+                        if reads == heldRead {
+                            await withCheckedContinuation {
+                                release = $0
+                                entered.fulfill()
+                            }
                         }
                     }
-                    return f.placement.workspace
+                }
+                let readGate = CanonicalReadGate(entered: entered)
+                let placement = f.placement
+                var writes = 0
+                f.scope.persistence.composition?.canonicalStorage = .init(workspaceID: placement.workspace.id) { _ in
+                    await readGate.recordRead(heldRead: heldRead)
+                    return await placement.workspace
                 }
                 f.scope.persistence.saver = { _, _, _ in writes += 1
                     return f.root
@@ -913,7 +946,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
                 case .deletion:
                     deletion = try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: sessionID)
                 }
-                release?.resume()
+                readGate.release?.resume()
                 let result = await task.value
                 if let deletion { AgentSessionDeletionRegistry.shared.didFailDurableDeletion(deletion) }
                 guard case .failure = result else { return XCTFail("A suspended read must retain the original save admission: \(invalidation)") }
@@ -928,7 +961,10 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         for rebind in [false, true] {
             let f = try Fixture()
             defer { f.cleanUp() }
-            f.scope.persistence.composition?.canonicalStorage = .init(workspaceID: f.placement.workspace.id) { _ in f.placement.workspace }
+            let placement = f.placement
+            f.scope.persistence.composition?.canonicalStorage = .init(workspaceID: placement.workspace.id) { _ in
+                await placement.workspace
+            }
             let entered = expectation(description: "Disk write completed")
             var release: CheckedContinuation<Void, Never>?
             var savedURL: URL?
@@ -950,6 +986,110 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             guard case .failure = await work.value else { return XCTFail("A stale disk write is not a required-save receipt") }
             f.session.saveDebounceTask?.cancel()
             XCTAssertNotNil(savedURL, "Partial disk effect must remain observable")
+            XCTAssertTrue(f.session.isDirty)
+        }
+    }
+
+    func testHeldRequiredSaveRetriesWhenConcurrentContentMutationArrivesOnSameSession() async throws {
+        for mutatesItems in [false, true] {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let firstWrite = TestReleaseFence(name: "required save superseded by concurrent content mutation")
+            defer { firstWrite.release() }
+            var writeCount = 0
+            var writtenPayloads: [AgentSession] = []
+            f.scope.persistence.saver = { payload, workspace, count in
+                writeCount += 1
+                writtenPayloads.append(payload)
+                if writeCount == 1 {
+                    await firstWrite.enterAndWait()
+                }
+                return try await AgentSessionDataService.shared.saveAgentSession(
+                    payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                )
+            }
+
+            var phases: [AgentSessionRequiredSavePhase] = []
+            let work = Task {
+                await f.scope.persistence.flushSaveRequired(
+                    for: f.session.tabID,
+                    workspaceID: f.placement.workspace.id,
+                    observingSavePhase: { phases.append($0) }
+                )
+            }
+            guard await firstWrite.waitUntilEntered() else { return }
+
+            let revisionBefore = f.session.sourceItemsRevision
+            let generationBefore = f.session.persistenceMutationGeneration
+            if mutatesItems {
+                f.session.appendItem(.user("Concurrent during save"))
+                XCTAssertNotEqual(f.session.sourceItemsRevision, revisionBefore)
+            } else {
+                f.session.selectedModelRaw = "updated-during-save"
+                f.session.isDirty = true
+                XCTAssertEqual(f.session.sourceItemsRevision, revisionBefore)
+            }
+            XCTAssertNotEqual(f.session.persistenceMutationGeneration, generationBefore)
+
+            firstWrite.release()
+            try await work.value.get()
+
+            XCTAssertEqual(writeCount, 2)
+            XCTAssertFalse(f.session.isDirty)
+            let expectedBinding = try XCTUnwrap(f.session.currentRestorationBindingToken)
+            XCTAssertEqual(phases, [.beforeWrite, .writeMayHaveCommitted, .writeReturned, .durablySaved(expectedBinding)])
+            if mutatesItems {
+                try await f.assertSaved(
+                    name: "Headless persistence",
+                    messages: ["Persist me without a window", "A real saved response", "Concurrent during save"]
+                )
+            } else {
+                XCTAssertEqual(writtenPayloads.last?.agentModel, "updated-during-save")
+            }
+        }
+    }
+
+    func testHeldRequiredSaveDoesNotRetryWhenSessionIsRenamedDuringWrite() async throws {
+        for renameViaRuntime in [true, false] {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let firstWrite = TestReleaseFence(name: "required save superseded by concurrent rename")
+            defer { firstWrite.release() }
+            var writeCount = 0
+            f.scope.persistence.saver = { payload, workspace, count in
+                writeCount += 1
+                if writeCount == 1 {
+                    await firstWrite.enterAndWait()
+                }
+                return try await AgentSessionDataService.shared.saveAgentSession(
+                    payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                )
+            }
+
+            var phases: [AgentSessionRequiredSavePhase] = []
+            let work = Task {
+                await f.scope.persistence.flushSaveRequired(
+                    for: f.session.tabID,
+                    workspaceID: f.placement.workspace.id,
+                    observingSavePhase: { phases.append($0) }
+                )
+            }
+            guard await firstWrite.waitUntilEntered() else { return }
+
+            if renameViaRuntime {
+                f.scope.persistence.rename(f.session, to: "Renamed during save")
+            } else {
+                f.placement.tabName = "Renamed in tab"
+                f.session.isDirty = true
+            }
+            firstWrite.release()
+
+            guard case .failure = await work.value else {
+                return XCTFail("A required save superseded by a concurrent rename must report an unconfirmed write instead of retrying")
+            }
+            f.session.saveDebounceTask?.cancel()
+            XCTAssertEqual(writeCount, 1)
+            XCTAssertEqual(phases, [.beforeWrite, .writeMayHaveCommitted, .writeReturned])
             XCTAssertTrue(f.session.isDirty)
         }
     }
@@ -1286,6 +1426,199 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         try await f.assertSaved(name: "Renamed after sharing", messages: messages)
     }
 
+    func testHydrationApplyUsesPassedWorkflowsValueAndNonisolatedSelectionAndOriginRunOffMain() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let customWorkflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Injected Custom Workflow")
+        let queued = AgentQueuedDraft(text: "Queued with workflow", tags: [], workflow: customWorkflow)
+        f.session.composerState.recoveredQueue = [queued]
+        f.session.isDirty = true
+        try await f.saveNow()
+
+        let sessionID = try XCTUnwrap(f.session.activeAgentSessionID)
+        let workspace = f.placement.workspace
+        let prepared = try await AgentSessionDataService.shared.preparePersistedHydration(AgentSessionHydrationRequest(
+            workspace: workspace, tabID: f.session.tabID, sessionID: sessionID,
+            resolvedDisplayName: f.placement.tabName, hasPendingQuestionUI: false,
+            isCompressedHistoryRevealed: false, initialPerformanceSnapshot: f.session.transcriptPerformanceSnapshot
+        ))
+        let payload = try XCTUnwrap(prepared)
+
+        // Pure hydration selection and missing-payload origin construction run off the main thread today.
+        guard case let .unique(writer) = f.scope.resolveWriter(workspaceID: workspace.id, sessionID: sessionID) else {
+            return XCTFail("Expected unique writer")
+        }
+        let writerIdentity = writer.identity
+        let documentURL = f.root.appendingPathComponent("workspace.json")
+        final class OffMainBox: @unchecked Sendable {
+            var selection: AgentSessionHydrationRuntime.Selection?
+            var originDirectory: URL?
+        }
+        let offMain = OffMainBox()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            offMain.selection = AgentSessionHydrationRuntime.selection(
+                for: payload, availability: .none, codexDynamicModels: nil
+            )
+            offMain.originDirectory = AgentMissingPayloadOrigin(
+                writer: writerIdentity, workspace: workspace, document: documentURL
+            ).directory
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        let resolvedSelection = try XCTUnwrap(offMain.selection)
+        XCTAssertEqual(offMain.originDirectory, f.root.standardizedFileURL)
+
+        let freshScope = f.store.makeScope()
+        let hydrated = AgentTabSession(tabID: f.session.tabID)
+        hydrated.installPersistentSessionBinding(.init(tabID: hydrated.tabID, sessionID: sessionID, workspaceID: workspace.id))
+        f.scope.replaceSessions([:])
+        freshScope.replaceSessions([hydrated.tabID: hydrated])
+        let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+            hydrated, in: freshScope, transition: hydrated.persistentBindingTransitionToken()
+        ))
+
+        let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+            payload, attempt: attempt, selection: resolvedSelection,
+            codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil),
+            indexedPlacement: nil, usage: freshScope.usage, availableWorkflows: [customWorkflow]
+        ))
+        XCTAssertTrue(applied.commitReadiness())
+        XCTAssertEqual(hydrated.selectedWorkflow, customWorkflow)
+        XCTAssertEqual(hydrated.composerState.recoveredQueue, [queued])
+
+        // Passing an explicit empty workflow list must not fall back to AgentWorkflowStore.shared.
+        let builtInQueued = AgentQueuedDraft(text: "Built-in workflow queued", tags: [], workflow: AgentWorkflow.review.definition)
+        let f2 = try Fixture()
+        defer { f2.cleanUp() }
+        f2.session.composerState.recoveredQueue = [builtInQueued]
+        f2.session.isDirty = true
+        try await f2.saveNow()
+        let sessionID2 = try XCTUnwrap(f2.session.activeAgentSessionID)
+        let prepared2 = try await AgentSessionDataService.shared.preparePersistedHydration(AgentSessionHydrationRequest(
+            workspace: f2.placement.workspace, tabID: f2.session.tabID, sessionID: sessionID2,
+            resolvedDisplayName: f2.placement.tabName, hasPendingQuestionUI: false,
+            isCompressedHistoryRevealed: false, initialPerformanceSnapshot: f2.session.transcriptPerformanceSnapshot
+        ))
+        let payload2 = try XCTUnwrap(prepared2)
+        let scope2 = f2.store.makeScope()
+        let hydrated2 = AgentTabSession(tabID: f2.session.tabID)
+        hydrated2.installPersistentSessionBinding(.init(tabID: hydrated2.tabID, sessionID: sessionID2, workspaceID: f2.placement.workspace.id))
+        f2.scope.replaceSessions([:])
+        scope2.replaceSessions([hydrated2.tabID: hydrated2])
+        let attempt2 = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+            hydrated2, in: scope2, transition: hydrated2.persistentBindingTransitionToken()
+        ))
+        let applied2 = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+            payload2, attempt: attempt2,
+            selection: AgentSessionHydrationRuntime.selection(for: payload2, availability: .none, codexDynamicModels: nil),
+            codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil),
+            indexedPlacement: nil, usage: scope2.usage, availableWorkflows: []
+        ))
+        XCTAssertTrue(applied2.commitReadiness())
+        XCTAssertNil(hydrated2.selectedWorkflow, "Explicit value list must bypass AgentWorkflowStore.shared")
+        XCTAssertEqual(hydrated2.composerState.recoveredQueue, [builtInQueued])
+    }
+
+    /// Exercises value-backed storage inputs, save, reload, and hydration while main is blocked.
+    /// Skipped until W4 flips session types from `@MainActor` to `@AgentSessionActor`.
+    func testValueStorageInputsSaveAndHydrationCompleteWhileMainThreadIsBlocked() throws {
+        guard ProcessInfo.processInfo.environment["REPOPROMPT_RUN_OFF_MAIN_SESSION_TESTS"] == "1" else {
+            throw XCTSkip("Skipped until W4 switches session persistence and hydration from @MainActor to @AgentSessionActor.")
+        }
+        let f = try Fixture(canonicalOnly: true)
+        defer { f.cleanUp() }
+        let workspace = f.placement.workspace
+        let sessionID = try XCTUnwrap(f.session.activeAgentSessionID)
+        let tabID = f.session.tabID
+        let customWorkflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Off-Main Workflow")
+        let queued = AgentQueuedDraft(text: "Survives off-main roundtrip", tags: [], workflow: customWorkflow)
+        f.session.composerState.recoveredQueue = [queued]
+        f.session.isDirty = true
+
+        let storage = AgentSessionStorageInputs(
+            workspace: workspace,
+            displayName: "Off-main storage",
+            isSuppressed: false,
+            attachmentWorkspaceDirectory: FileManager.default.temporaryDirectory
+        )
+        f.scope.persistence.composition = storage.persistenceComposition(
+            scope: f.scope,
+            canonicalStorage: .init(workspaceID: workspace.id) { id in
+                id == workspace.id ? workspace : nil
+            }
+        )
+
+        let persistence = f.scope.persistence
+        let scope = f.scope
+        let store = f.store
+        let initialPerformanceSnapshot = f.session.transcriptPerformanceSnapshot
+        final class RoundtripBox: @unchecked Sendable {
+            var saveResult: Result<Void, AgentSessionPersistenceFailure>?
+            var restoredWorkflowID: String?
+            var restoredQueueTexts: [String]?
+        }
+        let box = RoundtripBox()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            box.saveResult = await persistence.flushSaveRequired(for: tabID, workspaceID: workspace.id)
+            if let payload = try? await AgentSessionDataService.shared.preparePersistedHydration(AgentSessionHydrationRequest(
+                workspace: workspace, tabID: tabID, sessionID: sessionID,
+                resolvedDisplayName: "Off-main storage", hasPendingQuestionUI: false,
+                isCompressedHistoryRevealed: false, initialPerformanceSnapshot: initialPerformanceSnapshot
+            )) {
+                let selection = AgentSessionHydrationRuntime.selection(
+                    for: payload, availability: .none, codexDynamicModels: nil
+                )
+                let (workflowID, queueTexts) = await Self.hydrateSessionActorHelper(
+                    payload: payload, selection: selection,
+                    tabID: tabID, sessionID: sessionID, workspaceID: workspace.id,
+                    previousScope: scope, store: store, availableWorkflows: [customWorkflow]
+                )
+                box.restoredWorkflowID = workflowID
+                box.restoredQueueTexts = queueTexts
+            }
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        if case let .failure(error) = box.saveResult {
+            XCTFail("Off-main save failed: \(error.message)")
+        } else {
+            XCTAssertNotNil(box.saveResult)
+        }
+        XCTAssertEqual(box.restoredWorkflowID, customWorkflow.id)
+        XCTAssertEqual(box.restoredQueueTexts, ["Survives off-main roundtrip"])
+    }
+
+    /// Runs on the session actor (`@MainActor` until W4 flips to `@AgentSessionActor`), never `MainActor.run`.
+    private static func hydrateSessionActorHelper(
+        payload: AgentSessionHydrationPayload,
+        selection: AgentSessionHydrationRuntime.Selection,
+        tabID: UUID,
+        sessionID: UUID,
+        workspaceID: UUID,
+        previousScope: AgentSessionRuntimeStore.Scope,
+        store: AgentSessionRuntimeStore,
+        availableWorkflows: [AgentWorkflowDefinition]
+    ) -> (String?, [String]?) {
+        previousScope.replaceSessions([:])
+        let restoreScope = store.makeScope()
+        let restored = AgentTabSession(tabID: tabID)
+        restored.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+        restoreScope.replaceSessions([tabID: restored])
+        guard let attempt = AgentSessionHydrationRuntime.Attempt.capture(
+            restored, in: restoreScope, transition: restored.persistentBindingTransitionToken()
+        ),
+            let applied = AgentSessionHydrationRuntime.apply(
+                payload, attempt: attempt, selection: selection,
+                codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil),
+                indexedPlacement: nil, usage: restoreScope.usage, availableWorkflows: availableWorkflows
+            ),
+            applied.commitReadiness()
+        else { return (nil, nil) }
+        return (restored.selectedWorkflow?.id, restored.composerState.recoveredQueue.map(\.text))
+    }
+
     /// Closes the chat, renames it from `window`, and runs `change` after the rename has read the
     /// file but before it writes. Returns once the new name is in the file.
     private func renameClosedChat(
@@ -1415,7 +1748,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             )
             scope.persistence.composition = storage.persistenceComposition(
                 scope: scope, saveAdmission: { _ in placement.refusal },
-                canonicalStorage: canonicalOnly ? .init(workspaceID: workspace.id, readWorkspace: { _ in placement.workspace }) : nil
+                canonicalStorage: canonicalOnly ? .init(workspaceID: workspace.id, readWorkspace: { _ in await placement.workspace }) : nil
             )
         }
 

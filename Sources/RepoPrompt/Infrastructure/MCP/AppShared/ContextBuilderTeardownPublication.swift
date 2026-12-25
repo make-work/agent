@@ -1,6 +1,7 @@
 import Foundation
+import os
 
-enum ContextBuilderTeardownPublicationOutcome: Equatable {
+enum ContextBuilderTeardownPublicationOutcome: Equatable, Sendable {
     case peerEOFDetached
     case detachedAfterResponseDeliveryDrained(reason: String)
     case detachedWithoutOrderlyPeerEOF(reason: String)
@@ -35,21 +36,24 @@ enum ContextBuilderTeardownPublicationOutcome: Equatable {
     }
 }
 
-@MainActor
-final class ContextBuilderTeardownPublicationCoordinator {
-    struct Key: Hashable {
+final class ContextBuilderTeardownPublicationCoordinator: @unchecked Sendable {
+    struct Key: Hashable, Sendable {
         let runID: UUID
         let connectionID: UUID
     }
 
     private struct Waiter {
         let continuation: CheckedContinuation<ContextBuilderTeardownPublicationOutcome, Never>
-        let timeoutWorkItem: DispatchWorkItem
+        let timeoutTask: Task<Void, Never>
     }
 
-    private var retainedOutcomes: [Key: ContextBuilderTeardownPublicationOutcome] = [:]
-    private var retainedOutcomeOrder: [Key] = []
-    private var waiters: [Key: [UUID: Waiter]] = [:]
+    private struct State {
+        var retainedOutcomes: [Key: ContextBuilderTeardownPublicationOutcome] = [:]
+        var retainedOutcomeOrder: [Key] = []
+        var waiters: [Key: [UUID: Waiter]] = [:]
+    }
+
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
     private let retainedOutcomeLimit = 64
 
     func publish(
@@ -58,17 +62,19 @@ final class ContextBuilderTeardownPublicationCoordinator {
         connectionID: UUID
     ) {
         let key = Key(runID: runID, connectionID: connectionID)
-        guard retainedOutcomes[key] == nil else { return }
-        retainedOutcomes[key] = outcome
-        retainedOutcomeOrder.removeAll { $0 == key }
-        retainedOutcomeOrder.append(key)
-        while retainedOutcomeOrder.count > retainedOutcomeLimit {
-            let expired = retainedOutcomeOrder.removeFirst()
-            retainedOutcomes.removeValue(forKey: expired)
+        let pending: [Waiter] = state.withLockUnchecked { state in
+            guard state.retainedOutcomes[key] == nil else { return [] }
+            state.retainedOutcomes[key] = outcome
+            state.retainedOutcomeOrder.removeAll { $0 == key }
+            state.retainedOutcomeOrder.append(key)
+            while state.retainedOutcomeOrder.count > retainedOutcomeLimit {
+                let expired = state.retainedOutcomeOrder.removeFirst()
+                state.retainedOutcomes.removeValue(forKey: expired)
+            }
+            return state.waiters.removeValue(forKey: key).map { Array($0.values) } ?? []
         }
-        let pending = waiters.removeValue(forKey: key)?.values ?? [:].values
         for waiter in pending {
-            waiter.timeoutWorkItem.cancel()
+            waiter.timeoutTask.cancel()
             waiter.continuation.resume(returning: outcome)
         }
     }
@@ -79,41 +85,38 @@ final class ContextBuilderTeardownPublicationCoordinator {
         timeoutSeconds: TimeInterval
     ) async -> ContextBuilderTeardownPublicationOutcome {
         let key = Key(runID: runID, connectionID: connectionID)
-        if let outcome = retainedOutcomes[key] { return outcome }
+        if let outcome = state.withLockUnchecked({ $0.retainedOutcomes[key] }) {
+            return outcome
+        }
 
         let waiterID = UUID()
+        let timeout = max(0, timeoutSeconds)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                if let outcome = retainedOutcomes[key] {
-                    continuation.resume(returning: outcome)
-                    return
-                }
-                let timeoutWorkItem = DispatchWorkItem { [weak self] in
-                    Task { @MainActor in
-                        self?.resolveWaiter(
-                            key: key,
-                            waiterID: waiterID,
-                            outcome: .timedOut
-                        )
+                let immediate: ContextBuilderTeardownPublicationOutcome? = state.withLockUnchecked { state in
+                    if let outcome = state.retainedOutcomes[key] {
+                        return outcome
                     }
+                    if Task.isCancelled {
+                        return .cancelled
+                    }
+                    let timeoutTask = Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(timeout), clock: .continuous)
+                        guard !Task.isCancelled else { return }
+                        self?.resolveWaiter(key: key, waiterID: waiterID, outcome: .timedOut)
+                    }
+                    state.waiters[key, default: [:]][waiterID] = Waiter(
+                        continuation: continuation,
+                        timeoutTask: timeoutTask
+                    )
+                    return nil
                 }
-                waiters[key, default: [:]][waiterID] = Waiter(
-                    continuation: continuation,
-                    timeoutWorkItem: timeoutWorkItem
-                )
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + timeoutSeconds,
-                    execute: timeoutWorkItem
-                )
+                if let immediate {
+                    continuation.resume(returning: immediate)
+                }
             }
         } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.resolveWaiter(
-                    key: key,
-                    waiterID: waiterID,
-                    outcome: .cancelled
-                )
-            }
+            resolveWaiter(key: key, waiterID: waiterID, outcome: .cancelled)
         }
     }
 
@@ -122,11 +125,15 @@ final class ContextBuilderTeardownPublicationCoordinator {
         waiterID: UUID,
         outcome: ContextBuilderTeardownPublicationOutcome
     ) {
-        guard let waiter = waiters[key]?.removeValue(forKey: waiterID) else { return }
-        if waiters[key]?.isEmpty == true {
-            waiters.removeValue(forKey: key)
+        let waiter: Waiter? = state.withLockUnchecked { state in
+            guard let removed = state.waiters[key]?.removeValue(forKey: waiterID) else { return nil }
+            if state.waiters[key]?.isEmpty == true {
+                state.waiters.removeValue(forKey: key)
+            }
+            return removed
         }
-        waiter.timeoutWorkItem.cancel()
+        guard let waiter else { return }
+        waiter.timeoutTask.cancel()
         waiter.continuation.resume(returning: outcome)
     }
 }

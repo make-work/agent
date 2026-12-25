@@ -60,7 +60,7 @@ extension AgentModeRunService {
                    session.acpSteeringAttemptLedger?.isReady == true,
                    !session.pendingACPSteeringInstructions.isEmpty
                 {
-                    Task { @MainActor [weak self, weak session] in
+                    Task { [weak self, weak session] in
                         guard let self, let session else { return }
                         _ = await self.submitQueuedACPSteeringIfSupported(session: session)
                     }
@@ -207,12 +207,17 @@ extension AgentModeRunService {
                     : hooks.usage.estimateRuntimeTokens(providerTextForSend)
 
                 // The prompt call returns only when the turn ends, so hand over at the write.
+                // Non-cancelling providers release the steering slot on confirmed wire write so
+                // subsequent steers can deliver mid-turn without waiting for the RPC to settle.
                 let consumeFiles = hooks.attachments.steerFilesConsumer(steeringBatch.flatMap(\.attachments), session, ownership)
-                let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak ledger] in
+                let writePhaseSignal = cancelFirst ? nil : ACPNonCancellingWritePhaseSignal()
+                let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak ledger, writePhaseSignal] in
                     Task { @MainActor in
                         consumeFiles()
                         steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
-                        ledger?.recordConfirmedWrite(batchID: batchID, messages: batchProvenance)
+                        writePhaseSignal?.runBeforeSlotRelease()
+                        ledger?.recordConfirmedWrite(batchID: batchID, messages: batchProvenance, releasesSlot: !cancelFirst)
+                        writePhaseSignal?.finishConfirmedWrite()
                     }
                 }
                 guard ledger.reserveBatch(
@@ -257,6 +262,7 @@ extension AgentModeRunService {
                     ledger.releaseInFlight(batchID: batchID)
                     withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
                     restoreLocalACPSteeringDrafts(steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence)
+                    session.noteMonitorObservationInputsChanged()
                     return
                 }
                 // Re-prove every attributed endpoint before the provider call; if one went stale,
@@ -267,6 +273,7 @@ extension AgentModeRunService {
                     ledger.releaseInFlight(batchID: batchID)
                     withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
                     restoreLocalACPSteeringDrafts(steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence)
+                    session.noteMonitorObservationInputsChanged()
                     return
                 }
                 let stillCurrent = currentACPSteeringInstructions(steeringBatch, session: session)
@@ -290,32 +297,117 @@ extension AgentModeRunService {
                     )
                     return
                 }
+                let inputResourcesAreCurrent = {
+                    augmentedSteeringText.dispatchIsCurrent()
+                        && ledger.canWrite(batchID: batchID)
+                        && interruptedIntentsAreCurrent()
+                        && steeringBatch.allSatisfy { instruction in
+                            instruction.runtimeInputAdmission?.isCurrent() != false
+                                && instruction.managed.map { session.admitsManagedACPSteering($0) } != false
+                        }
+                }
                 var contentRefused = false
                 var refusalMessage: String?
-                let sent = await submitActiveACPPromptIfSupported(
-                    session: session,
-                    messageForRun: augmentedSteeringText.text,
-                    attachments: promptFiles,
-                    targetRunID: runID,
-                    targetRunAttemptID: runAttemptID,
-                    targetController: controller,
-                    batchID: batchID,
-                    ledger: ledger,
-                    writeReceipt: writeReceipt,
-                    inputResourcesAreCurrent: {
-                        augmentedSteeringText.dispatchIsCurrent()
-                            && ledger.canWrite(batchID: batchID)
-                            && interruptedIntentsAreCurrent()
-                            && steeringBatch.allSatisfy { instruction in
-                                instruction.runtimeInputAdmission?.isCurrent() != false
-                                    && instruction.managed.map { session.admitsManagedACPSteering($0) } != false
+                let sent: Bool
+                if let writePhaseSignal {
+                    writePhaseSignal.pendingDelivery = .init(
+                        service: self,
+                        session: session,
+                        controller: controller,
+                        stopFence: flushStopFence,
+                        userInputTokens: steeringUserInputTokens,
+                        taggedFileFailures: augmentedSteeringText.failures
+                    )
+                    let promptTask = Task { [weak self, weak session, controller, ledger, writePhaseSignal] in
+                        guard let self, let session else {
+                            writePhaseSignal.resolve(.finishedBeforeConfirmedWrite(.init(sent: false, contentRefused: false, refusalMessage: nil)))
+                            return
+                        }
+                        var taskContentRefused = false
+                        var taskRefusalMessage: String?
+                        let taskSent = await self.submitActiveACPPromptIfSupported(
+                            session: session,
+                            messageForRun: augmentedSteeringText.text,
+                            attachments: promptFiles,
+                            targetRunID: runID,
+                            targetRunAttemptID: runAttemptID,
+                            targetController: controller,
+                            batchID: batchID,
+                            ledger: ledger,
+                            writeReceipt: writeReceipt,
+                            inputResourcesAreCurrent: inputResourcesAreCurrent,
+                            validateInputResources: augmentedSteeringText.validateResources,
+                            onContentRefusal: { message in
+                                taskContentRefused = true
+                                taskRefusalMessage = message
                             }
-                    }, validateInputResources: augmentedSteeringText.validateResources,
-                    onContentRefusal: { message in
-                        contentRefused = true
-                        refusalMessage = message
+                        )
+                        if writePhaseSignal.didConfirmWrite {
+                            ledger.finishPrompt(
+                                batchID: batchID,
+                                confirmedMessages: taskSent || writeReceipt.wasWritten ? batchProvenance : nil
+                            )
+                            steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
+                            if !taskSent, !session.runState.isActive {
+                                let pendingForAttempt = self.removePendingACPSteeringInstructions(
+                                    from: session,
+                                    where: { $0.targetRunID == runID && $0.targetRunAttemptID == runAttemptID }
+                                )
+                                if !pendingForAttempt.isEmpty {
+                                    if session.runState == .completed, session.acpController != nil {
+                                        self.requeueACPSteeringAsFollowUp(
+                                            pendingForAttempt, tabID: tabID, session: session,
+                                            reason: "pending C after confirmed B completed",
+                                            stopFence: flushStopFence
+                                        )
+                                    } else {
+                                        self.withdrawManagedACPSteering(pendingForAttempt, session: session, stopFence: flushStopFence)
+                                        self.restoreLocalACPSteeringDrafts(pendingForAttempt, tabID: tabID, session: session, stopFence: flushStopFence)
+                                    }
+                                }
+                            }
+                            return
+                        }
+                        writePhaseSignal.resolve(.finishedBeforeConfirmedWrite(.init(
+                            sent: taskSent,
+                            contentRefused: taskContentRefused,
+                            refusalMessage: taskRefusalMessage
+                        )))
                     }
-                )
+                    let writeOutcome = await withTaskCancellationHandler {
+                        await writePhaseSignal.wait()
+                    } onCancel: {
+                        if !writeReceipt.mayHaveBeenWritten {
+                            promptTask.cancel()
+                        }
+                    }
+                    switch writeOutcome {
+                    case .confirmedWrite:
+                        continue
+                    case let .finishedBeforeConfirmedWrite(outcome):
+                        sent = outcome.sent
+                        contentRefused = outcome.contentRefused
+                        refusalMessage = outcome.refusalMessage
+                    }
+                } else {
+                    sent = await submitActiveACPPromptIfSupported(
+                        session: session,
+                        messageForRun: augmentedSteeringText.text,
+                        attachments: promptFiles,
+                        targetRunID: runID,
+                        targetRunAttemptID: runAttemptID,
+                        targetController: controller,
+                        batchID: batchID,
+                        ledger: ledger,
+                        writeReceipt: writeReceipt,
+                        inputResourcesAreCurrent: inputResourcesAreCurrent,
+                        validateInputResources: augmentedSteeringText.validateResources,
+                        onContentRefusal: { message in
+                            contentRefused = true
+                            refusalMessage = message
+                        }
+                    )
+                }
                 // Covers a partial write and a write callback that has not run yet.
                 if sent || writeReceipt.mayHaveBeenWritten { consumeFiles() }
                 if !Task.isCancelled, session.acpSteeringFlushID == flushID,
@@ -382,6 +474,7 @@ extension AgentModeRunService {
                         restoreLocalACPSteeringDrafts(
                             steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence
                         )
+                        session.noteMonitorObservationInputsChanged()
                         if let refusalMessage, flushIsCurrent {
                             session.appendItem(.error(refusalMessage, sequenceIndex: session.nextSequenceIndex))
                             session.isDirty = true
@@ -896,5 +989,84 @@ extension AgentModeRunService {
         hooks.queuedWorkRecovery.restoreDraftText(
             session, drafts.joined(separator: "\n"), "Restored unsent local ACP steering", .prependAlways
         )
+    }
+}
+
+private struct ACPActivePromptOutcome: Sendable {
+    let sent: Bool
+    let contentRefused: Bool
+    let refusalMessage: String?
+}
+
+@MainActor
+private final class ACPNonCancellingWritePhaseSignal {
+    struct ConfirmedDelivery {
+        weak var service: AgentModeRunService?
+        weak var session: AgentTabSession?
+        let controller: ACPAgentSessionController
+        let stopFence: AgentRunStartStopFence
+        let userInputTokens: Int
+        let taggedFileFailures: [AgentSessionProviderInputRuntime.ExplicitFileFailure]
+    }
+
+    enum Outcome {
+        case confirmedWrite
+        case finishedBeforeConfirmedWrite(ACPActivePromptOutcome)
+    }
+
+    private(set) var didConfirmWrite = false
+    var pendingDelivery: ConfirmedDelivery?
+    private var outcome: Outcome?
+    private var continuation: CheckedContinuation<Outcome, Never>?
+
+    func runBeforeSlotRelease() {
+        guard outcome == nil, let delivery = pendingDelivery,
+              let service = delivery.service, let session = delivery.session,
+              session.acpController === delivery.controller,
+              service.hooks.queuedWorkRecovery.isCurrentSessionBinding(session, delivery.stopFence)
+        else { return }
+        service.hooks.usage.addUserInputTokensToActiveNonCodexTurn(delivery.userInputTokens, session)
+        service.hooks.providerInput.recordTaggedFileFailures(delivery.taggedFileFailures, session)
+        service.hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
+    }
+
+    func finishConfirmedWrite() {
+        guard outcome == nil else { return }
+        let delivery = pendingDelivery
+        pendingDelivery = nil
+        if let delivery,
+           let service = delivery.service, let session = delivery.session,
+           session.runState == .running,
+           session.acpController === delivery.controller,
+           service.hooks.queuedWorkRecovery.isCurrentSessionBinding(session, delivery.stopFence)
+        {
+            service.hooks.presentation.requestUIRefresh(session, true)
+            Task { [weak service, weak session] in
+                guard let service, let session else { return }
+                await service.hooks.continuation.signalMCPInstructionDelivered(session)
+            }
+        }
+        resolve(.confirmedWrite)
+    }
+
+    func resolve(_ value: Outcome) {
+        guard outcome == nil else { return }
+        if case .confirmedWrite = value { didConfirmWrite = true }
+        pendingDelivery = nil
+        outcome = value
+        let waiter = continuation
+        continuation = nil
+        waiter?.resume(returning: value)
+    }
+
+    func wait() async -> Outcome {
+        if let outcome { return outcome }
+        return await withCheckedContinuation { continuation in
+            if let outcome {
+                continuation.resume(returning: outcome)
+            } else {
+                self.continuation = continuation
+            }
+        }
     }
 }

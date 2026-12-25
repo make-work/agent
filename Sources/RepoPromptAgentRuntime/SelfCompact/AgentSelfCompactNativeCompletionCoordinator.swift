@@ -68,7 +68,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         deadlineTask?.cancel()
         holdTask?.cancel()
         holdTask = nil
-        deadlineTask = Task { @MainActor [self] in
+        deadlineTask = Task { [self] in
             await sleep(.seconds(300))
             guard !Task.isCancelled else { return }
             var current = load()
@@ -165,7 +165,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
             }
             state.active?.phase = .awaitingNoteBoundary
             store(state)
-            noteTask = Task { @MainActor [self] in
+            noteTask = Task { [self] in
                 await settleOverflow(attempt, owner: owner, teardownSettled: teardownSettled)
             }
             if let noteTask {
@@ -199,7 +199,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         state.active?.compactTurnSucceeded = true
         state.active?.phase = .awaitingNoteBoundary
         store(state)
-        noteTask = Task { @MainActor [self] in
+        noteTask = Task { [self] in
             await beginNote(requestID: attempt.id, owner: owner, teardownSettled: teardownSettled)
         }
         if let noteTask {
@@ -341,7 +341,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         state.active?.phase = .acpSettling
         store(state)
         holdTask?.cancel()
-        holdTask = Task { @MainActor [self] in
+        holdTask = Task { [self] in
             await sleep(AgentSelfCompactInstantReturn.settleDuration)
             guard !Task.isCancelled else { return }
             parkACPUnverified(requestID)
@@ -371,7 +371,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         state.active?.phase = .awaitingNoteBoundary
         store(state)
         noteTask?.cancel()
-        noteTask = Task { @MainActor [self] in
+        noteTask = Task { [self] in
             await beginNote(requestID: requestID, owner: owner, teardownSettled: teardownSettled)
         }
         if let noteTask { producerStarted(requestID, noteTask) }

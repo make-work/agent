@@ -90,12 +90,12 @@ package struct AgentSessionLinkAutoWakeSnoozeKey: Hashable {
 
 /// Who is responsible for the *current effective deadline*, which is not necessarily who created the
 /// record: only an operation that moves the deadline later replaces the origin.
-package enum AgentSessionLinkAutoWakeSnoozeOrigin: String, Hashable, CaseIterable {
+package enum AgentSessionLinkAutoWakeSnoozeOrigin: String, Hashable, CaseIterable, Sendable {
     case user
     case agent
 }
 
-package enum AgentSessionLinkAutoWakeSnoozeCommand: Equatable {
+package enum AgentSessionLinkAutoWakeSnoozeCommand: Equatable, Sendable {
     case set(durationSeconds: Int)
     case clear
 }
@@ -131,7 +131,7 @@ package struct AgentSessionLinkAutoWakeSnoozeRecord: Equatable {
 // MARK: - Projection
 
 /// A pure, observational rendering of one active record.
-package struct AgentSessionLinkAutoWakeSnoozeProjection: Equatable {
+package struct AgentSessionLinkAutoWakeSnoozeProjection: Equatable, Sendable {
     /// Derived from wall time plus the *monotonic* remaining duration, so it is a display value
     /// rather than a stored deadline.
     package let expiresAt: Date
@@ -152,7 +152,7 @@ package struct AgentSessionLinkAutoWakeSnoozeProjection: Equatable {
 
 /// The five outcomes a mutation can report. Raw values are the wire vocabulary, single-sourced here
 /// so the MCP surface and the monitor cannot drift from the coordinator.
-package enum AgentSessionLinkAutoWakeSnoozeChange: String, Equatable, CaseIterable {
+package enum AgentSessionLinkAutoWakeSnoozeChange: String, Equatable, CaseIterable, Sendable {
     case snoozed
     case extended
     case alreadySnoozed = "already_snoozed"
@@ -160,7 +160,7 @@ package enum AgentSessionLinkAutoWakeSnoozeChange: String, Equatable, CaseIterab
     case alreadyClear = "already_clear"
 }
 
-package struct AgentSessionLinkAutoWakeSnoozeMutationOutcome: Equatable {
+package struct AgentSessionLinkAutoWakeSnoozeMutationOutcome: Equatable, Sendable {
     package let change: AgentSessionLinkAutoWakeSnoozeChange
     /// `nil` for `.cleared` and `.alreadyClear`.
     package let projection: AgentSessionLinkAutoWakeSnoozeProjection?
@@ -182,7 +182,7 @@ package struct AgentSessionLinkAutoWakeSnoozeMutationOutcome: Equatable {
 }
 
 /// Typed failures, so callers never match on bridge strings.
-package enum AgentSessionLinkAutoWakeSnoozeFailure: String, Equatable, Error {
+package enum AgentSessionLinkAutoWakeSnoozeFailure: String, Equatable, Error, Sendable {
     case observerUnavailable = "observer_unavailable"
     case staleReference = "stale_reference"
     case laneNotEffectivelySelected = "lane_not_effectively_selected"
@@ -196,7 +196,7 @@ package enum AgentSessionLinkAutoWakeSnoozeFailure: String, Equatable, Error {
 /// Injected rather than called directly so the deadline task, the active predicate, and the
 /// projection can all be driven deterministically in tests without a wall-clock sleep. Production
 /// uses `ContinuousClock`, which cannot be moved backwards by a system clock adjustment.
-package struct AgentSessionLinkAutoWakeSnoozeClock {
+package struct AgentSessionLinkAutoWakeSnoozeClock: Sendable {
     package typealias Instant = ContinuousClock.Instant
 
     package let now: @Sendable () -> Instant

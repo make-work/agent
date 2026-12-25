@@ -295,7 +295,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     }
 
     weak var delegate: AgentWorkspaceSessionIndexStoreDelegate?
-    var onSessionIndexMembershipChange: ((SessionIndexMembershipChange) -> Void)?
+    var onSessionIndexMembershipChange: (@MainActor (SessionIndexMembershipChange) -> Void)?
 
     private var suppressDelegateNotifications = false
     private var suppressMembershipNotification = false

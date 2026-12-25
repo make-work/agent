@@ -74,13 +74,11 @@ extension AgentModeViewModel {
         let resolvedTabID = tabID
             ?? activeTranscriptPresentation.tabID
             ?? currentTabID
-        guard let resolvedTabID,
-              let payload = sessions[resolvedTabID]?.ephemeralToolResultPayloadByItemID[itemID],
-              !payload.isEmpty
-        else {
-            return nil
-        }
-        return payload
+        guard let resolvedTabID else { return nil }
+        return runtimeSessionStore.administration.rawToolResultPayloadForRendering(
+            tabID: resolvedTabID,
+            itemID: itemID
+        )
     }
 
     func isActiveTranscriptPresentationHydrated(for tabID: UUID?) -> Bool {
@@ -99,7 +97,10 @@ extension AgentModeViewModel {
     }
 
     var activeTranscriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot {
-        activeSession?.transcriptAnalyticsSnapshot ?? .init(selectedAgent: selectedAgent)
+        runtimeSessionStore.administration.activeTranscriptAnalyticsSnapshot(
+            tabID: currentTabID,
+            fallbackAgent: selectedAgent
+        )
     }
 
     func modelOptions(
@@ -139,9 +140,8 @@ extension AgentModeViewModel {
     ) {
         guard let providerID = selectedAgent.acpProviderID,
               providerID == target.providerID,
-              let session = activeSession,
-              !session.runState.isActive,
-              !isMCPControlled(tabID: session.tabID)
+              let tabID = currentTabID,
+              let session = sessions[tabID]
         else { return }
 
         // OpenCode selections must carry a live demand-scoped observation: the click is valid
@@ -149,7 +149,7 @@ extension AgentModeViewModel {
         // or mismatched key rejects (never retargets). Cursor uses its static catalogue and
         // needs no such authority.
         let openCodeParameters: OpenCodeACPModelParameterSnapshot?
-        let openCodeAuthorityWorkspace: String?
+        let resolvedWorkspacePath: String?
         if providerID == .openCode {
             let observation = openCodeModelParameterObservation
             guard let openCodeDiscoveryKey,
@@ -162,74 +162,43 @@ extension AgentModeViewModel {
                   openCodeDiscoveryKey == openCodeParameterDiscoveryKey(session: session, modelRaw: selectedModelRaw)
             else { return }
             openCodeParameters = currentObservation
-            openCodeAuthorityWorkspace = currentObservation.key.workspacePath
+            resolvedWorkspacePath = currentObservation.key.workspacePath
         } else {
             openCodeParameters = nil
-            openCodeAuthorityWorkspace = nil
+            resolvedWorkspacePath = (try? effectiveWorkspacePath(for: session)) ?? workspacePathProvider()
         }
 
-        guard let parameterSet = ACPModelParameterResolver.parameterSet(
-            providerID: providerID,
+        guard runtimeSessionStore.administration.selectACPModelParameter(
+            target,
+            tabID: tabID,
+            selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,
-            workspacePath: providerID == .openCode
-                ? openCodeAuthorityWorkspace
-                : (try? effectiveWorkspacePath(for: session)) ?? workspacePathProvider(),
+            isMCPControlled: isMCPControlled(tabID: tabID),
+            workspacePath: resolvedWorkspacePath,
             openCodeParameters: openCodeParameters
-        )
-        else { return }
-        guard ACPModelParameterIdentity.canonicalBaseModelRaw(target.baseModelRaw, providerID: providerID)
-            == ACPModelParameterIdentity.canonicalBaseModelRaw(selectedModelRaw, providerID: providerID)
-        else { return }
-        guard let definition = parameterSet.definition(configID: target.configID),
-              let choice = definition.choice(matching: target.valueRaw)
-        else { return }
-
-        let selection = ACPModelParameterSelection(
-            providerID: providerID,
-            baseModelRaw: parameterSet.baseModelRaw,
-            kind: definition.kind,
-            configID: definition.configID,
-            valueRaw: choice.rawValue
-        )
-        session.recordAcceptedACPModelParameterWrite([selection])
-        let updatedSelections = ACPModelParameterSelection.normalized(
-            session.acpModelParameterSelections + [selection]
-        )
-        guard updatedSelections != session.acpModelParameterSelections else { return }
-        session.acpModelParameterSelections = updatedSelections
-        session.isDirty = true
-        persistenceRuntime.scheduleSave(for: session.tabID)
+        ) else { return }
         syncComposerUIState()
         syncRunInteractionUIState()
     }
 
     func clearCursorModelParameter(_ identity: ACPModelParameterIdentity) {
-        guard selectedAgent == .cursor, identity.providerID == .cursor,
-              identity.canonicalBaseModelRaw == ACPModelParameterIdentity.canonicalBaseModelRaw(selectedModelRaw, providerID: .cursor),
-              let session = activeSession, !session.runState.isActive,
-              !isMCPControlled(tabID: session.tabID)
+        guard let tabID = currentTabID,
+              let result = runtimeSessionStore.administration.clearCursorModelParameter(
+                  identity,
+                  tabID: tabID,
+                  selectedAgent: selectedAgent,
+                  selectedModelRaw: selectedModelRaw,
+                  isMCPControlled: isMCPControlled(tabID: tabID)
+              )
         else { return }
-        var clearedModel: String?
-        if let specifier = try? CursorAIModelCatalog.ModelSpecifier(raw: selectedModelRaw), !specifier.overrides.isEmpty,
-           let definition = ACPModelParameterResolver.parameterSet(providerID: .cursor, selectedModelRaw: selectedModelRaw)?.definition(kind: identity.kind)
-        {
-            clearedModel = specifier.replacing(configID: definition.configID, valueRaw: nil)
-        }
-        session.recordAcceptedACPModelParameterWrite(ACPModelParameterResolver.effectiveSelections(providerID: .cursor, selectedModelRaw: selectedModelRaw, persistedSelections: session.acpModelParameterSelections).filter { $0.identity == identity })
-        let updated = session.acpModelParameterSelections.filter { $0.identity != identity }
-        guard updated != session.acpModelParameterSelections || (clearedModel != nil && clearedModel != selectedModelRaw) else { return }
-        if let clearedModel {
+        if let clearedModel = result.clearedModel {
             // Removing an override is not a new model selection. Preserve the same base model
             // even if connectivity changed while this menu was open.
             isRestoringState = true
             selectedModelRaw = clearedModel
             isRestoringState = false
-            session.selectedModelRaw = clearedModel
             persistLastUsedModelIfNeeded(agent: .cursor, modelRaw: clearedModel)
         }
-        session.acpModelParameterSelections = updated
-        session.isDirty = true
-        persistenceRuntime.scheduleSave(for: session.tabID)
         syncComposerUIState()
         syncRunInteractionUIState()
     }
@@ -436,7 +405,15 @@ extension AgentModeViewModel {
                 },
                 derivedTranscript: { [weak self] session in
                     guard let self, sessions[session.tabID] === session else { return }
-                    publishDerivedTranscriptState(for: session)
+                    // While text streams, rebuilt rows wait like the text itself. A refresh in
+                    // progress reads the result right away.
+                    if session.runState == .running, ui.screenUpdates.hasWindow, !isActiveUISyncSuppressed,
+                       activeTranscriptIdentifies(session)
+                    {
+                        requestUIRefresh(tabID: session.tabID)
+                    } else {
+                        publishDerivedTranscriptState(for: session)
+                    }
                 },
                 prepareTerminal: { [weak self] session in
                     guard let self, sessions[session.tabID] === session else { return }
@@ -605,7 +582,9 @@ extension AgentModeViewModel {
     /// Window close and project switch both leave through here, while the window's own tools
     /// setting is still installed.
     func detachRunPresentation() {
-        runtimeHost.workspaceActivation?.recordDepartingWindow(toolsEnabled: mcpServer?.windowToolsEnabled == true)
+        if let mcpServer {
+            runtimeHost.workspaceActivation?.recordDepartingWindow(toolsEnabled: !mcpServer.windowToolsExplicitlyDisabled)
+        }
         for attachment in runPresentationAttachments.values {
             runtimeSessionStore.presentation.detach(attachment)
         }
@@ -711,9 +690,7 @@ extension AgentModeViewModel {
 
     func handleAgentProviderAvailabilityChanged() {
         refreshAvailableAgents()
-        if let activeSession,
-           activeSession.runState.isActive || activeSession.isProviderSelectionLocked
-        {
+        guard runtimeSessionStore.administration.canNormalizeProviderAvailability(forTabID: currentTabID) else {
             return
         }
         let normalized = normalizedSelection(agentRaw: selectedAgent.rawValue, modelRaw: selectedModelRaw)
@@ -724,12 +701,12 @@ extension AgentModeViewModel {
         selectedAgent = normalized.agent
         selectedModelRaw = normalized.modelRaw
         isRestoringState = false
-        if let session = activeSession {
-            session.selectedAgent = normalized.agent
-            session.selectedModelRaw = normalized.modelRaw
-            codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
-            persistenceRuntime.scheduleSave(for: session.tabID)
-        }
+        runtimeSessionStore.administration.applyProviderAvailabilityNormalization(
+            tabID: currentTabID,
+            agent: normalized.agent,
+            modelRaw: normalized.modelRaw,
+            codexCoordinator: codexCoordinator
+        )
         updateDynamicModelPolling()
         syncAllActiveUIState()
     }
@@ -788,13 +765,10 @@ extension AgentModeViewModel {
         return Task { [weak self, workspacePath] in
             let stream = await subscribe(workspacePath)
             for await _ in stream {
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    acpDynamicModelRevision &+= 1
-                    syncSelectedACPModelFromRegistryIfNeeded(for: agent)
-                    syncComposerUIState()
-                }
+                guard !Task.isCancelled, let self else { return }
+                acpDynamicModelRevision &+= 1
+                syncSelectedACPModelFromRegistryIfNeeded(for: agent)
+                syncComposerUIState()
             }
         }
     }
@@ -880,31 +854,23 @@ extension AgentModeViewModel {
         openCodeModelParameterObservationTask = Task { [weak self, workspacePath, modelRaw] in
             let stream = await streamProvider(workspacePath, modelRaw)
             for await snapshot in stream {
-                guard !Task.isCancelled else { return }
-                let matches = await MainActor.run { [weak self] () -> Bool in
-                    guard let self,
-                          openCodeModelParameterObservationGeneration == generation,
-                          currentTabID == tabID,
-                          selectedAgent == .openCode,
-                          openCodeModelParameterObservationTarget?.key == key
-                    else { return false }
-                    // Same construction as acquisition: a resolved key (possibly nil-workspace)
-                    // matches; a resolution that would now fail yields no key and rejects.
-                    guard snapshot.key == key,
-                          key == openCodeParameterDiscoveryKey(session: sessions[tabID], modelRaw: selectedModelRaw)
-                    else { return false }
-                    openCodeModelParameterObservation = snapshot
-                    return true
-                }
+                guard !Task.isCancelled, let self else { return }
                 // A rejected delivery rejects only this snapshot, never the subscription. The
                 // loop's exit conditions are cancellation and stream termination (checked
                 // above); a stale task exits via `guard !Task.isCancelled` on the next event, so
                 // `continue` leaks nothing. Using `return` here would let one stray or late
                 // foreign snapshot permanently kill an otherwise unchanged subscription.
-                guard matches else { continue }
-                await MainActor.run { [weak self] in
-                    self?.syncComposerUIState()
-                }
+                guard openCodeModelParameterObservationGeneration == generation,
+                      currentTabID == tabID,
+                      selectedAgent == .openCode,
+                      openCodeModelParameterObservationTarget?.key == key,
+                      // Same construction as acquisition: a resolved key (possibly nil-workspace)
+                      // matches; a resolution that would now fail yields no key and rejects.
+                      snapshot.key == key,
+                      key == openCodeParameterDiscoveryKey(session: sessions[tabID], modelRaw: selectedModelRaw)
+                else { continue }
+                openCodeModelParameterObservation = snapshot
+                syncComposerUIState()
             }
         }
     }
@@ -1017,11 +983,12 @@ extension AgentModeViewModel {
 
         isRestoringState = true
         selectedModelRaw = preferredModelRaw
-        if let session = activeSession, session.selectedAgent == agent {
-            session.selectedModelRaw = preferredModelRaw
-            codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
-            persistenceRuntime.scheduleSave(for: session.tabID)
-        }
+        runtimeSessionStore.administration.adoptDiscoveredACPPreferredModel(
+            tabID: currentTabID,
+            agent: agent,
+            preferredModelRaw: preferredModelRaw,
+            codexCoordinator: codexCoordinator
+        )
         isRestoringState = false
         persistLastUsedModelIfNeeded(agent: agent, modelRaw: preferredModelRaw)
     }

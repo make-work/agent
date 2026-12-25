@@ -87,7 +87,7 @@ struct MCPTabContextSnapshot {
     let explicitlyBound: Bool
     /// Ephemeral identity for deferred read-file auto-selection work. A replacement binding
     /// receives a fresh generation so stale queued work cannot apply to the new snapshot.
-    var readFileAutoSelectionGeneration: UInt64
+    var bindingGeneration: UInt64
 
     init(
         tabID: UUID,
@@ -108,7 +108,7 @@ struct MCPTabContextSnapshot {
         frozenFileToolAuthority: MCPFrozenFileToolAuthority? = nil,
         contextBuilderReviewTargetResolution: ContextBuilderReviewTargetResolution? = nil,
         explicitlyBound: Bool,
-        readFileAutoSelectionGeneration: UInt64 = 0
+        bindingGeneration: UInt64 = 0
     ) {
         self.tabID = tabID
         self.windowID = windowID
@@ -128,7 +128,7 @@ struct MCPTabContextSnapshot {
         self.frozenFileToolAuthority = frozenFileToolAuthority
         self.contextBuilderReviewTargetResolution = contextBuilderReviewTargetResolution
         self.explicitlyBound = explicitlyBound
-        self.readFileAutoSelectionGeneration = readFileAutoSelectionGeneration
+        self.bindingGeneration = bindingGeneration
     }
 }
 

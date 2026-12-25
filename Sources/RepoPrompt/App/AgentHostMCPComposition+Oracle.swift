@@ -219,3 +219,25 @@ extension AgentSessionRuntimeHost.HostFileInvocation {
         )
     }
 }
+
+extension OracleBackgroundCaller {
+    init(
+        session: AgentTabSession,
+        owner: OracleBackgroundInvocationRegistry.Owner,
+        runID: UUID,
+        bindingTransitionGeneration: UInt64,
+        stopFence: AgentRunStartStopFence,
+        settled: @escaping @MainActor @Sendable () -> Void = {},
+        validate: @escaping @MainActor () -> Bool
+    ) {
+        let attempt = session.activeRunAttemptID
+        let current: @MainActor () -> Bool = {
+            validate() && session.runID == runID && session.activeRunAttemptID == attempt && stopFence.permitsStart(of: session)
+        }
+        self.init(owner: owner, runID: runID, validate: current, bindingIsCurrent: validate, admitsStart: {
+            current() && session.bindingTransitionGeneration == bindingTransitionGeneration && session.runState.isActive
+        }, installStopOwner: {
+            session.installOracleBackgroundOwnerIfDrained(owner)
+        }, settled: settled)
+    }
+}

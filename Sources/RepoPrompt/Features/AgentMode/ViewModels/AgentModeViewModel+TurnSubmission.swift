@@ -72,8 +72,7 @@ extension AgentModeViewModel {
         switch claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) {
         case let .claimed(claim):
             if draftOrigin == .peerWindow {
-                claim.cancellation.peerInput = peerInput
-                claim.scope.submissions.keepCopy(claim)
+                claim.retainPeerInput(peerInput)
             }
             let result = await executeComposerSubmitAttempt(
                 text: text,
@@ -97,7 +96,7 @@ extension AgentModeViewModel {
         let claimedSourceSession = claim.sourceSession
         // Even a late, already-withdrawn executor must acknowledge its original producer.
         defer { releaseComposerSubmitClaim(claim) }
-        guard claim.cancellation.beginExecution(), claim.scope.submissions.isCurrent(claim) else {
+        guard !Task.isCancelled, claim.cancellation.beginExecution(), claim.scope.submissions.isCurrent(claim) else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
 
@@ -110,12 +109,13 @@ extension AgentModeViewModel {
             } else {
                 await ensureSessionReady(tabID: target.tabID)
             }
-            guard preparedSession === claimedSourceSession, claim.ownsInput(to: preparedSession)
+            guard !Task.isCancelled, preparedSession === claimedSourceSession, sessions[target.tabID] === preparedSession,
+                  claim.ownsInput(to: preparedSession)
             else {
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             // Recorded once the session is restored, so restoring it is not taken for a change.
-            claim.cancellation.modelAtSend = composerModelSelection(of: preparedSession, claim: claim)
+            claim.captureModelSelection(composerModelSelection(of: preparedSession, claim: claim))
             if let host = claim.canonicalHost {
                 do {
                     try await host.requireComposerWorkspace(claim)
@@ -124,7 +124,7 @@ extension AgentModeViewModel {
                     return .blocked(message: (error as? LocalizedError)?.errorDescription ?? Self.staleComposerSubmitTargetMessage)
                 }
             }
-            guard claim.cancellation.peerInput?.isCurrent(for: preparedSession) != false else {
+            guard !Task.isCancelled, sessions[target.tabID] === preparedSession, claim.ownsInput(to: preparedSession) else {
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             if let message = preparedSession.operationAdmissionFailureMessage {
@@ -157,11 +157,11 @@ extension AgentModeViewModel {
             }
             let sourceSnapshot = FirstSendSourceSnapshot(session: preparedSession)
             claim.cancellation.ownsInitialPreparation(on: preparedSession)
-            preparedSession.isPreparingInitialWorktree = true
+            AgentSessionComposerSubmitRuntime.beginInitialWorktreePreparation(for: preparedSession)
             syncComposerUIState(tabID: target.tabID)
             ui.statusPills.update(makeStatusPillsSnapshot())
             defer {
-                preparedSession.isPreparingInitialWorktree = false
+                AgentSessionComposerSubmitRuntime.endInitialWorktreePreparation(for: preparedSession)
                 if target.tabID == currentTabID {
                     syncComposerUIState(tabID: target.tabID)
                     ui.statusPills.update(makeStatusPillsSnapshot())
@@ -203,7 +203,7 @@ extension AgentModeViewModel {
             if let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin) {
                 return blocked
             }
-            preparedSession.pendingInitialStartLocation = .local
+            AgentSessionComposerSubmitRuntime.consumeInitialStartLocation(for: preparedSession)
             if target.tabID == currentTabID {
                 applySessionToBindings(preparedSession)
             }
@@ -219,7 +219,7 @@ extension AgentModeViewModel {
             return result
         case .createAgentSessionFromSourceTab:
             let sourceSession = claimedSourceSession
-            claim.cancellation.modelAtSend = composerModelSelection(of: sourceSession, claim: claim)
+            claim.captureModelSelection(composerModelSelection(of: sourceSession, claim: claim))
             if createAndActivateSessionTab == nil, let draft = claim.foregroundDraftCarrier, let host = claim.canonicalHost {
                 let result = await sendFromForegroundDraft(text, claim: claim, host: host, draft: draft)
                 if result == .submitted {
@@ -232,13 +232,13 @@ extension AgentModeViewModel {
             let preparesExecutionLocation = pendingState.initialStartLocation != .local
             if preparesExecutionLocation {
                 claim.cancellation.ownsInitialPreparation(on: sourceSession)
-                sourceSession.isPreparingInitialWorktree = true
+                AgentSessionComposerSubmitRuntime.beginInitialWorktreePreparation(for: sourceSession)
                 syncComposerUIState(tabID: target.tabID)
                 ui.statusPills.update(makeStatusPillsSnapshot())
             }
             defer {
                 if preparesExecutionLocation {
-                    sourceSession.isPreparingInitialWorktree = false
+                    AgentSessionComposerSubmitRuntime.endInitialWorktreePreparation(for: sourceSession)
                     if target.tabID == currentTabID {
                         syncComposerUIState(tabID: target.tabID)
                         ui.statusPills.update(makeStatusPillsSnapshot())
@@ -299,17 +299,18 @@ extension AgentModeViewModel {
             movePendingComposerSubmission(claim, to: destinationTabID)
             if preparesExecutionLocation {
                 claim.cancellation.ownsInitialPreparation(on: destinationSession)
-                destinationSession.isPreparingInitialWorktree = true
+                AgentSessionComposerSubmitRuntime.beginInitialWorktreePreparation(for: destinationSession)
                 syncComposerUIState(tabID: destinationTabID)
             }
             defer {
                 if preparesExecutionLocation {
-                    destinationSession.isPreparingInitialWorktree = false
+                    AgentSessionComposerSubmitRuntime.endInitialWorktreePreparation(for: destinationSession)
                     if destinationTabID == currentTabID {
                         syncComposerUIState(tabID: destinationTabID)
                     }
                 }
             }
+            let destinationBinding = destinationSession.persistentSessionBindingIdentity
             sourceSnapshot.applySessionSettings(to: destinationSession)
             if !pendingState.isEmpty {
                 installPendingUserTurnState(pendingState, on: destinationSession)
@@ -325,12 +326,17 @@ extension AgentModeViewModel {
                         !Task.isCancelled
                             && self.composerSubmitRuntime.isCurrent(claim)
                             && self.sessions[destinationTabID] === destinationSession
+                            && destinationSession.persistentSessionBindingIdentity == destinationBinding
                             && self.sessions[target.tabID] === sourceSession
                             && sourceSnapshot.matches(self.sessions[target.tabID])
                             && Self.pendingUserTurnState(from: destinationSession) == pendingState
                     }
                 } catch {
-                    clearPendingUserTurnState(on: destinationSession)
+                    if sessions[destinationTabID] === destinationSession,
+                       destinationSession.persistentSessionBindingIdentity == destinationBinding
+                    {
+                        clearPendingUserTurnState(on: destinationSession)
+                    }
                     await discardFreshFirstSendDestinationIfPossible(
                         destinationTabID,
                         claim: claim
@@ -341,11 +347,16 @@ extension AgentModeViewModel {
             guard !Task.isCancelled,
                   composerSubmitRuntime.isCurrent(claim),
                   sessions[destinationTabID] === destinationSession,
+                  destinationSession.persistentSessionBindingIdentity == destinationBinding,
                   sessions[target.tabID] === sourceSession,
                   sourceSnapshot.matches(sessions[target.tabID]),
                   Self.pendingUserTurnState(from: destinationSession) == pendingState
             else {
-                clearPendingUserTurnState(on: destinationSession)
+                if sessions[destinationTabID] === destinationSession,
+                   destinationSession.persistentSessionBindingIdentity == destinationBinding
+                {
+                    clearPendingUserTurnState(on: destinationSession)
+                }
                 await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
@@ -354,7 +365,7 @@ extension AgentModeViewModel {
                 await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
                 return blocked
             }
-            destinationSession.pendingInitialStartLocation = .local
+            AgentSessionComposerSubmitRuntime.consumeInitialStartLocation(for: destinationSession)
             if destinationTabID == currentTabID {
                 applySessionToBindings(destinationSession)
             }
@@ -365,12 +376,17 @@ extension AgentModeViewModel {
                 destinationTabID: destinationTabID
             )
             guard result == .submitted else {
-                clearPendingUserTurnState(on: destinationSession)
-                await discardFreshFirstSendDestinationIfPossible(
-                    destinationTabID, claim: claim
-                )
+                if sessions[destinationTabID] === destinationSession,
+                   destinationSession.persistentSessionBindingIdentity == destinationBinding
+                {
+                    clearPendingUserTurnState(on: destinationSession)
+                }
+                await discardFreshFirstSendDestinationIfPossible(destinationTabID, claim: claim)
                 return result
             }
+            guard !Task.isCancelled, sessions[destinationTabID] === destinationSession,
+                  destinationSession.persistentSessionBindingIdentity == destinationBinding,
+                  claim.ownsInput(to: destinationSession) else { return result }
             clearPendingUserTurnState(on: sourceSession)
             clearComposerDraftIfUnchanged(for: claim)
             return result
@@ -396,16 +412,22 @@ extension AgentModeViewModel {
                 updateBindingsFromSession(session)
             }
         }
+        let prepared: (command: AgentSessionRuntimeStore.Command, stopFence: AgentRunStartStopFence)
         do {
-            _ = try await host.prepareFreshCreation(submission: claim, draftCarrier: draft)
+            prepared = try await host.prepareFreshCreation(submission: claim, draftCarrier: draft)
         } catch {
             projectSavedBinding()
-            if claim.cancellation.isWithdrawn { return .blocked(message: "") }
+            if Task.isCancelled || claim.cancellation.isWithdrawn { return .blocked(message: "") }
             return .blocked(message: (error as? LocalizedError)?.errorDescription ?? "Couldn’t send this message. Your draft was kept.")
         }
+        guard !Task.isCancelled, !claim.cancellation.isWithdrawn else { return .blocked(message: "") }
+        guard claim.scope.submissions.isCurrent(claim), prepared.command.isCurrent,
+              prepared.command.writer.session === session, prepared.stopFence.permitsStart(of: session),
+              sessions[session.tabID] === session, session.persistentSessionBindingIdentity == prepared.command.writer.binding
+        else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
         projectSavedBinding()
         return await submitClaimedComposerUserTurn(
-            text: text, claim: claim, session: session, destinationTabID: session.tabID
+            text: text, claim: claim, session: session, destinationTabID: session.tabID, stopFence: prepared.stopFence
         )
     }
 
@@ -415,29 +437,35 @@ extension AgentModeViewModel {
         text: String,
         claim: AgentComposerSubmitClaim,
         session: TabSession,
-        destinationTabID: UUID
+        destinationTabID: UUID,
+        stopFence: AgentRunStartStopFence? = nil
     ) async -> UserTurnSubmissionResult {
-        movePendingComposerSubmission(claim, to: destinationTabID)
-        guard claim.ownsInput(to: session) else {
+        let binding = session.persistentSessionBindingIdentity
+        func inputIsCurrent() -> Bool {
+            !Task.isCancelled && sessions[destinationTabID] === session && session.persistentSessionBindingIdentity == binding
+                && claim.ownsInput(to: session) && stopFence?.permitsStart(of: session) != false
+        }
+        guard inputIsCurrent() else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
+        movePendingComposerSubmission(claim, to: destinationTabID)
         if let invocation = resolvedNativeSlashCommand(in: text, session: session),
            invocation.command == .computerUse,
            !CodexComputerUseWorkflow.isOffCommand(argumentsText: invocation.argumentsText)
         {
-            if let message = await armComputerUseForLocalUser(session: session, inputIsCurrent: { claim.ownsInput(to: session) }) {
+            if let message = await armComputerUseForLocalUser(session: session, inputIsCurrent: { inputIsCurrent() }) {
                 return .blocked(message: message)
             }
-            guard claim.ownsInput(to: session) else {
+            guard inputIsCurrent() else {
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
         }
-        guard !Task.isCancelled, claim.ownsInput(to: session) else {
+        guard inputIsCurrent() else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
         return await submitClaimedOrdinaryUserTurn(
             text: text, tabID: destinationTabID, session: session, claim: claim,
-            rawDraftText: claim.attempt.rawDraftSnapshot, composerOrigin: .localComposer
+            rawDraftText: claim.attempt.rawDraftSnapshot, composerOrigin: .localComposer, stopFence: stopFence
         )
     }
 
@@ -445,15 +473,16 @@ extension AgentModeViewModel {
     /// provider-switch admission; `.submitted` from the synchronous ingress is only scheduling.
     private func submitClaimedOrdinaryUserTurn(
         text: String, tabID: UUID, session: TabSession, claim: AgentComposerSubmitClaim, rawDraftText: String,
-        composerOrigin: AgentUserInputOrigin
+        composerOrigin: AgentUserInputOrigin, stopFence: AgentRunStartStopFence? = nil
     ) async -> UserTurnSubmissionResult {
-        guard claim.keepsModelSelection(of: session) else {
+        guard !Task.isCancelled, sessions[tabID] === session, claim.ownsInput(to: session),
+              claim.keepsModelSelection(of: session), stopFence?.permitsStart(of: session) != false else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
         var pending: Task<UserTurnSubmissionResult, Never>?
         let immediate = submitUserTurn(
             text: text, tabID: tabID, rawDraftText: rawDraftText, composerOrigin: composerOrigin,
-            providerSwitchClaim: claim, scheduledProviderSwitchSubmission: { pending = $0 }
+            providerSwitchClaim: claim, scheduledProviderSwitchSubmission: { pending = $0 }, stopFence: stopFence
         )
         if let pending {
             return await withTaskCancellationHandler { await pending.value } onCancel: { pending.cancel() }
@@ -514,8 +543,7 @@ extension AgentModeViewModel {
         }
 
         func applySessionSettings(to session: TabSession) {
-            session.apply(model)
-            session.autoEditEnabled = autoEditEnabled
+            AgentSessionComposerSubmitRuntime.applyFirstSendSettings(model, autoEditEnabled: autoEditEnabled, to: session)
         }
     }
 
@@ -651,7 +679,8 @@ extension AgentModeViewModel {
         remoteAttachments: [AgentFileAttachment]? = nil,
         remoteInterviewFirst: Bool? = nil,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil,
-        waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil
+        waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil,
+        stopFence: AgentRunStartStopFence? = nil
     ) -> UserTurnSubmissionResult {
         let originatingHost = providerSwitchClaim?.canonicalHost
         let session: TabSession
@@ -665,6 +694,9 @@ extension AgentModeViewModel {
         } else {
             session = self.session(for: tabID)
             availability = agentAvailabilityContext
+        }
+        guard stopFence?.permitsStart(of: session) != false else {
+            return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let draftOrigin = providerSwitchClaim?.attempt.draftOrigin ?? .session
@@ -691,17 +723,18 @@ extension AgentModeViewModel {
             guard attachmentsToSend.isEmpty, taggedFilesToSend.isEmpty else {
                 return .blocked(message: "/computer-use off does not accept attachments or tagged files.")
             }
-            session.codexController?.revokeComputerUseAutoApproval()
             // Off is local control: no hydration, provider input, or companion availability
             // is required. Fence immediately, including while native startup is suspended.
-            let releaseAdmission = session.holdCodexComputerUseAdmission()
+            let releaseAdmission = AgentSessionComposerSubmitRuntime.beginComputerUseRevocation(for: session)
+            let binding = session.currentRestorationBindingToken
+            let cancellation = providerSwitchClaim?.cancellation
             Task { @MainActor [weak self] in
                 defer { releaseAdmission() }
                 guard let self else { return }
                 await codexCoordinator.revokeCodexComputerUse(session: session, reason: "user-off")
-                guard sessions[tabID] === session,
-                      session.operationAdmissionFailureMessage == nil else { return }
-                session.appendItem(AgentChatItem.system("Computer Use is off for this chat.", sequenceIndex: session.nextSequenceIndex))
+                guard !Task.isCancelled, sessions[tabID] === session, session.currentRestorationBindingToken == binding,
+                      cancellation?.isWithdrawn != true, session.operationAdmissionFailureMessage == nil else { return }
+                AgentSessionComposerSubmitRuntime.recordComputerUseRevocation(for: session)
                 requestUIRefresh(tabID: tabID, urgent: true)
                 persistenceRuntime.scheduleSave(for: tabID)
             }
@@ -758,29 +791,40 @@ extension AgentModeViewModel {
                     composerOrigin: isLocalComposerInput && codexAttemptID == nil ? composerOrigin : nil
                 )
                 recordManualComposerResult(.submitted, claim: providerSwitchClaim)
+                let bindingToken = session.currentRestorationBindingToken
+                let cancellation = providerSwitchClaim?.cancellation
                 Task { [weak self] in
+                    var result: CodexAgentModeCoordinator.NativeSlashCommandExecutionResult? = nil
+                    defer {
+                        if let codexAttemptID {
+                            let state: CodexSteerAckTracker.TerminalState = if Task.isCancelled || cancellation?.isWithdrawn == true {
+                                .cancelled
+                            } else if let result {
+                                switch result {
+                                case .succeeded: .controlAccepted
+                                case let .failed(message): .failed(message: message)
+                                }
+                            } else if self?.sessions[tabID] !== session || session.currentRestorationBindingToken != bindingToken {
+                                .stale(reason: "The tab session changed during the native Codex slash command.")
+                            } else {
+                                .stale(reason: "Native Codex slash command could not be delivered.")
+                            }
+                            AgentSessionComposerSubmitRuntime.resolveCodexInput(codexAttemptID, state: state, for: session)
+                        }
+                    }
                     guard let self else { return }
                     if let codexAttemptID {
-                        guard await session.codexSteerAckTracker.awaitDispatchAuthorization(
-                            attemptID: codexAttemptID
-                        ) else { return }
+                        guard await AgentSessionComposerSubmitRuntime.awaitCodexInputAuthorization(codexAttemptID, for: session) else { return }
                     }
-                    let result = await submitNativeSlashCommandAfterHydration(
+                    guard !Task.isCancelled, sessions[tabID] === session,
+                          session.currentRestorationBindingToken == bindingToken, cancellation?.isWithdrawn != true else { return }
+                    result = await submitNativeSlashCommandAfterHydration(
                         tabID: tabID,
                         invocation: nativeSlashCommand,
                         selectedWorkflowForGoal: activeWorkflow,
-                        progressRestoreState: progressRestoreState
+                        progressRestoreState: progressRestoreState,
+                        inputIsCurrent: { cancellation?.isWithdrawn != true }
                     )
-                    guard let codexAttemptID else { return }
-                    let state: CodexSteerAckTracker.TerminalState = switch result {
-                    case .succeeded:
-                        .controlAccepted
-                    case let .failed(message):
-                        .failed(message: message)
-                    case nil:
-                        .stale(reason: "Native Codex slash command could not be delivered because the session changed before execution.")
-                    }
-                    session.codexSteerAckTracker.resolve(attemptID: codexAttemptID, state: state)
                 }
                 return .submitted
             case .userTurnWrapper:
@@ -825,10 +869,8 @@ extension AgentModeViewModel {
            !(isLocalComposerInput && codexAttemptID == nil && !taggedFilesToSend.isEmpty),
            session.activeAgentSessionID == nil || session.hasLoadedPersistedState
         {
-            session.selectedWorkflow = nil
+            AgentSessionComposerSubmitRuntime.consumeStagedComposerInput(for: session)
             selectedWorkflow = nil
-            session.pendingFileAttachments.removeAll()
-            session.pendingTaggedFileAttachments.removeAll()
         }
 
         if session.activeAgentSessionID != nil, !session.hasLoadedPersistedState {
@@ -839,7 +881,7 @@ extension AgentModeViewModel {
                   originalWriter.isCurrent, !originalWriter.scope.isRetiring
             else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
             linkExecutionRuntime.agentSelfCompactCancelForAcceptedLocalInput(session)
-            let stopFence = AgentRunStartStopFence(session: session)
+            let stopFence = stopFence ?? AgentRunStartStopFence(session: session)
             // This operation-local task retains its original owner until hydration settles;
             // do not store it as a persistent session-owned task.
             let deferred = Task<UserTurnSubmissionResult, Never> { [weak self] in
@@ -880,6 +922,7 @@ extension AgentModeViewModel {
             composerOrigin: composerOrigin,
             restorationSelectedWorkflow: restorationSelectedWorkflow,
             restorationSelectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
+            stopFence: stopFence,
             isLocalComposerInput: isLocalComposerInput,
             remoteInterviewFirst: remoteInterviewFirst,
             providerSwitchClaim: providerSwitchClaim,
@@ -919,7 +962,8 @@ extension AgentModeViewModel {
               originalWriter.ownsPersistentClaim
         else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
         func rejected(_ message: String) -> UserTurnSubmissionResult {
-            if isLocalComposerInput, originalWriter.ownsPersistentClaim {
+            if isLocalComposerInput, originalWriter.ownsPersistentClaim, sessions[tabID] === session,
+               providerSwitchClaim?.cancellation.isWithdrawn != true {
                 let submittedDraft = rawDraftText ?? trimmedText
                 restoreRejectedManualSubmissionComposerState(
                     tabID: tabID, session: session,
@@ -942,7 +986,8 @@ extension AgentModeViewModel {
             return rejected(CodexManagedSessionFence.blockedMessage)
         }
         await prepareSessionForRunStart(tabID: tabID, session: session)
-        guard originalWriter.isCurrent, sessions[tabID] === session else {
+        guard originalWriter.isCurrent, sessions[tabID] === session,
+              providerSwitchClaim?.ownsInput(to: session) != false else {
             return rejected(Self.staleComposerSubmitTargetMessage)
         }
         let hydratedSession = session
@@ -978,19 +1023,17 @@ extension AgentModeViewModel {
         } else { immediate }
         if case let .blocked(message) = result { return rejected(message) }
         guard result == .submitted else { return result }
-        guard originalWriter.ownsPersistentClaim else { return result }
+        guard !Task.isCancelled, originalWriter.ownsPersistentClaim, sessions[tabID] === session,
+              stopFence.permitsStart(of: session), providerSwitchClaim?.ownsInput(to: session) != false else { return result }
         if !carriedSwitch {
             // Consume only the submitted snapshot, never B/W2 added while A/W1 was hydrating.
-            if isLocalComposerInput, hydratedSession.userWorkflowSelectionMutationGeneration == restorationSelectedWorkflowMutationGeneration,
-               hydratedSession.selectedWorkflow == restorationSelectedWorkflow
-            {
-                hydratedSession.selectedWorkflow = nil
-                if currentTabID == tabID { selectedWorkflow = nil }
-            }
-            let imageIDs = Set(attachmentsToSend.map(\.id))
-            let fileIDs = Set(taggedFilesToSend.map(\.id))
-            hydratedSession.pendingFileAttachments.removeAll { imageIDs.contains($0.id) }
-            hydratedSession.pendingTaggedFileAttachments.removeAll { fileIDs.contains($0.id) }
+            let clearWorkflow = isLocalComposerInput
+                && hydratedSession.userWorkflowSelectionMutationGeneration == restorationSelectedWorkflowMutationGeneration
+                && hydratedSession.selectedWorkflow == restorationSelectedWorkflow
+            AgentSessionComposerSubmitRuntime.consumeStagedComposerInput(
+                for: hydratedSession, attachments: attachmentsToSend, tags: taggedFilesToSend, clearWorkflow: clearWorkflow
+            )
+            if clearWorkflow, currentTabID == tabID { selectedWorkflow = nil }
         }
         return result
     }
@@ -1038,16 +1081,10 @@ extension AgentModeViewModel {
         reason: String,
         scope: AgentSessionRuntimeStore.Scope
     ) {
-        guard let membership = scope.membership(of: session),
-              let index = session.items.firstIndex(where: { $0.id == itemID })
-        else { return }
-        session.retireRequestTurn(itemID)
-        _ = session.removeItem(at: index)
-        Self.steeringDebugLog(
-            "[AgentRunSteeringWake] removed unconfirmed Codex optimistic item tab=\(session.tabID) itemID=\(itemID) reason=\(reason)"
-        )
-        guard membership.isCurrent else { return }
-        scope.presentation.requestUIRefresh(for: session, urgent: true)
-        if membership.isCurrent { scope.persistence.scheduleSave(for: session) }
+        AgentSessionComposerSubmitRuntime.withdrawOptimisticCodexInput(for: session, itemID: itemID, scope: scope) {
+            Self.steeringDebugLog(
+                "[AgentRunSteeringWake] removed unconfirmed Codex optimistic item tab=\(session.tabID) itemID=\(itemID) reason=\(reason)"
+            )
+        }
     }
 }

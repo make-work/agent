@@ -359,3 +359,207 @@ final class CodexNativeShutdownTests: XCTestCase {
         )
     }
 }
+
+final class CodexOffMainActorPrepTests: XCTestCase {
+    @MainActor
+    private final class StaticHookApprovalSettings: CodexHookApprovalSettingsProviding {
+        func codexHookApprovalStrictModeEnabled(workspaceID _: UUID?) -> Bool {
+            false
+        }
+    }
+
+    private func runWithMainThreadBlocked(
+        _ operation: @escaping @Sendable () async throws -> Void
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let releaseMain = DispatchSemaphore(value: 0)
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                    _ = releaseMain.wait(timeout: .now() + 10)
+                }
+            }
+            defer { releaseMain.signal() }
+            try await operation()
+        }.value
+    }
+
+    /// Controller policy, startup config overrides, inbound notifications, and shutdown
+    /// must settle with main blocked because feature facts arrive as values, not MainActor hops.
+    func testControllerFeaturePolicyAndStartupConfigCompleteWhileMainThreadIsBlocked() async throws {
+        try await runWithMainThreadBlocked {
+            let options = CodexNativeSessionController.Options.agentModeDefault(
+                approvalPolicyProvider: { .onRequest },
+                sandboxModeProvider: { .workspaceWrite },
+                approvalReviewerProvider: { .user },
+                capabilities: CodexCapabilitySettings(
+                    appsEnabled: true,
+                    pluginsEnabled: false,
+                    mcpElicitationEnabled: true,
+                    toolSuggestionsEnabled: false
+                ),
+                goalSupportEnabled: true,
+                reasoningSummariesEnabled: true,
+                memoriesEnabled: true,
+                computerUseEnabled: false,
+                mcpServerEntriesProvider: { [] }
+            )
+            let controller = CodexNativeSessionController(
+                client: CodexAppServerClient(),
+                runID: UUID(),
+                tabID: UUID(),
+                windowID: 1,
+                workspacePaths: .uniform(nil),
+                options: options,
+                requestExecutor: { _, _, _ in ["config": [:]] }
+            )
+            let config = try await controller.test_computerUseStartupConfig()
+            XCTAssertEqual(config["features.goals"] as? Bool, true)
+            XCTAssertEqual(config["features.memories"] as? Bool, true)
+            XCTAssertEqual(config["features.apps"] as? Bool, true)
+            XCTAssertEqual(config["features.tool_call_mcp_elicitation"] as? Bool, true)
+            XCTAssertEqual(config["features.computer_use"] as? Bool, false)
+            XCTAssertEqual(controller.currentFeaturePolicy().goalsEnabled, true)
+            XCTAssertEqual(controller.currentFeaturePolicy().memoriesEnabled, true)
+
+            try await controller.test_beginBindingSession()
+            _ = await controller.test_finishBinding(
+                result: ["thread": ["id": "thread-offmain", "turns": []]],
+                fallbackEffort: nil
+            )
+            await controller.test_handleNotification(
+                method: "turn/started",
+                params: ["threadId": .string("thread-offmain"), "turn": .object(["id": .string("turn-offmain")])]
+            )
+            await controller.test_handleNotification(
+                method: "item/agentMessage/delta",
+                params: [
+                    "threadId": .string("thread-offmain"),
+                    "turnId": .string("turn-offmain"),
+                    "itemId": .string("item-1"),
+                    "delta": .string("off-main reply")
+                ]
+            )
+            await controller.test_handleNotification(
+                method: "turn/completed",
+                params: [
+                    "threadId": .string("thread-offmain"),
+                    "turn": .object(["id": .string("turn-offmain"), "status": .string("completed")])
+                ]
+            )
+            await controller.shutdown()
+
+            var sawStart = false
+            var sawDelta = false
+            var sawCompleted = false
+            for await event in controller.events {
+                switch event {
+                case let .turnStarted(turnID):
+                    sawStart = turnID == "turn-offmain"
+                case let .canonicalAssistantDelta(text, _):
+                    if text == "off-main reply" { sawDelta = true }
+                case let .turnCompleted(turnID, status, _):
+                    sawCompleted = turnID == "turn-offmain" && status == .completed
+                default:
+                    break
+                }
+            }
+            XCTAssertTrue(sawStart)
+            XCTAssertTrue(sawDelta)
+            XCTAssertTrue(sawCompleted)
+        }
+    }
+
+    /// Skipped until W4 switches CodexAgentModeCoordinator and AgentTabSession off @MainActor.
+    func testCodexCoordinatorEventApplyAndShutdownWithMainBlocked() async throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["RPCE_W4_OFF_MAIN_SWITCH"] != "1",
+            "Skipped until W4 switches CodexAgentModeCoordinator and AgentTabSession to @AgentSessionActor"
+        )
+        try await runWithMainThreadBlocked {
+            try await Self.exerciseCoordinatorLifecycleOffMain()
+        }
+    }
+
+    @MainActor
+    private static func exerciseCoordinatorLifecycleOffMain() async throws {
+        let session = AgentTabSession(tabID: UUID())
+        let runID = UUID()
+        let options = CodexNativeSessionController.Options.agentModeDefault(
+            approvalPolicyProvider: { .onRequest },
+            sandboxModeProvider: { .workspaceWrite },
+            approvalReviewerProvider: { .user },
+            goalSupportEnabled: true,
+            computerUseEnabled: false,
+            mcpServerEntriesProvider: { [] }
+        )
+        let controller = CodexNativeSessionController(
+            client: CodexAppServerClient(),
+            runID: runID,
+            tabID: session.tabID,
+            windowID: 1,
+            workspacePaths: .uniform(nil),
+            options: options,
+            requestExecutor: { _, _, _ in [:] }
+        )
+        let coordinator = CodexAgentModeCoordinator(
+            windowID: 1,
+            runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+            codexControllerFactory: { _, _, _, _, _, _, _, _, _ in controller },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            shouldManageCodexTooling: false,
+            computerUseRuntimeUnavailableMessage: { nil },
+            computerUseCompanionReady: { false },
+            computerUseReservedEntryExists: { false },
+            codexHookApprovalSettings: StaticHookApprovalSettings(),
+            featurePreferencesProvider: {
+                .init(
+                    goalSupportEnabled: true,
+                    computerUseEnabled: false,
+                    reasoningSummariesEnabled: false,
+                    memoriesEnabled: false,
+                    showBuiltInWorkflowCleanupGuidance: false
+                )
+            }
+        )
+        session.selectedAgent = .codexExec
+        session.installRunID(runID)
+        _ = session.beginRunAttempt(source: "codex.offmain.test")
+        session.runState = .running
+        session.codexConversationID = "thread-offmain"
+        session.codexController = controller
+        coordinator.beginTrackedCodexUserTurn(session)
+
+        await coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "turn-offmain"),
+            session: session,
+            sourceController: controller
+        )
+        await coordinator.test_handleCodexNativeEvent(
+            .assistantDelta("off-main delta"),
+            session: session,
+            sourceController: controller
+        )
+        let toolInvocationID = UUID()
+        await coordinator.test_handleCodexNativeEvent(
+            .toolCall(name: "bash", invocationID: toolInvocationID, argsJSON: #"{"command":"echo ok"}"#),
+            session: session,
+            sourceController: controller
+        )
+        await coordinator.test_handleCodexNativeEvent(
+            .toolResult(
+                name: "bash",
+                invocationID: toolInvocationID,
+                argsJSON: #"{"command":"echo ok"}"#,
+                resultJSON: #"{"type":"commandExecution","status":"completed","exitCode":0,"output":"ok"}"#,
+                isError: false
+            ),
+            session: session,
+            sourceController: controller
+        )
+        await coordinator.cancelCodexRun(session)
+
+        XCTAssertNil(session.codexController)
+        XCTAssertTrue(session.items.contains { $0.kind == .toolResult && $0.toolInvocationID == toolInvocationID })
+    }
+}

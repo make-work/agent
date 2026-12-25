@@ -1,15 +1,35 @@
 import Foundation
+import os
 import RepoPromptInstrumentation
 import RepoPromptShared
 
 /// Execution bookkeeping shared by providers and MCP tool dispatch, independent of presentation.
 /// Cancellation unregisters tracking immediately, as before; idle is not a durable side-effect drain.
-@MainActor
-final class MCPToolExecutionRuntime {
-    var didChange: (() -> Void)?
+///
+/// One lock guards all execution, window/connection/run index, idle-waiter, and wait-scope tables
+/// so any thread can start, track, wait on, and end tool calls without touching the main actor.
+final class MCPToolExecutionRuntime: @unchecked Sendable {
+    private struct UncheckedSendableClosure: @unchecked Sendable {
+        let run: () -> Void
+    }
+
+    private let scheduleChange: (@Sendable (@escaping @Sendable () -> Void) -> Void)?
+
+    init(scheduleChange: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil) {
+        self.scheduleChange = scheduleChange
+    }
+
+    /// Tells a window that a call started or ended. A route without a window has none.
+    var didChange: (() -> Void)? {
+        get { tables.withLockUnchecked { $0.didChange } }
+        set { tables.withLockUnchecked { $0.didChange = newValue } }
+    }
 
     #if DEBUG
-        var beforeAgentRunWaiterWakeForTesting: (@MainActor @Sendable (UUID, UUID) async -> Void)?
+        var beforeAgentRunWaiterWakeForTesting: (@Sendable (UUID, UUID) async -> Void)? {
+            get { tables.withLockUnchecked { $0.beforeAgentRunWaiterWakeForTesting } }
+            set { tables.withLockUnchecked { $0.beforeAgentRunWaiterWakeForTesting = newValue } }
+        }
     #endif
 
     private static let enableSteeringDebugLogging = false
@@ -22,32 +42,38 @@ final class MCPToolExecutionRuntime {
     }
 
     var activeExecutionCount: Int {
-        activeToolExecutionsByID.count
+        tables.withLockUnchecked { $0.executions.count }
     }
 
     func containsExecution(_ id: UUID) -> Bool {
-        activeToolExecutionsByID[id] != nil
+        tables.withLockUnchecked { $0.executions[id] != nil }
     }
 
     func executionIDs(connectionID: UUID) -> Set<UUID> {
-        activeToolExecutionIDsByConnectionID[connectionID] ?? []
+        tables.withLockUnchecked { $0.idsByConnection[connectionID] ?? [] }
+    }
+
+    func executionIDs(windowID: Int) -> Set<UUID> {
+        tables.withLockUnchecked { $0.idsByWindow[windowID] ?? [] }
     }
 
     #if DEBUG
         func waitScopeCount(parentRunID: UUID) -> Int {
             purgeStaleAgentRunWaitScopes(source: "test-count")
-            return agentRunWaitScopesByToken.values.count { $0.parentRunID == parentRunID }
+            return tables.withLockUnchecked { tables in
+                tables.agentRunWaitScopesByToken.values.count { $0.parentRunID == parentRunID }
+            }
         }
     #endif
 
-    /// Token-primary active tool execution tracking. Run ID is a secondary index;
-    /// executions remain connection-owned and cancellable even when no run resolves.
-    @MainActor
+    /// Token-primary active tool execution tracking. Run ID, connection ID, and window ID are
+    /// secondary indexes; executions remain cancellable even when no run resolves.
     private struct ActiveToolExecution {
         let executionID: UUID
         let runID: UUID?
         let owningRunID: UUID?
         let connectionID: UUID?
+        let windowID: Int?
         let runRoutingRegistrationID: UUID?
         let toolName: String
         let lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation?
@@ -55,17 +81,9 @@ final class MCPToolExecutionRuntime {
         let cancel: () -> Void
     }
 
-    @MainActor
-    private var activeToolExecutionsByID: [UUID: ActiveToolExecution] = [:]
-    @MainActor
-    private var activeToolExecutionIDsByRunID: [UUID: Set<UUID>] = [:]
-    @MainActor
-    private var activeToolExecutionIDsByConnectionID: [UUID: Set<UUID>] = [:]
-
     typealias WaitPublication = (snapshot: AgentRunMCPSnapshot, cursor: AgentRunSessionStore.WaitCursor)
-    typealias WaitPublicationSource = @MainActor (UUID) -> WaitPublication?
+    typealias WaitPublicationSource = (UUID) -> WaitPublication?
 
-    @MainActor
     private struct AgentRunWaitScope {
         let token: UUID
         let parentRunID: UUID
@@ -76,76 +94,177 @@ final class MCPToolExecutionRuntime {
         let exactPublication: WaitPublicationSource?
     }
 
-    @MainActor
-    private var agentRunWaitScopesByToken: [UUID: AgentRunWaitScope] = [:]
-    @MainActor
-    private var childAgentRunWaitCountsByParentRunID: [UUID: [UUID: Int]] = [:]
+    private struct Tables {
+        var executions: [UUID: ActiveToolExecution] = [:]
+        var idsByRun: [UUID: Set<UUID>] = [:]
+        var idsByConnection: [UUID: Set<UUID>] = [:]
+        var idsByWindow: [Int: Set<UUID>] = [:]
+        /// Cumulative count of tool executions that have ended (success/error/cancel) per run.
+        /// Used by the Claude steering interrupt safety gate to verify that the provider stream
+        /// has acknowledged all locally-completed tool results before sending an interrupt.
+        var endedCountByRun: [UUID: Int] = [:]
+        /// Continuations parked by `awaitNoActiveToolExecutions` waiting for a runID to have zero
+        /// in-flight tool executions. Keyed by runID → waiterID → continuation. A run without
+        /// executions has none: its last call takes them along when it ends.
+        var idleWaitersByRun: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
+        var agentRunWaitScopesByToken: [UUID: AgentRunWaitScope] = [:]
+        var childAgentRunWaitCountsByParentRunID: [UUID: [UUID: Int]] = [:]
+        var didChange: (() -> Void)?
+        #if DEBUG
+            var beforeAgentRunWaiterWakeForTesting: (@Sendable (UUID, UUID) async -> Void)?
+        #endif
+
+        mutating func add(_ execution: ActiveToolExecution) {
+            executions[execution.executionID] = execution
+            if let runID = execution.runID {
+                idsByRun[runID, default: []].insert(execution.executionID)
+            }
+            if let connectionID = execution.connectionID {
+                idsByConnection[connectionID, default: []].insert(execution.executionID)
+            }
+            if let windowID = execution.windowID {
+                idsByWindow[windowID, default: []].insert(execution.executionID)
+            }
+        }
+
+        /// `idleWaiters` is set when this was its run's last call. They leave together with it, so
+        /// that nobody who waits for a later call is released by this one.
+        mutating func remove(_ id: UUID, countAsEnded: Bool) -> (execution: ActiveToolExecution, idleWaiters: [CheckedContinuation<Void, Never>]?)? {
+            guard let execution = executions.removeValue(forKey: id) else { return nil }
+            if let connectionID = execution.connectionID {
+                idsByConnection[connectionID]?.remove(id)
+                if idsByConnection[connectionID]?.isEmpty == true {
+                    idsByConnection[connectionID] = nil
+                }
+            }
+            if let windowID = execution.windowID {
+                idsByWindow[windowID]?.remove(id)
+                if idsByWindow[windowID]?.isEmpty == true {
+                    idsByWindow[windowID] = nil
+                }
+            }
+            guard let runID = execution.runID else { return (execution, nil) }
+            idsByRun[runID]?.remove(id)
+            if countAsEnded {
+                endedCountByRun[runID, default: 0] += 1
+            }
+            guard idsByRun[runID]?.isEmpty == true else { return (execution, nil) }
+            idsByRun[runID] = nil
+            return (execution, idleWaitersByRun.removeValue(forKey: runID).map { Array($0.values) } ?? [])
+        }
+
+        mutating func takeIdleWaiter(_ waiterID: UUID, runID: UUID) -> CheckedContinuation<Void, Never>? {
+            defer {
+                if idleWaitersByRun[runID]?.isEmpty == true {
+                    idleWaitersByRun[runID] = nil
+                }
+            }
+            return idleWaitersByRun[runID]?.removeValue(forKey: waiterID)
+        }
+
+        mutating func decrementWaitScope(_ scope: AgentRunWaitScope) {
+            for sessionID in scope.childSessionIDs {
+                let existing = childAgentRunWaitCountsByParentRunID[scope.parentRunID]?[sessionID] ?? 0
+                if existing <= 1 {
+                    childAgentRunWaitCountsByParentRunID[scope.parentRunID]?.removeValue(forKey: sessionID)
+                } else {
+                    childAgentRunWaitCountsByParentRunID[scope.parentRunID]?[sessionID] = existing - 1
+                }
+            }
+            if childAgentRunWaitCountsByParentRunID[scope.parentRunID]?.isEmpty == true {
+                childAgentRunWaitCountsByParentRunID.removeValue(forKey: scope.parentRunID)
+            }
+        }
+
+        mutating func purgeStaleWaitScopes(now: Date, graceSeconds: TimeInterval) -> [AgentRunWaitScope] {
+            let staleTokens = agentRunWaitScopesByToken.compactMap { token, scope -> UUID? in
+                let maxAge = scope.timeoutSeconds + graceSeconds
+                return now.timeIntervalSince(scope.startedAt) > maxAge ? token : nil
+            }
+            var removed: [AgentRunWaitScope] = []
+            for token in staleTokens {
+                guard let scope = agentRunWaitScopesByToken.removeValue(forKey: token) else { continue }
+                decrementWaitScope(scope)
+                removed.append(scope)
+            }
+            return removed
+        }
+
+        func debugChildWaits(for parentRunID: UUID) -> String {
+            let counts = childAgentRunWaitCountsByParentRunID[parentRunID] ?? [:]
+            guard !counts.isEmpty else { return "none" }
+            return counts
+                .map { "\($0.key.uuidString.prefix(8)):\($0.value)" }
+                .sorted()
+                .joined(separator: ",")
+        }
+    }
+
+    private let tables = OSAllocatedUnfairLock(uncheckedState: Tables())
     private let agentRunWaitScopeStaleGraceSeconds: TimeInterval = 60
 
-    /// Cumulative count of tool executions that have ended (success/error/cancel) per run.
-    /// Used by the Claude steering interrupt safety gate to verify that the provider stream
-    /// has acknowledged all locally-completed tool results before sending an interrupt.
-    @MainActor
-    private var toolEndedCountByRunID: [UUID: Int] = [:]
-
-    /// Continuations parked by `awaitNoActiveToolExecutions` waiting for a runID to have zero
-    /// in-flight tool executions. Keyed by runID → waiterID → continuation.
-    @MainActor
-    private var toolIdleWaitersByRunID: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
-
-    @MainActor
     private func debugActiveTools(for runID: UUID) -> String {
-        let executionIDs = activeToolExecutionIDsByRunID[runID] ?? []
-        guard !executionIDs.isEmpty else { return "none" }
-        return executionIDs.compactMap { activeToolExecutionsByID[$0] }
+        let active = tables.withLockUnchecked { tables in
+            (tables.idsByRun[runID] ?? []).compactMap { tables.executions[$0] }
+        }
+        guard !active.isEmpty else { return "none" }
+        return active
             .map { "\($0.toolName)#\(String($0.executionID.uuidString.prefix(8)))" }
             .sorted()
             .joined(separator: ",")
     }
 
-    @MainActor
     @discardableResult
     func cancelActiveToolsForRun(runID: UUID, reason: String? = nil) -> Int {
-        let executionIDs = activeToolExecutionIDsByRunID[runID] ?? []
-        guard !executionIDs.isEmpty else {
-            resumeAllToolIdleWaiters(forRunID: runID)
-            toolEndedCountByRunID.removeValue(forKey: runID)
-            return 0
-        }
-
+        let executionIDs = tables.withLockUnchecked { $0.idsByRun[runID] ?? [] }
         var cancelledCount = 0
         for executionID in executionIDs {
             if cancelToolExecution(executionID: executionID, reason: reason) {
                 cancelledCount += 1
             }
         }
-        toolEndedCountByRunID.removeValue(forKey: runID)
+        tables.withLockUnchecked { $0.endedCountByRun[runID] = nil }
+        return cancelledCount
+    }
+
+    @discardableResult
+    func cancelActiveToolsForWindow(windowID: Int, reason: String? = nil) -> Int {
+        let executionIDs = tables.withLockUnchecked { $0.idsByWindow[windowID] ?? [] }
+        var cancelledCount = 0
+        for executionID in executionIDs {
+            if cancelToolExecution(executionID: executionID, reason: reason) {
+                cancelledCount += 1
+            }
+        }
         return cancelledCount
     }
 
     /// Retiring a policy may cancel only executions dispatched by that original registration.
     /// Preserve successor executions and do not reset the shared run-wide completion counters.
     /// Matches against `owningRunID` rather than the optional steering idle-index `runID`, so
-    /// external control-plane tools excluded from `activeToolExecutionIDsByRunID` still cancel
+    /// external control-plane tools left out of the run index still cancel
     /// when their originating registration is retired.
     @discardableResult
     func cancelActiveTools(ownedBy receipt: MCPRunRoutingCleanupReceipt, reason: String?) -> Int {
         guard receipt.routeOwner?.toolExecutionRuntime === self else { return 0 }
-        let executionIDs = activeToolExecutionsByID.values.compactMap { execution in
-            execution.owningRunID == receipt.runID && execution.runRoutingRegistrationID == receipt.policyID
-                ? execution.executionID : nil
+        let executionIDs = tables.withLockUnchecked { tables in
+            tables.executions.values
+                .filter { $0.owningRunID == receipt.runID && $0.runRoutingRegistrationID == receipt.policyID }
+                .map(\.executionID)
         }
         return executionIDs.reduce(into: 0) { count, executionID in
-            if cancelToolExecution(executionID: executionID, reason: reason) { count += 1 }
+            if cancelToolExecution(executionID: executionID, reason: reason) {
+                count += 1
+            }
         }
     }
 
-    @MainActor
     func registerToolExecution(
         executionID: UUID,
         runID: UUID?,
         owningRunID: UUID? = nil,
         connectionID: UUID?,
+        windowID: Int? = nil,
         toolName: String,
         lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
         runRoutingRegistrationID: UUID? = nil,
@@ -156,91 +275,90 @@ final class MCPToolExecutionRuntime {
             runID: runID,
             owningRunID: owningRunID ?? runID,
             connectionID: connectionID,
+            windowID: windowID,
             runRoutingRegistrationID: runRoutingRegistrationID,
             toolName: toolName,
             lifecycleCorrelation: lifecycleCorrelation,
             startedAt: Date(),
             cancel: cancel
         )
-        activeToolExecutionsByID[executionID] = execution
+        tables.withLockUnchecked { $0.add(execution) }
         if let runID {
-            activeToolExecutionIDsByRunID[runID, default: []].insert(executionID)
             steeringDebugLog("[AgentRunSteeringWake] MCP tool register runID=\(runID) executionID=\(executionID) tool=\(toolName) active=\(debugActiveTools(for: runID))")
         }
-        if let connectionID {
-            activeToolExecutionIDsByConnectionID[connectionID, default: []].insert(executionID)
-        }
-        didChange?()
+        notifyChange()
     }
 
-    @MainActor
     func unregisterToolExecution(
         executionID: UUID,
         countAsEnded: Bool = true
     ) {
-        guard let execution = activeToolExecutionsByID.removeValue(forKey: executionID) else {
+        if !endToolExecution(executionID, countAsEnded: countAsEnded, stop: { _ in }) {
             steeringDebugLog("[AgentRunSteeringWake] MCP tool unregister ignored missing executionID=\(executionID)")
-            return
         }
+    }
 
+    /// `stop` runs once, before anyone who waits for the run's last call goes on.
+    private func endToolExecution(_ executionID: UUID, countAsEnded: Bool, stop: (ActiveToolExecution) -> Void) -> Bool {
+        guard let ended = tables.withLockUnchecked({ $0.remove(executionID, countAsEnded: countAsEnded) }) else { return false }
+        let execution = ended.execution
+        stop(execution)
         EditFlowPerf.lifecycleEvent(
             EditFlowPerf.Lifecycle.MCPRunTool.unregister,
             correlation: execution.lifecycleCorrelation,
             EditFlowPerf.Dimensions(toolName: execution.toolName)
         )
-
-        if let connectionID = execution.connectionID {
-            activeToolExecutionIDsByConnectionID[connectionID]?.remove(executionID)
-            if activeToolExecutionIDsByConnectionID[connectionID]?.isEmpty == true {
-                activeToolExecutionIDsByConnectionID.removeValue(forKey: connectionID)
-            }
-        }
-
         if let runID = execution.runID {
-            activeToolExecutionIDsByRunID[runID]?.remove(executionID)
-            if countAsEnded {
-                toolEndedCountByRunID[runID, default: 0] += 1
-            }
-            if activeToolExecutionIDsByRunID[runID]?.isEmpty == true {
-                activeToolExecutionIDsByRunID.removeValue(forKey: runID)
-                steeringDebugLog("[AgentRunSteeringWake] MCP tool unregister drained runID=\(runID) executionID=\(executionID) tool=\(execution.toolName) endedCount=\(toolEndedCountByRunID[runID] ?? 0)")
-                resumeAllToolIdleWaiters(forRunID: runID, lifecycleCorrelation: execution.lifecycleCorrelation)
-            } else {
-                steeringDebugLog("[AgentRunSteeringWake] MCP tool unregister runID=\(runID) executionID=\(executionID) tool=\(execution.toolName) remaining=\(debugActiveTools(for: runID)) endedCount=\(toolEndedCountByRunID[runID] ?? 0)")
-            }
+            steeringDebugLog("[AgentRunSteeringWake] MCP tool unregister runID=\(runID) executionID=\(executionID) tool=\(execution.toolName) remaining=\(debugActiveTools(for: runID)) endedCount=\(toolEndedCount(runID: runID))")
         }
-
-        didChange?()
+        if let waiters = ended.idleWaiters {
+            EditFlowPerf.lifecycleEvent(
+                EditFlowPerf.Lifecycle.MCPRunTool.idleWaitersResumed,
+                correlation: execution.lifecycleCorrelation,
+                EditFlowPerf.Dimensions(waiterCount: waiters.count)
+            )
+            waiters.forEach { $0.resume() }
+        }
+        notifyChange()
+        return true
     }
 
-    @MainActor
+    private func notifyChange() {
+        guard let didChange else { return }
+        if let scheduleChange {
+            let box = UncheckedSendableClosure(run: didChange)
+            scheduleChange { box.run() }
+        } else {
+            didChange()
+        }
+    }
+
     func toolEndedCount(runID: UUID) -> Int {
-        toolEndedCountByRunID[runID] ?? 0
+        tables.withLockUnchecked { $0.endedCountByRun[runID] ?? 0 }
     }
 
-    @MainActor
     func hasActiveToolExecutions(runID: UUID) -> Bool {
-        !(activeToolExecutionIDsByRunID[runID]?.isEmpty ?? true)
+        tables.withLockUnchecked { $0.idsByRun[runID] != nil }
     }
 
-    @MainActor
     func hasActiveChildAgentRunWaits(runID: UUID) -> Bool {
         purgeStaleAgentRunWaitScopes(source: "liveness-query")
-        let active = !(childAgentRunWaitCountsByParentRunID[runID]?.isEmpty ?? true)
-        if active {
-            let scopes = agentRunWaitScopesByToken.values.filter { $0.parentRunID == runID }
+        let snapshot: (active: Bool, scopeCount: Int, oldestAge: TimeInterval, counts: String) = tables.withLockUnchecked { tables in
+            let active = !(tables.childAgentRunWaitCountsByParentRunID[runID]?.isEmpty ?? true)
+            guard active else { return (false, 0, 0, "none") }
+            let scopes = tables.agentRunWaitScopesByToken.values.filter { $0.parentRunID == runID }
             let oldestAge = scopes.map { Date().timeIntervalSince($0.startedAt) }.max() ?? 0
-            steeringDebugLog("[AgentRunSteeringWake] agent_run wait scope liveness parentRunID=\(runID) scopes=\(scopes.count) oldestAge=\(oldestAge) counts=\(debugChildAgentRunWaits(for: runID))")
+            return (true, scopes.count, oldestAge, tables.debugChildWaits(for: runID))
         }
-        return active
+        if snapshot.active {
+            steeringDebugLog("[AgentRunSteeringWake] agent_run wait scope liveness parentRunID=\(runID) scopes=\(snapshot.scopeCount) oldestAge=\(snapshot.oldestAge) counts=\(snapshot.counts)")
+        }
+        return snapshot.active
     }
 
-    @MainActor
     func awaitNoActiveToolExecutions(runID: UUID) async throws {
         try Task.checkCancellation()
-        // Fast path: already idle
-        let executions = activeToolExecutionIDsByRunID[runID]
-        if executions == nil || executions!.isEmpty {
+        guard hasActiveToolExecutions(runID: runID) else {
             steeringDebugLog("[AgentRunSteeringWake] MCP idle wait fast-idle runID=\(runID)")
             return
         }
@@ -252,30 +370,19 @@ final class MCPToolExecutionRuntime {
         // outside (e.g., user cancels the run) will promptly resume us.
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                // Double-check under the same MainActor turn — tools may have
-                // drained between the fast-path check and here.
-                let stillActive = activeToolExecutionIDsByRunID[runID]
-                if Task.isCancelled || stillActive == nil || stillActive!.isEmpty {
-                    steeringDebugLog("[AgentRunSteeringWake] MCP idle wait drained before parking runID=\(runID) waiterID=\(waiterID)")
-                    continuation.resume()
-                    return
+                // Check again under the lock: the run's tools may have ended since the check above.
+                let isParked = tables.withLockUnchecked { tables in
+                    guard !Task.isCancelled, tables.idsByRun[runID] != nil else { return false }
+                    tables.idleWaitersByRun[runID, default: [:]][waiterID] = continuation
+                    return true
                 }
-                toolIdleWaitersByRunID[runID, default: [:]][waiterID] = continuation
-                steeringDebugLog("[AgentRunSteeringWake] MCP idle wait parked runID=\(runID) waiterID=\(waiterID) active=\(debugActiveTools(for: runID)) waiters=\(toolIdleWaitersByRunID[runID]?.count ?? 0)")
+                if !isParked {
+                    continuation.resume()
+                }
             }
         } onCancel: {
-            // Must hop to MainActor to safely remove the waiter.
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let continuation = toolIdleWaitersByRunID[runID]?
-                    .removeValue(forKey: waiterID)
-                {
-                    continuation.resume() // unblock so CancellationError propagates
-                }
-                if toolIdleWaitersByRunID[runID]?.isEmpty == true {
-                    toolIdleWaitersByRunID.removeValue(forKey: runID)
-                }
-            }
+            // Unblock the wait so that CancellationError propagates.
+            tables.withLockUnchecked { $0.takeIdleWaiter(waiterID, runID: runID) }?.resume()
         }
 
         // After resuming, respect cooperative cancellation
@@ -283,105 +390,57 @@ final class MCPToolExecutionRuntime {
         steeringDebugLog("[AgentRunSteeringWake] MCP idle wait completed runID=\(runID) waiterID=\(waiterID)")
     }
 
-    @MainActor
-    private func resumeAllToolIdleWaiters(
-        forRunID runID: UUID,
-        lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil
-    ) {
-        let waiters = toolIdleWaitersByRunID.removeValue(forKey: runID)
-        EditFlowPerf.lifecycleEvent(
-            EditFlowPerf.Lifecycle.MCPRunTool.idleWaitersResumed,
-            correlation: lifecycleCorrelation,
-            EditFlowPerf.Dimensions(waiterCount: waiters?.count ?? 0)
-        )
-        guard let waiters else {
-            steeringDebugLog("[AgentRunSteeringWake] MCP idle wait resume skipped no waiters runID=\(runID)")
-            return
-        }
-        steeringDebugLog("[AgentRunSteeringWake] MCP idle wait resuming runID=\(runID) waiters=\(waiters.count)")
-        for (_, continuation) in waiters {
-            continuation.resume()
-        }
-    }
-
-    @MainActor
     @discardableResult
     func cancelToolExecution(executionID: UUID, reason: String?) -> Bool {
-        guard let execution = activeToolExecutionsByID[executionID] else {
-            return false
-        }
-        execution.cancel()
-        unregisterToolExecution(executionID: executionID)
-        return true
+        endToolExecution(executionID, countAsEnded: true) { $0.cancel() }
     }
 
-    @MainActor
     func endAgentRunWaitScope(_ token: UUID, completion: AgentRunWaitScopeCompletion) {
-        guard let scope = agentRunWaitScopesByToken.removeValue(forKey: token) else {
+        let ended: (scope: AgentRunWaitScope, remaining: String)? = tables.withLockUnchecked { tables in
+            guard let scope = tables.agentRunWaitScopesByToken.removeValue(forKey: token) else { return nil }
+            tables.decrementWaitScope(scope)
+            return (scope, tables.debugChildWaits(for: scope.parentRunID))
+        }
+        guard let ended else {
             steeringDebugLog("[AgentRunSteeringWake] agent_run wait scope end ignored missing token=\(token) reason=\(completion.reason.rawValue)")
             return
         }
-        decrementAgentRunWaitScope(scope)
+        let scope = ended.scope
         let elapsed = Date().timeIntervalSince(scope.startedAt)
-        steeringDebugLog("[AgentRunSteeringWake] agent_run wait scope end parentRunID=\(scope.parentRunID) token=\(token) elapsed=\(elapsed) reason=\(completion.reason.rawValue) result=\(completion.result ?? "none") winner=\(completion.winnerSessionID?.uuidString ?? "none") pending=\(completion.pendingSessionIDs.map(\.uuidString).sorted().joined(separator: ",")) childSessions=\(scope.childSessionIDs.map(\.uuidString).sorted().joined(separator: ",")) remaining=\(debugChildAgentRunWaits(for: scope.parentRunID))")
+        steeringDebugLog("[AgentRunSteeringWake] agent_run wait scope end parentRunID=\(scope.parentRunID) token=\(token) elapsed=\(elapsed) reason=\(completion.reason.rawValue) result=\(completion.result ?? "none") winner=\(completion.winnerSessionID?.uuidString ?? "none") pending=\(completion.pendingSessionIDs.map(\.uuidString).sorted().joined(separator: ",")) childSessions=\(scope.childSessionIDs.map(\.uuidString).sorted().joined(separator: ",")) remaining=\(ended.remaining)")
     }
 
-    @MainActor
-    private func decrementAgentRunWaitScope(_ scope: AgentRunWaitScope) {
-        for sessionID in scope.childSessionIDs {
-            let existing = childAgentRunWaitCountsByParentRunID[scope.parentRunID]?[sessionID] ?? 0
-            if existing <= 1 {
-                childAgentRunWaitCountsByParentRunID[scope.parentRunID]?.removeValue(forKey: sessionID)
-            } else {
-                childAgentRunWaitCountsByParentRunID[scope.parentRunID]?[sessionID] = existing - 1
-            }
-        }
-        if childAgentRunWaitCountsByParentRunID[scope.parentRunID]?.isEmpty == true {
-            childAgentRunWaitCountsByParentRunID.removeValue(forKey: scope.parentRunID)
-        }
-    }
-
-    @MainActor
     func purgeStaleAgentRunWaitScopes(now: Date = Date(), source: String) {
-        let staleTokens = agentRunWaitScopesByToken.compactMap { token, scope -> UUID? in
-            let maxAge = scope.timeoutSeconds + agentRunWaitScopeStaleGraceSeconds
-            return now.timeIntervalSince(scope.startedAt) > maxAge ? token : nil
+        let removed = tables.withLockUnchecked {
+            $0.purgeStaleWaitScopes(now: now, graceSeconds: agentRunWaitScopeStaleGraceSeconds)
         }
-        for token in staleTokens {
-            guard let scope = agentRunWaitScopesByToken.removeValue(forKey: token) else { continue }
-            decrementAgentRunWaitScope(scope)
+        for scope in removed {
             let elapsed = now.timeIntervalSince(scope.startedAt)
-            steeringDebugLog("[AgentRunSteeringWake] agent_run wait scope stale purge source=\(source) parentRunID=\(scope.parentRunID) token=\(token) elapsed=\(elapsed) timeout=\(scope.timeoutSeconds) childSessions=\(scope.childSessionIDs.map(\.uuidString).sorted().joined(separator: ","))")
+            steeringDebugLog("[AgentRunSteeringWake] agent_run wait scope stale purge source=\(source) parentRunID=\(scope.parentRunID) token=\(scope.token) elapsed=\(elapsed) timeout=\(scope.timeoutSeconds) childSessions=\(scope.childSessionIDs.map(\.uuidString).sorted().joined(separator: ","))")
         }
     }
 
-    @MainActor
-    private func debugChildAgentRunWaits(for parentRunID: UUID) -> String {
-        let counts = childAgentRunWaitCountsByParentRunID[parentRunID] ?? [:]
-        guard !counts.isEmpty else { return "none" }
-        return counts
-            .map { "\($0.key.uuidString.prefix(8)):\($0.value)" }
-            .sorted()
-            .joined(separator: ",")
-    }
-
-    @MainActor
     func wakeAgentRunWaitersOwnedByActiveRun(
         runID: UUID,
         source: String,
         steeringMessage: String? = nil,
         steeringOriginRunID: () -> UUID? = { nil },
+        isolation _: isolated (any Actor)? = #isolation,
         publicationForSessionID: (UUID) -> (snapshot: AgentRunMCPSnapshot, cursor: AgentRunSessionStore.WaitCursor)?
     ) async {
-        let sessionIDs = Set(childAgentRunWaitCountsByParentRunID[runID]?.keys.map(\.self) ?? [])
+        let sessionIDs: Set<UUID> = tables.withLockUnchecked {
+            Set($0.childAgentRunWaitCountsByParentRunID[runID]?.keys.map(\.self) ?? [])
+        }
         guard !sessionIDs.isEmpty else {
             steeringDebugLog("[AgentRunSteeringWake] parent wake found no child agent_run waiters source=\(source) parentRunID=\(runID) active=\(debugActiveTools(for: runID))")
             return
         }
         steeringDebugLog("[AgentRunSteeringWake] parent wake child agent_run waiters source=\(source) parentRunID=\(runID) childSessions=\(sessionIDs.map(\.uuidString).sorted().joined(separator: ",")) active=\(debugActiveTools(for: runID))")
         for sessionID in sessionIDs {
-            let matchingScopes = agentRunWaitScopesByToken.values.filter {
-                $0.parentRunID == runID && $0.childSessionIDs.contains(sessionID)
+            let matchingScopes = tables.withLockUnchecked { tables in
+                tables.agentRunWaitScopesByToken.values.filter {
+                    $0.parentRunID == runID && $0.childSessionIDs.contains(sessionID)
+                }
             }
             // Independent children may live on different routes. Use only their admitted
             // publication sources. A displaced exact source cannot fall back to a tab lookup.
@@ -394,8 +453,8 @@ final class MCPToolExecutionRuntime {
                 continue
             }
             #if DEBUG
-                if let beforeAgentRunWaiterWakeForTesting {
-                    await beforeAgentRunWaiterWakeForTesting(runID, sessionID)
+                if let hook = beforeAgentRunWaiterWakeForTesting {
+                    await hook(runID, sessionID)
                 }
             #endif
             var woken: Set<AgentRunSessionStore.WaitCursor> = []
@@ -413,13 +472,13 @@ final class MCPToolExecutionRuntime {
         steeringDebugLog("[AgentRunSteeringWake] parent wake yielded source=\(source) parentRunID=\(runID)")
     }
 
-    @MainActor
     func wakeAndDrainAgentRunWaitersOwnedByActiveRun(
         runID: UUID,
         source: String,
         steeringMessage: String? = nil,
         timeoutSeconds: TimeInterval,
         steeringOriginRunID: () -> UUID? = { nil },
+        isolation: isolated (any Actor)? = #isolation,
         publicationForSessionID: (UUID) -> (snapshot: AgentRunMCPSnapshot, cursor: AgentRunSessionStore.WaitCursor)?
     ) async -> Bool {
         guard hasActiveChildAgentRunWaits(runID: runID) else {
@@ -434,6 +493,7 @@ final class MCPToolExecutionRuntime {
                 source: source,
                 steeringMessage: steeringMessage,
                 steeringOriginRunID: steeringOriginRunID,
+                isolation: isolation,
                 publicationForSessionID: publicationForSessionID
             )
 
@@ -442,7 +502,8 @@ final class MCPToolExecutionRuntime {
                 return true
             }
             guard timeoutSeconds > 0, Date() < deadline else {
-                steeringDebugLog("[AgentRunSteeringWake] parent drain timed out source=\(source) parentRunID=\(runID) timeout=\(timeoutSeconds) remaining=\(debugChildAgentRunWaits(for: runID))")
+                let remaining = tables.withLockUnchecked { $0.debugChildWaits(for: runID) }
+                steeringDebugLog("[AgentRunSteeringWake] parent drain timed out source=\(source) parentRunID=\(runID) timeout=\(timeoutSeconds) remaining=\(remaining)")
                 return false
             }
 
@@ -474,11 +535,14 @@ final class MCPToolExecutionRuntime {
             metadata: metadata,
             exactPublication: exactPublication
         )
-        agentRunWaitScopesByToken[token] = scope
-        for sessionID in sessionIDs {
-            childAgentRunWaitCountsByParentRunID[parentRunID, default: [:]][sessionID, default: 0] += 1
+        let counts: String = tables.withLockUnchecked { tables in
+            tables.agentRunWaitScopesByToken[token] = scope
+            for sessionID in sessionIDs {
+                tables.childAgentRunWaitCountsByParentRunID[parentRunID, default: [:]][sessionID, default: 0] += 1
+            }
+            return tables.debugChildWaits(for: parentRunID)
         }
-        steeringDebugLog("[AgentRunSteeringWake] agent_run wait scope begin parentRunID=\(parentRunID) token=\(token) timeout=\(timeoutSeconds) childSessions=\(sessionIDs.map(\.uuidString).sorted().joined(separator: ",")) counts=\(debugChildAgentRunWaits(for: parentRunID))")
+        steeringDebugLog("[AgentRunSteeringWake] agent_run wait scope begin parentRunID=\(parentRunID) token=\(token) timeout=\(timeoutSeconds) childSessions=\(sessionIDs.map(\.uuidString).sorted().joined(separator: ",")) counts=\(counts)")
         return AgentRunWaitScopeRegistration(token: token, parentRunID: parentRunID)
     }
 
@@ -488,7 +552,7 @@ final class MCPToolExecutionRuntime {
         executionID: UUID,
         toolName: String,
         lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
-        didFinish: (@MainActor @Sendable () -> Void)? = nil
+        didFinish: (@Sendable () async -> Void)? = nil
     ) -> @Sendable (String) async -> Void {
         let cleanupClaim = MCPRunToolCleanupClaim()
         return { [self] outcome in
@@ -502,15 +566,8 @@ final class MCPToolExecutionRuntime {
                 correlation: lifecycleCorrelation,
                 EditFlowPerf.Dimensions(toolName: toolName, outcome: outcome)
             )
-            await MainActor.run {
-                EditFlowPerf.lifecycleEvent(
-                    EditFlowPerf.Lifecycle.MCPRunTool.cleanupMainActorEntered,
-                    correlation: lifecycleCorrelation,
-                    EditFlowPerf.Dimensions(toolName: toolName, outcome: outcome)
-                )
-                self.unregisterToolExecution(executionID: executionID)
-                didFinish?()
-            }
+            unregisterToolExecution(executionID: executionID)
+            await didFinish?()
             EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.runToolCompletionCleanup, cleanupState)
             EditFlowPerf.lifecycleEvent(
                 EditFlowPerf.Lifecycle.MCPRunTool.cleanupEnded,

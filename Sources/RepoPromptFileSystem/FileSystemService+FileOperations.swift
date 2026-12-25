@@ -821,8 +821,8 @@ extension FileSystemService {
                 )
             )
         }
-        let expectedContentDigest = expectedOriginalContent.flatMap { original in
-            original.data(using: encoding).map(DomainContentDigest.sha256)
+        let expectedContentDigest = try expectedOriginalContent.map {
+            try Self.digest(ofFileAt: fullURL, encoding: encoding, holding: $0)
         }
         let physicalMutationCapability = try await MCPDomainMutationCommitContext.physicalMutationCapability()
         if let physicalMutationCapability {
@@ -847,9 +847,8 @@ extension FileSystemService {
                         requireExisting: true
                     )
                 } else {
-                    if let expectedOriginalContent {
-                        let currentData = try Data(contentsOf: fullURL)
-                        guard String(data: currentData, encoding: encoding) == expectedOriginalContent else {
+                    if let expectedContentDigest {
+                        guard try DomainContentDigest.sha256(Data(contentsOf: fullURL)) == expectedContentDigest else {
                             throw FileSystemError.fileContentChanged
                         }
                     }
@@ -867,7 +866,7 @@ extension FileSystemService {
                     modificationPublicationPolicy: modificationPublicationPolicy,
                     physicalMutationCapability: physicalMutationCapability
                 )
-            } catch FileSystemError.fileContentChanged {
+            } catch FileSystemError.fileContentChanged, DomainMutationPhysicalCapabilityError.expectedContentChanged {
                 await self?.completeMutationWaiter(
                     mutation.id,
                     error: FileSystemError.fileContentChanged
@@ -887,6 +886,16 @@ extension FileSystemService {
             serviceToken: diagnosticRootToken,
             mutationID: mutation.id
         )
+    }
+
+    /// The digest of the bytes on disk, provided they still read as `text`. Encoding `text` again
+    /// is no substitute, because decoding drops a byte order mark.
+    private nonisolated static func digest(ofFileAt url: URL, encoding: String.Encoding, holding text: String) throws -> String {
+        let data = try Data(contentsOf: url)
+        guard String(data: data, encoding: encoding)?.utf8.elementsEqual(text.utf8) == true else {
+            throw FileSystemError.fileContentChanged
+        }
+        return DomainContentDigest.sha256(data)
     }
 
     private func reconcileEditedFile(

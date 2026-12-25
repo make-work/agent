@@ -5,26 +5,41 @@ import RepoPromptDomainRuntime
 /// One-shot, exact-object managed Stop. The authority fence precedes every target mutation;
 /// cancellation then follows the same run-service path as the lane user's Stop.
 extension AgentSessionLinkExecutionRuntime {
+    typealias StopDeadlineSleep = AgentSessionLinkDeadlineSleep
+    typealias StopCommand = AgentSessionLinkStopCommand
+
     func agentSessionLinkPerformStop(
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkStopRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        queueHasCommittedDrain: @escaping @MainActor () -> Bool,
-        withdrawInbound: @escaping @MainActor () -> Bool,
-        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome,
+        queueHasCommittedDrain: @escaping MainRead<Bool>,
+        withdrawInbound: @escaping MainRead<Bool>,
+        commitAuthorization: SendCommitAuthorization,
         teardownDeadlineSeconds: TimeInterval = 30,
         auditDeadlineSeconds: TimeInterval = 5,
-        deadlineSleep: @escaping @MainActor (TimeInterval) async -> Void = { seconds in
-            try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
-        },
-        beforeCleanupTask: @escaping @MainActor () -> Void = {}
+        deadlineSleep: @escaping StopDeadlineSleep = { try? await Task.sleep(nanoseconds: UInt64(max(0, $0) * 1_000_000_000)) },
+        beforeCleanupTask: @escaping MainRead<Void> = {}
     ) async -> AgentSessionLinkStopTransactionOutcome {
-        guard let command = admit(candidate), liveness().permitsDelivery else {
+        await perform(StopCommand(
+            candidate: candidate, request: request, liveness: liveness,
+            queueHasCommittedDrain: queueHasCommittedDrain, withdrawInbound: withdrawInbound,
+            teardownDeadlineSeconds: teardownDeadlineSeconds, auditDeadlineSeconds: auditDeadlineSeconds,
+            deadlineSleep: deadlineSleep, beforeCleanupTask: beforeCleanupTask
+        ), commitAuthorization: commitAuthorization)
+    }
+
+    func perform(_ stopCommand: StopCommand, commitAuthorization: SendCommitAuthorization) async -> AgentSessionLinkStopTransactionOutcome {
+        let (candidate, request, liveness) = (stopCommand.candidate, stopCommand.request, stopCommand.liveness)
+        let (queueHasCommittedDrain, withdrawInbound) = (stopCommand.queueHasCommittedDrain, stopCommand.withdrawInbound)
+        let (teardownDeadlineSeconds, auditDeadlineSeconds) = (stopCommand.teardownDeadlineSeconds, stopCommand.auditDeadlineSeconds)
+        let (deadlineSleep, beforeCleanupTask) = (stopCommand.deadlineSleep, stopCommand.beforeCleanupTask)
+        guard let verified = verifyTargetIdentity(candidate), liveness().permitsDelivery else {
             return .blocked(.endpointInvalidated)
         }
+        let command = verified.command
         defer { withExtendedLifetime(command) {} }
         let writer = command.writer
-        let session = writer.session
+        let session = verified.session
         guard let interactions = writer.scope.installedInteractions,
               writer.scope.execution != nil,
               writer.scope.mcp.settledSession(for: writer) === session
@@ -44,7 +59,7 @@ extension AgentSessionLinkExecutionRuntime {
 
         // No suspension from this recheck through selection, queue withdrawal and gate claim.
         guard command.isCurrent,
-              agentSessionLinkObserverEndpoint(tabID: candidate.tabID) == candidate.domainEndpoint,
+              verifyTargetIdentity(candidate, expectedSession: session) != nil,
               liveness().permitsDelivery,
               writer.scope.mcp.settledSession(for: writer) === session
         else { return .blocked(.endpointInvalidated) }
@@ -218,7 +233,7 @@ extension AgentSessionLinkExecutionRuntime {
         let accepted = if case .accepted? = recorder.publicationResult { true } else { false }
         let itemID = session.items.contains(where: { $0.id == request.requestID })
             ? request.requestID : nil
-        @MainActor func settledTerminalWithoutPublication(requireOracleDrain: Bool) -> AgentSessionLinkStopTransactionOutcome? {
+        func settledTerminalWithoutPublication(requireOracleDrain: Bool) -> AgentSessionLinkStopTransactionOutcome? {
             if recorder.initiatedCancellation, recorder.teardownCompleted, !requireOracleDrain || oracleDrained,
                recorder.publicationResult == nil, let terminalState = matchedTerminalRunState()
             {
@@ -231,7 +246,7 @@ extension AgentSessionLinkExecutionRuntime {
             }
             return nil
         }
-        @MainActor func settledStop(auditStatus: DomainAgentSessionLinkStopReceipt.AuditStatus) -> AgentSessionLinkStopTransactionOutcome {
+        func settledStop(auditStatus: DomainAgentSessionLinkStopReceipt.AuditStatus) -> AgentSessionLinkStopTransactionOutcome {
             let failure: DomainAgentSessionLinkStopReceipt.FailureReason? = switch recorder.publicationResult {
             case .accepted?: nil
             case .stale?: .terminalPublicationStale
@@ -309,7 +324,7 @@ extension AgentSessionLinkExecutionRuntime {
         writer: AgentSessionRuntimeStore.Writer,
         itemID: UUID?,
         deadlineSeconds: TimeInterval,
-        deadlineSleep: @escaping @MainActor (TimeInterval) async -> Void
+        deadlineSleep: @escaping StopDeadlineSleep
     ) async -> DomainAgentSessionLinkStopReceipt.AuditStatus {
         guard let itemID else { return .failed }
         guard writer.isCurrent, writer.session === session,
@@ -394,7 +409,7 @@ extension AgentSessionLinkExecutionRuntime {
     private func awaitPendingComposerStartDrain(
         _ start: AgentComposerStartCancellation?, command: AgentSessionRuntimeStore.Command,
         requestID: UUID, deadlineSeconds: TimeInterval,
-        deadlineSleep: @escaping @MainActor (TimeInterval) async -> Void
+        deadlineSleep: @escaping StopDeadlineSleep
     ) async -> Bool {
         guard let start, !start.isFinalized else { return true }
         let result = AgentSessionLinkStopSignal<Bool>()

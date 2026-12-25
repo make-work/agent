@@ -1,7 +1,12 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 @MainActor
 extension AgentModeViewModel {
+    func activeClaudeWakePressurePresentation() -> ClaudeWakeContextPressure.Presentation? {
+        activeSession.flatMap { .init(session: $0) }
+    }
+
     func syncRuntimeMetricsUIState(
         liveSelectedFileCount: Int? = nil,
         liveSelectionSummary: AgentContextSelectionSummary? = nil
@@ -17,7 +22,7 @@ extension AgentModeViewModel {
             liveSelectionSummary: liveSelectionSummary,
             selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,
-            claudeWakePressure: activeSession.flatMap { .init(session: $0) }
+            claudeWakePressure: activeClaudeWakePressurePresentation()
         )
     }
 }

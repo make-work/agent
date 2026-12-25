@@ -10,7 +10,7 @@ extension AgentSessionLinkExecutionRuntime {
         let effectID = UUID()
         pendingSelfCompactEffects[effectID] = .init(session: session, requestID: requestID, task: task)
         session.noteMonitorObservationInputsChanged()
-        Task { @MainActor [weak self] in
+        Task { [weak self] in
             await task.value
             self?.finishSelfCompactEffect(effectID, session: session, requestID: requestID)
         }

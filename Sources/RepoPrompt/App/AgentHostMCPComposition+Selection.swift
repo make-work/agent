@@ -80,13 +80,7 @@ extension AgentSessionRuntimeHost {
             artifacts: artifacts, lookup: lookup, service: .init(store: store)
         ) { paths, _ in "No selection inputs resolved: " + paths.joined(separator: ", ") }
         let validatesOrigin: @MainActor @Sendable () async -> Bool = {
-            if let fence = artifacts?.fence {
-                let root = fence.capability.gitDataRoot
-                guard await store.exactRootRef(path: root.standardizedFullPath, kind: .workspaceGitData) == root,
-                      await SelectedGitDiffArtifactAuthorizationService().visibleRootCheckoutsAreCurrent(capability: fence.capability, store: store),
-                      fence.grantSnapshot.map({ advertisements.isCurrent($0) }) ?? true
-                else { return false }
-            }
+            if let fence = artifacts?.fence, await !fence.isCurrent(in: store, advertisements: advertisements) { return false }
             do { try await origin.requireCurrent()
                 return true
             } catch { return false }
@@ -172,25 +166,9 @@ extension AgentSessionRuntimeHost {
         guard await validatesOrigin(), let tab = activation.executionTab(in: snapshot, command: original) else {
             throw MCPFileToolAuthorityFailure.superseded
         }
-        let selection = lookup.physicalizeSelection(tab.selection)
-        var selected = selection.selectedPaths
-        var slices = selection.slices
-        for path in files {
-            let wasSelected = selected.contains(path)
-            if !wasSelected { selected.append(path) }
-            if let ranges = additions[path] {
-                // A partial read must not reduce an already-selected full file to a slice.
-                if !wasSelected || slices[path] != nil {
-                    slices[path] = SliceRangeMath.normalize((slices[path] ?? []) + ranges)
-                }
-            } else {
-                slices.removeValue(forKey: path)
-            }
-        }
-        let next = lookup.logicalizeSelection(.init(
-            selectedPaths: selected, manualCodemapPaths: selection.manualCodemapPaths,
-            slices: slices, codemapAutoEnabled: selection.codemapAutoEnabled
-        ))
+        let next = lookup.logicalizeSelection(
+            lookup.physicalizeSelection(tab.selection).addingRead(files: files, slices: additions)
+        )
         return try await activation.commitHostSelection(
             next, replacing: tab.selection, in: snapshot, command: original,
             connectionID: connection.connectionID, validatesOrigin: validatesOrigin

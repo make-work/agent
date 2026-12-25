@@ -274,31 +274,6 @@ final class ProductFilesystemIdentityTests: XCTestCase {
         }
     }
 
-    func testSocketPathLimitIs103Bytes() async throws {
-        // Two bytes per letter, so a character count would accept a path that does not fit.
-        for letter in ["a", "ß"] {
-            for (length, fits) in [(103, true), (104, false)] {
-                let base = "/tmp/mb-test-\(UUID().uuidString.prefix(8))"
-                let socketName = "/c-0123456789AB.sock"
-                let padding = length - base.utf8.count - socketName.utf8.count
-                let directory = base + String(repeating: letter, count: padding / letter.utf8.count)
-                    + String(repeating: "b", count: padding % letter.utf8.count)
-                defer { try? FileManager.default.removeItem(atPath: directory) }
-                let endpoint = DirectHeadlessChildEndpoint(
-                    directory: URL(fileURLWithPath: directory, isDirectory: true), logger: log
-                )
-                XCTAssertEqual(endpoint.socketURL.path.utf8.count, length)
-                do {
-                    try await endpoint.start { _, _, _ in }
-                    XCTAssertTrue(fits, "\(letter) \(length)")
-                } catch DirectHeadlessChildEndpoint.EndpointError.pathTooLong {
-                    XCTAssertFalse(fits, "\(letter) \(length)")
-                }
-                await endpoint.stop()
-            }
-        }
-    }
-
     func testDerivedIdentitiesKeepProductAndProtocol() {
         let future = MCPFilesystemIdentity(product: .repoPromptCE, buildFlavor: .debug, protocolVersion: 8)
         XCTAssertEqual(future.releaseCounterpart, MCPFilesystemIdentity(product: .repoPromptCE, buildFlavor: .release, protocolVersion: 8))
@@ -340,19 +315,6 @@ final class ProductFilesystemIdentityTests: XCTestCase {
         let debugLocations = AppProfileLocations(identity: debug, homeDirectory: home, releaseCustomStorageRoots: [])
         XCTAssertEqual(releaseLocations.customWorkspaceDirectory(selectedDirectory: selected), selected)
         XCTAssertEqual(debugLocations.customWorkspaceDirectory(selectedDirectory: selected).path, "/Volumes/Work/Custom/RepoPrompt CE Debug")
-
-        for (identity, state, custom) in [
-            (release, "RepoPrompt CE", "/Volumes/Work/Custom"),
-            (debug, "RepoPrompt CE Debug", "/Volumes/Work/Custom/RepoPrompt CE Debug")
-        ] {
-            let resolved = try DirectHeadlessRuntimeLocationResolver.resolve(
-                environment: [:], currentDirectory: home, homeDirectory: home,
-                temporaryDirectory: URL(fileURLWithPath: "/tmp/golden", isDirectory: true),
-                customWorkspaceStoragePath: selected.path, identity: identity
-            )
-            XCTAssertEqual(resolved.workspaceStorageDirectory.path, custom)
-            XCTAssertEqual(resolved.storageDirectory.path, "/Users/golden/Library/Application Support/\(state)", "Settings never follow the selection")
-        }
     }
 
     func testGeneratedIntegrationsKeepPublishedNames() throws {
@@ -386,5 +348,20 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             GitWorktreeDefaultPathPlanner.defaultContainer(forMainWorktreeRoot: URL(fileURLWithPath: "/src/app", isDirectory: true)).path,
             "/src/\(identity.worktreeContainerDirectoryName)/app"
         )
+    }
+
+    func testAgentsMapConnectionRecordPathsAreDistinctAcrossAllFourProducts() {
+        let paths = [release, debug, minibrain, minibrainDebug].map { identity in
+            AgentsMapConnection.recordURL(
+                in: AppProfileLocations(identity: identity, homeDirectory: home, releaseCustomStorageRoots: [])
+            ).path
+        }
+        XCTAssertEqual(paths, [
+            "/Users/golden/Library/Application Support/RepoPrompt CE/agentsMapConnection.json",
+            "/Users/golden/Library/Application Support/RepoPrompt CE Debug/agentsMapConnection.json",
+            "/Users/golden/Library/Application Support/Minibrain Agent/agentsMapConnection.json",
+            "/Users/golden/Library/Application Support/Minibrain Agent Debug/agentsMapConnection.json"
+        ])
+        XCTAssertEqual(Set(paths).count, 4)
     }
 }

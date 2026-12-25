@@ -56,7 +56,7 @@ enum AgentExternalMCPRunStarter {
     }
 
     typealias RequestMetadata = MCPRequestMetadata
-    typealias BindCurrentRequestToTab = (_ tabID: UUID, _ metadata: MCPRequestMetadata, _ startExpiry: AgentRunStartExpiry?) async throws -> Void
+    typealias BindCurrentRequestToTab = @MainActor (_ tabID: UUID, _ metadata: MCPRequestMetadata, _ startExpiry: AgentRunStartExpiry?) async throws -> Void
     typealias DispatchInstruction = @MainActor (
         _ sessionID: UUID,
         _ tabID: UUID,
@@ -236,6 +236,8 @@ enum AgentExternalMCPRunStarter {
                 originatingConnectionID: metadata.connectionID,
                 taskLabelKind: taskLabelKind,
                 startPending: true,
+                // A run in a chat that was already there doesn't make it the app's to delete.
+                markSessionAsMCPOriginated: target.origin != .existingSession,
                 creationHandle: target.creationHandle
             )
         } catch {

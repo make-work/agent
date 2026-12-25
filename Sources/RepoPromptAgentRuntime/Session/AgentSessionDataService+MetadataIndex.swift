@@ -685,6 +685,20 @@ package extension AgentSessionDataService {
     }
 
     func metadataRecordForSessionID(_ id: UUID, for workspace: some AgentSessionWorkspaceTarget) async throws -> AgentSessionMetadataRecord? {
+        guard let saved = try await savedHeader(of: id, for: workspace) else { return nil }
+        return metadataRecord(from: saved.header, fileURL: saved.fileURL)
+    }
+
+    /// The worktrees a saved chat works in. Nil without a saved file for this chat in this workspace.
+    func savedWorktreeBindings(of id: UUID, for workspace: some AgentSessionWorkspaceTarget) async throws -> [AgentSessionWorktreeBinding]? {
+        guard let header = try await savedHeader(of: id, for: workspace)?.header, header.id == id,
+              header.workspaceID == nil || header.workspaceID == workspace.id else { return nil }
+        return header.worktreeBindings
+    }
+
+    private func savedHeader(
+        of id: UUID, for workspace: some AgentSessionWorkspaceTarget
+    ) async throws -> (header: AgentSession, fileURL: URL)? {
         try WorkspaceSessionLocation(workspace, root: workspaceRootURL()).validateAgent(id)
         // Exact metadata lookup is a read, including for a workspace with no sessions directory.
         // Oversight uses it before consent; it must not create folders or normalize saved state.
@@ -693,12 +707,7 @@ package extension AgentSessionDataService {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             return nil
         }
-        let stub = try await loadAgentSessionStub(
-            from: fileURL,
-            recoverMissingMetadata: false,
-            persistRecoveredMetadata: false
-        )
-        return metadataRecord(from: stub, fileURL: fileURL)
+        return try await (loadAgentSessionStub(from: fileURL), fileURL)
     }
 
     func metadataRecords(

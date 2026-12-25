@@ -24,15 +24,36 @@ extension AgentSessionRuntimeHost {
 }
 
 extension MCPHostRouteResources {
-    func registerHostCapabilities(service: MCPService, workspaceID: UUID) async throws {
+    /// `tabClients` serves outside apps. Without it, the route accepts only calls from runs.
+    @discardableResult
+    func registerHostCapabilities(
+        service: MCPService, workspaceID: UUID, tabClients: MCPTabClientResources? = nil
+    ) async throws -> MCPDomainToolRegistrationHandle {
+        try await registerHostCapabilities(service: service, workspaceID: { workspaceID }, tabClients: tabClients)
+    }
+
+    /// Registers the independent host catalog with a dynamic workspace resolver for window routes.
+    @discardableResult
+    func registerHostCapabilities(
+        service: MCPService,
+        workspaceID: @escaping @Sendable () -> UUID?,
+        tabClients: MCPTabClientResources? = nil,
+        runRouting: RunRouting? = nil
+    ) async throws -> MCPDomainToolRegistrationHandle {
         guard identity.kind == .independent,
-              await ensureRegistered(workspaceID: workspaceID, contextID: nil, revision: 0) != nil
+              await ensureRegistered(workspaceID: workspaceID(), contextID: nil, revision: 0) != nil
         else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
-        if usesHostCapabilities, await hasActiveCatalog() {
+        let routeToolSupport: MCPRouteToolSupport = tabClients == nil
+            ? MCPIndependentHostCapabilities.independentRouteToolSupport
+            : .unrestricted
+        if usesHostCapabilities, let existing = catalogHandle, await hasActiveCatalog() {
             guard hasHostTransport(service) else { throw RegistrationFailure.differentCatalog }
-            return
+            return existing
+        }
+        if let reusable = reusableHostCatalog(for: service, routeToolSupport: routeToolSupport) {
+            return try await registerCatalog(reusable)
         }
         let fileTools = MCPIndependentHostCapabilities.fileTools
         let binder = makeToolBinder(
@@ -41,7 +62,14 @@ extension MCPHostRouteResources {
                 await ServerNetworkManager.shared.validateToolInvocationContext(
                     invocation, expectedWindowID: routeID, expectedServerViewModelIdentity: owner
                 )
-            }, independentFileReads: fileTools, independentHostTools: MCPIndependentHostCapabilities.hostTools,
+            }, independentFileReads: fileTools,
+            independentHostTools: tabClients == nil
+                ? MCPIndependentHostCapabilities.hostTools
+                : MCPIndependentHostCapabilities.hostTools.union(MCPIndependentHostCapabilities.TabClientTool.allCases.map(\.rawValue)),
+            admitTabClient: { [weak self] invocation, args in
+                guard let self, let tabClients else { return false }
+                return try await admitTabClient(invocation, args: args, workspaceID: workspaceID(), resources: tabClients)
+            },
             captureIndependentOrigin: { [weak self] invocation in
                 guard let origin = self?.canonicalHostInvocation(invocation.metadata) else { return nil }
                 let session = origin.command.writer.session
@@ -52,7 +80,7 @@ extension MCPHostRouteResources {
                 AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
             }, windowExecution: { _, _, _, _ in throw MCPError.invalidRequest("This Agent route has no presenter") }
         )
-        let worktrees = MCPWorktreeToolProvider(runtime: binder, canonicalCommand: { [weak self] invocation in
+        let worktrees = MCPWorktreeToolProvider(canonicalCommand: { [weak self] invocation in
             self?.canonicalHostInvocation(invocation.metadata)?.command
         })
         let definitions = try MCPAppToolGroup.orderedToolNames.map { name in
@@ -73,12 +101,22 @@ extension MCPHostRouteResources {
                 }
                 guard let self else { return try await refuseSupersededOrigin() }
                 let invocation = try MCPInvocationContextBridge.require(toolName: name, expectedWindowID: identity.routeID)
-                if let discovery = await discoveryRun(invocation.metadata) {
+                let origin = await toolOrigin(invocation, unboundWorkspaceID: tabClients == nil ? nil : workspaceID())
+                if case let .discoveryRun(discovery) = origin {
                     return try await discovery.execute(name: name, args: args, invocation: invocation)
                 }
+                #if DEBUG
+                    if name == MCPWindowToolName.contextBuilder, let handler = test_windowRunContextBuilderHandler {
+                        return try await handler(args, invocation)
+                    }
+                #endif
                 if name == MCPWindowToolName.history { return try await historyProvider.execute(args: args) }
-                guard let origin = await canonicalHostInvocation(invocation.metadata) else { return try await refuseSupersededOrigin() }
-                let host = origin.host
+                if case let .boundTab(tab) = origin {
+                    guard let tabClients else { throw MCPFileToolAuthorityFailure.unavailable }
+                    return try await tab.execute(name: name, args: args, resources: tabClients)
+                }
+                guard case let .agentSession(session) = origin else { return try await refuseSupersededOrigin() }
+                let host = session.host
                 if fileTools.contains(name) {
                     guard let lease = await host.workspaceActivation?.catalogFileLease else { throw MCPFileToolAuthorityFailure.unavailable }
                     guard let binding = await host.makeHostFileReadResources(lease).binding(named: name, route: self) else {
@@ -131,43 +169,69 @@ extension MCPHostRouteResources {
             isAvailable: { [weak self] request in
                 guard let invocation = try? MCPInvocationContextBridge.require(toolName: MCPWindowToolName.askUser),
                       let connectionID = invocation.connectionID, request.clientID == connectionID else { return false }
-                return await self?.hostQuestionOwner(invocation.metadata) != nil
+                return await self?.hostQuestionTimeout(invocation.metadata) != nil
             }, resolveDefaultTimeoutSeconds: { [weak self] request in
                 let invocation = try MCPInvocationContextBridge.require(toolName: MCPWindowToolName.askUser)
                 guard let connectionID = invocation.connectionID, request.clientID == connectionID,
-                      let host = await self?.hostQuestionOwner(invocation.metadata)
+                      let timeout = await self?.hostQuestionTimeout(invocation.metadata)
                 else {
                     throw MCPError.invalidParams("The originating Agent question owner is unavailable")
                 }
-                if let timeout = await (self?.discoveryRun(invocation.metadata) as? AppHostContextBuilderRun)?.authority.configuration.runBehavior.questionTimeoutSeconds {
-                    return timeout
-                }
-                return await host.hostQuestionTimeout()
+                return timeout
             }, cancel: { requestID in
                 await MCPAskUserPresentationCoordinator.shared.cancel(requestID: requestID)
             }
         )
         do {
-            _ = try await registerCatalog(MCPAppToolCatalogRegistration(
-                windowID: identity.routeID, routeToolSupport: MCPIndependentHostCapabilities.independentRouteToolSupport, providers: [], sharedBindings: bindings, runtime: binder,
-                hostInteractionAdapter: interactions, hostTransport: service, hostModelEndpoint: { [weak self] metadata in
+            return try await registerCatalog(MCPAppToolCatalogRegistration(
+                windowID: identity.routeID, routeToolSupport: routeToolSupport, providers: [], sharedBindings: bindings, runtime: binder,
+                runRouting: runRouting, hostInteractionAdapter: interactions, hostTransport: service, hostModelEndpoint: { [weak self] metadata in
                     self?.canonicalHostCatalogObserver(metadata)
                 }
             ))
         } catch RegistrationFailure.differentCatalog {
-            guard usesHostCapabilities, await hasActiveCatalog(), hasHostTransport(service) else {
-                throw RegistrationFailure.differentCatalog
+            if usesHostCapabilities, let existing = catalogHandle, await hasActiveCatalog(), hasHostTransport(service) {
+                return existing
             }
+            if let reusable = reusableHostCatalog(for: service, routeToolSupport: routeToolSupport) {
+                return try await registerCatalog(reusable)
+            }
+            throw RegistrationFailure.differentCatalog
         }
     }
 
-    private func hostQuestionOwner(_ metadata: MCPRequestMetadata) async -> AgentSessionRuntimeHost? {
-        if let discovery = discoveryRun(metadata) as? AppHostContextBuilderRun {
-            return discovery.toolSupport.supports(toolName: MCPWindowToolName.askUser) ? discovery.host : nil
+    /// Nil when the caller may not ask questions.
+    private func hostQuestionTimeout(_ metadata: MCPRequestMetadata) async -> TimeInterval? {
+        if let discovery = discoveryRun(metadata) as? HostContextBuilderRun {
+            return discovery.toolSupport.supports(toolName: MCPWindowToolName.askUser)
+                ? discovery.authority.configuration.runBehavior.questionTimeoutSeconds : nil
         }
         guard let origin = canonicalHostInvocation(metadata),
               await origin.host.hostInteractionCommand(metadata) != nil else { return nil }
-        return origin.host
+        return origin.host.hostQuestionTimeout()
+    }
+
+    /// Shows the question in the chat of `command`, and waits for the answer.
+    func askUser(
+        _ args: [String: Value], invocation: ToolInvocationContext, defaultTimeout: TimeInterval, comesFromItsRun: Bool = true,
+        in command: @escaping @MainActor () async -> AgentSessionRuntimeStore.Command?
+    ) async throws -> Value {
+        guard let asked = await command(), let interactions = asked.writer.scope.installedInteractions else {
+            throw MCPError.invalidParams("The originating Agent question owner is unavailable")
+        }
+        let parsed = try MCPAskUserToolProvider.parseAskUserInteraction(
+            args: args, defaultTimeout: DomainInteractionPresentationContext.deadline?.originalTimeoutSeconds ?? defaultTimeout
+        )
+        let result = try await MCPAskUserToolProvider.withAgentQuestionPresentation(
+            requestID: DomainInteractionPresentationContext.requestID
+        ) { [weak self] in
+            guard let self, await command()?.identity == asked.identity,
+                  await ServerNetworkManager.shared.validateToolInvocationContext(
+                      invocation, expectedWindowID: identity.routeID, expectedServerViewModelIdentity: ObjectIdentifier(self)
+                  ) else { throw MCPFileToolAuthorityFailure.superseded }
+            return try await interactions.askUser(command: asked, interaction: parsed.interaction, comesFromItsRun: comesFromItsRun)
+        }
+        return MCPAskUserToolProvider.askUserResponseValue(result, includeLegacyResponse: parsed.includeLegacyResponse)
     }
 }
 
@@ -374,22 +438,9 @@ extension AgentSessionRuntimeHost {
     }
 
     func executeHostAskUser(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
-        guard let command = await hostInteractionCommand(invocation.metadata), let interactions = scope.installedInteractions else {
-            throw MCPError.invalidParams("The originating Agent question owner is unavailable")
+        try await route.askUser(args, invocation: invocation, defaultTimeout: hostQuestionTimeout()) { [weak self] in
+            await self?.hostInteractionCommand(invocation.metadata)
         }
-        let parsed = try MCPAskUserToolProvider.parseAskUserInteraction(
-            args: args, defaultTimeout: DomainInteractionPresentationContext.deadline?.originalTimeoutSeconds ?? hostQuestionTimeout()
-        )
-        let result = try await MCPAskUserToolProvider.withAgentQuestionPresentation(
-            requestID: DomainInteractionPresentationContext.requestID
-        ) { [weak self] in
-            guard let self, await hostInteractionCommand(invocation.metadata)?.identity == command.identity,
-                  await ServerNetworkManager.shared.validateToolInvocationContext(
-                      invocation, expectedWindowID: routeID, expectedServerViewModelIdentity: ObjectIdentifier(route)
-                  ) else { throw MCPFileToolAuthorityFailure.superseded }
-            return try await interactions.askUser(command: command, interaction: parsed.interaction)
-        }
-        return MCPAskUserToolProvider.askUserResponseValue(result, includeLegacyResponse: parsed.includeLegacyResponse)
     }
 
     func executeHostSessionAdmin(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {

@@ -577,6 +577,62 @@ extension AgentComposerSubmissionAttemptTests {
         }
         return claim
     }
+
+    func testTypingAndPressingStopDuringSlowFirstSendRestoresTextAheadOfNewerTyping() async throws {
+        let send = try makeFirstSend(presented: true)
+        let viewModel = send.viewModel
+        let entered = AgentSessionLinkStopSignal<Bool>()
+        let resumeCreation = AgentSessionLinkStopSignal<Void>()
+        defer { resumeCreation.finish(()) }
+        let sending = Task { @MainActor in
+            defer { entered.finish(false) }
+            return await viewModel.executePresentedComposerSubmitAttempt(text: send.text, claim: send.claim) {
+                entered.finish(true)
+                await resumeCreation.value()
+                return send.destination.tabID
+            }
+        }
+        guard await entered.value() else { return XCTFail("First send did not reach tab creation") }
+        viewModel.storeDraftText(for: send.source.tabID, "typed during send")
+        let target = viewModel.makeRunCancelTarget(tabID: send.source.tabID, session: send.source)
+        let stopped = await viewModel.cancelAgentRun(target: target)
+        XCTAssertTrue(stopped)
+        resumeCreation.finish(())
+        let result = await sending.value
+        guard case .blocked = result else { return XCTFail("Stopped first send must not dispatch") }
+        XCTAssertTrue(send.controller.submittedTurns.isEmpty)
+        XCTAssertFalse(send.source.items.contains { $0.kind == .user })
+        XCTAssertFalse(send.destination.items.contains { $0.kind == .user })
+        XCTAssertEqual(viewModel.draftRuntime.text(for: send.source.tabID), "\(send.text)\ntyped during send")
+        XCTAssertTrue(viewModel.ui.composer.pendingSubmissions.isEmpty)
+        XCTAssertTrue(send.claim.cancellation.isFinalized)
+        XCTAssertNil(send.source.composerStartCancellation)
+    }
+
+    func testStopAdmitsInPlaceBoundFirstSendRenderedBeforeBinding() async throws {
+        let send = try makeFirstSend(presented: true)
+        let viewModel = send.viewModel, source = send.source
+        XCTAssertNil(source.activeAgentSessionID)
+        let target = viewModel.makeRunCancelTarget(tabID: source.tabID, session: source)
+        XCTAssertNil(target.expectedActiveAgentSessionID)
+        XCTAssertEqual(target.expectedPendingComposerAttemptID, send.claim.attempt.id)
+
+        let workspaceID = UUID()
+        let creation = AgentSessionCreationClaim(workspaceID: workspaceID)
+        source.installPersistentSessionBinding(.init(tabID: source.tabID, sessionID: creation.sessionID, workspaceID: workspaceID))
+        let handle = try XCTUnwrap(source.acceptFreshCreation(creation, workspaceID: workspaceID))
+        let command = try send.claim.scope.admit(session: source, expectedWorkspaceID: workspaceID, requirement: .creation(handle))
+        send.claim.scope.submissions.bindFirstSendInPlace(send.claim, writer: command.writer)
+        viewModel.storeDraftText(for: source.tabID, "typed during send")
+
+        let stopped = await viewModel.cancelAgentRun(target: target)
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(send.claim.cancellation.isWithdrawn)
+        XCTAssertTrue(send.claim.cancellation.isFinalized)
+        XCTAssertNil(source.activeComposerSubmitAttempt)
+        XCTAssertEqual(viewModel.draftRuntime.text(for: source.tabID), "\(send.text)\ntyped during send")
+        XCTAssertTrue(send.controller.submittedTurns.isEmpty)
+    }
 }
 
 private final class RecordingComposerCodexController: CodexSessionControllerPassiveStubDefaults, @unchecked Sendable {
@@ -1779,6 +1835,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         try await assertCanonicalMidTurnCodexDispatch(withAttachment: true)
     }
 
+    func testCodexBootstrapRefusalReturnsTextOnlyMessageOnce() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: false, bootstrapReady: false)
+    }
+
     func testCodexBootstrapRefusalRestoresUnwrittenFileWithoutReplacingActiveReservation() async throws {
         try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, bootstrapReady: false)
     }
@@ -1922,7 +1982,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             let drafts = agent.draftRuntime
             drafts.unsentTextStore = AgentUnsentTextStore()
             await drafts.openUnsentText(in: unsentID, workflow: { _ in nil }, locate: locate)?.value
-            agent.persistenceRuntime.debounce = { try await Task.sleep(for: .seconds(60)) }
+            // Keep the normal debounce so a newer save can supersede the immediate queue write.
             session.selectedAgent = .claudeCode
             session.installRunID(UUID())
             let ownership = session.beginRunAttempt(source: "queued-send")
@@ -1932,10 +1992,12 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                 _ = session.endRunAttempt(ifCurrent: ownership, source: "queued-send")
             }
 
-            /// Saves the chat, then reads both files as a restarted app would.
-            func restart() async throws -> (unsent: [AgentQueuedDraft], rows: Int) {
-                session.isDirty = true
-                await agent.persistenceRuntime.flushSave(for: session.tabID)
+            /// Read both files as a restarted app would, optionally taking a save at the current dispatch step.
+            func restart(save: Bool = true) async throws -> (unsent: [AgentQueuedDraft], rows: Int) {
+                if save {
+                    session.isDirty = true
+                    await agent.persistenceRuntime.flushSave(for: session.tabID)
+                }
                 await drafts.unsentTextStore.flushAll()
                 let saved = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
                 let chat = try XCTUnwrap(saved)
@@ -1957,6 +2019,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             let id = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn?.id)
             try await AsyncTestWait.waitUntil("the queued message is saved", timeout: 5) { !session.isDirty }
             await agent.persistenceRuntime.waitForInFlightSave(sessionID: sessionID)
+            let queued = try await restart(save: false)
+            XCTAssertEqual(queued.unsent.map(\.text), ["read this"])
+            XCTAssertEqual(queued.unsent.flatMap(\.tags), tags)
+            XCTAssertEqual(queued.rows, 0)
 
             var whileWaiting: Result<(unsent: [AgentQueuedDraft], rows: Int), Error>?
             agent.test_afterExplicitTaggedFilePreparation = { session in
@@ -2280,8 +2346,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             XCTAssertEqual(session.draftText, secondPrompt)
             XCTAssertEqual(session.items.compactMap { $0.recoveryDiagnostic?.outcome }, ["notDispatched"])
             XCTAssertEqual(session.items.filter { $0.kind == .user && $0.text == secondPrompt }.map(\.attachments), [files])
-            guard case let .localFile(path) = try XCTUnwrap(files.first).source else { return XCTFail("Expected file") }
-            XCTAssertFalse(try Data(contentsOf: URL(fileURLWithPath: path)).isEmpty)
+            if withAttachment {
+                guard case let .localFile(path) = try XCTUnwrap(files.first).source else { return XCTFail("Expected file") }
+                XCTAssertFalse(try Data(contentsOf: URL(fileURLWithPath: path)).isEmpty)
+            }
             return
         }
         let expectedText = AgentSessionProviderInputRuntime.renderProviderMessage(text: secondPrompt, attachments: files, agent: .codexExec)

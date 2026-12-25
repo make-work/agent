@@ -495,6 +495,7 @@ class WindowStatesManager: ObservableObject {
     private let customIsOpenerAvailable: (() -> Bool)?
     private let openMainWindowTimeout: Duration
     private var placementPlanner = WindowRestorePlacementPlanner()
+    private var immediateSessionWriteSequence: UInt64 = 0
     private var suppressSessionWritesForRun = false
     private var launchMigration: WindowSessionLaunchMigration = .normal
     private var lastUserFocusedWindowID: Int?
@@ -636,13 +637,18 @@ class WindowStatesManager: ObservableObject {
         let store = AgentSessionOversightIntentStore.production(mode: mode, restorePerfRecorder: AppWorkspaceRestorePerfRecorder())
         // Delegation scopes share the oversight persistence mode: suppressed launches touch no file.
         let scopeStore = DelegationScopeStore.production(mode: mode)
-        if mode != .suppressed {
-            let directory = OverseerContinuityRepository.production().databaseURL.deletingLastPathComponent()
-            AgentSessionLinkRuntimeBridge.shared.installActivityRecorder(
-                AgentSessionLinkActivityRecorder(databaseURL: directory.appendingPathComponent("link-activity.sqlite"))
-            )
+        let activityRecorder: AgentSessionLinkActivityRecorder? = if mode != .suppressed {
+            {
+                let directory = OverseerContinuityRepository.production().databaseURL.deletingLastPathComponent()
+                return AgentSessionLinkActivityRecorder(databaseURL: directory.appendingPathComponent("link-activity.sqlite"))
+            }()
+        } else {
+            nil
         }
         Task { @MainActor in
+            if let activityRecorder {
+                await AgentSessionLinkRuntimeBridge.shared.installActivityRecorder(activityRecorder)
+            }
             await AgentSessionLinkRuntimeBridge.shared.bootstrapContinuity(scopeStore: scopeStore, intentStore: store)
             await AgentSessionLinkRuntimeBridge.shared.worktreeOwnership.bootstrapProduction(mode: mode)
         }
@@ -1099,6 +1105,9 @@ class WindowStatesManager: ObservableObject {
         reconcilePendingTabAttachments()
         updateWindowRestoreConsumers()
         clearInstanceAssignment(forWindowID: host.windowID)
+        if !host.retirementCommitted {
+            scheduleImmediateWindowCloseFlush(reason: "unregisterHost:\(host.windowID)")
+        }
     }
 
     func registerWindowState(_ state: WindowState, host: MainWindowSceneHost? = nil, verifiedLaunch: Bool = false) {
@@ -1281,9 +1290,7 @@ class WindowStatesManager: ObservableObject {
         // Clear instance assignment for this window without reusing numbers
         clearInstanceAssignment(forWindowID: state.windowID)
 
-        Task { @MainActor in
-            await self.persistWindowSessionImmediately(reason: "unregisterWindow:\(state.windowID)")
-        }
+        scheduleImmediateWindowCloseFlush(reason: "unregisterWindow:\(state.windowID)")
     }
 
     func markWindowAsExplicitlyClosing(windowID: Int) {
@@ -1302,9 +1309,7 @@ class WindowStatesManager: ObservableObject {
             child.pendingRestorePlacement?.tabHostWindowID = replacement == child.windowID ? nil : replacement
         }
 
-        Task { @MainActor in
-            await self.persistWindowSessionImmediately(reason: "explicitClose:\(windowID)")
-        }
+        scheduleImmediateWindowCloseFlush(reason: "explicitClose:\(windowID)")
     }
 
     func persistWindowSession(reason: String = "unspecified") {
@@ -1320,21 +1325,55 @@ class WindowStatesManager: ObservableObject {
         Task { await windowSessionWriter.scheduleWrite(snapshot) }
     }
 
-    func persistWindowSessionImmediately(reason: String = "unspecified") async {
+    func persistWindowSessionImmediately(reason: String = "unspecified", flushDuringActiveRestore: Bool = false) async {
         if isTerminating {
             await persistFrozenWindowSession()
             return
         }
         guard !suppressSessionWritesForRun, !AppLaunchConfiguration.current.suppressesWindowPersistence else { return }
-        guard restoreCoordinator.shouldPersistNow(reason: reason) else {
+        guard let (snapshot, sequence) = prepareImmediateSnapshot(
+            reason: reason,
+            flushDuringActiveRestore: flushDuringActiveRestore
+        ) else {
             // Preserve the on-disk snapshot: it is still the authoritative record of
-            // the previous session while restore has not finished applying it.
+            // the previous session while restore has not finished loading/applying it.
             #if DEBUG
                 WorkspaceRestorePerfLog.log("restore.persist deferredImmediate reason=\(reason)")
             #endif
             return
         }
-        await windowSessionWriter.writeImmediately(captureCurrentSession())
+        await windowSessionWriter.writeImmediately(snapshot, orderingSequence: sequence)
+    }
+
+    private func scheduleImmediateWindowCloseFlush(reason: String) {
+        guard !isTerminating, !suppressSessionWritesForRun,
+              !AppLaunchConfiguration.current.suppressesWindowPersistence else { return }
+        guard let (snapshot, sequence) = prepareImmediateSnapshot(
+            reason: reason,
+            flushDuringActiveRestore: true
+        ) else {
+            #if DEBUG
+                WorkspaceRestorePerfLog.log("restore.persist deferredClose reason=\(reason)")
+            #endif
+            return
+        }
+        Task { await windowSessionWriter.writeImmediately(snapshot, orderingSequence: sequence) }
+    }
+
+    private func prepareImmediateSnapshot(
+        reason: String,
+        flushDuringActiveRestore: Bool
+    ) -> (WindowSessionSnapshot, UInt64)? {
+        let interrupted: Bool
+        if restoreCoordinator.shouldPersistNow(reason: reason) {
+            interrupted = false
+        } else if flushDuringActiveRestore, !restoreCoordinator.isLoadingSnapshot {
+            interrupted = true
+        } else {
+            return nil
+        }
+        immediateSessionWriteSequence &+= 1
+        return (captureCurrentSession(interrupted: interrupted), immediateSessionWriteSequence)
     }
 
     func persistFrozenWindowSession() async {
@@ -1345,7 +1384,14 @@ class WindowStatesManager: ObservableObject {
     private func flushDeferredWindowSessionPersistIfRestoreIdle() {
         guard !suppressSessionWritesForRun else { return }
         guard let reason = restoreCoordinator.takeFlushableDeferredReason() else { return }
-        persistWindowSession(reason: "deferredDuringRestore:\(reason)")
+        if reason.hasPrefix("explicitClose:")
+            || reason.hasPrefix("unregisterWindow:")
+            || reason.hasPrefix("unregisterHost:")
+        {
+            scheduleImmediateWindowCloseFlush(reason: "deferredDuringRestore:\(reason)")
+        } else {
+            persistWindowSession(reason: "deferredDuringRestore:\(reason)")
+        }
     }
 
     /// Captures all live windows (keeping native tab groups contiguous in on-screen tab order)

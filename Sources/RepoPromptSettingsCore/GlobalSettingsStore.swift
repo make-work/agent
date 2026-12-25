@@ -13,6 +13,277 @@ package protocol CodexHookApprovalSettingsProviding {
     func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool
 }
 
+// MARK: - Any-Thread Agent Session Settings Snapshot
+
+/// Immutable, any-thread snapshot of all global settings consumed by agent sessions,
+/// providers, and link runtimes. Updated synchronously under lock whenever `GlobalSettingsStore`
+/// loads or mutates backing preferences.
+// swiftformat:disable:next redundantSendable
+package struct AgentSessionSettingsSnapshot: Equatable, Sendable {
+    // swiftformat:disable:next redundantSendable
+    package struct WorktreeVisualIdentitySnapshot: Equatable, Sendable {
+        package let label: String?
+        package let colorHex: String
+        package let iconName: String
+        package let markerStyleRaw: String
+        package let updatedAt: Date?
+
+        package init(_ identity: WorktreeVisualIdentity) {
+            label = identity.label
+            colorHex = identity.colorHex
+            iconName = identity.iconName
+            markerStyleRaw = identity.markerStyle.rawValue
+            updatedAt = identity.updatedAt
+        }
+
+        package var identity: WorktreeVisualIdentity {
+            WorktreeVisualIdentity(
+                label: label,
+                colorHex: colorHex,
+                iconName: iconName,
+                markerStyle: WorktreeVisualMarkerStyle(rawValue: markerStyleRaw) ?? WorktreeVisualIdentity.defaultMarkerStyle,
+                updatedAt: updatedAt
+            )
+        }
+    }
+
+    // swiftformat:disable:next redundantSendable
+    package struct ModelParameterPinSnapshot: Equatable, Sendable {
+        package let providerIDRaw: String
+        package let baseModelRaw: String
+        package let kindRaw: String
+        package let configID: String
+        package let valueRaw: String
+
+        package init(_ selection: ACPModelParameterSelection) {
+            providerIDRaw = selection.providerID.rawValue
+            baseModelRaw = selection.baseModelRaw
+            kindRaw = selection.kind.rawValue
+            configID = selection.configID
+            valueRaw = selection.valueRaw
+        }
+
+        package var selection: ACPModelParameterSelection? {
+            guard let providerID = ACPProviderID(rawValue: providerIDRaw),
+                  let kind = ACPModelParameterKind(rawValue: kindRaw)
+            else { return nil }
+            return ACPModelParameterSelection(
+                providerID: providerID,
+                baseModelRaw: baseModelRaw,
+                kind: kind,
+                configID: configID,
+                valueRaw: valueRaw
+            )
+        }
+    }
+
+    // swiftformat:disable:next redundantSendable
+    package struct WorkspaceAgentModelsSnapshot: Equatable, Sendable {
+        package let restrictMCPAgentDiscoveryToRoleLabels: Bool
+        package let mcpAgentRoleOverrides: [String: String]?
+        package let mcpAgentRoleModelParameters: [String: [ModelParameterPinSnapshot]]?
+
+        package init(
+            restrictMCPAgentDiscoveryToRoleLabels: Bool,
+            mcpAgentRoleOverrides: [String: String]?,
+            mcpAgentRoleModelParameters: [String: [ModelParameterPinSnapshot]]?
+        ) {
+            self.restrictMCPAgentDiscoveryToRoleLabels = restrictMCPAgentDiscoveryToRoleLabels
+            self.mcpAgentRoleOverrides = mcpAgentRoleOverrides
+            self.mcpAgentRoleModelParameters = mcpAgentRoleModelParameters
+        }
+    }
+
+    /// Stored raw optional Codex booleans (`nil` defers to preference defaults and environment flags).
+    package let codexGoalSupportEnabledStored: Bool?
+    package let codexComputerUseEnabledStored: Bool?
+    package let codexReasoningSummariesEnabledStored: Bool?
+    package let codexMemoriesEnabledStored: Bool?
+    package let codexAppsEnabledStored: Bool?
+    package let codexPluginsEnabledStored: Bool?
+    package let codexMCPElicitationEnabledStored: Bool?
+    package let codexToolSuggestionsEnabledStored: Bool?
+
+    package let showBuiltInWorkflowCleanupGuidance: Bool
+    package let codexHookApprovalStrictModeEnabled: Bool
+    package let codexHookApprovalStrictModeWorkspaceOverrides: [String: Bool]
+    package let claudeWakeCompactionThresholdPercent: Int
+    package let automaticWakesPaused: Bool
+    package let automaticLinkTurnLimit: Int
+    package let allowsSelfWakeConfigurationStored: Bool?
+    package let providerEnvironmentWithheldNames: [String]
+    package let providerEnvironmentPassthroughNames: [String: [String]]
+    package let subagentDefaultWaitSeconds: Int
+    package let agentSessionHandoffInstructions: String
+    package let providerConversationCleanupActionRaw: String?
+    package let suppressOversightLinkConfirmation: Bool
+    package let restrictMCPAgentDiscoveryToRoleLabels: Bool
+    package let globalMCPAgentRoleOverrides: [String: String]?
+    package let globalMCPAgentRoleModelParameters: [String: [ModelParameterPinSnapshot]]?
+    package let workspaceAgentModelsOverrides: [UUID: WorkspaceAgentModelsSnapshot]
+    package let contextBuilderQuestionTimeoutSeconds: TimeInterval
+    package let worktreeVisualIdentitiesByRepositoryID: [String: [String: WorktreeVisualIdentitySnapshot]]
+    package let optionalFeatures: OptionalFeatureSnapshot
+
+    package init(
+        codexGoalSupportEnabledStored: Bool? = nil,
+        codexComputerUseEnabledStored: Bool? = nil,
+        codexReasoningSummariesEnabledStored: Bool? = nil,
+        codexMemoriesEnabledStored: Bool? = nil,
+        codexAppsEnabledStored: Bool? = nil,
+        codexPluginsEnabledStored: Bool? = nil,
+        codexMCPElicitationEnabledStored: Bool? = nil,
+        codexToolSuggestionsEnabledStored: Bool? = nil,
+        showBuiltInWorkflowCleanupGuidance: Bool = true,
+        codexHookApprovalStrictModeEnabled: Bool = false,
+        codexHookApprovalStrictModeWorkspaceOverrides: [String: Bool] = [:],
+        claudeWakeCompactionThresholdPercent: Int = 80,
+        automaticWakesPaused: Bool = false,
+        automaticLinkTurnLimit: Int = 0,
+        allowsSelfWakeConfigurationStored: Bool? = nil,
+        providerEnvironmentWithheldNames: [String] = [],
+        providerEnvironmentPassthroughNames: [String: [String]] = [:],
+        subagentDefaultWaitSeconds: Int = MCPTimeoutPolicy.resolvedSubagentDefaultWaitSeconds(nil),
+        agentSessionHandoffInstructions: String = "",
+        providerConversationCleanupActionRaw: String? = nil,
+        suppressOversightLinkConfirmation: Bool = false,
+        restrictMCPAgentDiscoveryToRoleLabels: Bool = false,
+        globalMCPAgentRoleOverrides: [String: String]? = nil,
+        globalMCPAgentRoleModelParameters: [String: [ModelParameterPinSnapshot]]? = nil,
+        workspaceAgentModelsOverrides: [UUID: WorkspaceAgentModelsSnapshot] = [:],
+        contextBuilderQuestionTimeoutSeconds: TimeInterval = ContextBuilderDefaults.questionTimeoutSeconds,
+        worktreeVisualIdentitiesByRepositoryID: [String: [String: WorktreeVisualIdentitySnapshot]] = [:],
+        optionalFeatures: OptionalFeatureSnapshot = OptionalFeatureSnapshot()
+    ) {
+        self.codexGoalSupportEnabledStored = codexGoalSupportEnabledStored
+        self.codexComputerUseEnabledStored = codexComputerUseEnabledStored
+        self.codexReasoningSummariesEnabledStored = codexReasoningSummariesEnabledStored
+        self.codexMemoriesEnabledStored = codexMemoriesEnabledStored
+        self.codexAppsEnabledStored = codexAppsEnabledStored
+        self.codexPluginsEnabledStored = codexPluginsEnabledStored
+        self.codexMCPElicitationEnabledStored = codexMCPElicitationEnabledStored
+        self.codexToolSuggestionsEnabledStored = codexToolSuggestionsEnabledStored
+        self.showBuiltInWorkflowCleanupGuidance = showBuiltInWorkflowCleanupGuidance
+        self.codexHookApprovalStrictModeEnabled = codexHookApprovalStrictModeEnabled
+        self.codexHookApprovalStrictModeWorkspaceOverrides = codexHookApprovalStrictModeWorkspaceOverrides
+        self.claudeWakeCompactionThresholdPercent = claudeWakeCompactionThresholdPercent
+        self.automaticWakesPaused = automaticWakesPaused
+        self.automaticLinkTurnLimit = automaticLinkTurnLimit
+        self.allowsSelfWakeConfigurationStored = allowsSelfWakeConfigurationStored
+        self.providerEnvironmentWithheldNames = providerEnvironmentWithheldNames
+        self.providerEnvironmentPassthroughNames = providerEnvironmentPassthroughNames
+        self.subagentDefaultWaitSeconds = subagentDefaultWaitSeconds
+        self.agentSessionHandoffInstructions = agentSessionHandoffInstructions
+        self.providerConversationCleanupActionRaw = providerConversationCleanupActionRaw
+        self.suppressOversightLinkConfirmation = suppressOversightLinkConfirmation
+        self.restrictMCPAgentDiscoveryToRoleLabels = restrictMCPAgentDiscoveryToRoleLabels
+        self.globalMCPAgentRoleOverrides = globalMCPAgentRoleOverrides
+        self.globalMCPAgentRoleModelParameters = globalMCPAgentRoleModelParameters
+        self.workspaceAgentModelsOverrides = workspaceAgentModelsOverrides
+        self.contextBuilderQuestionTimeoutSeconds = contextBuilderQuestionTimeoutSeconds
+        self.worktreeVisualIdentitiesByRepositoryID = worktreeVisualIdentitiesByRepositoryID
+        self.optionalFeatures = optionalFeatures
+    }
+
+    package func codexHookApprovalStrictModeWorkspaceOverride(workspaceID: UUID) -> Bool? {
+        codexHookApprovalStrictModeWorkspaceOverrides[workspaceID.uuidString]
+    }
+
+    package func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
+        if let workspaceID, let override = codexHookApprovalStrictModeWorkspaceOverride(workspaceID: workspaceID) {
+            return override
+        }
+        return codexHookApprovalStrictModeEnabled
+    }
+
+    package func allowsSelfWakeConfiguration(for identity: MCPFilesystemIdentity = .current) -> Bool {
+        allowsSelfWakeConfigurationStored ?? identity.allowsSelfWakeConfigurationByDefault
+    }
+
+    package func providerEnvironmentPassthroughNames(for provider: String) -> [String] {
+        providerEnvironmentPassthroughNames[provider] ?? []
+    }
+
+    package func providerEnvironmentRemovedNames(for provider: String) -> Set<String> {
+        Set(providerEnvironmentWithheldNames).subtracting(providerEnvironmentPassthroughNames(for: provider))
+    }
+
+    package func restrictMCPAgentDiscoveryToRoleLabels(workspaceID: UUID?) -> Bool {
+        if let workspaceID, let override = workspaceAgentModelsOverrides[workspaceID] {
+            return override.restrictMCPAgentDiscoveryToRoleLabels
+        }
+        return restrictMCPAgentDiscoveryToRoleLabels
+    }
+
+    package func mcpAgentRoleOverrides(workspaceID: UUID?) -> [String: String]? {
+        if let workspaceID, let override = workspaceAgentModelsOverrides[workspaceID] {
+            return override.mcpAgentRoleOverrides
+        }
+        return globalMCPAgentRoleOverrides
+    }
+
+    package func mcpAgentRoleModelParameters(workspaceID: UUID?) -> [String: [ACPModelParameterSelection]]? {
+        let pins: [String: [ModelParameterPinSnapshot]]? =
+            if let workspaceID, let override = workspaceAgentModelsOverrides[workspaceID] {
+                override.mcpAgentRoleModelParameters
+            } else {
+                globalMCPAgentRoleModelParameters
+            }
+        guard let pins else { return nil }
+        let decoded = pins.compactMapValues { bucket -> [ACPModelParameterSelection]? in
+            let selections = bucket.compactMap(\.selection)
+            return selections.isEmpty ? nil : selections
+        }
+        return decoded.isEmpty ? nil : decoded
+    }
+
+    package func worktreeVisualIdentity(repositoryID: String, worktreeID: String) -> WorktreeVisualIdentity? {
+        let normalizedRepo = Self.normalizedWorktreeIdentityKey(repositoryID)
+        let normalizedWorktree = Self.normalizedWorktreeIdentityKey(worktreeID)
+        guard !normalizedRepo.isEmpty, !normalizedWorktree.isEmpty else { return nil }
+        return worktreeVisualIdentitiesByRepositoryID[normalizedRepo]?[normalizedWorktree]?.identity
+    }
+
+    package func resolvedWorktreeVisualIdentity(
+        repositoryID: String,
+        worktreeID: String,
+        fallbackLabel: String? = nil,
+        fallbackIconName: String? = nil,
+        fallbackMarkerStyle: WorktreeVisualMarkerStyle? = nil
+    ) -> WorktreeVisualIdentity {
+        worktreeVisualIdentity(repositoryID: repositoryID, worktreeID: worktreeID)
+            ?? WorktreeVisualIdentity(
+                label: Self.normalizedWorktreeOptionalValue(fallbackLabel),
+                colorHex: Self.deterministicWorktreeColorHex(repositoryID: repositoryID, worktreeID: worktreeID),
+                iconName: Self.normalizedWorktreeOptionalValue(fallbackIconName) ?? WorktreeVisualIdentity.defaultIconName,
+                markerStyle: fallbackMarkerStyle ?? WorktreeVisualIdentity.defaultMarkerStyle,
+                updatedAt: nil
+            )
+    }
+
+    fileprivate static func normalizedWorktreeIdentityKey(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    fileprivate static func normalizedWorktreeOptionalValue(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    fileprivate static func deterministicWorktreeColorHex(repositoryID: String, worktreeID: String) -> String {
+        let palette = [
+            "#2563EB", "#7C3AED", "#DB2777", "#DC2626", "#EA580C", "#CA8A04",
+            "#16A34A", "#059669", "#0891B2", "#4F46E5", "#9333EA", "#C026D3"
+        ]
+        let seed = "\(repositoryID)\u{0}\(worktreeID)"
+        let hash = seed.unicodeScalars.reduce(UInt64(14_695_981_039_346_656_037)) { result, scalar in
+            (result ^ UInt64(scalar.value)).multipliedReportingOverflow(by: 1_099_511_628_211).partialValue
+        }
+        return palette[Int(hash % UInt64(palette.count))]
+    }
+}
+
 // MARK: - Global Settings Store (Persistent)
 
 /// This is the single source of truth for workspace default settings.
@@ -22,7 +293,10 @@ package protocol CodexHookApprovalSettingsProviding {
 @MainActor
 package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding {
     package static let shared: GlobalSettingsStore = {
-        let store = GlobalSettingsStore(optionalFeaturesLock: sharedOptionalFeaturesLock)
+        let store = GlobalSettingsStore(
+            optionalFeaturesLock: sharedOptionalFeaturesLock,
+            sessionSettingsLock: sharedSessionSettingsLock
+        )
         if SettingsProcessEnvironment.isUnitTestProcess {
             // A test process always has a new profile, but most suites expect every provider.
             store.setFeatures(Dictionary(uniqueKeysWithValues: OptionalFeature.allCases.filter(\.isProvider).map { ($0, true) }))
@@ -46,15 +320,21 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         return .standard
     }()
 
-    package let defaults: UserDefaults
+    package nonisolated(unsafe) let defaults: UserDefaults
     private let persistence: GlobalSettingsPersistence
     private var pendingProfileSave: (id: UUID, hasPendingStartupMigration: Bool)?
     private var acceptsDeferredProfileSaves = true
-    private let invalidAgentModelsProfileAssertion: (String) -> Void
+    private let invalidAgentModelsProfileAssertion: @Sendable (String) -> Void
 
-    @Published package private(set) var copySettings: [UUID: CopyGlobalSettings] = [:]
+    @Published package private(set) var copySettings: [UUID: CopyGlobalSettings] = [:] {
+        didSet { valuesLock.withLockUnchecked { $0.copy = copySettings } }
+    }
+
     @Published package private(set) var chatSettings: [UUID: ChatGlobalSettings] = [:]
-    @Published package private(set) var agentModelsSettingsByWorkspaceID: [UUID: WorkspaceAgentModelsSettings] = [:]
+    @Published package private(set) var agentModelsSettingsByWorkspaceID: [UUID: WorkspaceAgentModelsSettings] = [:] {
+        didSet { refreshSessionSettings() }
+    }
+
     /// Non-nil when the on-disk settings file is blocked (unreadable or a newer schema).
     /// UI surfaces this when the store cannot safely repair the document automatically.
     @Published package private(set) var persistenceBlockReason: GlobalSettingsPersistenceBlockReason? {
@@ -69,7 +349,25 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     @Published package private(set) var sessionDismissedPersistenceBlockReason: GlobalSettingsPersistenceBlockReason?
 
-    package var globalDefaults = GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil)
+    /// What every getter that needs no main actor reads. Follows each change in the same turn.
+    package struct Values {
+        package fileprivate(set) var scalars = GlobalScalarPreferences()
+        package fileprivate(set) var defaults = GlobalDefaults()
+        package fileprivate(set) var copy: [UUID: CopyGlobalSettings] = [:]
+    }
+
+    private nonisolated let valuesLock = OSAllocatedUnfairLock(uncheckedState: Values())
+    package nonisolated var values: Values {
+        valuesLock.withLockUnchecked { $0 }
+    }
+
+    package var globalDefaults = GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil) {
+        didSet {
+            valuesLock.withLockUnchecked { $0.defaults = globalDefaults }
+            refreshSessionSettings()
+        }
+    }
+
     private let automaticWakePauseSubject = PassthroughSubject<Bool, Never>()
     package var automaticWakePauseChanges: AnyPublisher<Bool, Never> {
         automaticWakePauseSubject.eraseToAnyPublisher()
@@ -84,12 +382,15 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     package private(set) lazy var optionalToolbarButtonChanges = optionalToolbarButtonsSubject.eraseToAnyPublisher()
 
     private let optionalFeaturesLock: OSAllocatedUnfairLock<OptionalFeatureSnapshot>
+    private let sessionSettingsLock: OSAllocatedUnfairLock<AgentSessionSettingsSnapshot>
     private let optionalFeaturesSubject = PassthroughSubject<OptionalFeatureSnapshot, Never>()
     package private(set) lazy var optionalFeatureChanges = optionalFeaturesSubject.eraseToAnyPublisher()
 
     package var scalarPreferences = GlobalScalarPreferences() {
         didSet {
+            valuesLock.withLockUnchecked { $0.scalars = scalarPreferences }
             refreshOptionalFeatures()
+            refreshSessionSettings()
             let paused = automaticWakesPaused()
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
@@ -106,9 +407,9 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    private static let defaultAppearanceModeRaw = "System"
-    private static let defaultFilePathDisplayOptionRaw = "Full"
-    private static let defaultSelectedFilesSortMethodRaw = "nameAscending"
+    private nonisolated static let defaultAppearanceModeRaw = "System"
+    private nonisolated static let defaultFilePathDisplayOptionRaw = "Full"
+    private nonisolated static let defaultSelectedFilesSortMethodRaw = "nameAscending"
     private static let defaultFileEditFormatRaw = "Diff"
     private static let defaultComplexEditStrategyRaw = "Sequential split"
     private static let settingsWriteDiagnosticsLimit = 80
@@ -119,10 +420,12 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         defaults: UserDefaults? = nil,
         fileStore: GlobalSettingsFileStoring = GlobalSettingsFileStore(),
         optionalFeaturesLock: OSAllocatedUnfairLock<OptionalFeatureSnapshot> = .init(initialState: .init()),
-        invalidAgentModelsProfileAssertion: @escaping (String) -> Void = { assertionFailure($0) }
+        sessionSettingsLock: OSAllocatedUnfairLock<AgentSessionSettingsSnapshot> = .init(initialState: .init()),
+        invalidAgentModelsProfileAssertion: @escaping @Sendable (String) -> Void = { assertionFailure($0) }
     ) {
         self.defaults = defaults ?? Self.defaultUserDefaults
         self.optionalFeaturesLock = optionalFeaturesLock
+        self.sessionSettingsLock = sessionSettingsLock
         persistence = GlobalSettingsPersistence(fileStore: fileStore)
         self.invalidAgentModelsProfileAssertion = invalidAgentModelsProfileAssertion
         load()
@@ -267,23 +570,24 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     // MARK: - Scoped Agent Models Settings
 
-    package func globalAgentModelsProfile() -> AgentModelsSettingsProfile {
-        AgentModelsSettingsProfile(
-            planningModelRaw: scalarPreferences.modelSelection?.planningModel,
-            additionalOracleModelRaws: scalarPreferences.modelSelection?.additionalOracleModels ?? [],
-            oracleReconciliationGuidance: scalarPreferences.modelSelection?.oracleReconciliationGuidance,
-            agentRepromptGuidance: scalarPreferences.modelSelection?.agentRepromptGuidance,
-            agentRepromptModelRaw: scalarPreferences.modelSelection?.agentRepromptModelRaw,
-            agentRepromptMode: scalarPreferences.modelSelection?.agentRepromptMode,
-            agentRepromptIncludesRecentChat: scalarPreferences.modelSelection?.agentRepromptIncludesRecentChat,
-            preferredComposeModelRaw: scalarPreferences.modelSelection?.preferredComposeModel,
+    package nonisolated func globalAgentModelsProfile() -> AgentModelsSettingsProfile {
+        let values = values
+        return AgentModelsSettingsProfile(
+            planningModelRaw: values.scalars.modelSelection?.planningModel,
+            additionalOracleModelRaws: values.scalars.modelSelection?.additionalOracleModels ?? [],
+            oracleReconciliationGuidance: values.scalars.modelSelection?.oracleReconciliationGuidance,
+            agentRepromptGuidance: values.scalars.modelSelection?.agentRepromptGuidance,
+            agentRepromptModelRaw: values.scalars.modelSelection?.agentRepromptModelRaw,
+            agentRepromptMode: values.scalars.modelSelection?.agentRepromptMode,
+            agentRepromptIncludesRecentChat: values.scalars.modelSelection?.agentRepromptIncludesRecentChat,
+            preferredComposeModelRaw: values.scalars.modelSelection?.preferredComposeModel,
             syncChatModelWithOracle: resolvedSyncChatModelWithOracleFromCurrentPreferences(),
-            contextBuilderAgentRaw: globalDefaults.discoverAgentRaw,
-            contextBuilderModelsByAgent: globalDefaults.discoverModelsByAgent,
-            mcpAgentRoleOverrides: globalDefaults.mcpAgentRoleOverrides,
+            contextBuilderAgentRaw: values.defaults.discoverAgentRaw,
+            contextBuilderModelsByAgent: values.defaults.discoverModelsByAgent,
+            mcpAgentRoleOverrides: values.defaults.mcpAgentRoleOverrides,
             restrictMCPAgentDiscoveryToRoleLabels: restrictMCPAgentDiscoveryToRoleLabels(),
-            mcpAgentRoleModelParameters: globalDefaults.mcpAgentRoleModelParameters,
-            contextBuilderModelParametersByAgent: globalDefaults.contextBuilderModelParametersByAgent
+            mcpAgentRoleModelParameters: values.defaults.mcpAgentRoleModelParameters,
+            contextBuilderModelParametersByAgent: values.defaults.contextBuilderModelParametersByAgent
         )
     }
 
@@ -340,17 +644,20 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         agentMode.restrictMCPAgentDiscoveryToRoleLabels = normalized.restrictMCPAgentDiscoveryToRoleLabels
         scalarPreferences.agentMode = agentMode
 
-        globalDefaults.discoverAgentRaw = normalized.contextBuilderAgentRaw
-        globalDefaults.discoverModelsByAgent = normalized.contextBuilderModelsByAgent
-        globalDefaults.mcpAgentRoleOverrides = normalized.mcpAgentRoleOverrides
-        globalDefaults.mcpAgentRoleModelParameters = normalized.mcpAgentRoleModelParameters
-        globalDefaults.contextBuilderModelParametersByAgent = normalized.contextBuilderModelParametersByAgent
+        // One assignment, so a reader on another thread never sees the new agent with the old models.
+        var defaults = globalDefaults
+        defaults.discoverAgentRaw = normalized.contextBuilderAgentRaw
+        defaults.discoverModelsByAgent = normalized.contextBuilderModelsByAgent
+        defaults.mcpAgentRoleOverrides = normalized.mcpAgentRoleOverrides
+        defaults.mcpAgentRoleModelParameters = normalized.mcpAgentRoleModelParameters
+        defaults.contextBuilderModelParametersByAgent = normalized.contextBuilderModelParametersByAgent
         switch contextBuilderWriteIntent {
         case .preserveExistingOwnership:
             break
         case .userInitiated:
-            globalDefaults.didUserSetDiscoverAgentDefaults = true
+            defaults.didUserSetDiscoverAgentDefaults = true
         }
+        globalDefaults = defaults
 
         recordAgentModelsProfileWriteDiagnostic(
             scope: .global,
@@ -598,8 +905,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     // MARK: - Scalar Preferences
 
-    package func appearanceModeRaw() -> String {
-        scalarPreferences.ui?.appearanceMode ?? Self.defaultAppearanceModeRaw
+    package nonisolated func appearanceModeRaw() -> String {
+        values.scalars.ui?.appearanceMode ?? Self.defaultAppearanceModeRaw
     }
 
     package func setAppearanceModeRaw(_ raw: String, commit: Bool = true) {
@@ -628,8 +935,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func showTooltips() -> Bool {
-        scalarPreferences.ui?.showTooltips ?? true
+    package nonisolated func showTooltips() -> Bool {
+        values.scalars.ui?.showTooltips ?? true
     }
 
     package func setShowTooltips(_ enabled: Bool, commit: Bool = true) {
@@ -663,8 +970,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         updateUIScalar(commit: true) { $0[keyPath: button.preference] = shown }
     }
 
-    package func enableKeyboardShortcuts() -> Bool {
-        scalarPreferences.ui?.enableKeyboardShortcuts ?? true
+    package nonisolated func enableKeyboardShortcuts() -> Bool {
+        values.scalars.ui?.enableKeyboardShortcuts ?? true
     }
 
     package func setEnableKeyboardShortcuts(_ enabled: Bool, commit: Bool = true) {
@@ -713,8 +1020,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func promptSectionsOrderRaw() -> String {
-        scalarPreferences.promptPackaging?.promptSectionsOrder ?? ""
+    package nonisolated func promptSectionsOrderRaw() -> String {
+        values.scalars.promptPackaging?.promptSectionsOrder ?? ""
     }
 
     package func setPromptSectionsOrderRaw(_ raw: String, commit: Bool = true) {
@@ -723,8 +1030,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func duplicateUserInstructionsAtTop() -> Bool {
-        scalarPreferences.promptPackaging?.duplicateUserInstructionsAtTop ?? false
+    package nonisolated func duplicateUserInstructionsAtTop() -> Bool {
+        values.scalars.promptPackaging?.duplicateUserInstructionsAtTop ?? false
     }
 
     package func setDuplicateUserInstructionsAtTop(_ enabled: Bool, commit: Bool = true) {
@@ -733,8 +1040,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func filePathDisplayOptionRaw() -> String {
-        scalarPreferences.promptPackaging?.filePathDisplayOption ?? Self.defaultFilePathDisplayOptionRaw
+    package nonisolated func filePathDisplayOptionRaw() -> String {
+        values.scalars.promptPackaging?.filePathDisplayOption ?? Self.defaultFilePathDisplayOptionRaw
     }
 
     package func setFilePathDisplayOptionRaw(_ raw: String, commit: Bool = true) {
@@ -743,8 +1050,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func selectedFilesSortMethodRaw() -> String {
-        scalarPreferences.promptPackaging?.selectedFilesSortMethod ?? Self.defaultSelectedFilesSortMethodRaw
+    package nonisolated func selectedFilesSortMethodRaw() -> String {
+        values.scalars.promptPackaging?.selectedFilesSortMethod ?? Self.defaultSelectedFilesSortMethodRaw
     }
 
     package func setSelectedFilesSortMethodRaw(_ raw: String, commit: Bool = true) {
@@ -763,8 +1070,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func includeDatetimeInUserInstructions() -> Bool {
-        scalarPreferences.promptPackaging?.includeDatetimeInUserInstructions ?? false
+    package nonisolated func includeDatetimeInUserInstructions() -> Bool {
+        values.scalars.promptPackaging?.includeDatetimeInUserInstructions ?? false
     }
 
     package func setIncludeDatetimeInUserInstructions(_ enabled: Bool, commit: Bool = true) {
@@ -773,8 +1080,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func customPlanningPrompt() -> String {
-        scalarPreferences.promptPackaging?.customPlanningPrompt ?? ""
+    package nonisolated func customPlanningPrompt() -> String {
+        values.scalars.promptPackaging?.customPlanningPrompt ?? ""
     }
 
     package func setCustomPlanningPrompt(_ prompt: String, commit: Bool = true) {
@@ -783,8 +1090,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func modelTemperature() -> Double {
-        scalarPreferences.promptPackaging?.modelTemperature ?? 0.0
+    package nonisolated func modelTemperature() -> Double {
+        values.scalars.promptPackaging?.modelTemperature ?? 0.0
     }
 
     package func setModelTemperature(_ temperature: Double, commit: Bool = true) {
@@ -793,8 +1100,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func shouldSetModelTemperature() -> Bool {
-        scalarPreferences.promptPackaging?.setModelTemperature ?? true
+    package nonisolated func shouldSetModelTemperature() -> Bool {
+        values.scalars.promptPackaging?.setModelTemperature ?? true
     }
 
     package func setShouldSetModelTemperature(_ enabled: Bool, commit: Bool = true) {
@@ -813,8 +1120,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func preferredComposeModelRaw() -> String? {
-        scalarPreferences.modelSelection?.preferredComposeModel
+    package nonisolated func preferredComposeModelRaw() -> String? {
+        values.scalars.modelSelection?.preferredComposeModel
     }
 
     package func setPreferredComposeModelRaw(
@@ -873,8 +1180,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func planningModelRaw() -> String? {
-        scalarPreferences.modelSelection?.planningModel
+    package nonisolated func planningModelRaw() -> String? {
+        values.scalars.modelSelection?.planningModel
     }
 
     package func setPlanningModelRaw(
@@ -933,8 +1240,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func additionalOracleModelRaws() -> [String] {
-        scalarPreferences.modelSelection?.additionalOracleModels ?? []
+    package nonisolated func additionalOracleModelRaws() -> [String] {
+        values.scalars.modelSelection?.additionalOracleModels ?? []
     }
 
     package func setAdditionalOracleModelRaws(_ raws: [String], commit: Bool = true) throws {
@@ -946,7 +1253,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         postAgentModelsSettingsDidChange(scope: .global)
     }
 
-    package func syncChatModelWithOracle() -> Bool {
+    package nonisolated func syncChatModelWithOracle() -> Bool {
         resolvedSyncChatModelWithOracleFromCurrentPreferences()
     }
 
@@ -1017,8 +1324,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func mcpShowModelPresets() -> Bool {
-        scalarPreferences.mcp?.showModelPresets ?? false
+    package nonisolated func mcpShowModelPresets() -> Bool {
+        values.scalars.mcp?.showModelPresets ?? false
     }
 
     package func setMCPShowModelPresets(_ enabled: Bool, commit: Bool = true) {
@@ -1037,8 +1344,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func respectGitignore() -> Bool {
-        scalarPreferences.fileSystem?.respectGitignore ?? true
+    package nonisolated func respectGitignore() -> Bool {
+        values.scalars.fileSystem?.respectGitignore ?? true
     }
 
     package func setRespectGitignore(_ enabled: Bool, commit: Bool = true) {
@@ -1047,8 +1354,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func respectRepoIgnore() -> Bool {
-        scalarPreferences.fileSystem?.respectRepoIgnore ?? true
+    package nonisolated func respectRepoIgnore() -> Bool {
+        values.scalars.fileSystem?.respectRepoIgnore ?? true
     }
 
     package func setRespectRepoIgnore(_ enabled: Bool, commit: Bool = true) {
@@ -1057,8 +1364,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func respectCursorignore() -> Bool {
-        scalarPreferences.fileSystem?.respectCursorignore ?? true
+    package nonisolated func respectCursorignore() -> Bool {
+        values.scalars.fileSystem?.respectCursorignore ?? true
     }
 
     package func setRespectCursorignore(_ enabled: Bool, commit: Bool = true) {
@@ -1067,8 +1374,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func globalIgnoreDefaults() -> String {
-        if let stored = scalarPreferences.fileSystem?.globalIgnoreDefaults {
+    package nonisolated func globalIgnoreDefaults() -> String {
+        if let stored = values.scalars.fileSystem?.globalIgnoreDefaults {
             return stored
         }
         return IgnoreSettingsDefaults.canonicalGlobalIgnoreDefaults
@@ -1080,8 +1387,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func enableHierarchicalIgnores() -> Bool {
-        scalarPreferences.fileSystem?.enableHierarchicalIgnores ?? true
+    package nonisolated func enableHierarchicalIgnores() -> Bool {
+        values.scalars.fileSystem?.enableHierarchicalIgnores ?? true
     }
 
     package func setEnableHierarchicalIgnores(_ enabled: Bool, commit: Bool = true) {
@@ -1090,8 +1397,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func skipSymlinks() -> Bool {
-        scalarPreferences.fileSystem?.skipSymlinks ?? true
+    package nonisolated func skipSymlinks() -> Bool {
+        values.scalars.fileSystem?.skipSymlinks ?? true
     }
 
     package func setSkipSymlinks(_ enabled: Bool, commit: Bool = true) {
@@ -1100,12 +1407,12 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func showEmptyFolders() -> Bool {
-        scalarPreferences.fileSystem?.showEmptyFolders ?? false
+    package nonisolated func showEmptyFolders() -> Bool {
+        values.scalars.fileSystem?.showEmptyFolders ?? false
     }
 
-    package func fileSystemSettingsSnapshot() -> FileSystemSettingsSnapshot {
-        let settings = scalarPreferences.fileSystem
+    package nonisolated func fileSystemSettingsSnapshot() -> FileSystemSettingsSnapshot {
+        let settings = values.scalars.fileSystem
         return FileSystemSettingsSnapshot(
             respectRepoIgnore: settings?.respectRepoIgnore ?? true,
             respectCursorignore: settings?.respectCursorignore ?? true,
@@ -1122,8 +1429,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func showBuiltInWorkflowCleanupGuidance() -> Bool {
-        scalarPreferences.agentMode?.showBuiltInWorkflowCleanupGuidance ?? true
+    package nonisolated func showBuiltInWorkflowCleanupGuidance() -> Bool {
+        values.scalars.agentMode?.showBuiltInWorkflowCleanupGuidance ?? true
     }
 
     package func setShowBuiltInWorkflowCleanupGuidance(_ enabled: Bool, commit: Bool = true) {
@@ -1259,9 +1566,9 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         Set(providerEnvironmentWithheldNames()).subtracting(providerEnvironmentPassthroughNames(for: provider))
     }
 
-    package func subagentDefaultWaitSeconds() -> Int {
+    package nonisolated func subagentDefaultWaitSeconds() -> Int {
         MCPTimeoutPolicy.resolvedSubagentDefaultWaitSeconds(
-            scalarPreferences.agentMode?.subagentDefaultWaitSeconds
+            values.scalars.agentMode?.subagentDefaultWaitSeconds
         )
     }
 
@@ -1350,7 +1657,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     #if DEBUG
-        package func claudeRawEventLoggingEnabled() -> Bool {
+        package nonisolated func claudeRawEventLoggingEnabled() -> Bool {
             defaults.bool(forKey: "claudeRawEventLoggingEnabled")
         }
 
@@ -1358,7 +1665,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             defaults.set(enabled, forKey: "claudeRawEventLoggingEnabled")
         }
 
-        package func claudeRawEventLogFilePath() -> String {
+        package nonisolated func claudeRawEventLogFilePath() -> String {
             defaults.string(forKey: "claudeRawEventLogFilePath") ?? ""
         }
 
@@ -1370,7 +1677,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             }
         }
 
-        package func agentModePerfDiagnosticsEnabled() -> Bool {
+        package nonisolated func agentModePerfDiagnosticsEnabled() -> Bool {
             defaults.bool(forKey: "enableAgentModePerfDiagnostics")
         }
 
@@ -1378,7 +1685,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             defaults.set(enabled, forKey: "enableAgentModePerfDiagnostics")
         }
 
-        package func agentModePerfDiagnosticsOSLogEnabled() -> Bool {
+        package nonisolated func agentModePerfDiagnosticsOSLogEnabled() -> Bool {
             defaults.bool(forKey: "emitAgentModePerfDiagnosticsToOSLog")
         }
 
@@ -1388,8 +1695,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     #endif
 
-    package func restrictMCPAgentDiscoveryToRoleLabels() -> Bool {
-        scalarPreferences.agentMode?.restrictMCPAgentDiscoveryToRoleLabels ?? false
+    package nonisolated func restrictMCPAgentDiscoveryToRoleLabels() -> Bool {
+        values.scalars.agentMode?.restrictMCPAgentDiscoveryToRoleLabels ?? false
     }
 
     package func setRestrictMCPAgentDiscoveryToRoleLabels(_ enabled: Bool, commit: Bool = true) {
@@ -1466,7 +1773,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    // MARK: - Optional Features
+    // MARK: - Optional Features & Any-Thread Session Settings
 
     package nonisolated func optionalFeatures() -> OptionalFeatureSnapshot {
         optionalFeaturesLock.withLock { $0 }
@@ -1477,7 +1784,23 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         sharedOptionalFeaturesLock.withLock { $0 }
     }
 
+    /// Any-thread snapshot of all global settings consumed by agent sessions, providers, and links.
+    package nonisolated func sessionSettings() -> AgentSessionSettingsSnapshot {
+        sessionSettingsLock.withLock { $0 }
+    }
+
+    /// The shared store's session settings for synchronous code off the main actor, which cannot reach `shared`.
+    package nonisolated static func sharedSessionSettings() -> AgentSessionSettingsSnapshot {
+        sharedSessionSettingsLock.withLock { $0 }
+    }
+
+    /// Any-thread Codex hook strict-mode read backed by this store's lock-protected snapshot.
+    package nonisolated func codexHookApprovalStrictModeEnabledSnapshot(workspaceID: UUID?) -> Bool {
+        sessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
+    }
+
     private nonisolated static let sharedOptionalFeaturesLock = OSAllocatedUnfairLock(initialState: OptionalFeatureSnapshot())
+    private nonisolated static let sharedSessionSettingsLock = OSAllocatedUnfairLock(initialState: AgentSessionSettingsSnapshot())
 
     /// The user's saved choice, or `nil` if they have not made one.
     package func storedFeatureChoice(_ feature: OptionalFeature) -> Bool? {
@@ -1522,7 +1845,77 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         guard updated != current else { return }
         objectWillChange.send()
         optionalFeaturesLock.withLock { $0 = updated }
+        refreshSessionSettings()
         optionalFeaturesSubject.send(updated)
+    }
+
+    private func refreshSessionSettings() {
+        let next = makeSessionSettingsSnapshot()
+        sessionSettingsLock.withLock { current in
+            if current != next {
+                current = next
+            }
+        }
+    }
+
+    private func makeSessionSettingsSnapshot() -> AgentSessionSettingsSnapshot {
+        let agentMode = scalarPreferences.agentMode
+        let globalProfile = globalAgentModelsProfile()
+        let globalPins = globalProfile.mcpAgentRoleModelParameters?.mapValues {
+            $0.map(AgentSessionSettingsSnapshot.ModelParameterPinSnapshot.init)
+        }
+        var workspaceOverrides: [UUID: AgentSessionSettingsSnapshot.WorkspaceAgentModelsSnapshot] = [:]
+        for (workspaceID, settings) in agentModelsSettingsByWorkspaceID
+            where settings.inheritanceMode == .useWorkspaceOverrides
+        {
+            guard let profile = settings.profile else { continue }
+            workspaceOverrides[workspaceID] = AgentSessionSettingsSnapshot.WorkspaceAgentModelsSnapshot(
+                restrictMCPAgentDiscoveryToRoleLabels: profile.restrictMCPAgentDiscoveryToRoleLabels,
+                mcpAgentRoleOverrides: profile.mcpAgentRoleOverrides,
+                mcpAgentRoleModelParameters: profile.mcpAgentRoleModelParameters?.mapValues {
+                    $0.map(AgentSessionSettingsSnapshot.ModelParameterPinSnapshot.init)
+                }
+            )
+        }
+        var worktreeIdentities: [String: [String: AgentSessionSettingsSnapshot.WorktreeVisualIdentitySnapshot]] = [:]
+        if let repositories = globalDefaults.worktreeVisualIdentitiesByRepositoryID {
+            for (repositoryID, bucket) in repositories {
+                worktreeIdentities[repositoryID] = bucket.identitiesByWorktreeID.mapValues(
+                    AgentSessionSettingsSnapshot.WorktreeVisualIdentitySnapshot.init
+                )
+            }
+        }
+        return AgentSessionSettingsSnapshot(
+            codexGoalSupportEnabledStored: agentMode?.codexGoalSupportEnabled,
+            codexComputerUseEnabledStored: agentMode?.codexComputerUseEnabled,
+            codexReasoningSummariesEnabledStored: agentMode?.codexReasoningSummariesEnabled,
+            codexMemoriesEnabledStored: agentMode?.codexMemoriesEnabled,
+            codexAppsEnabledStored: agentMode?.codexAppsEnabled,
+            codexPluginsEnabledStored: agentMode?.codexPluginsEnabled,
+            codexMCPElicitationEnabledStored: agentMode?.codexMCPElicitationEnabled,
+            codexToolSuggestionsEnabledStored: agentMode?.codexToolSuggestionsEnabled,
+            showBuiltInWorkflowCleanupGuidance: showBuiltInWorkflowCleanupGuidance(),
+            codexHookApprovalStrictModeEnabled: globalCodexHookApprovalStrictModeEnabled(),
+            codexHookApprovalStrictModeWorkspaceOverrides: agentMode?.codexHookApprovalStrictModeWorkspaceOverrides ?? [:],
+            claudeWakeCompactionThresholdPercent: claudeWakeCompactionThresholdPercent(),
+            automaticWakesPaused: automaticWakesPaused(),
+            automaticLinkTurnLimit: automaticLinkTurnLimit(),
+            allowsSelfWakeConfigurationStored: agentMode?.allowsSelfWakeConfiguration,
+            providerEnvironmentWithheldNames: providerEnvironmentWithheldNames(),
+            providerEnvironmentPassthroughNames: agentMode?.providerEnvironmentPassthroughNames ?? [:],
+            subagentDefaultWaitSeconds: subagentDefaultWaitSeconds(),
+            agentSessionHandoffInstructions: agentSessionHandoffInstructions(),
+            providerConversationCleanupActionRaw: agentMode?.providerConversationCleanupAction,
+            suppressOversightLinkConfirmation: agentMode?.suppressOversightLinkConfirmation == true,
+            restrictMCPAgentDiscoveryToRoleLabels: globalProfile.restrictMCPAgentDiscoveryToRoleLabels,
+            globalMCPAgentRoleOverrides: globalProfile.mcpAgentRoleOverrides,
+            globalMCPAgentRoleModelParameters: globalPins,
+            workspaceAgentModelsOverrides: workspaceOverrides,
+            contextBuilderQuestionTimeoutSeconds: scalarPreferences.contextBuilder?.questionTimeoutSeconds
+                ?? ContextBuilderDefaults.questionTimeoutSeconds,
+            worktreeVisualIdentitiesByRepositoryID: worktreeIdentities,
+            optionalFeatures: optionalFeatures()
+        )
     }
 
     package func updateUIScalar(
@@ -1796,19 +2189,15 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     private func normalizedWorktreeIdentityKey(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
+        AgentSessionSettingsSnapshot.normalizedWorktreeIdentityKey(value)
     }
 
     private func normalizedWorktreeVisualLabel(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        AgentSessionSettingsSnapshot.normalizedWorktreeOptionalValue(value)
     }
 
     private func normalizedWorktreeIconName(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        AgentSessionSettingsSnapshot.normalizedWorktreeOptionalValue(value)
     }
 
     private func normalizedWorktreeColorHex(_ value: String?) throws -> String? {
@@ -1831,15 +2220,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     private static func deterministicWorktreeColorHex(repositoryID: String, worktreeID: String) -> String {
-        let palette = [
-            "#2563EB", "#7C3AED", "#DB2777", "#DC2626", "#EA580C", "#CA8A04",
-            "#16A34A", "#059669", "#0891B2", "#4F46E5", "#9333EA", "#C026D3"
-        ]
-        let seed = "\(repositoryID)\u{0}\(worktreeID)"
-        let hash = seed.unicodeScalars.reduce(UInt64(14_695_981_039_346_656_037)) { result, scalar in
-            (result ^ UInt64(scalar.value)).multipliedReportingOverflow(by: 1_099_511_628_211).partialValue
-        }
-        return palette[Int(hash % UInt64(palette.count))]
+        AgentSessionSettingsSnapshot.deterministicWorktreeColorHex(repositoryID: repositoryID, worktreeID: worktreeID)
     }
 
     /// Publishes `objectWillChange` when `globalDefaults` changed and persists if `commit`.
@@ -2063,6 +2444,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         scalarPreferences = migratedContextBuilderState.scalarPreferences
         let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
         let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
+        refreshOptionalFeatures()
+        refreshSessionSettings()
         persistenceBlockReason = blockReason
         if persistenceBlockReason == nil,
            migratedContextBuilderState.didChange
@@ -2172,6 +2555,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             scalarPreferences = migratedContextBuilderState.scalarPreferences
             let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
             let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
+            refreshOptionalFeatures()
+            refreshSessionSettings()
             persistenceBlockReason = blockReason
             if persistenceBlockReason == nil,
                migratedContextBuilderState.didChange
@@ -2423,16 +2808,17 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    private func resolvedSyncChatModelWithOracleFromCurrentPreferences() -> Bool {
-        let planning = scalarPreferences.modelSelection?.planningModel
-        let compose = scalarPreferences.modelSelection?.preferredComposeModel
-        if let stored = scalarPreferences.modelSelection?.syncChatModelWithOracle {
+    private nonisolated func resolvedSyncChatModelWithOracleFromCurrentPreferences() -> Bool {
+        let selection = values.scalars.modelSelection
+        let planning = selection?.planningModel
+        let compose = selection?.preferredComposeModel
+        if let stored = selection?.syncChatModelWithOracle {
             return stored && Self.isValidSynchronizedModelTuple(planning: planning, compose: compose)
         }
         return Self.isValidSynchronizedModelTuple(planning: planning, compose: compose)
     }
 
-    private static func isValidSynchronizedModelTuple(planning: String?, compose: String?) -> Bool {
+    private nonisolated static func isValidSynchronizedModelTuple(planning: String?, compose: String?) -> Bool {
         guard let planning = trimmedNonEmptyModelRaw(planning),
               let compose = trimmedNonEmptyModelRaw(compose)
         else {
@@ -2441,7 +2827,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         return planning == compose
     }
 
-    private static func trimmedNonEmptyModelRaw(_ raw: String?) -> String? {
+    private nonisolated static func trimmedNonEmptyModelRaw(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty
         else {

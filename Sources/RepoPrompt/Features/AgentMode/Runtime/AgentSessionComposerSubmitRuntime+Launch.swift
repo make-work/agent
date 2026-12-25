@@ -6,6 +6,137 @@ import RepoPromptDomainRuntime
 extension AgentSessionComposerSubmitRuntime {
     nonisolated static let staleTargetMessage = "This composer changed before the message could be sent. Please try again."
 
+    static func withdrawPreparedInput(_ id: UUID, from session: AgentTabSession) {
+        if let index = session.items.firstIndex(where: { $0.id == id }) {
+            session.retireRequestTurn(id)
+            _ = session.removeItem(at: index)
+        }
+    }
+
+    static func recordIndeterminateApprovalSave(for session: AgentTabSession) {
+        session.appendItem(.error("The approval notice's save is unconfirmed. It may already be on disk; it will not be duplicated or claimed delivered. Check this session before retrying.", sequenceIndex: session.nextSequenceIndex))
+    }
+
+    static func publishPreparedInput(
+        _ row: AgentChatItem, on session: AgentTabSession, typedText: String?, recordsOptimisticInput: Bool, registersLocalOrigin: Bool
+    ) -> UUID? {
+        session.appendItem(row)
+        if recordsOptimisticInput {
+            session.composerStartCancellation?.recordOptimisticInput(row.id, typedText: typedText, on: session)
+        }
+        guard registersLocalOrigin, let index = session.items.indices.last else { return nil }
+        return session.registerLocalComposerCandidate(itemID: row.id, at: index)
+    }
+
+    static func notePreparedInputAccepted(for session: AgentTabSession) {
+        session.noteAcceptedTaskInput()
+    }
+
+    static func releaseObserverWaits(for session: AgentTabSession, endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        session.observerWaitRelease = (
+            session.runID, session.activeRunAttemptID, AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint)
+        )
+    }
+
+    static func recordPreparedInputAudit(_ row: AgentChatItem, for session: AgentTabSession) {
+        session.appendAutomationAudit(.init(
+            turnID: row.id, createdAt: row.timestamp, router: .disabled, autoEffort: .disabled,
+            acceptedProviderRaw: session.selectedAgent.rawValue, acceptedModelRaw: session.selectedModelRaw,
+            acceptedEffortRaw: session.selectedReasoningEffortRaw
+        ))
+        session.clearAgentSessionLinkWaitingOnAfterAcceptedTurn()
+    }
+
+    static func retainLocalComposerOrigin(_ candidate: UUID?, for session: AgentTabSession) {
+        session.settleLocalComposerOrigin(candidate, disposition: .retained)
+    }
+
+    static func queuePreparedFollowUp(_ instruction: AgentRunPendingInstruction, candidate: UUID?, for session: AgentTabSession) {
+        session.pendingInstructions.append(instruction)
+        retainLocalComposerOrigin(candidate, for: session)
+    }
+
+    static func issueCodexDispatchTicket(for session: AgentTabSession) -> UInt64 {
+        session.codexDispatchSerialGate.issueTicket()
+    }
+
+    static func cancelCodexDispatchTicket(_ ticket: UInt64, for session: AgentTabSession) {
+        session.codexDispatchSerialGate.cancel(ticket)
+    }
+
+    static func awaitCodexDispatchTurn(_ ticket: UInt64, for session: AgentTabSession) async -> Bool {
+        await session.codexDispatchSerialGate.awaitTurn(ticket)
+    }
+
+    static func finishCodexDispatchTicket(_ ticket: UInt64, for session: AgentTabSession) {
+        session.codexDispatchSerialGate.finish(ticket)
+    }
+
+    static func retainCodexRunTimer(for session: AgentTabSession) {
+        session.deferredActiveAgentRunTimerRollback = nil
+    }
+
+    static func appendGoalObjective(
+        _ objective: String, to session: AgentTabSession, workflow: AgentWorkflowDefinition?, local: Bool
+    ) {
+        session.noteAcceptedTaskInput()
+        let row = AgentChatItem.user(
+            objective, sequenceIndex: session.nextSequenceIndex, workflow: workflow,
+            codexGoalMode: AgentCodexGoalModeMetadata(action: .setObjective), isLocalControlPlaneEcho: true
+        )
+        session.appendItem(row)
+        if local, !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let token = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
+            // The control-plane echo is retained even if the command fails.
+            retainLocalComposerOrigin(token, for: session)
+        }
+    }
+
+    static func appendNativeControlResult(_ result: CodexAgentModeCoordinator.NativeSlashCommandExecutionResult, to session: AgentTabSession) {
+        switch result {
+        case let .succeeded(message): session.appendItem(.system(message, sequenceIndex: session.nextSequenceIndex))
+        case let .failed(message): session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
+        }
+    }
+
+    struct NativeControlProgressRestoreState {
+        let id: UUID
+        let tabID: UUID
+        let previousRunState: AgentSessionRunState
+        let previousRunningStatusText: String?
+        let previousRunningStatusSource: AgentTabSession.RunningStatusSource?
+        let previousActiveAgentRunStartedAt: Date?
+        let wasMarkedActiveInTabs: Bool
+        let progressStatusText: String
+    }
+
+    static func beginNativeControlProgress(
+        _ text: String, for session: AgentTabSession, wasMarkedActive: Bool
+    ) -> NativeControlProgressRestoreState {
+        let state = NativeControlProgressRestoreState(
+            id: UUID(), tabID: session.tabID, previousRunState: session.runState,
+            previousRunningStatusText: session.runningStatusText, previousRunningStatusSource: session.runningStatusSource,
+            previousActiveAgentRunStartedAt: session.activeAgentRunStartedAt, wasMarkedActiveInTabs: wasMarkedActive,
+            progressStatusText: text
+        )
+        session.nativeControlProgressID = state.id
+        session.runState = .running
+        session.setRunningStatus(text, source: .transport)
+        return state
+    }
+
+    /// Nil means a different control operation owns the session; false means it replaced the status text.
+    static func finishNativeControlProgress(_ state: NativeControlProgressRestoreState, for session: AgentTabSession) -> Bool? {
+        guard session.nativeControlProgressID == state.id else { return nil }
+        let progressStillDisplayed = session.runningStatusText == state.progressStatusText && session.runningStatusSource == .transport
+        session.nativeControlProgressID = nil
+        guard progressStillDisplayed else { return false }
+        session.setRunningStatus(state.previousRunningStatusText, source: state.previousRunningStatusSource)
+        if session.runState == .running { session.runState = state.previousRunState }
+        if state.wasMarkedActiveInTabs { session.activeAgentRunStartedAt = state.previousActiveAgentRunStartedAt }
+        return true
+    }
+
     struct CanonicalInputRequest {
         let row: AgentChatItem
         let message: String
@@ -29,7 +160,7 @@ extension AgentSessionComposerSubmitRuntime {
     /// producer then uses only that writer, the Stop fence and its immutable provider payload.
     func acceptCanonicalInput(
         _ request: CanonicalInputRequest, claim: AgentSessionComposerSubmitClaim, host: AgentSessionRuntimeHost,
-        rejectedPresentation: ((String) -> Void)? = nil,
+        rejectedPresentation: (@MainActor (String) -> Void)? = nil,
         afterAttachmentRestartStop: (@MainActor () async -> Void)? = nil,
         attachmentRestartFinished: (@MainActor () -> Void)? = nil
     ) -> CanonicalInputAdmission {
@@ -49,12 +180,11 @@ extension AgentSessionComposerSubmitRuntime {
         }
         let provider = session.selectedAgent
         let model = session.selectedModelRaw
-        // Waiting replies use a delivery receipt without registering a startup producer.
-        // Record the actual transfer so a delayed refusal can restore files above newer typing.
-        var releasedFiles = false
+        // Only a completed transfer may return input after streaming has changed the transcript.
+        var transferred = false
         return owner.messageDelivery.submit(
             publicationFailure: stale,
-            publish: {
+            publish: { () -> PreparedTurn? in
                 if session.runState.isActive, session.runState != .waitingForUser {
                     owner.stream.flushPendingAssistantDelta(session)
                 }
@@ -81,7 +211,13 @@ extension AgentSessionComposerSubmitRuntime {
                 )
             },
             restore: { [self] turn, message in
-                restoreUnsentInput(turn, claim: claim, message: message, rejectedPresentation: rejectedPresentation, releasedFiles: releasedFiles)
+                let hasFiles = !turn.attachments.isEmpty || !turn.taggedFiles.isEmpty
+                let refusedSerialText = provider == .codexExec && stop.permitsStart(of: session)
+                    && session.items.contains(turn.publication.item)
+                return restoreUnsentInput(
+                    turn, claim: claim, message: message, rejectedPresentation: rejectedPresentation,
+                    restoreAfterStreaming: transferred && (hasFiles || refusedSerialText)
+                )
             },
             record: { [self] turn, kind, message in
                 recordInputDiagnostic(turn.publication, outcome: kind, message: message)
@@ -137,7 +273,7 @@ extension AgentSessionComposerSubmitRuntime {
             },
             didEnqueue: { turn in
                 let row = turn.publication.item
-                releasedFiles = !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty
+                transferred = true
                 if request.consumesPreparedAttachments {
                     if session.userWorkflowSelectionMutationGeneration == request.workflowMutationGeneration {
                         session.selectedWorkflow = nil
@@ -276,7 +412,7 @@ extension AgentSessionComposerSubmitRuntime {
     /// A changed transcript/composer is retained instead of guessing which successor bytes to undo.
     @discardableResult
     private func rollbackCanonicalPublication(
-        _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim, message: String, releasedFiles: Bool = false
+        _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim, message: String, restoreAfterStreaming: Bool = false
     ) -> Bool {
         let owner = claim.scope
         let receipt = turn.publication
@@ -288,9 +424,8 @@ extension AgentSessionComposerSubmitRuntime {
         // The text goes above any newer draft, so typing meanwhile does not keep the row.
         let canRemoveRow = session.userWorkflowSelectionMutationGeneration == receipt.workflowGeneration
             && session.sourceItemsRevision == receipt.expectedSourceRevision && session.items.contains(receipt.item)
-        // Streaming may invalidate row removal after the composer released the files.
-        // Restore unsent input only to its exact writer, retaining the diagnostic and newer edits.
-        guard canRemoveRow || (releasedFiles && receipt.command.writer.isCurrent)
+        // Streaming can prevent row removal even when the provider never received the input.
+        guard canRemoveRow || (restoreAfterStreaming && receipt.command.writer.isCurrent)
         else { return false }
         let savedHandover = turn.providerSwitchPreparation?.agent == .codexExec && session.pendingHandoff.providerSwitchDelivery == .sending
         let handoffRevision = session.pendingHandoffRevision
@@ -500,14 +635,14 @@ extension AgentSessionComposerSubmitRuntime {
 
     private func restoreUnsentInput(
         _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim,
-        message: String, rejectedPresentation: ((String) -> Void)?, releasedFiles: Bool = false
+        message: String, rejectedPresentation: (@MainActor (String) -> Void)?, restoreAfterStreaming: Bool = false
     ) -> Bool {
         // Pending-start Stop has already recovered the input. A late receipt cannot
         // reattach files the user removed after Stop.
         if claim.cancellation.isWithdrawn { return true }
         let session = turn.publication.command.writer.session
         if turn.publication.command.writer.ownsPersistentClaim { session.holdWaitingMessages() }
-        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, releasedFiles: releasedFiles)
+        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, restoreAfterStreaming: restoreAfterStreaming)
         session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: restored ? .rolledBack : .retained)
         if restored {
             rejectedPresentation?(message)

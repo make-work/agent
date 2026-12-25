@@ -2,7 +2,6 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 
-@MainActor
 extension AgentSessionInteractionRuntime {
     /// The exact control writer owns the pending prompt and its response. The caller
     /// supplies the existing instruction-dispatch adapter; other interaction effects
@@ -11,7 +10,7 @@ extension AgentSessionInteractionRuntime {
         command: AgentSessionRuntimeStore.Command,
         interactionID: UUID,
         payload: AgentMCPInteractionResponsePayload,
-        dispatchInstruction: (String) async throws -> AgentMCPInstructionDispatch
+        dispatchInstruction: @MainActor (String) async throws -> AgentMCPInstructionDispatch
     ) async throws -> AgentMCPInstructionDispatch? {
         let session = command.writer.session
         let sessionID = command.identity.sessionID

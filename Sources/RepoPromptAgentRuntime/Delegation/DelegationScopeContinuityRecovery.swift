@@ -3,7 +3,7 @@ import RepoPromptDomainRuntime
 
 /// Preserved mixed-source descriptions, not restored authority. The user's explicit UI action
 /// approves new root grant identities; it can never revive a revoked old ID or lift attenuation.
-package struct DelegationScopeRecoveryOffer: Identifiable {
+package struct DelegationScopeRecoveryOffer: Identifiable, Equatable {
     package let id: String
     package let grants: [DomainDelegationScopeGrant]
     package let retainedOtherRows: Int

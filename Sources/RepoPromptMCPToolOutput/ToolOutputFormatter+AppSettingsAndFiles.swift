@@ -1584,6 +1584,7 @@ package extension ToolOutputFormatter {
                     out.append("- Git: \(formatTokenCount(git))")
                 }
             }
+            if let note = ctx.promptNote { out.append(note) }
             if let note = ctx.tokenStatsNote { out.append(note) }
             if let accounting = ctx.tokenAccounting {
                 out.append("- Token accounting: \(tokenAccountingSummaryText(accounting))")

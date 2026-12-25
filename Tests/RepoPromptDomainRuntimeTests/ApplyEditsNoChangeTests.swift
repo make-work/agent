@@ -89,4 +89,10 @@ private actor RecordingEditHost: FileEditHost {
         writeCount += 1
         text = content
     }
+
+    func writeTextIfUnchanged(path: String, content: String, expectedOriginalText: String) async throws {
+        struct Changed: Error {}
+        guard text == expectedOriginalText else { throw Changed() }
+        try await writeText(path: path, content: content, overwrite: true)
+    }
 }

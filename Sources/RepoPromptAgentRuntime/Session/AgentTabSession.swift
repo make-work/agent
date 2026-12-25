@@ -25,7 +25,14 @@ package extension AgentQuietMarkerProducerLifetime {
 /// Authoritative per-tab Agent Mode state for session binding, creation, runs, and the transcript.
 /// Presentation observes this state through the existing session observation callbacks.
 @MainActor
-package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
+package final class AgentTabSession: ClaudeCoordinatorSession {
+    package typealias SessionCallback = @MainActor (AgentTabSession) -> Void
+    package typealias VoidCallback = @MainActor () -> Void
+    package typealias BoolCallback = @MainActor (Bool) -> Void
+    package typealias SourceItemsChangeCallback = @MainActor (AgentTabSession, AgentSourceItemsMutation) -> Void
+    package typealias OverseerActivationCallback = @MainActor (AgentTabSession, AgentSessionOverseerActivation) -> Void
+    package typealias Predicate = @MainActor () -> Bool
+
     package let tabID: UUID
     package var quietLedger = AgentRunQuietLedger() {
         didSet {
@@ -47,25 +54,35 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package let perfRecorder: any AgentModePerfRecording
     package var suppressSourceItemsChanged = false
+    private var isReconcilingQuietCertificates = false
 
     /// Canonical runtime source-item suffix. Coordinators and tests mutate this list,
     /// but it only retains the mutable full-detail working turns; older compacted
     /// history lives in `transcript` and should not be rehydrated back into this array.
-    @Published package var items: [AgentChatItem] = [] {
+    package var items: [AgentChatItem] = [] {
         didSet {
-            guard !suppressSourceItemsChanged else { return }
+            guard !isReconcilingQuietCertificates else { return }
+            if suppressSourceItemsChanged {
+                itemsDidChangeSignal.send(())
+                stateChangeSignal.send(())
+                return
+            }
             if let owner = activeRunOwnership { quietLedger.invalidateRange(owner: owner) }
             let previousIDs = liveItemIDs
             let reconciled = reconcilingQuietCertificates(in: items, previousItems: oldValue)
             if reconciled != items {
+                isReconcilingQuietCertificates = true
                 suppressSourceItemsChanged = true
                 items = reconciled
                 suppressSourceItemsChanged = false
+                isReconcilingQuietCertificates = false
             }
             repairStoredSourceItemsIfNeeded(diagnosticContext: "items.didSet")
             rebuildSourceItemDerivedState()
             reconcileQuietSourceIDs(previousLiveIDs: previousIDs)
             invalidateLocalInputStructure()
+            itemsDidChangeSignal.send(())
+            stateChangeSignal.send(())
             onSourceItemsChanged?(self, .structural)
         }
     }
@@ -241,6 +258,11 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         composerState.hasDraft || hasDraftIntake
     }
 
+    /// Input the user would lose with the chat: typed text, files, or a returned, waiting or outgoing message.
+    package var holdsUnsentInput: Bool {
+        hasLinkedWakeDraft || !composerState.dispatching.isEmpty || !pendingInstructions.isEmpty
+    }
+
     /// Occupancy edges that `monitorReadinessChangePublisher` omits. It carries no draft content.
     package let operatorPresenceOccupancySignal = PassthroughSubject<Void, Never>()
 
@@ -251,9 +273,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    package var onLinkedWakeComposerChange: ((AgentTabSession) -> Void)?
+    package var onLinkedWakeComposerChange: SessionCallback?
     /// Input was typed, restored, sent or cleared. An empty composer that stays empty says nothing.
-    package var onComposerInputChanged: ((AgentTabSession) -> Void)?
+    package var onComposerInputChanged: SessionCallback?
 
     /// Owned composer draft, workflow, and pending-attachment state (non-`@Published` so keystrokes
     /// never emit `objectWillChange`; attachment setters publish explicitly).
@@ -299,65 +321,78 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         set { ephemeralToolResultPayloads.nextRevision = newValue }
     }
 
-    package var onQuietDisplayMaskChanged: ((AgentTabSession) -> Void)?
+    package var onQuietDisplayMaskChanged: SessionCallback?
     package var liveItemIDs: Set<UUID> = []
     package var toolCorrelationIndexes = ToolCorrelationIndexes()
     /// What a command search needs from each item it has read. An entry lasts until its item changes
     /// or goes. It keeps no output, which can be megabytes long.
     package var commandFactsByItemID: [UUID: AgentCommandItemFacts] = [:]
-    package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
-    var writerRunStateDidChange: (() -> Void)?
-    var withdrawStartupCatalog: (() -> Void)?
-    package var onRunStateChanged: ((AgentTabSession) -> Void)?
-    package var onTerminalCommitSettled: ((AgentTabSession) -> Void)?
+    package var onSourceItemsChanged: SourceItemsChangeCallback?
+    var writerRunStateDidChange: VoidCallback?
+    var writerLiveStateDidChange: VoidCallback?
+    var checkoutDidChange: VoidCallback?
+    var withdrawStartupCatalog: VoidCallback?
+    package var onRunStateChanged: SessionCallback?
+    package var onTerminalCommitSettled: SessionCallback?
     /// Activation went set → cleared/replaced. Fired synchronously from `oversight.didSet`; never
     /// for nil → nil or nil → set.
-    package var onOverseerActivationRetired: ((AgentTabSession, AgentSessionOverseerActivation) -> Void)?
+    package var onOverseerActivationRetired: OverseerActivationCallback?
     /// `bindingTransitionInProgress` went true → false (success, failure, or abandoned-then-finished).
     /// Presentation only.
-    package var onBindingTransitionSettled: ((AgentTabSession) -> Void)?
+    package var onBindingTransitionSettled: SessionCallback?
+    /// Fired when `restorationRecoveryNotice` changes so value-backed recovery UI stays synchronized
+    /// without subscribing to `ObservableObject.objectWillChange`.
+    package var onRestorationRecoveryNoticeChanged: SessionCallback?
+    private var lastObservedRestorationRecoveryNotice: AgentSessionRestorationRecoveryNotice?
     #if DEBUG
         package var test_incrementalRetentionCompactionCount = 0
         package var test_fullRetentionPayloadMapScannedItemCount = 0
         package var test_commandFactsReadCount = 0
     #endif
 
+    /// Post-commit change channels replacing `ObservableObject` / `@Published`.
+    package let stateChangeSignal = PassthroughSubject<Void, Never>()
+    package let itemsDidChangeSignal = PassthroughSubject<Void, Never>()
+    package let runStateDidChangeSignal = PassthroughSubject<AgentSessionRunState, Never>()
+    package let runningStatusTextDidChangeSignal = PassthroughSubject<Void, Never>()
+    package let contextUsageSnapshotDidChangeSignal = PassthroughSubject<Void, Never>()
+    package let parentSessionIDDidChangeSignal = PassthroughSubject<UUID?, Never>()
+    package let interactionStateDidChangeSignal = PassthroughSubject<Void, Never>()
+    package let hookGateStateDidChangeSignal = PassthroughSubject<Void, Never>()
+
     /// Run state
-    @Published package var runState: AgentSessionRunState = .idle {
+    package var runState: AgentSessionRunState = .idle {
         didSet {
             guard runState != oldValue else { return }
             if runState == .waitingForApproval || runState == .waitingForQuestion {
                 noteAcceptedTaskInput()
             }
+            runStateDidChangeSignal.send(runState)
+            stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
             writerRunStateDidChange?()
             onRunStateChanged?(self)
         }
     }
 
-    @Published package var runningStatusText: String? = nil
+    package var runningStatusText: String? = nil {
+        didSet {
+            guard runningStatusText != oldValue else { return }
+            runningStatusTextDidChangeSignal.send(())
+            stateChangeSignal.send(())
+        }
+    }
 
     /// Mutates the shared status value; each provider retains its own publication policy.
-    /// Shared prompt/approval observations, in their original subscription order.
+    /// Shared prompt/approval observations, firing after state settles.
     package func interactionStatePublishers(includeHookGate: Bool) -> [AnyPublisher<Void, Never>] {
         var publishers: [AnyPublisher<Void, Never>] = [
-            $waitingPrompt.map { _ in () }.eraseToAnyPublisher(),
-            $pendingAskUser.map { _ in () }.eraseToAnyPublisher(),
-            $pendingUserInputRequest.map { _ in () }.eraseToAnyPublisher(),
-            $pendingApproval.map { _ in () }.eraseToAnyPublisher()
+            interactionStateDidChangeSignal.eraseToAnyPublisher()
         ]
         if includeHookGate {
-            publishers += [
-                $pendingCodexHookReview.map { _ in () }.eraseToAnyPublisher(),
-                $codexHookGateAudit.map { _ in () }.eraseToAnyPublisher()
-            ]
+            publishers.append(hookGateStateDidChangeSignal.eraseToAnyPublisher())
         }
-        return publishers + [
-            $pendingPermissionsRequest.map { _ in () }.eraseToAnyPublisher(),
-            $pendingMCPElicitationRequest.map { _ in () }.eraseToAnyPublisher(),
-            $pendingApplyEditsReview.map { _ in () }.eraseToAnyPublisher(),
-            $pendingWorktreeMergeReview.map { _ in () }.eraseToAnyPublisher()
-        ]
+        return publishers
     }
 
     /// Empty input destination; workflows are deliberately checked by the caller.
@@ -398,9 +433,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Ephemeral cancellation generation and managed-stop gate; never persisted.
     package var stopState = AgentRunStopState() {
         didSet {
-            let clearQueue = oldValue.explicitStopGeneration != stopState.explicitStopGeneration && !directFollowUps.isEmpty
-            if clearQueue { directFollowUps.removeAll() }
-            if clearQueue || oldValue.cancellationGeneration != stopState.cancellationGeneration
+            if oldValue.explicitStopGeneration != stopState.explicitStopGeneration || oldValue.cancellationGeneration != stopState.cancellationGeneration
                 || oldValue.activeManagedStopID != stopState.activeManagedStopID
             {
                 noteMonitorObservationInputsChanged()
@@ -512,6 +545,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             if activeComposerSubmitAttempt == nil, oldValue != nil, composerStartCancellation == nil {
                 noteDraftOccupancyChanged()
             }
+            notifyRestorationRecoveryNoticeIfChanged()
         }
     }
 
@@ -562,7 +596,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package var worktreeBindingTransitionOwner: UUID?
     package var worktreeBindingTransitionInProgress: Bool = false {
-        didSet { worktreeBindingTransitionOwner = nil }
+        didSet {
+            worktreeBindingTransitionOwner = nil
+            if oldValue != worktreeBindingTransitionInProgress { checkoutDidChange?() }
+        }
     }
 
     /// Runtime-only: an execution-worktree change this session requested for itself from its own
@@ -577,22 +614,42 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     /// Wait/question state
-    @Published package var waitingPrompt: String? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var waitingPrompt: String? = nil {
+        didSet {
+            interactionStateDidChangeSignal.send(())
+            stateChangeSignal.send(())
+            noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
+        }
     }
 
-    @Published package var pendingAskUser: AgentAskUserPendingState? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingAskUser: AgentAskUserPendingState? = nil {
+        didSet {
+            interactionStateDidChangeSignal.send(())
+            stateChangeSignal.send(())
+            noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
+        }
     }
 
-    @Published package var pendingUserInputRequest: AgentRequestUserInputRequest? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingUserInputRequest: AgentRequestUserInputRequest? = nil {
+        didSet {
+            interactionStateDidChangeSignal.send(())
+            stateChangeSignal.send(())
+            noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
+        }
     }
 
     package private(set) var pendingApprovals: [AgentApprovalRequest] = []
 
-    @Published package private(set) var pendingApproval: AgentApprovalRequest? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package private(set) var pendingApproval: AgentApprovalRequest? = nil {
+        didSet {
+            interactionStateDidChangeSignal.send(())
+            stateChangeSignal.send(())
+            noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
+        }
     }
 
     package func enqueuePendingApproval(_ request: AgentApprovalRequest) {
@@ -676,8 +733,13 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         pendingApproval = head
     }
 
-    @Published package var pendingCodexHookReview: AgentCodexHookReviewRequest? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingCodexHookReview: AgentCodexHookReviewRequest? = nil {
+        didSet {
+            hookGateStateDidChangeSignal.send(())
+            stateChangeSignal.send(())
+            noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
+        }
     }
 
     package var codexHookReviewContinuation: CheckedContinuation<Void, Error>?
@@ -689,54 +751,65 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package var codexHookGateDispatchOwnerToken: UUID?
     package var codexHookGateInventoryFingerprint: String?
-    @Published package var codexHookGateAudit: AgentCodexHookGateAudit?
+    package var codexHookGateAudit: AgentCodexHookGateAudit? {
+        didSet {
+            hookGateStateDidChangeSignal.send(())
+            stateChangeSignal.send(())
+        }
+    }
     package var codexHookGateBindingMemo: CodexHookGateBindingIdentity?
     package var codexHookGateActiveBinding: CodexHookGateBindingIdentity?
-    @Published package var pendingPermissionsRequest: AgentPermissionsRequest? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingPermissionsRequest: AgentPermissionsRequest? = nil {
+        didSet {
+            interactionStateDidChangeSignal.send(())
+            stateChangeSignal.send(())
+            noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
+        }
     }
 
-    @Published package var pendingMCPElicitationRequest: AgentMCPElicitationRequest? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingMCPElicitationRequest: AgentMCPElicitationRequest? = nil {
+        didSet {
+            interactionStateDidChangeSignal.send(())
+            stateChangeSignal.send(())
+            noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
+        }
     }
 
-    @Published package var pendingApplyEditsReview: PendingApplyEditsReview? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingApplyEditsReview: PendingApplyEditsReview? = nil {
+        didSet {
+            interactionStateDidChangeSignal.send(())
+            stateChangeSignal.send(())
+            noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
+        }
     }
 
-    @Published package var pendingWorktreeMergeReview: PendingWorktreeMergeReview? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingWorktreeMergeReview: PendingWorktreeMergeReview? = nil {
+        didSet {
+            interactionStateDidChangeSignal.send(())
+            stateChangeSignal.send(())
+            noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
+        }
     }
 
-    /// Explicit change channel for oversight inputs that are not `@Published`.
+    /// Explicit change channel for oversight readiness inputs.
     /// A non-replaying subject avoids perturbing unrelated session observers.
     package let monitorObservationSignal = PassthroughSubject<Void, Never>()
 
     /// Every change channel that can move this session's send/wake readiness.
     ///
-    /// The merged set is explicit and includes both review publishers. Non-`@Published` readiness
-    /// inputs reach it through `monitorObservationSignal`, which is the only way terminal-commit,
-    /// follow-up/steering/composer-queue, binding-transition, and hydration changes can wake an
-    /// observer.
-    ///
     /// Owned here, beside the state it reports on, and shared by both readers: the cross-window
-    /// oversight observation and the auto-wake coordinator's settlement wait. Two copies of this list
-    /// would be two chances to forget a blocker — and the auto-wake copy forgetting one means an
-    /// attempt parks forever waiting for an event that is never published.
+    /// oversight observation and the auto-wake coordinator's settlement wait. Every run-state and
+    /// interaction mutation routes through `noteMonitorObservationInputsChanged()` (`monitorObservationSignal`);
+    /// item changes arrive through `itemsDidChangeSignal`.
     package var monitorReadinessChangePublisher: AnyPublisher<Void, Never> {
-        Publishers.MergeMany([
-            $runState.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $items.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $waitingPrompt.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingAskUser.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingUserInputRequest.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingApproval.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingPermissionsRequest.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingMCPElicitationRequest.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingApplyEditsReview.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingWorktreeMergeReview.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            monitorObservationSignal.eraseToAnyPublisher()
-        ])
+        Publishers.Merge(
+            itemsDidChangeSignal,
+            monitorObservationSignal
+        )
         .eraseToAnyPublisher()
     }
 
@@ -773,8 +846,20 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package func noteMonitorObservationInputsChanged() {
         invalidatePeriodicIdleSpanIfLocallyBlocked()
         monitorObservationSignal.send(())
+        notifyRestorationRecoveryNoticeIfChanged()
         if !directFollowUps.isEmpty { scheduleDirectFollowUps() }
         scheduleReadyMessageCheck()
+    }
+
+    package func notifyRestorationRecoveryNoticeIfChanged() {
+        let next = restorationRecoveryNotice
+        guard next != lastObservedRestorationRecoveryNotice else { return }
+        lastObservedRestorationRecoveryNotice = next
+        onRestorationRecoveryNoticeChanged?(self)
+    }
+
+    package func syncRestorationRecoveryNoticeBaseline() {
+        lastObservedRestorationRecoveryNotice = restorationRecoveryNotice
     }
 
     package func invalidatePeriodicIdleSpanIfLocallyBlocked() {
@@ -820,7 +905,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// The domain registration can change before MCP control or its next epoch becomes visible.
     /// Keep that preparation busy for cleanup only while this exact binding owns it.
-    package func holdMCPControlPreparation(for binding: AgentSessionRestorationBindingToken) -> @MainActor () -> Void {
+    package func holdMCPControlPreparation(for binding: AgentSessionRestorationBindingToken) -> VoidCallback {
         let token = UUID()
         mcpControlPreparationHolds[token] = binding
         return { [weak self] in self?.mcpControlPreparationHolds.removeValue(forKey: token) }
@@ -828,7 +913,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// A scoped eligibility fence, not link authority. Independent ownership transitions cannot
     /// release each other's hold, and a rebound endpoint still releases its captured session.
-    package func holdCodexComputerUseAdmission() -> @MainActor () -> Void {
+    package func holdCodexComputerUseAdmission() -> VoidCallback {
         let token = UUID()
         codexComputerUseOwnershipTransitionHolds.insert(token)
         return { [weak self] in self?.codexComputerUseOwnershipTransitionHolds.remove(token) }
@@ -870,6 +955,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Persisted logical-root to worktree bindings for this Agent session.
     package var worktreeBindings: [AgentSessionWorktreeBinding] = [] {
         willSet { if newValue != worktreeBindings { withdrawStartupCatalog?() } }
+        didSet { if oldValue != worktreeBindings { checkoutDidChange?() } }
     }
 
     /// Persisted resumable worktree-merge operations for this Agent session.
@@ -882,7 +968,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    package var permissionProfileDidChange: (() -> Void)?
+    package var permissionProfileDidChange: VoidCallback?
     package var antigravityPermissionUpdateID: UUID?
 
     package typealias PendingInstruction = AgentRunPendingInstruction
@@ -902,10 +988,31 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    // Direct sends need the originating window's live authority and a fresh idle submission.
+    // Direct sends need the original writer, a live tab and a fresh idle submission.
     // PendingInstruction cannot retain that proof and may be consumed by a running agent.
-    package typealias DirectFollowUp = @Sendable () async -> Void
-    private var directFollowUps: [DirectFollowUp] = []
+    package typealias DirectFollowUp = @MainActor @Sendable () async -> Void
+    private var directFollowUps: [(message: AgentChatItem, binding: AgentPersistentSessionBindingIdentity?, submit: DirectFollowUp)] = []
+
+    var directFollowUpDrafts: [AgentQueuedDraft] {
+        directFollowUps.compactMap { $0.binding == persistentSessionBindingIdentity ? $0.message.agentsMapDraft : nil }
+    }
+
+    /// Until the transcript takes over, Stop and retirement can still claim the waiting head.
+    @discardableResult
+    package func takeDirectFollowUps() -> [AgentChatItem] {
+        let waiting = directFollowUps
+        directFollowUps.removeAll()
+        if !waiting.isEmpty { noteMonitorObservationInputsChanged() }
+        return waiting.filter { $0.binding == persistentSessionBindingIdentity }.map(\.message)
+    }
+
+    @discardableResult
+    package func takeDirectFollowUp(_ id: UUID) -> Bool {
+        guard directFollowUps.first?.message.id == id else { return false }
+        directFollowUps.removeFirst()
+        return true
+    }
+
     private var drainingDirectFollowUps = false
 
     package var hasDirectFollowUps: Bool {
@@ -916,10 +1023,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         directFollowUps.count >= 8
     }
 
-    package func enqueueDirectFollowUp(_ submit: @escaping DirectFollowUp) -> Bool {
+    package func enqueueDirectFollowUp(_ message: AgentChatItem = .user(""), submit: @escaping DirectFollowUp) -> Bool {
         guard !directFollowUpQueueIsFull else { return false }
         let wasIdle = !hasDirectFollowUps
-        directFollowUps.append(submit)
+        directFollowUps.append((message, persistentSessionBindingIdentity, submit))
         if wasIdle {
             noteMonitorObservationInputsChanged()
         } else {
@@ -948,16 +1055,16 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 drainingDirectFollowUps = false
                 if directFollowUps.isEmpty { noteMonitorObservationInputsChanged() }
             }
-            while !directFollowUps.isEmpty, canDrainDirectFollowUps {
-                // Consume before suspension. Even an indeterminate write must never be retried.
-                let submit = directFollowUps.removeFirst()
-                await submit()
+            while let head = directFollowUps.first, canDrainDirectFollowUps {
+                await head.submit()
+                // A stale writer can no longer recover or dispatch this message.
+                takeDirectFollowUp(head.message.id)
             }
         }
     }
 
     /// Asks the presenter to send waiting composer messages. It decides whether the moment is safe.
-    package var onSteerWhenReady: ((AgentTabSession) -> Void)?
+    package var onSteerWhenReady: SessionCallback?
     private var readyMessageCheckScheduled = false
 
     private var hasMessageToSteer: Bool {
@@ -1272,7 +1379,15 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             }
     }
 
-    package var acpSteeringAttemptLedger: AgentACPSteeringAttemptLedger?
+    package var acpSteeringAttemptLedger: AgentACPSteeringAttemptLedger? {
+        didSet {
+            guard oldValue !== acpSteeringAttemptLedger else { return }
+            oldValue?.onSlotReleased = nil
+            acpSteeringAttemptLedger?.onSlotReleased = { [weak self] in
+                self?.noteMonitorObservationInputsChanged()
+            }
+        }
+    }
     package var pendingACPSteeringInstructions: [ACPSteeringInstruction] = [] {
         didSet {
             if oldValue.count != pendingACPSteeringInstructions.count {
@@ -1509,7 +1624,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     /// Recompute an existing window immediately when its model or provider changes.
-    private let reconcileContextWindowForIdentity: @MainActor (AgentTabSession) -> Void
+    private let reconcileContextWindowForIdentity: SessionCallback
 
     package var selectedReasoningEffortRaw: String?
     /// Session-owned Claude effort; shared preferences only seed a missing selection.
@@ -1621,8 +1736,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var codexRolloutPath: String?
     package var codexModel: String?
     package var codexReasoningEffort: String?
-    @Published package var codexContextUsage: AgentContextUsage? = nil
-    @Published package var contextUsageSnapshot: ContextUsageSnapshot? = nil {
+    package var codexContextUsage: AgentContextUsage? = nil {
+        didSet { stateChangeSignal.send(()) }
+    }
+    package var contextUsageSnapshot: ContextUsageSnapshot? = nil {
         didSet {
             if contextUsageSnapshot == nil {
                 batchingContextVouchSignals {
@@ -1633,6 +1750,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 // No stored count is left for a vouch to describe.
                 vouchedContextCount = nil
             }
+            contextUsageSnapshotDidChangeSignal.send(())
+            stateChangeSignal.send(())
         }
     }
 
@@ -1906,7 +2025,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             : acpController?.steersWithoutCancellingPrompt == true
     }
 
-    /// An attempt takes one steer at a time, and a rolled-over steer goes before newer input.
+    /// Cancel-first attempts hold one steer until turn end; non-cancelling attempts release `inFlight`
+    /// once the wire write is confirmed. A rolled-over steer still goes before newer input.
     package var acpSteerSlotIsTaken: Bool {
         acpSteeringAttemptLedger?.inFlight != nil || acpSteeringAttemptLedger?.phase == .awaitingTerminal
             || pendingInstructions.contains { $0.acpManagedContext != nil }
@@ -1995,7 +2115,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 || oldValue.isStagedForSend != pendingHandoff.isStagedForSend
             {
                 noteMonitorObservationInputsChanged()
-                objectWillChange.send()
+                stateChangeSignal.send(())
             }
         }
     }
@@ -2031,7 +2151,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Notes need the same ownership proof, but not the expired compact-start deadline.
     package var selfCompactNoteOwnerIsCurrent: AgentDispatchCondition?
 
-    @MainActor
     package func selfCompactNoteDispatchIsCurrent(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
         guard (selfCompactNoteOwnerIsCurrent ?? selfCompactDispatchIsCurrent)?() != false else {
             selfCompactNativeCompletion?.cancelUnattemptedNoteIfOwnerLost(dispatchID)
@@ -2057,7 +2176,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// Persistence
     /// Synchronous derived-index maintenance for the runtime store owning this live object.
-    package var persistentSessionBindingDidChange: ((_ discardedRecovery: Bool) -> Void)?
+    package var persistentSessionBindingDidChange: BoolCallback?
     /// Process-local Oracle lifetime is independent of run attempts and parent provider teardown.
     package var oracleBackgroundOwner: OracleBackgroundInvocationRegistry.Owner?
     package var oracleBackgroundDrain: Task<Void, Never>?
@@ -2077,10 +2196,14 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package private(set) var persistenceMutationGeneration: UInt64 = 0
     package var saveRequestGeneration: UInt64 = 0
-    @Published package var parentSessionID: UUID? {
+    package var parentSessionID: UUID? {
         didSet {
             if parentSessionID != nil { oversight.overseerActivation = nil }
             if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID) }
+            if oldValue != parentSessionID {
+                parentSessionIDDidChangeSignal.send(parentSessionID)
+                stateChangeSignal.send(())
+            }
         }
     }
 
@@ -2092,7 +2215,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             || pendingSupersedingTurnCompletions > 0 || hasBindingBlockingInteraction
             || !codexFallbackQueue.isEmpty || codexFallbackDispatchInFlight != nil
             || !pendingInstructions.isEmpty || !pendingClaudeSteeringInstructions.isEmpty
-            || !pendingACPSteeringInstructions.isEmpty || isSettlingACPBackgroundCompaction
+            || !pendingACPSteeringInstructions.isEmpty || isSettlingACPBackgroundCompaction || hasDirectFollowUps
     }
 
     package var createdByOverseerSessionID: UUID? {
@@ -2109,6 +2232,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var hasLoadedPersistedState: Bool = false {
         didSet {
             if oldValue != hasLoadedPersistedState {
+                checkoutDidChange?()
                 noteMonitorObservationInputsChanged()
                 AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
             }
@@ -2150,7 +2274,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package init(
         tabID: UUID,
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
-        reconcileContextWindow: @escaping @MainActor (AgentTabSession) -> Void
+        reconcileContextWindow: @escaping SessionCallback
     ) {
         self.tabID = tabID
         self.perfRecorder = perfRecorder
@@ -2318,11 +2442,18 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// A negative lifecycle fact read from the holding runtime scopes, not another writer or a
     /// replacement for the earned restoration proof. Installation/removal follows scope membership.
-    package var workspaceAdoptionPending: @MainActor () -> Bool = { false }
+    package var workspaceAdoptionPending: Predicate = { false }
 
     package var unboundConversationOrigin: LocalConversationOrigin?
 
-    @Published package var activeCreationSaveOwnerID: UUID?
+    package var activeCreationSaveOwnerID: UUID? {
+        didSet {
+            if oldValue != activeCreationSaveOwnerID {
+                notifyRestorationRecoveryNoticeIfChanged()
+                stateChangeSignal.send(())
+            }
+        }
+    }
 
     /// The fresh writer owns an unbound tab until the first acknowledged transcript.
     /// Only this creation owner may publish its ID, including on a configured retry.
@@ -2341,8 +2472,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var unpublishedCarrier: PendingCarrier?
 
     #if DEBUG
-        package var test_beforeQuietMetadataSeal: (() -> Void)?
-        package var test_observeQuietSealEligibility: ((Bool) -> Void)?
+        package var test_beforeQuietMetadataSeal: VoidCallback?
+        package var test_observeQuietSealEligibility: BoolCallback?
         /// Actual member validation/write visits; excludes source-boundary lookup and array CoW.
         package var test_quietMetadataVisitedItems = 0
     #endif

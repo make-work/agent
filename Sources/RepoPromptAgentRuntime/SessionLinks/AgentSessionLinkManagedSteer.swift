@@ -58,7 +58,7 @@ package final class AgentSessionLinkManagedSteerSink {
     package func awaitOutcome(timeoutSeconds: TimeInterval?) async -> AgentSessionLinkManagedSteerOutcome {
         if let outcome { return outcome }
         let timeout = timeoutSeconds.map { seconds in
-            Task { @MainActor [weak self] in
+            Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(max(0.1, seconds) * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 self?.resolve(.unconfirmed(

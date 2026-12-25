@@ -80,6 +80,12 @@ extension AgentModeViewModel {
         return .refused(loaded.operationAdmissionFailureMessage ?? unavailable)
     }
 
+    /// Tab-ID recovery entry point decoupled from live `AgentTabSession` references in views.
+    func prepareUnavailableTabClose(tabID: UUID, retry: AgentTranscriptRetryTarget? = nil) async -> AgentUnavailableTabClose? {
+        guard let session = sessions[tabID] else { return nil }
+        return await prepareUnavailableTabClose(for: session, retry: retry)
+    }
+
     /// Only the interactive recovery action may offer an archive instead of removal.
     /// Sidebar deletion and bulk operations still require absence of all Chat history.
     func prepareUnavailableTabClose(for session: TabSession, retry: AgentTranscriptRetryTarget? = nil) async -> AgentUnavailableTabClose? {
@@ -152,7 +158,7 @@ extension AgentModeViewModel {
               let binding = session.persistentSessionBindingIdentity,
               !OracleBackgroundInvocationRegistry.shared.hasLiveOwner(.init(workspaceID: workspace.id, binding: binding)),
               !session.isDirty, session.items.isEmpty, session.transcript.turns.isEmpty,
-              session.draftText.isEmpty, tabDraftText[tabID, default: ""].isEmpty,
+              session.draftText.isEmpty, tabDraftText[tabID]?.isEmpty != false,
               draftRestorationLedger.tabs[tabID]?.pendingFragments.isEmpty != false,
               session.pendingFileAttachments.isEmpty, session.pendingTaggedFileAttachments.isEmpty,
               session.attachmentsPendingProviderConsumptionCleanup.isEmpty, session.attachmentTurnState == .idle,

@@ -28,11 +28,16 @@ package struct ApplyEditsService {
                 EditFlowPerf.Stage.ApplyEdits.hostWrite,
                 EditFlowPerf.Dimensions(fileBytes: result.updatedText.utf8.count, appliedCount: result.editsApplied)
             ) {
-                try await host.writeText(
-                    path: request.path,
-                    content: result.updatedText,
-                    overwrite: previewResult.exists
-                )
+                // A rewrite replaces the file whatever it holds. Any other edit was worked out from
+                // the text just read and would undo a change made since.
+                switch (request.mode, previewResult.originalText) {
+                case (.rewrite, _), (_, nil):
+                    try await host.writeText(path: request.path, content: result.updatedText, overwrite: previewResult.exists)
+                case let (_, originalText?):
+                    try await host.writeTextIfUnchanged(
+                        path: request.path, content: result.updatedText, expectedOriginalText: originalText
+                    )
+                }
             }
         }
 

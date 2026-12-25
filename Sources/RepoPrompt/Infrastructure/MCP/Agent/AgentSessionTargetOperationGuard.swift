@@ -130,10 +130,7 @@ enum AgentSessionTargetOperationGuard {
         if await hasAuthoritativeAgentRunPurpose(metadata: metadata) { return true }
         // No authoritative purpose survived; fall back to server-installed run routing.
         guard let targetWindow else { return false }
-        return targetWindow.mcpServer.hasExactRunScopedTabContext(
-            route: targetWindow.mcpServer.routeResources,
-            metadata: metadata
-        )
+        return targetWindow.mcpServer.routeResources.runRouteBindings.hasExactRunScopedBinding(metadata: metadata)
     }
 
     /// The captured/live/cached run-purpose triple, reconciled with a rehydration attempt.

@@ -16,13 +16,21 @@ final class AgentSessionMCPRuntime {
     /// Boxed storage preserves the runtime-sized task-local contract (#1039).
     nonisolated static let epochTransitionToken = BoxedTaskLocal<UUID?>(nil)
 
+    typealias AsyncHook = @MainActor () async -> Void
+    typealias SessionAsyncHandler = @MainActor (AgentTabSession) async -> Void
+    typealias OwnershipAdmissionValidator = @MainActor (ControlActivationOwnership) throws -> Void
+
     #if DEBUG
-        var test_afterEpochBegan: (@MainActor () async -> Void)?
-        var test_afterMCPControlActivation: (@MainActor (AgentTabSession) async -> Void)?
+        var test_afterEpochBegan: AsyncHook?
+        var test_afterMCPControlActivation: SessionAsyncHandler?
         var test_afterMCPControlRegistration: (@MainActor (UUID) async -> Void)?
-        var test_afterMCPControlSetupAwait: (@MainActor (AgentTabSession) async -> Void)?
-        var test_afterMCPControlDetached: (@MainActor (AgentTabSession) async -> Void)?
+        var test_afterMCPControlSetupAwait: SessionAsyncHandler?
+        var test_afterMCPControlDetached: SessionAsyncHandler?
     #endif
+
+    static func isMCPResidentAppOwned(_ session: AgentTabSession) -> Bool {
+        session.parentSessionID == nil && !session.isMCPOriginated && session.mcpControlContext == nil
+    }
 
     enum ControlActivationOwnership {
         case resident
@@ -32,7 +40,7 @@ final class AgentSessionMCPRuntime {
         func matches(_ session: AgentTabSession) -> Bool {
             switch self {
             case .resident:
-                AgentModeViewModel.isMCPResidentAppOwned(session)
+                AgentSessionMCPRuntime.isMCPResidentAppOwned(session)
             case let .installed(context, generation):
                 session.mcpControlContext == context && session.mcpControlActivationGeneration == generation
             }
@@ -181,7 +189,7 @@ final class AgentSessionMCPRuntime {
         #if DEBUG
             let afterEpoch = test_afterEpochBegan
         #else
-            let afterEpoch: (@MainActor () async -> Void)? = nil
+            let afterEpoch: AsyncHook? = nil
         #endif
         await prepareRunEpoch(
             session: session, stopFence: stopFence,
@@ -259,12 +267,12 @@ final class AgentSessionMCPRuntime {
 
         private let activationID: UUID
         private let activationGeneration: UInt64
-        private let cancelInstalledRun: (AgentTabSession) async -> Void
+        private let cancelInstalledRun: SessionAsyncHandler
         private(set) var cancellationRequested = false
 
         init(
             writer: AgentSessionRuntimeStore.Writer,
-            activationID: UUID, cancelInstalledRun: @escaping (AgentTabSession) async -> Void
+            activationID: UUID, cancelInstalledRun: @escaping SessionAsyncHandler
         ) {
             self.writer = writer
             self.activationID = activationID
@@ -304,7 +312,7 @@ final class AgentSessionMCPRuntime {
     /// store retains the originating writer before suspension; setup never acquires a successor.
     func registerControlActivation(
         command: AgentSessionRuntimeStore.Command, activationID: UUID,
-        revalidateAdmission: () throws -> Void
+        revalidateAdmission: @MainActor () throws -> Void
     ) async throws -> ControlRegistration {
         let writer = command.writer
         guard writer.scope === scope, command.isCurrent, let execution = writer.scope.execution else {
@@ -362,8 +370,8 @@ final class AgentSessionMCPRuntime {
         stopFence: AgentRunStartStopFence,
         transitionToken: UUID?,
         store: DomainAgentRunSessionStore,
-        cancelInstalledRun: @escaping @MainActor (AgentTabSession) async -> Void,
-        afterEpochBegan: (@MainActor () async -> Void)? = nil
+        cancelInstalledRun: @escaping SessionAsyncHandler,
+        afterEpochBegan: AsyncHook? = nil
     ) async {
         guard let scope, let command = try? scope.admit(session: session) else { return }
         defer { withExtendedLifetime(command) {} }
@@ -488,19 +496,38 @@ final class AgentSessionMCPRuntime {
     }
 
     struct Metadata {
-        let sessionName: (AgentTabSession, UUID) -> String?
-        let parentIsWorktreeBound: (UUID) -> Bool?
+        let sessionName: @MainActor (AgentTabSession, UUID) -> String?
+        let parentIsWorktreeBound: @MainActor (UUID) -> Bool?
+    }
+
+    /// Main-only metadata facts passed in as plain values so MCP snapshot generation never needs
+    /// to call back into `@MainActor` window/workspace state.
+    struct SnapshotMetadata: Equatable, Sendable {
+        var sessionNamesByTabID: [UUID: String] = [:]
+        var sessionNamesBySessionID: [UUID: String] = [:]
+        var parentWorktreeBoundBySessionID: [UUID: Bool] = [:]
+    }
+
+    struct ProvisionalClaimKey: Hashable, Sendable {
+        let workspaceID: UUID
+        let sessionID: UUID
     }
 
     private weak var scope: AgentSessionRuntimeStore.Scope?
     var metadata: Metadata?
+    var snapshotMetadata = SnapshotMetadata()
     /// Recovery claims are runtime state. The workspace check remains a read-only resource
     /// input until the window-free catalog host is installed; it never selects a writer.
     var outstandingProvisionalTargets: [UUID: AgentModeViewModel.MCPSessionTarget] = [:]
-    var workspaceHasProvisionalClaim: ((UUID, UUID) -> Bool)?
+    var activeWorkspaceProvisionalClaims: Set<ProvisionalClaimKey> = []
+    var workspaceHasProvisionalClaim: (@MainActor (UUID, UUID) -> Bool)?
 
     func settledSession(for writer: AgentSessionRuntimeStore.Writer) -> AgentTabSession? {
         guard writer.scope === scope, writer.isCurrent,
+              !activeWorkspaceProvisionalClaims.contains(.init(
+                  workspaceID: writer.identity.workspaceID,
+                  sessionID: writer.identity.sessionID
+              )),
               workspaceHasProvisionalClaim?(writer.identity.workspaceID, writer.identity.sessionID) != true,
               !outstandingProvisionalTargets.values.contains(where: { target in
                   target.sessionID == writer.identity.sessionID
@@ -533,7 +560,7 @@ final class AgentSessionMCPRuntime {
     var delegatedAgentRunOracleReviewContextsByKey: [AgentRunOracleReviewKey: DelegatedAgentRunOracleReviewContext] = [:]
     #if DEBUG
         var test_terminalPublicationOverride: ((AgentRunTerminalCommitRevision, AgentRunEpochTransitionKind?, AgentTabSession) async -> AgentRunTerminalPublicationResult)?
-        var test_afterDomainTerminalPublication: (@MainActor () async -> Void)?
+        var test_afterDomainTerminalPublication: AsyncHook?
     #endif
 
     init(scope: AgentSessionRuntimeStore.Scope) {
@@ -550,10 +577,11 @@ final class AgentSessionMCPRuntime {
     func installStateObservation(for session: AgentTabSession) {
         session.mcpStateObservationCancellable?.cancel()
         let publishers: [AnyPublisher<Void, Never>] = [
-            session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$runningStatusText.map { _ in () }.eraseToAnyPublisher()
+            session.runStateDidChangeSignal.map { _ in () }.eraseToAnyPublisher(),
+            session.runningStatusTextDidChangeSignal.eraseToAnyPublisher(),
+            session.contextUsageSnapshotDidChangeSignal.eraseToAnyPublisher()
         ] + session.interactionStatePublishers(includeHookGate: true) + [
-            session.$items.map { _ in () }.eraseToAnyPublisher()
+            session.itemsDidChangeSignal.eraseToAnyPublisher()
         ]
         session.mcpStateObservationCancellable = Publishers.MergeMany(publishers)
             .sink { [weak self, weak session] _ in
@@ -563,7 +591,7 @@ final class AgentSessionMCPRuntime {
     }
 
     func makeBindingObservationHooks(
-        providerResolvedDefaultModel: @escaping (AgentTabSession, UUID, String, AgentRunOwnership) -> Void
+        providerResolvedDefaultModel: @escaping @MainActor (AgentTabSession, UUID, String, AgentRunOwnership) -> Void
     ) -> AgentModeRunService.RunBindingObservationHooks {
         .init(
             updateBindings: { [self] session in
@@ -753,7 +781,10 @@ final class AgentSessionMCPRuntime {
             }
         }()
         let resolvedSessionID = context.sessionID
-        let resolvedSessionName: String? = metadata?.sessionName(session, resolvedSessionID) ?? "Agent Session"
+        let resolvedSessionName: String? = snapshotMetadata.sessionNamesBySessionID[resolvedSessionID]
+            ?? snapshotMetadata.sessionNamesByTabID[session.tabID]
+            ?? metadata?.sessionName(session, resolvedSessionID)
+            ?? "Agent Session"
         let providerRunID: UUID? = if canonicalTerminalState != nil {
             canonicalProviderRunID ?? AgentModeProcessRunIdentity.mostRecentTranscriptProcessRunID(for: session)
         } else if status.isTerminal {
@@ -804,7 +835,8 @@ final class AgentSessionMCPRuntime {
             // Publishes whether the parent holds bindings so an unbound task-aware child can be
             // flagged in start/poll responses (#400). Unresolvable parents stay `nil`.
             parentIsWorktreeBound: session.parentSessionID.flatMap { parentSessionID in
-                metadata?.parentIsWorktreeBound(parentSessionID)
+                snapshotMetadata.parentWorktreeBoundBySessionID[parentSessionID]
+                    ?? metadata?.parentIsWorktreeBound(parentSessionID)
             }
         )
     }
@@ -965,9 +997,16 @@ final class AgentSessionMCPRuntime {
 
     func mcpPendingInteraction(for session: AgentTabSession) -> AgentRunMCPSnapshot.Interaction? {
         if let request = session.pendingCodexHookReview {
+            let strictModeEnabled: Bool = if let interactions = scope?.installedInteractions,
+                                             interactions.hasCodexHookApprovalStrictModePolicy
+            {
+                interactions.isCodexHookApprovalStrictModeEnabled(for: session)
+            } else {
+                codexCoordinator?.isCodexHookApprovalStrictModeEnabled(for: session) ?? true
+            }
             return mcpCodexHookInteraction(
                 for: request,
-                strictModeEnabled: codexCoordinator?.isCodexHookApprovalStrictModeEnabled(for: session) ?? true
+                strictModeEnabled: strictModeEnabled
             )
         }
         if let review = session.pendingWorktreeMergeReview {
@@ -1110,7 +1149,7 @@ final class AgentSessionMCPRuntime {
         return nil
     }
 
-    static func askUserInteractionSnapshot(_ interaction: AgentAskUserInteraction) -> AgentRunMCPSnapshot.Interaction {
+    nonisolated static func askUserInteractionSnapshot(_ interaction: AgentAskUserInteraction) -> AgentRunMCPSnapshot.Interaction {
         .init(
             id: interaction.id,
             kind: .question,
@@ -1231,6 +1270,7 @@ final class AgentSessionMCPRuntime {
         for session: AgentTabSession,
         store: DomainAgentRunSessionStore = AgentRunSessionStore.shared
     ) {
+        AgentsMapLiveStateProjection.noteSessionStateChanged()
         guard let publish = observedStatePublication(for: session, store: store) else { return }
         Task { await publish() }
     }
@@ -1242,7 +1282,7 @@ final class AgentSessionMCPRuntime {
 
     private func observedStatePublication(
         for session: AgentTabSession, store: DomainAgentRunSessionStore
-    ) -> (@MainActor () async -> Void)? {
+    ) -> AsyncHook? {
         guard !session.terminalCommitInProgress else { return nil }
         // Terminal waiter publication is owned exclusively by AgentRunTerminalCommitBarrier.
         // Legacy/special-purpose state changes without a canonical revision must not race it.
@@ -1428,7 +1468,7 @@ final class AgentSessionMCPRuntime {
         guard let scope, scope.sessions[session.tabID] === session else { return }
         let tabID = session.tabID
         let binding = session.currentRestorationBindingToken
-        Task { @MainActor [self, scope, session] in
+        Task { [self, scope, session] in
             guard matchesObservedControl(
                 session: session, scope: scope, binding: binding, sessionID: snapshot.sessionID, context: context
             )

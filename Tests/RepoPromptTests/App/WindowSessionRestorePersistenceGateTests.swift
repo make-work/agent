@@ -267,6 +267,112 @@ final class WindowSessionRestorePersistenceGateTests: XCTestCase {
         XCTAssertEqual(gate.takeFlushableDeferredReason(), "focusChanged:true")
         XCTAssertTrue(gate.shouldPersistNow(reason: "workspaceSwitch"))
     }
+
+    private struct OffMainTabSessionOutcome: Sendable, Equatable {
+        let notices: [AgentSessionRestorationRecoveryNotice?]
+        let runStateCallbacks: Int
+        let sourceItemCallbacks: Int
+        let presentationRefreshes: Int
+        let presentationRunStateEvents: Int
+    }
+
+    /// Blocked-main readiness check for W3-D. Skipped until W4 switches session runtimes
+    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
+    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    func testTabSessionCallbacksPresentationAndRecoveryNoticeCompleteWithMainBlocked() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
+        )
+
+        let releaseMain = DispatchSemaphore(value: 0)
+        defer { releaseMain.signal() }
+
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                entered.resume()
+                _ = releaseMain.wait(timeout: .now() + 5)
+            }
+        }
+
+        let outcome = await Task.detached {
+            await Self.runOffMainTabSessionScenario()
+        }.value
+
+        XCTAssertEqual(
+            outcome.notices,
+            [
+                .restoration(
+                    message: "This session's saved conversation is unavailable. Its identity has been preserved.",
+                    offersClose: true
+                ),
+                nil
+            ]
+        )
+        XCTAssertEqual(outcome.runStateCallbacks, 1)
+        XCTAssertEqual(outcome.sourceItemCallbacks, 1)
+        XCTAssertEqual(outcome.presentationRefreshes, 1)
+        XCTAssertEqual(outcome.presentationRunStateEvents, 1)
+    }
+
+    @MainActor
+    private static func runOffMainTabSessionScenario() async -> OffMainTabSessionOutcome {
+        let store = AgentSessionRuntimeStore(
+            deletionStatus: { _ in .live },
+            reconcileContextWindow: { _ in }
+        )
+        let scope = store.makeScope()
+        let workspaceID = UUID()
+        let sessionID = UUID()
+        let session = scope.makeSession(tabID: UUID())
+        session.installPersistentSessionBinding(
+            .init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID)
+        )
+        scope.installSession(session)
+
+        var notices: [AgentSessionRestorationRecoveryNotice?] = []
+        var runStateCallbacks = 0
+        var sourceItemCallbacks = 0
+        var presentationRefreshes = 0
+        var presentationRunStateEvents = 0
+
+        let attachment = scope.presentation.attach(
+            session,
+            sink: .init(
+                activityChanged: { _, _ in },
+                refresh: { _, _, _ in presentationRefreshes += 1 },
+                turnComplete: { _ in },
+                turnFailed: { _, _ in },
+                runState: { _ in presentationRunStateEvents += 1 }
+            )
+        )
+        defer { scope.presentation.detach(attachment) }
+
+        session.onRestorationRecoveryNoticeChanged = { updated in
+            notices.append(updated.restorationRecoveryNotice)
+        }
+        session.onRunStateChanged = { _ in
+            runStateCallbacks += 1
+            scope.presentation.runStateChanged(session)
+        }
+        session.onSourceItemsChanged = { _, _ in
+            sourceItemCallbacks += 1
+            scope.presentation.requestUIRefresh(for: session, urgent: true)
+        }
+
+        session.recordRestorationTerminal(.missingPayload)
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.runState = .running
+        session.appendItem(.user("Off-main turn", sequenceIndex: session.nextSequenceIndex))
+
+        return OffMainTabSessionOutcome(
+            notices: notices,
+            runStateCallbacks: runStateCallbacks,
+            sourceItemCallbacks: sourceItemCallbacks,
+            presentationRefreshes: presentationRefreshes,
+            presentationRunStateEvents: presentationRunStateEvents
+        )
+    }
 }
 
 @MainActor
@@ -4018,6 +4124,114 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             }
             let actual = manager.allWindows.compactMap { manager.recordWorkspaceSwitch(forWindowID: $0.windowID, to: workspace) }
             XCTAssertEqual(actual, expected)
+        }
+
+        func testClosingWindowDuringActiveRestoreFlushesDiskWhilePreservingUnopenedSlots() async throws {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("WindowCloseFlushDuringRestore-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let sessionURL = directory.appendingPathComponent("windowSessions.json")
+
+            let closingWorkspaceID = UUID()
+            let unopenedWorkspaceID = UUID()
+            let initialEntries = [
+                WindowSessionEntry(
+                    windowKind: .standard,
+                    workspaceID: closingWorkspaceID,
+                    workspaceName: "Closing",
+                    isSystemWorkspace: false,
+                    isEphemeral: false,
+                    primaryRepoPath: nil,
+                    lastFocused: true,
+                    workspaceInstanceNumber: 1
+                ),
+                WindowSessionEntry(
+                    windowKind: .standard,
+                    workspaceID: unopenedWorkspaceID,
+                    workspaceName: "StillUnopened",
+                    isSystemWorkspace: false,
+                    isEphemeral: false,
+                    primaryRepoPath: nil,
+                    lastFocused: false,
+                    workspaceInstanceNumber: 1
+                )
+            ]
+            try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: initialEntries)).write(to: sessionURL)
+
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: sessionURL,
+                startupRestorePolicy: .allSavedWindows,
+                restoreConfiguration: .init(
+                    slotOpenTimeout: .seconds(30),
+                    launchWindowGrace: .zero,
+                    settleDeadline: .seconds(60)
+                ),
+                openMainWindow: { _ in
+                    // Keep the second slot opening/unclaimed so startup restore stays in `.opening`.
+                }
+            )
+            addTeardownBlock { @MainActor in
+                manager.setTerminatingForTesting(true)
+                for window in manager.allWindows {
+                    window.beginClose()
+                    await window.tearDown()
+                    manager.unregisterWindowState(window)
+                }
+                try? FileManager.default.removeItem(at: directory)
+            }
+
+            let launch = WindowState(openIntentOverride: .some(nil), windowStatesManager: manager)
+            manager.registerWindowState(launch)
+            manager.loadWindowRestoreSessionIfNeeded()
+
+            try await AsyncTestWait.waitUntil("first slot claimed while second remains pending") {
+                manager.restoreCoordinatorPhaseForTesting == .opening
+                    && launch.protectedRestoreEntryForTesting?.workspaceID == closingWorkspaceID
+                    && manager.restoreCoordinator.persistenceGate.isRestoreInProgress
+            }
+
+            // Close the first window while restore is still active for the second slot.
+            manager.markWindowAsExplicitlyClosing(windowID: launch.windowID)
+            manager.unregisterWindowState(launch)
+            await launch.tearDown()
+
+            try await AsyncTestWait.waitUntil("windowSessions.json flushed on close during active restore") {
+                guard let data = try? Data(contentsOf: sessionURL),
+                      let decoded = try? JSONDecoder().decode(WindowSessionSnapshot.self, from: data)
+                else { return false }
+                return decoded.windows.map(\.workspaceID) == [unopenedWorkspaceID]
+            }
+
+            let persisted = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
+            XCTAssertEqual(persisted.windows.map(\.workspaceID), [unopenedWorkspaceID])
+        }
+
+        func testDiskWriterOrderingSequenceIgnoresStaleOutOfOrderImmediateWrites() async throws {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("WindowSessionOrdering-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+            let sessionURL = directory.appendingPathComponent("windowSessions.json")
+
+            let writer = WindowSessionDiskWriter(fileURL: sessionURL)
+            let newer = WindowSessionSnapshot(version: 6, windows: [])
+            let older = WindowSessionSnapshot(version: 6, windows: [
+                WindowSessionEntry(
+                    windowKind: .standard,
+                    workspaceID: UUID(),
+                    workspaceName: "StaleClosedWindow",
+                    isSystemWorkspace: false,
+                    isEphemeral: false,
+                    primaryRepoPath: nil,
+                    lastFocused: true
+                )
+            ])
+
+            await writer.writeImmediately(newer, orderingSequence: 2)
+            await writer.writeImmediately(older, orderingSequence: 1)
+
+            let persisted = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
+            XCTAssertTrue(persisted.windows.isEmpty)
         }
     }
 #endif

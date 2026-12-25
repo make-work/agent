@@ -200,12 +200,12 @@ enum CodexComputerUseWorkflow {
     /// Spawn independently revalidates the executable even after cached admission.
     @MainActor
     final class RuntimeAdmissionPreflight {
-        private let load: () async -> String?
+        private let load: @Sendable () async -> String?
         private var pending: Task<String?, Never>?
         private var hasResult = false
         private var message: String?
 
-        init(load: @escaping () async -> String? = { await CodexComputerUseWorkflow.preflightRuntimeRequirement() }) {
+        init(load: @escaping @Sendable () async -> String? = { await CodexComputerUseWorkflow.preflightRuntimeRequirement() }) {
             self.load = load
         }
 
@@ -267,7 +267,7 @@ enum CodexComputerUseWorkflow {
 
     private static let approvalLogger = Logger(subsystem: "com.repoprompt.agents", category: "CodexComputerUse")
 
-    enum ApprovalDecisionPath: String {
+    enum ApprovalDecisionPath: String, Sendable {
         case mcpElicitation
         case permissions
         case approval

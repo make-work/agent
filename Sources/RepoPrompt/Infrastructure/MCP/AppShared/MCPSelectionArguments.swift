@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptFoundation
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 /// Shared wire arguments for selection on both app route kinds.
 enum MCPSelectionArguments {
@@ -193,6 +194,40 @@ enum MCPSelectionArguments {
 }
 
 extension MCPSelectionArguments {
+    /// Explains to an outside app why none of its paths matched.
+    static func unmatchedPathsHint(
+        _ paths: [String], operation: String, lookupContext: WorkspaceLookupContext, store: WorkspaceFileContextStore
+    ) async -> String {
+        let trimmed = paths.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let roots = await store.rootRefs(scope: lookupContext.rootScope)
+        if roots.isEmpty {
+            return "No workspace is currently loaded in this window. Use the 'manage_workspaces' tool with action: 'list' to see available workspaces, then action: 'switch' to load one."
+        }
+
+        let displayRoots = lookupContext.bindingProjection?.visibleLogicalRootRefs ?? roots
+        let rootSummaries = displayRoots.map { "\($0.name) → \($0.fullPath)" }.joined(separator: "; ")
+
+        var outside: [String] = []
+        for path in trimmed where path.hasPrefix("/") {
+            let standardized = StandardizedPath.absolute(lookupContext.translateInputPath(path))
+            let under = roots.contains {
+                standardized == $0.standardizedFullPath
+                    || StandardizedPath.isDescendant(standardized, of: $0.standardizedFullPath)
+            }
+            if !under { outside.append(path) }
+        }
+
+        var lines: [String] = []
+        lines.append("No provided paths matched any files or folders for '\(operation)'.")
+        lines.append("Loaded roots: \(rootSummaries)")
+        lines.append("Provide either: (a) Root-name + relative path (e.g., 'Root/Sub/Path.swift'), or (b) a full absolute path under a loaded root.")
+        if !outside.isEmpty {
+            let sample = outside.prefix(2).joined(separator: ", ")
+            lines.append("Not under any loaded root: \(sample)")
+        }
+        return lines.joined(separator: " ")
+    }
+
     static func rejectRemovedCodeMapRequest(op: String, mode: String) throws {
         guard mode != "codemap_only", op != "promote", op != "demote" else {
             throw MCPError.invalidParams(codeMapsRemovedMCPMessage)

@@ -3,6 +3,8 @@ import RepoPromptAgentRuntime
     import Darwin
     import Foundation
     import RepoPromptACPProviders
+    import RepoPromptAgentProviderContracts
+    import RepoPromptAIContracts
     @testable import RepoPromptApp
     import RepoPromptDomainRuntime
     import RepoPromptSettingsCore
@@ -955,6 +957,92 @@ import RepoPromptAgentRuntime
                 }
                 cursor = range.upperBound
             }
+        }
+
+        @MainActor
+        func testBannerProjectionAndActionTargetUsePlainValuesWithoutLiveSessionExposure() throws {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let runtime = scope.handoff
+            let tabID = UUID()
+            XCTAssertNil(runtime.providerSwitchBannerProjection(
+                forTabID: tabID,
+                presentedPreviewID: nil,
+                presentedPreview: nil,
+                backgroundOutcome: nil,
+                canDiscard: { _ in true }
+            ))
+
+            let session = AgentTabSession(tabID: tabID)
+            session.selectedAgent = .claudeCode
+            session.selectedModelRaw = "claude-sonnet-4-5"
+            session.providerSessionID = "claude-conv-1"
+            let binding = AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: UUID(), workspaceID: UUID())
+            session.installPersistentSessionBinding(binding)
+            scope.replaceSessions([tabID: session])
+
+            let holdID = UUID()
+            session.oversight.claudeContextAutoWakeHold = ClaudeContextAutoWakeHold(
+                id: holdID,
+                provider: .claudeCode,
+                failure: ClaudeTurnSizeFailure(kind: .inputContextRejected, source: .apiError, conversationID: "claude-conv-1"),
+                conversationID: "claude-conv-1"
+            )
+            session.pendingHandoff = .init(
+                payload: "retained-carrier",
+                sourceItemID: UUID(),
+                providerSwitchDelivery: .ready
+            )
+
+            let currentIdentity = AgentSessionHandoffRuntime.SessionIdentitySnapshot(
+                tabID: tabID,
+                sessionObjectID: ObjectIdentifier(session),
+                binding: session.currentRestorationBindingToken
+            )
+            let projection = try XCTUnwrap(runtime.providerSwitchBannerProjection(
+                forTabID: tabID,
+                presentedPreviewID: nil,
+                presentedPreview: currentIdentity,
+                backgroundOutcome: currentIdentity,
+                canDiscard: { _ in true }
+            ))
+            XCTAssertEqual(projection.tabID, tabID)
+            XCTAssertEqual(projection.binding, session.currentRestorationBindingToken)
+            XCTAssertTrue(projection.hasPendingDelivery)
+            XCTAssertFalse(projection.isUnconfirmed)
+            XCTAssertTrue(projection.canDiscard)
+            XCTAssertTrue(projection.isPreviewPresented)
+            XCTAssertTrue(projection.showBackgroundFailureOutcome)
+            XCTAssertEqual(projection.selectedAgentDisplayName, AgentProviderKind.claudeCode.displayName)
+            XCTAssertEqual(projection.claudeOverflow.state, .offerContinueFresh(holdID: holdID, isBusy: false))
+
+            session.pendingHandoff.providerSwitchDelivery = .sending
+            session.runState = .running
+            let unconfirmedProjection = try XCTUnwrap(runtime.providerSwitchBannerProjection(
+                forTabID: tabID,
+                presentedPreviewID: nil,
+                presentedPreview: nil,
+                backgroundOutcome: nil,
+                canDiscard: { _ in false }
+            ))
+            XCTAssertTrue(unconfirmedProjection.isUnconfirmed)
+            XCTAssertFalse(unconfirmedProjection.canDiscard)
+            XCTAssertFalse(unconfirmedProjection.isPreviewPresented)
+            XCTAssertFalse(unconfirmedProjection.showBackgroundFailureOutcome)
+            XCTAssertEqual(unconfirmedProjection.claudeOverflow.state, .offerContinueFresh(holdID: holdID, isBusy: true))
+
+            let actionTarget = try XCTUnwrap(runtime.captureProviderSwitchBannerActionTarget(forTabID: tabID))
+            XCTAssertTrue(runtime.matchesProviderSwitchBannerActionTarget(actionTarget))
+
+            session.pendingHandoff.awaitsLocalClaudeOverflowInput = true
+            XCTAssertFalse(runtime.matchesProviderSwitchBannerActionTarget(actionTarget))
+            let preparedProjection = try XCTUnwrap(runtime.providerSwitchBannerProjection(
+                forTabID: tabID,
+                presentedPreviewID: nil,
+                presentedPreview: nil,
+                backgroundOutcome: nil,
+                canDiscard: { _ in false }
+            ))
+            XCTAssertEqual(preparedProjection.claudeOverflow.state, .prepared)
         }
     }
 

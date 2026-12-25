@@ -571,9 +571,9 @@ extension AgentModeViewModel {
                 switch creationKind {
                 case let .oversightLane(creatorSessionID, _):
                     // Set provenance before configuration can dirty or save this fresh session.
-                    hydrated.createdByOverseerSessionID = creatorSessionID
+                    AgentSessionComposerSubmitRuntime.recordOverseerCreator(creatorSessionID, for: hydrated)
                 case .mcpControlled:
-                    hydrated.ownedSubagentOf = parentSessionID
+                    AgentSessionComposerSubmitRuntime.recordSubagentOwner(parentSessionID, for: hydrated)
                 case .human:
                     break
                 }
@@ -800,9 +800,7 @@ extension AgentModeViewModel {
                !workspace.stashedTabs.contains(where: { $0.tab.id == creation.session.tabID })
             {
                 cancelPersistedLoad(for: creation.session)
-                creation.session.saveDebounceTask?.cancel()
-                creation.session.saveDebounceTask = nil
-                creation.session.cancelEphemeralRuntimeState()
+                AgentSessionComposerSubmitRuntime.retireUnpublishedCreation(creation.session)
                 removeRuntimeSession(tabID: creation.session.tabID)
                 transcriptRestoration.removeTab(creation.session.tabID)
                 removePendingUIRefresh(for: creation.session.tabID)
@@ -1524,11 +1522,7 @@ extension AgentModeViewModel {
             guard stillOwnsRuntime() else { return }
         }
         cancelPersistedLoad(for: session)
-        session.cancelEphemeralRuntimeState()
-        session.derivedTranscriptRefreshGeneration &+= 1
-        session.derivedTranscriptRefreshTask?.cancel()
-        session.derivedTranscriptRefreshTask = nil
-        session.pendingDerivedTranscriptRefreshReason = nil
+        AgentSessionComposerSubmitRuntime.detachProvisionalTarget(session)
         guard stillOwnsRuntime() else { return }
         if let context = session.mcpControlContext, context.sessionID == sessionID {
             _ = await originatingMCP.deactivateControlContext(

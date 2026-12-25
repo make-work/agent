@@ -90,7 +90,7 @@ enum DelegationScopeRequestError: Error, Equatable {
 ///
 /// Held by `AgentSessionLinkRuntimeBridge.shared.delegationScopes`; it is not itself a singleton.
 @MainActor
-final class DelegationScopeRuntime: ObservableObject {
+final class DelegationScopeRuntime {
     enum PersistenceMode: Equatable {
         case requiresStore
         case ephemeral
@@ -104,8 +104,12 @@ final class DelegationScopeRuntime: ObservableObject {
         case terminating
     }
 
-    @Published private(set) var availability: Availability {
+    /// Main-actor UI state holder pushed plain snapshots from this runtime and `confirmations`.
+    let presentation = AgentSessionLinkPresentation()
+
+    private(set) var availability: Availability {
         willSet { if (availability == .terminating) != (newValue == .terminating) { ServerNetworkManager.catalogAdvertisementDidChange() } }
+        didSet { publishScopePresentation() }
     }
 
     var canUseAuthority: Bool {
@@ -143,12 +147,18 @@ final class DelegationScopeRuntime: ObservableObject {
     /// Bounded retention of decided requests so `scope_status` can still report them.
     static let maxRetainedRequests = 256
 
-    @Published private(set) var requests: [UUID: DelegationScopeRequest] = [:]
+    private(set) var requests: [UUID: DelegationScopeRequest] = [:] {
+        didSet { publishScopePresentation() }
+    }
+
     /// Requester sessions the user approved with "Grant all for this session". Later requests from
     /// these sessions are approved without another card until the user stops it, revokes one of the
     /// session's scopes, the session is deleted, or the app quits. Only the user-facing Grant all
     /// action adds to this set; no MCP argument can.
-    @Published private(set) var sessionWideApprovals: Set<UUID> = []
+    private(set) var sessionWideApprovals: Set<UUID> = [] {
+        didSet { publishScopePresentation() }
+    }
+
     /// Global user setting (Settings › Agent Permissions), on by default only in Minibrain Agent.
     /// When on, delegation requests are approved without a card. An agent cannot enable it via `app_settings`.
     static let autoApproveAllRequestsKey = OverseerGlobalAutoApprove.defaultsKey
@@ -163,11 +173,15 @@ final class DelegationScopeRuntime: ObservableObject {
     private(set) lazy var authorization = OverseerAuthorizationEngine(scopes: self)
 
     /// Bumped on every authority change so presentation can refresh.
-    @Published private(set) var revision: UInt64 = 0
+    private(set) var revision: UInt64 = 0 {
+        didSet { publishScopePresentation() }
+    }
 
     /// Separate continuity result. Grants save asynchronously; terminal decisions attempt a
     /// synchronous transaction before returning, without undoing the live denial on failure.
-    @Published private(set) var lastPersistenceOutcome: DelegationScopeWriteOutcome?
+    private(set) var lastPersistenceOutcome: DelegationScopeWriteOutcome? {
+        didSet { publishScopePresentation() }
+    }
 
     var persistenceFailed: Bool {
         lastPersistenceOutcome == .writeFailed || lastPersistenceOutcome == .blocked || lastPersistenceOutcome == .rejected || !rejectedOperations.isEmpty
@@ -214,8 +228,8 @@ final class DelegationScopeRuntime: ObservableObject {
             overseeInitialWaiters[id]?[id] != nil
         }
 
-        var test_scopeDecision: ((UUID, String) -> Void)?
-        var test_decisionDeliveryAttempted: ((DelegationDecisionDeliveryOutcome) -> Void)?
+        var test_scopeDecision: (@MainActor (UUID, String) -> Void)?
+        var test_decisionDeliveryAttempted: (@MainActor (DelegationDecisionDeliveryOutcome) -> Void)?
         var test_decisionStartRetryDelay: Duration?
         var test_pendingDecisionCount: Int {
             decisions.count
@@ -230,7 +244,10 @@ final class DelegationScopeRuntime: ObservableObject {
         var test_suppressDecisionDelivery = AppLaunchConfiguration.isUnitTestProcess
     #endif
     private var reservations: [UUID: DelegationScopeReservation] = [:]
-    private var requestOrder: [UUID] = []
+    private var requestOrder: [UUID] = [] {
+        didSet { publishScopePresentation() }
+    }
+
     private var requestIDByKey: [String: UUID] = [:]
     let persistenceMode: PersistenceMode
     private struct PendingSave {
@@ -243,15 +260,30 @@ final class DelegationScopeRuntime: ObservableObject {
         var earlierTerminalMutations: [OverseerContinuityMutation] = []
     }
 
-    private var pendingSaves: [PendingSave] = []
-    private var rejectedOperations: [UUID: String] = [:]
+    private var pendingSaves: [PendingSave] = [] {
+        didSet { publishScopePresentation() }
+    }
+
+    private var rejectedOperations: [UUID: String] = [:] {
+        didSet { publishScopePresentation() }
+    }
+
     private var queuedGrantIDs: Set<UUID> = []
     private var saveTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var retryDelay: UInt64 = 1
-    @Published private(set) var lastContinuityOperationID: UUID?
-    @Published private(set) var continuityRecoveryOffers: [DelegationScopeRecoveryOffer] = []
-    @Published private(set) var continuityRecoveryMessage: String?
+    private(set) var lastContinuityOperationID: UUID? {
+        didSet { publishScopePresentation() }
+    }
+
+    private(set) var continuityRecoveryOffers: [DelegationScopeRecoveryOffer] = [] {
+        didSet { publishScopePresentation() }
+    }
+
+    private(set) var continuityRecoveryMessage: String? {
+        didSet { publishScopePresentation() }
+    }
+
     private var reviewedRecoverySources: Set<String> = []
 
     var unsettledScopeIDs: [UUID] {
@@ -269,8 +301,10 @@ final class DelegationScopeRuntime: ObservableObject {
     /// Revoked/released scope IDs, newest last. Persisted as tombstones honored by `reactivate`.
     private var revokedScopeIDs: [UUID] = []
     private var scopeEndings: [UUID: OverseerEndedScope] = [:] {
-        didSet { endingRecordsByGrantee = nil
+        didSet {
+            endingRecordsByGrantee = nil
             recentEndingCache = nil
+            publishScopePresentation()
         }
     }
 
@@ -299,7 +333,7 @@ final class DelegationScopeRuntime: ObservableObject {
         recentEndingCache = summaries
     }
 
-    struct EndingSummary: Identifiable {
+    struct EndingSummary: Identifiable, Equatable {
         let id: UUID
         let ending: OverseerScopeEnding
         let granteeSessionID: UUID?
@@ -335,22 +369,22 @@ final class DelegationScopeRuntime: ObservableObject {
 
     private var deletedSessionIDs: Set<UUID> = []
     private let windows: @MainActor () -> [WindowState]
-    private let now: () -> Date
+    private let now: @MainActor () -> Date
     private let sleepForExpiry: @MainActor (TimeInterval) async throws -> Void
     private var expiryTask: Task<Void, Never>?
     private var expiryDeadline: Date?
     private var expiryGeneration: UUID?
-    private let makeUUID: () -> UUID
-    private let notifyCatalogChanged: (UUID) -> Void
+    private let makeUUID: @MainActor () -> UUID
+    private let notifyCatalogChanged: @MainActor (UUID) -> Void
 
     init(
         persistenceMode: PersistenceMode,
-        now: @escaping () -> Date = Date.init,
+        now: @escaping @MainActor () -> Date = Date.init,
         sleepForExpiry: @escaping @MainActor (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
-        makeUUID: @escaping () -> UUID = UUID.init,
+        makeUUID: @escaping @MainActor () -> UUID = UUID.init,
         confirmations: BatchConfirmationCoordinator? = nil,
         windows: @escaping @MainActor () -> [WindowState] = { WindowStatesManager.shared.allWindows },
-        notifyCatalogChanged: @escaping (UUID) -> Void = { sessionID in
+        notifyCatalogChanged: @escaping @MainActor (UUID) -> Void = { sessionID in
             // Forced: a scope change alters `session_admin` eligibility without changing any link
             // fact, so the link-only change detection would otherwise skip the relist.
             Task { await ServerNetworkManager.shared.notifyToolListChangedForAgentSession(sessionID, forceRelist: true) }
@@ -364,6 +398,50 @@ final class DelegationScopeRuntime: ObservableObject {
         self.makeUUID = makeUUID
         self.confirmations = confirmations ?? BatchConfirmationCoordinator(now: now, makeUUID: makeUUID)
         self.notifyCatalogChanged = notifyCatalogChanged
+        self.confirmations.onDidChange = { [weak self] in
+            self?.publishConfirmationPresentation()
+        }
+        publishScopePresentation()
+        publishConfirmationPresentation()
+    }
+
+    func publishScopePresentation() {
+        let endings = recentScopeEndings
+        var endingGrantees: [UUID: UUID] = [:]
+        for item in endings {
+            if let grantee = item.granteeSessionID {
+                endingGrantees[item.id] = grantee
+            }
+            if let origin = item.ending.originatingScopeID,
+               endingGrantees[origin] == nil,
+               let originGrantee = endingGrantee(for: origin)
+            {
+                endingGrantees[origin] = originGrantee
+            }
+        }
+        presentation.update(scopeSnapshot: AgentSessionLinkPresentation.ScopeSnapshot(
+            availability: availability,
+            authorityUnavailableReason: authorityUnavailableReason,
+            requests: requests,
+            requestOrder: requestOrder,
+            liveScopes: allLiveScopes(),
+            recentScopeEndings: endings,
+            endingGranteeByScopeID: endingGrantees,
+            sessionWideApprovals: sessionWideApprovals,
+            revision: revision,
+            lastPersistenceOutcome: lastPersistenceOutcome,
+            persistenceStatusMessage: persistenceStatusMessage,
+            lastContinuityOperationID: lastContinuityOperationID,
+            continuityRecoveryOffers: continuityRecoveryOffers,
+            continuityRecoveryMessage: continuityRecoveryMessage
+        ))
+    }
+
+    func publishConfirmationPresentation() {
+        presentation.update(confirmationSnapshot: AgentSessionLinkPresentation.ConfirmationSnapshot(
+            confirmations: confirmations.confirmations,
+            order: confirmations.confirmationOrder
+        ))
     }
 
     deinit {
@@ -521,11 +599,11 @@ final class DelegationScopeRuntime: ObservableObject {
         var timer: Task<Void, Never>?
         let settled = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             let gate = TerminationSettlementGate(continuation)
-            timer = Task { @MainActor in
+            timer = Task {
                 do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
                 gate.finish(false)
             }
-            Task { @MainActor [weak self] in
+            Task { [weak self] in
                 await attempt.value
                 gate.finish(self?.pendingSaves.isEmpty == true && self?.persistenceFailed == false)
             }
@@ -960,7 +1038,7 @@ final class DelegationScopeRuntime: ObservableObject {
         #if DEBUG
             test_activeOverseeContinuationCount += 1
         #endif
-        let task = Task { @MainActor [weak self] in
+        let task = Task { [weak self] in
             #if DEBUG
                 defer { self?.test_activeOverseeContinuationCount -= 1 }
             #endif
@@ -1323,7 +1401,7 @@ final class DelegationScopeRuntime: ObservableObject {
         expiryGeneration = generation
         let delay = max(0, deadline.timeIntervalSince(now()))
         let sleep = sleepForExpiry
-        expiryTask = Task { @MainActor [weak self] in
+        expiryTask = Task { [weak self] in
             do { try await sleep(delay) } catch { return }
             guard !Task.isCancelled, let self, expiryGeneration == generation, canUseAuthority else { return }
             expiryTask = nil
@@ -1397,10 +1475,10 @@ final class DelegationScopeRuntime: ObservableObject {
             // Runtime settlement (terminal barrier, composer claim, hydration and queued
             // follow-up) is not an @Published UI edit. Observe its existing readiness channel
             // as well, or a notice refused during publication can remain parked forever.
-            let observation = session.objectWillChange.map { _ in () }
+            let observation = session.stateChangeSignal
                 .merge(with: session.monitorReadinessChangePublisher)
-                .receive(on: DispatchQueue.main).sink { [weak self, weak session] _ in
-                    MainActor.assumeIsolated {
+                .sink { [weak self, weak session] _ in
+                    Task { @MainActor [weak self, weak session] in
                         guard let self else { return }
                         guard session?.activeAgentSessionID == sessionID else {
                             self.decisions.removeValue(forKey: sessionID)
@@ -1413,7 +1491,7 @@ final class DelegationScopeRuntime: ObservableObject {
         }
         decisions[sessionID]?.messages.append(.init(outcome: outcome ?? result, targetSessionID: targetSessionID, text: text))
         // Approval must finish its authority mutation before a provider can observe the result.
-        Task { @MainActor [weak self] in self?.drainDecisions(sessionID: sessionID) }
+        Task { [weak self] in self?.drainDecisions(sessionID: sessionID) }
     }
 
     private func drainDecisions(sessionID: UUID) {
@@ -1436,7 +1514,7 @@ final class DelegationScopeRuntime: ObservableObject {
         if pending.pendingStart == nil { decisions[sessionID]?.messages = [] }
         decisions[sessionID]?.isDelivering = true
         let batch = pending.pendingStart?.batch ?? AgentDelegationDecisionBatch(decisions: pending.messages)
-        Task { @MainActor [weak self] in
+        Task { [weak self] in
             let outcome = await presentation.window.agentModeViewModel.submitDelegationDecision(
                 batch, tabID: pending.tabID, expectedSessionID: sessionID,
                 stopFence: pending.stopFence, resuming: pending.pendingStart?.delivery
@@ -1478,7 +1556,7 @@ final class DelegationScopeRuntime: ObservableObject {
                     let delay = Duration.seconds(1 << current.startRetryAttempts)
                     decisions[sessionID]?.startRetryAttempts += 1
                     decisions[sessionID]?.retryScheduled = true
-                    Task { @MainActor [weak self] in
+                    Task { [weak self] in
                         var retryDelay = delay
                         #if DEBUG
                             retryDelay = self?.test_decisionStartRetryDelay ?? delay
@@ -1550,7 +1628,7 @@ final class DelegationScopeRuntime: ObservableObject {
 
     private func startSaving() {
         guard saveTask == nil, let store, !pendingSaves.isEmpty else { return }
-        saveTask = Task { @MainActor [weak self] in
+        saveTask = Task { [weak self] in
             guard let self else { return }
             while let pending = pendingSaves.first {
                 let outcome = await Task.detached {
@@ -1577,7 +1655,7 @@ final class DelegationScopeRuntime: ObservableObject {
         guard retryTask == nil, availability != .terminating else { return }
         let delay = retryDelay
         retryDelay = min(30, retryDelay * 2)
-        retryTask = Task { @MainActor [weak self] in
+        retryTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) } catch { return }
             guard let self else { return }
             retryTask = nil

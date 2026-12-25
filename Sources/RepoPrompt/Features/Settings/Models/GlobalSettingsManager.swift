@@ -132,8 +132,8 @@ extension GlobalSettingsStore {
         )
     }
 
-    func codexGoalSupportEnabled() -> Bool {
-        CodexGoalSupport.isEnabled(persistedValue: scalarPreferences.agentMode?.codexGoalSupportEnabled)
+    nonisolated func codexGoalSupportEnabled() -> Bool {
+        CodexGoalSupport.isEnabled(persistedValue: values.scalars.agentMode?.codexGoalSupportEnabled)
     }
 
     func setCodexGoalSupportEnabled(_ enabled: Bool, commit: Bool = true) {
@@ -156,8 +156,8 @@ extension GlobalSettingsStore {
         CodexComputerUseWorkflow.postDidChangeIfNeeded(previousValue: oldValue, currentValue: codexComputerUseEnabled())
     }
 
-    func codexReasoningSummariesEnabled() -> Bool {
-        CodexReasoningSummaries.isEnabled(persistedValue: scalarPreferences.agentMode?.codexReasoningSummariesEnabled)
+    nonisolated func codexReasoningSummariesEnabled() -> Bool {
+        CodexReasoningSummaries.isEnabled(persistedValue: values.scalars.agentMode?.codexReasoningSummariesEnabled)
     }
 
     func setCodexReasoningSummariesEnabled(_ enabled: Bool, commit: Bool = true) {
@@ -201,8 +201,8 @@ extension GlobalSettingsStore {
         CodexCapabilityPreference.isEnabled(persistedValue: scalarPreferences.agentMode?.codexToolSuggestionsEnabled)
     }
 
-    func providerConversationCleanupAction() -> ProviderConversationCleanupAction {
-        guard let raw = scalarPreferences.agentMode?.providerConversationCleanupAction,
+    nonisolated func providerConversationCleanupAction() -> ProviderConversationCleanupAction {
+        guard let raw = values.scalars.agentMode?.providerConversationCleanupAction,
               let action = ProviderConversationCleanupAction(rawValue: raw)
         else {
             return .archive
@@ -234,7 +234,7 @@ extension GlobalSettingsStore {
     }
 
     #if DEBUG
-        func worktreeStartupBenchmarkDiagnosticsEnabled() -> Bool {
+        nonisolated func worktreeStartupBenchmarkDiagnosticsEnabled() -> Bool {
             defaults.bool(forKey: WorktreeStartupBenchmarkDiagnostics.enabledDefaultsKey)
         }
     #endif
@@ -245,8 +245,8 @@ extension GlobalSettingsStore {
         }
     #endif
 
-    func notificationPreferences() -> NotificationPreferences {
-        (scalarPreferences.notifications ?? GlobalScalarPreferences.NotificationSettings()).resolved()
+    nonisolated func notificationPreferences() -> NotificationPreferences {
+        (values.scalars.notifications ?? GlobalScalarPreferences.NotificationSettings()).resolved()
     }
 
     /// Returns a normalized global Context Builder agent and model selection.

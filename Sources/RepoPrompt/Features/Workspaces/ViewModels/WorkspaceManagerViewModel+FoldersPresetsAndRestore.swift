@@ -1163,7 +1163,7 @@ extension WorkspaceManagerViewModel {
         return await requestExitToEmptyWorkspace(saveState: true, reason: "saveAndExitToFallback")
     }
 
-    func performCheckIfActivePresetIsDirty(with newSelection: [FileViewModel]) {
+    func performCheckIfActivePresetIsDirty(with newSelection: [WorkspaceSelectedFile]) {
         guard let ws = activeWorkspace,
               let pid = ws.activePresetID,
               let preset = ws.presets.first(where: { $0.id == pid })

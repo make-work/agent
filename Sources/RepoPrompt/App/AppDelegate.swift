@@ -36,6 +36,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     private var remoteGatewayController: RemoteGatewayController?
     private var spotlightWindowIndexer: SpotlightWindowIndexer?
     private var spotlightRemoval: Task<Void, Never>?
+    private var agentsMapLiveStateProjection: AgentsMapLiveStateProjection?
+    private var agentsMapLiveStateObservations: Set<AnyCancellable> = []
     private lazy var optionalFeatures = OptionalFeatureReconciler(settings: .shared, manager: .shared, workers: [
         .mobileRemote: .init(start: { [unowned self] in startRemoteGateway() }, stop: { [unowned self] in
             remoteGatewayController?.stop()
@@ -257,6 +259,18 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         startGlobalMCPServiceRegistration()
         optionalFeatures.start()
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
+            let manager = WindowStatesManager.shared
+            let liveStateProjection = AgentsMapLiveStateProjection(
+                appEpoch: AppDomainRuntimeComposition.appEpoch
+            ) { [weak manager] in
+                await manager?.captureAgentsMapLiveStateContent()
+            }
+            agentsMapLiveStateProjection = liveStateProjection
+            agentsMapLiveStateObservations = manager.observeAgentsMapLiveStateChanges { [weak liveStateProjection] in
+                liveStateProjection?.markDirty()
+            }
+            liveStateProjection.start()
+
             // Request notification authorization
             Task {
                 await NotificationService.shared.requestAuthorization()
@@ -346,11 +360,10 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     /// Closing the last presenter is not Quit. A terminal run state does not acknowledge
     /// provider teardown, durable save, recovery, or release of the originating resources.
     static func hasUnsettledAgentExecution(store: AgentSessionRuntimeStore? = nil) -> Bool {
-        let store = store ?? .shared
-        if store.retainedDrains.contains(where: { $0.outcome != .released }) { return true }
-        return store.retainedExecutionHosts.contains { host in
-            host.scope.hasPendingHostEffects || host.scope.sessions.values.contains { !host.scope.settlement(for: $0).isSettled }
+        if let store {
+            return store.hasUnsettledAgentExecutionSnapshot
         }
+        return AgentSessionRuntimeStore.sharedHasUnsettledAgentExecutionSnapshot()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -381,12 +394,14 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         ProcessTermination.beginAppTerminationFastPath()
         MCPBackgroundModeCoordinator.shared.resetForTermination()
         operatorPresenceMenu.stop()
-        // Synchronous oversight freeze, before any async teardown can run: quitting closes every
-        // window, and an unfrozen bridge would treat that cascade as ordinary lifecycle and delete
-        // exactly the saved oversight the next launch is supposed to restore.
-        AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
+        // Synchronous lock-backed oversight freeze, before any async teardown can run: quitting
+        // closes every window, and an unfrozen bridge would treat that cascade as ordinary
+        // lifecycle and delete exactly the saved oversight the next launch is supposed to restore.
+        AgentSessionLinkRuntimeBridge.shared.freezeSendsForTermination()
         AppDeepLinkRouter.shared.cancelSpotlightNavigation()
         spotlightWindowIndexer?.freezeForTermination()
+        agentsMapLiveStateObservations.removeAll()
+        agentsMapLiveStateProjection?.freezeForTermination()
         remoteGatewayController?.stop()
     }
 
@@ -433,9 +448,11 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         ProcessTermination.beginAppTerminationFastPath()
         // Idempotent and synchronous only. Correctness comes from the write-through store and the
         // bounded `.terminateLater` settlement above, never from work attempted here.
-        AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
+        AgentSessionLinkRuntimeBridge.shared.freezeSendsForTermination()
         AppDeepLinkRouter.shared.cancelSpotlightNavigation()
         spotlightWindowIndexer?.freezeForTermination()
+        agentsMapLiveStateObservations.removeAll()
+        agentsMapLiveStateProjection?.freezeForTermination()
         remoteGatewayController?.stop()
     }
 

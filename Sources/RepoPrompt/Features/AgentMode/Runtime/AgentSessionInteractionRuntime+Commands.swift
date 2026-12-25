@@ -6,13 +6,13 @@ import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
 struct AgentMCPInteractionResponsePayload: Equatable {
-    enum ResponseArgument: Equatable {
+    enum ResponseArgument: Equatable, Sendable {
         case missing
         case scalar(String)
         case nonScalar
     }
 
-    enum AnswerValueShape: Equatable {
+    enum AnswerValueShape: Equatable, Sendable {
         case scalarString
         case stringArray
         case structuredObject
@@ -153,7 +153,7 @@ extension AgentSessionInteractionRuntime {
         return true
     }
 
-    static func canonicalApprovalResponse(from payload: AgentMCPInteractionResponsePayload) throws -> String {
+    nonisolated static func canonicalApprovalResponse(from payload: AgentMCPInteractionResponsePayload) throws -> String {
         if payload.containsArgument("decision") {
             throw MCPError.invalidParams(
                 "decision is not a supported field for agent_run op=respond. For approval interactions, use the top-level scalar response field, for example response=\"accept\". No response was applied."

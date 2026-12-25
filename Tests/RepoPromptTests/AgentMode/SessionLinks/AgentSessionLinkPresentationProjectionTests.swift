@@ -1217,4 +1217,265 @@ final class AgentSessionLinkStatusPillSyncScopeTests: XCTestCase {
         XCTAssertNotNil(viewModel.monitorPillPropsByEndpoint[fixture.endpoint])
         assertCurrent("prune of non-current stale endpoint")
     }
+
+    func testDelegationScopeRuntimePushesPlainValueSnapshotsAndDeduplicates() throws {
+        let clock = Date(timeIntervalSince1970: 2_000_000)
+        var catalogChanges: [UUID] = []
+        let runtime = DelegationScopeRuntime(
+            persistenceMode: .ephemeral,
+            now: { clock },
+            notifyCatalogChanged: { catalogChanges.append($0) }
+        )
+        let presentation = runtime.presentation
+        var emissions = 0
+        let cancellable = presentation.$scopeSnapshot.dropFirst().sink { _ in
+            emissions += 1
+        }
+        defer { cancellable.cancel() }
+
+        XCTAssertEqual(presentation.scopeSnapshot.availability, .ephemeral)
+        XCTAssertTrue(presentation.activeLiveScopes(at: clock).isEmpty)
+
+        let requester = UUID()
+        let tabID = UUID()
+        let target = UUID()
+        let request = try runtime.requestScope(
+            requesterSessionID: requester,
+            requesterTabID: tabID,
+            kind: .session(targetSessionID: target),
+            capabilities: [.observe, .control],
+            guardrails: .init(),
+            reason: "Check presentation push",
+            idempotencyKey: "pres-1"
+        ).get()
+        XCTAssertEqual(presentation.pendingRequests(forTab: tabID, sessionID: requester).map(\.id), [request.id])
+        XCTAssertEqual(presentation.scopeSnapshot.requests[request.id]?.state, .pending)
+
+        let record = try runtime.approve(requestID: request.id, grantAllForSession: true).get()
+        XCTAssertTrue(presentation.pendingRequests(forTab: tabID, sessionID: requester).isEmpty)
+        XCTAssertEqual(presentation.activeLiveScopes(at: clock).map(\.id), [record.id])
+        XCTAssertEqual(presentation.scopeSnapshot.sessionWideApprovals, [requester])
+        XCTAssertEqual(catalogChanges, [requester])
+
+        let emissionsBeforeNoop = emissions
+        runtime.publishScopePresentation()
+        XCTAssertEqual(emissions, emissionsBeforeNoop, "Identical scope snapshots must deduplicate")
+
+        runtime.revoke(scopeID: record.id)
+        XCTAssertTrue(presentation.activeLiveScopes(at: clock).isEmpty)
+        XCTAssertTrue(presentation.scopeSnapshot.sessionWideApprovals.isEmpty)
+        XCTAssertEqual(presentation.scopeSnapshot.recentScopeEndings.first?.id, record.id)
+        XCTAssertEqual(presentation.scopeSnapshot.recentScopeEndings.first?.ending.reason, .userRevoked)
+        XCTAssertEqual(presentation.endingGrantee(for: record.id), requester)
+
+        runtime.freezeForTermination()
+        XCTAssertEqual(presentation.scopeSnapshot.availability, .terminating)
+        XCTAssertNotNil(presentation.scopeSnapshot.authorityUnavailableReason)
+    }
+
+    func testBatchConfirmationCoordinatorPushesConfirmationSnapshotsToPresentation() throws {
+        let clock = Date(timeIntervalSince1970: 2_000_000)
+        let runtime = DelegationScopeRuntime(
+            persistenceMode: .ephemeral,
+            now: { clock },
+            notifyCatalogChanged: { _ in }
+        )
+        let presentation = runtime.presentation
+        let grantee = UUID()
+        let tabID = UUID()
+        let request = try runtime.requestScope(
+            requesterSessionID: grantee,
+            requesterTabID: tabID,
+            kind: .allSessions,
+            capabilities: [.observe, .organize, .restructure],
+            guardrails: .init(),
+            reason: "Batch test",
+            idempotencyKey: nil
+        ).get()
+        let scope = try runtime.approve(requestID: request.id).get()
+        let itemA = UUID()
+        let itemB = UUID()
+        let items = [
+            BatchConfirmationItem(sessionID: itemA, title: "Alpha", effect: "Retire"),
+            BatchConfirmationItem(sessionID: itemB, title: "Beta", effect: "Retire")
+        ]
+
+        let result = runtime.confirmations.request(
+            scope: scope,
+            operation: .monitorRetireLane,
+            idempotencyKey: "batch-1",
+            granteeTabID: tabID,
+            reason: .destructive,
+            items: items,
+            argumentsDigest: "d1"
+        )
+        guard case let .created(card) = result else {
+            return XCTFail("Expected .created, got \(result)")
+        }
+        XCTAssertEqual(presentation.pendingConfirmations(forTab: tabID, sessionID: grantee).map(\.id), [card.id])
+
+        runtime.confirmations.setItem(itemB, ticked: false, confirmationID: card.id)
+        XCTAssertEqual(presentation.confirmationSnapshot.confirmations[card.id]?.approvedSessionIDs, [itemA])
+
+        _ = runtime.confirmations.approve(confirmationID: card.id)
+        XCTAssertTrue(presentation.pendingConfirmations(forTab: tabID, sessionID: grantee).isEmpty)
+        XCTAssertEqual(presentation.confirmationSnapshot.confirmations[card.id]?.state, .approved)
+
+        XCTAssertTrue(runtime.confirmations.beginApplying(confirmationID: card.id))
+        XCTAssertEqual(presentation.confirmationSnapshot.confirmations[card.id]?.state, .applying)
+        runtime.confirmations.finishApplying(confirmationID: card.id, succeeded: true)
+        XCTAssertEqual(presentation.confirmationSnapshot.confirmations[card.id]?.state, .consumed)
+
+        let secondResult = runtime.confirmations.request(
+            scope: scope,
+            operation: .monitorRetireLane,
+            idempotencyKey: "batch-2",
+            granteeTabID: tabID,
+            reason: .destructive,
+            items: items,
+            argumentsDigest: "d2"
+        )
+        guard case let .created(secondCard) = secondResult else {
+            return XCTFail("Expected .created for second card, got \(secondResult)")
+        }
+        XCTAssertEqual(presentation.pendingConfirmations(forTab: tabID, sessionID: grantee).map(\.id), [secondCard.id])
+        runtime.confirmations.invalidate(scopeID: scope.id)
+        XCTAssertTrue(presentation.pendingConfirmations(forTab: tabID, sessionID: grantee).isEmpty)
+        XCTAssertEqual(presentation.confirmationSnapshot.confirmations[secondCard.id]?.state, .invalidated)
+    }
+
+    func testBridgePushesLinkPresentationSnapshotsForWarningsCreatorNamesAndFreeze() {
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(),
+                lifecycleGeneration: 1,
+                processID: 1,
+                mode: .app,
+                createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+        let bridge = AgentSessionLinkRuntimeBridge(
+            authority: authority,
+            toolAdvertisementInvalidator: { _ in },
+            delegationScopes: scopes
+        )
+        XCTAssertTrue(bridge.presentation === scopes.presentation)
+        XCTAssertFalse(bridge.presentation.linkSnapshot.isFrozenForTermination)
+
+        bridge.reportPersistenceWarning(id: "pres.warn", message: "Unsettled continuity")
+        XCTAssertEqual(bridge.presentation.linkSnapshot.persistencePresentation.warnings.map(\.id), ["pres.warn"])
+
+        bridge.dismissPersistenceWarnings(ids: ["pres.warn"])
+        XCTAssertTrue(bridge.presentation.linkSnapshot.persistencePresentation.warnings.isEmpty)
+
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let creatorID = UUID()
+        bridge.settleCreatorNames([
+            AgentSessionLinkEndpointCandidate(
+                windowID: 1,
+                workspaceID: workspaceID,
+                tabID: tabID,
+                sessionID: creatorID,
+                persistentBindingGeneration: UUID(),
+                bindingTransitionGeneration: 1,
+                isTopLevel: true,
+                hasLoadedPersistedState: true,
+                bindingTransitionInProgress: false,
+                isClosing: false,
+                isMCPControlled: false,
+                isMCPOriginated: false,
+                roleAllowsOutboundMonitoring: true,
+                displayName: "Initial Lead",
+                providerDisplayName: "Claude Code",
+                locationLabel: nil
+            )
+        ])
+        XCTAssertEqual(bridge.presentation.linkSnapshot.creatorNames[creatorID], "Initial Lead")
+        bridge.noteCreatorNameSourceChanged(
+            windowID: 1,
+            sources: [tabID: AgentSessionCreatorNames.Source(workspaceID: workspaceID, sessionID: creatorID, name: "Lead")]
+        )
+        XCTAssertEqual(bridge.presentation.linkSnapshot.creatorNames[creatorID], "Lead")
+
+        bridge.freezeForTermination()
+        XCTAssertTrue(bridge.presentation.linkSnapshot.isFrozenForTermination)
+    }
+
+    func testMCPResidentOverseerValueReadsPublishedPassiveAttentionWithoutBridge() throws {
+        let fixture = try makeFixture()
+        let queueEpoch = UUID()
+        let targetEndpoint = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID())
+        let reference = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        let attention = AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest(
+            occurrence: .init(queueEpoch: queueEpoch, reference: reference, attentionSequence: 1),
+            targetEndpoint: targetEndpoint,
+            targetSessionID: targetEndpoint.sessionID,
+            requestedAt: Date(timeIntervalSince1970: 100),
+            displayName: "Worker",
+            status: .running
+        )
+        let snapshot = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: fixture.endpoint,
+            queueEpoch: queueEpoch,
+            queueRevision: 1,
+            linkSetRevision: 1,
+            isEnabled: true,
+            isDeliverable: true,
+            entries: [],
+            attentionRequests: [attention],
+            unacknowledgedOverflowCount: 0,
+            overflowProduced: 0,
+            autoWakeLanes: []
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: fixture.endpoint)
+
+        let counts = (idle: 1, running: 0, awaitingUser: 1, unavailable: 0)
+        let value = AgentModeViewModel.mcpResidentOverseerValue(
+            session: fixture.session,
+            endpoint: fixture.endpoint,
+            counts: counts
+        )
+        XCTAssertEqual(value.objectValue?["pending_attention"]?.intValue, 1)
+        XCTAssertEqual(value.objectValue?["lane_count"]?.intValue, 2)
+
+        // A mismatched endpoint incarnation must fail closed to 0 rather than borrowing the published queue.
+        let staleEndpoint = DomainAgentSessionLinkEndpointIdentity(
+            windowID: fixture.endpoint.windowID,
+            workspaceID: fixture.endpoint.workspaceID,
+            tabID: fixture.endpoint.tabID,
+            sessionID: fixture.endpoint.sessionID,
+            persistentBindingGeneration: UUID(),
+            bindingTransitionGeneration: fixture.endpoint.bindingTransitionGeneration
+        )
+        let staleValue = AgentModeViewModel.mcpResidentOverseerValue(
+            session: fixture.session,
+            endpoint: staleEndpoint,
+            counts: counts
+        )
+        XCTAssertEqual(staleValue.objectValue?["pending_attention"]?.intValue, 0)
+    }
+
+    func testResolveSidebarTargetCandidateAwaitsBridgeAndMapsAlreadyLinked() async throws {
+        WindowStatesManager.shared.attachAgentSessionLinkBridge()
+        let fixture = try makeFixture()
+        let published = props(endpoint: fixture.endpoint, outboundCount: 1)
+        let existingTargetID = try XCTUnwrap(published.outbound.first?.targetSessionID)
+        fixture.viewModel.agentSessionLinkPublishProjection(published, to: fixture.endpoint)
+
+        let alreadyLinked = await fixture.viewModel.resolveSidebarTargetCandidate(
+            rawSessionID: existingTargetID.uuidString,
+            observerEndpoint: fixture.endpoint
+        )
+        XCTAssertEqual(alreadyLinked, .success(.alreadyLinked))
+
+        let malformed = await fixture.viewModel.resolveSidebarTargetCandidate(
+            rawSessionID: "not-a-uuid",
+            observerEndpoint: fixture.endpoint
+        )
+        guard case .failure = malformed else {
+            return XCTFail("Expected malformed target ID to fail, got \(malformed)")
+        }
+    }
 }

@@ -61,7 +61,7 @@ final class MCPPromptContextToolProvider {
         }
         let includeArr = args["include"]?.arrayValue?.compactMap { $0.stringValue?.lowercased() } ?? ["prompt", "selection", "tokens"]
         let display: FilePathDisplay = ((args["path_display"]?.stringValue ?? "relative").lowercased() == "full") ? .full : .relative
-        let overridePreset = try await resolveCopyPresetOverride(args["copy_preset"])
+        let overridePreset = try await MCPCopyPresets.named(args["copy_preset"])
         let metadata: MCPRequestMetadata
         let lookupContext: WorkspaceLookupContext
         if let appContext {
@@ -70,9 +70,6 @@ final class MCPPromptContextToolProvider {
         } else {
             metadata = await dependencies.context.captureRequestMetadata()
             lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
-        }
-        try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-            try await dependencies.files.drainReadFileAutoSelection(metadata, .mirroredSelectionAndMetrics)
         }
         if includeArr.contains("files") {
             _ = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.awaitAppliedIngress(rootScope: lookupContext.rootScope)
@@ -116,7 +113,7 @@ final class MCPPromptContextToolProvider {
         appContext: MCPServerViewModel.DomainReadAppExecutionContext?
     ) async throws -> Value {
         if operation == .listPresets {
-            return try Value(ToolResultDTOs.PromptToolEnvelope.forPresetsList(dependencies.prompt.buildCopyPresetsListDTO()))
+            return try await Value(ToolResultDTOs.PromptToolEnvelope.forPresetsList(MCPCopyPresets.list()))
         }
         let metadata: MCPRequestMetadata = if let appContext {
             appContext.metadata
@@ -125,9 +122,6 @@ final class MCPPromptContextToolProvider {
         }
         let resolvedContext: MCPResolvedTabContextSnapshot = if operation == .export {
             try await withPromptExportPhase(.promptExportSelectionDrain) {
-                try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-                    try await dependencies.files.drainReadFileAutoSelection(metadata, .mirroredSelectionAndMetrics)
-                }
                 return if let appContext {
                     selectionRefreshedContext(appContext.resolvedTabContext)
                 } else {
@@ -190,10 +184,10 @@ final class MCPPromptContextToolProvider {
             guard tabContext.explicitlyBound, tabContext.runID == nil else {
                 throw MCPError.invalidParams("select_preset requires an explicitly bound tab (bind_context or _tabID). It is disabled for run-based bindings; use copy_preset override in workspace_context or export instead.")
             }
-            let preset = try await resolveRequiredPreset(args["preset"])
+            let preset = try await MCPCopyPresets.required(args["preset"])
             try await MCPDomainMutationCommitContext.willCommit()
             try await MainActor.run { try (dependencies.context.requirePromptVM()).selectCopyPreset(preset.id) }
-            return try Value(ToolResultDTOs.PromptToolEnvelope.forSelectPreset(dependencies.prompt.copyPresetDescriptorDTO(preset)))
+            return try Value(ToolResultDTOs.PromptToolEnvelope.forSelectPreset(MCPCopyPresets.descriptor(preset)))
         case .snapshot, .listPresets, .unknown:
             throw MCPError.invalidParams("Unsupported op '\(operation.rawValue)' for prompt when tab context is active")
         }
@@ -228,36 +222,6 @@ final class MCPPromptContextToolProvider {
         return .forPrompt(ToolResultDTOs.PromptReply(prompt: text, lines: lines, copyPresetName: nil, chatPresetName: nil, chatMode: nil, includesFiles: nil, includesFileTree: nil, includesGitDiff: nil, includesUserPrompt: nil, includesMetaPrompts: nil, includesStoredPrompts: nil, fileTreeMode: nil, gitInclusion: nil, effectiveTokens: nil, fullFilesTokens: nil), op: op)
     }
 
-    private func activePromptReply(op: String) async throws -> Value {
-        let prompt = try await (dependencies.context.requirePromptVM()).promptText
-        let lines = prompt.isEmpty ? 0 : prompt.components(separatedBy: "\n").count
-        let copyPreset = try await (dependencies.context.requirePromptVM()).currentCopyPreset()
-        let chatPreset = try await (dependencies.context.requirePromptVM()).currentChatPreset()
-        let resolved = try await (dependencies.context.requirePromptVM()).resolvePromptContext()
-        let effectiveTokens = try await (dependencies.context.requirePromptVM()).calculateTokensForChatContext()
-        let fullFilesTokens = try await (dependencies.context.requirePromptVM()).tokenCountingViewModel.totalTokenCountFilesOnly
-        let includesGitDiff = resolved.gitInclusion != .none
-        let hasStoredPrompts = resolved.storedPromptIds?.isEmpty == false
-        let envelope = ToolResultDTOs.PromptToolEnvelope.forPrompt(ToolResultDTOs.PromptReply(
-            prompt: prompt,
-            lines: lines,
-            copyPresetName: copyPreset.name,
-            chatPresetName: chatPreset.name,
-            chatMode: chatPreset.mode.rawValue,
-            includesFiles: resolved.includeFiles,
-            includesFileTree: resolved.rendersFileTree,
-            includesGitDiff: includesGitDiff,
-            includesUserPrompt: resolved.includeUserPrompt,
-            includesMetaPrompts: resolved.includeMetaPrompts,
-            includesStoredPrompts: hasStoredPrompts,
-            fileTreeMode: resolved.effectiveFileTreeMode.rawValue,
-            gitInclusion: resolved.gitInclusion.rawValue,
-            effectiveTokens: effectiveTokens,
-            fullFilesTokens: fullFilesTokens
-        ), op: op)
-        return try Value(envelope)
-    }
-
     private func validateExportAuthority(_ authority: MCPFrozenFileToolAuthority) async throws {
         guard let workspaceManager = dependencies.context.workspaceManager else {
             throw MCPFileToolAuthorityFailure.unavailable
@@ -280,7 +244,7 @@ final class MCPPromptContextToolProvider {
         let exportLookupContext = exportAuthority.lookupContext
 
         let preset = try await withPromptExportPhase(.promptExportPresetResolution) {
-            let overridePreset = try await resolveCopyPresetOverride(args["copy_preset"])
+            let overridePreset = try await MCPCopyPresets.named(args["copy_preset"])
             let activePreset = try await (dependencies.context.requirePromptVM()).currentCopyPreset()
             let effectivePreset = overridePreset ?? activePreset
             let cfg = try (dependencies.context.requirePromptVM()).resolvePromptContext(
@@ -371,14 +335,46 @@ final class MCPPromptContextToolProvider {
                 tokens: exportMetadata.tokens,
                 bytes: exportMetadata.bytes,
                 files: exportMetadata.files,
-                copyPreset: dependencies.prompt.copyPresetDescriptorDTO(preset.effectivePreset)
+                copyPreset: MCPCopyPresets.descriptor(preset.effectivePreset)
             ))
             return try Value(envelope)
         }
     }
 
+    nonisolated static func writeExport(
+        path rawPath: String,
+        content: String,
+        with execution: MCPFileActionExecution,
+        lookupRootScope: WorkspaceLookupRootScope,
+        mutationRootMappings: [DomainMutationPhysicalRootMapping]
+    ) async throws -> WorkspaceFileWriteDestination {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expandedPath = (trimmed as NSString).expandingTildeInPath
+        let standardizedPath = (expandedPath as NSString).standardizingPath
+        let resolvedPath = expandedPath.hasPrefix("/") ? standardizedPath : trimmed
+
+        if resolvedPath.hasPrefix("/") {
+            let roots = await execution.store.rootRefs(scope: lookupRootScope)
+            guard roots.contains(where: { StandardizedPath.isDescendant(resolvedPath, of: $0.standardizedFullPath) }) else {
+                throw MCPError.invalidParams("Protected prompt export outside a loaded workspace root is unsupported.")
+            }
+        }
+
+        let receipt = try await execution.writeFile(
+            path: resolvedPath,
+            content: content,
+            overwrite: false,
+            lookupRootScope: lookupRootScope,
+            mutationRootMappings: mutationRootMappings
+        )
+        guard let destination = receipt.destination else {
+            throw MCPError.internalError("Prompt export write completed without a destination receipt.")
+        }
+        return destination
+    }
+
     @concurrent
-    private static func formattedRelativeExportPath(
+    nonisolated static func formattedRelativeExportPath(
         for written: WorkspaceFileWriteDestination,
         rootRefs: [WorkspaceRootRef]
     ) async -> String {
@@ -417,19 +413,5 @@ final class MCPPromptContextToolProvider {
             await MCPToolExecutionHandlerPhaseContext.report(phase, transition: .completed)
             throw error
         }
-    }
-
-    private func resolveCopyPresetOverride(_ value: Value?) async throws -> CopyPreset? {
-        guard let selector = dependencies.prompt.parseCopyPresetSelector(value) else { return nil }
-        guard let preset = dependencies.prompt.resolveCopyPreset(selector) else { throw MCPError.invalidParams("copy_preset not found") }
-        return preset
-    }
-
-    private func resolveRequiredPreset(_ value: Value?) async throws -> CopyPreset {
-        guard let selector = dependencies.prompt.parseCopyPresetSelector(value) else {
-            throw MCPError.invalidParams("preset parameter required for select_preset (UUID, kind, or name)")
-        }
-        guard let preset = dependencies.prompt.resolveCopyPreset(selector) else { throw MCPError.invalidParams("preset not found") }
-        return preset
     }
 }

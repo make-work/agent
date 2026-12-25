@@ -3393,6 +3393,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         var replacement = manager.workspaces
         replacement[0].composeTabs[0].name = "Reloaded creator"
         manager.workspaces = replacement
+        try await AsyncTestWait.waitUntil("reloaded creator name settles") { notifications == 1 }
         XCTAssertEqual(host.candidateReadCount, reads)
         XCTAssertEqual(viewModel.monitorPillPropsByEndpoint, propsBefore)
         XCTAssertEqual(notifications, 1, "Archived/unlinked rows need a settled signal even with equal exact props")
@@ -15875,5 +15876,179 @@ extension AgentSessionLinkRuntimeBridgeTests {
         XCTAssertFalse(bridge.turnBudget.isStorageUnavailable, "Deleted-session Resume must never set global storageUnavailable")
         XCTAssertNil(bridge.turnBudget.storageUnavailableDiagnostic)
         XCTAssertFalse(bridge.turnBudget.isKnownHeld(pair: pair))
+    }
+
+    func testTerminationFreezeLatchIsReadableAndLatchableOffMainWithBarrier() async throws {
+        let fixture = makeFixture()
+        let bridge = fixture.bridge
+        XCTAssertFalse(bridge.isFrozenForTermination)
+        XCTAssertFalse(bridge.isFrozenForShutdown)
+
+        let offMainObserved = await withCheckedContinuation { (continuation: CheckedContinuation<(Bool, Bool, Bool, Bool), Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let beforeTermination = bridge.isFrozenForTermination
+                let beforeShutdown = bridge.isFrozenForShutdown
+                bridge.freezeSendsForTermination()
+                let secondLatch = bridge.latchFreezeForTermination()
+                let afterShutdown = bridge.isFrozenForShutdown
+                continuation.resume(returning: (beforeTermination, beforeShutdown, secondLatch, afterShutdown))
+            }
+        }
+        XCTAssertFalse(offMainObserved.0)
+        XCTAssertFalse(offMainObserved.1)
+        XCTAssertFalse(offMainObserved.2, "Second latch transition must be idempotent")
+        XCTAssertTrue(offMainObserved.3)
+        XCTAssertTrue(bridge.isFrozenForTermination)
+        XCTAssertTrue(bridge.isFrozenForShutdown)
+
+        try await AsyncTestWait.waitUntil("actor-side freeze teardown settles") {
+            bridge.delegationScopes.availability == .terminating
+                && bridge.presentation.linkSnapshot.isFrozenForTermination
+        }
+
+        let addOutcome = await addLink(fixture)
+        if case .added = addOutcome {
+            XCTFail("Frozen bridge must not admit a new link")
+        }
+    }
+
+    func testStoredCallbacksPreserveActorIsolationAndCleanUpNotificationObservers() async throws {
+        var clock = Date(timeIntervalSince1970: 3_000_000)
+        var generatedIDs = 0
+        var catalogNotified: [UUID] = []
+        var scopeDecisions: [(UUID, String)] = []
+        let scopes = DelegationScopeRuntime(
+            persistenceMode: .ephemeral,
+            now: { clock },
+            makeUUID: {
+                generatedIDs += 1
+                return UUID()
+            },
+            notifyCatalogChanged: { catalogNotified.append($0) }
+        )
+        scopes.test_scopeDecision = { scopeDecisions.append(($0, $1)) }
+
+        var confirmationChanges = 0
+        let confirmations = BatchConfirmationCoordinator(
+            now: { clock },
+            makeUUID: {
+                generatedIDs += 1
+                return UUID()
+            }
+        )
+        confirmations.onDidChange = { confirmationChanges += 1 }
+
+        var cancelCount = 0
+        let token = AgentSessionLinkObservationToken { cancelCount += 1 }
+        token.invalidate()
+        token.invalidate()
+        XCTAssertEqual(cancelCount, 1)
+
+        struct StaticProvenance: DelegationProvenanceSource {
+            let rows: [UUID: DelegationSessionProvenance]
+            func provenance(for sessionID: UUID) -> DelegationSessionProvenance? {
+                rows[sessionID]
+            }
+
+            func allKnownSessions() -> [DelegationSessionProvenance] {
+                Array(rows.values)
+            }
+        }
+        let rootID = UUID()
+        let childID = UUID()
+        var ancestryLookups = 0
+        let projector = SpawnProvenanceDelegationMembershipProjector(
+            source: StaticProvenance(rows: [
+                rootID: .init(sessionID: rootID, workspaceID: nil, parentSessionID: nil, createdByOverseerSessionID: nil, isLive: true),
+                childID: .init(sessionID: childID, workspaceID: nil, parentSessionID: rootID, createdByOverseerSessionID: nil, isLive: true)
+            ]),
+            onAncestryLookup: { _ in ancestryLookups += 1 }
+        )
+
+        let req = try scopes.requestScope(
+            requesterSessionID: rootID,
+            requesterTabID: nil,
+            kind: .tree(rootSessionID: rootID),
+            capabilities: [.observe, .organize],
+            guardrails: .init(),
+            reason: "Callback isolation check",
+            idempotencyKey: nil
+        ).get()
+        clock = clock.addingTimeInterval(5)
+        let granted = try scopes.approve(requestID: req.id).get()
+        XCTAssertGreaterThan(generatedIDs, 0)
+        XCTAssertEqual(catalogNotified, [rootID])
+        XCTAssertEqual(scopeDecisions.count, 1)
+        XCTAssertNotNil(projector.membershipProof(for: childID, in: granted.grant))
+        XCTAssertEqual(Set(projector.members(of: granted.grant)), [rootID, childID])
+        XCTAssertGreaterThan(ancestryLookups, 0)
+
+        _ = confirmations.request(
+            scope: granted,
+            operation: .monitorRetireLane,
+            idempotencyKey: "cb-1",
+            granteeTabID: nil,
+            reason: .destructive,
+            items: [BatchConfirmationItem(sessionID: childID, title: "Child", effect: "Retire")],
+            argumentsDigest: "d"
+        )
+        XCTAssertEqual(confirmationChanges, 1)
+
+        weak var releasedBridge: AgentSessionLinkRuntimeBridge?
+        var localBridge: AgentSessionLinkRuntimeBridge? = AgentSessionLinkRuntimeBridge(
+            authority: makeAuthority(),
+            toolAdvertisementInvalidator: { _ in },
+            delegationScopes: scopes
+        )
+        var timeoutQueries = 0
+        localBridge?.test_overseeWatchTimeout = { attempt in
+            timeoutQueries += 1
+            return TimeInterval(attempt + 1)
+        }
+        var listPeersCalled = false
+        localBridge?.test_afterListPeersAuthorityRead = {
+            listPeersCalled = true
+        }
+        XCTAssertEqual(localBridge?.test_overseeWatchTimeout?(0), 1)
+        await localBridge?.test_afterListPeersAuthorityRead?()
+        XCTAssertEqual(timeoutQueries, 1)
+        XCTAssertTrue(listPeersCalled)
+        releasedBridge = localBridge
+        localBridge = nil
+        XCTAssertNil(releasedBridge, "Bridge must deallocate cleanly without leaking notification observers")
+        NotificationCenter.default.post(name: .agentOverseerContinuityDidChange, object: nil)
+    }
+
+    /// Prepared blocked-main test for M4 3A. Kept skipped until the W4 switch commit moves
+    /// session and link classes from `@MainActor` to `@AgentSessionActor`.
+    func testOffMainLinkFreezeAndPresentationWhileMainThreadIsBlocked() async throws {
+        try XCTSkipIf(true, "Enabled at the W4 @AgentSessionActor switch commit")
+
+        let fixture = makeFixture()
+        let bridge = fixture.bridge
+        let authority = fixture.authority
+        let observer = fixture.observer.domainEndpoint
+        let target = fixture.target.domainEndpoint
+
+        let outcome = await Task.detached(priority: .userInitiated) {
+            let releaseMain = DispatchSemaphore(value: 0)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                    releaseMain.wait()
+                }
+            }
+            defer { releaseMain.signal() }
+
+            let snapshot = await authority.presentationSnapshot(additionalEndpoints: [observer, target])
+            let beforeFreeze = bridge.isFrozenForTermination
+            bridge.freezeSendsForTermination()
+            let afterFreeze = bridge.isFrozenForTermination
+            return (snapshot.endpoints.isEmpty, beforeFreeze, afterFreeze)
+        }.value
+
+        XCTAssertTrue(outcome.0)
+        XCTAssertFalse(outcome.1)
+        XCTAssertTrue(outcome.2)
     }
 }

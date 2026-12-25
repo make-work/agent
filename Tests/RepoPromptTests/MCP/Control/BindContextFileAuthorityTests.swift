@@ -94,7 +94,7 @@ import XCTest
             XCTAssertFalse(original.usedAgentOutputAsPrompt)
             XCTAssertEqual(original.selectionRevision, 0)
             XCTAssertEqual(original.selectedContextBuilderPromptIDs, [])
-            XCTAssertEqual(original.readFileAutoSelectionGeneration, 0)
+            XCTAssertEqual(original.bindingGeneration, 0)
             XCTAssertEqual(original.worktreeBindingState, .notApplicable)
             XCTAssertNil(original.frozenFileToolAuthority)
             XCTAssertNil(original.frozenLookupContext)
@@ -109,17 +109,17 @@ import XCTest
             copy.promptText = "changed"
             copy.selection = StoredSelection(selectedPaths: ["Changed.swift"])
             copy.selectionRevision = 7
-            copy.readFileAutoSelectionGeneration = 9
+            copy.bindingGeneration = 9
             copy.worktreeBindings = []
             XCTAssertEqual(copy.worktreeBindingState, .hydrated([]))
             XCTAssertEqual(copy.promptText, "changed")
             XCTAssertEqual(copy.selection.selectedPaths, ["Changed.swift"])
             XCTAssertEqual(copy.selectionRevision, 7)
-            XCTAssertEqual(copy.readFileAutoSelectionGeneration, 9)
+            XCTAssertEqual(copy.bindingGeneration, 9)
             XCTAssertEqual(original.promptText, "original")
             XCTAssertEqual(original.selection.selectedPaths, ["Original.swift"])
             XCTAssertEqual(original.selectionRevision, 0)
-            XCTAssertEqual(original.readFileAutoSelectionGeneration, 0)
+            XCTAssertEqual(original.bindingGeneration, 0)
             XCTAssertEqual(original.worktreeBindingState, .notApplicable)
             XCTAssertEqual(copy.tabID, original.tabID)
             XCTAssertEqual(copy.workspaceID, original.workspaceID)
@@ -559,91 +559,160 @@ import XCTest
         }
 
         @MainActor
-        func testQueuedAutoSelectionRejectsSupersededAuthorityWithoutChangingCodemapPolicy() async throws {
-            try await assertSupersededAutoSelectionPreservesStoredSelection(atCommitBoundary: false)
-        }
-
-        @MainActor
-        func testAutoSelectionFinalCommitRejectsSupersededAuthority() async throws {
-            try await assertSupersededAutoSelectionPreservesStoredSelection(atCommitBoundary: true)
-        }
-
-        @MainActor
-        private func assertSupersededAutoSelectionPreservesStoredSelection(atCommitBoundary: Bool) async throws {
+        func testReadIsSelectedOnlyWhileTheRootCatalogItWasReadFromIsCurrent() async throws {
             let root = try makeTemporaryRoot()
-            let path = root.appendingPathComponent("Sentinel.swift")
-            try "struct Sentinel {}\n".write(to: path, atomically: true, encoding: .utf8)
-            let fixture = try await makeFixture(rootPaths: [root.path])
+            let path = root.appendingPathComponent("Sentinel.swift").path
+            try "struct Sentinel {}\n".write(toFile: path, atomically: true, encoding: .utf8)
+            for superseded in [false, true] {
+                let fixture = try await makeFixture(rootPaths: [root.path])
+                let server = fixture.window.mcpServer
+                let authority = try await server.resolveFileToolAuthority(
+                    route: server.routeResources, tabID: fixture.contextID, workspaceID: fixture.workspace.id
+                )
+                let identity = WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: fixture.contextID)
+                let manager = fixture.window.workspaceManager
+                var tab = try XCTUnwrap(manager.composeTab(for: identity))
+                tab.selection = StoredSelection(selectedPaths: [], codemapAutoEnabled: true)
+                XCTAssertTrue(manager.updateComposeTabStoredOnly(tab, inWorkspaceID: fixture.workspace.id))
+                if superseded { manager.republishReadyRootCatalogWithNextGenerationForTesting() }
+
+                try await selectRead(of: path, authority: authority, in: fixture)
+
+                XCTAssertEqual(
+                    manager.composeTab(for: identity)?.selection,
+                    superseded ? tab.selection : StoredSelection(selectedPaths: [path], codemapAutoEnabled: false)
+                )
+            }
+        }
+
+        @MainActor
+        func testReadInASessionCheckoutIsSelectedOnlyWhileThatCheckoutIsLoaded() async throws {
+            enum Churn: CaseIterable { case ownCheckoutUnloaded, siblingCheckoutUnloaded }
+            for churn in Churn.allCases {
+                let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
+                let store = fixture.window.workspaceFileContextStore
+                let (authority, logical, physicalRecord) = try await loadCheckout(in: fixture)
+                let sentinel = URL(fileURLWithPath: physicalRecord.standardizedFullPath).appendingPathComponent("Sentinel.swift")
+                let identity = WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: fixture.contextID)
+                let prior = try XCTUnwrap(fixture.window.workspaceManager.composeTab(for: identity)).selection
+                switch churn {
+                case .ownCheckoutUnloaded:
+                    await store.unloadRoot(id: physicalRecord.id)
+                case .siblingCheckoutUnloaded:
+                    let sibling = try await store.loadRoot(path: makeTemporaryRoot().path, kind: .sessionWorktree)
+                    await store.unloadRoot(id: sibling.id)
+                }
+
+                try await selectRead(of: sentinel.path, authority: authority, in: fixture)
+
+                XCTAssertEqual(
+                    fixture.window.workspaceManager.composeTab(for: identity)?.selection.selectedPaths,
+                    churn == .ownCheckoutUnloaded
+                        ? prior.selectedPaths
+                        : prior.selectedPaths + [logical.standardizedFullPath + "/Sentinel.swift"]
+                )
+            }
+        }
+
+        /// An outside app works on the tab it is bound to, whichever tab the window shows.
+        @MainActor
+        func testAnEditLandsInTheBoundTabsCheckout() async throws {
+            let shownTabID = UUID()
+            let base = try makeTemporaryRoot()
+            let baseFile = base.appendingPathComponent("Sentinel.swift")
+            try "// base\n".write(to: baseFile, atomically: true, encoding: .utf8)
+            let fixture = try await makeFixture(rootPaths: [base.path], extraTabIDs: [shownTabID])
             let server = fixture.window.mcpServer
-            let authority = try await server.resolveFileToolAuthority(
-                route: server.routeResources,
-                tabID: fixture.contextID,
-                workspaceID: fixture.workspace.id
-            )
+            let (authority, logical, checkout) = try await loadCheckout(in: fixture)
             try server.bindTabForConnection(
-                route: server.routeResources,
-                connectionID: fixture.connectionID,
-                clientName: nil,
-                tabID: fixture.contextID,
-                workspaceID: fixture.workspace.id,
-                windowID: fixture.window.windowID,
+                route: server.routeResources, connectionID: fixture.connectionID, clientName: nil,
+                tabID: fixture.contextID, workspaceID: fixture.workspace.id, windowID: fixture.window.windowID,
                 frozenFileToolAuthority: authority
             )
-            let context = try XCTUnwrap(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
-            let key = MCPReadFileAutoSelectionCoordinator.ContextKey(
-                windowID: fixture.window.windowID, workspaceID: fixture.workspace.id,
-                tabID: fixture.contextID, route: .bound(connectionID: fixture.connectionID, runID: nil),
-                bindingGeneration: context.readFileAutoSelectionGeneration
-            )
-            let identity = WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: fixture.contextID)
-            let manager = fixture.window.workspaceManager
-            var tab = try XCTUnwrap(manager.composeTab(for: identity))
-            tab.selection = StoredSelection(selectedPaths: [], codemapAutoEnabled: true)
-            XCTAssertTrue(manager.updateComposeTabStoredOnly(tab, inWorkspaceID: fixture.workspace.id))
-            let prior = tab.selection
-            let coordinator = server.readFileAutoSelectionCoordinator(route: server.routeResources)
-            let gate = RootHydrationSuspensionGate()
-            if atCommitBoundary {
-                let selectionCoordinator = try XCTUnwrap(server.selectionCoordinator)
-                selectionCoordinator.beforeAuthorizedCommitForTesting = { await gate.hold() }
-            } else {
-                server.setReadFileAutoSelectionCanonicalApplyGateForTesting { await gate.hold() }
+            await fixture.window.promptManager.switchComposeTab(shownTabID)
+
+            let reply = try await MCPTabFiles.applyEdits([
+                "path": .string(logical.standardizedFullPath + "/Sentinel.swift"),
+                "search": .string("checkout"), "replace": .string("edited")
+            ]) {
+                try await server.tabFiles(
+                    route: server.routeResources, metadata: self.metadata(for: fixture), toolName: MCPWindowToolName.applyEdits
+                )
             }
-            addTeardownBlock { @MainActor in
-                await gate.release()
-                server.setReadFileAutoSelectionCanonicalApplyGateForTesting(nil)
-                server.selectionCoordinator?.beforeAuthorizedCommitForTesting = nil
-            }
-            XCTAssertTrue(coordinator.enqueue(
-                intent: .full(paths: [path.path], automaticCodemapDisposition: .disableAutomaticPreservingManual),
-                authority: authority, for: key
-            ))
-            await gate.waitUntilHeld()
-            manager.republishReadyRootCatalogWithNextGenerationForTesting()
-            XCTAssertTrue(server.isReadFileAutoSelectionContextCurrent(route: server.routeResources, key), "Tab identity deliberately stays unchanged")
-            await gate.release()
-            let result = await coordinator.drain(.canonicalSelection, for: key)
-            XCTAssertEqual(result, .completed)
-            XCTAssertEqual(manager.composeTab(for: identity)?.selection, prior)
-            let settled = try XCTUnwrap(coordinator.debugContextSnapshot(for: key))
-            XCTAssertEqual(settled.acceptedHighWaterSequence, settled.completedHighWaterSequence)
-            XCTAssertFalse(settled.pendingWork)
-            XCTAssertEqual(settled.waiterCount, 0)
-            XCTAssertEqual(settled.changedApplyCount, 0)
+            XCTAssertEqual(reply.objectValue?["edits_applied"], .int(1))
+            let checkoutFile = URL(fileURLWithPath: checkout.standardizedFullPath).appendingPathComponent("Sentinel.swift")
+            XCTAssertEqual(try String(contentsOf: checkoutFile, encoding: .utf8), "// edited\n")
+            XCTAssertEqual(try String(contentsOf: baseFile, encoding: .utf8), "// base\n")
         }
 
+        /// A run may name a window or one of its tabs. Its edits stay possible there and keep their
+        /// review, which an outside app's edits never had.
         @MainActor
-        func testAutoSelectionFinalCommitRejectsRetiredPhysicalRootLifetime() async throws {
-            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
+        func testAnAgentRunNamingAWindowsTabMayEditItAfterReview() async throws {
+            let root = try makeTemporaryRoot()
+            let file = root.appendingPathComponent("Named.swift")
+            try "let named = 1\n".write(to: file, atomically: true, encoding: .utf8)
+            let fixture = try await makeFixture(rootPaths: [root.path])
+            let server = fixture.window.mcpServer
+            let scope = ApplyEditsApprovalScope(windowID: fixture.window.windowID, tabID: fixture.contextID)
+            let approvals = ApplyEditsApprovalStore.shared
+            await approvals.setAutoEditEnabled(false, for: scope, updateGlobalDefault: false)
+            let run = UUID(), outsideApp = UUID()
+            await ServerNetworkManager.shared.setRunPurpose(.agentModeRun, for: run)
+            addTeardownBlock {
+                await ServerNetworkManager.shared.setRunPurpose(.unknown, for: run)
+                await approvals.cleanupScope(scope)
+            }
+            func files(_ caller: UUID, _ tool: String) async throws -> MCPTabFiles {
+                try await server.tabFiles(route: server.routeResources, metadata: MCPRequestMetadata(
+                    connectionID: caller, clientName: nil, windowID: fixture.window.windowID,
+                    tabContextHint: MCPTabContextHint(
+                        tabID: fixture.contextID, workspaceID: fixture.workspace.id, windowID: fixture.window.windowID
+                    )
+                ), toolName: tool)
+            }
+            func edit(_ caller: UUID, to value: String) async throws -> Value {
+                try await MCPTabFiles.applyEdits([
+                    "path": .string(file.path), "rewrite": .string("let named = \(value)\n")
+                ]) { try await files(caller, MCPWindowToolName.applyEdits) }
+            }
+
+            let reviews = await approvals.subscribe(scope: scope)
+            let reject = Task {
+                for await snapshot in reviews.stream {
+                    guard let review = snapshot.pendingReview else { continue }
+                    return await approvals.resolveReview(scope: scope, reviewID: review.id, decision: .reject(reason: "No"))
+                }
+                return false
+            }
+            let refused = try await edit(run, to: "2")
+            await approvals.unsubscribe(scope: scope, id: reviews.id)
+            let rejected = await reject.value
+            XCTAssertTrue(rejected)
+            XCTAssertEqual(refused.objectValue?["review_status"], .string("rejected"))
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "let named = 1\n")
+            _ = try await files(run, MCPWindowToolName.fileActions)
+
+            let written = try await edit(outsideApp, to: "3")
+            XCTAssertNil(written.objectValue?["review_status"])
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "let named = 3\n")
+        }
+
+        /// Loads a checkout holding `Sentinel.swift` for the fixture's only folder.
+        @MainActor
+        private func loadCheckout(
+            in fixture: Fixture
+        ) async throws -> (authority: MCPFrozenFileToolAuthority, logical: WorkspaceRootRef, checkout: WorkspaceRootRecord) {
             let server = fixture.window.mcpServer
             let canonical = try await server.resolveFileToolAuthority(
-                route: server.routeResources,
-                tabID: fixture.contextID,
-                workspaceID: fixture.workspace.id
+                route: server.routeResources, tabID: fixture.contextID, workspaceID: fixture.workspace.id
             )
             let store = fixture.window.workspaceFileContextStore
             let physicalURL = try makeTemporaryRoot()
-            let physicalRecord = try await store.loadRoot(path: physicalURL.path, kind: .sessionWorktree)
+            let sentinel = physicalURL.appendingPathComponent("Sentinel.swift")
+            try "// checkout\n".write(to: sentinel, atomically: true, encoding: .utf8)
+            let checkout = try await store.loadRoot(path: physicalURL.path, kind: .sessionWorktree)
+            addTeardownBlock { await store.unloadRoot(id: checkout.id) }
             let physicalValue = await store.exactRootRef(path: physicalURL.path, kind: .sessionWorktree)
             let physical = try XCTUnwrap(physicalValue)
             let logical = try XCTUnwrap(canonical.canonicalRoots.first)
@@ -657,96 +726,67 @@ import XCTest
                     )
                 )]
             )
-            let context = WorkspaceLookupContext(rootScope: projection.lookupRootScope, bindingProjection: projection)
             let authority = try await MCPFrozenFileToolAuthority.capture(
-                lookupContext: context, rootCatalogSnapshot: canonical.rootCatalogSnapshot,
+                lookupContext: WorkspaceLookupContext(rootScope: projection.lookupRootScope, bindingProjection: projection),
+                rootCatalogSnapshot: canonical.rootCatalogSnapshot,
                 store: store, sourceIdentity: canonical.sourceIdentity
             )
-            try server.bindTabForConnection(
-                route: server.routeResources,
-                connectionID: fixture.connectionID,
-                clientName: nil,
-                tabID: fixture.contextID,
-                workspaceID: fixture.workspace.id,
-                windowID: fixture.window.windowID,
-                frozenFileToolAuthority: authority
-            )
-            let bound = try XCTUnwrap(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
-            let key = MCPReadFileAutoSelectionCoordinator.ContextKey(
-                windowID: fixture.window.windowID, workspaceID: fixture.workspace.id, tabID: fixture.contextID,
-                route: .bound(connectionID: fixture.connectionID, runID: nil),
-                bindingGeneration: bound.readFileAutoSelectionGeneration
+            return (authority, logical, checkout)
+        }
+
+        /// An app that binds the same tab again starts over, so an older read must not add its file.
+        @MainActor
+        func testAReadSelectsNothingAfterItsTabWasBoundAgain() async throws {
+            let root = try makeTemporaryRoot()
+            let path = root.appendingPathComponent("Sentinel.swift").path
+            try "struct Sentinel {}\n".write(toFile: path, atomically: true, encoding: .utf8)
+            let fixture = try await makeFixture(rootPaths: [root.path])
+            let server = fixture.window.mcpServer
+            let authority = try await server.resolveFileToolAuthority(
+                route: server.routeResources, tabID: fixture.contextID, workspaceID: fixture.workspace.id
             )
             let identity = WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: fixture.contextID)
-            let prior = try XCTUnwrap(fixture.window.workspaceManager.composeTab(for: identity)).selection
-            let gate = RootHydrationSuspensionGate()
-            let coordinator = try XCTUnwrap(server.selectionCoordinator)
-            coordinator.beforeAuthorizedCommitForTesting = { await gate.hold() }
-            addTeardownBlock { @MainActor in
-                await gate.release()
-                coordinator.beforeAuthorizedCommitForTesting = nil
-                await store.unloadRoot(id: physicalRecord.id)
-            }
-            let apply = Task { @MainActor in
-                await server.acceptReadFileAutoSelection(
-                    route: server.routeResources,
-                    selection: StoredSelection(
-                        selectedPaths: prior.selectedPaths + [physicalURL.appendingPathComponent("Sentinel.swift").path],
-                        manualCodemapPaths: prior.manualCodemapPaths,
-                        slices: prior.slices,
-                        codemapAutoEnabled: false
-                    ),
-                    lookupContext: context,
-                    contextKey: key,
-                    expectedBaseSelection: prior,
-                    automaticCodemapDisposition: .disableAutomaticPreservingManual,
-                    authority: authority
+            for boundAgain in [true, false] {
+                try await selectRead(of: path, authority: authority, in: fixture) {
+                    if boundAgain { try self.bindOutsideApp(to: fixture, authority: authority) }
+                }
+                XCTAssertEqual(
+                    fixture.window.workspaceManager.composeTab(for: identity)?.selection.selectedPaths,
+                    boundAgain ? [] : [path]
                 )
             }
-            await gate.waitUntilHeld()
-            await store.unloadRoot(id: physicalRecord.id)
-            XCTAssertTrue(server.isReadFileAutoSelectionContextCurrent(route: server.routeResources, key))
-            await gate.release()
-            let result = await apply.value
-            XCTAssertNil(result)
-            XCTAssertEqual(fixture.window.workspaceManager.composeTab(for: identity)?.selection, prior)
+        }
+
+        /// Lines reported before an edit has settled would be moved a second time by that edit.
+        @MainActor
+        func testAReadSelectsLinesOnlyOnceEarlierEditsHaveSettled() async throws {
+            let root = try makeTemporaryRoot()
+            let path = root.appendingPathComponent("Sentinel.swift").path
+            try "let one = 1\nlet two = 2\n".write(toFile: path, atomically: true, encoding: .utf8)
+            let fixture = try await makeFixture(rootPaths: [root.path])
+            let server = fixture.window.mcpServer
+            let files = fixture.window.workspaceFilesViewModel
+            let authority = try await server.resolveFileToolAuthority(
+                route: server.routeResources, tabID: fixture.contextID, workspaceID: fixture.workspace.id
+            )
+            let identity = WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: fixture.contextID)
+            var editing = true
+            @MainActor func keepEditing() {
+                files.debugRegisterSliceRebaseTask(fullPath: path) { if editing { keepEditing() } }
+            }
+            keepEditing()
+            for settled in [false, true] {
+                if settled { editing = false }
+                try await selectRead(of: path, lines: 1 ... 1, authority: authority, in: fixture)
+                let selection = fixture.window.workspaceManager.composeTab(for: identity)?.selection
+                XCTAssertEqual(selection?.slices, settled ? [path: [LineRange(start: 1, end: 1)]] : [:])
+            }
         }
 
         @MainActor
-        func testAutoSelectionFinalCommitSurvivesSiblingPhysicalRootChurn() async throws {
-            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
-            let server = fixture.window.mcpServer
-            let canonical = try await server.resolveFileToolAuthority(
-                route: server.routeResources,
-                tabID: fixture.contextID,
-                workspaceID: fixture.workspace.id
-            )
-            let store = fixture.window.workspaceFileContextStore
-            let physicalAURL = try makeTemporaryRoot()
-            let physicalBURL = try makeTemporaryRoot()
-            let sentinelA = physicalAURL.appendingPathComponent("SentinelA.swift")
-            try "// A\n".write(to: sentinelA, atomically: true, encoding: .utf8)
-            let physicalARecord = try await store.loadRoot(path: physicalAURL.path, kind: .sessionWorktree)
-            let physicalAValue = await store.exactRootRef(path: physicalAURL.path, kind: .sessionWorktree)
-            let physicalA = try XCTUnwrap(physicalAValue)
-            let logical = try XCTUnwrap(canonical.canonicalRoots.first)
-            let projection = WorkspaceRootBindingProjection(
-                sessionID: UUID(),
-                boundRoots: [.init(
-                    logicalRoot: logical, physicalRoot: physicalA,
-                    binding: AgentSessionWorktreeBinding(
-                        id: "lifetime-a", repositoryID: "repo", repoKey: "repo", logicalRootPath: logical.fullPath,
-                        worktreeID: "worktree-a", worktreeRootPath: physicalA.fullPath, source: "test"
-                    )
-                )]
-            )
-            let context = WorkspaceLookupContext(rootScope: projection.lookupRootScope, bindingProjection: projection)
-            let authority = try await MCPFrozenFileToolAuthority.capture(
-                lookupContext: context, rootCatalogSnapshot: canonical.rootCatalogSnapshot,
-                store: store, sourceIdentity: canonical.sourceIdentity
-            )
-            try server.bindTabForConnection(
-                route: server.routeResources,
+        private func bindOutsideApp(to fixture: Fixture, authority: MCPFrozenFileToolAuthority) throws {
+            try fixture.window.mcpServer.bindTabForConnection(
+                route: fixture.window.mcpServer.routeResources,
                 connectionID: fixture.connectionID,
                 clientName: nil,
                 tabID: fixture.contextID,
@@ -754,49 +794,36 @@ import XCTest
                 windowID: fixture.window.windowID,
                 frozenFileToolAuthority: authority
             )
-            let bound = try XCTUnwrap(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
-            let key = MCPReadFileAutoSelectionCoordinator.ContextKey(
-                windowID: fixture.window.windowID, workspaceID: fixture.workspace.id, tabID: fixture.contextID,
-                route: .bound(connectionID: fixture.connectionID, runID: nil),
-                bindingGeneration: bound.readFileAutoSelectionGeneration
+        }
+
+        /// Reports a read by an outside app that is bound to the fixture's tab: the whole file, or
+        /// `lines` of a two-line one. `meanwhile` runs while the file is being read.
+        @MainActor
+        private func selectRead(
+            of path: String, lines: ClosedRange<Int>? = nil, authority: MCPFrozenFileToolAuthority,
+            in fixture: Fixture, meanwhile: @MainActor () throws -> Void = {}
+        ) async throws {
+            let server = fixture.window.mcpServer
+            try bindOutsideApp(to: fixture, authority: authority)
+            let metadata = MCPRequestMetadata(
+                connectionID: fixture.connectionID, clientName: nil,
+                windowID: fixture.window.windowID, runPurpose: .unknown
             )
-            let identity = WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: fixture.contextID)
-            let prior = try XCTUnwrap(fixture.window.workspaceManager.composeTab(for: identity)).selection
-            let gate = RootHydrationSuspensionGate()
-            let coordinator = try XCTUnwrap(server.selectionCoordinator)
-            coordinator.beforeAuthorizedCommitForTesting = { await gate.hold() }
-            addTeardownBlock { @MainActor in
-                await gate.release()
-                coordinator.beforeAuthorizedCommitForTesting = nil
-                await store.unloadRoot(id: physicalARecord.id)
-            }
-            let intendedSelection = StoredSelection(
-                selectedPaths: prior.selectedPaths + [sentinelA.path],
-                manualCodemapPaths: prior.manualCodemapPaths,
-                slices: prior.slices,
-                codemapAutoEnabled: false
+            let tab = try server.resolveTabContextSnapshot(
+                route: server.routeResources, from: metadata, toolName: MCPWindowToolName.readFile
             )
-            let apply = Task { @MainActor in
-                await server.acceptReadFileAutoSelection(
-                    route: server.routeResources,
-                    selection: intendedSelection,
-                    lookupContext: context,
-                    contextKey: key,
-                    expectedBaseSelection: prior,
-                    automaticCodemapDisposition: .disableAutomaticPreservingManual,
-                    authority: authority
-                )
-            }
-            await gate.waitUntilHeld()
-            let siblingRecord = try await store.loadRoot(path: physicalBURL.path, kind: .sessionWorktree)
-            await store.unloadRoot(id: siblingRecord.id)
-            await gate.release()
-            let result = await apply.value
-            XCTAssertNotNil(result)
-            let expectedLogicalPath = logical.standardizedFullPath + "/SentinelA.swift"
-            XCTAssertEqual(
-                fixture.window.workspaceManager.composeTab(for: identity)?.selection.selectedPaths,
-                prior.selectedPaths + [expectedLogicalPath]
+            try meanwhile()
+            try await server.selectReadFile(
+                route: server.routeResources,
+                reply: .init(
+                    content: "one line\n", totalLines: lines == nil ? 1 : 2,
+                    firstLine: lines?.lowerBound ?? 1, lastLine: lines?.upperBound ?? 1
+                ),
+                requestedPath: path,
+                physicalPath: path,
+                metadata: metadata,
+                tab: tab,
+                authority: authority
             )
         }
 

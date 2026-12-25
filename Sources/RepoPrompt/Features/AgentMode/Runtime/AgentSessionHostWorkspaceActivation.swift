@@ -124,7 +124,11 @@ final class AgentSessionHostWorkspaceActivation {
         }
         oversightClaims = metadata.agentIdentityClaims
         linkCensus?.acceptTabs(oversightClaims, revision: revision)
-        return (tabs, oldName != oversightWorkspaceName || oldRoot != oversightPrimaryRoot)
+        let locationInputsChanged = oldName != oversightWorkspaceName || oldRoot != oversightPrimaryRoot
+        if locationInputsChanged {
+            hostBinding?.scope?.noteBackgroundProjectHostChanged()
+        }
+        return (tabs, locationInputsChanged)
     }
 
     /// Synchronous half of the open-tab proof. A canonical read stands until a newer committed
@@ -135,10 +139,10 @@ final class AgentSessionHostWorkspaceActivation {
         return DomainAgentCarrierPlacement(tabID: tabID, sessionID: sessionID, claims: oversightClaims) == .openTab
     }
 
-    /// Whether the last window to leave this host had its MCP tools on. A detached host has no
-    /// window to ask, so closing the window of a tools-off project must not open it to clients.
-    /// A host that no window has presented stays off.
-    private(set) var detachedWindowToolsEnabled = false
+    /// Whether the last window to leave this host allowed MCP direct sends. Nil means no window
+    /// has departed this host (for example, a detached/windowless-loaded workspace), which stays
+    /// open to direct sends unless a window explicitly disabled MCP window tools.
+    private(set) var detachedWindowToolsEnabled: Bool?
 
     func recordDepartingWindow(toolsEnabled: Bool) {
         detachedWindowToolsEnabled = toolsEnabled
@@ -178,13 +182,15 @@ final class AgentSessionHostWorkspaceActivation {
         savedSelection = savedTarget?.tab.selection
     }
 
-    /// A child owns its own activation and settings lease. It borrows the exact parent's file
-    /// store and authority, not a presenter or the parent's saved-carrier proof.
-    func makeChildActivation(routeID: Int, workspace: WorkspaceModel, childSessionID: UUID) async throws -> AgentSessionHostWorkspaceActivation {
-        guard isCurrent, catalogFileLease?.rootsAreCurrent == true,
-              workspace.id == key.owner.workspaceID, routeID != authority.windowID,
-              let childSettings = APISettingsRuntimeLease.acquire(from: settings.settings)
-        else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+    /// A new chat owns its own activation and settings lease. It borrows its caller's file store
+    /// and authority, not a presenter or the caller's saved-carrier proof.
+    static func forNewChat(
+        _ sessionID: UUID, in workspace: WorkspaceModel, routeID: Int, authority: DomainWorkspaceAuthorityClient,
+        resources: AgentHostWorkspaceResources, settings: APISettingsViewModel
+    ) async throws -> AgentSessionHostWorkspaceActivation {
+        guard let childSettings = APISettingsRuntimeLease.acquire(from: settings) else {
+            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+        }
         let index = AgentWorkspaceSessionIndexStore()
         index.receiveWorkspaceSwitchNotification(workspace)
         let childResources = if let attachment = resources.runtimeAttachment {
@@ -193,11 +199,11 @@ final class AgentSessionHostWorkspaceActivation {
             resources
         }
         do {
-            guard isCurrent, !Task.isCancelled, childResources.files === resources.files else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+            guard !Task.isCancelled, childResources.files === resources.files else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
             return try .init(
                 windowID: routeID,
                 authority: .init(store: authority.store, windowID: routeID, metadataPathPolicy: authority.metadataPathPolicy),
-                activations: index, resources: childResources, settings: childSettings, retainedChildSessionID: childSessionID
+                activations: index, resources: childResources, settings: childSettings, retainedChildSessionID: sessionID
             )
         } catch {
             await childResources.releaseRuntimeAttachment()
@@ -294,6 +300,7 @@ final class AgentSessionHostWorkspaceActivation {
               host.routeID == authority.windowID, !host.route.isClosing
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         hostBinding = HostBinding(scope: host.scope, hostIdentity: ObjectIdentifier(host))
+        host.scope.noteBackgroundProjectHostChanged()
     }
 
     /// Assign local projection repair to the last qualified presenter. A passive mirror may
@@ -372,6 +379,7 @@ final class AgentSessionHostWorkspaceActivation {
         }
         _ = acceptOversightMetadata(current)
         workspaceLease = lease
+        hostBinding?.scope?.noteBackgroundProjectHostChanged()
         return lease
     }
 
@@ -700,6 +708,7 @@ final class AgentSessionHostWorkspaceActivation {
         guard !isReleased else { return }
         hostBinding?.scope?.executableHost?.route.runRouteBindings.withdrawStartupCatalog()
         isReleased = true
+        hostBinding?.scope?.noteBackgroundProjectHostChanged()
         let lease = workspaceLease
         let gitRetentions = advertisedGitRootRetentions
         workspaceLease = nil

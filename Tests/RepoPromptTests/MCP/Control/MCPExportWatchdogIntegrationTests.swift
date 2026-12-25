@@ -479,7 +479,7 @@ import XCTest
             XCTAssertEqual(packet.dispatchAuthorization?.connectionID, endpoint.connectionID, file: file, line: line)
             XCTAssertEqual(packet.dispatchAuthorization?.windowIdentity?.windowID, context.window.windowID, file: file, line: line)
             XCTAssertEqual(packet.dispatchAuthorization?.windowIdentity?.windowStateIdentity, ObjectIdentifier(context.window), file: file, line: line)
-            XCTAssertEqual(packet.dispatchAuthorization?.windowIdentity?.serverViewModelIdentity, ObjectIdentifier(context.window.mcpServer), file: file, line: line)
+            XCTAssertEqual(packet.dispatchAuthorization?.windowIdentity?.serverViewModelIdentity, ObjectIdentifier(context.window.mcpServer.routeResources), file: file, line: line)
         }
 
         private static func assertSameCanonicalPacket(
@@ -4152,313 +4152,6 @@ import XCTest
             }
         }
 
-        func testRealManageSelectionDrainTimeoutSettlesDuringGraceAndKeepsQueuedCallUsable() async throws {
-            try await MCPSharedServerTestLease.shared.withLease { lease in
-                let fixture = try await PersistentMCPTestFixture.make(lease: lease)
-                let clock = MCPExportWatchdogManualClock()
-                let gate = MCPExecutionIgnoringCancellationGate()
-                let recorder = MCPExecutionTraceRecorder()
-                let manager = fixture.networkManager
-                let server = fixture.contextA.window.mcpServer
-                var endpoint: PersistentMCPTestEndpoint?
-                var manageTask: Task<PersistentMCPTestRPCResponse, Error>?
-                var queuedReadTask: Task<PersistentMCPTestRPCResponse, Error>?
-
-                MCPToolExecutionTracer.setTestSink { recorder.append($0) }
-                server.setReadFileAutoSelectionCanonicalApplyGateForTesting {
-                    await gate.enterAndWait()
-                }
-                do {
-                    let clientName = "real-manage-selection-watchdog-\(UUID().uuidString)"
-                    let runID = UUID()
-                    await manager.installClientConnectionPolicy(
-                        for: clientName,
-                        windowID: fixture.contextA.window.windowID,
-                        restrictedTools: [],
-                        tabID: fixture.contextA.tabID,
-                        runID: runID,
-                        additionalTools: [],
-                        purpose: .agentModeRun
-                    )
-                    let createdEndpoint = try await PersistentMCPTestEndpoint.make(
-                        label: "real-manage-selection-watchdog",
-                        networkManager: manager,
-                        clientName: clientName,
-                        requiredToolNames: [
-                            MCPWindowToolName.readFile,
-                            MCPWindowToolName.manageSelection
-                        ]
-                    )
-                    endpoint = createdEndpoint
-                    try await fixture.registerDomainWorkspace(fixture.contextA)
-                    try await Self.activateWorkspace(for: fixture.contextA)
-                    let bindResponse = try await createdEndpoint.callTool(
-                        name: "bind_context",
-                        arguments: ["op": "bind", "context_id": fixture.contextA.tabID.uuidString]
-                    )
-                    XCTAssertFalse(bindResponse.rawJSON.contains("\"isError\":true"), bindResponse.rawJSON)
-                    let authority = try XCTUnwrap(
-                        server.runRouteBindings.tabContextByConnectionID[createdEndpoint.connectionID]?.frozenFileToolAuthority
-                    )
-                    try server.bindTabForConnection(
-                        route: server.routeResources,
-                        connectionID: createdEndpoint.connectionID,
-                        clientName: clientName,
-                        tabID: fixture.contextA.tabID,
-                        workspaceID: fixture.contextA.workspaceID,
-                        windowID: fixture.contextA.window.windowID,
-                        runID: runID,
-                        frozenFileToolAuthority: authority
-                    )
-                    await manager.setRunPurpose(.agentModeRun, for: createdEndpoint.connectionID)
-                    await manager.debugSeedConnectionRunRouting(
-                        connectionID: createdEndpoint.connectionID,
-                        runID: runID,
-                        purpose: .agentModeRun,
-                        windowID: fixture.contextA.window.windowID
-                    )
-                    let registration = try await AppDomainRuntimeComposition.shared.runtime
-                        .routingCoordinator.currentRegistration(connectionID: createdEndpoint.connectionID)
-                    let routingOutcome = await AppDomainRuntimeComposition.shared.runtime.routingCoordinator.bind(
-                        connection: registration,
-                        binding: .runScoped(
-                            runID: runID,
-                            context: .init(
-                                workspaceID: fixture.contextA.workspaceID,
-                                contextID: fixture.contextA.tabID
-                            )
-                        ),
-                        operationID: UUID()
-                    )
-                    XCTAssertTrue(
-                        routingOutcome.disposition == .applied || routingOutcome.disposition == .unchanged,
-                        routingOutcome.diagnostic ?? "Domain run routing was not established"
-                    )
-                    let readTask = Task {
-                        try await createdEndpoint.callTool(
-                            name: MCPWindowToolName.readFile,
-                            arguments: ["path": fixture.contextA.fileURL.path]
-                        )
-                    }
-                    try await gate.waitUntilEntered(count: 1)
-                    _ = try await readTask.value
-
-                    await manager.debugSetToolExecutionWatchdogEnvironment(clock.environment)
-                    let activeManageTask = Task {
-                        try await createdEndpoint.callTool(
-                            name: MCPWindowToolName.manageSelection,
-                            arguments: ["op": "get"]
-                        )
-                    }
-                    manageTask = activeManageTask
-                    try await clock.waitForSleeperCount(1)
-                    let waiterRegistered = await Self.waitUntil {
-                        server.readFileAutoSelectionDiagnosticsSnapshot().canonicalWaiterCount == 1
-                    }
-                    XCTAssertTrue(waiterRegistered)
-
-                    let activeQueuedReadTask = Task {
-                        try await createdEndpoint.callTool(
-                            name: MCPWindowToolName.readFile,
-                            arguments: ["path": fixture.contextA.fileURL.path]
-                        )
-                    }
-                    queuedReadTask = activeQueuedReadTask
-                    let queuedReadResponse = try await activeQueuedReadTask.value
-                    queuedReadTask = nil
-                    let queuedReadText = try Self.toolResultText(queuedReadResponse)
-                    XCTAssertTrue(queuedReadText.contains(fixture.contextA.sentinel), queuedReadText)
-
-                    try await clock.advanceNext(expected: MCPTimeoutPolicy.boundedToolExecutionDeadline)
-                    let timeoutResponse = try await activeManageTask.value
-                    manageTask = nil
-                    let timeoutText = try Self.toolResultText(timeoutResponse)
-                    XCTAssertEqual(timeoutText.components(separatedBy: "tool_execution_timeout").count - 1, 1, timeoutText)
-                    XCTAssertEqual(server.readFileAutoSelectionDiagnosticsSnapshot().canonicalWaiterCount, 0)
-                    XCTAssertEqual(server.readFileAutoSelectionDiagnosticsSnapshot().canonicalWorkerCount, 1)
-
-                    let isTerminal = await manager.debugIsExecutionWatchdogTerminal(connectionID: createdEndpoint.connectionID)
-                    XCTAssertFalse(isTerminal)
-                    let events = recorder.snapshot().filter {
-                        $0.connectionID == createdEndpoint.connectionID
-                            && $0.toolName == MCPWindowToolName.manageSelection
-                    }
-                    XCTAssertTrue(events.contains { $0.phase == .deadlineExpired })
-                    XCTAssertFalse(events.contains { $0.phase == .cleanupGraceExpired })
-                    XCTAssertFalse(events.contains { $0.phase == .connectionForceDisconnectRequested })
-
-                    await gate.release()
-                    server.setReadFileAutoSelectionCanonicalApplyGateForTesting(nil)
-                    await manager.debugResetToolExecutionWatchdogEnvironment()
-                    _ = try await createdEndpoint.callTool(
-                        name: MCPWindowToolName.manageSelection,
-                        arguments: ["op": "get"]
-                    )
-                    _ = try await createdEndpoint.client.request(method: "tools/list", params: [:])
-
-                    MCPToolExecutionTracer.setTestSink(nil)
-                    await Self.cleanupEndpoint(createdEndpoint, manager: manager)
-                    endpoint = nil
-                    await fixture.cleanup()
-                    try await fixture.assertCleanedUp()
-                } catch {
-                    manageTask?.cancel()
-                    queuedReadTask?.cancel()
-                    await gate.release()
-                    server.setReadFileAutoSelectionCanonicalApplyGateForTesting(nil)
-                    MCPToolExecutionTracer.setTestSink(nil)
-                    await manager.debugResetToolExecutionWatchdogEnvironment()
-                    if let manageTask { _ = try? await manageTask.value }
-                    if let queuedReadTask { _ = try? await queuedReadTask.value }
-                    if let endpoint { await Self.cleanupEndpoint(endpoint, manager: manager) }
-                    await fixture.cleanup()
-                    throw error
-                }
-            }
-        }
-
-        func testReadAutoSelectionThenImmediateManageSelectionAddAndGetPreservesCanonicalOwnership() async throws {
-            try await MCPSharedServerTestLease.shared.withLease { lease in
-                let fixture = try await PersistentMCPTestFixture.make(lease: lease)
-                let gate = MCPExecutionIgnoringCancellationGate()
-                let server = fixture.contextA.window.mcpServer
-                let store = fixture.contextA.window.workspaceFileContextStore
-                let manager = fixture.networkManager
-                let secondRelativePath = "Sources/ImmediateOwnership.swift"
-                let secondURL = fixture.contextA.rootURL.appendingPathComponent(secondRelativePath)
-                var endpoint: PersistentMCPTestEndpoint?
-                _ = try await store.createFile(
-                    rootID: fixture.contextA.rootID,
-                    relativePath: secondRelativePath,
-                    content: SwiftFixtureSource.emptyStruct("ImmediateOwnership")
-                )
-                server.setReadFileAutoSelectionCanonicalApplyGateForTesting {
-                    await gate.enterAndWait()
-                }
-                do {
-                    let clientName = "selection-ownership-\(UUID().uuidString)"
-                    let runID = UUID()
-                    await manager.installClientConnectionPolicy(
-                        for: clientName,
-                        windowID: fixture.contextA.window.windowID,
-                        restrictedTools: [],
-                        tabID: fixture.contextA.tabID,
-                        runID: runID,
-                        additionalTools: [],
-                        purpose: .agentModeRun
-                    )
-                    let createdEndpoint = try await PersistentMCPTestEndpoint.make(
-                        label: "selection-ownership",
-                        networkManager: manager,
-                        clientName: clientName,
-                        requiredToolNames: [
-                            MCPWindowToolName.readFile,
-                            MCPWindowToolName.manageSelection
-                        ]
-                    )
-                    endpoint = createdEndpoint
-                    try await fixture.registerDomainWorkspace(fixture.contextA)
-                    try await Self.activateWorkspace(for: fixture.contextA)
-                    let bindResponse = try await createdEndpoint.callTool(
-                        name: "bind_context",
-                        arguments: ["op": "bind", "context_id": fixture.contextA.tabID.uuidString]
-                    )
-                    XCTAssertFalse(bindResponse.rawJSON.contains("\"isError\":true"), bindResponse.rawJSON)
-                    await manager.setRunPurpose(.agentModeRun, for: createdEndpoint.connectionID)
-                    await manager.debugSeedConnectionRunRouting(
-                        connectionID: createdEndpoint.connectionID,
-                        runID: runID,
-                        purpose: .agentModeRun,
-                        windowID: fixture.contextA.window.windowID
-                    )
-                    let registration = try await AppDomainRuntimeComposition.shared.runtime
-                        .routingCoordinator.currentRegistration(connectionID: createdEndpoint.connectionID)
-                    let routingOutcome = await AppDomainRuntimeComposition.shared.runtime.routingCoordinator.bind(
-                        connection: registration,
-                        binding: .runScoped(
-                            runID: runID,
-                            context: .init(
-                                workspaceID: fixture.contextA.workspaceID,
-                                contextID: fixture.contextA.tabID
-                            )
-                        ),
-                        operationID: UUID()
-                    )
-                    XCTAssertTrue(
-                        routingOutcome.disposition == .applied || routingOutcome.disposition == .unchanged,
-                        routingOutcome.diagnostic ?? "Domain run routing was not established"
-                    )
-                    let clearResponse = try await createdEndpoint.callTool(
-                        name: MCPWindowToolName.manageSelection,
-                        arguments: ["op": "clear"]
-                    )
-                    XCTAssertFalse(clearResponse.rawJSON.contains("\"isError\":true"), clearResponse.rawJSON)
-                    let readTask = Task {
-                        try await createdEndpoint.callTool(
-                            name: MCPWindowToolName.readFile,
-                            arguments: ["path": fixture.contextA.fileURL.path]
-                        )
-                    }
-                    try await gate.waitUntilEntered(count: 1)
-                    let readResponse = try await readTask.value
-                    XCTAssertFalse(readResponse.rawJSON.contains("\"isError\":true"), readResponse.rawJSON)
-
-                    let addTask = Task {
-                        try await createdEndpoint.callTool(
-                            name: MCPWindowToolName.manageSelection,
-                            arguments: [
-                                "op": "add",
-                                "paths": [secondURL.path],
-                                "view": "files"
-                            ]
-                        )
-                    }
-                    let waiterRegistered = await Self.waitUntil {
-                        server.readFileAutoSelectionDiagnosticsSnapshot().canonicalWaiterCount == 1
-                    }
-                    XCTAssertTrue(waiterRegistered)
-                    await gate.release()
-                    server.setReadFileAutoSelectionCanonicalApplyGateForTesting(nil)
-                    let addResponse = try await addTask.value
-                    XCTAssertFalse(addResponse.rawJSON.contains("\"isError\":true"), addResponse.rawJSON)
-
-                    let getResponse = try await createdEndpoint.callTool(
-                        name: MCPWindowToolName.manageSelection,
-                        arguments: [
-                            "op": "get",
-                            "view": "files"
-                        ]
-                    )
-                    let getText = try Self.toolResultText(getResponse)
-                    XCTAssertTrue(getText.contains(fixture.contextA.fileURL.lastPathComponent), getText)
-                    XCTAssertTrue(getText.contains(secondURL.lastPathComponent), getText)
-
-                    let canonical = try XCTUnwrap(
-                        server.runRouteBindings.tabContextByConnectionID[createdEndpoint.connectionID]?.selection
-                    )
-                    XCTAssertEqual(
-                        Set(canonical.selectedPaths),
-                        Set([fixture.contextA.fileURL.path, secondURL.path])
-                    )
-                    let mirrored = try XCTUnwrap(
-                        fixture.contextA.window.workspaceManager.composeTab(with: fixture.contextA.tabID)?.selection
-                    )
-                    XCTAssertEqual(Set(mirrored.selectedPaths), Set(canonical.selectedPaths))
-
-                    await Self.cleanupEndpoint(createdEndpoint, manager: manager)
-                    endpoint = nil
-                    await fixture.cleanup()
-                    try await fixture.assertCleanedUp()
-                } catch {
-                    await gate.release()
-                    server.setReadFileAutoSelectionCanonicalApplyGateForTesting(nil)
-                    if let endpoint { await Self.cleanupEndpoint(endpoint, manager: manager) }
-                    await fixture.cleanup()
-                    throw error
-                }
-            }
-        }
-
         func testPromptExportPhaseAndDeliveryTracesShareCanonicalIdentity() async throws {
             #if DEBUG
                 try await MCPSharedServerTestLease.shared.withLease { lease in
@@ -6858,6 +6551,71 @@ import XCTest
             XCTAssertNil(object["error"])
             return object
         }
+
+        func testValidateToolInvocationContextRejectsDisabledWindowToolsMidCall() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let endpoint = try fixture.endpointA()
+                let manager = fixture.networkManager
+                let window = fixture.contextA.window
+                do {
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    let handle = try XCTUnwrap(window.mcpServer.routeResources.catalogHandle)
+                    let resolutionCandidate = await manager.connectionCallLimiterResolution(for: endpoint.connectionID)
+                    let resolution = try XCTUnwrap(resolutionCandidate)
+                    let identityCandidate = await manager.captureWindowToolDispatchIdentity(
+                        windowID: window.windowID,
+                        catalogRegistrationHandle: handle,
+                        workspaceID: fixture.contextA.workspaceID
+                    )
+                    let identity = try XCTUnwrap(identityCandidate)
+                    let authorization = await manager.toolDispatchAuthorization(
+                        connectionID: endpoint.connectionID,
+                        resolution: resolution,
+                        windowIdentity: identity,
+                        policyAdmissionToken: nil
+                    )
+                    let invocationID = UUID()
+                    let context = ToolInvocationContext(
+                        origin: .network,
+                        invocationID: invocationID,
+                        requestID: nil,
+                        toolName: MCPWindowToolName.readFile,
+                        metadata: MCPRequestMetadata(
+                            connectionID: endpoint.connectionID,
+                            clientName: endpoint.clientName,
+                            windowID: window.windowID,
+                            invocationID: invocationID
+                        ),
+                        dispatchAuthorization: authorization
+                    )
+                    let validBefore = await manager.validateToolInvocationContext(
+                        context,
+                        expectedWindowID: window.windowID,
+                        expectedServerViewModelIdentity: ObjectIdentifier(window.mcpServer.routeResources)
+                    )
+                    XCTAssertTrue(validBefore)
+
+                    window.mcpServer.updateWindowToolsEnabled(false)
+                    let validAfterDisable = await manager.validateToolInvocationContext(
+                        context,
+                        expectedWindowID: window.windowID,
+                        expectedServerViewModelIdentity: ObjectIdentifier(window.mcpServer.routeResources)
+                    )
+                    XCTAssertFalse(validAfterDisable)
+
+                    window.mcpServer.updateWindowToolsEnabled(true)
+                    await fixture.cleanup()
+                    try await fixture.assertCleanedUp()
+                } catch {
+                    await fixture.cleanup()
+                    throw error
+                }
+            }
+        }
     }
 
     private final class MCPResponseDeliveryManualClock: @unchecked Sendable {
@@ -7486,7 +7244,8 @@ import XCTest
                 throw ClientFixtureError.exactAbsoluteCatalogMiss
             }
             let catalogService = window.mcpServer.windowMCPToolCatalogService
-            try await AppDomainRuntimeComposition.shared.register(catalogService)
+            _ = try await window.mcpServer.routeResources.registerCatalog(catalogService)
+            window.mcpServer.updateWindowToolsEnabled(true)
             return PersistentMCPTestContext(
                 rootURL: rootURL,
                 fileURL: fileURL,

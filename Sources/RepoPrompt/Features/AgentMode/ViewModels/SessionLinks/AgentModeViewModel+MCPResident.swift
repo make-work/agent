@@ -200,14 +200,36 @@ extension AgentModeViewModel {
         let counts = try linkExecutionRuntime.mcpResidentLaneStateCounts(
             for: target.endpoint, hasOutboundLinks: hasOutboundLinks, props: monitorPillProps(for: target.endpoint)
         )
-        return Self.mcpResidentOverseerValue(session: target.session, endpoint: target.endpoint, counts: counts)
+        let pendingAttention: Int = if let snapshot = linkExecutionRuntime.agentSessionLinkPassiveNoticesBySessionID[target.endpoint.sessionID],
+                                       snapshot.observerEndpoint == target.endpoint
+        {
+            snapshot.attentionRequests.count
+        } else {
+            0
+        }
+        return Self.mcpResidentOverseerValue(
+            session: target.session, endpoint: target.endpoint, counts: counts, pendingAttentionCount: pendingAttention
+        )
     }
 
     static func mcpResidentOverseerValue(
         session: AgentTabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
-        counts: (idle: Int, running: Int, awaitingUser: Int, unavailable: Int)
+        counts: (idle: Int, running: Int, awaitingUser: Int, unavailable: Int),
+        pendingAttentionCount: Int? = nil
     ) -> Value {
-        .object([
+        let pendingAttention: Int = if let pendingAttentionCount {
+            pendingAttentionCount
+        } else if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+            sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID
+        ),
+            let snapshot = writer.scope.linkExecution?.agentSessionLinkPassiveNoticesBySessionID[endpoint.sessionID],
+            snapshot.observerEndpoint == endpoint
+        {
+            snapshot.attentionRequests.count
+        } else {
+            0
+        }
+        return .object([
             "status": .string(statusProjection(for: session).status.rawValue),
             "context": AgentSessionLinkResponseRenderer.contextLoadValue(observationContextLoad(for: session)),
             "lane_count": .int(counts.idle + counts.running + counts.awaitingUser + counts.unavailable),
@@ -215,7 +237,7 @@ extension AgentModeViewModel {
                 "idle": .int(counts.idle), "running": .int(counts.running),
                 "awaiting_user": .int(counts.awaitingUser), "unavailable": .int(counts.unavailable)
             ]),
-            "pending_attention": .int(AgentSessionLinkRuntimeBridge.shared.pendingAttentionOccurrenceCount(for: endpoint))
+            "pending_attention": .int(pendingAttention)
         ])
     }
 
@@ -233,12 +255,15 @@ extension AgentModeViewModel {
         AgentMCPResidentTaskEnvelope.displayText(text, origin: origin, attribution: attribution)
     }
 
-    nonisolated static func externalClientMessageFrame(_ text: String, context: String?) -> String {
+    nonisolated static func externalClientMessageFrame(_ text: String, context: String?, connected: Bool = false) -> String {
         let body = AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(text))
         let contextFrame = if let context, !context.isEmpty {
             "<context>\n\(AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(context)))\n</context>\n"
         } else { "" }
-        return "<client_message source=\"local_client\" verified=\"false\">\n\(contextFrame)<message>\n\(body)\n</message>\n</client_message>"
+        let openingTag = connected
+            ? "<client_message source=\"agents_map\">"
+            : "<client_message source=\"local_client\" verified=\"false\">"
+        return "\(openingTag)\n\(contextFrame)<message>\n\(body)\n</message>\n</client_message>"
     }
 
     func agentsMapResidentWriter(_ target: MCPResidentTarget) -> AgentSessionRuntimeStore.Command? {
@@ -320,13 +345,14 @@ extension AgentModeViewModel {
 
     func agentsMapSubmitResidentTask(
         _ target: MCPResidentTarget, incarnation: AgentsMapDirectSend.Target, requestID: UUID, text: String,
+        when: AgentsMapDirectSend.SubmitWhen? = nil,
         writer: AgentSessionRuntimeStore.Command,
         externalInputMetadata: AgentExternalInputMetadata = .init(origin: .agentsMap, clientLabel: "Agents Map"),
         windowIsCurrent: @escaping @MainActor () -> Bool
     ) async -> AgentsMapDirectSend.Response {
         await AgentSessionResidentInput(runtime: linkExecutionRuntime).submitDirectSend(
             session: target.session, endpoint: target.endpoint, incarnation: incarnation,
-            requestID: requestID, text: text, writer: writer, externalInputMetadata: externalInputMetadata,
+            requestID: requestID, text: text, when: when, writer: writer, externalInputMetadata: externalInputMetadata,
             context: residentInputContext(for: target.session, sessionID: target.endpoint.sessionID),
             targetIsCurrent: windowIsCurrent
         )

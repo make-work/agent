@@ -6,7 +6,6 @@ import RepoPromptSettingsCore
 
 /// Shared metadata rendering and state filtering for agent_manage session responses.
 /// Keeps the public state aliases identical across listing, create, resume, and stop.
-@MainActor
 enum AgentManageSessionSummary {
     static func object(
         sessionID: UUID?,

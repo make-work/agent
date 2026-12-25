@@ -10,7 +10,6 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 /// Workspace-backed read projection for both physical and independent MCP routes.
-@MainActor
 enum MCPWorkspaceFileRead {
     static func readStoreFile(
         input: WorkspaceExactFileInput, startLine1Based: Int?, lineCount: Int?,
@@ -24,6 +23,51 @@ enum MCPWorkspaceFileRead {
                 lookupContext: lookupContext, store: store, worktreeScope: worktreeScope,
                 workspaceMessage: workspaceMessage
             )
+        }
+    }
+
+    /// What a tab may read from its published Git artifacts.
+    struct GitArtifactSource {
+        /// The workspace's own directory, which holds `_git_data`.
+        let directory: URL
+        let selection: StoredSelection
+        let store: WorkspaceFileContextStore
+        let capability: @Sendable () async -> SelectedGitArtifactCapability?
+        let requireCurrent: @Sendable () async throws -> Void
+    }
+
+    /// Reads a published Git artifact that the tab has selected. Returns nil for any other path.
+    static func selectedGitArtifact(
+        requested: String, translated: String, start: Int?, count: Int?, lookup: WorkspaceLookupContext,
+        worktreeScope: ToolResultDTOs.WorktreeScopeDTO?, source makeSource: () async throws -> GitArtifactSource
+    ) async throws -> ToolResultDTOs.ReadFileReply? {
+        let paths = Set([requested, translated].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        let usesAlias = paths.contains { $0 == "_git_data" || $0.hasPrefix("_git_data/") }
+        guard usesAlias || paths.contains(where: { $0.hasPrefix("/") && $0.contains("/_git_data/") }) else { return nil }
+        let source = try await makeSource()
+        let artifactRoot = source.directory.appendingPathComponent("_git_data", isDirectory: true).standardizedFileURL.path
+        guard usesAlias || paths.contains(where: { StandardizedPath.isDescendant($0, of: artifactRoot) }) else { return nil }
+        let denied = MCPError.invalidParams("Cannot read '\(requested)'. Git-data artifacts must already be selected and authorized.")
+        guard let capability = await source.capability() else { throw denied }
+        let authorization = await SelectedGitDiffArtifactAuthorizationService().authorize(.init(
+            physicalSelection: lookup.physicalizeSelection(source.selection), capability: capability, store: source.store
+        ))
+        guard let entry = authorization.entries.first(where: {
+            let path = $0.file.standardizedFullPath
+            return paths.contains(path) || authorization.displayAliasesByAbsolutePath[path].map(paths.contains) == true
+        }), let content = entry.loadedContent,
+        let alias = authorization.displayAliasesByAbsolutePath[entry.file.standardizedFullPath]
+        else { throw denied }
+        let prepared = await WorkspaceInteractiveReadProcessor.prepareOffActor(content)
+        do {
+            let reply = try await MCPReadFileToolProjection.makeReply(
+                preparedContent: prepared, startLine1Based: start, lineCount: count, displayPath: alias,
+                worktreeScope: worktreeScope
+            )
+            try await source.requireCurrent()
+            return reply.reply
+        } catch let error as WorkspaceInteractiveReadRangeError {
+            throw rangeError(error)
         }
     }
 
@@ -122,10 +166,8 @@ enum MCPWorkspaceFileRead {
                 displayPath: displayPath,
                 worktreeScope: worktreeScope
             )
-        } catch WorkspaceInteractiveReadRangeError.limitWithNegativeStart {
-            throw MCPError.invalidParams("limit parameter is not allowed with negative start_line. Use start_line=-N to read the last N lines.")
-        } catch WorkspaceInteractiveReadRangeError.zeroStart {
-            throw MCPError.invalidParams("start_line must be positive (1-based) or negative (tail-like behavior)")
+        } catch let error as WorkspaceInteractiveReadRangeError {
+            throw rangeError(error)
         }
 
         MCPToolWorkCountDiagnostics.recordReadFileResult(
@@ -138,6 +180,15 @@ enum MCPWorkspaceFileRead {
             return .workspace(reply: preparedReply.reply, absolutePhysicalPath: file.standardizedFullPath)
         case .external:
             return .nonSelecting(reply: preparedReply.reply)
+        }
+    }
+
+    private static func rangeError(_ error: WorkspaceInteractiveReadRangeError) -> MCPError {
+        switch error {
+        case .limitWithNegativeStart:
+            .invalidParams("limit parameter is not allowed with negative start_line. Use start_line=-N to read the last N lines.")
+        case .zeroStart:
+            .invalidParams("start_line must be positive (1-based) or negative (tail-like behavior)")
         }
     }
 
@@ -177,7 +228,7 @@ enum MCPWorkspaceFileRead {
         }
     #endif
 
-    private nonisolated static func prepareAlwaysReadableExternalFile(
+    private static func prepareAlwaysReadableExternalFile(
         _ externalFile: WorkspaceExternalReadableFile,
         readableService: WorkspaceReadableFileService
     ) async throws -> WorkspaceInteractiveReadPreparedContent {
@@ -194,7 +245,7 @@ enum MCPWorkspaceFileRead {
     }
 
     #if DEBUG
-        nonisolated static func prepareAlwaysReadableExternalFileThroughEnvelopeForTesting(
+        static func prepareAlwaysReadableExternalFileThroughEnvelopeForTesting(
             _ externalFile: WorkspaceExternalReadableFile,
             readableService: WorkspaceReadableFileService
         ) async throws -> WorkspaceInteractiveReadPreparedContent {

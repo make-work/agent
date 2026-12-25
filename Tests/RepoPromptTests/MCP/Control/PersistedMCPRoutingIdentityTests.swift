@@ -496,7 +496,7 @@ import RepoPromptSettingsCore
                 arguments: ["type": .string("roots"), "_rawJSON": .bool(true)]
             )
             XCTAssertEqual(restored.isError, true)
-            XCTAssertTrue(toolText(restored).contains("No tab context is bound for file_tool_lookup_scope"))
+            XCTAssertTrue(toolText(restored).contains("No tab context is bound for get_file_tree"))
             let selectedAfterRestore = await manager.selectedWindow(for: connection.connectionID)
             XCTAssertEqual(selectedAfterRestore, restoredA.windowID)
             let recordsAfterRestore = await manager.debugRoutingRecordsForTesting(clientName: clientName)

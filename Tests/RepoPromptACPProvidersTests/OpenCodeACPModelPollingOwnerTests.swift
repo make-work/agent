@@ -37,10 +37,38 @@ final class OpenCodeACPModelPollingOwnerTests: XCTestCase {
     }
 
     func testInjectedRegistryWarmsAndPublishesNormalizedCatalog() async {
-        final class RegistryBox {
-            var snapshot: ACPDiscoveredSessionModels?
-            var warmCount = 0
-            var updateCount = 0
+        final class RegistryBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storedSnapshot: ACPDiscoveredSessionModels?
+            private var storedWarmCount = 0
+            private var storedUpdateCount = 0
+
+            var snapshot: ACPDiscoveredSessionModels? {
+                lock.withLock { storedSnapshot }
+            }
+
+            var warmCount: Int {
+                lock.withLock { storedWarmCount }
+            }
+
+            var updateCount: Int {
+                lock.withLock { storedUpdateCount }
+            }
+
+            func update(with value: ACPDiscoveredSessionModels) -> Bool {
+                lock.withLock {
+                    storedUpdateCount += 1
+                    storedSnapshot = value
+                    return true
+                }
+            }
+
+            func warmAndRead() -> ACPDiscoveredSessionModels? {
+                lock.withLock {
+                    storedWarmCount += 1
+                    return storedSnapshot
+                }
+            }
         }
         let box = RegistryBox()
         let input = ACPDiscoveredSessionModels(
@@ -52,14 +80,9 @@ final class OpenCodeACPModelPollingOwnerTests: XCTestCase {
             currentModelRaw: "normalized"
         )
         let registry = OpenCodeACPModelPollingService.Registry(
-            update: { _ in box.updateCount += 1
-                box.snapshot = normalized
-                return true
-            },
+            update: { _ in box.update(with: normalized) },
             snapshot: { box.snapshot },
-            snapshotAfterWarm: { box.warmCount += 1
-                return box.snapshot
-            }
+            snapshotAfterWarm: { box.warmAndRead() }
         )
         let service = OpenCodeACPModelPollingService(client: RefreshClient(result: input, failure: nil), registry: registry)
         let before = await service.latestSnapshot()

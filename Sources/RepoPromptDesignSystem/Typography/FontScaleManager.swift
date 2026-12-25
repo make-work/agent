@@ -376,8 +376,8 @@ package final class FontScaleManager: ObservableObject {
 }
 
 package extension GlobalSettingsStore {
-    func fontScaleBodySize() -> Double {
-        guard let rawValue = scalarPreferences.ui?.fontScaleBodySize,
+    nonisolated func fontScaleBodySize() -> Double {
+        guard let rawValue = values.scalars.ui?.fontScaleBodySize,
               let preset = FontScalePreset(rawValue: rawValue)
         else {
             return FontScalePreset.normal.rawValue

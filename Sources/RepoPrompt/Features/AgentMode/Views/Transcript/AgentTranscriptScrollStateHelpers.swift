@@ -75,6 +75,27 @@ enum AgentTranscriptRehydrateRestoreLayoutPolicy {
 enum AgentTranscriptActivationRepaintRemountPolicy {
     static let maximumRemountsPerActivation = 2
 
+    /// Same-tab revision updates on an already-hydrated, already-mounted transcript must not
+    /// tear down the ScrollView (which would drop text selection and `TranscriptRowStack`'s exact window).
+    static func shouldSkipSameTabHydratedRevisionRemount(
+        oldSignal: AgentTranscriptRestoreSignal,
+        newSignal: AgentTranscriptRestoreSignal,
+        isRunActive: Bool,
+        hasMountedTranscript: Bool,
+        alreadyRemountedOrFreshOnActivation: Bool
+    ) -> Bool {
+        guard oldSignal.tabID == newSignal.tabID,
+              oldSignal.bindingsHydrated,
+              newSignal.bindingsHydrated
+        else {
+            return false
+        }
+        if isRunActive {
+            return true
+        }
+        return hasMountedTranscript && alreadyRemountedOrFreshOnActivation
+    }
+
     static func remountKey(
         oldSignal: AgentTranscriptRestoreSignal,
         newSignal: AgentTranscriptRestoreSignal,

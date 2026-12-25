@@ -308,6 +308,65 @@ class DebugPackagingIdentityTests(unittest.TestCase):
         self.assertTrue((ROOT_DIR / "AppBundle" / "AppIconDebug.icns").is_file())
         self.assertIn('if (( ! IS_RELEASE )); then\n    run cp "$ROOT_DIR/AppBundle/AppIconDebug.icns"', source)
 
+    def test_minibrain_agent_icon_assets_and_packaging_swap(self) -> None:
+        release_icon = ROOT_DIR / "AppBundle" / "AppIconMinibrainAgent.icns"
+        debug_icon = ROOT_DIR / "AppBundle" / "AppIconMinibrainAgentDebug.icns"
+        ce_release_icon = ROOT_DIR / "AppResources" / "AppIcon.icns"
+        ce_debug_icon = ROOT_DIR / "AppBundle" / "AppIconDebug.icns"
+
+        for icon in (release_icon, debug_icon, ce_release_icon, ce_debug_icon):
+            self.assertTrue(icon.is_file(), f"Missing icon asset: {icon}")
+            self.assertEqual(icon.read_bytes()[:4], b"icns", f"Invalid ICNS header: {icon}")
+        self.assertNotEqual(release_icon.read_bytes(), ce_release_icon.read_bytes())
+        self.assertNotEqual(debug_icon.read_bytes(), ce_debug_icon.read_bytes())
+        self.assertNotEqual(release_icon.read_bytes(), debug_icon.read_bytes())
+
+        package = (SCRIPT_DIR / "package_app.sh").read_text(encoding="utf-8")
+        function = "install_product_app_icon(){" + package.split("install_product_app_icon(){", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        self.assertLess(
+            package.index('run cp "$ROOT_DIR/AppBundle/AppIconDebug.icns"'),
+            package.index("\ninstall_product_app_icon\n"),
+        )
+        self.assertLess(
+            package.index("\ninstall_product_app_icon\n"),
+            package.index('phase "Writing Info.plist"'),
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "AppBundle").mkdir()
+            (root / "AppBundle/AppIconMinibrainAgent.icns").write_bytes(b"icns-mba-release")
+            (root / "AppBundle/AppIconMinibrainAgentDebug.icns").write_bytes(b"icns-mba-debug")
+            body = (
+                function
+                + 'run() { "$@"; }\n'
+                + 'fail() { echo "$*" >&2; exit 3; }\n'
+                + 'eval "$(python3 -B "$5" "$4" --product "$3")"\n'
+                + 'ICON_NAME="AppIcon"; [[ "$4" == debug ]] && ICON_NAME="AppIconDebug"\n'
+                + 'ROOT_DIR="$1" APP_BUNDLE="$2"\n'
+                + "install_product_app_icon\n"
+            )
+            cases = [
+                ("minibrain-agent", "release", b"icns-mba-release", b"icns-ce-debug"),
+                ("minibrain-agent", "debug", b"icns-ce-release", b"icns-mba-debug"),
+                ("repoprompt-ce", "release", b"icns-ce-release", b"icns-ce-debug"),
+                ("repoprompt-ce", "debug", b"icns-ce-release", b"icns-ce-debug"),
+            ]
+            for product, configuration, expected_release, expected_debug in cases:
+                with self.subTest(product=product, configuration=configuration):
+                    bundle = root / f"{product}-{configuration}.app"
+                    resources = bundle / "Contents/Resources"
+                    resources.mkdir(parents=True)
+                    (resources / "AppIcon.icns").write_bytes(b"icns-ce-release")
+                    (resources / "AppIconDebug.icns").write_bytes(b"icns-ce-debug")
+                    result = subprocess.run(
+                        ["bash", "-euc", body, "package", str(root), str(bundle), product, configuration, str(SCRIPT_DIR / "product_identity.py")],
+                        text=True, capture_output=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((resources / "AppIcon.icns").read_bytes(), expected_release)
+                    self.assertEqual((resources / "AppIconDebug.icns").read_bytes(), expected_debug)
+
     def test_staged_release_validator_substitutes_every_template_placeholder(self) -> None:
         template = (ROOT_DIR / "AppBundle" / "Info.plist.template").read_text(encoding="utf-8")
         validator = (SCRIPT_DIR / "validate_staged_release.sh").read_text(encoding="utf-8")
@@ -539,13 +598,13 @@ class DebugSymbolRequestTests(unittest.TestCase):
                                          TIP_BUILD_NUMBER="1.0.0", FIXTURE_SCRIPTS=directory)
         self.assertEqual(tip, (["REPOPROMPT_GENERATE_DSYMS=1"], ["release"]))
 
-    def test_only_the_arm64_candidate_skips_debug_symbols(self) -> None:
+    def test_release_candidates_request_debug_symbols_for_all_architectures(self) -> None:
         workflow = (ROOT_DIR / ".github/workflows/makework-qa.yml").read_text(encoding="utf-8")
         self.assertIn("REPOPROMPT_RELEASE_ARCHS: arm64\n", workflow)
-        for architectures, flag in (("arm64", "0"), ("arm64,x86_64", "1")):
+        for architectures in ("arm64", "arm64,x86_64"):
             with self.subTest(architectures=architectures):
                 request = self.packaging_request("release.sh", "package_release_candidate", REPOPROMPT_RELEASE_ARCHS=architectures)
-                self.assertEqual(request, ([f"REPOPROMPT_GENERATE_DSYMS={flag}"], ["release", architectures]))
+                self.assertEqual(request, (["REPOPROMPT_GENERATE_DSYMS=1"], ["release", architectures]))
 
     def test_packaging_creates_debug_symbols_only_on_request(self) -> None:
         package = (SCRIPT_DIR / "package_app.sh").read_text(encoding="utf-8")
@@ -562,6 +621,45 @@ class DebugSymbolRequestTests(unittest.TestCase):
                                             env={"PATH": os.environ["PATH"], "REPOPROMPT_GENERATE_DSYMS": flag}, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(result.stdout.count("xcrun dsymutil"), count)
+
+    def test_packaging_strips_release_binaries_after_dsyms_and_before_signing(self) -> None:
+        package = (SCRIPT_DIR / "package_app.sh").read_text(encoding="utf-8")
+        self.assertLess(package.index("\ngenerate_debug_symbols\n"), package.index("\nstrip_release_binaries\n"))
+        self.assertLess(package.index("\nstrip_release_binaries\n"), package.index('phase "Signing app bundle"'))
+        functions = "".join(f"{name}(){{" + package.split(f"{name}(){{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+                            for name in ("dsym_generation_enabled", "strip_release_binaries"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = root / "RepoPrompt.app"
+            symbols = root / "symbols"
+            for exe in ("MinibrainAgent", "repoprompt-mcp"):
+                binary = app / "Contents/MacOS" / exe
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.touch()
+                dwarf = symbols / f"{exe}.dSYM/Contents/Resources/DWARF" / exe
+                dwarf.parent.mkdir(parents=True, exist_ok=True)
+                dwarf.touch()
+            body = (functions + 'phase() { :; }; xcrun() { :; }; run() { echo "$*"; }; fail() { echo "$*" >&2; exit 3; }\n'
+                    'IS_RELEASE="$1" PACKAGED_APP_EXECUTABLE=MinibrainAgent APP_BUNDLE="$2" DEBUG_SYMBOLS_DIR="$3"\n'
+                    'strip_release_binaries\n')
+            for is_release, flag, expected in (("1", "1", 2), ("0", "1", 0), ("1", "0", 0)):
+                with self.subTest(is_release=is_release, flag=flag):
+                    result = subprocess.run(
+                        ["bash", "-euc", body, "package", is_release, str(app), str(symbols)],
+                        text=True, capture_output=True,
+                        env={"PATH": os.environ["PATH"], "REPOPROMPT_GENERATE_DSYMS": flag}, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.count("xcrun strip -S -x -no_code_signature_warning"), expected)
+
+            (symbols / "MinibrainAgent.dSYM/Contents/Resources/DWARF/MinibrainAgent").unlink()
+            missing_dsym = subprocess.run(
+                ["bash", "-euc", body, "package", "1", str(app), str(symbols)],
+                text=True, capture_output=True,
+                env={"PATH": os.environ["PATH"], "REPOPROMPT_GENERATE_DSYMS": "1"}, timeout=10,
+            )
+            self.assertEqual(missing_dsym.returncode, 3)
+            self.assertIn("without generated dSYM payload", missing_dsym.stderr)
 
 
 class ReleaseStagePhaseTests(unittest.TestCase):

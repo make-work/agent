@@ -9,7 +9,6 @@ import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-@MainActor
 struct MCPFileActionExecution {
     enum Change {
         case created(WorkspaceFileRecord?)
@@ -17,14 +16,15 @@ struct MCPFileActionExecution {
         case deleted(String)
     }
 
+    typealias PerformAction = @Sendable (_ action: String, _ path: String, _ content: String?, _ newPath: String?, _ ifExists: String?, _ operationID: String) async throws -> MCPFileActionMutationAcknowledgement
+
     let store: WorkspaceFileContextStore
-    var selectionCoordinator: WorkspaceSelectionCoordinator?
-    var capturedSelectedPaths: Set<String>?
+    var selectedPaths: @Sendable () async -> Set<String> = { [] }
     var mapError: (FileManagerError, String, String) async -> MCPError = { error, _, _ in
         .invalidParams(error.localizedDescription)
     }
 
-    static func reply(args: [String: Value], perform: MCPAppPhysicalCapabilityAdapters.PerformFileAction) async throws -> Value {
+    static func reply(args: [String: Value], perform: PerformAction) async throws -> Value {
         try Task.checkCancellation()
         await MCPToolExecutionHandlerPhaseContext.report(.fileActionsPreMutationChecks)
         guard let action = args["action"]?.stringValue,
@@ -232,11 +232,9 @@ struct MCPFileActionExecution {
             let host = WorkspaceFileEditHost(
                 store: store,
                 target: target,
-                selectionCoordinator: selectionCoordinator,
                 lookupRootScope: lookupRootScope,
-                capturedSelectedPaths: capturedSelectedPaths,
+                selectedPaths: selectedPaths,
                 createPathResolutionPolicy: .literalPreferredIfStronger,
-                selectCreatedFiles: false,
                 mutationRootMappings: mutationRootMappings,
                 writeReceipt: receipt
             )

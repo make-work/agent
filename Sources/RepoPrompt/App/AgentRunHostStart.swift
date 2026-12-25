@@ -25,7 +25,7 @@ extension AgentRunHostAdmission {
                     throw MCPError.invalidParams("Worktree startup benchmark token rejected (\(DebugWorktreeStartupBenchmarkError.invalidScope.code)).")
                 }
             #endif
-            let workspace = try await canonicalWorkspace()
+            let workspace = try await writableWorkspace()
             let requestedTab = try MCPServerViewModel.resolveExplicitTabIDForAgentMode(
                 rawTabID: AgentMCPToolHelpers.normalizedString(args["_tabID"]),
                 availableTabIDs: Set(workspace.composeTabs.map(\.id))
@@ -72,7 +72,7 @@ extension AgentRunHostAdmission {
             let targets = try await captureReadTargets([result.sessionID], operation: .runWait)
             let read = readAccess(for: targets, operation: .runWait)
             let value = try await makeHostToolService(waitTargets: targets).waitForStartedRun(request, result: result, read: read)
-            try await requireReadTargets(targets, operation: .runWait)
+            if agent != nil { try await requireReadTargets(targets, operation: .runWait) }
             return value
         })
     }
@@ -89,7 +89,7 @@ extension AgentRunHostAdmission {
             try AgentRunHostStartTransaction.requireWorkflow(
                 request.workflow,
                 on: MCPIndependentHostCapabilities.independentRouteToolSupport,
-                sessionPolicy: .init(taskLabelKind: role, isParented: true, isMCPControlled: true)
+                sessionPolicy: .init(taskLabelKind: role, isParented: parentSessionID != nil, isMCPControlled: true)
             )
         }
         try requireWorkflow(AgentRunMCPToolService.requestedTaskLabelKind(
@@ -103,7 +103,7 @@ extension AgentRunHostAdmission {
         _ = try await canonicalSnapshot()
         try requireSpawnSource()
         try requireWorkflow(selection.taskLabelKind)
-        let admission = try DelegationSpawnAdmission.admitOrThrow(creatorSessionID: source.identity.sessionID)
+        let admission = try DelegationSpawnAdmission.admitOrThrow(creatorSessionID: parentSessionID)
         defer { DelegationSpawnAdmission.finish(admission) }
         let child = try await AgentHostSessionCreation.publish(
             from: self, name: AgentMCPToolHelpers.normalizedString(args["session_name"]),
@@ -114,7 +114,7 @@ extension AgentRunHostAdmission {
             try AgentRunHostStartTransaction.requireWorkflow(
                 request.workflow,
                 on: child.host.effectiveWorkflowRouteToolSupport,
-                sessionPolicy: .init(taskLabelKind: selection.taskLabelKind, isParented: true, isMCPControlled: true)
+                sessionPolicy: .init(taskLabelKind: selection.taskLabelKind, isParented: parentSessionID != nil, isMCPControlled: true)
             )
             let workspacePath = try await child.prepareWorktree(request.worktree, from: self, expiry: expiry)
             let parameters = try await selection.resolveParameters(args["model_parameters"], workspacePath: workspacePath)
@@ -148,12 +148,12 @@ extension AgentRunHostAdmission {
     ) async throws -> AgentRunMCPToolService.StartResult {
         try expiry.throwIfExpired()
         try requireSpawnSource()
-        let creator = source.identity.sessionID
-        guard sessionID != creator, host.route.domainRuntimeIdentity == AppDomainRuntimeComposition.shared.runtime.identity else {
+        let creator = parentSessionID
+        guard sessionID != creator, route.domainRuntimeIdentity == AppDomainRuntimeComposition.shared.runtime.identity else {
             throw MCPError.invalidParams("The explicit Agent tab is not a valid child destination.")
         }
         func allowsParent(_ parentSessionID: UUID?) -> Bool {
-            Self.allowsBoundStart(callerSessionID: creator, parentSessionID: parentSessionID)
+            creator.map { Self.allowsBoundStart(callerSessionID: $0, parentSessionID: parentSessionID) } ?? true
         }
         func matchesCarrier(_ snapshot: DomainWorkspaceSnapshot) -> Bool {
             guard let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
@@ -173,21 +173,11 @@ extension AgentRunHostAdmission {
         let manager = WindowStatesManager.shared
         manager.beginPreparedOversightPreparation(sessionID)
         defer { manager.endPreparedOversightPreparation(sessionID) }
-        let environment = try captureContinuationProviderEnvironment()
-        let prepared = await manager.prepareSavedOversightTarget(
-            sessionID, providerEnvironment: environment, workspaceID: workspaceID,
-            allowsParent: allowsParent, isStillAuthorized: { sourceIsCurrent }
-        )
         let writer: AgentSessionRuntimeStore.Writer
-        switch prepared {
-        case let .success(resolvedWriter):
-            writer = resolvedWriter
-        case .failure(.missing):
+        do {
+            writer = try await loadedWriter(sessionID, allowsParent: allowsParent)
+        } catch AgentSavedSessionTargetLoader.Failure.missing {
             throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
-        case let .failure(.restorationInterrupted(message)):
-            throw MCPError.invalidParams(message)
-        case let .failure(failure):
-            throw failure
         }
         let target = try writer.admitCommand().get()
         let session = writer.session
@@ -196,7 +186,7 @@ extension AgentRunHostAdmission {
         }
         guard writer.identity.workspaceID == workspaceID, session.tabID == tabID, !session.runState.isActive,
               !session.mcpFollowUpRunPending, let targetHost = writer.scope.executableHost,
-              targetHost.route.domainRuntimeIdentity == host.route.domainRuntimeIdentity,
+              targetHost.route.domainRuntimeIdentity == route.domainRuntimeIdentity,
               let expectedActivation = targetHost.workspaceActivation, let executor = writer.scope.linkExecution,
               let endpoint = executor.agentSessionLinkObserverEndpoint(tabID: tabID), endpoint.sessionID == sessionID
         else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError) }
@@ -240,7 +230,7 @@ extension AgentRunHostAdmission {
             try AgentRunHostStartTransaction.requireWorkflow(
                 request.workflow,
                 on: targetHost.effectiveWorkflowRouteToolSupport,
-                sessionPolicy: .init(taskLabelKind: targetRole, isParented: true, isMCPControlled: true)
+                sessionPolicy: .init(taskLabelKind: targetRole, isParented: (session.parentSessionID ?? creator) != nil, isMCPControlled: true)
             )
         }
         try requireAdmission()
@@ -256,13 +246,13 @@ extension AgentRunHostAdmission {
         /// provenance before the exact existing session accepts a durable user row.
         func acceptInput() async throws {
             try requireAdmission()
-            let adoptedParent = expectedParent == nil
+            let adoptedParent = expectedParent == nil && parent != nil
             if adoptedParent {
                 session.parentSessionID = parent
                 expectedParent = parent
                 session.isDirty = true
             }
-            if placement.admitsStamp(by: creator), let scopeID = admission?.stampScopeID,
+            if let creator, placement.admitsStamp(by: creator), let scopeID = admission?.stampScopeID,
                let lease = admission?.stampLease, AgentSessionLinkRuntimeBridge.shared.delegationScopes.isCurrent(lease)
             {
                 let commit = try target.commitDelegationPlacement(organizationalParentID: creator, delegationScopeID: scopeID) { writer in
@@ -284,7 +274,7 @@ extension AgentRunHostAdmission {
         let parameters = try await selection.resolveParameters(args["model_parameters"], workspacePath: workspacePath)
         try expiry.throwIfExpired()
         let outcome = try await AgentRunHostStartTransaction.start(
-            host: targetHost, command: target, stopFence: stopFence, expectedParent: { expectedParent },
+            host: targetHost, command: target, creatingSession: false, stopFence: stopFence, expectedParent: { expectedParent },
             from: self, message: request.message, selection: selection, parameters: parameters,
             workflow: request.workflow, reviewSource: review, expiry: expiry,
             validateCarrier: matchesCarrier, requireTarget: requireAdmission, didActivate: didActivate,

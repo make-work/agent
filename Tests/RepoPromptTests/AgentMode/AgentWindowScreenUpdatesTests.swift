@@ -356,14 +356,14 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         defer { updates.attach(to: nil) }
         let redraws = Redraws(fixture.ui)
 
-        // The second round arrives after the first one's 75 ms pace ended with the window still hidden.
+        // The second round arrives after the first one's wait ended with the window still hidden.
         for round in 1 ... 2 {
             for part in 1 ... 20 {
                 viewModel.testAppendStreamingAssistantDelta(tabID: fixture.tabID, delta: "\(round).\(part) ", urgentUIRefresh: false)
             }
             if round == 1 {
                 XCTAssertNotNil(viewModel.uiRefreshTask, "precondition: streaming asked for a refresh")
-                try await AsyncTestWait.waitUntil("the streaming pace ends") { viewModel.uiRefreshTask == nil }
+                try await AsyncTestWait.waitUntil("the streaming wait ends") { viewModel.uiRefreshTask == nil }
             }
         }
         await viewModel.test_drainScheduledDerivedTranscriptRefresh(tabID: fixture.tabID)
@@ -424,6 +424,40 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertEqual(fixture.ui.sessionSidebar.snapshot, drawn)
         updates.run()
         XCTAssertEqual(fixture.ui.sessionSidebar.snapshot.rowContentRevision, drawn.rowContentRevision + 1)
+    }
+
+    func testRowsRebuiltWhileTextStreamsWaitUntilTheWindowComesToTheFrontOrTheTurnEnds() throws {
+        let fixture = try makeFixture()
+        let viewModel = fixture.viewModel
+        let updates = fixture.ui.screenUpdates
+        let window = makeWindow()
+        updates.attach(to: window)
+        defer { updates.attach(to: nil) }
+        let session = viewModel.session(for: fixture.tabID)
+        session.runState = .running
+        viewModel.requestUIRefresh(tabID: fixture.tabID, urgent: true)
+        updates.run()
+        let redraws = Redraws(fixture.ui)
+
+        func rebuild(with text: String) {
+            session.appendItem(.assistant(text, sequenceIndex: session.nextSequenceIndex))
+            finishRebuild(of: fixture.tabID, in: viewModel, publishes: false)
+            viewModel.runtimeSessionStore.presentation.derivedTranscriptChanged(session)
+        }
+
+        rebuild(with: "First")
+        rebuild(with: "Second")
+        updates.run()
+        XCTAssertEqual(redraws.transcript, 0, "A display refresh alone doesn't draw streamed text")
+
+        updates.showLatest()
+        XCTAssertEqual(redraws.transcript, 1)
+        XCTAssertEqual(fixture.lastRowText, "Second")
+
+        session.runState = .completed
+        rebuild(with: "Final")
+        updates.run()
+        XCTAssertEqual(fixture.lastRowText, "Final", "The last rows of a turn don't wait")
     }
 
     func testRefreshingNowCancelsAnOlderTimer() throws {

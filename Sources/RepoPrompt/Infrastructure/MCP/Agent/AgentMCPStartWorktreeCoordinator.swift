@@ -215,9 +215,9 @@ struct AgentMCPStartWorktreeCoordinator {
                 )
             },
             materialize: { bindings in
-                guard let projection = await targetWindow.mcpServer.materializeWorkspaceBindingProjection(
-                    sessionID: targetSessionID, bindings: bindings
-                ) else { return false }
+                guard let projection = await WorkspaceRootBindingProjectionMaterializer(
+                    store: targetWindow.promptManager.workspaceFileContextStore
+                ).materialize(sessionID: targetSessionID, bindings: bindings) else { return false }
                 return !projection.isEmpty && projection.isFullyMaterialized
             }
         )

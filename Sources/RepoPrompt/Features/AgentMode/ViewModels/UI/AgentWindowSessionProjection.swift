@@ -415,7 +415,8 @@ final class AgentWindowSessionProjection: Identifiable {
 
     private func handoffRetainedSessionToLocalTab() async {
         guard !Task.isCancelled, isRetainedSession,
-              let destination = selectedDestination, destination.isAgentModeActive
+              let destination = selectedDestination,
+              destination.isAgentModeActive || destination.loadsOpenChatBeforeFirstShow
         else { return }
 
         // Only retire the original writer. A sibling may already have taken the visit.
@@ -424,7 +425,6 @@ final class AgentWindowSessionProjection: Identifiable {
                   host.workspaceActivation?.retainedCarrierSessionID == sessionID,
                   host.retainedControlRegistration == nil, writer.session.mcpControlContext == nil,
                   !writer.session.runState.isActive, writer.scope.settlement(for: writer.session).canJoinHostDrain,
-                  resolvedActions != nil,
                   let owners = destination.preparedSessionRuntimes,
                   owners.claimPreparedRuntimeVisit(sessionID)
             else { return }
@@ -435,7 +435,9 @@ final class AgentWindowSessionProjection: Identifiable {
             guard released || writer.scope.sessions[tabID] !== writer.session else { return }
         }
 
-        guard !Task.isCancelled, selectedDestination === destination, destination.isAgentModeActive else { return }
+        guard !Task.isCancelled, selectedDestination === destination,
+              destination.isAgentModeActive || destination.loadsOpenChatBeforeFirstShow
+        else { return }
         switch destination.runtimeSessionStore.resolveWriter(sessionID: sessionID, expectedWorkspaceID: identity.workspaceID) {
         case .unavailable(.absent):
             break
@@ -608,6 +610,31 @@ extension AgentModeViewModel {
             return true
         }
         guard case let .unique(writer) = resolution else { return true }
+        // If an idle, settled retained oversight host still holds the claim, retire it for this
+        // explicit visit so the tab does not stay stranded on "Session unavailable".
+        if writer.scope !== runtimeSessionStore,
+           !writer.session.runState.isActive,
+           let host = writer.currentCanonicalHost,
+           host.workspaceActivation?.retainedCarrierSessionID == sessionID,
+           host.retainedControlRegistration == nil,
+           writer.session.mcpControlContext == nil,
+           writer.scope.settlement(for: writer.session).canJoinHostDrain,
+           let owners = preparedSessionRuntimes,
+           owners.hasPreparedRuntime(sessionID)
+        {
+            Task { [weak self] in
+                guard let self, isCurrent(), owners.claimPreparedRuntimeVisit(sessionID) else { return }
+                defer { owners.finishPreparedRuntimeVisit(sessionID) }
+                let released = await owners.releasePreparedOversightOwnerForVisit(
+                    sessionID: sessionID,
+                    preparingReplacement: false
+                )
+                guard released, isCurrent(),
+                      case .unavailable(.absent) = runtimeSessionStore.resolveWriter(sessionID: sessionID)
+                else { return }
+                onTabChanged(tabID)
+            }
+        }
         // Retirement can release the claim while this tab remains selected. Only confirmed
         // absence permits re-entry into normal disk hydration, never another live incarnation.
         ui.sharedSession.releaseObservation = runtimeSessionStore.store.writerRunStateChanges.sink { [weak self, weak scope = writer.scope] ids in

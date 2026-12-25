@@ -7,12 +7,12 @@ import RepoPromptDomainRuntime
 @MainActor
 final class ClaudeContextUsageEstimator: ContextUsageEstimating {
     let agent: AgentProviderKind = .claudeCode
-    private let tokenEstimator: (String) -> Int
-    private let contextUsageBuilder: ProviderTurnContextUsageBuilder
+    private let tokenEstimator: @MainActor (String) -> Int
+    private let contextUsageBuilder: @MainActor (_ turns: [AgentTokenUsagePersist], _ modelContextWindow: Int?) -> AgentContextUsage?
 
     init(
-        tokenEstimator: @escaping (String) -> Int,
-        contextUsageBuilder: @escaping ProviderTurnContextUsageBuilder
+        tokenEstimator: @escaping @MainActor (String) -> Int,
+        contextUsageBuilder: @escaping @MainActor (_ turns: [AgentTokenUsagePersist], _ modelContextWindow: Int?) -> AgentContextUsage?
     ) {
         self.tokenEstimator = tokenEstimator
         self.contextUsageBuilder = contextUsageBuilder

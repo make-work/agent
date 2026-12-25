@@ -21,6 +21,25 @@ enum MCPIndependentHostCapabilities {
         case manageSelection = "manage_selection"
     }
 
+    /// Tools an outside app may call on this route. Runs aren't offered `prompt` or `workspace_context`.
+    enum TabClientTool: String, CaseIterable {
+        case getFileTree = "get_file_tree"
+        case readFile = "read_file"
+        case fileSearch = "file_search"
+        case git
+        case manageSelection = "manage_selection"
+        case prompt
+        case workspaceContext = "workspace_context"
+        case applyEdits = "apply_edits"
+        case fileActions = "file_actions"
+        case oracleSend = "oracle_send"
+        case oracleUtils = "oracle_utils"
+        case contextBuilder = "context_builder"
+        case manageWorktree = "manage_worktree"
+        case agentRun = "agent_run"
+        case agentManage = "agent_manage"
+    }
+
     enum HostAgentManageOperation: String, CaseIterable {
         case listAgents = "list_agents"
         case listWorkflows = "list_workflows"

@@ -3559,14 +3559,20 @@ final class DebugStateBootstrapTests: XCTestCase {
         defer { f.cleanup() }
         let settings = f.release.applicationSupportRoot.appendingPathComponent("Settings/globalSettings.json")
         try f.writeJSON(["schemaVersion": 1, "value": "production"], settings)
+        let releaseConnection = AgentsMapConnection.recordURL(in: f.release)
+        try f.writeJSON(["version": 1, "token_sha256": "release", "connected_at": "2026-12-24T07:51:00Z"], releaseConnection)
         let sourceBytes = try Data(contentsOf: settings)
         let debugSettings = f.debug.applicationSupportRoot.appendingPathComponent("Settings/globalSettings.json")
+        let debugConnection = AgentsMapConnection.recordURL(in: f.debug)
         _ = try DebugStateBootstrap.seed(locations: f.debug, cleanSlate: false, releasePreferences: ["fontSize": 14])
         XCTAssertEqual(try Data(contentsOf: debugSettings), sourceBytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: debugConnection.path))
         try f.writeJSON(["value": "debug-only"], debugSettings)
+        try f.writeJSON(["version": 1, "token_sha256": "debug", "connected_at": "2026-12-24T07:51:00Z"], debugConnection)
         let previousDebugBytes = try Data(contentsOf: debugSettings)
         _ = try DebugStateBootstrap.seed(locations: f.debug, cleanSlate: true, releasePreferences: ["fontSize": 14])
         XCTAssertFalse(FileManager.default.fileExists(atPath: debugSettings.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: debugConnection.path))
         let archives = try FileManager.default.contentsOfDirectory(at: f.recovery, includingPropertiesForKeys: nil)
             .filter { UUID(uuidString: $0.lastPathComponent) != nil }
         XCTAssertEqual(archives.count, 1)
@@ -3574,6 +3580,8 @@ final class DebugStateBootstrapTests: XCTestCase {
         _ = try DebugStateBootstrap.seed(locations: f.debug, cleanSlate: false, releasePreferences: ["fontSize": 14])
         XCTAssertEqual(try Data(contentsOf: debugSettings), sourceBytes)
         XCTAssertEqual(try Data(contentsOf: settings), sourceBytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: debugConnection.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: releaseConnection.path))
         XCTAssertEqual(DebugStateBootstrap.cleanSlateArgument, "--debug-clean-slate")
     }
 

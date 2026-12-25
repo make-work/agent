@@ -40,27 +40,20 @@ extension AgentModeViewModel {
     }
 
     func setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel) {
-        if let activeSession, activeSession.selectedAgent.usesClaudeTooling {
-            guard AgentModelCatalog.supportedClaudeEfforts(
-                forSelectedModelRaw: activeSession.selectedModelRaw,
-                agentKind: activeSession.selectedAgent
-            ).contains(level) else { return }
-            activeSession.selectedClaudeEffortRaw = level.rawValue
-            providerBindingService.setClaudeEffortLevel(
+        if let tabID = currentTabID {
+            switch runtimeSessionStore.administration.setClaudeEffortLevel(
                 level,
-                forModelRaw: activeSession.selectedModelRaw,
-                agentKind: activeSession.selectedAgent
-            )
-            if activeSession.isMCPOriginated {
-                activeSession.selectedReasoningEffortRaw = level.rawValue
+                tabID: tabID,
+                providerBindingService: providerBindingService,
+                claudeCoordinator: claudeCoordinator
+            ) {
+            case let .applied(session):
+                updateBindingsFromSession(session)
+            case .unsupported:
+                return
+            case .notClaudeSession:
+                providerBindingService.setClaudeEffortLevel(level)
             }
-            activeSession.isDirty = true
-            persistenceRuntime.scheduleSave(for: activeSession)
-            updateBindingsFromSession(activeSession)
-            claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
-                for: activeSession,
-                reason: "claude_effort_changed"
-            )
         } else {
             providerBindingService.setClaudeEffortLevel(level)
         }
@@ -68,11 +61,11 @@ extension AgentModeViewModel {
     }
 
     func restoreClaudeEffort(from persisted: AgentSession, to session: TabSession) {
-        session.selectedClaudeEffortRaw = session.selectedAgent.usesClaudeTooling
-            ? persisted.agentReasoningEffort : nil
-        if session.selectedAgent.usesClaudeTooling {
-            _ = claudeCoordinator.currentClaudeEffortLevel(for: session)
-        }
+        runtimeSessionStore.administration.restoreClaudeEffort(
+            from: persisted,
+            to: session,
+            claudeCoordinator: claudeCoordinator
+        )
     }
 
     func providerPreferenceDidChange(

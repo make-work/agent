@@ -11,6 +11,7 @@ package extension AgentSessionDataService {
         let workspaceID: UUID?
         let composeTabID: UUID?
         let ownedSubagentOf: UUID?
+        let pendingComposerQueueRecovery: [AgentQueuedDraft]?
     }
 
     func deleteAgentSessionFile(_ fileURL: URL) async throws {
@@ -301,6 +302,7 @@ package extension AgentSessionDataService {
                 let header = try decoder.decode(DeletionIdentity.self, from: validatedSessionData(from: fileURL))
                 guard header.id == sessionID, header.workspaceID == location.workspaceID,
                       header.ownedSubagentOf == exactOwner else { throw AgentSessionDestructiveCommitRefused() }
+                if header.pendingComposerQueueRecovery?.isEmpty == false { throw OwnedSubagentBecameActive() }
                 try await MainActor.run {
                     try Task.checkCancellation()
                     guard try commitIsCurrent(), ContinuousClock().now < deadline else {

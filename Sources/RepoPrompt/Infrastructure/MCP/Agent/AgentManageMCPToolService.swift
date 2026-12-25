@@ -209,7 +209,7 @@ struct AgentManageMCPToolService {
         case "reorder_pinned_sessions":
             return try await executeReorderPinnedSessions(args: args)
         default:
-            throw MCPError.invalidParams("Unsupported agent_manage op '\(op)'. Use list_agents, list_sessions, get_log, extract_handoff, create_session, resume_session, stop_session, cleanup_sessions, list_pinned_sessions, set_session_pin, reorder_pinned_sessions, or list_workflows.")
+            throw Self.unsupported(op)
         }
     }
 
@@ -230,11 +230,15 @@ struct AgentManageMCPToolService {
         guard let writer else { return false }
         // A dedicated or detached-retained host still owns its control and workspace resources after its run ends.
         // The window cleanup path cannot settle that owner; wait for its normal drain or handoff.
-        return writer.session.blocksOwnedSubagentCleanup
-            || writer.session.selfCompactState.blocksOverseerDelivery
-            || writer.scope.linkExecution?.hasPendingSelfCompactEffects(for: writer.session) == true
+        return hasUnfinishedWork(writer)
             || writer.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == writer.identity.sessionID
             || AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer)
+    }
+
+    static func hasUnfinishedWork(_ writer: AgentSessionRuntimeStore.Writer) -> Bool {
+        writer.session.blocksOwnedSubagentCleanup
+            || writer.session.selfCompactState.blocksOverseerDelivery
+            || writer.scope.linkExecution?.hasPendingSelfCompactEffects(for: writer.session) == true
     }
 
     static func cleanupTabHasActiveWork(_ carrier: OwnedSubagentCarrier?, windows: [WindowState]) -> Bool {
@@ -263,6 +267,26 @@ struct AgentManageMCPToolService {
         }
     }
 
+    static func beginCleanup(_ id: UUID, in workspace: WorkspaceModel, saved: AgentSession?, origin: AgentSessionDeletionOrigin) async throws -> AgentSessionDeletionRegistry.AttemptToken {
+        let tabs = (workspace.composeTabs + workspace.stashedTabs.map(\.tab)).filter { $0.activeAgentSessionID == id }.map(\.id)
+        for tab in tabs {
+            if try await hasSavedInput(tab, in: workspace) { throw CleanupAuthorityFailure(subreason: "unsent_input") }
+        }
+        // Checking the composer and detaching it via deletionStatus share a single main-actor turn.
+        let session = try cleanupWriter(id, workspaceID: workspace.id)?.session
+        guard session?.holdsUnsentInput != true,
+              session?.hasLoadedPersistedState == true || saved?.pendingComposerQueueRecovery?.isEmpty != false,
+              !tabs.contains(where: { AgentUnsentTextStore.shared.hasRecordedInput(for: $0, in: workspace.id) })
+        else { throw CleanupAuthorityFailure(subreason: "unsent_input") }
+        return try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: id, origin: origin)
+    }
+
+    private static func hasSavedInput(_ tabID: UUID, in workspace: WorkspaceModel) async throws -> Bool {
+        try await AgentUnsentTextStore.shared.hasInput(for: tabID, in: workspace.id) {
+            workspace.isEphemeral ? nil : WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
+        }
+    }
+
     static func cleanupCarrier(
         _ id: UUID, in census: AgentSessionCarrierResolver.Snapshot, workspaceID: UUID
     ) throws -> OwnedSubagentCarrier? {
@@ -281,12 +305,7 @@ struct AgentManageMCPToolService {
     }
 
     func executeCleanupSubagents(args: [String: Value], dispatchedAt: ContinuousClock.Instant) async throws -> Value {
-        guard Set(args.keys).isSubset(of: ["op", "action", "limit"]),
-              let action = args["action"]?.stringValue, action == "delete" || action == "archive",
-              args["limit"] == nil || args["limit"]?.intValue != nil,
-              (1 ... Self.maxCleanupSessionIDs).contains(args["limit"]?.intValue ?? 100)
-        else { throw MCPError.invalidParams("cleanup_subagents requires action delete or archive and accepts only limit 1–256.") }
-        let limit = args["limit"]?.intValue ?? 100
+        let (action, limit) = try Self.cleanupSubagentsRequest(args)
         let clock = ContinuousClock()
         let deadline = dispatchedAt.advanced(by: .seconds(20))
         let metadata = await captureRequestMetadata()
@@ -296,7 +315,7 @@ struct AgentManageMCPToolService {
               let workspace = window.workspaceManager.activeWorkspace, !window.isClosing,
               let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: sourceTabID),
               endpoint.sessionID == ownerID, endpoint.workspaceID == workspace.id
-        else { throw MCPError.invalidParams("cleanup_subagents requires an active routed Agent Mode session.") }
+        else { throw Self.needsAgentSession }
         let workspaceID = workspace.id
         let data = AgentSessionDataService.shared
         let ids = try await data.ownedSubagentCensus(ownerID: ownerID, workspace: workspace, checkBudget: {
@@ -390,12 +409,17 @@ struct AgentManageMCPToolService {
             let result = try await data.deleteOwnedSubagents(
                 eligible, ownerID: ownerID, workspace: workspace, deadline: deadline,
                 commitIsCurrent: { id in
-                    if Self.cleanupLocallyActive(id, workspaceID: workspaceID, carrier: frozenCarriers[id], windows: visibleWindows) {
+                    if try Self.cleanupWriter(id, workspaceID: workspaceID)?.session.holdsUnsentInput == true
+                        || frozenCarriers[id].map({ AgentUnsentTextStore.shared.hasRecordedInput(for: $0.tabID, in: workspaceID) }) == true
+                        || Self.cleanupLocallyActive(id, workspaceID: workspaceID, carrier: frozenCarriers[id], windows: visibleWindows) {
                         throw AgentSessionDataService.OwnedSubagentBecameActive()
                     }
                     return callerBindingIsCurrent() && liveProof([id])
                 },
                 canUnlink: { id in
+                    if let tab = frozenCarriers[id], try await Self.hasSavedInput(tab.tabID, in: workspace) {
+                        throw AgentSessionDataService.OwnedSubagentBecameActive()
+                    }
                     if await Self.cleanupRunIsActive(sessionID: id) { throw AgentSessionDataService.OwnedSubagentBecameActive() }
                     return await authority()
                 }
@@ -434,10 +458,10 @@ struct AgentManageMCPToolService {
                             referenceFailures.subtract(required.subtracting(unsettled.references))
                         }
                     }
-                    if let workspaceFileURL, !referenceFailures.isEmpty {
-                        referenceFailures = await window.workspaceManager.settleDeletedAgentSessionReferencesInCanonicalWorkspace(
+                    if let workspaceFileURL, let authority = window.workspaceManager.domainWorkspaceAuthorityClient, !referenceFailures.isEmpty {
+                        referenceFailures = await WorkspaceManagerViewModel.settleDeletedAgentSessionReferencesInCanonicalWorkspace(
                             referenceFailures, expectedTabIDs: expectedTabIDs, workspaceID: workspaceID,
-                            fileURL: workspaceFileURL, connectionID: connectionID
+                            fileURL: workspaceFileURL, connectionID: connectionID, authority: authority
                         )
                     }
                     // Registration is process-owned; the view models own local bindings.
@@ -573,7 +597,7 @@ struct AgentManageMCPToolService {
         let availability = targetWindow.apiSettingsViewModel.agentModeAvailabilityContext
         let workspaceID = targetWindow.workspaceManager.activeWorkspace?.id
         let openCodeWorkspacePath = targetWindow.workspaceManager.activeWorkspace?.repoPaths.first
-        let rolesOnly = try parseBool(args["roles_only"], name: "roles_only", defaultValue: false)
+        let rolesOnly = try Self.parseBool(args["roles_only"], name: "roles_only", defaultValue: false)
         return try await Self.listAgents(
             availability: availability, workspaceID: workspaceID, openCodeWorkspacePath: openCodeWorkspacePath,
             rolesOnly: rolesOnly, restrictedDiscovery: restrictDiscoveryToRoleLabels(workspaceID),
@@ -742,8 +766,6 @@ struct AgentManageMCPToolService {
             }
         }
         try checkOwner()
-        let agentFilter = normalizedString(args["agent"])?.lowercased()
-        let stateFilter = normalizedString(args["state"])
         let limit = max(1, args["limit"]?.intValue ?? 100)
 
         let persisted = try await AgentSessionDataService.shared.listAgentSessionsMeta(for: workspace)
@@ -760,19 +782,7 @@ struct AgentManageMCPToolService {
         // activation's live/index rows or disclosed after the requesting caller changed.
         var entriesByID: [UUID: [String: Value]] = [:]
         for meta in persisted {
-            entriesByID[meta.id] = AgentManageSessionSummary.object(
-                sessionID: meta.id,
-                name: meta.name,
-                lastModified: meta.lastModified,
-                itemCount: meta.itemCount,
-                agentRaw: meta.agentKind,
-                modelRaw: meta.agentModel,
-                stateRaw: meta.lastRunState,
-                isLive: false,
-                parentSessionID: meta.parentSessionID,
-                isMCPOriginated: meta.isMCPOriginated,
-                modelParameterSelections: meta.acpModelParameterSelections
-            )
+            entriesByID[meta.id] = Self.summary(meta)
         }
 
         for entry in agentModeVM.sessionIndex.values {
@@ -833,19 +843,8 @@ struct AgentManageMCPToolService {
                       writer.scope === host.scope,
                       writer.session === session
                 else { continue }
-                entriesByID[activeSessionID] = AgentManageSessionSummary.object(
-                    sessionID: activeSessionID,
-                    name: AgentMCPCanonicalSessionResolver.displayName(for: writer),
-                    lastModified: session.lastActivityAt,
-                    itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-                    agentRaw: session.selectedAgent.rawValue,
-                    modelRaw: session.selectedModelRaw,
-                    stateRaw: session.runState.rawValue,
-                    isLive: true,
-                    parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID
-                        : entriesByID[activeSessionID]?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:)),
-                    isMCPOriginated: session.isMCPOriginated,
-                    modelParameterSelections: session.acpModelParameterSelections
+                entriesByID[activeSessionID] = Self.summary(
+                    writer, savedParentID: entriesByID[activeSessionID]?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:))
                 )
             }
         }
@@ -864,23 +863,7 @@ struct AgentManageMCPToolService {
             []
         }
 
-        let filtered = scoped.filter { object in
-            let agentObject = object["agent"]?.objectValue
-            let agent = (
-                agentObject?["id"]?.stringValue
-                    ?? agentObject?["name"]?.stringValue
-                    ?? object["agent"]?.stringValue
-                    ?? ""
-            ).lowercased()
-            if let agentFilter, agent != agentFilter { return false }
-            if let stateFilter, !AgentManageSessionSummary.matchesState(object: object, filter: stateFilter) { return false }
-            return true
-        }
-        .sorted {
-            let lhs = $0["last_modified"]?.stringValue ?? ""
-            let rhs = $1["last_modified"]?.stringValue ?? ""
-            return lhs > rhs
-        }
+        let filtered = Self.matching(scoped, args: args)
 
         var result: [String: Value] = [
             "sessions": .array(Array(filtered.prefix(limit)).map(Value.object))
@@ -915,12 +898,8 @@ struct AgentManageMCPToolService {
         }
     }
 
-    func pinnedSessionRows(
-        targetWindow: WindowState,
-        workspace: WorkspaceModel
-    ) -> [AgentModeViewModel.SidebarSession] {
-        targetWindow.agentModeViewModel.sidebarSessions(for: workspace.composeTabs)
-            .filter { $0.isPinned && $0.sessionID != nil }
+    private func pinnedChats(in tabs: [ComposeTabState], of targetWindow: WindowState) -> [PinnedChat] {
+        Self.pinnedChats(targetWindow.agentModeViewModel.sidebarSessions(for: tabs))
     }
 
     func executeListPinnedSessions() async throws -> Value {
@@ -929,21 +908,9 @@ struct AgentManageMCPToolService {
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
             throw MCPError.invalidParams("No active workspace available for agent_manage.list_pinned_sessions.")
         }
-        let tabsByID = Dictionary(uniqueKeysWithValues: workspace.composeTabs.map { ($0.id, $0) })
-        let rows = pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
-        return .object([
-            "workspace_id": .string(workspace.id.uuidString),
-            "session_ids": .array(rows.compactMap { $0.sessionID.map { .string($0.uuidString) } }),
-            "sessions": .array(rows.compactMap { row in
-                guard let sessionID = row.sessionID else { return nil }
-                return .object([
-                    "session_id": .string(sessionID.uuidString),
-                    "tab_id": .string(row.tabID.uuidString),
-                    "name": .string(row.title),
-                    "pinned_order": tabsByID[row.tabID]?.pinnedOrder.map(Value.int) ?? .null
-                ])
-            })
-        ])
+        return Self.pinnedReply(
+            pinnedChats(in: workspace.composeTabs, of: targetWindow), in: workspace.id, tabs: workspace.composeTabs
+        )
     }
 
     func executeSetSessionPin(args: [String: Value]) async throws -> Value {
@@ -960,7 +927,7 @@ struct AgentManageMCPToolService {
         guard let requested = args["pinned"] else {
             throw MCPError.invalidParams("pinned is required.")
         }
-        let pinned = try parseBool(requested, name: "pinned", defaultValue: false)
+        let pinned = try Self.parseBool(requested, name: "pinned", defaultValue: false)
         let report = targetWindow.promptManager.setComposeTabsPinned(
             pinned,
             for: [row.tabID],
@@ -981,68 +948,15 @@ struct AgentManageMCPToolService {
     func executeReorderPinnedSessions(args: [String: Value]) async throws -> Value {
         let targetWindow = try requireTargetWindow()
         try await requireAdministrativePinCaller(targetWindow: targetWindow)
-        let expectedIDs = try parseSessionIDs(args["expected_session_ids"], name: "expected_session_ids")
-        let desiredIDs = try parseSessionIDs(args["session_ids"], name: "session_ids")
-        guard Set(expectedIDs) == Set(desiredIDs) else {
-            throw MCPError.invalidParams("session_ids must contain exactly the expected pinned sessions.")
-        }
+        let request = try PinOrderRequest(args)
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
             throw MCPError.invalidParams("No active workspace available for agent_manage.reorder_pinned_sessions.")
         }
-        let rows = pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
-        let currentIDs = rows.compactMap(\.sessionID)
-        guard currentIDs == expectedIDs else {
-            throw MCPError.invalidParams("Pinned session order changed; call list_pinned_sessions and retry with its current order.")
-        }
-        let tabIDBySessionID = Dictionary(rows.compactMap { row in
-            row.sessionID.map { ($0, row.tabID) }
-        }, uniquingKeysWith: { first, _ in first })
-        guard tabIDBySessionID.count == rows.count else {
-            throw MCPError.invalidParams("Pinned sessions contain duplicate identities.")
-        }
-        let orderedTabIDs = desiredIDs.compactMap { tabIDBySessionID[$0] }
-        guard orderedTabIDs.count == desiredIDs.count else {
-            throw MCPError.invalidParams("The pinned session set changed before reordering.")
-        }
-        let rankByTabID = Dictionary(uniqueKeysWithValues: orderedTabIDs.enumerated().map { ($0.element, $0.offset) })
-        let previewTabs = workspace.composeTabs.map { tab -> ComposeTabState in
-            var preview = tab
-            if let rank = rankByTabID[tab.id] {
-                preview.pinnedOrder = rank
-            }
-            return preview
-        }
-        let projectedIDs = targetWindow.agentModeViewModel.sidebarSessions(for: previewTabs)
-            .filter(\.isPinned)
-            .compactMap(\.sessionID)
-        guard projectedIDs == desiredIDs else {
-            throw MCPError.invalidParams("Thread grouping prevents the requested pinned order from being displayed.")
-        }
+        let orderedTabIDs = try request.tabs(in: workspace.composeTabs) { pinnedChats(in: $0, of: targetWindow) }
         guard targetWindow.promptManager.setPinnedComposeTabOrder(orderedTabIDs, workspaceID: workspace.id) else {
             throw MCPError.invalidParams("The active workspace or pinned sessions changed before reordering.")
         }
-        return .object([
-            "workspace_id": .string(workspace.id.uuidString),
-            "session_ids": .array(desiredIDs.map { .string($0.uuidString) })
-        ])
-    }
-
-    func parseSessionIDs(_ value: Value?, name: String) throws -> [UUID] {
-        guard let values = value?.arrayValue else {
-            throw MCPError.invalidParams("\(name) must be an array of session UUIDs.")
-        }
-        var ids: [UUID] = []
-        var seen = Set<UUID>()
-        for item in values {
-            guard let raw = item.stringValue,
-                  let id = UUID(uuidString: raw),
-                  seen.insert(id).inserted
-            else {
-                throw MCPError.invalidParams("\(name) must contain unique session UUIDs.")
-            }
-            ids.append(id)
-        }
-        return ids
+        return request.reply(workspace.id)
     }
 
     func executeGetLog(args: [String: Value]) async throws -> Value {
@@ -1052,9 +966,6 @@ struct AgentManageMCPToolService {
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
             throw MCPError.invalidParams("No active workspace available for agent_manage.get_log.")
         }
-        let offset = max(0, args["offset"]?.intValue ?? 0)
-        let limit = max(1, args["limit"]?.intValue ?? 20)
-
         let agentModeVM = targetWindow.agentModeViewModel
         // Authorize *before* touching the target. `resolveTranscript` hydrates a live session or
         // loads its full persisted transcript, so running it first performs target-side work — and
@@ -1067,35 +978,13 @@ struct AgentManageMCPToolService {
             agentModeVM: agentModeVM,
             workspace: workspace
         )
-        let transcriptInfo = try await resolveTranscript(
+        let chat = try await resolveTranscript(
             reference: sessionReference,
             workspace: workspace,
             targetWindow: targetWindow,
             agentModeVM: agentModeVM
         )
-        let totalTurns = transcriptInfo.transcript.turns.count
-        let slicedTurns = Array(transcriptInfo.transcript.turns.dropFirst(offset).prefix(limit))
-        let slicedTranscript = AgentTranscript(
-            version: transcriptInfo.transcript.version,
-            turns: slicedTurns,
-            nextSequenceIndex: transcriptInfo.transcript.nextSequenceIndex,
-            compactionFrontier: nil
-        )
-
-        var result: [String: Value] = [
-            "session_id": .string(transcriptInfo.sessionID.uuidString),
-            "turn_offset": .int(offset),
-            "turn_limit": .int(limit),
-            "returned_turn_count": .int(slicedTurns.count),
-            "total_turns": .int(totalTurns),
-            "transcript_xml": .string(
-                AgentTranscriptIO.buildSpartanLogXML(from: slicedTranscript)
-            )
-        ]
-        if !transcriptInfo.name.isEmpty {
-            result["name"] = .string(transcriptInfo.name)
-        }
-        return .object(result)
+        return Self.logReply(chat, args: args)
     }
 
     func executeExtractHandoff(args: [String: Value]) async throws -> Value {
@@ -1106,46 +995,7 @@ struct AgentManageMCPToolService {
             throw MCPError.invalidParams("No active workspace available for agent_manage.extract_handoff.")
         }
 
-        let includeFileContents = try parseBool(
-            args["include_file_contents"],
-            name: "include_file_contents",
-            defaultValue: false
-        )
-        let outputPath = try AgentHandoffOutputFile.pathArgument(args["output_path"])
-        let inline = try parseBool(
-            args["inline"],
-            name: "inline",
-            defaultValue: outputPath == nil
-        )
-        let overwrite = try parseBool(
-            args["overwrite"],
-            name: "overwrite",
-            defaultValue: true
-        )
-        let maxTranscriptItems = try Self.clampedInt(
-            args["max_transcript_items"],
-            name: "max_transcript_items",
-            defaultValue: 200,
-            minValue: 1,
-            maxValue: 1000
-        )
-        let maxToolArgsCharacters = try Self.clampedInt(
-            args["max_tool_args_characters"],
-            name: "max_tool_args_characters",
-            defaultValue: 2000,
-            minValue: 0,
-            maxValue: 20000
-        )
-        let upToItemID: UUID?
-        if let rawCutoff = normalizedString(args["up_to_item_id"]) {
-            guard let parsed = UUID(uuidString: rawCutoff) else {
-                throw MCPError.invalidParams("up_to_item_id must be a valid UUID.")
-            }
-            upToItemID = parsed
-        } else {
-            upToItemID = nil
-        }
-
+        let request = try HandoffRequest(args)
         let agentModeVM = targetWindow.agentModeViewModel
         // Authorize *before* touching the target, for the same reason as `get_log`:
         // `resolveTranscript` hydrates a live session or loads its full persisted transcript.
@@ -1157,85 +1007,17 @@ struct AgentManageMCPToolService {
             agentModeVM: agentModeVM,
             workspace: workspace
         )
-        let sessionInfo = try await resolveTranscript(
+        let chat = try await resolveTranscript(
             reference: sessionReference,
             workspace: workspace,
             targetWindow: targetWindow,
             agentModeVM: agentModeVM
         )
-        if let upToItemID {
-            guard AgentTranscriptIO.isValidHandoffExportCutoffRowID(upToItemID, in: sessionInfo.transcript) else {
-                throw MCPError.invalidParams("up_to_item_id was not found in the session transcript.")
-            }
-        }
-
-        var fileContentsBlock: String?
-        var includedFileContents = false
-        var fileContentsStatus = "not_requested"
-        if includeFileContents {
-            guard sessionInfo.isLive, let sourceTabID = sessionInfo.sourceTabID else {
-                throw MCPError.invalidParams("include_file_contents is only available for a live Agent Mode session; persisted sessions can export transcript-only handoff payloads.")
-            }
+        return try await Self.handoffReply(chat, request) { @MainActor sourceTabID in
             guard agentModeVM.currentTabID == sourceTabID else {
                 throw MCPError.invalidParams("include_file_contents requires the live source session's tab to be the active tab so the current file selection can be snapshotted reliably.")
             }
-            let block = await agentModeVM.buildCurrentTabHandoffFileContentsBlock(tokenCap: 60000)
-            if block.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                fileContentsStatus = "empty_selection"
-            } else {
-                fileContentsBlock = block
-                includedFileContents = true
-                fileContentsStatus = "included"
-            }
+            return await agentModeVM.buildCurrentTabHandoffFileContentsBlock(tokenCap: 60000)
         }
-
-        let transcriptXML = AgentTranscriptIO.buildForkTranscriptXML(
-            from: sessionInfo.transcript,
-            upToRowID: upToItemID,
-            maxTranscriptItems: maxTranscriptItems,
-            maxToolArgsCharacters: maxToolArgsCharacters
-        )
-        let deliveryID = UUID().uuidString
-        let handoffXML = AgentModeViewModel.composeSessionHandoffPayload(
-            sourceTabName: sessionInfo.sourceTabName,
-            sourceAgentName: sessionInfo.sourceAgentName,
-            sourceModelName: sessionInfo.sourceModelName,
-            fileContentsBlock: fileContentsBlock,
-            transcriptXML: transcriptXML,
-            deliveryID: deliveryID
-        )
-        let payloadBytes = Data(handoffXML.utf8).count
-
-        var result: [String: Value] = [
-            "session_id": .string(sessionInfo.sessionID.uuidString),
-            "name": .string(sessionInfo.name),
-            "content_kind": .string("forked_session"),
-            "source": .string(sessionInfo.isLive ? "live" : "persisted"),
-            "source_tab_name": .string(sessionInfo.sourceTabName),
-            "delivery_id": .string(deliveryID),
-            "included_file_contents": .bool(includedFileContents),
-            "file_contents_status": .string(fileContentsStatus),
-            "inline": .bool(inline),
-            "bytes": .int(payloadBytes),
-            "max_transcript_items": .int(maxTranscriptItems),
-            "max_tool_args_characters": .int(maxToolArgsCharacters)
-        ]
-        if let upToItemID {
-            result["up_to_item_id"] = .string(upToItemID.uuidString)
-        }
-        if inline {
-            result["handoff_xml"] = .string(handoffXML)
-        }
-        if let outputPath {
-            let writeResult = try await AgentHandoffOutputFile.write(
-                handoffXML,
-                to: outputPath,
-                overwrite: overwrite,
-                homeDirectory: FileManager.default.homeDirectoryForCurrentUser
-            )
-            result["output_path"] = .string(writeResult.path)
-            result["bytes_written"] = .int(writeResult.bytes)
-        }
-        return .object(result)
     }
 }

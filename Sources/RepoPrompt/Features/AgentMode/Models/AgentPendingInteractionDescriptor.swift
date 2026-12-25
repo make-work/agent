@@ -6,7 +6,7 @@ import RepoPromptDomainRuntime
 /// Kind of the single top-priority interaction blocking an Agent Mode session.
 ///
 /// Raw values are part of the notification `userInfo` contract (`interaction_kind`); never rename them.
-enum AgentPendingInteractionKind: String, CaseIterable {
+enum AgentPendingInteractionKind: String, CaseIterable, Sendable {
     case hookReview = "hook_review"
     case applyEditsReview = "apply_edits_review"
     case worktreeMergeReview = "worktree_merge_review"
@@ -22,7 +22,9 @@ enum AgentPendingInteractionKind: String, CaseIterable {
 ///
 /// The same builder is used when a notification is posted and again when a notification action is
 /// handled, so the `fingerprint` binds an action to the exact content the notification displayed.
-struct AgentPendingInteractionDescriptor: Equatable {
+/// All stored fields are immutable value types (`AgentApprovalKind` is a raw-value enum without
+/// associated values in `RepoPromptDomainRuntime`), so snapshots cross actor boundaries safely.
+struct AgentPendingInteractionDescriptor: Equatable, @unchecked Sendable {
     static let defaultInstructionPrompt = "What would you like me to do next?"
 
     let id: UUID

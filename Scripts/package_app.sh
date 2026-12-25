@@ -325,10 +325,19 @@ generate_debug_symbols(){
     command -v xcrun >/dev/null 2>&1 || fail "xcrun is required to generate dSYMs."
     run rm -rf "$DEBUG_SYMBOLS_DIR"
     run mkdir -p "$DEBUG_SYMBOLS_DIR"
-    for exe in "$APP_NAME" repoprompt-mcp; do
-        [[ -f "$BUILD_DIR/$exe" ]] || fail "Missing built executable for dSYM generation: $BUILD_DIR/$exe"
-        run xcrun dsymutil "$BUILD_DIR/$exe" -o "$DEBUG_SYMBOLS_DIR/$exe.dSYM"
-    done
+    local app_exe="${PACKAGED_APP_EXECUTABLE:-$APP_NAME}"
+    local app_source="$BUILD_DIR/$APP_NAME"
+    local helper_source="$BUILD_DIR/repoprompt-mcp"
+    if [[ -n "${APP_BUNDLE:-}" && -f "$APP_BUNDLE/Contents/MacOS/$app_exe" ]]; then
+        app_source="$APP_BUNDLE/Contents/MacOS/$app_exe"
+    fi
+    if [[ -n "${APP_BUNDLE:-}" && -f "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp" ]]; then
+        helper_source="$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
+    fi
+    [[ -f "$app_source" ]] || fail "Missing built executable for dSYM generation: $app_source"
+    run xcrun dsymutil "$app_source" -o "$DEBUG_SYMBOLS_DIR/$app_exe.dSYM"
+    [[ -f "$helper_source" ]] || fail "Missing built executable for dSYM generation: $helper_source"
+    run xcrun dsymutil "$helper_source" -o "$DEBUG_SYMBOLS_DIR/repoprompt-mcp.dSYM"
     if (( PUBLIC_RELEASE )); then
         local sparkle_dsym="$ROOT_DIR/Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/dSYMs/Sparkle.framework.dSYM"
         [[ -f "$sparkle_dsym/Contents/Resources/DWARF/Sparkle" ]] ||
@@ -337,7 +346,20 @@ generate_debug_symbols(){
     fi
     printf 'Debug symbols: %s\n' "$DEBUG_SYMBOLS_DIR"
 }
-generate_debug_symbols
+strip_release_binaries(){
+    (( IS_RELEASE )) || return 0
+    dsym_generation_enabled || return 0
+    phase "Stripping local and debug symbols from release binaries"
+    command -v xcrun >/dev/null 2>&1 || fail "xcrun is required to strip release binaries."
+    local exe target dsym
+    for exe in "$PACKAGED_APP_EXECUTABLE" repoprompt-mcp; do
+        target="$APP_BUNDLE/Contents/MacOS/$exe"
+        [[ -f "$target" && ! -L "$target" ]] || fail "Missing packaged executable to strip: $target"
+        dsym="$DEBUG_SYMBOLS_DIR/$exe.dSYM/Contents/Resources/DWARF/$exe"
+        [[ -f "$dsym" && ! -L "$dsym" ]] || fail "Refusing to strip $exe without generated dSYM payload: $dsym"
+        run xcrun strip -S -x -no_code_signature_warning "$target"
+    done
+}
 
 phase "Creating app bundle layout"
 run rm -rf "$APP_BUNDLE"
@@ -367,6 +389,12 @@ run python3 "$CODEX_ARTIFACT_TOOL" --manifest "$CODEX_MANIFEST" stage-bundle \
 if (( ! IS_RELEASE )); then
     run cp "$ROOT_DIR/AppBundle/AppIconDebug.icns" "$APP_BUNDLE/Contents/Resources/AppIconDebug.icns"
 fi
+install_product_app_icon(){
+    [[ -n "${IDENTITY_ICON_SOURCE:-}" ]] || return 0
+    [[ -f "$ROOT_DIR/$IDENTITY_ICON_SOURCE" ]] || fail "Missing product app icon: $ROOT_DIR/$IDENTITY_ICON_SOURCE"
+    run cp "$ROOT_DIR/$IDENTITY_ICON_SOURCE" "$APP_BUNDLE/Contents/Resources/$ICON_NAME.icns"
+}
+install_product_app_icon
 shopt -s nullglob
 for bundle in "$BUILD_DIR"/*.bundle; do run cp -R "$bundle" "$APP_BUNDLE/Contents/Resources/"; done
 shopt -u nullglob
@@ -440,6 +468,8 @@ REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
     "$CONTROL_PLANE_SCRIPTS_DIR/verify_sparkle_vendor.sh" "$SPARKLE_FRAMEWORK"
 run cp -R "$SPARKLE_FRAMEWORK" "$APP_BUNDLE/Contents/Frameworks/"
 run install_name_tool -add_rpath @executable_path/../Frameworks "$APP_BUNDLE/Contents/MacOS/$PACKAGED_APP_EXECUTABLE" 2>/dev/null || true
+generate_debug_symbols
+strip_release_binaries
 run "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$ARCHITECTURE_POLICY" "Pre-sign packaged app"
 run python3 "$CONTROL_PLANE_SCRIPTS_DIR/validate_macos_runtime_symbols.py" "$APP_BUNDLE"
 

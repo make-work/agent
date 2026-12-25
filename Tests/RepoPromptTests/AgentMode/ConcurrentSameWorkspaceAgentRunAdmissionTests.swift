@@ -4291,3 +4291,139 @@ final class WorkspaceAgentAdmissionTimingTests: XCTestCase {
         }
     }
 }
+
+@MainActor
+final class AgentRunResourceAndStarterIsolationTests: XCTestCase {
+    func testAgentRunResourcePreparationEnforcesSingleClaimAndRefusalSettlement() async {
+        var receivedValues: [Int] = []
+        var refusalCount = 0
+        let accepted = AgentRunResourcePreparation<Int>(
+            isCurrent: { true },
+            refused: { refusalCount += 1 },
+            receive: { value in
+                receivedValues.append(value)
+                return nil
+            }
+        )
+        XCTAssertTrue(accepted.claimConstruction())
+        XCTAssertFalse(accepted.claimConstruction())
+        let next = await accepted.accept(7)
+        XCTAssertNil(next)
+        XCTAssertEqual(receivedValues, [7])
+        XCTAssertEqual(refusalCount, 0)
+
+        var staleReceived = false
+        var staleRefusals = 0
+        let stale = AgentRunResourcePreparation<Int>(
+            isCurrent: { false },
+            refused: { staleRefusals += 1 },
+            receive: { _ in
+                staleReceived = true
+                return nil
+            }
+        )
+        XCTAssertFalse(stale.claimConstruction())
+        await stale.settleRefusal()
+        await stale.settleRefusal()
+        XCTAssertEqual(staleRefusals, 1)
+        XCTAssertFalse(staleReceived)
+    }
+
+    func testExternalMCPRunStarterFinishPendingStartEnforcesOrderAndOwnerCurrency() async throws {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let session = scope.makeSession(tabID: tabID)
+        session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        scope.installSession(session)
+
+        let writer = try scope.admit(session: session).writer
+        let activationID = UUID()
+        let registration = await AgentRunSessionStore.register(sessionID: sessionID)
+        addTeardownBlock { await AgentRunSessionStore.cleanup(registration: registration) }
+        guard case let .accepted(epoch) = await AgentRunSessionStore.beginEpoch(
+            registration: registration,
+            activationID: activationID,
+            expectedCurrentEpoch: nil,
+            transitionKind: .initial
+        ) else {
+            return XCTFail("Expected initial epoch")
+        }
+        let ownedActivation = AgentMCPControlContext(
+            sessionID: sessionID,
+            activationID: activationID,
+            writerIdentity: writer.identity,
+            registration: registration,
+            currentEpoch: epoch,
+            preparedEpoch: nil,
+            pendingEpochTransition: nil,
+            originatingConnectionID: nil,
+            interactionTransport: .mcp(sessionID: sessionID, originatingConnectionID: nil),
+            suppressUserNotifications: true,
+            forceAutoEditEnabled: false,
+            autoEditEnabledBeforeOverride: false,
+            taskLabelKind: .pair,
+            autoEditOverride: nil
+        )
+        session.mcpControlContext = ownedActivation
+        session.mcpFollowUpRunPending = true
+
+        var stages: [String] = []
+        let outcome = try await AgentExternalMCPRunStarter.finishPendingStart(
+            sessionID: sessionID,
+            tabID: tabID,
+            session: session,
+            ownedActivation: ownedActivation,
+            expiry: nil,
+            actions: .init(
+                ownerIsCurrent: { true },
+                configure: { stages.append("configure") },
+                prepareRequestBinding: { stages.append("prepareRequestBinding") },
+                commitConfiguration: { stages.append("commitConfiguration") },
+                dispatch: { requirePendingStart in
+                    try requirePendingStart()
+                    stages.append("dispatch")
+                    return .startedRun
+                },
+                snapshot: {
+                    stages.append("snapshot")
+                    return .expired(sessionID: sessionID)
+                }
+            )
+        )
+        XCTAssertEqual(stages, ["configure", "prepareRequestBinding", "commitConfiguration", "dispatch", "snapshot"])
+        XCTAssertEqual(outcome.delivery, .startedRun)
+
+        var ownerCurrent = true
+        var committedAfterLoss = false
+        var dispatchedAfterLoss = false
+        do {
+            _ = try await AgentExternalMCPRunStarter.finishPendingStart(
+                sessionID: sessionID,
+                tabID: tabID,
+                session: session,
+                ownedActivation: ownedActivation,
+                expiry: nil,
+                actions: .init(
+                    ownerIsCurrent: { ownerCurrent },
+                    configure: {},
+                    prepareRequestBinding: { ownerCurrent = false },
+                    commitConfiguration: { committedAfterLoss = true },
+                    dispatch: { _ in
+                        dispatchedAfterLoss = true
+                        return .startedRun
+                    },
+                    snapshot: { .expired(sessionID: sessionID) }
+                )
+            )
+            XCTFail("Expected pending start to abort once owner currency is lost")
+        } catch {
+            XCTAssertFalse(committedAfterLoss)
+            XCTAssertFalse(dispatchedAfterLoss)
+        }
+    }
+}

@@ -121,6 +121,7 @@ enum AgentSessionHydrationRuntime {
     /// synchronous provider repairs before publishing readiness through the existing authority.
     struct AppliedPayload {
         fileprivate let attempt: Attempt
+        fileprivate let recoveredQueueEntries: [AgentQueuedDraft]
 
         @MainActor
         @discardableResult
@@ -131,7 +132,28 @@ enum AgentSessionHydrationRuntime {
             guard session.qualifiedRestorationReadiness.isAuthoritative else { return false }
             session.hasLoadedPersistedState = true
             let scope = attempt.writer.scope
+            if !recoveredQueueEntries.isEmpty,
+               recoveredQueueEntries.allSatisfy({ $0.queuedID == nil }),
+               let recoveredDraft = session.composerState.unsentDraft
+            {
+                let workspaceID = attempt.writer.identity.workspaceID
+                if scope.drafts.unsentTextStore.isRead(workspaceID) {
+                    scope.drafts.unsentTextStore.drop(session.tabID, in: workspaceID) { entry in
+                        entry.owner == nil && entry.draft.queuedID == nil && entry.draft == recoveredDraft
+                    }
+                }
+            }
             scope.drafts.takeUnsentText(for: session)
+            if !recoveredQueueEntries.isEmpty,
+               !session.composerState.recoveredQueue.isEmpty,
+               attempt.ownsBinding,
+               !scope.isRetiring
+            {
+                AgentSessionHydrationRuntime.scheduleRecoveredQueueHandoffIfStoreOpen(
+                    attempt: attempt,
+                    recoveredEntries: recoveredQueueEntries
+                )
+            }
             scope.persistence.savePendingName(for: session)
             scope.installedInteractions?.adoptReadyApprovalPayload(for: session)
             if attempt.ownsBinding, session.oversight.periodicIdleWakeEnabled,
@@ -144,13 +166,203 @@ enum AgentSessionHydrationRuntime {
         }
     }
 
-    struct Selection {
+    private struct PersistedDraftSignature: Equatable, Sendable {
+        let text: String
+        let attachments: [AgentFileAttachment]
+        let tags: [AgentTaggedFileAttachment]
+        let workflowID: String?
+        let workflowName: String?
+
+        init(_ draft: AgentQueuedDraft) {
+            text = draft.text
+            attachments = draft.attachments
+            tags = draft.tags
+            workflowID = draft.workflowID
+            workflowName = draft.workflowName
+        }
+    }
+
+    #if DEBUG
+        static var test_activeRecoveredQueueHandoffTask: Task<Bool, Never>?
+    #endif
+
+    /// Starts the one-time handoff from the chat file's `pendingComposerQueueRecovery` into
+    /// `AgentUnsentTextStore` when the workspace's unsent-text store is open. Cold background
+    /// targets without an opened unsent-text store keep `recoveredQueue` on the chat untouched.
+    private static func scheduleRecoveredQueueHandoffIfStoreOpen(
+        attempt: Attempt,
+        recoveredEntries: [AgentQueuedDraft]
+    ) {
+        let scope = attempt.writer.scope
+        let session = attempt.writer.session
+        let drafts = scope.drafts
+        let store = drafts.unsentTextStore
+        let workspaceID = attempt.writer.identity.workspaceID
+        let tabID = session.tabID
+        guard session.pendingInstructions.isEmpty,
+              let draft = session.composerState.unsentDraft
+        else { return }
+        if !store.hasRecordedInput(for: tabID, in: workspaceID) {
+            store.record(draft, for: tabID, in: workspaceID, by: drafts, shownIn: session)
+        }
+        guard store.hasRecordedInput(for: tabID, in: workspaceID) else { return }
+        let task = Task {
+            await handoffRecoveredQueueToUnsentText(
+                attempt: attempt,
+                recoveredEntries: recoveredEntries
+            )
+        }
+        #if DEBUG
+            test_activeRecoveredQueueHandoffTask = task
+        #else
+            _ = task
+        #endif
+    }
+
+    /// Two-step crash-safe handoff on open: persist the recovered composer state in
+    /// `UnsentText.json`, verify the write hit disk, then clear `recoveredQueue` and save the chat.
+    @discardableResult
+    static func handoffRecoveredQueueToUnsentText(
+        attempt: Attempt,
+        recoveredEntries: [AgentQueuedDraft]
+    ) async -> Bool {
+        let scope = attempt.writer.scope
+        let session = attempt.writer.session
+        let drafts = scope.drafts
+        let store = drafts.unsentTextStore
+        let workspaceID = attempt.writer.identity.workspaceID
+        let tabID = session.tabID
+        guard attempt.ownsBinding, !scope.isRetiring,
+              session.pendingInstructions.isEmpty,
+              !session.composerState.recoveredQueue.isEmpty,
+              let initialDraft = session.composerState.unsentDraft
+        else { return false }
+
+        let dedupID = recoveredEntries.compactMap(\.queuedID).first
+
+        func recordForHandoff(_ draft: AgentQueuedDraft) -> Bool {
+            var candidate = draft
+            if let dedupID {
+                candidate.queuedID = dedupID
+                store.drop(tabID, in: workspaceID) {
+                    $0.owner === drafts && ($0.draft.queuedID == nil || $0.draft.queuedID == dedupID)
+                }
+            }
+            store.record(candidate, for: tabID, in: workspaceID, by: drafts, shownIn: session)
+            return store.hasRecordedInput(for: tabID, in: workspaceID)
+        }
+
+        func restorePlainEntryIfNeeded() async {
+            guard let dedupID else { return }
+            store.drop(tabID, in: workspaceID) { $0.draft.queuedID == dedupID }
+            if attempt.ownsBinding, !scope.isRetiring {
+                drafts.composerInputChanged(session)
+            }
+            await store.synchronize(workspaceID)
+        }
+
+        func completePlainEntryAfterHandoff() async {
+            guard let dedupID else { return }
+            store.completeRecoveredTakeover([dedupID], for: tabID, in: workspaceID)
+            if attempt.ownsBinding, !scope.isRetiring {
+                drafts.composerInputChanged(session)
+            }
+            await store.synchronize(workspaceID)
+        }
+
+        var persistedDraft = initialDraft
+        guard recordForHandoff(persistedDraft) else { return false }
+
+        // Retry once if the user edited the composer while the initial UnsentText.json write ran.
+        for _ in 0 ..< 2 {
+            await store.synchronize(workspaceID)
+            guard attempt.ownsBinding, !scope.isRetiring else { return false }
+            guard let unsentURL = await unsentTextFileURL(workspaceID: workspaceID, scope: scope) else {
+                await restorePlainEntryIfNeeded()
+                return false
+            }
+            let signature = PersistedDraftSignature(persistedDraft)
+            let onDisk = await Task.detached(priority: .utility) {
+                Self.unsentTextFileContains(signature, tabID: tabID, at: unsentURL)
+            }.value
+            guard onDisk else {
+                await restorePlainEntryIfNeeded()
+                return false
+            }
+            guard attempt.ownsBinding, !scope.isRetiring, session.pendingInstructions.isEmpty else {
+                await restorePlainEntryIfNeeded()
+                return false
+            }
+            guard !session.composerState.recoveredQueue.isEmpty else {
+                if let dedupID {
+                    store.drop(tabID, in: workspaceID) { $0.draft.queuedID == dedupID }
+                    await store.synchronize(workspaceID)
+                }
+                return false
+            }
+            guard let currentDraft = session.composerState.unsentDraft else {
+                if let dedupID {
+                    store.drop(tabID, in: workspaceID) { $0.draft.queuedID == dedupID }
+                    await store.synchronize(workspaceID)
+                }
+                return false
+            }
+            if currentDraft == persistedDraft {
+                drafts.suppressingComposerInputChanges(for: tabID) {
+                    session.composerState.recoveredQueue.removeAll()
+                }
+                session.isDirty = true
+                await scope.persistence.flushSave(for: tabID)
+                if attempt.ownsBinding, !scope.isRetiring, session.isDirty {
+                    scope.persistence.scheduleSave(for: session)
+                }
+                await completePlainEntryAfterHandoff()
+                return true
+            }
+            persistedDraft = currentDraft
+            guard recordForHandoff(persistedDraft) else {
+                await restorePlainEntryIfNeeded()
+                return false
+            }
+        }
+        await restorePlainEntryIfNeeded()
+        return false
+    }
+
+    private static func unsentTextFileURL(
+        workspaceID: UUID,
+        scope: AgentSessionRuntimeStore.Scope
+    ) async -> URL? {
+        guard let composition = scope.persistence.composition,
+              !composition.isSuppressed(),
+              let workspace = await composition.readWorkspace(withID: workspaceID),
+              !workspace.isEphemeral
+        else { return nil }
+        return WorkspaceSessionLocation(
+            workspace,
+            root: AgentSessionDataService.defaultWorkspaceRootURL()
+        ).directory.appendingPathComponent(AgentUnsentTextStore.filename)
+    }
+
+    private nonisolated static func unsentTextFileContains(
+        _ signature: PersistedDraftSignature,
+        tabID: UUID,
+        at url: URL
+    ) -> Bool {
+        guard let data = try? Data(contentsOf: url),
+              let saved = try? JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: data),
+              let entries = saved[tabID.uuidString]
+        else { return false }
+        return entries.contains { PersistedDraftSignature($0) == signature }
+    }
+
+    struct Selection: Equatable, Sendable {
         let agent: AgentProviderKind
         let modelRaw: String
         let explicitReasoningEffortRaw: String?
     }
 
-    static func selection(
+    nonisolated static func selection(
         for payload: AgentSessionHydrationPayload,
         availability: AgentModelCatalog.AvailabilityContext,
         codexDynamicModels: [CodexAppServerClient.RemoteModel]?
@@ -186,13 +398,14 @@ enum AgentSessionHydrationRuntime {
         codexPolicy: AgentCodexSelectionPolicy,
         indexedPlacement: AgentSessionIndexEntry?,
         codex: CodexAgentModeCoordinator,
-        claude: ClaudeAgentModeCoordinator
+        claude: ClaudeAgentModeCoordinator,
+        availableWorkflows: [AgentWorkflowDefinition]? = nil
     ) -> Bool {
         let scope = attempt.writer.scope
         let session = attempt.writer.session
         guard let applied = apply(
             payload, attempt: attempt, selection: selection, codexPolicy: codexPolicy,
-            indexedPlacement: indexedPlacement, usage: scope.usage
+            indexedPlacement: indexedPlacement, usage: scope.usage, availableWorkflows: availableWorkflows
         ) else { return false }
         // Field application advances the source revision. Subsequent stages must check the
         // incarnation/binding, not the pre-application source revision. Recheck after each
@@ -256,7 +469,8 @@ enum AgentSessionHydrationRuntime {
         selection: Selection,
         codexPolicy: AgentCodexSelectionPolicy,
         indexedPlacement: AgentSessionIndexEntry?,
-        usage: AgentSessionUsageRuntime
+        usage: AgentSessionUsageRuntime,
+        availableWorkflows: [AgentWorkflowDefinition]? = nil
     ) -> AppliedPayload? {
         let session = attempt.writer.session
         let expected = attempt.transition
@@ -385,6 +599,7 @@ enum AgentSessionHydrationRuntime {
         session.selectedClaudeEffortRaw = session.selectedAgent.usesClaudeTooling ? persisted.agentReasoningEffort : nil
         guard attempt.ownsBinding else { return nil }
         // A saved queue is editable recovery only. Reopening a session never schedules a send.
+        var recoveredQueueEntries: [AgentQueuedDraft] = []
         if var entries = payload.persistedSession.pendingComposerQueueRecovery, !entries.isEmpty,
            session.pendingInstructions.isEmpty, session.composerState.recoveredQueue.isEmpty
         {
@@ -397,9 +612,11 @@ enum AgentSessionHydrationRuntime {
                 session.attachmentNotice = (UUID(), "Could not restore \(missing.count) queued file(s). Reattach them before sending.")
                 session.isDirty = true
             }
-            let workflow = entries.count == 1 && session.selectedWorkflow == nil ? entries.first?.workflowID.flatMap { id in
-                AgentWorkflowStore.shared.allWorkflows.first { $0.id == id }
-            } : nil
+            let workflow: AgentWorkflowDefinition? = if entries.count == 1, session.selectedWorkflow == nil, let id = entries.first?.workflowID {
+                (availableWorkflows ?? AgentWorkflowStore.shared.allWorkflows).first { $0.id == id }
+            } else {
+                nil
+            }
             guard attempt.writer.scope.drafts.restoreRejectedSubmission(
                 session: session, draftText: entries.map { $0.reviewText(selecting: workflow?.id) }
                     .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n"),
@@ -407,10 +624,14 @@ enum AgentSessionHydrationRuntime {
                 workflowMutationGeneration: session.userWorkflowSelectionMutationGeneration,
                 message: "Recovered queued messages for review"
             ), attempt.ownsBinding else { return nil }
+            let returned = entries.indices.filter { entries[$0].pendingAgentsMapMessage == true }
+            for index in returned { entries[index].pendingAgentsMapMessage = nil }
             session.composerState.recoveredQueue = entries
+            recoveredQueueEntries = entries
+            session.noteReturnedAgentsMapMessages(returned.count)
         }
         // No suspension separates currency verification and the full field application.
         // The caller retains this proof while completing synchronous provider repairs.
-        return AppliedPayload(attempt: attempt)
+        return AppliedPayload(attempt: attempt, recoveredQueueEntries: recoveredQueueEntries)
     }
 }

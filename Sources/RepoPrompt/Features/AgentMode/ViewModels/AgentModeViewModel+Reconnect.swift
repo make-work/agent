@@ -22,24 +22,31 @@ extension AgentModeViewModel {
     ) -> AgentReconnectAction? {
         guard !hasDetachedClosingPresentation, !hasPreparedForWindowClose, !workspaceSwitchInFlight,
               let command = try? runtimeCommand(sessionID: sessionID),
-              command.identity.workspaceID == workspaceID, command.writer.session.tabID == tabID,
-              let target = AgentModeRunService.ReconnectTarget(command),
-              let execution = command.writer.scope.execution else { return nil }
-        let enabled = execution.canReconnect(target, command: command)
-        return AgentReconnectAction(isEnabled: enabled) { [weak self] in
-            guard enabled, let self, presentationCurrent(),
-                  let command = try? runtimeCommand(sessionID: sessionID),
-                  let execution = command.writer.scope.execution,
-                  execution.canReconnect(target, command: command),
-                  let claim = claimProviderLifecycleMutation(command.writer.session, allowsPendingStartWithdrawal: false)
+              let candidate = runtimeSessionStore.administration.resolveReconnectCandidate(
+                  command: command, tabID: tabID, workspaceID: workspaceID
+              ) else { return nil }
+        return AgentReconnectAction(isEnabled: candidate.isEnabled) { [weak self] in
+            guard candidate.isEnabled, let self, presentationCurrent(),
+                  let command = try? runtimeCommand(sessionID: sessionID)
             else { return false }
-            defer { releaseComposerSubmitClaim(claim) }
-            return await execution.reconnect(target, claim: claim) {
-                presentationCurrent() && !self.hasDetachedClosingPresentation && !self.hasPreparedForWindowClose
-                    && !self.workspaceSwitchInFlight && self.runtimeSessionStore === claim.scope
-                    && self.workspaceManager?.activeWorkspaceID == workspaceID
-                    && self.explicitActiveSessionID(for: tabID) == sessionID
-            }
+            let scope = command.writer.scope
+            return await runtimeSessionStore.administration.executeReconnect(
+                candidate.target,
+                command: command,
+                claimMutation: { [weak self] session in
+                    self?.claimProviderLifecycleMutation(session, allowsPendingStartWithdrawal: false)
+                },
+                releaseClaim: { [weak self] claim in
+                    self?.releaseComposerSubmitClaim(claim)
+                },
+                isStillCurrent: { [weak self] in
+                    guard let self else { return false }
+                    return presentationCurrent() && !hasDetachedClosingPresentation && !hasPreparedForWindowClose
+                        && !workspaceSwitchInFlight && runtimeSessionStore === scope
+                        && workspaceManager?.activeWorkspaceID == workspaceID
+                        && explicitActiveSessionID(for: tabID) == sessionID
+                }
+            )
         }
     }
 }

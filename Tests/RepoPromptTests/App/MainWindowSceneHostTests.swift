@@ -1089,9 +1089,16 @@ final class MainWindowSceneHostTests: XCTestCase {
 
             let sidebar = "agentSessionsSidebar"
             let chat = "agentChatDetail"
+            let transcript = "agentTranscriptPane"
             func bodies(_ names: String...) -> Int {
                 let counters = AgentModePerfDiagnostics.debugStateSnapshot(lineLimit: 1)["counters"] as? [String: Int]
                 return names.reduce(0) { $0 + (counters?["ui.body.\($1)"] ?? 0) }
+            }
+            func layoutTree(_ root: NSView) {
+                root.layoutSubtreeIfNeeded()
+                for subview in root.subviews {
+                    layoutTree(subview)
+                }
             }
             // This window is never on a display, so its redraws would wait for ever. Count it as
             // visible, which also stands in for one display refresh.
@@ -1102,7 +1109,7 @@ final class MainWindowSceneHostTests: XCTestCase {
                     RunLoop.main.perform {
                         MainActor.assumeIsolated {
                             screenUpdates.setVisible(true)
-                            view.layoutSubtreeIfNeeded()
+                            layoutTree(view)
                             rendered.fulfill()
                         }
                     }
@@ -1115,7 +1122,7 @@ final class MainWindowSceneHostTests: XCTestCase {
                 apply()
                 try await AsyncTestWait.waitUntil("\(change) reaches the sidebar") {
                     screenUpdates.setVisible(true)
-                    view.layoutSubtreeIfNeeded()
+                    layoutTree(view)
                     return bodies(sidebar) > before
                 }
             }
@@ -1140,25 +1147,25 @@ final class MainWindowSceneHostTests: XCTestCase {
             watch("FontScaleManager", FontScaleManager.shared)
             watch("WorkspaceManagerViewModel", workspaces)
 
-            /// Runs one period and returns its sidebar and chat rebuilds, logging what was published before each.
+            /// Runs one period and returns its sidebar, chat, and transcript rebuilds, logging what was published before each.
             func rebuilds(_ period: String, _ update: () -> Void) async -> Int {
-                let start = bodies(sidebar, chat)
+                let start = bodies(sidebar, chat, transcript)
                 for round in 1 ... 10 {
-                    let before = (bodies(sidebar), bodies(chat))
+                    let before = (bodies(sidebar), bodies(chat), bodies(transcript))
                     triggers = []
                     update()
                     await settle()
-                    let count = (bodies(sidebar) - before.0, bodies(chat) - before.1)
-                    guard count != (0, 0) else { continue }
+                    let count = (bodies(sidebar) - before.0, bodies(chat) - before.1, bodies(transcript) - before.2)
+                    guard count != (0, 0, 0) else { continue }
                     let causes = triggers.isEmpty ? "nothing watched" : triggers.joined(separator: "\n  ")
-                    print("[Rebuild] \(period), round \(round): sidebar \(count.0), chat \(count.1) after\n  \(causes)")
+                    print("[Rebuild] \(period), round \(round): sidebar \(count.0), chat \(count.1), transcript \(count.2) after\n  \(causes)")
                 }
-                return bodies(sidebar, chat) - start
+                return bodies(sidebar, chat, transcript) - start
             }
 
             try await AsyncTestWait.waitUntil("Sidebar and chat mounted") {
-                view.layoutSubtreeIfNeeded()
-                return [sidebar, chat, "composer"].allSatisfy { bodies($0) > 0 } && state.agentModeViewModel.isAgentModeActive
+                layoutTree(view)
+                return [sidebar, chat, transcript, "composer"].allSatisfy { bodies($0) > 0 } && state.agentModeViewModel.isAgentModeActive
             }
 
             // Work left over from opening the window also rebuilds them. Start only after a period
@@ -1195,16 +1202,17 @@ final class MainWindowSceneHostTests: XCTestCase {
             }
             XCTAssertEqual(focusCaused, 0, "A focus change must not rebuild the sidebar or the chat")
 
-            let beforeChatRedraws = (chat: bodies(chat), composer: bodies("composer"))
+            let beforeChatRedraws = (chat: bodies(chat), transcript: bodies(transcript), composer: bodies("composer"))
             _ = await rebuilds("chat redraws") { state.agentModeViewModel.ui.transcript.objectWillChange.send() }
-            XCTAssertGreaterThan(bodies(chat), beforeChatRedraws.chat)
+            XCTAssertGreaterThan(bodies(transcript), beforeChatRedraws.transcript)
+            XCTAssertEqual(bodies(chat), beforeChatRedraws.chat, "A transcript redraw must stay inside the fixed-size host")
             XCTAssertEqual(bodies("composer"), beforeChatRedraws.composer, "A chat redraw must not rebuild the composer")
 
             await prompt.switchComposeTab(otherTab.id)
             try await AsyncTestWait.waitUntil("Switching chat reaches the sidebar and the chat") {
                 screenUpdates.setVisible(true)
-                view.layoutSubtreeIfNeeded()
-                return [sidebar, chat].allSatisfy { bodies("\($0).tab.\(otherTab.id.uuidString)") > 0 }
+                layoutTree(view)
+                return [sidebar, chat, transcript].allSatisfy { bodies("\($0).tab.\(otherTab.id.uuidString)") > 0 }
             }
 
             try await assertReachesSidebar("Switching workspace") { workspaces.setActiveWorkspaceID(second.id) }

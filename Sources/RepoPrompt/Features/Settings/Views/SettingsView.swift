@@ -471,7 +471,7 @@ struct SettingsView: View {
             claudeEffortLevelProvider: { [weak agentModeVM] in
                 guard let agentModeVM, let session = agentModeVM.activeSession,
                       session.selectedAgent.usesClaudeTooling else { return nil }
-                return agentModeVM.claudeCoordinator.currentClaudeEffortLevel(for: session)
+                return agentModeVM.claudeCoordinator.displayedClaudeEffortLevel(for: session)
             },
             // Settings and the composer edit the same active conversation's effort.
             onClaudeEffortLevelChanged: { [weak agentModeVM] level in

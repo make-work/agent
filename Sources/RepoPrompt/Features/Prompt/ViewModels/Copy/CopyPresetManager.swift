@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -8,6 +9,14 @@ class CopyPresetManager: ObservableObject {
     // MARK: - Singleton
 
     static let shared = CopyPresetManager()
+
+    private nonisolated static let sharedPresets = OSAllocatedUnfairLock<[CopyPreset]?>(uncheckedState: nil)
+
+    /// `shared.allPresets` for a caller on any thread. Only the first use, which loads them, visits the main actor.
+    nonisolated static func currentPresets() async -> [CopyPreset] {
+        if let presets = sharedPresets.withLockUnchecked({ $0 }) { return presets }
+        return await shared.allPresets
+    }
 
     // MARK: - Published Properties
 
@@ -55,6 +64,9 @@ class CopyPresetManager: ObservableObject {
             return apply(overrides: override, to: preset)
         }
         allPresets = resolvedBuiltIns + userPresets
+        if presetFileStore === PresetFileStore.shared {
+            Self.sharedPresets.withLockUnchecked { [allPresets] in $0 = allPresets }
+        }
     }
 
     // MARK: - Preset Lookup

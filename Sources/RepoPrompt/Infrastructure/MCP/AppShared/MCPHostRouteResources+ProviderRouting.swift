@@ -17,16 +17,14 @@ extension MCPHostRouteResources {
         else { return nil }
 
         token.validateProviderCarrier = admitted.validateCarrier
-        runRouteBindings.nextReadFileAutoSelectionBindingGeneration &+= 1
-        context.readFileAutoSelectionGeneration = runRouteBindings.nextReadFileAutoSelectionBindingGeneration
+        context.bindingGeneration = runRouteBindings.takeBindingGeneration()
         context.routeOwnerIdentity = ObjectIdentifier(self)
         runRouteBindings.tabContextByConnectionID[connectionID] = context
-        runRouteBindings.installReadFileAutoSelectionHandoverLineage(for: token)
         publishBinding(connectionID: connectionID, context: context, cleanupReceipt: receipt)
         return .init(token: token, workspaceID: context.workspaceID, tabID: context.tabID)
     }
 
-    func rollbackProviderContext(
+    nonisolated func rollbackProviderContext(
         _ receipt: MCPRunRoutingCleanupReceipt, token: MCPRunRouteBindings.PendingPolicyToken
     ) -> MCPRunRouteBindings.PendingPolicyRollbackResult {
         let ownsContext = runRouteBindings.cleanupOwnership(for: token.connectionID)?.policyID == receipt.policyID
@@ -45,12 +43,12 @@ extension MCPHostRouteResources {
         return currentConnection == token.connectionID ? .supersededBySameConnection : .supersededByOtherConnection
     }
 
-    func removeProviderContext(connectionID: UUID, runID: UUID) {
-        guard let context = runRouteBindings.tabContextByConnectionID[connectionID],
-              context.runID == runID, context.routeOwnerIdentity == ObjectIdentifier(self)
-        else { return }
-        runRouteBindings.tabContextByConnectionID.removeValue(forKey: connectionID)
-        runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
-        readFileAutoSelectionCoordinator?.invalidate(context: runRouteBindings.readFileAutoSelectionContextKey(connectionID: connectionID, context: context))
+    nonisolated func removeProviderContext(connectionID: UUID, runID: UUID) {
+        runRouteBindings.withStableMappings {
+            guard let context = runRouteBindings.tabContextByConnectionID[connectionID],
+                  context.runID == runID, context.routeOwnerIdentity == ObjectIdentifier(self)
+            else { return }
+            runRouteBindings.tabContextByConnectionID.removeValue(forKey: connectionID)
+        }
     }
 }

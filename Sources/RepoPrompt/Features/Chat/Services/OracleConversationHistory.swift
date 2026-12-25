@@ -132,6 +132,18 @@ struct OracleConversationHistory {
         return full
     }
 
+    /// The chat to go on with when the caller names none: the tab's current one, else the one saved
+    /// last. A current chat that has no file yet is a new one, so nothing is continued.
+    func continued(from currentID: UUID?) async throws -> ChatSession? {
+        if let currentID {
+            guard let current = try await data.oracleSession(id: currentID, workspace: workspace) else { return nil }
+            if owns(current) { return current }
+        }
+        let files = try await data.chatSessionFiles(for: workspace)
+        return await data.loadChatSessionStubs(from: files, for: workspace, maxConcurrent: 4).sessions
+            .filter(owns).max { $0.savedAt < $1.savedAt }
+    }
+
     func revalidateContinuation(_ observed: ChatSession) async throws -> ChatSession {
         guard let file = observed.fileURL else { return observed }
         // Directory listing for a short ID can canonicalize system storage

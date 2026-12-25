@@ -494,7 +494,7 @@ extension AgentSessionLinkExecutionRuntime {
         session.isDirty = true
         updateBindingsFromSession(session)
         let effectID = UUID()
-        let task = Task { @MainActor [self, session, writer] in
+        let task = Task { [self, session, writer] in
             defer {
                 pendingSendEffects.removeValue(forKey: effectID)
                 writer.scope.noteSettlementChanged()
@@ -513,7 +513,7 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func providerSwitchHistoryToolAllowed(_ session: TabSession, destination: AgentProviderKind? = nil) -> Bool {
-        guard GlobalSettingsStore.shared.optionalFeatures().isOn(.history) else { return false }
+        guard GlobalSettingsStore.sharedOptionalFeatures().isOn(.history) else { return false }
         guard AgentModeMCPToolAdvertisementPolicy.shouldAdvertise(toolName: "history", taskLabelKind: session.mcpControlContext?.taskLabelKind) else { return false }
         if (destination ?? session.selectedAgent).usesClaudeNativeRuntime {
             return !MCPIntegrationHelper.claudeDisallowedTools(for: .agentRun).contains("mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__history")
@@ -538,12 +538,19 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    typealias SendCommand = AgentSessionLinkSendCommand
+
     func agentSessionLinkPerformSend(
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkSendRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization: SendCommitAuthorization
     ) async -> AgentSessionLinkSendTransactionOutcome {
+        await perform(SendCommand(candidate: candidate, request: request, liveness: liveness), commitAuthorization: commitAuthorization)
+    }
+
+    func perform(_ sendCommand: SendCommand, commitAuthorization: SendCommitAuthorization) async -> AgentSessionLinkSendTransactionOutcome {
+        let (candidate, request, liveness) = (sendCommand.candidate, sendCommand.request, sendCommand.liveness)
         guard let owner = scope, !owner.hasReleasedWriterClaims, !owner.isRetiring else { return .blocked(.endpointSession) }
         defer { withExtendedLifetime(owner) {} }
         // 1. Exact endpoint incarnations. The local lookup proves the target tab; the host probe
@@ -577,7 +584,8 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(failure == .endpointInvalidated ? .endpointReadiness : failure)
         }
 
-        guard let command = admit(candidate) else { return .blocked(.endpointSession) }
+        guard let verified = verifyTargetIdentity(candidate, expectedSession: session) else { return .blocked(.endpointSession) }
+        let command = verified.command
         defer { withExtendedLifetime(command) {} }
         let envelope = AgentSessionLinkMessageEnvelope.render(
             sourceSessionID: request.observerSessionID, sourceName: request.observerDisplayName,
@@ -586,7 +594,7 @@ extension AgentSessionLinkExecutionRuntime {
         )
         let providerMessage = AgentSessionLinkMessageEnvelope.providerPayload(
             envelope: envelope, workflow: request.workflow,
-            housekeeping: (owner.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted).workflowHousekeeping(enabled: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance())
+            housekeeping: (owner.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted).workflowHousekeeping(enabled: GlobalSettingsStore.sharedSessionSettings().showBuiltInWorkflowCleanupGuidance)
         )
         let computerUseArmedAtAdmission = session.isCodexComputerUseArmed
         let dispatchedMessage = computerUseArmedAtAdmission
@@ -721,6 +729,7 @@ extension AgentSessionLinkExecutionRuntime {
         managedCandidate: AgentSessionLinkEndpointCandidate? = nil,
         managedLiveness: AgentSessionLinkSendLivenessProbe? = nil,
         externalInputMetadata: AgentExternalInputMetadata? = nil,
+        queuedMessageID: UUID? = nil,
         delegationDecisionBatch: AgentDelegationDecisionBatch? = nil,
         stopFence: AgentRunStartStopFence,
         attachments: [AgentFileAttachment] = [],
@@ -806,10 +815,15 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.workflowUnavailable)
         }
+        // Transfer the exact waiting input to its row. Stop or shutdown may already have returned it.
+        if let queuedMessageID, !liveSession.takeDirectFollowUp(queuedMessageID) {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(.endpointPostSession)
+        }
         liveSession.noteAcceptedTaskInput()
         // 6. Durable acceptance. The bubble keeps raw words; the exact provider payload is metadata.
         var userItem = AgentChatItem.user(
-            displayText,
+            displayText, id: queuedMessageID ?? UUID(),
             attachments: attachments,
             sequenceIndex: liveSession.nextSequenceIndex,
             // Badges the one-shot workflow the sender attached to *this* message through the row's

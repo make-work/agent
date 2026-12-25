@@ -222,14 +222,35 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
             for change in Change.allCases {
                 let f = try Fixture()
                 let runtime = f.scope.attachments
+                @MainActor
+                final class CanonicalReadState {
+                    var workspace: WorkspaceModel
+                    var reads = 0
+                    var missing = false
+                    var resourcesCurrent = true
+
+                    init(_ workspace: WorkspaceModel) {
+                        self.workspace = workspace
+                    }
+
+                    func read(
+                        id: UUID, expectedID: UUID, validationRead: Int, gate: TestReleaseFence
+                    ) async -> WorkspaceModel? {
+                        XCTAssertEqual(id, expectedID)
+                        reads += 1
+                        if reads == validationRead {
+                            await gate.enterAndWait()
+                        }
+                        return missing ? nil : workspace
+                    }
+                }
                 var workspace = WorkspaceModel(
                     id: f.workspaceID, dateModified: Date(), name: "Canonical attachments",
                     repoPaths: [], lastUsed: Date(), composeTabs: []
                 )
                 workspace.customStoragePath = f.root.appendingPathComponent("canonical")
-                var reads = 0
-                var missing = false
-                var resourcesCurrent = true
+                let readState = CanonicalReadState(workspace)
+                let expectedWorkspaceID = f.workspaceID
                 let gate = TestReleaseFence(name: "canonical attachment read \(validationRead) \(change)")
                 addTeardownBlock {
                     gate.release()
@@ -237,13 +258,10 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
                     try? FileManager.default.removeItem(at: f.root)
                 }
                 let configuration = try await AgentSessionStorageInputs.canonicalAttachmentConfiguration(
-                    storage: .init(workspaceID: f.workspaceID, readWorkspace: { id in
-                        XCTAssertEqual(id, f.workspaceID)
-                        reads += 1
-                        if reads == validationRead { await gate.enterAndWait() }
-                        return missing ? nil : workspace
+                    storage: .init(workspaceID: expectedWorkspaceID, readWorkspace: { id in
+                        await readState.read(id: id, expectedID: expectedWorkspaceID, validationRead: validationRead, gate: gate)
                     }), workspaceDirectory: f.root, isSuppressed: false,
-                    resourcesAreCurrent: { resourcesCurrent }
+                    resourcesAreCurrent: { readState.resourcesCurrent }
                 )
                 runtime.configuration = configuration
                 let location = try XCTUnwrap(configuration.location(f.session))
@@ -261,9 +279,9 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
                 case .membership:
                     f.scope.replaceSessions([:])
                     f.scope.replaceSessions([f.session.tabID: f.session])
-                case .storage: workspace.customStoragePath = f.root.appendingPathComponent("successor")
-                case .missing: missing = true
-                case .resources: resourcesCurrent = false
+                case .storage: readState.workspace.customStoragePath = f.root.appendingPathComponent("successor")
+                case .missing: readState.missing = true
+                case .resources: readState.resourcesCurrent = false
                 }
                 let waiter = Task { await runtime.waitForRetention(for: f.session) }
                 waiter.cancel()
@@ -339,6 +357,37 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
         f = nil
         XCTAssertTrue(store.attachmentSweepProtection().sessionIDs.isEmpty)
         XCTAssertTrue(store.attachmentSweepProtection().temporaryPaths.isEmpty)
+    }
+
+    func testInvalidatePreviewsAcceptsSendableCallbackAndReportsMovedPaths() async throws {
+        let f = try Fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        final class InvalidatedPathsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var paths: [String] = []
+
+            func append(_ newPaths: [String]) {
+                lock.lock()
+                paths.append(contentsOf: newPaths)
+                lock.unlock()
+            }
+
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return paths
+            }
+        }
+        let invalidated = InvalidatedPathsBox()
+        let runtime = f.scope.attachments
+        runtime.invalidatePreviews = { paths in
+            invalidated.append(paths)
+        }
+        let originalPath = try XCTUnwrap(AgentImageAttachmentAvailabilityResolver.path(for: f.attachment))
+        let reservation = runtime.reserveAttachmentsForTurn([f.attachment], session: f.session)
+        runtime.finalizeAttachmentsForTurn(for: f.session, reservationID: reservation, disposition: .deleteFiles)
+        await runtime.waitForRetention()
+        XCTAssertTrue(invalidated.snapshot().contains(originalPath))
     }
 
     @MainActor
@@ -444,6 +493,154 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         f.session.installPersistentSessionBinding(.init(tabID: f.session.tabID, sessionID: binding.sessionID, workspaceID: binding.workspaceID))
         await f.scope.stream.handleStreamResult(.init(type: "final_content", text: "old incarnation"), session: f.session, runID: runID, runAttemptID: owner.attemptID)
         XCTAssertTrue(f.session.items.isEmpty)
+    }
+
+    func testCrossChatStreamReroutingRoutesThroughNamedCommandAndRejectsStaleTarget() async throws {
+        let f = Fixture()
+        let origin = f.session
+        let target = AgentTabSession(tabID: UUID())
+        let workspaceID = try XCTUnwrap(origin.persistentSessionBindingIdentity?.workspaceID)
+        let targetRunID = UUID()
+        target.installPersistentSessionBinding(.init(tabID: target.tabID, sessionID: UUID(), workspaceID: workspaceID))
+        target.recordRestorationAuthoritative(.persistedPayloadApplied)
+        target.selectedAgent = .codexExec
+        target.installRunID(targetRunID)
+        target.runState = .running
+        let targetOwner = target.beginRunAttempt(source: "stream reroute target")
+        f.scope.replaceSessions([origin.tabID: origin, target.tabID: target])
+        let binding = try XCTUnwrap(target.persistentSessionBindingIdentity)
+        let command = AgentSessionStreamRuntime.StreamRerouteTarget(
+            tabID: target.tabID, binding: binding, runID: targetRunID, runAttemptID: targetOwner.attemptID
+        )
+
+        await f.scope.stream.handleStreamResult(
+            .init(type: "final_content", text: "rerouted"),
+            session: origin, runID: targetRunID, runAttemptID: targetOwner.attemptID
+        )
+        XCTAssertTrue(origin.items.isEmpty)
+        XCTAssertEqual(target.items.map(\.text), ["rerouted"])
+
+        let accepted = await f.scope.stream.applyReroutedStreamResult(.init(type: "system", text: "direct"), to: command)
+        XCTAssertTrue(accepted)
+        let acceptedText = ["rerouted", "direct"]
+        XCTAssertEqual(target.items.map(\.text), acceptedText)
+
+        target.installPersistentSessionBinding(.init(tabID: target.tabID, sessionID: binding.sessionID, workspaceID: workspaceID))
+        let reboundOwner = target.beginRunAttempt(source: "rebound reroute target", attemptID: targetOwner.attemptID)
+        XCTAssertTrue(target.isCurrentRunAttemptForCurrentBinding(reboundOwner))
+        let staleResult = AIStreamResult(type: "system", text: "must not be appended")
+        let acceptedAfterRebind = await f.scope.stream.applyReroutedStreamResult(staleResult, to: command)
+        XCTAssertFalse(acceptedAfterRebind)
+        XCTAssertEqual(target.items.map(\.text), acceptedText)
+        let reboundCommand = AgentSessionStreamRuntime.StreamRerouteTarget(
+            tabID: target.tabID, binding: try XCTUnwrap(target.persistentSessionBindingIdentity),
+            runID: targetRunID, runAttemptID: reboundOwner.attemptID
+        )
+
+        let recycled = AgentTabSession(tabID: target.tabID)
+        recycled.installPersistentSessionBinding(.init(tabID: recycled.tabID, sessionID: binding.sessionID, workspaceID: workspaceID))
+        recycled.recordRestorationAuthoritative(.persistedPayloadApplied)
+        recycled.selectedAgent = .codexExec
+        recycled.installRunID(targetRunID)
+        recycled.runState = .running
+        let recycledOwner = recycled.beginRunAttempt(source: "recycled reroute target", attemptID: targetOwner.attemptID)
+        f.scope.replaceSessions([origin.tabID: origin, recycled.tabID: recycled])
+        XCTAssertTrue(recycled.isCurrentRunAttemptForCurrentBinding(recycledOwner))
+        let acceptedAfterReplacement = await f.scope.stream.applyReroutedStreamResult(staleResult, to: reboundCommand)
+        XCTAssertFalse(acceptedAfterReplacement)
+        XCTAssertTrue(recycled.items.isEmpty)
+        XCTAssertEqual(target.items.map(\.text), acceptedText)
+
+        let recycledCommand = AgentSessionStreamRuntime.StreamRerouteTarget(
+            tabID: recycled.tabID, binding: try XCTUnwrap(recycled.persistentSessionBindingIdentity),
+            runID: targetRunID, runAttemptID: recycledOwner.attemptID
+        )
+        let acceptedBeforeRelease = await f.scope.stream.applyReroutedStreamResult(.init(type: "final_content", text: "before release"), to: recycledCommand)
+        XCTAssertTrue(acceptedBeforeRelease)
+        f.scope.beginRetirement()
+        f.scope.replaceSessions([:])
+        XCTAssertTrue(f.scope.releaseWriterClaimsAfterDrain())
+        let acceptedAfterRelease = await f.scope.stream.applyReroutedStreamResult(staleResult, to: recycledCommand)
+        XCTAssertFalse(acceptedAfterRelease)
+        XCTAssertEqual(recycled.items.map(\.text), ["before release"])
+        XCTAssertTrue(origin.items.isEmpty)
+    }
+
+    nonisolated func testStreamToolMailboxAndTerminalCommitProceedWhileMainThreadIsBlocked() async throws {
+        let sessionRunsOnMainActor = true
+        try XCTSkipIf(sessionRunsOnMainActor, "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor.")
+
+        let mainBlocked = DispatchSemaphore(value: 0)
+        let releaseMain = DispatchSemaphore(value: 0)
+        defer { releaseMain.signal() }
+        DispatchQueue.main.async {
+            mainBlocked.signal()
+            releaseMain.wait()
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                mainBlocked.wait()
+                continuation.resume()
+            }
+        }
+        try await runOffMainStreamToolMailboxAndBarrierScenario()
+    }
+
+    @MainActor
+    private func runOffMainStreamToolMailboxAndBarrierScenario() async throws {
+        let f = Fixture()
+        let session = f.session
+        let runID = try XCTUnwrap(session.runID)
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        await f.scope.stream.handleStreamResult(
+            .init(type: "final_content", text: "off-main stream"),
+            session: session, runID: runID, runAttemptID: owner.attemptID
+        )
+        XCTAssertEqual(session.items.map(\.text), ["off-main stream"])
+
+        @MainActor final class ToolTrace {
+            var events: [String] = []
+        }
+        let trace = ToolTrace()
+        let mailbox = AgentToolEventDeliveryMailbox()
+        let called: @MainActor @Sendable () -> Void = { trace.events.append("called") }
+        let completed: @MainActor @Sendable () -> Void = { trace.events.append("completed") }
+        mailbox.enqueue { await called() }
+        mailbox.enqueue { await completed() }
+        await mailbox.waitUntilIdle()
+        XCTAssertEqual(trace.events, ["called", "completed"])
+
+        let hooks = AgentRunTerminalSessionBinding.Hooks(
+            flushPendingAssistantDelta: { f.scope.stream.flushPendingAssistantDelta(session) },
+            finalizeStreamingItems: { f.scope.stream.finalizeStreamingItems(in: session) },
+            finalizePendingToolCalls: { _ in }, finalizeNonCodexTurnUsage: {},
+            cancelPendingInteractions: { _ in }, finalizeAttachments: { _, _ in },
+            setAgentRunInactive: {}, prepareTerminalPublication: {},
+            makeTerminalPublicationEnvelope: { _, _, _, _ in nil },
+            updateBindings: {}, notifyAgentTurnComplete: {}, scheduleSave: {},
+            publishTerminalCommit: { _, _ in .accepted(successorEpoch: nil) },
+            startFollowUpRun: { _ in }
+        )
+        let binding = AgentRunTerminalSessionBinding(
+            tabID: session.tabID, lifecycle: session.runLifecycle, hooks: hooks,
+            validatesOwnership: { owner, runID in session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) },
+            providerDrainGeneration: { 0 }, terminalTurnID: { nil },
+            queuedFollowUp: { nil }, setFollowUpPending: { _ in }, removeFirstQueuedFollowUp: { nil },
+            appendError: { _ in },
+            finishActiveState: { owner, state, source in
+                _ = session.endRunAttempt(ifCurrent: owner, source: source)
+                session.runState = state
+            },
+            retainProcessRunIdentity: { _, _ in }, sourceItemsRevision: { session.sourceItemsRevision },
+            assistantDeltaFlushGeneration: { session.assistantDeltaFlushGeneration }, latestFailureText: { nil }
+        )
+        let revision = await AgentRunTerminalCommitBarrier().commit(.init(
+            binding: binding, ownership: owner, expectedRunID: runID, terminalState: .completed,
+            source: "test.blockedMain", attachmentDisposition: .deleteFiles,
+            finalizeNonCodexUsage: false, supportsFollowUp: false, notifyTurnComplete: false
+        ))
+        XCTAssertNotNil(revision)
+        XCTAssertEqual(session.runState, .completed)
     }
 
     func testBufferedDeltaRetainsScopeWithoutPresenterButNotAcrossRebind() async throws {
@@ -2728,6 +2925,125 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
 @MainActor
 final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
     #if DEBUG
+        func testLateCommandOutputCannotChangeAnotherInvocationAfterTrimming() async throws {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let coordinator = makeCoordinator(scope: scope)
+            for processID in [nil, "reused"] as [String?] {
+                let session = AgentTabSession(tabID: UUID())
+                session.selectedAgent = .codexExec
+                let old = UUID(), current = UUID()
+                let rows = [old, current].enumerated().map { index, id in
+                    AgentChatItem.toolResult(name: "bash", invocationID: id, resultJSON: BashToolResultParser.resultJSON(
+                        statusWord: "failed", command: "run", processID: processID, output: "failed", exitCode: 1
+                    ), isError: true, sequenceIndex: index)
+                }
+                session.setItemsSilently(rows, reason: .testOverride)
+                let controller = CodexNativeSessionController(
+                    client: CodexAppServerClient(), runID: UUID(), tabID: session.tabID, windowID: -1, workspacePaths: .uniform(nil)
+                )
+                await controller.test_installThreadState(threadID: "chat", authoritativeTurnID: "old", routingTurnID: "old")
+                if let processID {
+                    await controller.test_handleNotification(method: "codex/event/exec_command_end", params: [
+                        "threadId": .string("chat"), "call_id": .string(old.uuidString), "exit_code": .number(1)
+                    ])
+                    await controller.test_handleNotification(method: "codex/event/exec_command_output_delta", params: [
+                        "threadId": .string("chat"), "call_id": .string(old.uuidString), "process_id": .string(processID), "delta": .string(" old")
+                    ])
+                } else {
+                    await controller.test_handleNotification(method: "item/completed", params: [
+                        "threadId": .string("chat"), "turnId": .string("old"), "item": .object([
+                            "id": .string(old.uuidString), "type": .string("commandExecution"), "status": .string("failed"), "exitCode": .number(1)
+                        ])
+                    ])
+                    await controller.test_handleNotification(method: "item/commandExecution/outputDelta", params: [
+                        "threadId": .string("chat"), "turnId": .string("old"), "itemId": .string(old.uuidString), "delta": .string(" old")
+                    ])
+                }
+                await controller.shutdown()
+                var delta: CodexNativeSessionController.CommandExecutionRunningUpdate?
+                for await event in controller.events {
+                    if case let .commandExecutionRunning(update) = event { delta = update }
+                }
+                let late = try XCTUnwrap(delta)
+                XCTAssertEqual(late.invocationID, old)
+                XCTAssertEqual(late.appendedOutput, " old")
+                XCTAssertTrue(coordinator.shouldApplyCommandExecutionRunningUpdateToInactiveSession(late, session: session))
+                await coordinator.test_handleCodexNativeEvent(.commandExecutionRunning(late), session: session)
+                XCTAssertEqual(BashToolResultParser.parse(raw: session.items.first?.toolResultJSON, argsJSON: nil).output, "failed old")
+                session.setItemsSilentlyForRetentionCompaction([rows[1]])
+                XCTAssertFalse(coordinator.shouldApplyCommandExecutionRunningUpdateToInactiveSession(late, session: session))
+
+                session.runState = .running
+                await coordinator.test_handleCodexNativeEvent(.commandExecutionRunning(late), session: session)
+                coordinator.flushCommandExecutionRunningUpdates(session: session)
+                XCTAssertEqual(session.items, [rows[1]])
+                XCTAssertTrue(session.bashLiveExecutionByKey.isEmpty)
+                XCTAssertTrue(session.codexNativeToolLiveness.inFlight.isEmpty)
+                coordinator.enqueueCommandExecutionRunningUpdate(
+                    .init(invocationID: current, processID: processID, appendedOutput: " current"), session: session
+                )
+                coordinator.flushCommandExecutionRunningUpdates(session: session)
+                let kept = try XCTUnwrap(session.items.first { $0.id == rows[1].id })
+                XCTAssertEqual(BashToolResultParser.parse(raw: kept.toolResultJSON, argsJSON: nil).output, "failed current")
+                XCTAssertEqual(session.items.count, 1)
+            }
+        }
+
+        func testLiveCommandKeepsLastOutputAndFinishesAfterTrimming() throws {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let coordinator = makeCoordinator(scope: scope)
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .codexExec
+            let id = UUID()
+            coordinator.applyLiveBashRunningUpdate(
+                .init(invocationID: id, processID: "42", appendedOutput: "first"), session: session, observedAt: Date()
+            )
+            let original = try XCTUnwrap(session.items.first)
+            session.setItemsSilentlyForRetentionCompaction([])
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: id, processID: "42", appendedOutput: " last"), session: session
+            )
+            XCTAssertTrue(coordinator.finalizeLiveBashExecution(
+                toolName: "bash", invocationID: id, argsJSON: nil,
+                resultJSON: #"{"type":"commandExecution","status":"completed","exitCode":0}"#,
+                statusWord: "completed", isError: false, session: session, observedAt: Date()
+            ))
+            XCTAssertEqual(session.items.map(\.toolInvocationID), [id])
+            let result = BashToolResultParser.parse(raw: session.items.first?.toolResultJSON, argsJSON: nil)
+            XCTAssertEqual(result.output, "first last")
+            XCTAssertEqual(result.exitCode, 0)
+            XCTAssertFalse(result.isRunning)
+            XCTAssertNil(session.bashLiveExecution(for: original.id))
+            XCTAssertTrue(session.bashLiveExecutionByKey.isEmpty)
+        }
+
+        func testPollingAndWritingToStdinStillTargetTheOriginalCommand() throws {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let coordinator = makeCoordinator(scope: scope)
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .codexExec
+            let start = Date()
+            for process in ["42", "43"] {
+                coordinator.applyLiveBashRunningUpdate(
+                    .init(invocationID: UUID(), processID: process, appendedOutput: process), session: session, observedAt: start
+                )
+            }
+            let first = try XCTUnwrap(session.items.first)
+            let second = try XCTUnwrap(session.items.last)
+            for (offset, chars) in ["", "input"].enumerated() {
+                let update = try XCTUnwrap(CodexNativeSessionController.commandExecutionRunningUpdate(
+                    fromToolName: "write_stdin", argsJSON: #"{"session_id":42,"chars":"\#(chars)"}"#,
+                    resultJSON: #"{"status":"running"}"#, isError: false
+                ))
+                XCTAssertNil(update.invocationID)
+                let time = start.addingTimeInterval(Double(offset + 1))
+                coordinator.applyLiveBashRunningUpdate(update, session: session, observedAt: time)
+                XCTAssertEqual(session.bashLiveExecution(for: first.id)?.lastSignalAt, time)
+                XCTAssertEqual(session.bashLiveExecution(for: second.id)?.lastSignalAt, start)
+                XCTAssertEqual(session.items.map(\.id), [first.id, second.id])
+            }
+        }
+
         func testLiveCommandUpdatesDoNotParseFinishedCommandsAgain() {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
@@ -3123,6 +3439,98 @@ final class AgentSessionHandoffRuntimeTests: XCTestCase {
         XCTAssertEqual(replacement.pendingHandoff.payload, "new")
         XCTAssertEqual(runtime.prependPendingHandoffIfNeeded("input", session: session), "input")
     }
+
+    func testMovedHandoffAdminAndWorktreeCommandsMutateSessionThroughRuntimes() async throws {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let workspaceID = UUID()
+        let session = AgentTabSession(tabID: tabID)
+        session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        scope.replaceSessions([tabID: session])
+
+        // Administration queries & deletion unsent-input guard.
+        XCTAssertTrue(scope.administration.isSessionUntouchedForNewSessionSwallow(tabID: tabID, hasLinkedSession: true))
+        let itemID = UUID()
+        session.ephemeralToolResultPayloadByItemID[itemID] = "raw-tool-payload"
+        XCTAssertEqual(scope.administration.rawToolResultPayloadForRendering(tabID: tabID, itemID: itemID), "raw-tool-payload")
+
+        session.draftText = "unsent draft"
+        XCTAssertFalse(scope.administration.isSessionUntouchedForNewSessionSwallow(tabID: tabID, hasLinkedSession: true))
+        do {
+            _ = try await scope.administration.prepareSessionForDeletion(
+                tabID: tabID,
+                expectedSessionID: sessionID,
+                routeID: 81,
+                approvalStore: ApplyEditsApprovalStore()
+            )
+            XCTFail("Expected unsent_input refusal")
+        } catch let failure as AgentManageMCPToolService.CleanupAuthorityFailure {
+            XCTAssertEqual(failure.subreason, "unsent_input")
+        }
+
+        // Handoff destination configuration & durable execution gate.
+        let userItem = AgentChatItem.user("carry over", sequenceIndex: 0)
+        scope.handoff.configureHandoffDestinationSession(
+            session,
+            destinationAgent: .codexExec,
+            destinationModelRaw: "gpt-5.4",
+            destinationReasoningEffortRaw: "high",
+            sourceAgent: .claudeCode,
+            sourceModel: "claude-sonnet-4-5",
+            sourceParameters: [],
+            sourceAutoEditEnabled: true,
+            migratedItems: [userItem],
+            payload: "<forked_session>body</forked_session>",
+            upToItemID: userItem.id
+        )
+        XCTAssertEqual(session.selectedAgent, .codexExec)
+        XCTAssertEqual(session.selectedModelRaw, "gpt-5.4")
+        XCTAssertTrue(session.hasSentFirstMessage)
+        XCTAssertEqual(session.pendingHandoff.sourceItemID, userItem.id)
+        scope.handoff.stageHandoffDestinationDurableExecutionGate(on: session)
+        XCTAssertEqual(session.pendingHandoff.executionLocationFailure, AgentSession.incompleteHandoffExecutionLocationMessage)
+        scope.handoff.clearHandoffDestinationDurableExecutionGate(on: session)
+        XCTAssertNil(session.pendingHandoff.executionLocationFailure)
+        XCTAssertNotNil(scope.handoff.resolvedHandoffSourceTranscript(for: session, upToItemID: userItem.id))
+
+        // Worktree commit & in-app branch switch mutation through AgentSessionWorktreeRuntime.
+        let binding = AgentSessionWorktreeBinding(
+            id: "binding-1",
+            repositoryID: "repo-1",
+            repoKey: "repo",
+            logicalRootPath: "/tmp/logical-repo",
+            logicalRootName: "logical-repo",
+            worktreeID: "wt-1",
+            worktreeRootPath: "/tmp/wt-feature",
+            branch: "feature/old",
+            head: "1111111111111111111111111111111111111111",
+            source: "test"
+        )
+        let committed = try XCTUnwrap(scope.worktrees.commitBindings([binding], to: session))
+        XCTAssertTrue(committed.previousBindings.isEmpty)
+        XCTAssertEqual(committed.change.tabID, tabID)
+        XCTAssertEqual(committed.change.sessionID, sessionID)
+        XCTAssertEqual(session.worktreeBindings, [binding])
+        XCTAssertNil(scope.worktrees.commitBindings([binding], to: session))
+
+        let branchOutcome = try XCTUnwrap(scope.worktrees.recordInAppGitBranchSwitch(
+            tabID: tabID,
+            isPrimaryRoot: true,
+            candidatePaths: ["/tmp/wt-feature"],
+            branch: "feature/new",
+            head: "2222222222222222222222222222222222222222",
+            noteText: "Switched branch to feature/new",
+            activeRunAtSwitchStart: true
+        ))
+        XCTAssertTrue(branchOutcome.didUpdateBinding)
+        XCTAssertTrue(branchOutcome.didAppendNote)
+        XCTAssertEqual(session.worktreeBindings.first?.branch, "feature/new")
+        XCTAssertEqual(session.worktreeBindings.first?.head, "2222222222222222222222222222222222222222")
+        XCTAssertTrue(session.items.contains { $0.kind == .system && $0.text == "Switched branch to feature/new" })
+    }
 }
 
 @MainActor
@@ -3393,5 +3801,372 @@ final class AgentProviderResponseCommandTests: XCTestCase {
             await receipts.reconcile()
             return .init(interruptedTurnID: "later-turn")
         }
+    }
+}
+
+final class AgentSessionInteractionsOffMainTests: XCTestCase {
+    private struct OffMainOutcome: Sendable {
+        let answer: [String]
+        let descriptorKind: AgentPendingInteractionKind?
+        let snapshotSessionName: String?
+        let strictModeDefaultedClosed: Bool
+        let extractedTaggedPaths: [String]
+    }
+
+    @MainActor
+    private static func makeBoundSession(
+        in scope: AgentSessionRuntimeStore.Scope,
+        workspaceID: UUID = UUID(),
+        sessionID: UUID = UUID(),
+        parentSessionID: UUID? = nil
+    ) -> AgentTabSession {
+        let session = AgentTabSession(tabID: UUID())
+        session.parentSessionID = parentSessionID
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        scope.replaceSessions(scope.sessions.merging([session.tabID: session]) { _, new in new })
+        return session
+    }
+
+    @MainActor
+    func testValueSuppliedFactsDriveInteractionsMCPAndPromptProtectionWithoutViewModel() async throws {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let workspaceID = UUID()
+        let parentID = UUID()
+        let sessionID = UUID()
+        let session = Self.makeBoundSession(
+            in: scope, workspaceID: workspaceID, sessionID: sessionID, parentSessionID: parentID
+        )
+        let interactions = scope.interactions(routeID: 71, approvalStore: ApplyEditsApprovalStore())
+
+        // Value-backed strict-mode reader takes effect without GlobalSettingsStore and fails closed on unknown workspace.
+        interactions.codexHookApprovalStrictModeReader = { $0 == workspaceID ? false : true }
+        XCTAssertFalse(interactions.isCodexHookApprovalStrictModeEnabled(for: session))
+        XCTAssertTrue(interactions.isCodexHookApprovalStrictModeEnabled(for: AgentTabSession(tabID: UUID())))
+
+        let hookReview = AgentCodexHookReviewRequest(
+            tabID: session.tabID, runAttemptID: nil, runID: nil,
+            executionCWD: "/tmp/repo", hooks: [], phase: .reviewRequired, gateGeneration: 1
+        )
+        session.pendingCodexHookReview = hookReview
+        let permissiveHook = try XCTUnwrap(scope.mcp.mcpPendingInteraction(for: session))
+        XCTAssertEqual(permissiveHook.kind, .hookApproval)
+        XCTAssertTrue(permissiveHook.options.contains { $0.label == "continue_without_hooks" })
+
+        interactions.codexHookApprovalStrictModeReader = { _ in true }
+        let strictHook = try XCTUnwrap(scope.mcp.mcpPendingInteraction(for: session))
+        XCTAssertFalse(strictHook.options.contains { $0.label == "continue_without_hooks" })
+        session.pendingCodexHookReview = nil
+
+        // Resident ownership check runs without AgentModeViewModel.
+        let residentSession = Self.makeBoundSession(in: scope, workspaceID: workspaceID)
+        XCTAssertTrue(AgentSessionMCPRuntime.ControlActivationOwnership.resident.matches(residentSession))
+        XCTAssertFalse(AgentSessionMCPRuntime.ControlActivationOwnership.resident.matches(session))
+
+        // Value-backed provisional claim set gates settledSession(for:) without a VM closure.
+        let writer = try scope.admit(session: session).writer
+        let claimKey = AgentSessionMCPRuntime.ProvisionalClaimKey(workspaceID: workspaceID, sessionID: sessionID)
+        scope.mcp.activeWorkspaceProvisionalClaims.insert(claimKey)
+        XCTAssertNil(scope.mcp.settledSession(for: writer))
+        scope.mcp.activeWorkspaceProvisionalClaims.remove(claimKey)
+        XCTAssertIdentical(scope.mcp.settledSession(for: writer), session)
+
+        // Value-backed metadata supplies session name and parent worktree flag for MCP snapshots.
+        let activationID = UUID()
+        let registration = await AgentRunSessionStore.register(sessionID: sessionID)
+        addTeardownBlock { await AgentRunSessionStore.cleanup(registration: registration) }
+        guard case let .accepted(epoch) = await AgentRunSessionStore.beginEpoch(
+            registration: registration, activationID: activationID, expectedCurrentEpoch: nil, transitionKind: .initial
+        ) else {
+            return XCTFail("Expected initial epoch")
+        }
+        session.mcpControlContext = AgentMCPControlContext(
+            sessionID: sessionID, activationID: activationID,
+            writerIdentity: writer.identity, registration: registration,
+            currentEpoch: epoch, preparedEpoch: nil, pendingEpochTransition: nil,
+            originatingConnectionID: nil,
+            interactionTransport: .mcp(sessionID: sessionID, originatingConnectionID: nil),
+            suppressUserNotifications: true, forceAutoEditEnabled: false,
+            autoEditEnabledBeforeOverride: false, taskLabelKind: .pair, autoEditOverride: nil
+        )
+        scope.mcp.snapshotMetadata = .init(
+            sessionNamesBySessionID: [sessionID: "Value Snapshot Chat"],
+            parentWorktreeBoundBySessionID: [parentID: true]
+        )
+        let snapshot = try XCTUnwrap(scope.mcp.mcpSnapshot(for: session))
+        XCTAssertEqual(snapshot.sessionName, "Value Snapshot Chat")
+        XCTAssertEqual(snapshot.parentIsWorktreeBound, true)
+    }
+
+    @MainActor
+    func testApprovalCardsAndPromptProtectionInvariantsStayIntact() {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let session = Self.makeBoundSession(in: scope)
+        let interactions = scope.interactions(routeID: 72, approvalStore: ApplyEditsApprovalStore())
+
+        // Byte-exact command preservation and ACP one-time allow withholding.
+        let acpApproval = AgentApprovalRequest(
+            requestID: .acp("perm-1"),
+            method: "session/request_permission",
+            kind: .commandExecution,
+            threadID: "t",
+            turnID: "turn",
+            itemID: "item",
+            command: "  git status --short  ",
+            overseerOneTimeAllowAvailable: false
+        )
+        session.enqueuePendingApproval(acpApproval)
+        let descriptor = AgentPendingInteractionDescriptor.make(from: session)
+        XCTAssertEqual(descriptor?.kind, .approval)
+        XCTAssertEqual(descriptor?.command, "  git status --short  ")
+
+        let inspection = interactions.pendingInteraction(for: session)
+        XCTAssertNil(inspection.manualOnlyReason)
+        XCTAssertFalse(inspection.interaction?.options.contains { $0.label == "accept" } == true)
+        XCTAssertTrue(AgentSessionInteractionRuntime.resolutionWidensAuthority(.approval(request: acpApproval, decision: .acceptForSession)))
+        XCTAssertFalse(AgentSessionInteractionRuntime.resolutionWidensAuthority(.approval(request: acpApproval, decision: .decline)))
+
+        // Hook review outranks approval cards and stays manual-only for overseers.
+        session.pendingCodexHookReview = AgentCodexHookReviewRequest(
+            tabID: session.tabID, runAttemptID: nil, runID: nil,
+            executionCWD: "/tmp/repo", hooks: [], phase: .reviewRequired, gateGeneration: 1
+        )
+        XCTAssertEqual(AgentPendingInteractionDescriptor.make(from: session)?.kind, .hookReview)
+        XCTAssertEqual(interactions.pendingInteraction(for: session).manualOnlyReason, .hookApproval)
+    }
+
+    /// Blocked-main readiness check for W2-D. Skipped until W4 switches session runtimes
+    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
+    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    func testInteractionsMCPAndProviderInputCompleteWithMainThreadBlocked() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
+        )
+
+        let releaseMain = DispatchSemaphore(value: 0)
+        defer { releaseMain.signal() }
+
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                entered.resume()
+                _ = releaseMain.wait(timeout: .now() + 5)
+            }
+        }
+
+        let outcome = try await Task.detached {
+            try await Self.runOffMainInteractionScenario()
+        }.value
+
+        XCTAssertEqual(outcome.answer, ["Sources/RepoPrompt"])
+        XCTAssertEqual(outcome.descriptorKind, .approval)
+        XCTAssertEqual(outcome.snapshotSessionName, "Off-main MCP chat")
+        XCTAssertTrue(outcome.strictModeDefaultedClosed)
+        XCTAssertEqual(outcome.extractedTaggedPaths, ["Sources/App.swift"])
+    }
+
+    @MainActor
+    private static func runOffMainInteractionScenario() async throws -> OffMainOutcome {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let workspaceID = UUID()
+        let sessionID = UUID()
+        let session = makeBoundSession(in: scope, workspaceID: workspaceID, sessionID: sessionID)
+        let interactions = scope.interactions(routeID: 73, approvalStore: ApplyEditsApprovalStore())
+        interactions.codexHookApprovalStrictModeReader = { _ in true }
+        let strictModeDefaultedClosed = interactions.isCodexHookApprovalStrictModeEnabled(for: session)
+
+        let command = try scope.admit(session: session)
+        let interaction = AgentAskUserInteraction(
+            title: "Off-main question",
+            timeoutSeconds: 30,
+            questions: [AgentAskUserQuestion(id: "scope", question: "Which folder?", allowsCustom: true)]
+        )
+        let questionTask = Task {
+            try await interactions.askUser(command: command, interaction: interaction)
+        }
+        while session.pendingAskUser?.interaction.id != interaction.id {
+            await Task.yield()
+        }
+        let submitted = try interactions.submitAskUserResponse(
+            command: command,
+            interactionID: interaction.id,
+            draftsByQuestionID: ["scope": AgentAskUserDraft(customResponse: "Sources/RepoPrompt")]
+        )
+        XCTAssertTrue(submitted)
+        let response = try await questionTask.value
+
+        let approval = AgentApprovalRequest(
+            requestID: .claudeControl("req-off-main"),
+            method: "permission",
+            kind: .commandExecution,
+            threadID: "t",
+            turnID: "turn",
+            itemID: "item",
+            command: "git status"
+        )
+        session.enqueuePendingApproval(approval)
+        let descriptorKind = AgentPendingInteractionDescriptor.make(from: session)?.kind
+        session.clearPendingApprovals()
+
+        let activationID = UUID()
+        let registration = await AgentRunSessionStore.register(sessionID: sessionID)
+        let snapshotName: String?
+        do {
+            guard case let .accepted(epoch) = await AgentRunSessionStore.beginEpoch(
+                registration: registration, activationID: activationID, expectedCurrentEpoch: nil, transitionKind: .initial
+            ) else {
+                throw NSError(domain: "AgentSessionInteractionsOffMainTests", code: 1)
+            }
+            session.mcpControlContext = AgentMCPControlContext(
+                sessionID: sessionID, activationID: activationID,
+                writerIdentity: command.writer.identity, registration: registration,
+                currentEpoch: epoch, preparedEpoch: nil, pendingEpochTransition: nil,
+                originatingConnectionID: nil,
+                interactionTransport: .mcp(sessionID: sessionID, originatingConnectionID: nil),
+                suppressUserNotifications: true, forceAutoEditEnabled: false,
+                autoEditEnabledBeforeOverride: false, taskLabelKind: .pair, autoEditOverride: nil
+            )
+            scope.mcp.snapshotMetadata = .init(sessionNamesByTabID: [session.tabID: "Off-main MCP chat"])
+            snapshotName = scope.mcp.mcpSnapshot(for: session)?.sessionName
+            await AgentRunSessionStore.cleanup(registration: registration)
+        } catch {
+            await AgentRunSessionStore.cleanup(registration: registration)
+            throw error
+        }
+
+        let taggedPaths = AgentSessionProviderInputRuntime.extractTaggedPaths(from: "Inspect @Sources/App.swift")
+        return OffMainOutcome(
+            answer: response.answersByQuestionID["scope"]?.answers ?? [],
+            descriptorKind: descriptorKind,
+            snapshotSessionName: snapshotName,
+            strictModeDefaultedClosed: strictModeDefaultedClosed,
+            extractedTaggedPaths: taggedPaths
+        )
+    }
+}
+
+final class AgentSessionHandoffWorktreesOffMainTests: XCTestCase {
+    private struct OffMainOutcome: Sendable {
+        let bannerHasDelivery: Bool
+        let bannerIsUnconfirmed: Bool
+        let destinationAgentRaw: String
+        let updatedBranch: String?
+        let appendedBranchNote: Bool
+        let rawToolPayload: String?
+        let untouchedBeforeMessage: Bool
+    }
+
+    /// Blocked-main readiness check for W3-C. Skipped until W4 switches session runtimes
+    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
+    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    func testHandoffWorktreeAndAdministrationCommandsCompleteWithMainThreadBlocked() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
+        )
+
+        let releaseMain = DispatchSemaphore(value: 0)
+        defer { releaseMain.signal() }
+
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                entered.resume()
+                _ = releaseMain.wait(timeout: .now() + 5)
+            }
+        }
+
+        let outcome = try await Task.detached {
+            try await Self.runOffMainHandoffWorktreeAdminScenario()
+        }.value
+
+        XCTAssertTrue(outcome.bannerHasDelivery)
+        XCTAssertTrue(outcome.bannerIsUnconfirmed)
+        XCTAssertEqual(outcome.destinationAgentRaw, AgentProviderKind.codexExec.rawValue)
+        XCTAssertEqual(outcome.updatedBranch, "feature/off-main")
+        XCTAssertTrue(outcome.appendedBranchNote)
+        XCTAssertEqual(outcome.rawToolPayload, "off-main-tool-result")
+        XCTAssertTrue(outcome.untouchedBeforeMessage)
+    }
+
+    @MainActor
+    private static func runOffMainHandoffWorktreeAdminScenario() async throws -> OffMainOutcome {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let workspaceID = UUID()
+        let session = AgentTabSession(tabID: tabID)
+        session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        scope.replaceSessions([tabID: session])
+
+        let untouchedBeforeMessage = scope.administration.isSessionUntouchedForNewSessionSwallow(
+            tabID: tabID,
+            hasLinkedSession: true
+        )
+        let toolItemID = UUID()
+        session.ephemeralToolResultPayloadByItemID[toolItemID] = "off-main-tool-result"
+        let rawToolPayload = scope.administration.rawToolResultPayloadForRendering(
+            tabID: tabID,
+            itemID: toolItemID
+        )
+
+        let userItem = AgentChatItem.user("handoff message", sequenceIndex: 0)
+        scope.handoff.configureHandoffDestinationSession(
+            session,
+            destinationAgent: .codexExec,
+            destinationModelRaw: "gpt-5.4",
+            destinationReasoningEffortRaw: nil,
+            sourceAgent: .claudeCode,
+            sourceModel: "claude-sonnet-4-5",
+            sourceParameters: [],
+            sourceAutoEditEnabled: false,
+            migratedItems: [userItem],
+            payload: "<forked_session>off-main</forked_session>",
+            upToItemID: userItem.id
+        )
+        session.pendingHandoff.providerSwitchDelivery = .sending
+        let banner = scope.handoff.providerSwitchBannerProjection(
+            forTabID: tabID,
+            presentedPreviewID: nil,
+            presentedPreview: nil,
+            backgroundOutcome: nil,
+            canDiscard: { _ in false }
+        )
+
+        let binding = AgentSessionWorktreeBinding(
+            id: "binding-off-main",
+            repositoryID: "repo-off-main",
+            repoKey: "repo",
+            logicalRootPath: "/tmp/logical-off-main",
+            logicalRootName: "logical-off-main",
+            worktreeID: "wt-off-main",
+            worktreeRootPath: "/tmp/wt-off-main",
+            branch: "feature/initial",
+            head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            source: "test"
+        )
+        _ = scope.worktrees.commitBindings([binding], to: session)
+        let branchOutcome = scope.worktrees.recordInAppGitBranchSwitch(
+            tabID: tabID,
+            isPrimaryRoot: true,
+            candidatePaths: ["/tmp/wt-off-main"],
+            branch: "feature/off-main",
+            head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            noteText: "Off-main branch switch",
+            activeRunAtSwitchStart: true
+        )
+
+        return OffMainOutcome(
+            bannerHasDelivery: banner?.hasPendingDelivery == true,
+            bannerIsUnconfirmed: banner?.isUnconfirmed == true,
+            destinationAgentRaw: session.selectedAgent.rawValue,
+            updatedBranch: session.worktreeBindings.first?.branch,
+            appendedBranchNote: branchOutcome?.didAppendNote == true,
+            rawToolPayload: rawToolPayload,
+            untouchedBeforeMessage: untouchedBeforeMessage
+        )
     }
 }

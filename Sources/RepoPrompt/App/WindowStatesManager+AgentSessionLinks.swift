@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
@@ -40,11 +41,14 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
 
     func reportRetainedAgentHostDrain(_ drain: AgentSessionHostDrainRuntime) {
         guard case .retained? = drain.outcome else { return }
-        AgentSessionLinkRuntimeBridge.shared.reportPersistenceWarning(
-            id: Self.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString,
-            message: "A background Agent session could not finish saving or releasing its resources. Its original owner is retained. Retry settlement after correcting any storage problems.",
-            canRetrySessionSettlement: true
-        )
+        let warningID = Self.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString
+        Task {
+            await AgentSessionLinkRuntimeBridge.shared.reportPersistenceWarning(
+                id: warningID,
+                message: "A background Agent session could not finish saving or releasing its resources. Its original owner is retained. Retry settlement after correcting any storage problems.",
+                canRetrySessionSettlement: true
+            )
+        }
     }
 
     /// Connect presentation to the original producer. This never starts or retries a drain.
@@ -53,7 +57,9 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         drain.observeRecovery { [weak self, weak drain] outcome in
             switch outcome {
             case .released:
-                AgentSessionLinkRuntimeBridge.shared.dismissPersistenceWarnings(ids: [warningID])
+                Task {
+                    await AgentSessionLinkRuntimeBridge.shared.dismissPersistenceWarnings(ids: [warningID])
+                }
             case .retained:
                 if let drain {
                     self?.reportRetainedAgentHostDrain(drain)
@@ -238,9 +244,9 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
                   let host = writer.scope.executableHost, !host.route.isClosing, writer.scope.linkExecution != nil
             else { return .failure(.changed) }
             #if DEBUG
-                guard host.route.identity.kind != .independent || host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
+                guard !host.isCanonicalIndependentHost || host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
             #else
-                guard host.route.identity.kind == .independent, host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
+                guard host.isCanonicalIndependentHost, host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
             #endif
             guard allowsParent(writer.session.parentSessionID) else { return .failure(.missing) }
             if (try? writer.admitCommand().get()) != nil { return .success(writer) }
@@ -339,8 +345,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     ) -> AgentSessionHostDrainRuntime {
         if let drain = host.scope.retainedDrain { return drain }
         let drain = destructive || committedLaneArchive ? host.beginCancellationRetirement() : host.beginRetirement()
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        if !destructive { bridge.noteOversightWindowClosing(windowID: host.routeID) }
+        let routeID = host.routeID
         if let visit = preparedOversightPendingVisits.removeValue(forKey: sessionID), !destructive {
             queuePreparedRuntimeVisit(sessionID, intent: canonicalDeferredVisitTickets[sessionID], resume: visit)
         }
@@ -348,7 +353,10 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         preparedOversightRunObservations.removeValue(forKey: sessionID)?.invalidate()
         observeAgentHostDrainRecovery(drain)
         Task { @MainActor in
-            await bridge.invalidateWindow(host.routeID, reason: .windowClosed)
+            if !destructive {
+                await AgentSessionLinkRuntimeBridge.shared.noteOversightWindowClosing(windowID: routeID)
+            }
+            await AgentSessionLinkRuntimeBridge.shared.invalidateWindow(routeID, reason: .windowClosed)
             drain.startIfNeeded()
         }
         return drain
@@ -389,9 +397,8 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
                     canonicalDeferredVisitTickets.removeValue(forKey: id)
                     drain.settleAfterDurableDeletion(sessionID: id)
                 }
-                let bridge = AgentSessionLinkRuntimeBridge.shared
-                let inventory = await bridge.oversightInventory(includeLocation: false)
-                let consent = bridge.delegationScopes.linkConsent
+                let inventory = await AgentSessionLinkRuntimeBridge.shared.oversightInventory(includeLocation: false)
+                let consent = await AgentSessionLinkRuntimeBridge.shared.delegationScopes.linkConsent
                 let retained = Set(inventory.live.filter { item in
                     item.sourceScopeID.map {
                         consent.permits(scopeID: $0, observer: item.observerSessionID, target: item.targetSessionID, at: Date())
@@ -429,7 +436,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkExecutionRuntime? {
         guard let runtime = agentSessionLinkCommandRuntime(for: endpoint),
-              runtime.scope?.executableHost?.route.identity.kind == .independent else { return nil }
+              runtime.scope?.executableHost?.isCanonicalIndependentHost == true else { return nil }
         return runtime
     }
 
@@ -458,7 +465,10 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         }
         operatorPresenceIndex.committedTabsChanged(in: Set(byWorkspace.keys))
         if !renamedEndpoints.isEmpty {
-            AgentSessionLinkRuntimeBridge.shared.noteCanonicalOversightTitlesChanged(renamedEndpoints)
+            let endpoints = renamedEndpoints
+            Task {
+                await AgentSessionLinkRuntimeBridge.shared.noteCanonicalOversightTitlesChanged(endpoints)
+            }
         }
         for workspaceID in changedLocationWorkspaces {
             AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: workspaceID)
@@ -475,7 +485,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
 
     private func independentLinkCandidates(includeLocation: Bool) -> [AgentSessionLinkEndpointCandidate] {
         agentRuntimeStore.retainedExecutionHosts.flatMap { host -> [AgentSessionLinkEndpointCandidate] in
-            guard host.route.identity.kind == .independent, let runtime = host.scope.linkExecution else { return [] }
+            guard host.isCanonicalIndependentHost, let runtime = host.scope.linkExecution else { return [] }
             return host.scope.sessions.values.compactMap { session in
                 guard let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID),
                       independentLinkRuntime(for: endpoint) === runtime else { return nil }
@@ -571,7 +581,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         /// session UUID: genuinely distinct writer claims must still fail closed as ambiguous.
         private func isCanonicalPresentationAlias(_ candidate: AgentSessionLinkEndpointCandidate, in window: WindowState) -> Bool {
             let host = window.agentModeViewModel.runtimeHost
-            guard host.route.identity.kind == .independent,
+            guard host.isCanonicalIndependentHost,
                   let session = host.scope.sessions[candidate.tabID],
                   session.activeAgentSessionID == candidate.sessionID,
                   session.persistentSessionBindingIdentity?.workspaceID == candidate.workspaceID else { return false }
@@ -913,16 +923,25 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         census: AnyPublisher<Void, Never>? = nil,
         onChange: @escaping @MainActor () -> Void
     ) -> AgentSessionLinkObservationToken {
+        let invalidated = OSAllocatedUnfairLock(initialState: false)
         let publishers = [
-            session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$items.map { _ in () }
+            session.runStateDidChangeSignal.map { _ in () }.eraseToAnyPublisher(),
+            session.itemsDidChangeSignal
                 .throttle(for: .seconds(1), scheduler: DispatchQueue.global(), latest: true).eraseToAnyPublisher(),
             session.monitorObservationSignal.eraseToAnyPublisher()
         ] + session.interactionStatePublishers(includeHookGate: false) + (census.map { [$0] } ?? [])
-        let cancellable = Publishers.MergeMany(publishers).receive(on: DispatchQueue.main).sink { _ in
-            MainActor.assumeIsolated { onChange() }
+        let cancellable = Publishers.MergeMany(publishers)
+            .prepend(())
+            .sink { _ in
+                Task { @MainActor in
+                    guard !invalidated.withLock({ $0 }) else { return }
+                    onChange()
+                }
+            }
+        return AgentSessionLinkObservationToken {
+            invalidated.withLock { $0 = true }
+            cancellable.cancel()
         }
-        return AgentSessionLinkObservationToken { cancellable.cancel() }
     }
 
     private func resolvedLinkRuntime(
@@ -975,6 +994,32 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         resolvedLinkRuntime(for: endpoint)?.agentSessionLinkPublishRunCatalogProjection(projection, to: endpoint)
     }
 
+    func agentSessionLinkMatchWindowRelistCandidates(
+        _ candidates: [(routeID: Int, tabID: UUID)],
+        sessionID: UUID
+    ) -> [Bool] {
+        candidates.map { candidate in
+            window(withID: candidate.routeID)?
+                .agentModeViewModel.sessions[candidate.tabID]?.activeAgentSessionID == sessionID
+        }
+    }
+
+    func agentSessionLinkLegacyRunCatalogEndpoint(
+        runID: UUID,
+        windowID: Int,
+        tabID: UUID
+    ) -> (connectionID: UUID, endpoint: DomainAgentSessionLinkEndpointIdentity)? {
+        guard let window = window(withID: windowID),
+              let connectionID = window.mcpServer.runRouteBindings.connectionID(forRunID: runID),
+              window.mcpServer.runRouteBindings.hasCurrentMapping(
+                  runID: runID, connectionID: connectionID, expectedTabID: tabID
+              ),
+              let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID),
+              endpoint.windowID == windowID
+        else { return nil }
+        return (connectionID: connectionID, endpoint: endpoint)
+    }
+
     /// Routes one passive status-notice queue to the exact incarnation it was reduced for.
     ///
     /// Addressed like every other publication here: a session UUID is not an address, and a queue
@@ -1009,7 +1054,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     }
 
     #if DEBUG
-        /// Legacy test-only fallback: resolves the presenting view model for a `.legacyWindow` host.
+        /// Test-only fallback: resolves the presenting view model by window ID.
         private func agentSessionLinkOwningViewModel(
             for endpoint: DomainAgentSessionLinkEndpointIdentity
         ) -> AgentModeViewModel? {
@@ -1135,12 +1180,12 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             logFailure(.writerConflicting)
             return nil
         }
-        let isIndependentHost = writer.scope.executableHost?.route.identity.kind == .independent
+        let isIndependentHost = writer.scope.executableHost?.isCanonicalIndependentHost == true
         guard let runtime = writer.scope.linkExecution else {
             logFailure(.missingLinkExecution, isIndependentHost: isIndependentHost)
             return nil
         }
-        if let host = writer.scope.executableHost, host.route.identity.kind == .independent {
+        if let host = writer.scope.executableHost, host.isCanonicalIndependentHost {
             guard host.routeID == endpoint.windowID else {
                 logFailure(.independentRouteIDMismatch, isIndependentHost: true)
                 return nil
@@ -1214,7 +1259,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         #if DEBUG
             if AgentSessionLinkCatalogReadProbe.enabled { AgentSessionLinkCatalogReadProbe.record(2) }
         #endif
-        let independent = agentRuntimeStore.retainedExecutionHosts.filter { $0.routeID == windowID && $0.route.identity.kind == .independent }
+        let independent = agentRuntimeStore.retainedExecutionHosts.filter { $0.routeID == windowID && $0.isCanonicalIndependentHost }
         if independent.count == 1, let host = independent.first {
             return host.workspaceActivation?.modelAvailability ?? .none
         }
@@ -1525,7 +1570,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     // MARK: - Attachment and lifecycle invalidation
 
     /// Attaches the process-wide bridge to this manager. Idempotent; safe to call on every window
-    /// registration.
+    /// registration. Kept synchronous until W4 flips the bridge and existing synchronous test callers.
     func attachAgentSessionLinkBridge() {
         AgentSessionLinkRuntimeBridge.shared.attach(host: self)
     }
@@ -1536,7 +1581,9 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     /// event carries nothing: the coordinator rereads the current level snapshot every pass.
     func notifyAgentSessionLinkTopologyChanged() {
         guard !isTerminating else { return }
-        AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
+        Task {
+            await AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
+        }
         shadowCompareSessionLinkPlacements()
     }
 
@@ -1555,13 +1602,14 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     /// exact saved ownership before revocation so returning to that workspace can restore them.
     func invalidateAgentSessionLinks(forWindowID windowID: Int, leavingWorkspaceID workspaceID: UUID) {
         guard !isTerminating else { return }
-        if !workspaceActivityCoordinator.isDeleting(workspaceID: workspaceID) {
-            AgentSessionLinkRuntimeBridge.shared.noteOversightWorkspaceSwitching(
-                windowID: windowID,
-                workspaceID: workspaceID
-            )
-        }
+        let shouldPark = !workspaceActivityCoordinator.isDeleting(workspaceID: workspaceID)
         Task { @MainActor in
+            if shouldPark {
+                await AgentSessionLinkRuntimeBridge.shared.noteOversightWorkspaceSwitching(
+                    windowID: windowID,
+                    workspaceID: workspaceID
+                )
+            }
             await AgentSessionLinkRuntimeBridge.shared.invalidateWorkspace(
                 workspaceID,
                 windowID: windowID,

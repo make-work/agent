@@ -146,6 +146,289 @@ extension AgentSessionHandoffRuntime {
         }
     }
 
+    func providerSwitchSourceRunIsLive(_ session: AgentTabSession) -> Bool {
+        session.runState.isActive || session.agentTask != nil || session.runState.isTerminalForCommit
+    }
+
+    /// Whether the source transcript is safe to project: no live run, no agent task, and no
+    /// terminal commit still publishing. `isTerminalForCommit` alone is not unsettled — a fully
+    /// committed .cancelled run must not count as live forever.
+    func providerSwitchSourceIsSettled(_ session: AgentTabSession) -> Bool {
+        !session.runState.isActive && session.agentTask == nil && !session.terminalCommitInProgress
+            && session.activeRunOwnership == nil && session.composerState.dispatchingFiles.isEmpty
+            && scope?.attachments.hasUnsettledFiles(for: session) != true
+    }
+
+    func providerSwitchRequireIdle(
+        for session: AgentTabSession,
+        deadlineSeconds: TimeInterval = AgentRunStopState.managedStopDeadlineSeconds,
+        expiry: (@Sendable () async -> Void)? = nil,
+        testIdleProbe: (@MainActor (AgentTabSession) async throws -> Void)? = nil
+    ) async -> String? {
+        let result: String?? = await Self.awaitProviderSwitchDeadline(seconds: deadlineSeconds, expiry: expiry) {
+            do {
+                if let testIdleProbe {
+                    try await testIdleProbe(session)
+                    return nil as String?
+                }
+                try await AgentSessionWorktreeRuntime.requireIdleProvider(session)
+                return nil as String?
+            } catch { return error.localizedDescription }
+        }
+        switch result {
+        case let .some(reason): return reason
+        case .none: return AgentSessionLinkSendFailure.targetNotIdle.message
+        }
+    }
+
+    /// Resolves the authoritative transcript used for handoff payloads and destination
+    /// migration. Prefer the structured transcript because historical/compacted rows
+    /// can be absent from the mutable `items` suffix.
+    func resolvedHandoffSourceTranscript(
+        for session: AgentTabSession,
+        upToItemID: UUID?
+    ) -> AgentTranscript? {
+        scope?.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+        let hasStructuredTranscript = !session.transcript.turns.isEmpty
+
+        if let upToItemID {
+            if hasStructuredTranscript {
+                return AgentTranscriptIO.isValidHandoffExportCutoffRowID(upToItemID, in: session.transcript)
+                    ? session.transcript
+                    : nil
+            }
+
+            let itemTranscript = Self.fallbackHandoffTranscript(from: session.items)
+            if AgentTranscriptIO.isValidHandoffExportCutoffRowID(upToItemID, in: itemTranscript) {
+                return itemTranscript
+            }
+
+            return nil
+        }
+
+        if !hasStructuredTranscript, !session.items.isEmpty {
+            return Self.fallbackHandoffTranscript(from: session.items)
+        }
+
+        return session.transcript
+    }
+
+    nonisolated static func fallbackHandoffTranscript(from items: [AgentChatItem]) -> AgentTranscript {
+        AgentTranscriptIO.buildTranscript(
+            from: items,
+            nextSequenceIndex: (items.map(\.sequenceIndex).max() ?? -1) + 1,
+            policy: .canonical,
+            compact: false
+        )
+    }
+
+    func captureHandoffSourceWorktreeSnapshot(
+        sourceTabID: UUID,
+        sourceSession: AgentTabSession,
+        worktreeBindingState: @MainActor (UUID, UUID) -> AgentSessionWorktreeBindingState
+    ) throws -> AgentModeHandoffSourceWorktreeSnapshot {
+        guard let sourceSessionID = sourceSession.activeAgentSessionID else {
+            // Worktree bindings are only installed on a bound session identity, so a source without
+            // one has never been bound and keeps the existing primary-checkout Handoff behavior.
+            guard sourceSession.worktreeBindings.isEmpty else {
+                throw AgentSessionError.handoffExecutionLocationUnavailable(
+                    "The source conversation's worktree authority is unavailable."
+                )
+            }
+            return AgentModeHandoffSourceWorktreeSnapshot(sourceSessionID: nil, bindings: [])
+        }
+        guard !sourceSession.worktreeBindingTransitionInProgress,
+              !sourceSession.isChangingExecutionLocation,
+              !sourceSession.isPreparingInitialWorktree
+        else {
+            throw AgentSessionError.handoffExecutionLocationUnavailable(
+                "The source conversation is changing its execution location. Try again after it settles."
+            )
+        }
+        // Hydrated-empty is genuinely unbound; unhydrated or unresolvable authority is unknown and
+        // must not be mistaken for the primary checkout.
+        guard case let .hydrated(bindings) = worktreeBindingState(sourceSessionID, sourceTabID) else {
+            throw AgentSessionError.handoffExecutionLocationUnavailable(
+                "The source conversation's worktree authority could not be resolved."
+            )
+        }
+        if !bindings.isEmpty {
+            do {
+                try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(bindings)
+            } catch {
+                throw AgentSessionError.handoffExecutionLocationUnavailable(
+                    "The source worktree is no longer available: \(error.localizedDescription)"
+                )
+            }
+        }
+        return AgentModeHandoffSourceWorktreeSnapshot(sourceSessionID: sourceSessionID, bindings: bindings)
+    }
+
+    func revalidateHandoffSourceWorktreeSnapshot(
+        _ snapshot: AgentModeHandoffSourceWorktreeSnapshot,
+        sourceTabID: UUID,
+        sourceSession: AgentTabSession,
+        worktreeBindingState: @MainActor (UUID, UUID) -> AgentSessionWorktreeBindingState
+    ) throws -> [AgentSessionWorktreeBinding] {
+        guard let sourceSessionID = snapshot.sourceSessionID,
+              scope?.sessions[sourceTabID] === sourceSession,
+              sourceSession.activeAgentSessionID == sourceSessionID,
+              !sourceSession.worktreeBindingTransitionInProgress,
+              !sourceSession.isChangingExecutionLocation,
+              !sourceSession.isPreparingInitialWorktree,
+              case let .hydrated(currentBindings) = worktreeBindingState(sourceSessionID, sourceTabID),
+              currentBindings.count == snapshot.bindings.count,
+              AgentSessionWorktreeRuntime.executionRootMappings(currentBindings)
+              == AgentSessionWorktreeRuntime.executionRootMappings(snapshot.bindings)
+        else {
+            throw AgentSessionError.handoffExecutionLocationUnavailable(
+                "The source conversation's execution location changed during Handoff. Try again."
+            )
+        }
+        do {
+            try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(currentBindings)
+        } catch {
+            throw AgentSessionError.handoffExecutionLocationUnavailable(
+                "The source worktree is no longer available: \(error.localizedDescription)"
+            )
+        }
+        return currentBindings
+    }
+
+    func configureHandoffDestinationSession(
+        _ destSession: AgentTabSession,
+        destinationAgent: AgentProviderKind,
+        destinationModelRaw: String,
+        destinationReasoningEffortRaw: String?,
+        sourceAgent: AgentProviderKind,
+        sourceModel: String,
+        sourceParameters: [ACPModelParameterSelection],
+        sourceAutoEditEnabled: Bool,
+        migratedItems: [AgentChatItem],
+        payload: String,
+        upToItemID: UUID
+    ) {
+        destSession.selectedAgent = destinationAgent
+        destSession.selectedModelRaw = destinationModelRaw
+        destSession.selectedReasoningEffortRaw = destinationReasoningEffortRaw
+        if destinationAgent == sourceAgent,
+           ACPAIModelCatalog.normalizedCursorModelAlias(destinationModelRaw)
+           == ACPAIModelCatalog.normalizedCursorModelAlias(sourceModel)
+        {
+            destSession.acpModelParameterSelections = sourceParameters
+        }
+        destSession.autoEditEnabled = sourceAutoEditEnabled
+        destSession.replaceItems(migratedItems)
+        destSession.hasSentFirstMessage = migratedItems.contains { $0.kind == .user }
+        destSession.pendingHandoff = AgentPendingHandoffState(
+            payload: payload,
+            createdAt: Date(),
+            sourceItemID: upToItemID,
+            defersProviderLockUntilSend: true,
+            isStagedForSend: false
+        )
+    }
+
+    func stageHandoffDestinationDurableExecutionGate(on destSession: AgentTabSession) {
+        destSession.pendingHandoff.executionLocationFailure = AgentSession.incompleteHandoffExecutionLocationMessage
+        destSession.isDirty = true
+        destSession.saveDebounceTask?.cancel()
+        destSession.saveDebounceTask = nil
+    }
+
+    func clearHandoffDestinationDurableExecutionGate(on destSession: AgentTabSession) {
+        destSession.pendingHandoff.executionLocationFailure = nil
+        destSession.isDirty = true
+    }
+
+    func withHandoffWorktreeInstallGate(
+        on destSession: AgentTabSession,
+        body: @MainActor () async throws -> Void
+    ) async throws {
+        destSession.isInstallingHandoffWorktreeBindings = true
+        destSession.isPreparingInitialWorktree = true
+        destSession.saveDebounceTask?.cancel()
+        destSession.saveDebounceTask = nil
+        defer {
+            destSession.isInstallingHandoffWorktreeBindings = false
+            destSession.isPreparingInitialWorktree = false
+        }
+        try await body()
+    }
+
+    typealias BeforeInstallHook = @MainActor () async -> Void
+
+    func installHandoffDestinationWorktreeBindings(
+        _ snapshot: AgentModeHandoffSourceWorktreeSnapshot,
+        sourceTabID: UUID,
+        sourceSession: AgentTabSession,
+        destinationTabID: UUID,
+        destinationSession: AgentTabSession,
+        worktreeBindingState: @MainActor (UUID, UUID) -> AgentSessionWorktreeBindingState,
+        transitionBindings: @MainActor ([AgentSessionWorktreeBinding], UUID) async throws -> Void,
+        beforeInstall: BeforeInstallHook? = nil
+    ) async throws {
+        await beforeInstall?()
+        try Task.checkCancellation()
+        let installBindings = try revalidateHandoffSourceWorktreeSnapshot(
+            snapshot,
+            sourceTabID: sourceTabID,
+            sourceSession: sourceSession,
+            worktreeBindingState: worktreeBindingState
+        )
+        guard scope?.sessions[destinationTabID] === destinationSession,
+              let destinationSessionID = destinationSession.activeAgentSessionID,
+              destinationSessionID != snapshot.sourceSessionID,
+              destinationSession.worktreeBindings.isEmpty
+        else {
+            throw AgentSessionWorktreeRuntime.TransitionError.stale
+        }
+        let stagedHandoff = destinationSession.pendingHandoff
+        let destinationBindingToken = destinationSession.currentRestorationBindingToken
+        try await transitionBindings(installBindings, destinationSessionID)
+        guard scope?.sessions[destinationTabID] === destinationSession,
+              destinationSession.currentRestorationBindingToken == destinationBindingToken,
+              destinationSession.activeAgentSessionID == destinationSessionID,
+              destinationSession.worktreeBindings == installBindings
+        else {
+            throw AgentSessionWorktreeRuntime.TransitionError.stale
+        }
+        // The fresh destination has no provider runtime to recover; the transition's resume-recovery
+        // staging must never replace the Handoff payload staged for its first send.
+        if destinationSession.pendingHandoff != stagedHandoff {
+            destinationSession.pendingHandoff = stagedHandoff
+            destinationSession.isDirty = true
+        }
+        guard scope?.sessions[destinationTabID] === destinationSession,
+              destinationSession.activeAgentSessionID == destinationSessionID,
+              destinationSession.worktreeBindings == installBindings
+        else {
+            throw AgentSessionWorktreeRuntime.TransitionError.stale
+        }
+        // The transition awaited; the payload and mappings must still describe the same source.
+        _ = try revalidateHandoffSourceWorktreeSnapshot(
+            snapshot,
+            sourceTabID: sourceTabID,
+            sourceSession: sourceSession,
+            worktreeBindingState: worktreeBindingState
+        )
+    }
+
+    func continueFreshAfterClaudeOverflow(
+        tabID: UUID,
+        expectedHoldID: UUID,
+        claudeCoordinator: ClaudeAgentModeCoordinator,
+        onBindingsChanged: (@MainActor (AgentTabSession) -> Void)? = nil
+    ) async -> Bool {
+        guard let session = scope?.sessions[tabID] else { return false }
+        return await continueFreshAfterClaudeOverflow(
+            session,
+            expectedHoldID: expectedHoldID,
+            claudeCoordinator: claudeCoordinator,
+            onBindingsChanged: onBindingsChanged
+        )
+    }
+
     /// Prepare the next *user* message to start a new provider conversation after Claude context
     /// overflow. This action sends nothing and commits the cleared resumable ID and staged handoff
     /// under one composer claim.
@@ -153,7 +436,7 @@ extension AgentSessionHandoffRuntime {
         _ session: AgentTabSession,
         expectedHoldID: UUID,
         claudeCoordinator: ClaudeAgentModeCoordinator,
-        onBindingsChanged: @MainActor (AgentTabSession) -> Void
+        onBindingsChanged: (@MainActor (AgentTabSession) -> Void)? = nil
     ) async -> Bool {
         guard let owner = scope, let links = owner.linkExecution,
               let hold = session.activeClaudeContextAutoWakeHold, hold.id == expectedHoldID,
@@ -189,13 +472,14 @@ extension AgentSessionHandoffRuntime {
         guard command.isCurrent, links.composerSubmitClaimIsCurrent(claim),
               !session.runState.isActive, session.providerSessionID == nil, session.pendingHandoff == staged
         else { return false }
+        let notifyBindings: @MainActor (AgentTabSession) -> Void = onBindingsChanged ?? { owner.presentation.bindingChanged($0) }
         switch saved {
         case .success:
             session.clearClaudeContextAutoWakeHold(matching: hold)
             session.contextUsageSnapshot = nil
             session.contextCompactedAt = nil
             session.noteLiveContextUsageReport(contextUsedTokens: nil, promptTokens: nil, modelContextWindow: 0)
-            onBindingsChanged(session)
+            notifyBindings(session)
             return fence.permitsStart(of: session)
         case .failure:
             session.providerSessionID = conversation
@@ -205,7 +489,7 @@ extension AgentSessionHandoffRuntime {
                 _ = session.removeItem(at: index)
             }
             _ = await links.flushSaveRequired(writer: command.writer)
-            onBindingsChanged(session)
+            notifyBindings(session)
             return false
         }
     }

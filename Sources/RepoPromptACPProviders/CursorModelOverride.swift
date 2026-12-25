@@ -1,6 +1,6 @@
 import Foundation
 
-package struct CursorModelOverride {
+package struct CursorModelOverride: Sendable {
     package let configID: String
     package let valueRaw: String
 

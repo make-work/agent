@@ -232,7 +232,6 @@ extension WorkspaceManagerViewModel {
     private func applyComposeTabHeavyFileState(_ tab: ComposeTabState) async {
         guard !Task.isCancelled else { return }
         guard let active = activeWorkspace, active.activeComposeTabID == tab.id else { return }
-        await fileManager.restoreExpansionState(from: tab.expandedFolders)
         await fileManager.onActiveTabChangedHeavy(for: tab.id, selection: tab.selection)
         selectionCoordinator?.refreshDeferredUISelectionFence(forTabID: tab.id)
     }
@@ -264,7 +263,6 @@ extension WorkspaceManagerViewModel {
         beginApplyingTabContext(forTabID: snapshot.tabID)
         defer { endApplyingTabContext(forTabID: snapshot.tabID) }
         await fileManager.withDeferredSelectionSliceSnapshotRebuild(reason: "workspaceRestore.postHydrationReplay") {
-            await fileManager.restoreExpansionState(from: currentTab.expandedFolders)
             await fileManager.onActiveTabChangedHeavy(for: currentTab.id, selection: currentTab.selection)
             selectionCoordinator?.refreshDeferredUISelectionFence(forTabID: currentTab.id)
         }
@@ -604,12 +602,13 @@ extension WorkspaceManagerViewModel {
 
     /// A committed unlink can outlive its window. Recover only the admitted bindings from the
     /// current canonical document, using the durable Agent carrier journal and its revision CAS.
-    func settleDeletedAgentSessionReferencesInCanonicalWorkspace(
+    /// `closesTab` picks the tabs to close once their chat is gone. At least one tab must stay.
+    nonisolated static func settleDeletedAgentSessionReferencesInCanonicalWorkspace(
         _ sessionIDs: Set<UUID>, expectedTabIDs: [UUID: UUID], workspaceID: UUID,
-        fileURL: URL, connectionID: UUID?
+        fileURL: URL, connectionID: UUID?, authority: DomainWorkspaceAuthorityClient,
+        closesTab: (@Sendable (ComposeTabState) -> Bool)? = nil
     ) async -> Set<UUID> {
         guard !sessionIDs.isEmpty else { return [] }
-        guard let authority = domainWorkspaceAuthorityClient else { return sessionIDs }
         let origin = DomainCommandOrigin.appMCP(connectionID: connectionID)
         func readWorkspace() async -> (DomainWorkspaceSnapshot, WorkspaceModel)? {
             guard let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID),
@@ -626,6 +625,13 @@ extension WorkspaceManagerViewModel {
             let clearing = Self.clearDeletedAgentSessionReferences(sessionIDs, expectedTabIDs: expectedTabIDs, in: &proposed)
             guard !clearing.isEmpty else {
                 return Self.remainingDeletedAgentSessionReferences(sessionIDs, in: current)
+            }
+            if let closesTab {
+                let cleared = Set(clearing.compactMap { expectedTabIDs[$0] })
+                proposed.composeTabs.removeAll { cleared.contains($0.id) && closesTab($0) }
+                if !proposed.composeTabs.contains(where: { $0.id == proposed.activeComposeTabID }) {
+                    proposed.activeComposeTabID = proposed.composeTabs.first?.id
+                }
             }
             guard let document = try? await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: proposed, fileURL: fileURL)
             else { return sessionIDs }
@@ -655,7 +661,7 @@ extension WorkspaceManagerViewModel {
         return sessionIDs
     }
 
-    private static func clearDeletedAgentSessionReferences(
+    private nonisolated static func clearDeletedAgentSessionReferences(
         _ sessionIDs: Set<UUID>, expectedTabIDs: [UUID: UUID]?, in workspace: inout WorkspaceModel
     ) -> Set<UUID> {
         func matchingSessionID(_ tab: ComposeTabState) -> UUID? {
@@ -682,7 +688,7 @@ extension WorkspaceManagerViewModel {
         return changed
     }
 
-    private static func remainingDeletedAgentSessionReferences(
+    private nonisolated static func remainingDeletedAgentSessionReferences(
         _ sessionIDs: Set<UUID>, in workspace: WorkspaceModel
     ) -> Set<UUID> {
         Set(workspace.composeTabs.compactMap(\.activeAgentSessionID))
@@ -754,29 +760,7 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    /// Performs one selection mirror attempt. The coordinator owns identity fencing and repair.
-    @MainActor
-    func performApplySelectionMirrorAttempt(
-        _ selection: StoredSelection,
-        forTabID tabID: UUID,
-        workspaceID: UUID
-    ) async {
-        guard let active = activeWorkspace,
-              active.id == workspaceID,
-              active.activeComposeTabID == tabID
-        else { return }
-
-        // A coordinated mirror already fences the transient file UI. Keep editor
-        // saves available while the selection loads. An uncoordinated apply still
-        // needs the full suspension to avoid capturing a partial selection.
-        let suspendTab = selectionCoordinator?.isApplyingSelectionMirror != true
-        if suspendTab { beginApplyingTabContext(forTabID: tabID) }
-        defer { if suspendTab { endApplyingTabContext(forTabID: tabID) } }
-        await fileManager.applyStoredSelection(selection)
-        promptViewModel.tokenCountingViewModel.markDirty(.selection)
-    }
-
-    /// Publishes canonical selection for the exact tab; only the active tab updates the file UI.
+    /// Publishes canonical selection for the exact tab directly without a TREE mirror.
     @MainActor
     func applyStoredSelectionMirror(
         for identity: WorkspaceSelectionIdentity
@@ -794,12 +778,13 @@ extension WorkspaceManagerViewModel {
         let outcome: WorkspaceSelectionCoordinator.SelectionMirrorOutcome
         if let selectionCoordinator {
             outcome = await selectionCoordinator.mirrorSelectionToActiveUI(tab.selection, forTabID: identity.tabID)
+            if outcome == .converged {
+                promptViewModel.tokenCountingViewModel.markDirty(.selection)
+            }
         } else {
-            await applySelectionMirrorAttempt(
-                tab.selection,
-                forTabID: identity.tabID,
-                workspaceID: identity.workspaceID
-            )
+            await fileManager.applyStoredSelection(tab.selection)
+            updateComposeTabSelectionPresentation(tab.selection, for: identity)
+            promptViewModel.tokenCountingViewModel.markDirty(.selection)
             outcome = composeTab(for: identity)?.selection == tab.selection ? .converged : .invalidated
         }
         guard !Task.isCancelled, outcome != .cancelled else { return .cancelled }
@@ -880,11 +865,8 @@ extension WorkspaceManagerViewModel {
                    peer.activeWorkspace?.id == propagation.identity.workspaceID,
                    peer.activeWorkspace?.activeComposeTabID == propagation.identity.tabID
                 {
-                    await peer.applySelectionMirrorAttempt(
-                        propagation.selection,
-                        forTabID: propagation.identity.tabID,
-                        workspaceID: propagation.identity.workspaceID
-                    )
+                    await peer.fileManager.applyStoredSelection(propagation.selection)
+                    peer.promptViewModel.tokenCountingViewModel.markDirty(.selection)
                 }
             }
         }

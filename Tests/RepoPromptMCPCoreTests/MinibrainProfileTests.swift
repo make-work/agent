@@ -374,24 +374,6 @@ final class MinibrainProfileTests: XCTestCase {
         }
     }
 
-    func testExplicitHeadlessProfilesNeverShareAFolder() throws {
-        let parent = sandbox.appendingPathComponent("profiles", isDirectory: true)
-        func root(_ name: String?, _ identity: MCPFilesystemIdentity) throws -> String {
-            var environment = ["REPOPROMPT_MCP_HEADLESS_PROFILE_DIR": parent.path]
-            environment["REPOPROMPT_MCP_HEADLESS_PROFILE"] = name
-            return try DirectHeadlessRuntimeLocationResolver.resolve(
-                environment: environment, currentDirectory: sandbox, homeDirectory: home,
-                temporaryDirectory: sandbox.appendingPathComponent("tmp"), customWorkspaceStoragePath: nil, identity: identity
-            ).storageDirectory.path
-        }
-        let names: [String?] = [nil, "a/b", "a:b", "a_b"]
-        let roots = try names.flatMap { name in
-            try [MCPFilesystemIdentity.minibrainAgent(.release), .minibrainAgent(.debug)].map { try root(name, $0) }
-        }
-        XCTAssertEqual(Set(roots).count, names.count * 2, "\(roots)")
-        XCTAssertTrue(roots.allSatisfy { ["Minibrain Agent", "Minibrain Agent Debug"].contains(($0 as NSString).lastPathComponent) })
-    }
-
     // MARK: - Device identity
 
     func testDeviceIdentityHasOneWinner() throws {

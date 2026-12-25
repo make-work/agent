@@ -40,23 +40,10 @@ extension AgentModeViewModel {
             for: session,
             reason: "Codex queued follow-up was cancelled because MCP control was torn down."
         )
-        session.mcpControlActivationGeneration &+= 1
-        let context = session.mcpControlContext
-        // Detach observers and local cleanup before suspension; an activation installed while
-        // exact external resources drain must not be cleared by the old teardown's continuation.
-        // Defensive: ensure permission profile is reset even if deactivation
-        // was skipped (e.g. context was already nil during tab close).
-        session.permissionProfile = .userConfigured
-        if publishChanges, session.tabID == currentTabID {
-            updatePermissionBindingState(from: session)
+        // Detach local state before awaiting external teardown so a new activation is not cleared.
+        let context = AgentSessionComposerSubmitRuntime.detachMCPControlState(for: session) {
+            if publishChanges, session.tabID == currentTabID { updatePermissionBindingState(from: session) }
         }
-        session.mcpStateObservationCancellable?.cancel()
-        session.mcpStateObservationCancellable = nil
-        // The provider-permission listener belongs to the live target session, not MCP control.
-        // Managed Codex logout tears MCP control down without removing the watched target.
-        session.mcpControlCleanupTask?.cancel()
-        session.mcpControlCleanupTask = nil
-        session.mcpFollowUpRunPending = false
         if let context {
             if deactivateLiveControlContext {
                 await mcpRuntime.deactivateControlContext(
@@ -453,7 +440,7 @@ extension AgentModeViewModel {
             assignedParent = false
         } else {
             guard sessionID != parentSessionID else { return }
-            session.parentSessionID = parentSessionID
+            AgentSessionComposerSubmitRuntime.assignSpawnParent(parentSessionID, to: session)
             effectiveParentSessionID = parentSessionID
             assignedParent = true
         }
@@ -502,8 +489,7 @@ extension AgentModeViewModel {
         else {
             return false
         }
-        session.worktreeBindings = parentSession.worktreeBindings
-        session.isDirty = true
+        AgentSessionComposerSubmitRuntime.inheritWorktreeBindings(from: parentSession, to: session)
         updateWorktreeBindingSummariesInIndex(for: session)
         return true
     }
@@ -672,8 +658,7 @@ extension AgentModeViewModel {
     private func refreshMCPPermissionProfileIfNeeded(for session: TabSession) -> Bool {
         guard session.mcpControlContext != nil else { return false }
         let nextProfile = permissionProfileForMCPActivation(session: session)
-        guard session.permissionProfile != nextProfile else { return false }
-        session.permissionProfile = nextProfile
+        guard AgentSessionComposerSubmitRuntime.refreshMCPPermissionProfile(nextProfile, for: session) else { return false }
         if session.tabID == currentTabID {
             updatePermissionBindingState(from: session)
         }
@@ -897,19 +882,14 @@ extension AgentModeViewModel {
         workflow: AgentWorkflowDefinition?,
         operation: () throws -> T
     ) rethrows -> T {
-        let previousWorkflow = session.selectedWorkflow
         let previousSelectedWorkflow = selectedWorkflow
-        session.selectedWorkflow = workflow
-        if session.tabID == currentTabID {
-            selectedWorkflow = workflow
-        }
         defer {
-            session.selectedWorkflow = previousWorkflow
-            if session.tabID == currentTabID {
-                selectedWorkflow = previousSelectedWorkflow
-            }
+            if session.tabID == currentTabID { selectedWorkflow = previousSelectedWorkflow }
         }
-        return try operation()
+        return try AgentSessionComposerSubmitRuntime.withMCPWorkflow(workflow, for: session) {
+            if session.tabID == currentTabID { selectedWorkflow = workflow }
+            return try operation()
+        }
     }
 
     /// Awaits the Codex send acknowledgement and either returns the resolved delivery type
@@ -918,7 +898,7 @@ extension AgentModeViewModel {
         session: TabSession,
         attemptID: UUID
     ) async throws -> MCPInstructionDispatch {
-        let state = await session.codexSteerAckTracker.awaitTerminalState(attemptID: attemptID)
+        let state = await AgentSessionComposerSubmitRuntime.awaitCodexInputResult(attemptID, for: session)
         switch state {
         case .durablyQueued:
             return .queuedFollowUp
@@ -1043,7 +1023,7 @@ extension AgentModeViewModel {
         if session.selectedAgent == .codexExec {
             return MCPActiveInstructionDispatchPlan(
                 delivery: .dispatchedCodexTurn,
-                codexAttemptID: session.codexSteerAckTracker.beginAttempt(),
+                codexAttemptID: AgentSessionComposerSubmitRuntime.beginCodexInput(for: session),
                 signalsDeliveryAfterDispatch: true
             )
         }
@@ -1067,7 +1047,7 @@ extension AgentModeViewModel {
         if let runID = runIDToWake,
            let mcpServer
         {
-            await mcpServer.wakeAgentRunWaitersOwnedByActiveRun(
+            await mcpServer.routeResources.toolExecutionRuntime.wakeAgentRunWaitersOwnedByActiveRun(
                 runID: runID,
                 source: "mcp-dispatch-parent-run",
                 steeringMessage: steeringMessage,
@@ -1231,22 +1211,22 @@ extension AgentModeViewModel {
         return try await withTaskCancellationHandler {
             defer {
                 if Task.isCancelled, let codexAttemptID {
-                    session.codexSteerAckTracker.cancel(attemptID: codexAttemptID)
+                    AgentSessionComposerSubmitRuntime.cancelCodexInput(codexAttemptID, for: session)
                 }
             }
 
             try Task.checkCancellation()
             guard isOriginalDispatchWriterCurrent(), session.currentRestorationBindingToken == dispatchBindingToken else {
                 if let codexAttemptID {
-                    session.codexSteerAckTracker.cancel(attemptID: codexAttemptID)
+                    AgentSessionComposerSubmitRuntime.cancelCodexInput(codexAttemptID, for: session)
                 }
                 throw MCPError.invalidParams("The session changed. Retry the turn.")
             }
             var submission: UserTurnSubmissionResult
             var pendingSwitchSubmission: Task<UserTurnSubmissionResult, Never>?
-            session.isMCPInstructionDispatchInProgress = true
+            AgentSessionComposerSubmitRuntime.beginMCPInstructionDispatch(for: session)
             defer {
-                session.isMCPInstructionDispatchInProgress = false
+                AgentSessionComposerSubmitRuntime.finishMCPInstructionDispatch(for: session)
             }
             submission = withMCPWorkflowOverride(session: session, workflow: workflow) {
                 if let nativePreparedTurn {
@@ -1283,7 +1263,7 @@ extension AgentModeViewModel {
                 Self.steeringDebugLog("[AgentRunSteeringWake] mcpDispatch submitted sessionID=\(sessionID) delivery=\(delivery.rawValue) runState=\(session.runState.rawValue) isActiveDispatch=\(delivery.isActiveRunDispatch) runID=\(String(describing: session.runID))")
                 if let codexAttemptID {
                     try await startQueuedProviderSteeringForMCPDispatch(delivery: delivery, session: session, scope: originalScope)
-                    session.codexSteerAckTracker.authorizeDispatch(attemptID: codexAttemptID)
+                    AgentSessionComposerSubmitRuntime.authorizeCodexInput(codexAttemptID, for: session)
                     delivery = try await awaitCodexSteerAck(session: session, attemptID: codexAttemptID)
                     let didWake: Bool
                     if let activeDispatchWakeIdentity {
@@ -1336,7 +1316,7 @@ extension AgentModeViewModel {
                 return delivery
             case let .blocked(message):
                 if let codexAttemptID {
-                    session.codexSteerAckTracker.cancel(attemptID: codexAttemptID)
+                    AgentSessionComposerSubmitRuntime.cancelCodexInput(codexAttemptID, for: session)
                 }
                 throw MCPError.invalidParams(message.isEmpty ? "Unable to deliver the instruction." : message)
             }

@@ -55,19 +55,65 @@ extension AgentModeViewModel {
         return makeRunCancelTarget(tabID: tabID, session: session)
     }
 
+    /// Single read-only value adapter for composer projections; ready for `AgentSessionDirectory`.
+    func composerSessionSnapshot(for tabID: UUID, session explicitSession: TabSession? = nil) -> AgentComposerSessionSnapshot? {
+        guard let session = explicitSession ?? sessions[tabID] else { return nil }
+        return AgentComposerSessionSnapshot(
+            tabID: session.tabID,
+            selectedAgent: session.selectedAgent,
+            selectedModelRaw: session.selectedModelRaw,
+            selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
+            runState: session.runState,
+            isMCPControlledOrOriginated: session.isMCPOriginated || session.mcpControlContext != nil,
+            imageAttachmentNotice: session.imageAttachmentNotice,
+            pendingFileAttachments: session.pendingFileAttachments,
+            pendingTaggedFileAttachments: session.pendingTaggedFileAttachments,
+            permissionProfile: session.permissionProfile,
+            parentSessionID: session.parentSessionID,
+            autoEditEnabled: session.autoEditEnabled,
+            draftText: session.draftText,
+            hasSelectedWorkflow: session.selectedWorkflow != nil,
+            acpModelParameterSelections: session.acpModelParameterSelections,
+            bindingTransitionInProgress: session.bindingTransitionInProgress,
+            isCodexComputerUseArmed: session.isCodexComputerUseArmed,
+            isCodexComputerUseBusy: session.codexComputerUseArmingRequestID != nil
+                || !session.codexComputerUseOwnershipTransitionHolds.isEmpty,
+            hasComposerStartCancellation: session.composerStartCancellation != nil,
+            operationAdmissionFailureMessage: session.operationAdmissionFailureMessage,
+            isPreparingInitialWorktree: session.isPreparingInitialWorktree,
+            isChangingExecutionLocation: session.isChangingExecutionLocation,
+            isOwnedByCurrentViewModel: sessions[session.tabID] === session,
+            claudeEffortLevel: claudeCoordinator.displayedClaudeEffortLevel(for: session),
+            canQueueWhileRunning: canQueueComposerMessage(for: session),
+            queuedMessages: session.userQueuedComposerMessages {
+                self.canPromoteQueuedComposerMessage($0, for: session)
+            }
+        )
+    }
+
     func makeComposerProps(tabID: UUID? = nil) -> AgentComposerProps {
         AgentComposerProjection.props(vm: self, subject: .currentTab, tabID: tabID)
     }
 
     /// Pure presentation: no companion lookup, configuration IO, or permission probing.
     func computerUseComposerProps(session: AgentTabSession?) -> AgentComputerUseComposerProps {
-        guard let session, session.selectedAgent == .codexExec, session.parentSessionID == nil,
-              sessions[session.tabID] === session,
-              !session.bindingTransitionInProgress else { return .hidden }
+        guard let session, let snapshot = composerSessionSnapshot(for: session.tabID, session: session) else {
+            return .hidden
+        }
+        return computerUseComposerProps(snapshot: snapshot)
+    }
+
+    func computerUseComposerProps(snapshot: AgentComposerSessionSnapshot?) -> AgentComputerUseComposerProps {
+        guard let snapshot,
+              snapshot.selectedAgent == .codexExec,
+              snapshot.parentSessionID == nil,
+              snapshot.isOwnedByCurrentViewModel,
+              !snapshot.bindingTransitionInProgress
+        else { return .hidden }
         return .init(
             isVisible: true,
-            isOn: session.isCodexComputerUseArmed,
-            isBusy: session.codexComputerUseArmingRequestID != nil || !session.codexComputerUseOwnershipTransitionHolds.isEmpty
+            isOn: snapshot.isCodexComputerUseArmed,
+            isBusy: snapshot.isCodexComputerUseBusy
         )
     }
 
@@ -190,6 +236,13 @@ extension AgentModeViewModel {
     /// Single-authority explanation for why Send is currently unavailable for this tab.
     /// Read-only: never allocates or mutates a `TabSession`.
     func composerSubmitDisabledReason(tabID: UUID?, session: TabSession?) -> String? {
+        composerSubmitDisabledReason(
+            tabID: tabID,
+            snapshot: tabID.flatMap { composerSessionSnapshot(for: $0, session: session) }
+        )
+    }
+
+    func composerSubmitDisabledReason(tabID: UUID?, snapshot: AgentComposerSessionSnapshot?) -> String? {
         if refusedWorkspaceActivationOwner != nil {
             return Self.workspaceActivationFailureMessage
         }
@@ -201,20 +254,19 @@ extension AgentModeViewModel {
         if workspaceSwitchInFlight, (expectedInitialStartLocation ?? .local) == .local {
             return "Wait for this workspace to finish loading."
         }
-        let resolvedSession = session ?? sessions[tabID]
-        if resolvedSession?.composerStartCancellation != nil {
+        if snapshot?.hasComposerStartCancellation == true {
             return nil
         }
-        if let message = resolvedSession?.operationAdmissionFailureMessage {
+        if let message = snapshot?.operationAdmissionFailureMessage {
             return message
         }
-        if resolvedSession == nil, explicitActiveSessionID(for: tabID) != nil {
+        if snapshot == nil, explicitActiveSessionID(for: tabID) != nil {
             return TabSession.loadingAdmissionFailureMessage
         }
-        if resolvedSession?.isPreparingInitialWorktree == true {
+        if snapshot?.isPreparingInitialWorktree == true {
             return "Wait for worktree preparation to finish."
         }
-        if resolvedSession?.isChangingExecutionLocation == true {
+        if snapshot?.isChangingExecutionLocation == true {
             return "Wait for execution location changes to finish."
         }
         return nil

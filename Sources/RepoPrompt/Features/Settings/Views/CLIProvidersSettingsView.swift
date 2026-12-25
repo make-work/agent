@@ -345,78 +345,29 @@ struct CLIProvidersSettingsView: View {
         )
     }
 
-    // MARK: - Inline Direct-Provider Permissions
+    // MARK: - Direct-Provider Permissions Summary
 
-    @ViewBuilder
-    func directProviderInlineControls(for providerID: AgentProviderBindingID) -> some View {
-        if let binding = providerPermissionsVM.controlsBinding(for: providerID) {
-            let hasToolRuntimeOptions = binding.codexTools != nil || binding.claudeTools != nil
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "lock.shield")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(hasToolRuntimeOptions ? "Permissions & Runtime" : "Permissions")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.secondary)
-                        Text("Direct Agent settings. Sub-agent policy remains in Agent Permissions.")
-                            .font(.caption)
-                            .foregroundColor(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 8)
-                    if onNavigate != nil {
-                        Button {
-                            onNavigate?(.agentPermissions)
-                        } label: {
-                            Label("Open Agent Permissions", systemImage: "arrow.up.forward.app")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                AgentProviderPermissionLevelSection(
-                    binding: binding.permission,
-                    onSelectPermissionLevel: { providerPermissionsVM.setPermissionLevel($0) }
-                )
-
-                if hasToolRuntimeOptions {
-                    AgentProviderToolsRuntimeControls(
-                        providerID: providerID,
-                        binding: binding,
-                        onApplyCodexToolSettingMutation: {
-                            providerPermissionsVM.applyCodexToolSettingMutation($0)
-                        },
-                        onApplyClaudeToolSettingMutation: {
-                            providerPermissionsVM.applyClaudeToolSettingMutation($0)
-                        }
-                    )
-                }
-            }
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.secondary.opacity(0.05))
-            .cornerRadius(6)
-        } else {
-            permissionControlsUnavailableRow()
-        }
-    }
-
-    func permissionControlsUnavailableRow() -> some View {
-        HStack(alignment: .center, spacing: 8) {
+    func directProviderPermissionsSummaryRow(for providerID: AgentProviderBindingID) -> some View {
+        let summary = providerPermissionsVM.directPermissionSummary(for: providerID)
+        return HStack(alignment: .center, spacing: 8) {
             Image(systemName: "lock.shield")
                 .font(.system(size: 11))
-                .foregroundColor(.secondary)
-            Text("Provider-native controls are unavailable in this context.")
-                .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundColor(summary.isWarning ? .orange : .secondary)
+            HStack(spacing: 4) {
+                Text("\(summary.label):")
+                    .foregroundColor(.secondary)
+                Text(summary.levelTitle)
+                    .foregroundColor(summary.isWarning ? .orange : .primary)
+                    .fontWeight(summary.isWarning ? .medium : .regular)
+            }
+            .font(.caption)
+            .lineLimit(1)
+            .truncationMode(.tail)
             Spacer(minLength: 8)
-            if onNavigate != nil {
+            if let onNavigate {
                 Button {
-                    onNavigate?(.agentPermissions)
+                    AgentPermissionsScopeRouter.shared.requestScope(.directAgents)
+                    onNavigate(.agentPermissions)
                 } label: {
                     Label("Open Agent Permissions", systemImage: "arrow.up.forward.app")
                         .font(.caption)
@@ -425,7 +376,8 @@ struct CLIProvidersSettingsView: View {
                 .controlSize(.small)
             }
         }
-        .padding(8)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.05))
         .cornerRadius(6)
@@ -467,7 +419,7 @@ struct CLIProvidersSettingsView: View {
                         .buttonStyle(CustomButtonStyle())
                     }
 
-                    directProviderInlineControls(for: .claude)
+                    directProviderPermissionsSummaryRow(for: .claude)
 
                     Text("Routing GLM models through claude? See CC Zai below.")
                         .font(.caption)
@@ -477,11 +429,6 @@ struct CLIProvidersSettingsView: View {
                     // Advanced prompt settings — tucked away
                     claudeCodePromptSettingsDisclosure
                 } else {
-                    Text("Permissions and runtime controls appear here after Claude Code is connected.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
                     // Not connected — show connect action
                     HStack(spacing: 10) {
                         Button(action: { testClaudeCodeConnection() }) {

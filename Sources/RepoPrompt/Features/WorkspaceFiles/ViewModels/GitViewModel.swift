@@ -194,32 +194,28 @@ final class GitViewModel: ObservableObject {
         rootUpdateTask = Task { [weak self, statusActor, rootFolders, rootPaths, standardizedRootPaths, standardizedPathByRootPath, generation, inclusionMode] in
             try? await Task.sleep(nanoseconds: 150_000_000)
             guard !Task.isCancelled else { return }
-            let currentInclusionMode = await MainActor.run {
-                self?.gitDiffInclusionMode ?? inclusionMode
-            }
+            let currentInclusionMode = self?.gitDiffInclusionMode ?? inclusionMode
 
             // Ensure the actor has the current inclusion policy before a selected-root change can refresh.
             await statusActor.setInclusionMode(currentInclusionMode)
             let detections = await statusActor.updateRoots(rootPaths)
             guard !Task.isCancelled else { return }
 
-            let updateResult = await MainActor.run { [weak self] () -> (isCurrent: Bool, selectedRootPath: String?) in
-                guard let self else { return (false, nil) }
-                guard generation == rootUpdateGeneration else { return (false, nil) }
-                guard standardizedRootPaths == lastVisibleRootPaths else { return (false, nil) }
+            guard let self,
+                  generation == rootUpdateGeneration,
+                  standardizedRootPaths == lastVisibleRootPaths
+            else { return }
 
-                applyRootDetections(detections, standardizedPathByRootPath: standardizedPathByRootPath)
+            applyRootDetections(detections, standardizedPathByRootPath: standardizedPathByRootPath)
 
-                let gitFolders = gitEnabledRootFolders
-                if selectedRootFolder == nil ||
-                    !gitFolders.contains(where: { $0.id == self.selectedRootFolder?.id })
-                {
-                    selectedRootFolder = gitFolders.first ?? rootFolders.first
-                }
-                return (true, selectedRootFolder?.fullPath)
+            let gitFolders = gitEnabledRootFolders
+            if selectedRootFolder == nil ||
+                !gitFolders.contains(where: { $0.id == self.selectedRootFolder?.id })
+            {
+                selectedRootFolder = gitFolders.first ?? rootFolders.first
             }
-            guard updateResult.isCurrent else { return }
-            await statusActor.setSelectedRoot(updateResult.selectedRootPath)
+            let selectedRootPath = selectedRootFolder?.fullPath
+            await statusActor.setSelectedRoot(selectedRootPath)
         }
     }
 

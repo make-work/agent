@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -12,15 +13,72 @@ package final class AgentSessionRuntimeStore {
     package let deletionStatus: @MainActor (UUID) -> AgentSessionDeletionStatus
     private let reconcileContextWindow: @MainActor (AgentTabSession) -> Void
     private let configureScope: @MainActor (Scope) -> Void
+    /// Read-only main-thread snapshot for UI rows, badges, and titles. Updated in coalesced
+    /// batches; never consulted by writer resolution, settlement, or command admission.
+    package nonisolated let directory: AgentSessionDirectory
+
+    /// Value facts describing a retained independent host eligible for the background-projects menu.
+    // swiftformat:disable:next redundantSendable
+    package struct BackgroundProjectHostInfo: Equatable, Sendable {
+        package let workspaceID: UUID
+        package let workspaceName: String
+        package let lastPresentedAt: Date?
+
+        package init(workspaceID: UUID, workspaceName: String, lastPresentedAt: Date?) {
+            self.workspaceID = workspaceID
+            self.workspaceName = workspaceName
+            self.lastPresentedAt = lastPresentedAt
+        }
+    }
+
+    /// Any-thread read-only projection of one retained host for main-thread UI and app-lifecycle checks.
+    /// Carries no live session or host reference and never decides command admission.
+    // swiftformat:disable:next redundantSendable
+    package struct BackgroundProjectHostSnapshot: Equatable, Sendable {
+        package let scopeID: UUID
+        package let workspaceID: UUID
+        package let workspaceName: String
+        package let lastPresentedAt: Date?
+        package let hasBoundSessions: Bool
+        package let hasRunningBoundSession: Bool
+
+        package init(
+            scopeID: UUID,
+            workspaceID: UUID,
+            workspaceName: String,
+            lastPresentedAt: Date?,
+            hasBoundSessions: Bool,
+            hasRunningBoundSession: Bool
+        ) {
+            self.scopeID = scopeID
+            self.workspaceID = workspaceID
+            self.workspaceName = workspaceName
+            self.lastPresentedAt = lastPresentedAt
+            self.hasBoundSessions = hasBoundSessions
+            self.hasRunningBoundSession = hasRunningBoundSession
+        }
+    }
+
+    private struct BackgroundProjectHostsState: Sendable {
+        var hostsByScopeID: [UUID: BackgroundProjectHostSnapshot] = [:]
+        var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    }
+
+    private nonisolated static let sharedUnsettledExecutionLock = OSAllocatedUnfairLock(initialState: false)
+    private var mirrorsSharedUnsettledExecutionSnapshot = false
+    private nonisolated let unsettledExecutionLock = OSAllocatedUnfairLock(initialState: false)
+    private nonisolated let backgroundProjectHostsLock = OSAllocatedUnfairLock(initialState: BackgroundProjectHostsState())
 
     package init(
         deletionStatus: @escaping @MainActor (UUID) -> AgentSessionDeletionStatus,
         reconcileContextWindow: @escaping @MainActor (AgentTabSession) -> Void,
-        configureScope: @escaping @MainActor (Scope) -> Void = { _ in }
+        configureScope: @escaping @MainActor (Scope) -> Void = { _ in },
+        directory: AgentSessionDirectory = AgentSessionDirectory()
     ) {
         self.deletionStatus = deletionStatus
         self.reconcileContextWindow = reconcileContextWindow
         self.configureScope = configureScope
+        self.directory = directory
     }
 
     package enum Unavailable: Equatable {
@@ -217,35 +275,36 @@ package final class AgentSessionRuntimeStore {
     /// save, and observation without pulling app sub-runtimes into `RepoPromptAgentRuntime`.
     @MainActor
     package struct ScopeAppHooks {
-        package var retainedCarrierSessionID: () -> UUID? = { nil }
-        package var applyPermissionProfileChange: (AgentTabSession) -> Void = { _ in }
-        package var installSessionStateObservation: (AgentTabSession) -> Void = { _ in }
-        package var adoptReadyApprovalPayload: (AgentTabSession) -> Void = { _ in }
-        package var providerSwitchBlocksSave: (AgentTabSession) -> Bool = { _ in false }
-        package var protectQueuedFiles: (AgentTabSession, UUID) -> ((Bool) -> Void)? = { _, _ in nil }
-        package var pendingAttachmentSweepProtection: () -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>) = { ([], []) }
-        package var hasPendingAttachmentRetention: () -> Bool = { false }
-        package var hasPendingAttachmentRetentionForSession: (AgentTabSession) -> Bool = { _ in false }
-        package var hasPendingWorktreeTransitions: () -> Bool = { false }
-        package var hasPendingInteractionEffects: () -> Bool = { false }
-        package var hasPendingInteractionEffectsForSession: (AgentTabSession) -> Bool = { _ in false }
-        package var hasPendingLinkSendOrStopEffects: () -> Bool = { false }
-        package var hasPendingLinkSelfCompactEffects: () -> Bool = { false }
-        package var hasPendingLinkEffectsForSession: (ObjectIdentifier) -> Bool = { _ in false }
-        package var hasInstalledLinkOrExecutionOwner: () -> Bool = { false }
-        package var providerSwitchTerminalIsSettled: (AgentTabSession) -> Bool = { _ in false }
-        package var hasBlockingContextBuilderRun: (ObjectIdentifier) -> Bool = { _ in false }
-        package var shouldCheckDetachedFinalSaveFailureOnSettlement: () -> Bool = { false }
-        package var onObservedMCPStateChange: (AgentTabSession) -> Void = { _ in }
-        package var onSignalMCPInstructionDelivered: (AgentTabSession) async -> Void = { _ in }
-        package var drainAttachmentRetention: () async -> Void = {}
-        package var drainAttachmentRetentionForSession: (AgentTabSession) async -> Void = { _ in }
-        package var drainInteractionEffects: () async -> Void = {}
-        package var drainInteractionEffectsForSession: (AgentTabSession) async -> Void = { _ in }
-        package var drainLinkSendAndStopEffects: () async -> Void = {}
+        package var retainedCarrierSessionID: @MainActor () -> UUID? = { nil }
+        package var applyPermissionProfileChange: @MainActor (AgentTabSession) -> Void = { _ in }
+        package var installSessionStateObservation: @MainActor (AgentTabSession) -> Void = { _ in }
+        package var adoptReadyApprovalPayload: @MainActor (AgentTabSession) -> Void = { _ in }
+        package var providerSwitchBlocksSave: @MainActor (AgentTabSession) -> Bool = { _ in false }
+        package var protectQueuedFiles: @MainActor (AgentTabSession, UUID) -> ((Bool) -> Void)? = { _, _ in nil }
+        package var pendingAttachmentSweepProtection: @MainActor () -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>) = { ([], []) }
+        package var hasPendingAttachmentRetention: @MainActor () -> Bool = { false }
+        package var hasPendingAttachmentRetentionForSession: @MainActor (AgentTabSession) -> Bool = { _ in false }
+        package var hasPendingWorktreeTransitions: @MainActor () -> Bool = { false }
+        package var hasPendingInteractionEffects: @MainActor () -> Bool = { false }
+        package var hasPendingInteractionEffectsForSession: @MainActor (AgentTabSession) -> Bool = { _ in false }
+        package var hasPendingLinkSendOrStopEffects: @MainActor () -> Bool = { false }
+        package var hasPendingLinkSelfCompactEffects: @MainActor () -> Bool = { false }
+        package var hasPendingLinkEffectsForSession: @MainActor (ObjectIdentifier) -> Bool = { _ in false }
+        package var hasInstalledLinkOrExecutionOwner: @MainActor () -> Bool = { false }
+        package var providerSwitchTerminalIsSettled: @MainActor (AgentTabSession) -> Bool = { _ in false }
+        package var hasBlockingContextBuilderRun: @MainActor (ObjectIdentifier) -> Bool = { _ in false }
+        package var shouldCheckDetachedFinalSaveFailureOnSettlement: @MainActor () -> Bool = { false }
+        package var onObservedMCPStateChange: @MainActor (AgentTabSession) -> Void = { _ in }
+        package var onSignalMCPInstructionDelivered: @MainActor (AgentTabSession) async -> Void = { _ in }
+        package var drainAttachmentRetention: @MainActor () async -> Void = {}
+        package var drainAttachmentRetentionForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
+        package var drainInteractionEffects: @MainActor () async -> Void = {}
+        package var drainInteractionEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
+        package var drainLinkSendAndStopEffects: @MainActor () async -> Void = {}
         package var drainLinkSendEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
         package var drainLinkStopEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
-        package var drainWorktreeTransitions: () async -> Void = {}
+        package var drainWorktreeTransitions: @MainActor () async -> Void = {}
+        package var backgroundProjectHostInfo: @MainActor () -> BackgroundProjectHostInfo? = { nil }
 
         package init() {}
     }
@@ -262,12 +321,13 @@ package final class AgentSessionRuntimeStore {
     // Only index membership. The installed session remains the sole source of run state.
     private var scopeIDsBySessionID: [UUID: Set<UUID>] = [:]
     var writerChanges = WriterChanges()
+    nonisolated let checkouts = OSAllocatedUnfairLock(initialState: [UUID: AgentSessionCheckout]())
 
     /// Only outstanding startup projections, keyed like writer invalidation. Withdraw synchronously,
     /// before the coalesced presentation signal, including when another scope claims this ID.
-    private var startupWithdrawals: [UUID: () -> Void] = [:]
+    private var startupWithdrawals: [UUID: @MainActor () -> Void] = [:]
 
-    package func observeStartupWriter(sessionID: UUID, withdraw: @escaping () -> Void) {
+    package func observeStartupWriter(sessionID: UUID, withdraw: @escaping @MainActor () -> Void) {
         withdrawStartupCatalog(sessionID: sessionID)
         startupWithdrawals[sessionID] = withdraw
     }
@@ -282,9 +342,138 @@ package final class AgentSessionRuntimeStore {
         invalidateWriterRunState(sessionID: sessionID)
     }
 
+    private func cleanupDeallocatedScope(_ id: UUID, sessionIDs: [UUID], hadSessions: Bool) {
+        if scopes[id]?.value == nil {
+            scopes.removeValue(forKey: id)
+        }
+        removeBackgroundProjectHostSnapshot(scopeID: id)
+        for sessionID in sessionIDs {
+            removeScope(id, from: sessionID)
+        }
+        if !sessionIDs.isEmpty {
+            enqueueDirectoryUpdates(forSessionIDs: sessionIDs)
+        }
+        if hadSessions {
+            noteWriterBindingsChanged()
+        }
+        refreshUnsettledExecutionSnapshot()
+    }
+
+    package func noteDeletionStatusChanged(forSessionID sessionID: UUID) {
+        invalidateWriterRunState(sessionID: sessionID)
+        enqueueDirectoryUpdates(forSessionIDs: [sessionID])
+        refreshUnsettledExecutionSnapshot()
+    }
+
+    /// Marks this store as the process-shared store so `sharedHasUnsettledAgentExecutionSnapshot()`
+    /// stays mirrored for any-thread lifecycle queries.
+    package func registerAsSharedInstance() {
+        mirrorsSharedUnsettledExecutionSnapshot = true
+        refreshUnsettledExecutionSnapshot()
+    }
+
+    /// Authoritative settlement check across retained drains and retained hosts.
+    package var hasUnsettledAgentExecution: Bool {
+        if drainingHosts.values.contains(where: { $0.outcome != .released }) { return true }
+        return scopes.values.contains { reference in
+            guard reference.retainedHostStorage != nil, let scope = reference.value else { return false }
+            return scope.hasPendingHostEffects
+                || scope.sessions.values.contains { !scope.settlement(for: $0).isSettled }
+        }
+    }
+
+    /// Any-thread read-only snapshot of whether any retained drain or retained host has unsettled work.
+    package nonisolated var hasUnsettledAgentExecutionSnapshot: Bool {
+        unsettledExecutionLock.withLock { $0 }
+    }
+
+    /// Shared-store any-thread read-only snapshot for `AppDelegate` / window-close checks.
+    package nonisolated static func sharedHasUnsettledAgentExecutionSnapshot() -> Bool {
+        sharedUnsettledExecutionLock.withLock { $0 }
+    }
+
+    package func refreshUnsettledExecutionSnapshot() {
+        let unsettled = hasUnsettledAgentExecution
+        unsettledExecutionLock.withLock { $0 = unsettled }
+        if mirrorsSharedUnsettledExecutionSnapshot {
+            Self.sharedUnsettledExecutionLock.withLock { $0 = unsettled }
+        }
+    }
+
+    /// Any-thread read-only snapshot of retained hosts eligible for background-project presentation.
+    package nonisolated func backgroundProjectHostSnapshots() -> [BackgroundProjectHostSnapshot] {
+        backgroundProjectHostsLock.withLock { Array($0.hostsByScopeID.values) }
+    }
+
+    /// Observe retained background-project host changes from any actor without Combine or main-queue hops.
+    package nonisolated func observeBackgroundProjectHostChanges() -> AsyncStream<Void> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        continuation.onTermination = { [weak self] _ in
+            self?.backgroundProjectHostsLock.withLock { state in
+                state.observers[id] = nil
+            }
+        }
+        backgroundProjectHostsLock.withLock { state in
+            state.observers[id] = continuation
+        }
+        return stream
+    }
+
+    private func refreshBackgroundProjectHostSnapshot(for scope: Scope) {
+        let next: BackgroundProjectHostSnapshot?
+        if scopes[scope.id]?.retainedHostStorage != nil,
+           let info = scope.appHooks.backgroundProjectHostInfo()
+        {
+            var hasBoundSessions = false
+            var hasRunningBoundSession = false
+            for session in scope.sessions.values where session.activeAgentSessionID != nil {
+                hasBoundSessions = true
+                if session.runState.isActive {
+                    hasRunningBoundSession = true
+                    break
+                }
+            }
+            next = BackgroundProjectHostSnapshot(
+                scopeID: scope.id,
+                workspaceID: info.workspaceID,
+                workspaceName: info.workspaceName,
+                lastPresentedAt: info.lastPresentedAt,
+                hasBoundSessions: hasBoundSessions,
+                hasRunningBoundSession: hasRunningBoundSession
+            )
+        } else {
+            next = nil
+        }
+        let observersToNotify = backgroundProjectHostsLock.withLock { state -> [AsyncStream<Void>.Continuation] in
+            let previous = state.hostsByScopeID[scope.id]
+            guard previous != next else { return [] }
+            state.hostsByScopeID[scope.id] = next
+            return Array(state.observers.values)
+        }
+        for observer in observersToNotify {
+            observer.yield(())
+        }
+    }
+
+    private func removeBackgroundProjectHostSnapshot(scopeID: UUID) {
+        let observersToNotify = backgroundProjectHostsLock.withLock { state -> [AsyncStream<Void>.Continuation] in
+            guard state.hostsByScopeID.removeValue(forKey: scopeID) != nil else { return [] }
+            return Array(state.observers.values)
+        }
+        for observer in observersToNotify {
+            observer.yield(())
+        }
+    }
+
     package struct WriterRunState: Equatable {
         package let identity: WriterIdentity
         package let state: AgentSessionRunState
+
+        package init(identity: WriterIdentity, state: AgentSessionRunState) {
+            self.identity = identity
+            self.state = state
+        }
     }
 
     package func writerRunState(workspaceID: UUID, tabID: UUID, sessionID: UUID) -> WriterRunState? {
@@ -369,6 +558,8 @@ package final class AgentSessionRuntimeStore {
     package func retainDrain(_ drain: AgentSessionHostDrainRuntime, for scope: Scope) {
         precondition(drainingHosts[scope.id] == nil)
         drainingHosts[scope.id] = drain
+        refreshBackgroundProjectHostSnapshot(for: scope)
+        refreshUnsettledExecutionSnapshot()
     }
 
     package func retainedDrain(for scope: Scope) -> AgentSessionHostDrainRuntime? {
@@ -382,12 +573,16 @@ package final class AgentSessionRuntimeStore {
             scopes[scope.id]?.retainedHostStorage = nil
         }
         drainingHosts[scope.id] = nil
+        refreshBackgroundProjectHostSnapshot(for: scope)
+        refreshUnsettledExecutionSnapshot()
     }
 
     package func retainExecutableHostStorage(_ host: AnyObject, for scope: Scope) {
         precondition(scopes[scope.id]?.value === scope)
         precondition(scopes[scope.id]?.retainedHostStorage == nil || scopes[scope.id]?.retainedHostStorage === host)
         scopes[scope.id]?.retainedHostStorage = host
+        refreshBackgroundProjectHostSnapshot(for: scope)
+        refreshUnsettledExecutionSnapshot()
     }
 
     /// Shutdown/lifetime composition snapshots the same executable owners that ordinary
@@ -437,6 +632,7 @@ package final class AgentSessionRuntimeStore {
                 store.laneArchiveTargets[target.sessionID] = target
             }
             isHeld = true
+            store.enqueueDirectoryUpdates(forSessionIDs: targets.map(\.sessionID))
             return true
         }
 
@@ -446,6 +642,7 @@ package final class AgentSessionRuntimeStore {
                 store.laneArchiveTargets.removeValue(forKey: target.sessionID)
             }
             isHeld = false
+            store.enqueueDirectoryUpdates(forSessionIDs: targets.map(\.sessionID))
         }
     }
 
@@ -464,8 +661,8 @@ package final class AgentSessionRuntimeStore {
     }
 
     #if DEBUG
-        package var test_onWriterResolution: (() -> Void)?
-        package var test_onWriterScopeVisit: (() -> Void)?
+        package var test_onWriterResolution: (@MainActor () -> Void)?
+        package var test_onWriterScopeVisit: (@MainActor () -> Void)?
     #endif
 
     package func resolveWriter(sessionID: UUID, expectedWorkspaceID: UUID? = nil) -> WriterResolution {
@@ -559,12 +756,150 @@ package final class AgentSessionRuntimeStore {
         return (sessionIDs, paths)
     }
 
+    private func hasOtherIndexedClaim(sessionID: UUID, scope: Scope, session: AgentTabSession) -> Bool {
+        guard let ids = scopeIDsBySessionID[sessionID] else { return false }
+        return ids.contains { candidateScopeID in
+            guard let owner = scopes[candidateScopeID]?.value else { return false }
+            return owner.liveSessionTabIDs(for: sessionID).contains { tabID in
+                owner !== scope || owner.sessions[tabID] !== session
+            }
+        }
+    }
+
+    private func makeDirectoryEntry(for session: AgentTabSession, in scope: Scope) -> AgentSessionDirectory.Entry {
+        let sessionID = session.activeAgentSessionID
+        let binding = session.persistentSessionBindingIdentity
+        let incarnationID = scope.incarnations.claim(for: session.tabID)?.incarnationID
+        let isConflicting = sessionID.map { hasOtherIndexedClaim(sessionID: $0, scope: scope, session: session) } ?? false
+        let isLaneArchiving = sessionID.map { laneArchiveTargets[$0] != nil } ?? false
+        let isRetiring = scope.isRetiring || scope.sessionRemovalDrains[ObjectIdentifier(session)] != nil
+        let isUniqueLiveWriter: Bool
+        if let sessionID,
+           let binding,
+           binding.workspaceID != nil,
+           !session.bindingTransitionInProgress,
+           session.currentRestorationBindingToken != nil,
+           incarnationID != nil,
+           !isConflicting,
+           !isRetiring,
+           !scope.isAwaitingWorkspaceAdoption,
+           deletionStatus(sessionID) == .live
+        {
+            isUniqueLiveWriter = true
+        } else {
+            isUniqueLiveWriter = false
+        }
+        let isRetainedChild = sessionID != nil && scope.appHooks.retainedCarrierSessionID() == sessionID
+        let hasPendingInteraction = session.waitingPrompt != nil
+            || session.pendingApproval != nil
+            || session.pendingAskUser != nil
+            || session.pendingUserInputRequest != nil
+            || session.pendingCodexHookReview != nil
+            || session.pendingPermissionsRequest != nil
+            || session.pendingMCPElicitationRequest != nil
+            || session.pendingApplyEditsReview != nil
+            || session.pendingWorktreeMergeReview != nil
+        return AgentSessionDirectory.Entry(
+            scopeID: scope.id,
+            tabID: session.tabID,
+            sessionID: sessionID,
+            workspaceID: binding?.workspaceID,
+            bindingTabID: binding?.tabID,
+            incarnationID: incarnationID,
+            bindingGeneration: binding?.generation,
+            bindingTransitionGeneration: session.bindingTransitionGeneration,
+            isUniqueLiveWriter: isUniqueLiveWriter,
+            isConflicting: isConflicting,
+            isRetiring: isRetiring,
+            isLaneArchiving: isLaneArchiving,
+            isAwaitingWorkspaceAdoption: scope.isAwaitingWorkspaceAdoption,
+            isRetainedChild: isRetainedChild,
+            title: scope.directoryTitle(for: session),
+            runState: session.runState,
+            runningStatusText: session.runningStatusText,
+            isMCPControlled: session.mcpControlContext != nil,
+            hasPendingInteraction: hasPendingInteraction,
+            hasLoadedPersistedState: session.hasLoadedPersistedState,
+            itemsIsEmpty: session.items.isEmpty,
+            transcriptTurnsIsEmpty: session.transcript.turns.isEmpty,
+            isUnsentForegroundDraft: session.localConversationOrigin == .foregroundDraft,
+            parentSessionID: session.parentSessionID,
+            createdByOverseerSessionID: session.createdByOverseerSessionID,
+            lastActivityAt: session.lastActivityAt,
+            lastUserMessageAt: session.lastUserMessageAt,
+            activeAgentRunStartedAt: session.activeAgentRunStartedAt,
+            agentKindRaw: session.selectedAgent.rawValue,
+            selectedModelRaw: session.selectedModelRaw,
+            worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
+            activeWorktreeMergeSummaries: session.worktreeMergeOperations.activeWorktreeMergeSummaries.map(AgentSessionDirectory.MergeSummary.init)
+        )
+    }
+
+    private func enqueueDirectoryBatch(
+        scope: Scope? = nil,
+        tabIDs: [UUID] = [],
+        affectedSessionIDs: [UUID] = []
+    ) {
+        var visitedKeys: Set<AgentSessionDirectory.EntryKey> = []
+        var upserts: [AgentSessionDirectory.Entry] = []
+        var removals: [AgentSessionDirectory.EntryKey] = []
+
+        if let scope {
+            for tabID in tabIDs {
+                let key = AgentSessionDirectory.EntryKey(scopeID: scope.id, tabID: tabID)
+                guard visitedKeys.insert(key).inserted else { continue }
+                if let session = scope.sessions[tabID] {
+                    upserts.append(makeDirectoryEntry(for: session, in: scope))
+                } else {
+                    removals.append(key)
+                }
+            }
+        }
+
+        for sessionID in Set(affectedSessionIDs) {
+            guard let claimantScopeIDs = scopeIDsBySessionID[sessionID] else { continue }
+            for claimantScopeID in claimantScopeIDs {
+                guard let claimantScope = scopes[claimantScopeID]?.value else { continue }
+                for tabID in claimantScope.liveSessionTabIDs(for: sessionID) {
+                    let key = AgentSessionDirectory.EntryKey(scopeID: claimantScope.id, tabID: tabID)
+                    guard visitedKeys.insert(key).inserted else { continue }
+                    if let session = claimantScope.sessions[tabID] {
+                        upserts.append(makeDirectoryEntry(for: session, in: claimantScope))
+                    } else {
+                        removals.append(key)
+                    }
+                }
+            }
+        }
+
+        if !upserts.isEmpty || !removals.isEmpty {
+            directory.enqueue(upserts: upserts, removals: removals)
+        }
+    }
+
+    private func enqueueDirectoryUpdates(forSessionIDs sessionIDs: [UUID]) {
+        enqueueDirectoryBatch(scope: nil, tabIDs: [], affectedSessionIDs: sessionIDs)
+    }
+
+    private func enqueueDirectoryUpdate(for session: AgentTabSession) {
+        var upserts: [AgentSessionDirectory.Entry] = []
+        for reference in scopes.values {
+            guard let scope = reference.value, scope.sessions[session.tabID] === session else { continue }
+            upserts.append(makeDirectoryEntry(for: session, in: scope))
+        }
+        if !upserts.isEmpty {
+            directory.enqueue(upserts: upserts)
+        }
+    }
+
     private func refreshBindingObservation(for session: AgentTabSession) {
         let owners = scopes.values.compactMap(\.value).filter { $0.sessions[session.tabID] === session }
         guard !owners.isEmpty else {
             session.withdrawStartupCatalog?()
             session.withdrawStartupCatalog = nil
             session.writerRunStateDidChange = nil
+            session.writerLiveStateDidChange = nil
+            session.checkoutDidChange = nil
             session.persistentSessionBindingDidChange = nil
             session.permissionProfileDidChange = nil
             session.workspaceAdoptionPending = { false }
@@ -587,18 +922,48 @@ package final class AgentSessionRuntimeStore {
             self?.withdrawStartupCatalog(sessionID: id)
         }
         session.writerRunStateDidChange = { [weak self, weak session] in
+            guard let self, let session else { return }
+            if let id = session.activeAgentSessionID {
+                invalidateWriterRunState(sessionID: id)
+            }
+            for reference in scopes.values {
+                guard let scope = reference.value, scope.sessions[session.tabID] === session else { continue }
+                refreshBackgroundProjectHostSnapshot(for: scope)
+            }
+            refreshUnsettledExecutionSnapshot()
+            enqueueDirectoryUpdate(for: session)
+        }
+        session.writerLiveStateDidChange = { [weak self] in
+            self?.notifyWriterLiveStateChanged()
+        }
+        session.checkoutDidChange = { [weak self, weak session] in
             guard let id = session?.activeAgentSessionID else { return }
-            self?.invalidateWriterRunState(sessionID: id)
+            self?.publishCheckout(of: id)
         }
         session.persistentSessionBindingDidChange = { [weak self, weak session] discardedRecovery in
             guard let self, let session else { return }
+            var affectedSessionIDs: Set<UUID> = []
+            var updatedScopes: [Scope] = []
             for reference in scopes.values {
                 guard let scope = reference.value, scope.sessions[session.tabID] === session else { continue }
                 if discardedRecovery {
                     scope.drafts.ledger.retireRecovery(tabID: session.tabID)
                 }
-                scope.updateLiveSessionBindingIndex(tabID: session.tabID)
+                let change = scope.updateLiveSessionBindingIndex(tabID: session.tabID, publishDirectory: false)
+                if let previous = change.previousSessionID { affectedSessionIDs.insert(previous) }
+                if let current = change.currentSessionID { affectedSessionIDs.insert(current) }
+                updatedScopes.append(scope)
             }
+            let affectedList = Array(affectedSessionIDs)
+            for (index, scope) in updatedScopes.enumerated() {
+                refreshBackgroundProjectHostSnapshot(for: scope)
+                enqueueDirectoryBatch(
+                    scope: scope,
+                    tabIDs: [session.tabID],
+                    affectedSessionIDs: index == 0 ? affectedList : []
+                )
+            }
+            refreshUnsettledExecutionSnapshot()
             noteWriterBindingsChanged()
         }
     }
@@ -700,15 +1065,14 @@ package final class AgentSessionRuntimeStore {
 
         deinit {
             detachedNotificationCleanup?()
-            // Weak scopes can disappear without an explicit removal. Reread after the last release.
-            if !sessions.isEmpty {
-                Task { [store] in await store.noteWriterBindingsChanged() }
-            }
+            // Weak scopes can disappear without an explicit removal. Clear directory entries and
+            // clean up reverse indices on the runtime store's actor.
+            let hadSessions = !sessions.isEmpty
             let ids = Array(incarnations.sessionIDs)
-            guard !ids.isEmpty else { return }
-            DispatchQueue.main.async { [weak store, id] in
-                for sessionID in ids {
-                    store?.removeScope(id, from: sessionID)
+            if hadSessions || !ids.isEmpty {
+                store.directory.enqueueScopeRemoval(scopeID: id)
+                Task { [weak store, id] in
+                    await store?.cleanupDeallocatedScope(id, sessionIDs: ids, hadSessions: hadSessions)
                 }
             }
         }
@@ -771,6 +1135,7 @@ package final class AgentSessionRuntimeStore {
             for id in incarnations.sessionIDs {
                 store.invalidateWriterRunState(sessionID: id)
             }
+            store.enqueueDirectoryBatch(scope: self, tabIDs: Array(sessions.keys), affectedSessionIDs: [])
         }
 
         package private(set) var isRetiring = false
@@ -790,6 +1155,7 @@ package final class AgentSessionRuntimeStore {
                 let drafts = AgentSessionPayloadBuilder.queuedDrafts(session) ?? []
                 let changed = drafts != session.composerState.recoveredQueue
                 session.composerState.retire(with: drafts)
+                session.takeDirectFollowUps()
                 if session.runLifecycle.queuedFollowUpReservation?.composerTurnID != nil {
                     session.mcpFollowUpRunPending = false
                 }
@@ -797,6 +1163,9 @@ package final class AgentSessionRuntimeStore {
                 if changed { session.isDirty = true }
             }
             presentation.notifyTranscriptReaders()
+            store.refreshBackgroundProjectHostSnapshot(for: self)
+            store.refreshUnsettledExecutionSnapshot()
+            store.enqueueDirectoryBatch(scope: self, tabIDs: Array(sessions.keys), affectedSessionIDs: [])
         }
 
         /// Legacy prepared-owner compatibility. Its existing callers have not installed the
@@ -851,13 +1220,55 @@ package final class AgentSessionRuntimeStore {
             return true
         }
 
-        package var sessionRemovalDrains: [ObjectIdentifier: AgentSessionHostDrainRuntime] = [:]
+        package var sessionRemovalDrains: [ObjectIdentifier: AgentSessionHostDrainRuntime] = [:] {
+            didSet {
+                let changedIDs = Set(oldValue.keys).symmetricDifference(sessionRemovalDrains.keys)
+                guard !changedIDs.isEmpty else { return }
+                let affectedTabs = sessions.values.compactMap { changedIDs.contains(ObjectIdentifier($0)) ? $0.tabID : nil }
+                if !affectedTabs.isEmpty {
+                    store.enqueueDirectoryBatch(scope: self, tabIDs: affectedTabs, affectedSessionIDs: [])
+                }
+                store.refreshUnsettledExecutionSnapshot()
+            }
+        }
+
         package private(set) var sessions: [UUID: AgentTabSession] = [:]
         private var releasedSessionTabIDs: Set<UUID> = []
+        private var directoryTitlesByTabID: [UUID: String] = [:]
         fileprivate var incarnations = AgentSessionIncarnationIndex()
 
         fileprivate init(store: AgentSessionRuntimeStore) {
             self.store = store
+        }
+
+        /// Supplies a plain display title value for the read-only directory without requiring
+        /// window callbacks on the runtime actor.
+        package func setDirectoryTitle(_ title: String?, forTabID tabID: UUID) {
+            let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+            guard directoryTitlesByTabID[tabID] != normalized else { return }
+            directoryTitlesByTabID[tabID] = normalized
+            if sessions[tabID] != nil {
+                store.enqueueDirectoryBatch(scope: self, tabIDs: [tabID], affectedSessionIDs: [])
+            }
+        }
+
+        fileprivate func directoryTitle(for session: AgentTabSession) -> String? {
+            directoryTitlesByTabID[session.tabID] ?? presentation.sessionDisplayName(for: session)
+        }
+
+        /// Refreshes this scope's lock-backed background-project and unsettled-execution snapshots
+        /// when host-level metadata (workspace name, lease, route closure, lastPresentedAt) changes.
+        package func noteBackgroundProjectHostChanged() {
+            store.refreshBackgroundProjectHostSnapshot(for: self)
+            store.refreshUnsettledExecutionSnapshot()
+        }
+
+        /// Enqueues a batched directory snapshot refresh for one installed session after
+        /// non-run-state UI metadata (such as badges, worktrees, or hydration state) changes.
+        package func noteDirectoryStateChanged(for session: AgentTabSession) {
+            guard sessions[session.tabID] === session else { return }
+            store.enqueueDirectoryBatch(scope: self, tabIDs: [session.tabID], affectedSessionIDs: [])
         }
 
         /// Install or replace one live session in this scope without cloning the entire map externally.
@@ -899,15 +1310,35 @@ package final class AgentSessionRuntimeStore {
                     }
                 }
             }
+            var changedTabIDs: Set<UUID> = []
+            var affectedSessionIDs: Set<UUID> = []
             for (tabID, session) in previous where sessions[tabID] !== session {
+                if sessions[tabID] == nil {
+                    directoryTitlesByTabID.removeValue(forKey: tabID)
+                }
                 store.refreshBindingObservation(for: session)
-                updateLiveSessionBindingIndex(tabID: tabID)
+                let change = updateLiveSessionBindingIndex(tabID: tabID, publishDirectory: false)
+                changedTabIDs.insert(tabID)
+                if let previousID = change.previousSessionID { affectedSessionIDs.insert(previousID) }
+                if let currentID = change.currentSessionID { affectedSessionIDs.insert(currentID) }
             }
             for (tabID, session) in sessions where previous[tabID] !== session {
                 store.refreshBindingObservation(for: session)
-                updateLiveSessionBindingIndex(tabID: tabID)
+                let change = updateLiveSessionBindingIndex(tabID: tabID, publishDirectory: false)
+                changedTabIDs.insert(tabID)
+                if let previousID = change.previousSessionID { affectedSessionIDs.insert(previousID) }
+                if let currentID = change.currentSessionID { affectedSessionIDs.insert(currentID) }
+            }
+            if !changedTabIDs.isEmpty || !affectedSessionIDs.isEmpty {
+                store.enqueueDirectoryBatch(
+                    scope: self,
+                    tabIDs: Array(changedTabIDs),
+                    affectedSessionIDs: Array(affectedSessionIDs)
+                )
             }
             presentation.refreshDetachedState()
+            store.refreshBackgroundProjectHostSnapshot(for: self)
+            store.refreshUnsettledExecutionSnapshot()
             noteSettlementChanged()
             store.noteWriterBindingsChanged()
         }
@@ -960,8 +1391,13 @@ package final class AgentSessionRuntimeStore {
             incarnations.tabIDs(for: sessionID)
         }
 
-        fileprivate func updateLiveSessionBindingIndex(tabID: UUID) {
-            if let previous = incarnations.claim(for: tabID)?.sessionID {
+        @discardableResult
+        fileprivate func updateLiveSessionBindingIndex(
+            tabID: UUID,
+            publishDirectory: Bool = true
+        ) -> (previousSessionID: UUID?, currentSessionID: UUID?) {
+            let previous = incarnations.claim(for: tabID)?.sessionID
+            if let previous {
                 incarnations.remove(tabID: tabID)
                 if incarnations.tabIDs(for: previous).isEmpty {
                     store.removeScope(id, from: previous)
@@ -971,14 +1407,27 @@ package final class AgentSessionRuntimeStore {
             }
             guard let session = sessions[tabID] else {
                 incarnations.remove(tabID: tabID)
-                return
+                if publishDirectory {
+                    var affected: [UUID] = []
+                    if let previous { affected.append(previous) }
+                    store.enqueueDirectoryBatch(scope: self, tabIDs: [tabID], affectedSessionIDs: affected)
+                }
+                return (previous, nil)
             }
-            incarnations.install(tabID: tabID, sessionID: session.activeAgentSessionID)
-            if let sessionID = session.activeAgentSessionID {
+            let current = session.activeAgentSessionID
+            incarnations.install(tabID: tabID, sessionID: current)
+            if let sessionID = current {
                 store.scopeIDsBySessionID[sessionID, default: []].insert(id)
                 store.invalidateWriterRunState(sessionID: sessionID)
             }
+            if publishDirectory {
+                var affected: [UUID] = []
+                if let previous { affected.append(previous) }
+                if let current { affected.append(current) }
+                store.enqueueDirectoryBatch(scope: self, tabIDs: [tabID], affectedSessionIDs: affected)
+            }
             noteSettlementChanged()
+            return (previous, current)
         }
     }
 }

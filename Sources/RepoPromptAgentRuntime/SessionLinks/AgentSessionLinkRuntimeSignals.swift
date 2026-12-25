@@ -5,7 +5,7 @@ import RepoPromptDomainRuntime
 /// advertisements may have changed without coupling `RepoPromptAgentRuntime` to `ServerNetworkManager`.
 @MainActor
 package enum AgentRuntimeCatalogAdvertisementSignal {
-    package static var onChange: ((UUID?) -> Void)?
+    package static var onChange: (@Sendable (UUID?) -> Void)?
 
     package static func didChange(sessionID: UUID? = nil) {
         onChange?(sessionID)

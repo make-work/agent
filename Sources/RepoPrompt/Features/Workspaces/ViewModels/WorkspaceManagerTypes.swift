@@ -111,10 +111,7 @@ enum PersistentFolderOpenResolution {
 @MainActor
 final class PendingPersistentWorkspaceCreation {
     let workspace: WorkspaceModel
-    var workspaceID: UUID {
-        workspace.id
-    }
-
+    let workspaceID: UUID
     let operationID: UUID
     private let creationTask: Task<DomainCommandOutcome, Error>
     private var joinWaiters: [UUID: CheckedContinuation<DomainCommandOutcome, Error>] = [:]
@@ -125,6 +122,7 @@ final class PendingPersistentWorkspaceCreation {
         creationTask: Task<DomainCommandOutcome, Error>
     ) {
         self.workspace = workspace
+        workspaceID = workspace.id
         self.operationID = operationID
         self.creationTask = creationTask
     }
@@ -288,6 +286,18 @@ struct DomainWorkspaceAuthorityIssue: Equatable, Identifiable {
         self.kind = kind
         self.reason = reason
         self.diagnostic = diagnostic
+    }
+
+    /// Nil while the workspace can be changed.
+    init?(workspaceID: UUID?, operation: String, health: DomainAuthorityHealth, diagnostic: String? = nil) {
+        let kind: Kind
+        switch health {
+        case .writable: return nil
+        case .externalConflict: kind = .externalConflict
+        case .degradedReadOnly: kind = .degradedReadOnly
+        case .removed: kind = .removed
+        }
+        self.init(workspaceID: workspaceID, operation: operation, kind: kind, reason: health.reason, diagnostic: diagnostic)
     }
 
     var stableCode: String {

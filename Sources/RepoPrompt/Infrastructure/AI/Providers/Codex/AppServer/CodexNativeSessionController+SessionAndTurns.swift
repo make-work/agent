@@ -308,10 +308,7 @@ extension CodexNativeSessionController {
             }
 
             if let resumeThreadID {
-                let desiredMemoryMode: ThreadMemoryMode? = await MainActor.run {
-                    guard let memoriesEnabledProvider = options.memoriesEnabledProvider else { return nil }
-                    return memoriesEnabledProvider() ? .enabled : .disabled
-                }
+                let desiredMemoryMode: ThreadMemoryMode? = options.memoriesEnabled.map { $0 ? .enabled : .disabled }
                 if let desiredMemoryMode {
                     try await setThreadMemoryMode(
                         desiredMemoryMode,
@@ -1459,7 +1456,7 @@ extension CodexNativeSessionController {
         if !computerUseScopePrepared {
             // Admission is immutable for this controller. Readiness must never downgrade its
             // approval policy to a permissive ordinary-turn preference.
-            computerUseRequiresUserReview = await MainActor.run { options.computerUseEnabledProvider() }
+            computerUseRequiresUserReview = options.computerUseEnabled
             if computerUseRequiresUserReview {
                 guard !Self.hasReservedComputerUseEntry(options.mcpServerEntriesProvider()) else {
                     throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.collisionMessage)
@@ -1471,22 +1468,20 @@ extension CodexNativeSessionController {
             }
             computerUseScopePrepared = true
         }
-        let featurePolicy = await currentFeaturePolicy()
+        let featurePolicy = currentFeaturePolicy()
         await client.updateProcessLaunchPolicy(
             featurePolicy: featurePolicy,
             modelReasoningSummary: options.processModelReasoningSummary
         )
     }
 
-    func currentFeaturePolicy() async -> CodexOverrides.FeaturePolicy {
-        await MainActor.run {
-            .resolved(
-                goalsEnabled: options.goalSupportEnabledProvider(),
-                memoriesEnabled: options.memoriesEnabledProvider?() ?? false,
-                computerUseEnabled: computerUseRequiresUserReview && computerUseAcceptedClientPath != nil,
-                capabilities: computerUseRequiresUserReview ? .computerUse : options.capabilitiesProvider()
-            )
-        }
+    func currentFeaturePolicy() -> CodexOverrides.FeaturePolicy {
+        .resolved(
+            goalsEnabled: options.goalSupportEnabled,
+            memoriesEnabled: options.memoriesEnabled ?? false,
+            computerUseEnabled: computerUseRequiresUserReview && computerUseAcceptedClientPath != nil,
+            capabilities: computerUseRequiresUserReview ? .computerUse : options.capabilities
+        )
     }
 
     /// Appends the effective configured `developer_instructions` to RepoPrompt's note. A failed read

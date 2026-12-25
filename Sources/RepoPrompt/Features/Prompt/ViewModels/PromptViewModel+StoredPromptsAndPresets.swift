@@ -175,7 +175,7 @@ extension PromptViewModel {
 
     // MARK: - Prompt Section Order Methods
 
-    static func resolvedPromptSectionOrder(raw: String) -> [PromptSection] {
+    nonisolated static func resolvedPromptSectionOrder(raw: String) -> [PromptSection] {
         if let d = raw.data(using: .utf8),
            let decoded = try? JSONDecoder().decode([PromptSection].self, from: d),
            Set(decoded) == Set(PromptSection.allCases)
@@ -740,7 +740,7 @@ extension PromptViewModel {
     func clearPrompt() {
         promptText = ""
         Task {
-            await fileManager.clearSelection(persistWorkspace: true)
+            await fileManager.clearSelection()
             // Selection cleared - heavy recalculation
             tokenCountingViewModel.markDirty(.selection)
         }

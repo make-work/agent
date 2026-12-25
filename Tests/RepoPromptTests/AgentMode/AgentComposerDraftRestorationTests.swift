@@ -293,12 +293,12 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         // stash keeps the recovered pending draft for the next composer attachment.
         scope.replaceSessions([:])
         hooks.restoreDraftText(session, "queued before stash", "Stopped", .prependAlways)
-        XCTAssertEqual(scope.drafts.pendingTabDrafts[session.tabID], "queued before stash")
+        XCTAssertEqual(scope.drafts.pendingTabDrafts[session.tabID]?.text, "queued before stash")
         XCTAssertEqual(scope.drafts.loadSnapshot(tabID: session.tabID).text, "queued before stash")
         scope.beginRetirement()
         XCTAssertTrue(scope.releaseWriterClaimsAfterDrain())
         hooks.restoreDraftText(session, "late after final drain", "Stopped", .prependAlways)
-        XCTAssertEqual(scope.drafts.pendingTabDrafts[session.tabID], "queued before stash")
+        XCTAssertEqual(scope.drafts.pendingTabDrafts[session.tabID]?.text, "queued before stash")
     }
 
     func testUnmaterializedExplicitCarrierAdoptsPendingDraftAndAcknowledgementOnce() async throws {
@@ -321,7 +321,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         host.storeDraftText(for: tab.id, "typed without a runtime")
         host.restoreComposerDraft(tabID: tab.id, text: "queued", message: "Recovered", strategy: .prependAlways)
         XCTAssertNil(host.sessions[tab.id], "Draft reads and edits must not hydrate or elect a writer")
-        XCTAssertEqual(host.tabDraftText[tab.id], "queued\ntyped without a runtime")
+        XCTAssertEqual(host.tabDraftText[tab.id]?.text, "queued\ntyped without a runtime")
         let session = try XCTUnwrap(host.session(for: tab.id, createIfNeeded: false))
         XCTAssertEqual(session.activeAgentSessionID, tab.activeAgentSessionID)
         XCTAssertEqual(session.draftText, "queued\ntyped without a runtime")
@@ -348,7 +348,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
             host.storeDraftText(for: tabID, "queued\ntyped", acknowledgingThrough: sequence)
             XCTAssertEqual(host.test_stagedSlashCommandPropsCallCount, beforeAck)
             XCTAssertTrue(try XCTUnwrap(host.draftRestorationLedger.tabs[tabID]).pendingFragments.isEmpty)
-            XCTAssertEqual(host.tabDraftText[tabID], "queued\ntyped")
+            XCTAssertEqual(host.tabDraftText[tabID]?.text, "queued\ntyped")
             XCTAssertNil(host.sessions[tabID])
         }
 

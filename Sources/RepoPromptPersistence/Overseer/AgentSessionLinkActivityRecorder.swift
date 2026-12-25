@@ -69,6 +69,7 @@ package actor AgentSessionLinkActivityRecorder {
     // A late rebind from an older grant must never move a newer grant's row.
     private var latestWrittenGeneration: [Link.Pair: UInt64] = [:]
     private(set) var scheduled = false
+    private var flushTask: Task<Void, Never>?
     private static let logger = Logger(subsystem: "com.repoprompt.ce", category: "LinkActivity")
 
     package init(databaseURL: URL, interval: Duration = .seconds(5)) {
@@ -121,11 +122,18 @@ package actor AgentSessionLinkActivityRecorder {
         }
     }
 
+    /// Waits until every scheduled flush has finished.
+    package func waitUntilIdle() async {
+        while let task = flushTask {
+            await task.value
+        }
+    }
+
     private func scheduleIfNeeded() {
         guard !scheduled, !pending.isEmpty else { return }
         scheduled = true
         let interval = interval
-        Task(priority: .utility) { [weak self] in
+        flushTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: interval)
             await self?.flush()
         }
@@ -151,6 +159,7 @@ package actor AgentSessionLinkActivityRecorder {
             }
         }
         scheduled = false
+        flushTask = nil
         scheduleIfNeeded()
     }
 

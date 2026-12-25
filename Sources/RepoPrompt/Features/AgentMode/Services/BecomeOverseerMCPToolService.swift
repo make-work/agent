@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
@@ -25,7 +26,7 @@ struct BecomeOverseerMCPToolService {
     let resolveObserverEndpoint: (MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity?
     /// Refusal text only: the routed endpoint without the availability check. Never admits activation.
     var resolveRoutedEndpointForRefusal: (MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity? = { _ in nil }
-    var isEnabled: () -> Bool = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink) }
+    var isEnabled: AgentDispatchCondition = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink) }
     var bridge: AgentSessionLinkRuntimeBridge = .shared
     var prepareActivationCommit: (
         ToolInvocationContext?, DomainAgentSessionLinkEndpointIdentity

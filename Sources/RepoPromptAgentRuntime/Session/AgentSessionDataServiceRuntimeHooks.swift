@@ -3,7 +3,7 @@ import RepoPromptAIContracts
 
 /// Opaque durable-deletion attempt token bridged between `AgentSessionDataService`
 /// and the process-owned deletion registry installed at app composition.
-package struct AgentSessionDurableDeletionToken {
+package struct AgentSessionDurableDeletionToken: Sendable {
     package let rawValue: any Sendable
 
     package init(_ rawValue: any Sendable) {
@@ -13,7 +13,7 @@ package struct AgentSessionDurableDeletionToken {
 
 /// Process-composition callbacks injected into `AgentSessionDataService` so the
 /// persistence actor remains app-free in `RepoPromptAgentRuntime`.
-package struct AgentSessionDataServiceRuntimeHooks {
+package struct AgentSessionDataServiceRuntimeHooks: Sendable {
     package let normalizePersistedSelection: @Sendable (_ agentRaw: String?, _ modelRaw: String?) -> AgentNormalizedSelection
     package let defaultWorktreeMergeReconciliationHooks: @Sendable () -> AgentSessionWorktreeMergeReconciliationHooks
     package let beginDurableDeletion: @Sendable (

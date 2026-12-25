@@ -31,7 +31,7 @@ package struct SliceAnchor: Codable, Equatable {
     }
 }
 
-public struct PartitionScope: Sendable, Equatable {
+public struct PartitionScope: Sendable, Equatable, Hashable {
     public let workspaceID: UUID
     public let tabID: UUID?
 
@@ -467,6 +467,50 @@ package actor PartitionStore {
         let fileName = "filepartitions-\(scope.workspaceID.uuidString.lowercased())\(suffix).json"
         return folder.appendingPathComponent(fileName, isDirectory: false)
     }
+
+    package func listScopes(forRoot rootPath: String) -> [PartitionScope] {
+        Self.withPartitionFileLock {
+            let folder = baseURL.appendingPathComponent(repoKey(forRoot: rootPath), isDirectory: true)
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else {
+                return []
+            }
+            var scopes: [PartitionScope] = []
+            for name in names.sorted() {
+                guard let scope = Self.parseScope(fromFileName: name) else { continue }
+                scopes.append(scope)
+            }
+            return scopes
+        }
+    }
+
+    private static func parseScope(fromFileName fileName: String) -> PartitionScope? {
+        let prefix = "filepartitions-"
+        let suffix = ".json"
+        guard fileName.hasPrefix(prefix), fileName.hasSuffix(suffix) else { return nil }
+        let body = String(fileName.dropFirst(prefix.count).dropLast(suffix.count))
+        if body.count == 36, let workspaceID = UUID(uuidString: body) {
+            return PartitionScope(workspaceID: workspaceID, tabID: nil)
+        }
+        if body.count == 73 {
+            let splitIndex = body.index(body.startIndex, offsetBy: 36)
+            guard body[splitIndex] == "-" else { return nil }
+            let workspaceText = String(body[..<splitIndex])
+            let tabText = String(body[body.index(after: splitIndex)...])
+            if let workspaceID = UUID(uuidString: workspaceText),
+               let tabID = UUID(uuidString: tabText)
+            {
+                return PartitionScope(workspaceID: workspaceID, tabID: tabID)
+            }
+        }
+        return nil
+    }
+
+    #if DEBUG
+        package static func makeForTesting(homeDirectory: URL) -> PartitionStore {
+            let locations = AppProfileLocations(identity: MCPFilesystemIdentity.current, homeDirectory: homeDirectory)
+            return PartitionStore(profileLocations: locations)
+        }
+    #endif
 
     private func postSaveNotification(rootPath: String, scope: PartitionScope) {
         let stdRoot = (rootPath as NSString).standardizingPath

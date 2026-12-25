@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -14,18 +15,19 @@ enum AgentRunHostChildComposition {
         from parent: AgentRunHostAdmission, childSessionID: UUID,
         displayName: @escaping @MainActor (UUID) -> String
     ) async throws -> AgentSessionRuntimeHost {
-        guard parent.rootLease.fileAccess.permitsWorkspaceFiles else {
+        let folders = try await parent.rootLease()
+        guard folders.hasEveryFolder else {
             throw MCPFileToolAuthorityFailure.unavailable
         }
+        let environment = try await parent.providerEnvironment()
         let workspace = try await parent.canonicalWorkspace()
         guard !workspace.isSystemWorkspace, !AppLaunchConfiguration.current.suppressesAgentSessionPersistence,
               parent.sourceIsCurrent,
-              let routeResources = parent.host.route.makeChildExecutionRoute(),
+              let routeResources = parent.route.makeChildExecutionRoute(),
               let execution = routeResources.owner.acquire(.execution)
         else { throw MCPFileToolAuthorityFailure.unavailable }
         let route = routeResources.owner.route
-        let source = parent.host
-        let settings = source.modelRouterSettingsStore
+        let settings = environment.modelRouterSettings ?? GlobalSettingsStore.shared
         let diagnostics = AppAgentSessionLinkCatalogEventSink()
         let perf = AppAgentModePerfRecorder()
         let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
@@ -36,12 +38,15 @@ enum AgentRunHostChildComposition {
             runtimeWorkspacePaths: paths.codexRuntimeWorkspacePaths,
             connectionPolicyInstaller: AgentSessionRuntimeHost.defaultConnectionPolicyInstaller,
             modelRouterSettingsStore: settings, catalogDiagnosticsSink: diagnostics, perfRecorder: perf,
-            providerResources: source.providerResources, claudeControllerFactory: source.claudeControllerFactory
+            providerResources: environment.resources, claudeControllerFactory: environment.claudeControllerFactory
         )
         await routeResources.owner.requestTerminalDisposal()
         do {
             try await parent.requireCurrent()
-            let activation = try await parent.activation.makeChildActivation(routeID: child.routeID, workspace: workspace, childSessionID: childSessionID)
+            let activation = try await AgentSessionHostWorkspaceActivation.forNewChat(
+                childSessionID, in: workspace, routeID: child.routeID, authority: parent.authority,
+                resources: folders.resources, settings: environment.settings
+            )
             let storage = AgentSessionStorageInputs(
                 workspaceID: workspace.id, workspaceWithID: { $0 == workspace.id ? workspace : nil },
                 displayName: { displayName($0) }, isSuppressed: { AppLaunchConfiguration.current.suppressesAgentSessionPersistence },
@@ -68,7 +73,7 @@ enum AgentRunHostChildComposition {
                 throw error
             }
             try await parent.requireCurrent()
-            try await activation.retainHostFileResources(rootIDs: parent.rootLease.roots.map(\.id))
+            try await activation.retainHostFileResources(rootIDs: folders.roots.map(\.id))
             try child.installHostRunExecution(
                 sessionTitle: { [weak activation, weak child] session in
                     if let activation,
@@ -105,8 +110,8 @@ extension AgentHostSessionCreation {
         let host = try await AgentRunHostChildComposition.compose(from: source, childSessionID: allocation.sessionID) { _ in title.value }
         do {
             return try await publish(
-                on: host, allocation: allocation, kind: .child(parentID: source.source.identity.sessionID),
-                name: name, bindingEmptyTabID: bindingEmptyTabID, connectionID: source.connection.connectionID,
+                on: host, allocation: allocation, kind: source.parentSessionID.map { .child(parentID: $0) } ?? .topLevel,
+                name: name, bindingEmptyTabID: bindingEmptyTabID, connectionID: source.connectionID,
                 validateSource: { await (try? source.canonicalSnapshot()) != nil },
                 sourceIsCurrent: { source.sourceIsCurrent }, provesSource: source.provesCanonicalCarrier(in:),
                 didPublishTab: { title.value = $0.name }
@@ -142,6 +147,7 @@ extension AgentRunHostStartTransaction {
         requireTarget: @escaping @MainActor () throws -> Void
     ) async throws -> String? {
         let workspace = try await source.canonicalWorkspace()
+        let folders = try await source.rootLease()
         func canonicalPaths(_ paths: [String]) -> Set<String> {
             Set(paths.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0) })
         }
@@ -149,7 +155,7 @@ extension AgentRunHostStartTransaction {
         // paths, not store-local IDs; both exact leases must still survive every await.
         guard let activation = host.workspaceActivation, let lease = activation.catalogFileLease,
               source.workspaceID == command.identity.workspaceID,
-              canonicalPaths(lease.roots.map(\.fullPath)) == canonicalPaths(source.rootLease.roots.map(\.fullPath))
+              canonicalPaths(lease.roots.map(\.fullPath)) == canonicalPaths(folders.roots.map(\.fullPath))
         else { throw MCPFileToolAuthorityFailure.superseded }
         let writer = command.writer
         let session = writer.session
@@ -171,8 +177,8 @@ extension AgentRunHostStartTransaction {
         }
         try await requireCurrent()
         if request.inheritsParentWorktreeBindings(for: target) {
-            let inherited = source.connection.lookupSource.worktreeBindings
-            guard (session.parentSessionID ?? proposedParentID) == source.source.identity.sessionID else {
+            let inherited = try source.inheritedWorktreeBindings()
+            guard source.parentSessionID == nil || (session.parentSessionID ?? proposedParentID) == source.parentSessionID else {
                 throw MCPError.invalidParams("agent_run.start could not confirm the routed parent for worktree inheritance.")
             }
             if session.worktreeBindings.isEmpty {

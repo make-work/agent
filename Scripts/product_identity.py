@@ -34,6 +34,8 @@ class Identity:
     debug_app: str
     # Extra compiler condition. RepoPrompt CE needs none.
     swift_condition: str = ''
+    # Optional product-specific .icns override relative to repo root. RepoPrompt CE uses default AppResources/AppBundle icons.
+    icon_source: str = ''
 
 
 IDENTITIES = {
@@ -49,12 +51,14 @@ IDENTITIES = {
         'Minibrain Agent', 'MinibrainAgent', 'dev.minibrain.agent', 'dev.minibrain.agent', 'minibrain-agent',
         'dev.minibrain.agent.document', 'minibrain-agent', 'Minibrain Agent CLI', 'Minibrain Agent', 'Minibrain Agent',
         'minibrain-agent-mcp', 'minibrain-agent', 'minibrain-agent-socket-identity-v1',
-        'Minibrain Agent Debug Apps/Minibrain Agent Debug.app', 'MINIBRAIN_AGENT'),
+        'Minibrain Agent Debug Apps/Minibrain Agent Debug.app', 'MINIBRAIN_AGENT',
+        'AppBundle/AppIconMinibrainAgent.icns'),
     (MINIBRAIN_AGENT, 'debug'): Identity(
         'Minibrain Agent Debug', 'MinibrainAgentDebug', 'dev.minibrain.agent.debug', 'dev.minibrain.agent.debug', 'minibrain-agent-debug',
         'dev.minibrain.agent.debug.document', 'minibrain-agent-debug', 'Minibrain Agent Debug CLI', 'Minibrain Agent Debug', 'Minibrain Agent Debug',
         'minibrain-agent-mcp-d', 'minibrain-agent-D', 'minibrain-agent-debug-socket-identity-v1',
-        'Minibrain Agent Debug Apps/Minibrain Agent Debug.app', 'MINIBRAIN_AGENT'),
+        'Minibrain Agent Debug Apps/Minibrain Agent Debug.app', 'MINIBRAIN_AGENT',
+        'AppBundle/AppIconMinibrainAgentDebug.icns'),
 }
 PRODUCTS = tuple(dict.fromkeys(product for product, _ in IDENTITIES))
 

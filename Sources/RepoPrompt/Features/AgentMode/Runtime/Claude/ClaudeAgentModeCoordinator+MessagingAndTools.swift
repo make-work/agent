@@ -735,6 +735,7 @@ extension ClaudeAgentModeCoordinator {
                     return .superseded
                 }
                 let instructions = agentModeInstructionInjection(for: session)
+                let promptDelivery = ClaudeAgentToolPreferences.agentModePromptDelivery()
                 guard let configurationProof,
                       configurationIsCurrent(),
                       !launchSettingsMismatch(),
@@ -756,7 +757,11 @@ extension ClaudeAgentModeCoordinator {
                 let oracle = announcing ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                 defer { session.oracleBackgroundAwareness.release(oracle) }
                 let ordinaryText = released.text(textWithNote)
-                let providerBoundText = announcing ? ordinaryText : providerBoundUserMessage(oracle?.decorating(ordinaryText) ?? ordinaryText, instructions: instructions)
+                let providerBoundText = announcing ? ordinaryText : providerBoundUserMessage(
+                    oracle?.decorating(ordinaryText) ?? ordinaryText,
+                    instructions: instructions,
+                    delivery: promptDelivery
+                )
                 let inputInbox = controllerListeners[session.tabID]?.subscription
                 inputInbox?.beginInputHandoff()
                 defer { inputInbox?.endInputHandoff() }
@@ -1479,6 +1484,42 @@ extension ClaudeAgentModeCoordinator {
         )
     }
 
+    /// Pure read-only Claude effort resolution for UI snapshots and settings displays.
+    /// Does not mutate `session.selectedClaudeEffortRaw`, mark the session dirty, or schedule saves.
+    func displayedClaudeEffortLevel(for session: AgentTabSession) -> ClaudeCodeEffortLevel {
+        let supported = AgentModelCatalog.supportedClaudeEfforts(
+            forSelectedModelRaw: session.selectedModelRaw,
+            agentKind: session.selectedAgent
+        )
+        if let pinned = Self.validatedMCPPinnedEffort(
+            modelRaw: session.selectedModelRaw,
+            agentKind: session.selectedAgent,
+            pinnedEffortRaw: session.selectedReasoningEffortRaw,
+            isMCPOriginated: session.isMCPOriginated
+        ) {
+            return pinned
+        }
+        if let selected = ClaudeCodeEffortLevel.parse(session.selectedClaudeEffortRaw),
+           supported.contains(selected)
+        {
+            return selected
+        }
+        let stored = providerBindingService?.claudeEffortLevel(
+            forModelRaw: session.selectedModelRaw,
+            agentKind: session.selectedAgent
+        ) ?? ClaudeAgentToolPreferences.effortLevel(
+            forModelRaw: session.selectedModelRaw,
+            agentKind: session.selectedAgent
+        )
+        return Self.resolvedMCPPinnedEffort(
+            modelRaw: session.selectedModelRaw,
+            agentKind: session.selectedAgent,
+            pinnedEffortRaw: session.selectedReasoningEffortRaw,
+            isMCPOriginated: session.isMCPOriginated,
+            stored: stored
+        )
+    }
+
     func currentClaudeEffortLevel(for session: AgentTabSession) -> ClaudeCodeEffortLevel {
         let supported = AgentModelCatalog.supportedClaudeEfforts(
             forSelectedModelRaw: session.selectedModelRaw,
@@ -1499,20 +1540,7 @@ extension ClaudeAgentModeCoordinator {
         {
             return selected
         }
-        let stored = providerBindingService?.claudeEffortLevel(
-            forModelRaw: session.selectedModelRaw,
-            agentKind: session.selectedAgent
-        ) ?? ClaudeAgentToolPreferences.effortLevel(
-            forModelRaw: session.selectedModelRaw,
-            agentKind: session.selectedAgent
-        )
-        let selected = Self.resolvedMCPPinnedEffort(
-            modelRaw: session.selectedModelRaw,
-            agentKind: session.selectedAgent,
-            pinnedEffortRaw: session.selectedReasoningEffortRaw,
-            isMCPOriginated: session.isMCPOriginated,
-            stored: stored
-        )
+        let selected = displayedClaudeEffortLevel(for: session)
         retainClaudeEffort(selected, for: session)
         return selected
     }
@@ -1568,17 +1596,24 @@ extension ClaudeAgentModeCoordinator {
         )
     }
 
-    func agentModeSystemPromptOverride(for session: AgentTabSession) -> String? {
-        ClaudeAgentToolPreferences.agentModePromptDelivery().nativeSystemPromptOverride(
+    func agentModeSystemPromptOverride(
+        for session: AgentTabSession,
+        promptDelivery: ClaudeAgentToolPreferences.AgentModePromptDelivery? = nil
+    ) -> String? {
+        (promptDelivery ?? ClaudeAgentToolPreferences.agentModePromptDelivery()).nativeSystemPromptOverride(
             instructions: agentModeInstructionInjection(for: session)
         )
     }
 
-    private func providerBoundUserMessage(_ outboundText: String, instructions: String) -> String {
+    private func providerBoundUserMessage(
+        _ outboundText: String,
+        instructions: String,
+        delivery: ClaudeAgentToolPreferences.AgentModePromptDelivery
+    ) -> String {
         ClaudeCompatiblePluginBridge.providerBoundUserMessage(
             outboundText,
             instructions: instructions,
-            delivery: ClaudeAgentToolPreferences.agentModePromptDelivery()
+            delivery: delivery
         )
     }
 }

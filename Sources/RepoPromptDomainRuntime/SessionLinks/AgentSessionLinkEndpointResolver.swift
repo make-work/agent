@@ -300,7 +300,7 @@ package struct AgentSessionLinkEndpointCandidate: Equatable {
     package let providerDisplayName: String?
     /// Workspace/worktree label for **UI only**. It is never placed in an agent-facing snapshot,
     /// inventory, or prompt.
-    package let locationLabel: String?
+    package var locationLabel: String?
 
     /// Binding-qualified hydration proof, already resolved against this candidate's *current*
     /// binding state by its owning window.

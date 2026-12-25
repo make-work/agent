@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
@@ -85,13 +84,28 @@ extension AgentSessionLinkEndpointHost {
 
 // MARK: - Observation token
 
-/// Retains one target-scoped Combine observation. Teardown is always explicit: an implicit `deinit`
+/// Retains one `NotificationCenter` block observer token and unregisters it on `deinit`.
+final class AgentSessionLinkNotificationObserverToken: @unchecked Sendable {
+    private let token: NSObjectProtocol
+
+    init(token: NSObjectProtocol) {
+        self.token = token
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(token)
+    }
+}
+
+/// Retains one target-scoped observation. Teardown is always explicit: an implicit `deinit`
 /// hop would let a torn-down window's observation outlive the link it belongs to.
 @MainActor
 final class AgentSessionLinkObservationToken {
-    private var cancel: (() -> Void)?
+    typealias CancelHandler = @MainActor () -> Void
 
-    init(cancel: @escaping () -> Void) {
+    private var cancel: CancelHandler?
+
+    init(cancel: @escaping CancelHandler) {
         self.cancel = cancel
     }
 

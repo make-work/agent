@@ -7,7 +7,7 @@ import RepoPromptDomainRuntime
 /// presentation objects do not participate in serializing a session's owned state.
 @MainActor
 package enum AgentSessionPayloadBuilder {
-    package enum ConfigurationEncodingError: LocalizedError {
+    package enum ConfigurationEncodingError: LocalizedError, Sendable {
         case invalidJSONObject
 
         package var errorDescription: String? {
@@ -22,7 +22,7 @@ package enum AgentSessionPayloadBuilder {
         let entries = session.composerState.recoveredQueue + session.pendingInstructions.compactMap { instruction -> AgentQueuedDraft? in
             guard let fence = instruction.stopFence, fence.binding == session.persistentSessionBindingIdentity else { return nil }
             return AgentQueuedDraft(instruction)
-        }
+        } + session.directFollowUpDrafts
         return entries.isEmpty ? nil : entries
     }
 
@@ -197,7 +197,7 @@ package enum AgentSessionPayloadBuilder {
     }
 }
 
-package struct AgentPersistableTranscriptSnapshot {
+package struct AgentPersistableTranscriptSnapshot: Sendable {
     package let transcript: AgentTranscript
     package let projectionCounts: AgentTranscriptProjectionCounts
     package let canonicalVisibleRowCount: Int

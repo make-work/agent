@@ -1339,8 +1339,9 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         let activityAt = session.lastActivityAt
         let stampWakeID = id(900)
         var publishedStampCounts: [Int] = []
-        let subscription = session.$items.dropFirst().sink { source in
-            publishedStampCounts.append(source.count { $0.quietCheckInWakeID == stampWakeID })
+        let subscription = session.itemsDidChangeSignal.sink { [weak session] _ in
+            guard let session else { return }
+            publishedStampCounts.append(session.items.count { $0.quietCheckInWakeID == stampWakeID })
         }
         defer { subscription.cancel() }
         var callbacks = 0

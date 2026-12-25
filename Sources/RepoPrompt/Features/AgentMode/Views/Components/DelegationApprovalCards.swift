@@ -22,15 +22,15 @@ struct DelegationApprovalSlot: View {
     let tabID: UUID?
     /// The tab's currently bound Agent session.
     let sessionID: UUID?
-    @ObservedObject var runtime: DelegationScopeRuntime
-    @ObservedObject var confirmations: BatchConfirmationCoordinator
+    let runtime: DelegationScopeRuntime
+    @ObservedObject private var presentation: AgentSessionLinkPresentation
 
     init(windowID: Int, tabID: UUID?, sessionID: UUID?, runtime: DelegationScopeRuntime) {
         self.windowID = windowID
         self.tabID = tabID
         self.sessionID = sessionID
         self.runtime = runtime
-        confirmations = runtime.confirmations
+        _presentation = ObservedObject(wrappedValue: runtime.presentation)
     }
 
     var body: some View {
@@ -42,20 +42,20 @@ struct DelegationApprovalSlot: View {
         .task(id: "\(tabID?.uuidString ?? "-")|\(sessionID?.uuidString ?? "-")") {
             guard let tabID else { return }
             runtime.cancelStaleRequests(tabID: tabID, currentSessionID: sessionID)
-            confirmations.invalidateStaleConfirmations(tabID: tabID, currentSessionID: sessionID)
+            runtime.confirmations.invalidateStaleConfirmations(tabID: tabID, currentSessionID: sessionID)
         }
     }
 
     @ViewBuilder
     private func content(tabID: UUID) -> some View {
-        let requests = runtime.pendingRequests(forTab: tabID, sessionID: sessionID)
-        let cards = sessionID.map { confirmations.pendingConfirmations(forTab: tabID, sessionID: $0) } ?? []
+        let requests = presentation.pendingRequests(forTab: tabID, sessionID: sessionID)
+        let cards = sessionID.map { presentation.pendingConfirmations(forTab: tabID, sessionID: $0) } ?? []
         if !requests.isEmpty || !cards.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(requests) { request in
                     DelegationScopeApprovalCard(
                         request: request,
-                        authorityUnavailableReason: runtime.authorityUnavailableReason,
+                        authorityUnavailableReason: presentation.scopeSnapshot.authorityUnavailableReason,
                         onApprove: { capabilities, threshold in
                             guard let presentedSessionID = sessionID else { return .failure(.unknownScope) }
                             var guardrails = request.guardrails
@@ -84,7 +84,7 @@ struct DelegationApprovalSlot: View {
                         confirmation: card,
                         onToggle: { itemSessionID, ticked in
                             guard currentPresentation(card, tabID: tabID) != nil else { return }
-                            confirmations.setItem(itemSessionID, ticked: ticked, confirmationID: card.id)
+                            runtime.confirmations.setItem(itemSessionID, ticked: ticked, confirmationID: card.id)
                         },
                         // Approval applies the stored request to the ticked items right away; the
                         // agent reads the outcome through `confirmation_status`. Both actions run
@@ -121,7 +121,7 @@ struct DelegationApprovalSlot: View {
               ),
               presentation.window.windowID == windowID,
               presentation.sessionID == presentedSessionID,
-              confirmations.isCurrentPresentation(
+              runtime.confirmations.isCurrentPresentation(
                   confirmationID: card.id, tabID: tabID, sessionID: presentedSessionID
               )
         else { return nil }
@@ -132,16 +132,23 @@ struct DelegationApprovalSlot: View {
 /// The user's list of every live delegation scope, with a Revoke control for each. Hosted in the
 /// oversight monitor popover, alongside bounded diagnostic-only ending history.
 struct DelegationActiveScopesSection: View {
-    @ObservedObject var runtime: DelegationScopeRuntime
+    let runtime: DelegationScopeRuntime
+    @ObservedObject private var presentation: AgentSessionLinkPresentation
     @AppStorage(DelegationScopeRuntime.autoApproveAllRequestsKey)
     private var globalAutoApprove = DelegationScopeRuntime.autoApproveAllRequestsDefault
 
+    init(runtime: DelegationScopeRuntime) {
+        self.runtime = runtime
+        _presentation = ObservedObject(wrappedValue: runtime.presentation)
+    }
+
     var body: some View {
-        let scopes = runtime.allLiveScopes()
-        let endings = runtime.recentScopeEndings
-        let standing = runtime.sessionWideApprovals.sorted { $0.uuidString < $1.uuidString }
-        if !scopes.isEmpty || !endings.isEmpty || !standing.isEmpty || globalAutoApprove || runtime.persistenceStatusMessage != nil
-            || !runtime.continuityRecoveryOffers.isEmpty
+        let scopeSnapshot = presentation.scopeSnapshot
+        let scopes = presentation.activeLiveScopes()
+        let endings = scopeSnapshot.recentScopeEndings
+        let standing = scopeSnapshot.sessionWideApprovals.sorted { $0.uuidString < $1.uuidString }
+        if !scopes.isEmpty || !endings.isEmpty || !standing.isEmpty || globalAutoApprove || scopeSnapshot.persistenceStatusMessage != nil
+            || !scopeSnapshot.continuityRecoveryOffers.isEmpty
         {
             VStack(alignment: .leading, spacing: 6) {
                 Divider()
@@ -170,7 +177,7 @@ struct DelegationActiveScopesSection: View {
                             .controlSize(.small)
                     }
                 }
-                if let message = runtime.persistenceStatusMessage {
+                if let message = scopeSnapshot.persistenceStatusMessage {
                     Label(message, systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -178,10 +185,10 @@ struct DelegationActiveScopesSection: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 }
-                if let message = runtime.continuityRecoveryMessage {
+                if let message = scopeSnapshot.continuityRecoveryMessage {
                     Text(message).font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(runtime.continuityRecoveryOffers) { offer in
+                ForEach(scopeSnapshot.continuityRecoveryOffers) { offer in
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Preserved mixed-source delegations — not active authority")
                             .font(.caption).bold()
@@ -206,7 +213,7 @@ struct DelegationActiveScopesSection: View {
                                 if let removed = item.ending.fileRemoved { Text(removed ? "Session file removed" : "Session file was already absent") }
                                 if let at = item.ending.at { Text(at.formatted(date: .abbreviated, time: .standard)) }
                                 if let actor = item.ending.actorSessionID { Text("Initiating session: \(DelegationDisplayNames.sessionTitle(actor) ?? "Deleted or unavailable session")") }
-                                if let origin = item.ending.originatingScopeID { Text("Originating delegation: \(runtime.endingGrantee(for: origin).flatMap(DelegationDisplayNames.sessionTitle) ?? "Unavailable delegation")") }
+                                if let origin = item.ending.originatingScopeID { Text("Originating delegation: \(presentation.endingGrantee(for: origin).flatMap(DelegationDisplayNames.sessionTitle) ?? "Unavailable delegation")") }
                                 if let session = item.ending.originatingSessionID { Text("Deleted session: \(DelegationDisplayNames.sessionTitle(session) ?? "Deleted or unavailable session")") }
                             }
                             .font(.caption2)

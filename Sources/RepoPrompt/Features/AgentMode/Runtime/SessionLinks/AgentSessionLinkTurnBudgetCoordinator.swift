@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
@@ -53,6 +54,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     private var consumedLocalResetTokens: Set<UUID> = []
     private var policyGeneration: UInt64 = 0
     private var previousEffectiveLimit: Int
+    private nonisolated let cachedEffectiveLimitLock: OSAllocatedUnfairLock<Int>
     private(set) var storageUnavailableDiagnostic: String?
 
     #if DEBUG
@@ -71,26 +73,18 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         self.settings = resolvedSettings
         let initialBacking: any AgentSessionLinkTurnBudgetBacking = backing ?? InMemoryAgentSessionLinkTurnBudgetBacking()
         writer = AgentSessionLinkTurnBudgetWriter(backing: initialBacking)
-        previousEffectiveLimit = resolvedSettings.automaticLinkTurnLimit()
+        let initialLimit = resolvedSettings.automaticLinkTurnLimit()
+        previousEffectiveLimit = initialLimit
+        cachedEffectiveLimitLock = OSAllocatedUnfairLock(initialState: initialLimit)
         settingsCancellable = resolvedSettings.automaticLinkTurnLimitChanges.sink { [weak self] newLimit in
-            MainActor.assumeIsolated {
-                self?.handlePolicyChanged(newLimit: newLimit)
-            }
+            self?.handlePolicyChanged(newLimit: newLimit)
         }
     }
 
     func bind(bridge: AgentSessionLinkRuntimeBridge) {
         self.bridge = bridge
         AgentSessionLinkTurnBudgetLocalResetSink.setHandler { [weak self] sessionID, token in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
-                }
-            } else {
-                Task { @MainActor [weak self] in
-                    self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
-                }
-            }
+            self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
         }
     }
 
@@ -131,8 +125,16 @@ final class AgentSessionLinkTurnBudgetCoordinator {
 
     // MARK: - Policy & Derived Hold State
 
+    /// Lock-backed mirror of the effective turn limit, readable from any thread without hopping
+    /// onto the coordinator's actor.
+    nonisolated var cachedEffectiveLimit: Int {
+        cachedEffectiveLimitLock.withLock { $0 }
+    }
+
     func effectiveLimit() -> Int {
-        settings.automaticLinkTurnLimit()
+        let limit = settings.automaticLinkTurnLimit()
+        cachedEffectiveLimitLock.withLock { $0 = limit }
+        return limit
     }
 
     var isEnabled: Bool {
@@ -451,6 +453,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     // MARK: - Live Policy Changes
 
     func handlePolicyChanged(newLimit: Int) {
+        cachedEffectiveLimitLock.withLock { $0 = newLimit }
         let previous = previousEffectiveLimit
         previousEffectiveLimit = newLimit
         policyGeneration &+= 1

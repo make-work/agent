@@ -12,15 +12,15 @@ package protocol CursorACPModelDiscoveryClient: Sendable {
 /// OpenCode model discovery path while preserving Cursor's static Auto fallback when no
 /// dynamic model metadata is available yet.
 package actor CursorACPModelPollingService {
-    package struct Registry {
-        let update: (ACPDiscoveredSessionModels) -> Bool
-        let snapshot: () -> ACPDiscoveredSessionModels?
-        let snapshotAfterWarm: () async -> ACPDiscoveredSessionModels?
+    package struct Registry: Sendable {
+        let update: @Sendable (ACPDiscoveredSessionModels) -> Bool
+        let snapshot: @Sendable () -> ACPDiscoveredSessionModels?
+        let snapshotAfterWarm: @Sendable () async -> ACPDiscoveredSessionModels?
 
         package init(
-            update: @escaping (ACPDiscoveredSessionModels) -> Bool,
-            snapshot: @escaping () -> ACPDiscoveredSessionModels?,
-            snapshotAfterWarm: @escaping () async -> ACPDiscoveredSessionModels?
+            update: @escaping @Sendable (ACPDiscoveredSessionModels) -> Bool,
+            snapshot: @escaping @Sendable () -> ACPDiscoveredSessionModels?,
+            snapshotAfterWarm: @escaping @Sendable () async -> ACPDiscoveredSessionModels?
         ) {
             self.update = update
             self.snapshot = snapshot

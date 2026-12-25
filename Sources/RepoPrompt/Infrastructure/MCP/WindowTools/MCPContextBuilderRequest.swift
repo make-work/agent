@@ -1,6 +1,8 @@
 import Foundation
 import MCP
 import RepoPromptDomainRuntime
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 struct MCPContextBuilderRequest {
     let instructions: String
@@ -56,6 +58,32 @@ struct MCPContextBuilderRequest {
             )
         }
         return trimmed
+    }
+
+    static func validateInactiveWorkspaceProjection(
+        workspace: WorkspaceModel,
+        scopedRoots: [WorkspaceRootRef],
+        lookupContext: WorkspaceLookupContext
+    ) throws {
+        let scopedPaths = Set(scopedRoots.compactMap {
+            StandardizedPath.canonicalWorkspaceRootPath($0.fullPath)
+        })
+        let canonicalRepoPaths = StandardizedPath.canonicalWorkspaceRootPaths(
+            workspace.isSystemWorkspace ? [] : workspace.repoPaths
+        )
+        let translatedPaths = canonicalRepoPaths.map { lookupContext.translateInputPath($0) }
+        let canonicalTargetPaths = translatedPaths.compactMap {
+            StandardizedPath.canonicalWorkspaceRootPath($0)
+        }
+        let targetPaths = Set(canonicalTargetPaths)
+        guard !canonicalRepoPaths.isEmpty,
+              canonicalTargetPaths.count == translatedPaths.count,
+              targetPaths.isSubset(of: scopedPaths)
+        else {
+            throw MCPError.invalidParams(
+                "The resolved Context Builder workspace projection is unavailable. Reload the target workspace before retrying."
+            )
+        }
     }
 }
 

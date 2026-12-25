@@ -69,10 +69,7 @@ enum WindowStateCompositionFactory {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let route = leases.route
-        let authority = DomainWorkspaceAuthorityClient(
-            store: runtime.workspaceStore, windowID: route.identity.routeID,
-            metadataPathPolicy: runtime.configuration.metadataPathPolicy
-        )
+        let authority = route.workspaceAuthority
         let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
             StandardizedPath.canonicalWorkspaceRootPaths(
                 workspace.isSystemWorkspace ? [] : workspace.repoPaths
@@ -207,6 +204,7 @@ enum WindowStateCompositionFactory {
         sharedMCPService: MCPService,
         deferWindowTools: Bool = false,
         restoredToolsRequest: Bool? = nil,
+        restoredToolsExplicitlyDisabled: Bool = false,
         settingsStore: GlobalSettingsStore = .shared,
         domainRuntime: MCPDomainRuntime? = nil,
         contextBuilderProviderFactory: ContextBuilderAgentViewModel.ProviderFactory? = nil,
@@ -231,7 +229,7 @@ enum WindowStateCompositionFactory {
             WorkspaceRootLoadFieldHooks.install(AppWorkspaceRootLoadFieldProvider())
             WorkspaceApplyEditsRebaseProbeHooks.install(AppWorkspaceApplyEditsRebaseProbeRecorder())
         #endif
-        // 1) Workspace file context store + visible file-tree UI adapter
+        // 1) Workspace file context store + thin root/selection facade
         let workspaceResources = AgentHostWorkspaceResources(
             files: injectedWorkspaceFileContextStore ?? AgentHostWorkspaceResources.makeFiles(),
             contexts: domainRuntime?.contextStore
@@ -331,14 +329,26 @@ enum WindowStateCompositionFactory {
 
         // 11) MCP server (one listener app-wide, this window may be owner)
         let applyEditsApprovalStore = ApplyEditsApprovalStore.shared
+        let resolvedDomainRuntime = domainRuntime ?? AppDomainRuntimeComposition.shared.runtime
         let routeResources = MCPHostRouteResources(
-            identity: .legacyWindow(windowID), coordinator: domainRuntime?.routingCoordinator,
-            runtime: domainRuntime ?? AppDomainRuntimeComposition.shared.runtime
+            identity: MCPHostRouteIdentity(id: UUID(), routeID: windowID, kind: .independent),
+            coordinator: resolvedDomainRuntime.routingCoordinator,
+            runtime: resolvedDomainRuntime
+        )
+        let windowTabClient = MCPTabClientResources.window(
+            store: resolvedDomainRuntime.workspaceStore,
+            contexts: resolvedDomainRuntime.contextStore,
+            settings: settingsStore,
+            apiSettings: apiSettingsViewModel,
+            workspaceRuntimeRegistry: workspaceRuntimeRegistry,
+            fallbackFileStore: workspaceFileContextStore,
+            contextBuilderProviderFactory: contextBuilderProviderFactory
         )
         let mcpServer = MCPServerViewModel(
             service: sharedMCPService,
             deferWindowTools: deferWindowTools,
             restoredToolsRequest: restoredToolsRequest,
+            restoredToolsExplicitlyDisabled: restoredToolsExplicitlyDisabled,
             perfRecorder: AppAgentModePerfRecorder(),
             promptVM: promptManager,
             oracleVM: oracleViewModel,
@@ -376,12 +386,13 @@ enum WindowStateCompositionFactory {
                     workspaceManager: workspaceManager
                 )
             },
-            domainRoutingCoordinator: domainRuntime?.routingCoordinator,
+            domainRoutingCoordinator: resolvedDomainRuntime.routingCoordinator,
             routeResources: routeResources,
             domainWorkspaceAuthorityClient: domainWorkspaceClient,
-            domainReadSideEffectCoordinator: domainRuntime?.readSideEffectCoordinator,
-            domainReadRuntimeIdentity: domainRuntime?.identity,
-            applyEditsApprovalStore: applyEditsApprovalStore
+            domainReadSideEffectCoordinator: resolvedDomainRuntime.readSideEffectCoordinator,
+            domainReadRuntimeIdentity: resolvedDomainRuntime.identity,
+            tabClientResources: windowTabClient.resources,
+            releaseTabClientLeases: windowTabClient.releaseLeases
         )
         let closeCoordinator = WindowCloseCoordinator()
 
@@ -482,9 +493,6 @@ enum WindowStateCompositionFactory {
             #else
                 return false
             #endif
-        }
-        workspaceFilesViewModel.setSessionWorktreeBindingStatesProvider { [weak agentModeViewModel] sessionIDs in
-            agentModeViewModel?.worktreeBindingStates(forAgentSessionIDs: sessionIDs) ?? [:]
         }
 
         #if DEBUG

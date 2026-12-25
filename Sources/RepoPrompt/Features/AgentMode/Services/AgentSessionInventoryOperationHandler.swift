@@ -17,14 +17,14 @@ final class AgentSessionInventoryOperationHandler: AgentSessionAdministrationOpe
     /// Whether the scope is still the live generation the batch was authorized under.
     private let isScopeCurrent: @MainActor (DomainDelegationScopeRecord) -> Bool
     private let isLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool
-    private let now: () -> Date
+    private let now: @Sendable () -> Date
 
     init(
         source: any AgentSessionInventorySource,
         scopeChain: @escaping @MainActor (UUID) -> [DomainDelegationScopeRecord],
         isScopeCurrent: @escaping @MainActor (DomainDelegationScopeRecord) -> Bool,
         isLeaseCurrent: @escaping @MainActor (DomainDelegationScopeLease) -> Bool,
-        now: @escaping () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.source = source
         self.scopeChain = scopeChain

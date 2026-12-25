@@ -24,6 +24,15 @@ struct MCPManageSelectionArtifactAuthorizationFence: Equatable {
     let identity: WorkspaceSelectionIdentity
     let capability: SelectedGitArtifactCapability
     let grantSnapshot: MCPGitArtifactAdvertisementSnapshot?
+
+    /// Whether the Git data, the checkouts it came from and its advertisement are still the same.
+    func isCurrent(in store: WorkspaceFileContextStore, advertisements: MCPGitArtifactAdvertisementRegistry) async -> Bool {
+        let root = capability.gitDataRoot
+        guard await store.exactRootRef(path: root.standardizedFullPath, kind: .workspaceGitData) == root,
+              await SelectedGitDiffArtifactAuthorizationService().visibleRootCheckoutsAreCurrent(capability: capability, store: store)
+        else { return false }
+        return grantSnapshot.map { advertisements.isCurrent($0) } ?? true
+    }
 }
 
 struct MCPManageSelectionArtifactResolutionRequest {
@@ -58,7 +67,6 @@ struct MCPManageSelectionArtifactResolution: Equatable {
 
 /// Resolves only exact "_git_data/..." aliases. It never constructs an insertion path from input,
 /// enumerates a Git-data root, expands folders, performs fuzzy lookup, or reads outside the catalog.
-@MainActor
 struct MCPManageSelectionArtifactResolver {
     let store: WorkspaceFileContextStore
     let registry: MCPGitArtifactAdvertisementRegistry

@@ -1500,22 +1500,6 @@ extension WorkspaceFileContextStore {
         )
     }
 
-    package struct ReadFileAutoSelectionCatalogValidationSnapshot: Equatable {
-        package let visibleCatalogGeneration: UInt64
-        package let rootScopeCatalogGeneration: UInt64
-        package let rootScopeAvailability: WorkspaceLookupRootScopeAvailability
-    }
-
-    package func readFileAutoSelectionCatalogValidationSnapshot(
-        rootScope: WorkspaceLookupRootScope
-    ) -> ReadFileAutoSelectionCatalogValidationSnapshot {
-        ReadFileAutoSelectionCatalogValidationSnapshot(
-            visibleCatalogGeneration: scopedSnapshotGeneration(scope: .visibleWorkspace),
-            rootScopeCatalogGeneration: scopedSnapshotGeneration(scope: rootScope),
-            rootScopeAvailability: rootScopeAvailability(rootScope)
-        )
-    }
-
     package func catalogGeneration(rootScope: WorkspaceLookupRootScope = .visibleWorkspace) -> UInt64 {
         scopedSnapshotGeneration(scope: rootScope)
     }

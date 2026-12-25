@@ -25,7 +25,7 @@ extension AgentTranscriptRenderBlock {
     }
 }
 
-extension AgentModeChatDetailView {
+extension AgentTranscriptPaneView {
     var isHigherPriorityScrollMaintenanceActive: Bool {
         smoothPinnedSendState != nil
             || pendingPinnedBottomSource != nil
@@ -864,10 +864,6 @@ extension AgentModeChatDetailView {
             return true
         }
         return false
-    }
-
-    var baseInputBarHeight: CGFloat {
-        ComposerChrome<EmptyView, EmptyView>.baseBarHeight + AgentInputBar.footerHeight
     }
 
     var isNearBottom: Bool {

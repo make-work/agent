@@ -903,6 +903,7 @@ package struct DomainPersistenceCoordinator {
         operation: DomainRecordedOperation?,
         requiresMatchingConsolidationLifecycle: Bool = false,
         requiresMatchingSavedDigest: Bool = true,
+        isCurrent: @escaping @Sendable () -> Bool = { true },
         now: Date
     ) async throws -> DomainPersistenceWorkingCommit {
         try await DomainBlockingIO.run { cancellation in
@@ -915,6 +916,7 @@ package struct DomainPersistenceCoordinator {
                 operation: operation,
                 requiresMatchingConsolidationLifecycle: requiresMatchingConsolidationLifecycle,
                 requiresMatchingSavedDigest: requiresMatchingSavedDigest,
+                isCurrent: isCurrent,
                 now: now
             )
         }
@@ -1982,6 +1984,7 @@ package struct DomainPersistenceCoordinator {
         operation: DomainRecordedOperation?,
         requiresMatchingConsolidationLifecycle: Bool,
         requiresMatchingSavedDigest: Bool,
+        isCurrent: () -> Bool,
         now: Date
     ) throws -> DomainPersistenceWorkingCommit {
         try ensureLazyMigration(now: now)
@@ -2051,7 +2054,9 @@ package struct DomainPersistenceCoordinator {
                 operations: Self.trimmedOperations(operations, now: now),
                 updatedAt: now
             )
-            try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
+            let bytes = try encoder.encode(journal)
+            guard isCurrent() else { throw DomainPersistenceError.cancelled }
+            try atomicWrite(bytes, to: journalURL(document.workspaceID))
             upsertCatalogCacheEntryBestEffort(
                 document: document,
                 revisions: journal.revisions,

@@ -9,6 +9,51 @@ import XCTest
 
 @MainActor
 final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
+    private func makeSettingsService() throws -> (AppSettingsMCPService, GlobalSettingsStore, () -> Void) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OffMainSettingsTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let suiteName = "OffMainSettingsTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let store = GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("globalSettings.json"))
+        )
+        let cleanup = {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: root)
+        }
+        return (AppSettingsMCPService(store: store), store, cleanup)
+    }
+
+    /// An outside app can read settings while the interface is busy, and sees the change made just before.
+    func testListGetAndOptionsAnswerWhileTheMainThreadIsBlocked() async throws {
+        let (service, store, cleanup) = try makeSettingsService()
+        defer { cleanup() }
+        store.setSubagentDefaultWaitSeconds(300)
+        store.setMCPShowModelPresets(false)
+        var profile = store.globalAgentModelsProfile()
+        profile.contextBuilderAgentRaw = AgentProviderKind.codexExec.rawValue
+        store.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .userInitiated)
+        let keys = ["agent_mode.subagent_default_wait_seconds", "mcp.show_model_presets", "context_builder.agent"]
+
+        let answer = try answerWithMainThreadBlocked {
+            try await (
+                service.handleForTesting(["op": .string("get"), "keys": .array(keys.map(Value.string))]),
+                service.handleForTesting(["op": .string("list")]),
+                service.handleForTesting(["op": .string("options"), "key": .string("context_builder.model")])
+            )
+        }
+
+        let (got, listed, options) = try XCTUnwrap(answer)
+        let values = try XCTUnwrap(got.objectValue?["values"]?.objectValue)
+        XCTAssertEqual(keys.map { values[$0] }, [.int(300), .bool(false), .string(AgentProviderKind.codexExec.rawValue)])
+        XCTAssertGreaterThan(listed.objectValue?["count"]?.intValue ?? 0, 30)
+        XCTAssertEqual(
+            options.objectValue?["filters"]?.objectValue?["agent"]?.stringValue, AgentProviderKind.codexExec.rawValue
+        )
+    }
+
     func testOracleRosterSettingIsOrderedValidatedAndPersistedAsSchemaV7() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("AppSettingsMCPServiceOracleRosterTests-\(UUID().uuidString)", isDirectory: true)

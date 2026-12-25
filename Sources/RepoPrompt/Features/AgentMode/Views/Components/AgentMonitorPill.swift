@@ -212,7 +212,9 @@ struct AgentKeepAlivePill: View {
     }
 
     private func apply(_ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange, at endpoint: DomainAgentSessionLinkEndpointIdentity) {
-        refused = !AgentSessionLinkRuntimeBridge.shared.setPeriodicIdleWake(change, observerEndpoint: endpoint)
+        Task {
+            refused = await !AgentSessionLinkRuntimeBridge.shared.setPeriodicIdleWake(change, observerEndpoint: endpoint)
+        }
     }
 }
 
@@ -381,6 +383,8 @@ struct AgentMonitorPopoverView: View {
     @State private var showLinkPeerSheet = false
     @State private var pairEditorRequest: AgentSessionLinkPairEditorRequest?
     @State private var pendingPairUnlink: PendingPairUnlink?
+    @State private var delegationScopes: DelegationScopeRuntime?
+    @State private var previewRefreshTask: Task<Void, Never>?
 
     private struct PendingPairUnlink: Identifiable {
         let id = UUID()
@@ -431,13 +435,17 @@ struct AgentMonitorPopoverView: View {
                         Divider()
                     }
                     addSection
-                    DelegationActiveScopesSection(runtime: AgentSessionLinkRuntimeBridge.shared.delegationScopes)
+                    if let delegationScopes {
+                        DelegationActiveScopesSection(runtime: delegationScopes)
+                    }
                     if props.isOverseer || props.readOnlyAutoApprovalEnabled {
                         Toggle("Auto-approve read-only commands", isOn: Binding(
                             get: { props.readOnlyAutoApprovalEnabled },
                             set: { enabled in
                                 guard let endpoint = props.endpoint else { return }
-                                _ = AgentSessionLinkRuntimeBridge.shared.setReadOnlyAutoApproval(enabled, observer: endpoint)
+                                Task {
+                                    _ = await AgentSessionLinkRuntimeBridge.shared.setReadOnlyAutoApproval(enabled, observer: endpoint)
+                                }
                             }
                         ))
                         .toggleStyle(.checkbox)
@@ -492,8 +500,14 @@ struct AgentMonitorPopoverView: View {
         .onChange(of: visibleRowKeys) { _, _ in
             pruneRetiredRowState()
         }
+        .task {
+            delegationScopes = await AgentSessionLinkRuntimeBridge.shared.delegationScopes
+        }
         .onAppear {
             overseerEnableState.rebind(to: props.endpoint)
+            refreshPreview()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)) { _ in
             refreshPreview()
         }
         .onChange(of: props.sessionID) { _, _ in refreshPreview() }
@@ -506,6 +520,8 @@ struct AgentMonitorPopoverView: View {
             // Presentation only. The revocation itself already committed and stays committed.
             undoExpiryTask?.cancel()
             undoExpiryTask = nil
+            previewRefreshTask?.cancel()
+            previewRefreshTask = nil
             overseerEnableState.rebind(to: nil)
         }
         .sheet(isPresented: $showLinkPeerSheet) {
@@ -617,7 +633,10 @@ struct AgentMonitorPopoverView: View {
 
             TextField("Session ID", text: Binding(
                 get: { sessionIDEditor.identifierText },
-                set: { sessionIDEditor.updateIdentifier($0) }
+                set: {
+                    sessionIDEditor.identifierText = $0
+                    refreshPreview()
+                }
             ))
             .textFieldStyle(.roundedBorder)
             .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
@@ -629,7 +648,7 @@ struct AgentMonitorPopoverView: View {
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
                     .accessibilityHint("Pastes a copied session ID")
 
-                Button("Retry") { sessionIDEditor.refresh() }
+                Button("Retry") { refreshPreview() }
                     .disabled(sessionIDEditor.identifierText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isWorking)
 
                 Spacer(minLength: 0)
@@ -773,17 +792,20 @@ struct AgentMonitorPopoverView: View {
                 return
             }
             if let inbound = counterpart.inbound {
+                let targetSessionID = props.sessionID
                 performUnlink(
                     rowKey: rowKey,
-                    undo: props.sessionID.map { targetSessionID in
-                        UndoSlot(
+                    prepareUndo: {
+                        guard let targetSessionID else { return nil }
+                        let restore = await AgentSessionLinkRuntimeBridge.shared
+                            .autoWakeTargetSelection(observerSessionID: inbound.observerSessionID)
+                            .contains(targetSessionID)
+                        return UndoSlot(
                             direction: .inbound,
                             observerSessionID: inbound.observerSessionID,
                             targetSessionID: targetSessionID,
                             displayName: inbound.displayName,
-                            restoreAutoWakeSelection: AgentSessionLinkRuntimeBridge.shared
-                                .autoWakeTargetSelection(observerSessionID: inbound.observerSessionID)
-                                .contains(targetSessionID)
+                            restoreAutoWakeSelection: restore
                         )
                     }
                 ) {
@@ -1123,11 +1145,13 @@ struct AgentMonitorPopoverView: View {
         let endpoint = props.recentNotices.isEmpty ? nil : props.endpoint
         let warningIDs = Set(props.persistence.warnings.map(\.id))
         return Button("Dismiss") {
-            AgentSessionLinkRuntimeBridge.shared.dismissPersistenceWarnings(ids: warningIDs)
-            guard let endpoint else { return }
-            // Addressed by exact incarnation: notices belong to the endpoint they were recorded for,
-            // so a duplicate live incarnation of this UUID must not dismiss another's.
-            Task { await AgentSessionLinkRuntimeBridge.shared.dismissNotices(forEndpoint: endpoint) }
+            Task {
+                await AgentSessionLinkRuntimeBridge.shared.dismissPersistenceWarnings(ids: warningIDs)
+                guard let endpoint else { return }
+                // Addressed by exact incarnation: notices belong to the endpoint they were recorded for,
+                // so a duplicate live incarnation of this UUID must not dismiss another's.
+                await AgentSessionLinkRuntimeBridge.shared.dismissNotices(forEndpoint: endpoint)
+            }
         }
         .buttonStyle(.plain)
         .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
@@ -1256,18 +1280,40 @@ struct AgentMonitorPopoverView: View {
 
     private func pasteFromClipboard() {
         let pasted = NSPasteboard.general.string(forType: .string) ?? ""
-        sessionIDEditor.updateIdentifier(pasted.trimmingCharacters(in: .whitespacesAndNewlines))
+        sessionIDEditor.identifierText = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+        refreshPreview()
     }
 
     private func refreshPreview() {
+        previewRefreshTask?.cancel()
+        previewRefreshTask = nil
+        let trimmed = sessionIDEditor.identifierText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            sessionIDEditor.preview = nil
+            sessionIDEditor.validationMessage = nil
+            return
+        }
         let observerID = props.sessionID
         let outboundIDs = existingOutboundTargetIDs
-        sessionIDEditor.refresh { raw in
-            AgentSessionLinkRuntimeBridge.shared.resolvePreview(
+        previewRefreshTask = Task {
+            let resolved = await AgentSessionLinkRuntimeBridge.shared.resolvePreview(
                 observerSessionID: observerID,
-                rawTargetSessionID: raw,
+                rawTargetSessionID: trimmed,
                 existingOutboundTargetIDs: outboundIDs
             )
+            guard !Task.isCancelled,
+                  sessionIDEditor.identifierText.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+                  props.sessionID == observerID,
+                  existingOutboundTargetIDs == outboundIDs
+            else { return }
+            switch resolved {
+            case let .success(preview):
+                sessionIDEditor.preview = preview
+                sessionIDEditor.validationMessage = nil
+            case let .failure(failure):
+                sessionIDEditor.preview = nil
+                sessionIDEditor.validationMessage = failure.uiMessage
+            }
         }
     }
 
@@ -1476,12 +1522,17 @@ struct AgentMonitorPopoverView: View {
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
-        let applied = AgentSessionLinkRuntimeBridge.shared.setRoutineWakeInterval(
-            enabled: enabled,
-            seconds: seconds,
-            observerEndpoint: observerEndpoint
-        )
-        autoWakeFailureMessage = applied ? nil : AgentMonitorAutoWakeCopy.unavailableMessage
+        isChangingAutoWake = true
+        autoWakeFailureMessage = nil
+        Task {
+            let applied = await AgentSessionLinkRuntimeBridge.shared.setRoutineWakeInterval(
+                enabled: enabled,
+                seconds: seconds,
+                observerEndpoint: observerEndpoint
+            )
+            isChangingAutoWake = false
+            autoWakeFailureMessage = applied ? nil : AgentMonitorAutoWakeCopy.unavailableMessage
+        }
     }
 
     /// Requests one manual wake and reports only what the coordinator decided.
@@ -1494,9 +1545,11 @@ struct AgentMonitorPopoverView: View {
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
-        let outcome = AgentSessionLinkRuntimeBridge.shared
-            .wakeNowForPendingOversightUpdates(observerEndpoint: observerEndpoint)
-        autoWakeFailureMessage = outcome.refusal?.message
+        Task {
+            let outcome = await AgentSessionLinkRuntimeBridge.shared
+                .wakeNowForPendingOversightUpdates(observerEndpoint: observerEndpoint)
+            autoWakeFailureMessage = outcome.refusal?.message
+        }
     }
 
     private func setLaneAutoWake(_ row: AgentMonitorPillProps.Outbound, enabled: Bool) {
@@ -1540,17 +1593,18 @@ struct AgentMonitorPopoverView: View {
     }
 
     private func unlinkOutbound(_ row: AgentMonitorPillProps.Outbound) {
+        let undoSlot = props.sessionID.map { observerSessionID in
+            UndoSlot(
+                direction: .outbound,
+                observerSessionID: observerSessionID,
+                targetSessionID: row.targetSessionID,
+                displayName: row.displayName,
+                restoreAutoWakeSelection: props.autoWakeTargetSessionIDs.contains(row.targetSessionID)
+            )
+        }
         performUnlink(
             rowKey: row.rowKey,
-            undo: props.sessionID.map { observerSessionID in
-                UndoSlot(
-                    direction: .outbound,
-                    observerSessionID: observerSessionID,
-                    targetSessionID: row.targetSessionID,
-                    displayName: row.displayName,
-                    restoreAutoWakeSelection: props.autoWakeTargetSessionIDs.contains(row.targetSessionID)
-                )
-            }
+            prepareUndo: { undoSlot }
         ) {
             guard let observerEndpoint = props.endpoint else { return .alreadyStopped }
             return await AgentSessionLinkRuntimeBridge.shared.stopMonitorLink(
@@ -1572,12 +1626,13 @@ struct AgentMonitorPopoverView: View {
     /// click did not end would be a different decision than the one the user made.
     private func performUnlink(
         rowKey: String,
-        undo: UndoSlot?,
+        prepareUndo: @escaping () async -> UndoSlot?,
         action: @escaping () async -> AgentMonitorStopOutcome
     ) {
         guard !busyRowKeys.contains(rowKey) else { return }
         beginRowAction(rowKey)
         Task {
+            let undo = await prepareUndo()
             let outcome = await action()
             busyRowKeys.remove(rowKey)
             // A row that is still linked keeps this message; the saving section covers one that is not.
@@ -1599,7 +1654,7 @@ struct AgentMonitorPopoverView: View {
             let managedOutboundIDs = Set(
                 props.outbound.filter { $0.level == .manage }.map(\.targetSessionID)
             )
-            let resolved = AgentSessionLinkRuntimeBridge.shared.resolveTargetCandidate(
+            let resolved = await AgentSessionLinkRuntimeBridge.shared.resolveTargetCandidate(
                 observerSessionID: observerSessionID,
                 rawTargetSessionID: raw,
                 existingOutboundTargetIDs: managedOutboundIDs
@@ -1657,7 +1712,7 @@ struct AgentMonitorPopoverView: View {
             }
             // Shared UI confirmation gate — the same dialog the sidebar Session-ID and menu
             // paths present. Undo (performUndo) intentionally does not pass through here.
-            let observerName = AgentSessionLinkRuntimeBridge.shared
+            let observerName = await AgentSessionLinkRuntimeBridge.shared
                 .liveCandidateDisplayName(for: observerEndpoint)
                 ?? AgentMonitorSessionIDFormatter.short(observerEndpoint.sessionID)
             let confirmed = await AgentOversightLinkConfirmation.confirm(

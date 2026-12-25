@@ -25,18 +25,12 @@ import RepoPromptRegexCore
 import RepoPromptShared
 import RepoPromptWorkspaceCore
 
-@MainActor
 extension MCPServerViewModel {
     #if DEBUG
-        @MainActor
         func setBeforeDomainReadContextResolutionForTesting(
-            _ handler: (@MainActor @Sendable (ToolInvocationContext) async -> Void)?
+            _ handler: DomainReadContextResolutionTestHook?
         ) {
             debugBeforeDomainReadContextResolutionForTesting = handler
-        }
-
-        func setOracleChatSendOverrideForTesting(_ override: MCPPhysicalOracleToolService.SendChat?) {
-            oracleChatSendOverrideForTesting = override
         }
 
         func setRequestMetadataOverrideForTesting(_ metadata: RequestMetadata?) {
@@ -50,7 +44,7 @@ extension MCPServerViewModel {
         }
 
         func setBeforeAgentRunWaiterWakeForTesting(
-            _ hook: (@MainActor @Sendable (UUID, UUID) async -> Void)?
+            _ hook: AgentRunWaiterWakeTestHook?
         ) {
             toolExecutionRuntime.beforeAgentRunWaiterWakeForTesting = hook
         }
@@ -85,13 +79,6 @@ extension MCPServerViewModel {
             let context = await trustedLocalInvocationForTesting(toolName: MCPWindowToolName.agentRun)
             return try await MCPInvocationContextBridge.withInvocation(context) {
                 try await agentRunToolService(route: routeResources).execute(args: args)
-            }
-        }
-
-        func executeAskOracleForTesting(args: [String: Value]) async throws -> Value {
-            let context = await trustedLocalInvocationForTesting(toolName: MCPWindowToolName.askOracle)
-            return try await MCPInvocationContextBridge.withInvocation(context) {
-                try await oracleToolService(route: routeResources, invocation: context).executeAskOracle(args: args, invocationContext: context)
             }
         }
 
@@ -138,109 +125,6 @@ extension MCPServerViewModel {
             contextBuilderSelectionReplyObserverForTesting = observer
         }
     #endif
-
-    private func oracleToolService(route routeResources: MCPHostRouteResources, invocation: ToolInvocationContext? = nil) -> MCPPhysicalOracleToolService {
-        let workspaceID = oracleVM.workspaceManager.activeWorkspaceID
-        let requireCaller: @MainActor @Sendable () async throws -> Void = { [weak self] in
-            guard let invocation else { return }
-            try Task.checkCancellation()
-            guard let self,
-                  await ServerNetworkManager.shared.validateToolInvocationContext(invocation, expectedWindowID: windowID, expectedServerViewModelIdentity: ObjectIdentifier(self)),
-                  let window = try? requireTargetWindow(), !window.isClosing,
-                  window.workspaceManager.activeWorkspaceID == workspaceID else { throw MCPFileToolAuthorityFailure.superseded }
-        }
-        return MCPPhysicalOracleToolService(
-            askOracleToolName: MCPWindowToolName.askOracle,
-            oracleSendToolName: MCPWindowToolName.oracleSend,
-            oracleChatLogToolName: MCPWindowToolName.oracleChatLog,
-            promptVM: promptVM,
-            oracleVM: oracleVM,
-            liveRunPurpose: { connectionID in await ServerNetworkManager.shared.runPurpose(for: connectionID) },
-            resolveTabContextSnapshot: { [self] metadata in
-                try resolveTabContextSnapshot(
-                    route: routeResources,
-                    from: metadata,
-                    toolName: MCPWindowToolName.oracleSend
-                )
-            },
-            requireCurrentTabContext: { [self] toolName in try await requireCurrentTabContext(route: routeResources, toolName: toolName) },
-            stabilizedVirtualContext: { [self] context in
-                await stabilizedVirtualContext(for: context)
-            },
-            resolveDelegatedReviewPackaging: { [self] tabID, workspaceID, sessionID, runID in
-                let agentModeViewModel = try requireTargetWindow().agentModeViewModel
-                guard let workspaceID, let sessionID, let runID else {
-                    if agentModeViewModel.mcpHasAgentRunOracleReviewContextExpectation(tabID: tabID) {
-                        throw AgentRunOracleReviewUnavailableReason.targetActivationMismatch
-                    }
-                    return nil
-                }
-                guard let context = try agentModeViewModel
-                    .mcpDelegatedAgentRunOracleReviewContext(
-                        tabID: tabID,
-                        workspaceID: workspaceID,
-                        sessionID: sessionID,
-                        runID: runID
-                    )
-                else {
-                    return nil
-                }
-                return try OracleSendPackagingContext(delegated: context)
-            },
-            rebindChatSessionIfNeeded: { [self] metadata, chatIDString in
-                try rebindOracleChatSessionIfNeeded(route: routeResources, metadata: metadata, chatIDString: chatIDString)
-            },
-            resolveTabIDForAgentMode: { [self] args, connectionID in
-                try await resolveTabIDForAgentMode(route: routeResources, args: args, connectionID: connectionID)
-            },
-            requireTargetWindow: { [self] in try requireTargetWindow() },
-            rawExplicitTabID: { [self] args in rawExplicitTabID(args: args) },
-            sendStageProgress: { [self] connectionID, tool, stage, message in
-                await sendStageProgress(connectionID: connectionID, tool: tool, stage: stage, message: message)
-            },
-            withHeartbeat: { [self] connectionID, tool, stage, message, operation in
-                try await withHeartbeat(
-                    connectionID: connectionID,
-                    tool: tool,
-                    stage: stage,
-                    message: message,
-                    operation: operation
-                )
-            },
-            sendChat: { [self] args, promptVM, tabContext in
-                #if DEBUG
-                    if let override = oracleChatSendOverrideForTesting {
-                        return try await override(args, promptVM, tabContext)
-                    }
-                #endif
-                if let context = tabContext, context.origin == .askOracle {
-                    let window = try requireTargetWindow()
-                    let scopeCheck = context.worktreeScopeIsCurrent
-                    let execution = try oracleVM.agentOracleExecution(context: context) {
-                        try Task.checkCancellation()
-                        if let scopeCheck, await !scopeCheck() {
-                            throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
-                        }
-                        try await requireCaller()
-                        try Task.checkCancellation()
-                        guard !window.isClosing, window.workspaceManager.activeWorkspaceID == context.workspaceID else { throw MCPFileToolAuthorityFailure.superseded }
-                        if let scopeCheck, await !scopeCheck() {
-                            throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
-                        }
-                    }
-                    return try await execution.send(args, context: context)
-                }
-                return try await oracleVM.tool_chatSendWithConfiguredRoster(
-                    args: args,
-                    promptVM: promptVM,
-                    tabContext: tabContext
-                )
-            },
-            exportOracleResponse: { [self] request in
-                try await GeneratedOracleExportFileWriter(store: promptVM.workspaceFileContextStore, requireCreateAuthority: requireCaller).exportOracleResponse(request)
-            }, requireLiveReply: requireCaller
-        )
-    }
 
     private func agentRunToolService(route routeResources: MCPHostRouteResources) -> AgentRunMCPToolService {
         var toolService = AgentRunMCPToolService(
@@ -718,47 +602,34 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
+    private func executeOracleUtilsModels() async throws -> Value {
+        try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
+        let workspaceID = try requireTargetWindow().workspaceManager.activeWorkspace?.id
+        return .string(MCPOracleToolService.modelsText(
+            planningModelRaw: promptVM.planningModelName, workspaceID: workspaceID,
+            isAvailable: { self.promptVM.mcpOracleIsProviderConfigured(for: $0) }
+        ))
+    }
+
     func makeWindowToolExecutionCapabilities(route routeResources: MCPHostRouteResources) -> MCPAppPhysicalCapabilityAdapters.Execution {
         MCPAppPhysicalCapabilityAdapters.Execution(
             executeOracleUtils: { [weak self] args in
                 guard let self else { throw MCPError.internalError("Window deallocated while executing oracle_utils") }
-                return try await oracleToolService(route: routeResources).executeOracleUtils(args: args)
-            },
-            executeAskOracle: { [weak self, service = self.service, windowID = routeResources.identity.routeID] args in
-                guard let self else { throw MCPError.internalError("Window deallocated while executing ask_oracle") }
-                let invocationContext = try service.captureInvocationContext(toolName: MCPWindowToolName.askOracle, expectedWindowID: windowID)
-                let (oracle, admission) = try await MainActor.run {
-                    let oracle = self.oracleToolService(route: routeResources, invocation: invocationContext)
-                    return try (oracle, oracle.captureHistoryAdmission(args))
+                switch try MCPOracleToolService.parseUtility(args) {
+                case .models:
+                    return try await executeOracleUtilsModels()
+                case let .sessions(request):
+                    return try await .object(oracleVM.tool_chatList(request))
                 }
-                let metadata = invocationContext.metadata
-                try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-                    try await self.drainReadFileAutoSelection(
-                        route: routeResources,
-                        metadata: metadata,
-                        requirement: .mirroredSelectionAndMetrics
-                    )
-                }
-                return try await oracle.executeAskOracle(args: args, invocationContext: invocationContext, historyTicket: admission)
             },
-            executeOracleSend: { [weak self, service = self.service, windowID = routeResources.identity.routeID] args in
-                guard let self else { throw MCPError.internalError("Window deallocated while executing oracle_send") }
-                let invocationContext = try service.captureInvocationContext(toolName: MCPWindowToolName.oracleSend, expectedWindowID: windowID)
-                let metadata = invocationContext.metadata
-                try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-                    try await self.drainReadFileAutoSelection(
-                        route: routeResources,
-                        metadata: metadata,
-                        requirement: .mirroredSelectionAndMetrics
-                    )
-                }
-                return try await oracleToolService(route: routeResources).executeOracleSend(args: args, invocationContext: invocationContext)
+            executeAskOracle: { _ in
+                throw MCPError.invalidRequest("Legacy window ask_oracle route removed; use the independent host route.")
             },
-            executeOracleChatLog: { [weak self, service = self.service, windowID = routeResources.identity.routeID] args in
-                guard let self else { throw MCPError.internalError("Window deallocated while executing oracle_chat_log") }
-                let invocationContext = try service.captureInvocationContext(toolName: MCPWindowToolName.oracleChatLog, expectedWindowID: windowID)
-                return try await oracleToolService(route: routeResources).executeOracleChatLog(args: args, invocationContext: invocationContext)
+            executeOracleSend: { _ in
+                throw MCPError.invalidRequest("Legacy window oracle_send route removed; use the independent host route.")
+            },
+            executeOracleChatLog: { _ in
+                throw MCPError.invalidRequest("Legacy window oracle_chat_log route removed; use the independent host route.")
             },
             executeAgentExplore: { [weak self] args in
                 guard let self else { throw MCPError.internalError("Window deallocated while executing agent_explore") }
@@ -789,13 +660,8 @@ extension MCPServerViewModel {
                 }
                 return try await agentSelfToolService(route: routeResources).execute(args: args)
             },
-            executeSessionAdmin: { [weak self] args in
-                guard let self else { throw MCPError.internalError("Window deallocated while executing session_admin") }
-                return try await sessionAdminToolService(route: routeResources, requireTargetWindow: { [weak self] in
-                    guard let self else { throw MCPError.internalError("Window deallocated while resolving target window") }
-                    return try requireTargetWindow()
-                })
-                .execute(args: args)
+            executeSessionAdmin: { _ in
+                throw MCPError.invalidRequest("Legacy window session_admin route removed; use the independent host route.")
             },
             requireTargetWindow: { [weak self] in
                 guard let self else { throw MCPError.internalError("Window deallocated while resolving target window") }
@@ -974,14 +840,11 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func makeWindowToolContextCapabilities(route routeResources: MCPHostRouteResources) -> MCPAppPhysicalCapabilityAdapters.Context {
         MCPAppPhysicalCapabilityAdapters.Context(
             windowID: routeResources.identity.routeID,
             promptVM: promptVM,
             workspaceManager: workspaceManager,
-            selectionCoordinator: selectionCoordinator,
-            applyEditsApprovalStore: applyEditsApprovalStore,
             captureRequestMetadata: { [weak self] in
                 guard let self else { return MCPServerViewModel.RequestMetadata(connectionID: nil, clientName: nil, windowID: nil) }
                 return await captureRequestMetadata()
@@ -1030,10 +893,6 @@ extension MCPServerViewModel {
                 guard let self, let connectionID else { return nil }
                 return boundTabID(route: routeResources, forConnection: connectionID)
             },
-            mapFileManagerErrorToMCP: { [weak self] error, action, path in
-                guard let self else { return MCPError.internalError("Window deallocated while mapping file manager error") }
-                return await mapFileManagerErrorToMCP(error, action: action, path: path)
-            },
             ensureGitDataRootLoaded: { [weak self] workspace, workspaceManager in
                 guard let self else {
                     throw MCPError.internalError("Window deallocated while loading the Git-data root")
@@ -1078,7 +937,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func makeWindowToolSelectionCapabilities(route routeResources: MCPHostRouteResources) -> MCPAppPhysicalCapabilityAdapters.Selection {
         MCPAppPhysicalCapabilityAdapters.Selection(
             workspaceSearch: workspaceSearch,
@@ -1097,12 +955,6 @@ extension MCPServerViewModel {
                     throw MCPError.internalError("Window deallocated while resolving file-tool authority")
                 }
                 return try await requiredFileToolLookupContext(route: routeResources, from: metadata)
-            },
-            resolveMutationFileToolContext: { [weak self] metadata, toolName in
-                guard let self else {
-                    throw MCPError.internalError("Window deallocated while resolving mutation worktree scope")
-                }
-                return try await resolveMutationFileToolContext(route: routeResources, from: metadata, toolName: toolName)
             },
             stabilizedVirtualSelection: { [weak self] context in
                 guard let self else { return context.selection }
@@ -1192,29 +1044,20 @@ extension MCPServerViewModel {
                 guard let self else { return nil }
                 return await persistResolvedTabContextSnapshot(route: routeResources, resolvedContext, metadata: metadata, mutated: mutated)
             },
-            selectCreatedFile: { [weak self] file, resolvedContext, metadata, lookupContext in
-                guard let self else { return "The file was created, but its selection was not confirmed because the window closed." }
-                return await selectCreatedFile(
-                    route: routeResources,
-                    file,
-                    resolvedContext: resolvedContext,
-                    metadata: metadata,
-                    lookupContext: lookupContext
-                )
-            },
             makeSelectionHintError: { [weak self] paths, operation, lookupContext in
                 guard let self else { return "Window deallocated while resolving selection inputs." }
-                return await makeSelectionHintError(paths: paths, operation: operation, lookupContext: lookupContext)
+                return await MCPSelectionArguments.unmatchedPathsHint(
+                    paths, operation: operation, lookupContext: lookupContext, store: promptVM.workspaceFileContextStore
+                )
             }
         )
     }
 
-    @MainActor
     func makeWindowToolFileCapabilities(route routeResources: MCPHostRouteResources) -> MCPAppPhysicalCapabilityAdapters.Files {
         MCPAppPhysicalCapabilityAdapters.Files(
-            performFileAction: { [weak self] action, path, content, newPath, ifExists, operationID in
-                guard let self else { throw MCPError.internalError("Window deallocated while performing file action") }
-                return try await performFileAction(route: routeResources, action: action, path: path, content: content, newPath: newPath, ifExists: ifExists, operationID: operationID)
+            tabFiles: { [weak self] toolName in
+                guard let self else { throw MCPError.internalError("Window deallocated during \(toolName)") }
+                return try await tabFiles(route: routeResources, metadata: captureRequestMetadata(), toolName: toolName)
             },
             buildStoreBackedFileTreeResult: { [weak self] mode, maxDepth, startPath, lookupContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while building file tree") }
@@ -1243,30 +1086,15 @@ extension MCPServerViewModel {
                     worktreeScope: worktreeScope
                 )
             },
-            enqueueReadFileAutoSelection: { [weak self] reply, requestedPath, absolutePhysicalPath, metadata, authority in
-                guard let self else { throw MCPError.internalError("Window deallocated while enqueuing read_file auto-selection") }
-                return try await enqueueReadFileAutoSelection(
+            selectReadFile: { [weak self] reply, requestedPath, physicalPath, metadata, tab, authority in
+                guard let self else { throw MCPError.internalError("Window deallocated while selecting the read file") }
+                try await selectReadFile(
                     route: routeResources,
                     reply: reply,
                     requestedPath: requestedPath,
-                    absolutePhysicalPath: absolutePhysicalPath,
+                    physicalPath: physicalPath,
                     metadata: metadata,
-                    authority: authority
-                )
-            },
-            drainReadFileAutoSelection: { [weak self] metadata, requirement in
-                guard let self else { throw MCPError.internalError("Window deallocated while draining read_file auto-selection") }
-                return try await drainReadFileAutoSelection(route: routeResources, metadata: metadata, requirement: requirement)
-            },
-            enqueueFileSearchAutoSelection: { [weak self] mode, contextLines, reply, resolvedPhysicalPaths, metadata, authority in
-                guard let self else { throw MCPError.internalError("Window deallocated while enqueuing file_search auto-selection") }
-                return try await enqueueFileSearchAutoSelection(
-                    route: routeResources,
-                    mode: mode,
-                    contextLines: contextLines,
-                    reply: reply,
-                    resolvedPhysicalPaths: resolvedPhysicalPaths,
-                    metadata: metadata,
+                    tab: tab,
                     authority: authority
                 )
             },
@@ -1277,17 +1105,8 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func makeWindowToolPromptCapabilities(route routeResources: MCPHostRouteResources) -> MCPAppPhysicalCapabilityAdapters.Prompt {
         MCPAppPhysicalCapabilityAdapters.Prompt(
-            parseCopyPresetSelector: { [weak self] value in
-                guard let self else { return nil }
-                return parseCopyPresetSelector(from: value)
-            },
-            resolveCopyPreset: { [weak self] selector in
-                guard let self else { return nil }
-                return resolveCopyPreset(from: selector)
-            },
             buildTabWorkspaceContext: { [weak self] context, include, display, copyPresetOverride, presentationActiveContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while building workspace context") }
                 return try await buildTabWorkspaceContext(
@@ -1301,24 +1120,6 @@ extension MCPServerViewModel {
             selectedFilesWithStats: { [weak self] resolvedContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while resolving selected files") }
                 return await selectedFilesWithStats(resolvedContext: resolvedContext)
-            },
-            selectionCollectionsForCurrentTabContext: { [weak self] in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selection collections") }
-                return try await selectionCollectionsForCurrentTabContext(route: routeResources)
-            },
-            buildCopyPresetContextDTO: { [weak self] active, effective in
-                guard let self else {
-                    return ToolResultDTOs.CopyPresetContextDTO(active: ToolResultDTOs.CopyPresetDescriptorDTO(id: active.id.uuidString, name: active.name, kind: active.builtInKind?.rawValue, isBuiltIn: active.isBuiltIn), effective: ToolResultDTOs.CopyPresetDescriptorDTO(id: effective.id.uuidString, name: effective.name, kind: effective.builtInKind?.rawValue, isBuiltIn: effective.isBuiltIn), isOverridden: active.id != effective.id)
-                }
-                return buildCopyPresetContextDTO(active: active, effective: effective)
-            },
-            buildCopyPresetsListDTO: { [weak self] in
-                guard let self else { return [] }
-                return buildCopyPresetsListDTO()
-            },
-            copyPresetDescriptorDTO: { [weak self] preset in
-                guard let self else { return ToolResultDTOs.CopyPresetDescriptorDTO(id: preset.id.uuidString, name: preset.name, kind: preset.builtInKind?.rawValue, isBuiltIn: preset.isBuiltIn) }
-                return toDescriptorDTO(preset)
             },
             buildExportSelectedFileInfos: { [weak self] resolvedContext, cfg, selectionOverride, display, lookupContextOverride in
                 guard let self else { throw MCPError.internalError("Window deallocated while building export file info") }
@@ -1357,7 +1158,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func domainReadFileToolDependencies() -> MCPFileToolProvider.Dependencies {
         (
             context: windowToolContextCapabilities,
@@ -1366,7 +1166,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     private func makeDomainReadToolProvider(route routeResources: MCPHostRouteResources) -> MCPDomainReadToolProvider {
         // The existing history backend owns only its scanner/workspace-store authority. Retain
         // that capability directly, not the server or its prompt/workspace presentation graph.
@@ -1431,9 +1230,7 @@ extension MCPServerViewModel {
                 let appContext = await domainReadAppExecutionContext(for: context)
                 let executionServer: MCPServerViewModel
                 if let appContext {
-                    guard let targetServer = await MainActor.run(body: {
-                        WindowStatesManager.shared.window(withID: appContext.targetWindowID)?.mcpServer
-                    }) else {
+                    guard let targetServer = await windowServerForDomainRead(windowID: appContext.targetWindowID) else {
                         throw MCPError.internalError("Domain read target window changed before execution")
                     }
                     executionServer = targetServer
@@ -1461,9 +1258,7 @@ extension MCPServerViewModel {
                     if let targetWindowID = invocationContext.dispatchAuthorization?
                         .windowIdentity?.windowID
                     {
-                        guard let targetServer = await MainActor.run(body: {
-                            WindowStatesManager.shared.window(withID: targetWindowID)?.mcpServer
-                        }) else {
+                        guard let targetServer = await windowServerForDomainRead(windowID: targetWindowID) else {
                             throw MCPError.internalError("Oracle log target window changed before execution")
                         }
                         oracleExecutionServer = targetServer
@@ -1494,9 +1289,12 @@ extension MCPServerViewModel {
         )
     }
 
+    func domainReadToolBinding(named toolName: String, route routeResources: MCPHostRouteResources) -> MCPDomainToolBinding? {
+        makeDomainReadToolProvider(route: routeResources).bindings.first { $0.definition.name == toolName }
+    }
+
     /// The physical route and executable hosts use the same complete catalog factory.
     /// Capabilities capture the supplied route; the physical window only supplies their operations.
-    @MainActor
     func makeToolCatalog(route routeResources: MCPHostRouteResources, fileReads: MCPFileReadResources? = nil) -> MCPAppToolCatalogRegistration {
         precondition(fileReads == nil || routeResources.identity.kind == .independent)
         let runtime = makeWindowToolRuntime(route: routeResources, independentFileReads: fileReads?.boundToolNames ?? [])
@@ -1509,8 +1307,9 @@ extension MCPServerViewModel {
         }
         return MCPAppToolCatalogRegistration(
             windowID: routeResources.identity.routeID,
-            routeToolSupport: routeResources.identity.kind == .independent
-                ? .restricted(supportedToolNames: (fileReads?.boundToolNames ?? []).union([MCPWindowToolName.history])) : .unrestricted,
+            routeToolSupport: fileReads != nil || routeResources !== self.routeResources
+                ? .restricted(supportedToolNames: (fileReads?.boundToolNames ?? []).union([MCPWindowToolName.history]))
+                : .unrestricted,
             runtime: runtime,
             context: context,
             selection: selection,
@@ -1518,7 +1317,17 @@ extension MCPServerViewModel {
             execution: execution,
             fileProvider: MCPFileToolProvider(runtime: runtime, context: context, selection: selection, files: files),
             oracleProvider: MCPOracleToolProvider(runtime: runtime, execution: execution),
-            contextBuilderProvider: MCPContextBuilderToolProvider(runtime: runtime, execute: MCPPhysicalContextBuilderToolService.handler((execution, context, files))),
+            contextBuilderProvider: MCPContextBuilderToolProvider(runtime: runtime) { [weak self] _, args, invocation in
+                guard let self, let tabClientResources, let workspaceID = workspaceManager?.activeWorkspaceID else {
+                    throw MCPError.invalidRequest("Legacy window context_builder route removed; use the independent host route.")
+                }
+                return try await routeResources.executeUnboundContextBuilder(
+                    args: args,
+                    workspaceID: workspaceID,
+                    invocation: invocation,
+                    resources: tabClientResources
+                )
+            },
             sharedBindings: sharedBindings,
             resolveSpawnParentSessionID: { [weak self] metadata, targetWindow in
                 guard let self else { return nil }
@@ -1532,57 +1341,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
-    func readFileAutoSelectionCoordinator(route routeResources: MCPHostRouteResources) -> MCPReadFileAutoSelectionCoordinator {
-        if let coordinator = routeResources.readFileAutoSelectionCoordinator { return coordinator }
-        let coordinator = MCPReadFileAutoSelectionCoordinator(
-            isContextCurrent: { [weak self, weak routeResources] key in
-                guard let self, let routeResources else { return false }
-                return isReadFileAutoSelectionContextCurrent(route: routeResources, key)
-            },
-            applyCanonical: { [weak self, weak routeResources] key, batch in
-                guard let self, let routeResources else { return .unchanged }
-                return await applyReadFileAutoSelectionBatch(route: routeResources, batch, for: key)
-            },
-            applyMirror: { [weak self] key in
-                guard let self else { return .invalidated }
-                return await applyReadFileAutoSelectionMirror(for: key)
-            }
-        )
-        routeResources.readFileAutoSelectionCoordinator = coordinator
-        return coordinator
-    }
-
-    @MainActor
-    private func applyReadFileAutoSelectionMirror(
-        for key: MCPReadFileAutoSelectionCoordinator.TabMirrorKey
-    ) async -> WorkspaceSelectionCoordinator.SelectionMirrorOutcome {
-        #if DEBUG
-            await readFileAutoSelectionMirrorGateForTesting?()
-        #endif
-        if let workspaceID = key.workspaceID,
-           let sessionID = workspaceManager?.activeAgentSessionID(
-               forTabID: key.tabID,
-               inWorkspaceID: workspaceID
-           ),
-           agentWorktreeBindingStateProvider?(sessionID, key.tabID).bindings?.isEmpty == false
-        {
-            // Worktree-only paths cannot be represented by the logical base file tree. Refresh
-            // only the header presentation from canonical storage; do not route through file UI.
-            if let selection = workspaceManager?.composeTab(
-                for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: key.tabID)
-            )?.selection {
-                workspaceManager?.updateComposeTabSelectionPresentation(selection, forTabID: key.tabID)
-            }
-            return .converged
-        }
-        guard let workspaceManager, let workspaceID = key.workspaceID else { return .invalidated }
-        return await workspaceManager.applyStoredSelectionMirror(
-            for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: key.tabID)
-        )
-    }
-
-    @MainActor
     var runRouteBindings: MCPRunRouteBindings {
         routeResources.runRouteBindings
     }
@@ -1600,7 +1358,6 @@ extension MCPServerViewModel {
         WindowStatesManager.shared.isMultiWindowModeEffectivelyActive
     }
 
-    @MainActor
     func refreshDashboardCloseSafetyProjection() {
         dashboardLiveWindowConnections = 0
         dashboardLiveUnboundConnections = 0

@@ -22,7 +22,7 @@ package final class ACPHeadlessAgentProviderBridge: HeadlessAgentProvider {
         _ request: ACPRunRequest,
         _ diagnosticSink: ACPAgentSessionController.DiagnosticSink?
     ) throws -> ACPAgentSessionController
-    package typealias BeforePrompt = (_ controller: ACPAgentSessionController, _ request: ACPRunRequest) async throws -> Void
+    package typealias BeforePrompt = @Sendable (_ controller: ACPAgentSessionController, _ request: ACPRunRequest) async throws -> Void
 
     private let providerName: String
     private let makeProvider: ProviderFactory

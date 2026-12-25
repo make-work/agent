@@ -25,10 +25,13 @@ package final class AgentSessionMessageDelivery {
     @MainActor
     package final class Receipt {
         private var isSettled = false
-        private let restore: (String) -> Bool
-        private let record: (DiagnosticKind, String) -> Void
+        private let restore: @MainActor (String) -> Bool
+        private let record: @MainActor (DiagnosticKind, String) -> Void
 
-        fileprivate init(restore: @escaping (String) -> Bool, record: @escaping (DiagnosticKind, String) -> Void) {
+        fileprivate init(
+            restore: @escaping @MainActor (String) -> Bool,
+            record: @escaping @MainActor (DiagnosticKind, String) -> Void
+        ) {
             self.restore = restore
             self.record = record
         }
@@ -57,8 +60,8 @@ package final class AgentSessionMessageDelivery {
     package func submit<Input>(
         publicationFailure: String,
         publish: () -> Input?,
-        restore: @escaping (Input, String) -> Bool,
-        record: @escaping (Input, DiagnosticKind, String) -> Void,
+        restore: @escaping @MainActor (Input, String) -> Bool,
+        record: @escaping @MainActor (Input, DiagnosticKind, String) -> Void,
         enqueue: (Input, Receipt) -> String?,
         didEnqueue: (Input) -> Void
     ) -> Admission {

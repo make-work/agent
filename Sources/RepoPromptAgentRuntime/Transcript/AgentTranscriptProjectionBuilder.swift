@@ -14,7 +14,10 @@ package enum AgentTranscriptReplyClassifier {
             case .user:
                 self = .awaitingReply
             case .assistant, .assistantInline:
-                guard AgentDisplayableText.hasDisplayableBody(activity.text), self != .inactive else { return false }
+                guard AgentDisplayableText.hasDisplayableBody(activity.text),
+                      !AgentQuietCheckInMode.isExactToken(activity.text),
+                      self != .inactive
+                else { return false }
                 self = .inReply
                 return true
             case .toolCall, .toolResult:

@@ -184,7 +184,7 @@ extension AgentModeViewModel {
             return incomplete
         }
         if let creatorSessionID, let scopeID = spawnAdmission?.stampScopeID, let lease = spawnAdmission?.stampLease,
-           AgentSessionLinkRuntimeBridge.shared.delegationScopes.isCurrent(lease),
+           await AgentSessionLinkRuntimeBridge.shared.delegationScopes.isCurrent(lease),
            DelegationSpawnTargetPlacement(
                organizationalParentID: session.organizationalParentID,
                parentSessionID: session.parentSessionID,

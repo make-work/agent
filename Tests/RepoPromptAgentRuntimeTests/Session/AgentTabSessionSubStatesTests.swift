@@ -250,4 +250,65 @@ final class AgentTabSessionSubStatesTests: XCTestCase {
         )]
         XCTAssertTrue(session.acpSteerSlotIsTaken, "A rolled-over steer goes before newer input")
     }
+
+    @MainActor
+    func testNonCancellingSteerReleaseFreesSlotAndTriggersReadyCheck() async {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let ownership = session.beginRunAttempt(source: "non-cancelling-slot-test")
+        let ledger = AgentACPSteeringAttemptLedger(ownership: ownership, initiallyReady: true)
+        session.acpSteeringAttemptLedger = ledger
+        session.runState = .running
+
+        var checks = 0
+        session.onSteerWhenReady = { checked in
+            XCTAssertTrue(checked === session)
+            checks += 1
+        }
+
+        let waitingTurn = AgentQueuedComposerTurn(
+            displayText: "second", tags: [], workflow: nil, workflowGeneration: 0, delivery: .steerWhenReady
+        )
+        session.pendingInstructions = [.init(providerText: "second", localDraftText: "second", queuedTurn: waitingTurn)]
+        // Drain the ready check scheduled by queueing `waitingTurn` before verifying slot release.
+        await Task { @MainActor in }.value
+        XCTAssertEqual(checks, 1)
+        checks = 0
+
+        let steer1 = AgentTabSession.ACPSteeringInstruction(
+            id: UUID(), targetRunID: nil, targetRunAttemptID: ownership.attemptID, providerText: "first",
+            attachments: [], taggedFileAttachments: [], draftText: "first", optimisticUserItemID: nil, createdAt: Date()
+        )
+        let batch1 = UUID()
+        XCTAssertNotNil(ledger.reserveBatch(batchID: batch1, entries: [steer1], writeReceipt: .init()))
+        XCTAssertTrue(session.acpSteerSlotIsTaken)
+
+        // Cancel-first default leaves the slot taken after write confirmation.
+        ledger.recordConfirmedWrite(batchID: batch1, messages: [])
+        XCTAssertTrue(session.acpSteerSlotIsTaken)
+        await Task { @MainActor in }.value
+        XCTAssertEqual(checks, 0)
+
+        // Non-cancelling release frees the slot and schedules the waiting-message check.
+        ledger.recordConfirmedWrite(batchID: batch1, messages: [], releasesSlot: true)
+        XCTAssertFalse(session.acpSteerSlotIsTaken)
+        XCTAssertEqual(ledger.phase, .ready)
+        await Task { @MainActor in }.value
+        XCTAssertEqual(checks, 1)
+
+        // A second steer can reserve and release immediately while the first RPC is still pending.
+        let batch2 = UUID()
+        XCTAssertNotNil(ledger.reserveBatch(batchID: batch2, entries: [steer1], writeReceipt: .init()))
+        XCTAssertTrue(session.acpSteerSlotIsTaken)
+        ledger.recordConfirmedWrite(batchID: batch2, messages: [], releasesSlot: true)
+        XCTAssertFalse(session.acpSteerSlotIsTaken)
+
+        // Settling superseded batch 1 must not move the ledger to awaitingTerminal; batch 2 does.
+        ledger.finishPrompt(batchID: batch1, confirmedMessages: [])
+        XCTAssertEqual(ledger.phase, .ready)
+        XCTAssertFalse(session.acpSteerSlotIsTaken)
+
+        ledger.finishPrompt(batchID: batch2, confirmedMessages: [])
+        XCTAssertEqual(ledger.phase, .awaitingTerminal)
+        XCTAssertTrue(session.acpSteerSlotIsTaken)
+    }
 }

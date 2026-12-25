@@ -215,19 +215,14 @@
     "RepoPromptMCP": {
       "source_root": "Sources/RepoPromptMCP",
       "allowed_dependencies": [
-        "RepoPromptDomainRuntime",
-        "RepoPromptMCPCore",
-        "RepoPromptShared"
+        "RepoPromptMCPCore"
       ]
     },
     "RepoPromptMCPCore": {
       "source_root": "Sources/RepoPromptMCPCore",
       "allowed_dependencies": [
-        "RepoPromptC",
         "RepoPromptDomainRuntime",
-        "RepoPromptProcess",
-        "RepoPromptShared",
-        "RepoPromptVCS"
+        "RepoPromptShared"
       ],
       "test_target": "RepoPromptMCPCoreTests",
       "app_free_tests": true

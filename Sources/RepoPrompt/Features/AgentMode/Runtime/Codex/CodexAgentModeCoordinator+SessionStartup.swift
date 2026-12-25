@@ -15,6 +15,54 @@ import RepoPromptShared
 
 @MainActor
 extension CodexAgentModeCoordinator {
+    typealias CodexControllerFactory = @MainActor (
+        _ runID: UUID,
+        _ tabID: UUID,
+        _ windowID: Int,
+        _ workspacePaths: CodexRuntimeWorkspacePaths,
+        _ permissionProfile: AgentProviderPermissionProfile,
+        _ taskLabelKind: AgentModelCatalog.TaskLabelKind?,
+        _ computerUseEnabled: Bool,
+        _ capabilities: CodexCapabilitySettings,
+        _ contextWindowSelection: CodexContextWindowPreferences.Selection
+    ) -> any CodexSessionControlling
+
+    typealias BeforeShutdownAction = @MainActor () async -> Void
+
+    struct FeaturePreferences: Equatable, Sendable {
+        let goalSupportEnabled: Bool
+        let computerUseEnabled: Bool
+        let reasoningSummariesEnabled: Bool
+        let memoriesEnabled: Bool
+        let showBuiltInWorkflowCleanupGuidance: Bool
+
+        init(
+            goalSupportEnabled: Bool = false,
+            computerUseEnabled: Bool = false,
+            reasoningSummariesEnabled: Bool = false,
+            memoriesEnabled: Bool = false,
+            showBuiltInWorkflowCleanupGuidance: Bool = true
+        ) {
+            self.goalSupportEnabled = goalSupportEnabled
+            self.computerUseEnabled = computerUseEnabled
+            self.reasoningSummariesEnabled = reasoningSummariesEnabled
+            self.memoriesEnabled = memoriesEnabled
+            self.showBuiltInWorkflowCleanupGuidance = showBuiltInWorkflowCleanupGuidance
+        }
+    }
+
+    typealias FeaturePreferencesProvider = @MainActor () -> FeaturePreferences
+
+    static func liveFeaturePreferences() -> FeaturePreferences {
+        FeaturePreferences(
+            goalSupportEnabled: CodexGoalSupport.isEnabled,
+            computerUseEnabled: CodexComputerUseWorkflow.isEnabled,
+            reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled,
+            memoriesEnabled: CodexMemories.isEnabled,
+            showBuiltInWorkflowCleanupGuidance: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance()
+        )
+    }
+
     @discardableResult
     func markCodexReconnectNeeded(
         for session: AgentTabSession,
@@ -189,7 +237,7 @@ extension CodexAgentModeCoordinator {
         tabID: UUID,
         source: String,
         includesComputerUse: Bool = false,
-        beforeShutdown: (@MainActor () async -> Void)? = nil
+        beforeShutdown: BeforeShutdownAction? = nil
     ) -> CodexControllerRetirementReceipt {
         if includesComputerUse { controller.revokeComputerUseAutoApproval() }
         codexControllerRetirementClaims = codexControllerRetirementClaims.filter { $0.value.controller != nil }
@@ -203,7 +251,7 @@ extension CodexAgentModeCoordinator {
         let previousTask = previousRetirement?.task
         let includesComputerUse = includesComputerUse || previousRetirement?.includesComputerUse == true
         let generation = UUID()
-        let task = Task { @MainActor [weak self] in
+        let task = Task { [weak self] in
             await previousTask?.value
             await beforeShutdown?()
             await controller.shutdown()
@@ -242,7 +290,7 @@ extension CodexAgentModeCoordinator {
         cancelStallWatchdog: Bool = true,
         preserveRunID: Bool = false,
         preserveFallbackQueue: Bool = false,
-        beforeShutdown: (@MainActor () async -> Void)? = nil
+        beforeShutdown: BeforeShutdownAction? = nil
     ) -> Bool {
         let controllerToShutdown: (any CodexSessionControlling)?
         if let expectedController {
@@ -516,7 +564,7 @@ extension CodexAgentModeCoordinator {
     private func failCodexStartupForRoutingReadiness(
         session: AgentTabSession,
         error: Error,
-        startupDisposition: AgentModeViewModel.CodexNativeStartupDisposition,
+        startupDisposition: AgentCodexNativeStartupDisposition,
         expectedController: any CodexSessionControlling,
         expectedRunID: UUID,
         expectedRunAttemptID: UUID?
@@ -745,9 +793,10 @@ extension CodexAgentModeCoordinator {
             }
             return
         }
-        let wantsGoalSupport = CodexGoalSupport.isEnabled
-        let wantsReasoningSummaries = CodexReasoningSummaries.isEnabled
-        let wantsMemories = CodexMemories.isEnabled
+        let features = featurePreferences()
+        let wantsGoalSupport = features.goalSupportEnabled
+        let wantsReasoningSummaries = features.reasoningSummariesEnabled
+        let wantsMemories = features.memoriesEnabled
         let wantsCapabilities = codexCapabilitiesForLaunch(session.isMCPRelated)
         let computerUseActivationID = session.pendingCodexComputerUseActivation?.id
         var wantsComputerUse: Bool
@@ -906,11 +955,12 @@ extension CodexAgentModeCoordinator {
                   managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
                   providerLaunchInput?.isCurrent(for: session) != false,
                   startupRouting?.stopFence.permitsStart(of: session) != false else { return nil }
+            let refreshedFeatures = featurePreferences()
             let refreshedFeatureState = AgentTabSession.CodexControllerFeatureState(
                 computerUseEnabled: refreshedWantsComputerUse,
-                goalSupportEnabled: CodexGoalSupport.isEnabled,
-                reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled,
-                memoriesEnabled: CodexMemories.isEnabled,
+                goalSupportEnabled: refreshedFeatures.goalSupportEnabled,
+                reasoningSummariesEnabled: refreshedFeatures.reasoningSummariesEnabled,
+                memoriesEnabled: refreshedFeatures.memoriesEnabled,
                 capabilities: refreshedWantsComputerUse ? .computerUse : codexCapabilitiesForLaunch(session.isMCPRelated)
             )
 

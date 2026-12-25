@@ -10,19 +10,20 @@ import RepoPromptSettingsCore
 
 @MainActor
 final class ClaudeAgentModeCoordinator {
-    typealias ClaudeControllerFactory = (
+    typealias ClaudeControllerFactory = @MainActor (
         _ runID: UUID,
         _ tabID: UUID,
         _ windowID: Int,
         _ launchSettings: ClaudeControllerLaunchSettings
     ) -> any NativeAgentRuntimeControlling
 
+    typealias WorkspacePathProvider = @MainActor (_ session: AgentTabSession) throws -> String?
     /// Closure that waits until the given runID has zero active MCP tool executions.
     /// Throws `CancellationError` if the calling Task is cancelled.
-    typealias MCPToolIdleWaiter = (_ runID: UUID) async throws -> Void
-    typealias MCPToolEndedCountProvider = (_ runID: UUID) -> Int
-    typealias MCPActiveToolQuery = (_ runID: UUID) -> Bool
-    typealias ActiveAgentRunWaitQuery = (_ runID: UUID) -> Bool
+    typealias MCPToolIdleWaiter = @Sendable (_ runID: UUID) async throws -> Void
+    typealias MCPToolEndedCountProvider = @MainActor (_ runID: UUID) -> Int
+    typealias MCPActiveToolQuery = @MainActor (_ runID: UUID) -> Bool
+    typealias ActiveAgentRunWaitQuery = @MainActor (_ runID: UUID) -> Bool
 
     struct CooperativeSteeringContext: Equatable {
         let expectedControllerID: ObjectIdentifier
@@ -38,88 +39,82 @@ final class ClaudeAgentModeCoordinator {
     }
 
     struct HostCapabilities {
-        let isSessionCurrent: @MainActor (_ session: AgentTabSession) -> Bool
-        let requestUIRefresh: @MainActor (_ session: AgentTabSession, _ urgent: Bool) -> Void
-        let scheduleSave: @MainActor (_ session: AgentTabSession) -> Void
-        var cleanupProviderRun: @MainActor (AgentSessionRuntimeHost.RunRoutingCleanup) async -> Void = { _ in }
-        var legacyRunRoutingCleanup: @MainActor (UUID) -> AgentSessionRuntimeHost.RunRoutingCleanup? = { .legacyWindow(runID: $0) }
-        var prepareAdoptedRunRoute: @MainActor (AgentTabSession, UUID, UUID, AgentSessionRuntimeHost.RunRoutingCleanup) -> ClaudeAdoptedRunRoutePreparation = { _, runID, _, cleanup in
-            guard case let .legacyWindow(ownerRunID) = cleanup, ownerRunID == runID else { return .refused }
-            return .unchanged
-        }
-
-        var reusedProcessLostRoute: @MainActor (AgentTabSession) async -> Bool = { _ in false }
-
-        weak var sessionRuntime: AgentSessionRuntimeStore.Scope?
-        let stageClaudeResumeRecoveryHandoff: @MainActor (_ session: AgentTabSession) async -> Bool
-        let prependPendingHandoff: @MainActor (_ text: String, _ session: AgentTabSession) -> String
-        /// `routeWait` is non-nil only for steering or a controller this send launched; see
-        /// `AgentModeViewModel.qualifyProviderInputRoute(for:routeWait:)`.
-        let qualifyAgentSessionLinkProviderInputRoute: @MainActor (
+        typealias SessionQuery = @MainActor (_ session: AgentTabSession) -> Bool
+        typealias SessionUIRefresh = @MainActor (_ session: AgentTabSession, _ urgent: Bool) -> Void
+        typealias SessionAction = @MainActor (_ session: AgentTabSession) -> Void
+        typealias ProviderRunCleanup = @MainActor (AgentSessionRuntimeHost.RunRoutingCleanup) async -> Void
+        typealias AdoptedRunRoutePreparer = @MainActor (AgentTabSession, UUID, UUID, AgentSessionRuntimeHost.RunRoutingCleanup?) -> ClaudeAdoptedRunRoutePreparation
+        typealias AsyncSessionQuery = @MainActor (_ session: AgentTabSession) async -> Bool
+        typealias HandoffPrepender = @MainActor (_ text: String, _ session: AgentTabSession) -> String
+        typealias RouteQualifier = @MainActor (
             _ session: AgentTabSession,
             _ routeWait: AgentSessionLinkExecutionRuntime.ProviderInputRouteWait?
         ) async -> AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness
-        let hasCurrentAgentSessionLinkProviderInputRoute: @MainActor (
+        typealias RouteCurrentQuery = @MainActor (
             _ session: AgentTabSession,
             _ qualification: AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness
         ) -> Bool
-        let decorateAgentSessionLinkPrompt: @MainActor (
+        typealias PromptDecorator = @MainActor (
             _ text: String,
             _ session: AgentTabSession,
             _ dispatchID: AgentSessionLinkPromptDispatchID
         ) -> AgentSessionLinkDecoratedProviderText
-        let acquireAgentSessionLinkPhysicalDispatch: @MainActor (
+        typealias DispatchAdmission = @MainActor (
             _ session: AgentTabSession,
             _ dispatchID: AgentSessionLinkPromptDispatchID
         ) -> Bool
-        let recordAgentSessionLinkPhysicalDispatchNotAttempted: @MainActor (
+        typealias DispatchRecorder = @MainActor (
             _ session: AgentTabSession,
             _ dispatchID: AgentSessionLinkPromptDispatchID
         ) -> Void
-        let recordAgentSessionLinkPhysicalDispatchFailure: @MainActor (
-            _ session: AgentTabSession,
-            _ dispatchID: AgentSessionLinkPromptDispatchID
-        ) -> Void
-        let proveLocalInput: @MainActor (AgentTabSession, AgentSessionLinkOutboundPromptClaim?) async -> AgentSessionLinkProviderInputRelease.Proof
-        let handoffLocalInput: @MainActor (AgentTabSession, AgentSessionLinkPromptDispatchID, AgentSessionLinkOutboundPromptClaim?, AgentSessionLinkProviderInputRelease.Proof) -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext
-        let acceptAgentSessionLinkPromptClaim: @MainActor (AgentTabSession, AgentSessionLinkDispatchContext?, AgentSessionLinkOutboundPromptClaim?) -> Void
-        let observationContextLoad: @MainActor (_ session: AgentTabSession) -> DomainAgentSessionContextLoad?
+        typealias LocalInputProver = @MainActor (AgentTabSession, AgentSessionLinkOutboundPromptClaim?) async -> AgentSessionLinkProviderInputRelease.Proof
+        typealias LocalInputHandoff = @MainActor (AgentTabSession, AgentSessionLinkPromptDispatchID, AgentSessionLinkOutboundPromptClaim?, AgentSessionLinkProviderInputRelease.Proof) -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext
+        typealias PromptClaimAcceptor = @MainActor (AgentTabSession, AgentSessionLinkDispatchContext?, AgentSessionLinkOutboundPromptClaim?) -> Void
+        typealias ContextLoadProvider = @MainActor (_ session: AgentTabSession) -> DomainAgentSessionContextLoad?
+
+        let isSessionCurrent: SessionQuery
+        let requestUIRefresh: SessionUIRefresh
+        let scheduleSave: SessionAction
+        var cleanupProviderRun: ProviderRunCleanup = { _ in }
+        var prepareAdoptedRunRoute: AdoptedRunRoutePreparer = { session, runID, _, cleanup in
+            guard cleanup == nil, session.runID == runID else { return .refused }
+            return .unchanged
+        }
+
+        var reusedProcessLostRoute: AsyncSessionQuery = { _ in false }
+
+        weak var sessionRuntime: AgentSessionRuntimeStore.Scope?
+        let stageClaudeResumeRecoveryHandoff: AsyncSessionQuery
+        let prependPendingHandoff: HandoffPrepender
+        /// `routeWait` is non-nil only for steering or a controller this send launched; see
+        /// `AgentModeViewModel.qualifyProviderInputRoute(for:routeWait:)`.
+        let qualifyAgentSessionLinkProviderInputRoute: RouteQualifier
+        let hasCurrentAgentSessionLinkProviderInputRoute: RouteCurrentQuery
+        let decorateAgentSessionLinkPrompt: PromptDecorator
+        let acquireAgentSessionLinkPhysicalDispatch: DispatchAdmission
+        let recordAgentSessionLinkPhysicalDispatchNotAttempted: DispatchRecorder
+        let recordAgentSessionLinkPhysicalDispatchFailure: DispatchRecorder
+        let proveLocalInput: LocalInputProver
+        let handoffLocalInput: LocalInputHandoff
+        let acceptAgentSessionLinkPromptClaim: PromptClaimAcceptor
+        let observationContextLoad: ContextLoadProvider
 
         init(
-            isSessionCurrent: @escaping @MainActor (_ session: AgentTabSession) -> Bool,
-            requestUIRefresh: @escaping @MainActor (_ session: AgentTabSession, _ urgent: Bool) -> Void,
-            scheduleSave: @escaping @MainActor (_ session: AgentTabSession) -> Void,
-            stageClaudeResumeRecoveryHandoff: @escaping @MainActor (_ session: AgentTabSession) async -> Bool,
-            prependPendingHandoff: @escaping @MainActor (_ text: String, _ session: AgentTabSession) -> String,
-            qualifyAgentSessionLinkProviderInputRoute: @escaping @MainActor (
-                _ session: AgentTabSession,
-                _ routeWait: AgentSessionLinkExecutionRuntime.ProviderInputRouteWait?
-            ) async -> AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness = { _, _ in .notRequired },
-            hasCurrentAgentSessionLinkProviderInputRoute: @escaping @MainActor (
-                _ session: AgentTabSession,
-                _ qualification: AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness
-            ) -> Bool = { _, _ in true },
-            decorateAgentSessionLinkPrompt: @escaping @MainActor (
-                _ text: String,
-                _ session: AgentTabSession,
-                _ dispatchID: AgentSessionLinkPromptDispatchID
-            ) -> AgentSessionLinkDecoratedProviderText,
-            acquireAgentSessionLinkPhysicalDispatch: @escaping @MainActor (
-                _ session: AgentTabSession,
-                _ dispatchID: AgentSessionLinkPromptDispatchID
-            ) -> Bool,
-            recordAgentSessionLinkPhysicalDispatchNotAttempted: @escaping @MainActor (
-                _ session: AgentTabSession,
-                _ dispatchID: AgentSessionLinkPromptDispatchID
-            ) -> Void,
-            recordAgentSessionLinkPhysicalDispatchFailure: @escaping @MainActor (
-                _ session: AgentTabSession,
-                _ dispatchID: AgentSessionLinkPromptDispatchID
-            ) -> Void,
-            proveLocalInput: @escaping @MainActor (AgentTabSession, AgentSessionLinkOutboundPromptClaim?) async -> AgentSessionLinkProviderInputRelease.Proof = { _, claim in await AgentSessionLinkProviderInputRelease.prove(claim) { _ in false } },
-            handoffLocalInput: @escaping @MainActor (AgentTabSession, AgentSessionLinkPromptDispatchID, AgentSessionLinkOutboundPromptClaim?, AgentSessionLinkProviderInputRelease.Proof) -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext = { _, _, claim, proof in AgentSessionLinkProviderInputRelease.handoff(original: claim, proof: proof, current: { claim.map { .claimed($0) } ?? .nothingOwed }, isPending: { _ in false }, consume: { _ in false }) },
-            acceptAgentSessionLinkPromptClaim: @escaping @MainActor (AgentTabSession, AgentSessionLinkDispatchContext?, AgentSessionLinkOutboundPromptClaim?) -> Void,
-            observationContextLoad: @escaping @MainActor (_ session: AgentTabSession) -> DomainAgentSessionContextLoad? = { _ in nil }
+            isSessionCurrent: @escaping SessionQuery,
+            requestUIRefresh: @escaping SessionUIRefresh,
+            scheduleSave: @escaping SessionAction,
+            stageClaudeResumeRecoveryHandoff: @escaping AsyncSessionQuery,
+            prependPendingHandoff: @escaping HandoffPrepender,
+            qualifyAgentSessionLinkProviderInputRoute: @escaping RouteQualifier = { _, _ in .notRequired },
+            hasCurrentAgentSessionLinkProviderInputRoute: @escaping RouteCurrentQuery = { _, _ in true },
+            decorateAgentSessionLinkPrompt: @escaping PromptDecorator,
+            acquireAgentSessionLinkPhysicalDispatch: @escaping DispatchAdmission,
+            recordAgentSessionLinkPhysicalDispatchNotAttempted: @escaping DispatchRecorder,
+            recordAgentSessionLinkPhysicalDispatchFailure: @escaping DispatchRecorder,
+            proveLocalInput: @escaping LocalInputProver = { _, claim in await AgentSessionLinkProviderInputRelease.prove(claim) { _ in false } },
+            handoffLocalInput: @escaping LocalInputHandoff = { _, _, claim, proof in AgentSessionLinkProviderInputRelease.handoff(original: claim, proof: proof, current: { claim.map { .claimed($0) } ?? .nothingOwed }, isPending: { _ in false }, consume: { _ in false }) },
+            acceptAgentSessionLinkPromptClaim: @escaping PromptClaimAcceptor,
+            observationContextLoad: @escaping ContextLoadProvider = { _ in nil }
         ) {
             self.isSessionCurrent = isSessionCurrent
             self.requestUIRefresh = requestUIRefresh
@@ -203,7 +198,7 @@ final class ClaudeAgentModeCoordinator {
     private(set) weak var providerBindingService: AgentModeProviderBindingService?
     private(set) var hostCapabilities: HostCapabilities = .noOp
     private let windowID: Int
-    private let workspacePathProvider: (AgentTabSession) throws -> String?
+    private let workspacePathProvider: WorkspacePathProvider
     private let claudeControllerFactory: ClaudeControllerFactory
     private let awaitNoActiveMCPTools: MCPToolIdleWaiter?
     private let toolEndedCount: MCPToolEndedCountProvider
@@ -229,7 +224,7 @@ final class ClaudeAgentModeCoordinator {
 
     init(
         windowID: Int,
-        workspacePathProvider: @escaping (AgentTabSession) throws -> String?,
+        workspacePathProvider: @escaping WorkspacePathProvider,
         claudeControllerFactory: ClaudeControllerFactory? = nil,
         awaitNoActiveMCPTools: MCPToolIdleWaiter? = nil,
         toolEndedCount: @escaping MCPToolEndedCountProvider = { _ in 0 },
@@ -347,7 +342,7 @@ final class ClaudeAgentModeCoordinator {
         reserveEventsForHostPreparation(for: session)
     }
 
-    func prepareAdoptedRunRoute(session: AgentTabSession, runID: UUID, attemptID: UUID, cleanup: AgentSessionRuntimeHost.RunRoutingCleanup) -> ClaudeAdoptedRunRoutePreparation {
+    func prepareAdoptedRunRoute(session: AgentTabSession, runID: UUID, attemptID: UUID, cleanup: AgentSessionRuntimeHost.RunRoutingCleanup?) -> ClaudeAdoptedRunRoutePreparation {
         hostCapabilities.prepareAdoptedRunRoute(session, runID, attemptID, cleanup)
     }
 
@@ -411,7 +406,6 @@ final class ClaudeAgentModeCoordinator {
                 && session.runID == runID && session.bindingTransitionGeneration == bindingGeneration
                 && !session.bindingTransitionInProgress
         }
-        listener.routingCleanup = runID.flatMap(hostCapabilities.legacyRunRoutingCleanup)
         controllerListeners[session.tabID] = listener
         listener.onBusyChanged = { [weak self, weak session, weak listener] in
             guard let self, let session, let listener else { return }
@@ -583,7 +577,7 @@ final class ClaudeAgentModeCoordinator {
         else {
             return
         }
-        Task { @MainActor [weak self, weak session] in
+        Task { [weak self, weak session] in
             guard let self, let session else { return }
             await applyCurrentClaudeModelAndEffortIfPossible(for: session, reason: reason)
         }
@@ -710,18 +704,15 @@ final class ClaudeAgentModeCoordinator {
                 }
             }
             guard let session, sessionOwnsClaudeController(controller, for: session) else { return }
-            guard applied else {
-                // Without a running turn, the next message relaunches the process at the new level.
-                guard !policy.requiresRestart, choosesFullAccess(runtime, for: session), await controller.hasTurnInFlight,
-                      permissionUpdatesByTabID[tabID]?.id == updateID, sessionOwnsClaudeController(controller, for: session)
-                else { return }
-                session.appendItem(.system(ClaudeCoordinatorPolicy.fullAccessWaitsMessage, sequenceIndex: session.nextSequenceIndex))
-                hostCapabilities.requestUIRefresh(session, true)
-                hostCapabilities.scheduleSave(session)
-                return
+            let deferredFullAccess = !applied
+                && !policy.requiresRestart
+                && allowPrivilegeIncrease
+                && choosesFullAccess(runtime, for: session)
+            guard applied || deferredFullAccess else { return }
+            if applied {
+                lifecycleState.controllerLaunchSettingsByTabID[tabID]?.permissionMode = mode
+                lifecycleState.controllerLaunchSettingsByTabID[tabID]?.allowsSessionToolGrants = policy.allowsSessionToolGrants
             }
-            lifecycleState.controllerLaunchSettingsByTabID[tabID]?.permissionMode = mode
-            lifecycleState.controllerLaunchSettingsByTabID[tabID]?.allowsSessionToolGrants = policy.allowsSessionToolGrants
 
             let approvalReceipts = session.pendingApprovals.compactMap { approval -> String? in
                 guard case let .claudeControl(receipt) = approval.requestID else { return nil }
@@ -732,23 +723,39 @@ final class ClaudeAgentModeCoordinator {
                   let runID = session.runID, let owner = session.activeRunOwnership
             else { return }
             for receipt in approvalReceipts {
-                _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { appliedMode in
-                    guard self.sessionOwnsClaudeController(controller, for: session),
-                          session.pendingApproval(matching: .claudeControl(receipt)) != nil,
-                          session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
-                    else { return .stale }
-                    return self.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+                guard permissionUpdatesByTabID[tabID]?.id == updateID else { return }
+                _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { [weak self, weak session] appliedMode in
+                    guard let self, let session else { return .stale }
+                    return await self.admitOpenPermissionRequest(
+                        receipt: receipt, appliedMode: appliedMode, controller: controller,
+                        session: session, owner: owner, runID: runID
+                    )
                 }
             }
         }
         permissionUpdatesByTabID[tabID] = (updateID, task)
     }
 
+    private func admitOpenPermissionRequest(
+        receipt: String,
+        appliedMode: String,
+        controller: any NativeAgentRuntimeControlling,
+        session: AgentTabSession,
+        owner: AgentRunOwnership,
+        runID: UUID
+    ) -> NativeAgentRuntimePermissionAdmission {
+        guard sessionOwnsClaudeController(controller, for: session),
+              session.pendingApproval(matching: .claudeControl(receipt)) != nil,
+              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
+        else { return .stale }
+        return claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+    }
+
     func claudeToolPermissionAdmission(
         for session: AgentTabSession, appliedMode: String
     ) -> NativeAgentRuntimePermissionAdmission {
-        // A process launched at a lower level cannot enter Full Access. The controller still limits
-        // it to tools the user allowed for the session.
+        // A process launched at a lower level cannot enter bypass mode live, so host admission
+        // approves remaining auto-approvable tool prompts when the user chose Full Access.
         guard session.permissionProfile != .mcpSafeDefaults,
               choosesFullAccess(effectiveClaudeRuntimePermission(for: session), for: session)
               || effectiveClaudePermissionResolution(for: session, selectedModelRaw: session.selectedModelRaw).effectiveMode == appliedMode
@@ -1405,11 +1412,11 @@ final class ClaudeAgentModeCoordinator {
 
     private func awaitOperationUntilDeadline(
         deadline: ContinuousClock.Instant,
-        operation: @escaping @MainActor () async throws -> Void
+        operation: @escaping @Sendable () async throws -> Void
     ) async throws -> Bool {
         guard ContinuousClock.now < deadline else { return false }
         return try await withThrowingTaskGroup(of: Bool.self) { group in
-            group.addTask { @MainActor in
+            group.addTask {
                 try await operation()
                 return true
             }

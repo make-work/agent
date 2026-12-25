@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -47,12 +48,78 @@ struct OracleBackgroundCancelTarget: Equatable {
     let owner: OracleBackgroundInvocationRegistry.Owner
     let epoch: UUID
     weak var session: AgentTabSession?
+    /// Value-based incarnation token used when constructed from a snapshot without retaining or
+    /// referencing a live `AgentTabSession`.
+    var sessionToken: UUID?
     var parentTerminalCommitID: UUID?
 
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.owner == rhs.owner && lhs.epoch == rhs.epoch && lhs.session === rhs.session
-            && lhs.parentTerminalCommitID == rhs.parentTerminalCommitID
+    init(
+        owner: OracleBackgroundInvocationRegistry.Owner,
+        epoch: UUID,
+        session: AgentTabSession?,
+        parentTerminalCommitID: UUID? = nil
+    ) {
+        self.owner = owner
+        self.epoch = epoch
+        self.session = session
+        sessionToken = nil
+        self.parentTerminalCommitID = parentTerminalCommitID
     }
+
+    init(
+        owner: OracleBackgroundInvocationRegistry.Owner,
+        epoch: UUID,
+        sessionToken: UUID,
+        parentTerminalCommitID: UUID? = nil
+    ) {
+        self.owner = owner
+        self.epoch = epoch
+        session = nil
+        self.sessionToken = sessionToken
+        self.parentTerminalCommitID = parentTerminalCommitID
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.owner == rhs.owner,
+              lhs.epoch == rhs.epoch,
+              lhs.parentTerminalCommitID == rhs.parentTerminalCommitID
+        else { return false }
+        if lhs.sessionToken != nil || rhs.sessionToken != nil {
+            return lhs.sessionToken == rhs.sessionToken
+        }
+        return lhs.session === rhs.session
+    }
+}
+
+/// Immutable value snapshot of live session state consumed by composer projection.
+/// Ready to be supplied directly by `AgentSessionDirectory`.
+struct AgentComposerSessionSnapshot: Equatable {
+    let tabID: UUID
+    let selectedAgent: AgentProviderKind
+    let selectedModelRaw: String
+    let selectedReasoningEffortRaw: String?
+    let runState: AgentSessionRunState
+    let isMCPControlledOrOriginated: Bool
+    let imageAttachmentNotice: AgentImageAttachmentNoticeProps?
+    let pendingFileAttachments: [AgentFileAttachment]
+    let pendingTaggedFileAttachments: [AgentTaggedFileAttachment]
+    let permissionProfile: AgentProviderPermissionProfile
+    let parentSessionID: UUID?
+    let autoEditEnabled: Bool
+    let draftText: String?
+    let hasSelectedWorkflow: Bool
+    let acpModelParameterSelections: [ACPModelParameterSelection]
+    let bindingTransitionInProgress: Bool
+    let isCodexComputerUseArmed: Bool
+    let isCodexComputerUseBusy: Bool
+    let hasComposerStartCancellation: Bool
+    let operationAdmissionFailureMessage: String?
+    let isPreparingInitialWorktree: Bool
+    let isChangingExecutionLocation: Bool
+    let isOwnedByCurrentViewModel: Bool
+    let claudeEffortLevel: ClaudeCodeEffortLevel?
+    let canQueueWhileRunning: Bool
+    let queuedMessages: [AgentQueuedComposerMessageProps]
 }
 
 /// A locally admitted message waiting for session preparation, not yet provider-dispatched.

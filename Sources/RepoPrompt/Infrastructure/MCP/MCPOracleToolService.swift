@@ -6,7 +6,6 @@ import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 
-@MainActor
 enum MCPOracleToolService {
     typealias ChatSendOperation = @Sendable () async throws -> [String: Value]
     typealias ExportOracleResponse = @MainActor @Sendable (OracleExportRequest) async throws -> OracleExportFile

@@ -66,7 +66,7 @@ enum ContextBuilderExecutionService {
 
     static func resolveAuthority(
         identity: WorkspaceSelectionIdentity, nestedTabContext: MCPTabContextSnapshot, workspaceContext: ContextBuilderWorkspaceContext?,
-        workspace: WorkspaceModel, settingsManager: GlobalSettingsStore, validationComplete: Bool, availability: AgentModelCatalog.AvailabilityContext,
+        workspace: WorkspaceModel, providerRoot: String? = nil, settingsManager: GlobalSettingsStore, validationComplete: Bool, availability: AgentModelCatalog.AvailabilityContext,
         reconciliationGuidance: String?, targetIsActive: Bool, responseType: String?, oraclePreset: String?, resolver: OracleExecutionResolver
     ) async throws -> ContextBuilderResolvedRunAuthority {
         guard validationComplete else {
@@ -86,7 +86,7 @@ enum ContextBuilderExecutionService {
             )
         }
         let behaviorSettings = settingsManager.contextBuilderBehaviorSettings()
-        let providerWorkspacePath = workspaceContext?.providerWorkspacePath ?? workspace.repoPaths.first
+        let providerWorkspacePath = workspaceContext?.providerWorkspacePath ?? providerRoot ?? workspace.repoPaths.first
         guard let providerWorkspacePath else {
             throw NSError(
                 domain: "DiscoverAgent",
@@ -153,6 +153,17 @@ enum ContextBuilderExecutionService {
                 modelRaw: selection.modelRaw
             )
         )
+    }
+
+    /// Reports an unusable Oracle model to the caller as a mistake in the request.
+    static func reportingModelErrors<T>(_ operation: () async throws -> T) async throws -> T {
+        do {
+            return try await operation()
+        } catch OracleExecutionResolutionError.missingConfiguredOracleModel {
+            throw MCPError.invalidParams(missingConfiguredOracleModelMessage)
+        } catch let error as OracleExecutionResolutionError {
+            throw MCPError.invalidParams(error.localizedDescription)
+        }
     }
 
     static func makeUserMessage(

@@ -52,19 +52,27 @@ private struct AgentProviderSwitchChrome: View {
         #if DEBUG
             let _ = perfRecorder.increment("ui.body.providerSwitchChrome")
         #endif
+        let banner = viewModel.providerSwitchBannerProjection(forTabID: tabID)
         VStack(spacing: 0) {
-            if let tabID, let session = viewModel.sessions[tabID] {
-                AgentProviderSwitchBanner(viewModel: viewModel, session: session)
-                ClaudeOverflowRecoveryBanner(viewModel: viewModel, session: session)
-                    .id(session.currentRestorationBindingToken)
+            if let banner {
+                AgentProviderSwitchBanner(
+                    banner: banner,
+                    onDismissBackgroundOutcome: { viewModel.providerSwitchBackgroundOutcome = nil },
+                    onBannerAction: { discard in
+                        viewModel.requestProviderSwitchBannerAction(forTabID: banner.tabID, discard: discard)
+                    }
+                )
+                ClaudeOverflowRecoveryBanner(
+                    state: banner.claudeOverflow.state,
+                    onContinueFresh: { holdID in
+                        await viewModel.continueFreshAfterClaudeOverflow(tabID: banner.tabID, expectedHoldID: holdID)
+                    }
+                )
+                .id(banner.binding)
             }
         }
         .sheet(isPresented: Binding(
-            get: {
-                guard let tabID, let session = viewModel.sessions[tabID],
-                      let preview = viewModel.providerSwitchPreview else { return false }
-                return preview.matches(session)
-            },
+            get: { viewModel.isProviderSwitchPreviewPresented(forTabID: tabID) },
             set: { if !$0 { viewModel.cancelProviderSwitchPreview() } }
         )) {
             AgentProviderSwitchPreview(viewModel: viewModel)
@@ -84,34 +92,38 @@ private extension View {
 }
 
 private struct ClaudeOverflowRecoveryBanner: View {
-    let viewModel: AgentModeViewModel
-    @ObservedObject var session: AgentTabSession
+    let state: AgentSessionHandoffRuntime.ClaudeOverflowBannerProjection.State
+    let onContinueFresh: @MainActor (UUID) async -> Bool
     @State private var preparing = false
     @State private var refused = false
 
     var body: some View {
-        if session.pendingHandoff.awaitsLocalClaudeOverflowInput {
+        switch state {
+        case .none:
+            EmptyView()
+        case .prepared:
             Text("Fresh Claude conversation prepared. Send a new message to continue; Auto-wake is paused until then.")
                 .providerSwitchBannerStyle()
-        } else if let hold = session.activeClaudeContextAutoWakeHold, session.providerSessionID != nil {
+        case .recovering:
             VStack(alignment: .leading, spacing: 6) {
-                if session.selfCompactState.active?.claudeOverflowHoldID == hold.id {
-                    Text("Recovering Claude context… Auto-wake is paused.")
-                } else {
-                    Text("Claude rejected the request because of a size limit. Auto-wake is paused.")
-                    Text("Your next message can start a fresh Claude conversation without replaying prior work.")
-                    Button("Continue fresh in this session") {
-                        preparing = true
-                        refused = false
-                        Task { @MainActor in
-                            refused = await !viewModel.continueFreshAfterClaudeOverflow(session, expectedHoldID: hold.id)
-                            preparing = false
-                        }
+                Text("Recovering Claude context… Auto-wake is paused.")
+            }
+            .providerSwitchBannerStyle()
+        case let .offerContinueFresh(holdID, isBusy):
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Claude rejected the request because of a size limit. Auto-wake is paused.")
+                Text("Your next message can start a fresh Claude conversation without replaying prior work.")
+                Button("Continue fresh in this session") {
+                    preparing = true
+                    refused = false
+                    Task {
+                        refused = await !onContinueFresh(holdID)
+                        preparing = false
                     }
-                    .disabled(preparing || session.runState.isActive || session.selfCompactState.active != nil)
-                    if refused {
-                        Text("Couldn't prepare a fresh conversation. Check that the session is idle and try again.")
-                    }
+                }
+                .disabled(preparing || isBusy)
+                if refused {
+                    Text("Couldn't prepare a fresh conversation. Check that the session is idle and try again.")
                 }
             }
             .providerSwitchBannerStyle()
@@ -120,43 +132,42 @@ private struct ClaudeOverflowRecoveryBanner: View {
 }
 
 private struct AgentProviderSwitchBanner: View {
-    @ObservedObject var viewModel: AgentModeViewModel
-    @ObservedObject var session: AgentTabSession
+    let banner: AgentSessionHandoffRuntime.ProviderSwitchBannerProjection
+    let onDismissBackgroundOutcome: () -> Void
+    let onBannerAction: (Bool) -> Void
 
     var body: some View {
-        if viewModel.providerSwitchIsCompletingInBackground(session) {
+        if banner.isCompletingInBackground {
             HStack {
                 ProgressView().controlSize(.small)
                 Text("Finishing change…")
             }
             .providerSwitchBannerStyle()
         }
-        if let outcome = viewModel.providerSwitchBackgroundOutcome,
-           outcome.matches(session)
-        {
+        if banner.showBackgroundFailureOutcome {
             HStack {
                 Text("Change didn't finish. Check this chat before trying again.")
-                Button("OK") { viewModel.providerSwitchBackgroundOutcome = nil }
+                Button("OK") { onDismissBackgroundOutcome() }
             }
             .providerSwitchBannerStyle()
         }
-        if session.pendingHandoff.providerSwitchDelivery != nil {
+        if banner.hasPendingDelivery {
             VStack(alignment: .leading, spacing: 6) {
-                if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
+                if banner.isUnconfirmed {
                     Text("Switch not confirmed").font(.headline)
-                    Text("\(session.selectedAgent.displayName) may already have the handover.")
+                    Text("\(banner.selectedAgentDisplayName) may already have the handover.")
                     Text("Your last message may be included in the handover history, and the new provider may act on it.")
                 }
                 HStack {
                     Button("Review") {
-                        viewModel.requestProviderSwitchBannerAction(for: session, discard: false)
+                        onBannerAction(false)
                     }
                     Button("Discard handover") {
-                        viewModel.requestProviderSwitchBannerAction(for: session, discard: true)
+                        onBannerAction(true)
                     }
-                    .disabled(viewModel.providerSwitchDiscardBlocker(session) != nil)
+                    .disabled(!banner.canDiscard)
                 }
-                .disabled(viewModel.providerSwitchMutation != nil)
+                .disabled(banner.hasMutationInFlight)
             }
             .providerSwitchBannerStyle()
         }

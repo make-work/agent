@@ -1470,6 +1470,180 @@ import XCTest
             }
         }
 
+        func testPrepareStashedTabForRestoreRetiresIdleOversightHostAndPreservesRunningSafety() async throws {
+            for isRunning in [false, true] {
+                let sessionID = UUID()
+                let selected = ComposeTabState(name: "Selected")
+                let tab = ComposeTabState(name: "Bridge", activeAgentSessionID: sessionID)
+                let stash = StashedTab(tab: tab)
+                var workspace = Fixture.model(id: Fixture.requestedID, name: "Bridge workspace")
+                workspace.composeTabs = [selected]
+                workspace.stashedTabs = [stash]
+                workspace.activeComposeTabID = selected.id
+
+                try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { f in
+                    try await f.withScopedRuntime {
+                        let window = f.makeWindow()
+                        let vm = window.agentModeViewModel
+                        await window.workspaceManager.awaitInitialized()
+                        try await f.awaitCaughtUpWithCatalogBaseline(window)
+                        let switched = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                        XCTAssertTrue(switched.didSwitch)
+                        let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                        XCTAssertTrue(adopted)
+                        f.ownAgentHostForCleanup(vm.runtimeHost)
+                        vm.setAgentModeActive(true)
+                        let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+                        _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                            id: sessionID, workspaceID: active.id, composeTabID: tab.id, name: tab.name,
+                            items: [AgentChatItemPersist(from: .user("Saved bridge message", sequenceIndex: 0))]
+                        ), for: active)
+
+                        let manager = WindowStatesManager.shared
+                        manager.beginPreparedOversightPreparation(sessionID)
+                        defer { manager.endPreparedOversightPreparation(sessionID) }
+                        let writer = try await manager.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
+                        try f.ownSavedHostForCleanup(XCTUnwrap(writer.scope.executableHost), sessionID: sessionID)
+                        let runID = UUID()
+                        if isRunning {
+                            writer.session.installRunID(runID)
+                            writer.session.runState = .running
+                        }
+                        defer {
+                            if isRunning {
+                                _ = writer.session.clearRunID(ifCurrent: runID)
+                                writer.session.runState = .completed
+                            }
+                        }
+                        await manager.preparedOversightCleanupTask?.value
+                        manager.preparedOversightPreparationInFlight.removeValue(forKey: sessionID)
+
+                        let canUnstash = await vm.prepareStashedTabForRestore(
+                            tabID: tab.id,
+                            sessionID: sessionID,
+                            workspaceID: active.id
+                        )
+                        if isRunning {
+                            XCTAssertFalse(canUnstash)
+                            XCTAssertNotNil(vm.ui.runningSessionTranscript.transcript)
+                            XCTAssertTrue(writer.isCurrent)
+                            XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.map(\.id), [stash.id])
+                        } else {
+                            XCTAssertTrue(canUnstash)
+                            XCTAssertFalse(writer.isCurrent)
+                            await window.promptManager.unstashTab(stash.id)
+                            try await AsyncTestWait.waitUntil("unstashed tab hydrates interactively", timeout: 10) {
+                                vm.sessions[tab.id]?.hasLoadedPersistedState == true
+                            }
+                            XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
+                            XCTAssertNil(vm.ui.sharedSession.current)
+                            XCTAssertNil(vm.ui.sharedSession.unavailableTabID)
+                            XCTAssertNil(vm.ui.runningSessionTranscript.transcript)
+                        }
+                    }
+                }
+            }
+        }
+
+        func testIdleRetainedOversightHostHandsOffEvenWhenResolveActionsIsNil() async throws {
+            let sessionID = UUID()
+            let selected = ComposeTabState(name: "Selected")
+            let tab = ComposeTabState(name: "Bridge", activeAgentSessionID: sessionID)
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Bridge workspace")
+            workspace.composeTabs = [selected, tab]
+            workspace.activeComposeTabID = selected.id
+
+            try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { f in
+                try await f.withScopedRuntime {
+                    let window = f.makeWindow()
+                    let vm = window.agentModeViewModel
+                    await window.workspaceManager.awaitInitialized()
+                    try await f.awaitCaughtUpWithCatalogBaseline(window)
+                    let switched = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                    XCTAssertTrue(switched.didSwitch)
+                    let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                    XCTAssertTrue(adopted)
+                    f.ownAgentHostForCleanup(vm.runtimeHost)
+                    vm.setAgentModeActive(true)
+                    let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                        id: sessionID, workspaceID: active.id, composeTabID: tab.id, name: tab.name,
+                        items: [AgentChatItemPersist(from: .user("Saved message", sequenceIndex: 0))]
+                    ), for: active)
+
+                    let manager = WindowStatesManager.shared
+                    manager.beginPreparedOversightPreparation(sessionID)
+                    defer { manager.endPreparedOversightPreparation(sessionID) }
+                    let writer = try await manager.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
+                    try f.ownSavedHostForCleanup(XCTUnwrap(writer.scope.executableHost), sessionID: sessionID)
+                    await manager.preparedOversightCleanupTask?.value
+                    manager.preparedOversightPreparationInFlight.removeValue(forKey: sessionID)
+
+                    let originalResolver = vm.ui.sharedSession.resolveActions
+                    vm.ui.sharedSession.resolveActions = nil
+                    defer { vm.ui.sharedSession.resolveActions = originalResolver }
+
+                    await window.promptManager.switchComposeTab(tab.id)
+                    try await AsyncTestWait.waitUntil("idle retained host hands off to local tab without resolveActions", timeout: 10) {
+                        vm.sessions[tab.id]?.hasLoadedPersistedState == true
+                    }
+                    XCTAssertFalse(writer.isCurrent)
+                    XCTAssertNil(vm.ui.sharedSession.current)
+                    XCTAssertNil(vm.ui.sharedSession.unavailableTabID)
+                }
+            }
+        }
+
+        func testTablessSessionDeepLinkUnstashesFreshlyStashedTabBeforeDiskSync() async throws {
+            let sessionID = UUID()
+            let selected = ComposeTabState(name: "Selected")
+            let tab = ComposeTabState(name: "Bridge", activeAgentSessionID: sessionID)
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Live stash workspace")
+            workspace.composeTabs = [selected, tab]
+            workspace.activeComposeTabID = selected.id
+
+            try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { f in
+                let window = f.makeWindow()
+                await window.workspaceManager.awaitInitialized()
+                _ = try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let switched = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                XCTAssertTrue(switched.didSwitch)
+                let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+                _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                    id: sessionID, workspaceID: active.id, composeTabID: tab.id, name: tab.name,
+                    items: [AgentChatItemPersist(from: .user("Hello Bridge", sequenceIndex: 0))]
+                ), for: active)
+
+                // Move the tab to stashedTabs in memory without waiting for canonical disk sync.
+                let idx = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == active.id })
+                window.workspaceManager.workspaces[idx].composeTabs.removeAll { $0.id == tab.id }
+                window.workspaceManager.workspaces[idx].stashedTabs.append(StashedTab(tab: tab))
+
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("live-stash-link-\(UUID()).json")
+                )
+                window.windowStatesManager = registry
+                registry.registerWindowState(window)
+                defer { registry.unregisterWindowState(window) }
+                registry.loadWindowRestoreSessionIfNeeded()
+
+                let native = AgentDetailTestWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+                native.mini = false
+                window.nsWindow = native
+                defer { withExtendedLifetime(native) { window.nsWindow = nil } }
+
+                let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(active.id)&session_id=\(sessionID)"))
+                await router.route(url: url)
+
+                XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
+                XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.count, 0)
+                XCTAssertEqual(window.agentModeViewModel.sessions[tab.id]?.activeAgentSessionID, sessionID)
+                XCTAssertEqual(window.agentModeViewModel.sessions[tab.id]?.hasLoadedPersistedState, true)
+                XCTAssertGreaterThan(native.fronts, 0)
+            }
+        }
+
         func testTablessSessionRefusesAmbiguousStashesAcrossWindows() async throws {
             try await assertTablessSessionRefusesAmbiguousStashes(secondWindowArrivesDuringHydration: false)
         }

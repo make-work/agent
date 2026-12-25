@@ -16,11 +16,11 @@ final class DetachedAgentNotificationTarget: AgentNotificationActionTarget {
     private let host: AgentSessionRuntimeHost
     private let command: AgentSessionRuntimeStore.Command
     private let interactions: AgentSessionInteractionRuntime
-    private let replyWasNotConfirmed: @MainActor () -> Void
+    private let replyWasNotConfirmed: @MainActor @Sendable () -> Void
 
     init?(
         _ resolved: RemoteDetachedCanonicalHostResolver.ResolvedWriter,
-        replyWasNotConfirmed: @escaping @MainActor () -> Void
+        replyWasNotConfirmed: @escaping @MainActor @Sendable () -> Void
     ) {
         guard let interactions = resolved.writer.scope.installedInteractions,
               let command = try? resolved.writer.admitCommand().get()

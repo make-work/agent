@@ -27,7 +27,7 @@ package actor GrokBuildACPModelPollingService {
 
     private let client: any GrokBuildACPModelDiscoveryClient
     private let registry: AgentACPModelRegistry
-    private let logFailure: (String) -> Void
+    private let logFailure: @Sendable (String) -> Void
     private let intervalNanos: UInt64
 
     private var pollingTask: Task<Void, Never>?
@@ -47,7 +47,7 @@ package actor GrokBuildACPModelPollingService {
     package init(
         client: any GrokBuildACPModelDiscoveryClient,
         registry: AgentACPModelRegistry,
-        logFailure: @escaping (String) -> Void,
+        logFailure: @escaping @Sendable (String) -> Void,
         intervalNanos: UInt64 = 300_000_000_000,
         isSuspended: Bool = false
     ) {

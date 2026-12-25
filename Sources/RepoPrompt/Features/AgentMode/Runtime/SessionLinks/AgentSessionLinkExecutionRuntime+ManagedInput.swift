@@ -431,11 +431,11 @@ extension AgentSessionLinkExecutionRuntime {
         session: TabSession, text: String, row: AgentChatItem, providerTaggedFiles: [AgentTaggedFileAttachment],
         rollback: AgentTurnUserAnchorRollbackState, draftText: String, workflow: AgentWorkflowDefinition?, workflowGeneration: UInt64?,
         localComposerCandidate: UUID?, skipsSlashExpansion: Bool, sink: AgentSessionLinkManagedSteerSink? = nil,
-        rejectedPresentation: ((String) -> Void)? = nil
+        rejectedPresentation: (@MainActor (String) -> Void)? = nil
     ) {
         guard let owner = scope, let membership = owner.membership(of: session) else { return }
         let command = instructionCommand(for: session)
-        let reject: (String) -> Void = { message in
+        let reject: @MainActor (String) -> Void = { message in
             guard membership.isCurrent, command?.writer.ownsPersistentClaim ?? true else {
                 sink?.resolve(.unconfirmed(message: message))
                 return
@@ -488,7 +488,7 @@ extension AgentSessionLinkExecutionRuntime {
         taggedFiles: [AgentTaggedFileAttachment] = [], skipsSlashExpansion: Bool = false,
         localComposerCandidate: UUID? = nil, environment: ManagedInputEnvironment?, stop: AgentRunStartStopFence? = nil,
         releaseIsCurrent: (@Sendable () -> Bool)? = nil,
-        rejectInput: @escaping (String) -> Void, acceptInput: @escaping () -> Void
+        rejectInput: @escaping @MainActor (String) -> Void, acceptInput: @escaping MainRead<Void>
     ) {
         let owner = command.writer.scope
         let session = command.writer.session

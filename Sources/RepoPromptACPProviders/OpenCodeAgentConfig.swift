@@ -9,7 +9,7 @@ import RepoPromptProcess
 /// `OPENCODE_CONFIG_CONTENT`. Persistent OpenCode config is modified only by explicit
 /// user install flows through `MCPIntegrationHelper.installInOpenCode()`.
 package struct OpenCodeAgentConfig {
-    package enum ToolProfile: Equatable {
+    package enum ToolProfile: Equatable, Sendable {
         case agentMode
         case headless
         case noTools

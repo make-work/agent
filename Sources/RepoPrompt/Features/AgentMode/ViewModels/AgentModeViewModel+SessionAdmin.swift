@@ -29,54 +29,20 @@ extension AgentModeViewModel {
 
     /// Clear the chat transcript for a specific tab
     func clearChat(tabID: UUID) {
-        guard let session = sessions[tabID] else { return }
-        runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore).closeOracleBackground(for: session)
+        guard let session = runtimeSessionStore.administration.clearChat(
+            tabID: tabID,
+            routeID: runtimeHost.routeID,
+            approvalStore: applyEditsApprovalStore,
+            claudeCoordinator: claudeCoordinator,
+            codexCoordinator: codexCoordinator
+        ) else { return }
 
         ui.transcript.clearDisclosureChoices(for: tabID)
-        session.setItemsSilently([], reason: .clearedChat)
-        session.clearDerivedTranscriptCaches()
-        session.pendingFileAttachments.removeAll()
-        session.pendingTaggedFileAttachments.removeAll()
-        session.attachmentsPendingProviderConsumptionCleanup.removeAll()
-        session.nextSequenceIndex = 0
-        session.lastActivityAt = Date()
-        session.lastUserMessageAt = nil
-        session.isDirty = true
         sessionIndexStore.removeSortDate(forTabID: tabID)
-
-        // Detach before clearing the provider session ID so async cleanup cannot
-        // restore the old conversation or affect a replacement controller.
-        claudeCoordinator.prepareForConversationResetSync(session)
-        // The cap described the process just torn down; the next process's runtime init reports its own.
-        session.claudeAutoCompactWindowTokens = nil
-        session.providerSessionID = nil
-        if let hold = session.oversight.claudeContextAutoWakeHold {
-            session.clearClaudeContextAutoWakeHold(matching: hold)
-        }
-        session.providerCleanupHandle = nil
-        session.providerTokenUsageByTurn.removeAll()
-        session.automationTurnAudit.removeAll()
-        session.pendingNonCodexUserInputTokenQueue.removeAll()
-        session.activeNonCodexTurnTokenAccumulator = nil
-        session.contextUsageSnapshot = nil
-        session.contextCompactedAt = nil
-        session.activeReasoningItemID = nil
-        session.reasoningItemIDsByGroupID.removeAll()
-        session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-        session.setRunningStatus(nil, source: nil)
-        session.codexReasoningSegmentsByKey.removeAll()
-        session.pendingTurnRuntimeAnchors.removeAll()
-        session.agentMessageRuntimeFootersByItemID.removeAll()
-        session.deferredActiveAgentRunTimerRollback = nil
-
-        // Clear Codex-native identifiers and usage
-        codexCoordinator.clearCodexSessionState(session)
-
         applyTranscriptAutoFollowArmingState(.armed, to: session)
         if tabID == currentTabID {
             updateBindingsFromSession(session)
         }
-        persistenceRuntime.scheduleSave(for: tabID)
     }
 
     /// Rename the visible agent session for a tab.
@@ -117,7 +83,7 @@ extension AgentModeViewModel {
     }
 
     func renameSession(tabID: UUID, to newName: String) {
-        guard sessions[tabID]?.subscriptionAccountBinding.blocksProviderOperations != true else { return }
+        guard !runtimeSessionStore.administration.isSessionBlockingProviderOperations(tabID: tabID) else { return }
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
@@ -173,20 +139,21 @@ extension AgentModeViewModel {
             // A copy open here also keeps it, and cannot write until it is the only owner.
             if let session { persistenceRuntime.rename(session, to: name) }
         }
-        guard let session else { return }
-        mcpRuntime.handleObservedMCPStateChange(for: session)
-        codexCoordinator.scheduleCodexThreadNameSyncIfPossible(
-            for: session,
+        runtimeSessionStore.administration.finishLocalRenameEffects(
+            tabID: tabID,
             name: name,
-            explicitThreadID: session.codexConversationID,
-            source: source
+            source: source,
+            codexCoordinator: codexCoordinator
         )
     }
 
     private func renameLiveSession(_ sessionID: UUID, writer: AgentSessionRuntimeStore.Writer, to name: String) {
-        writer.scope.executableHost?.workspaceActivation?.renameSavedSession(sessionID, to: name)
-        let owner = writer.scope === runtimeSessionStore ? persistenceRuntime : writer.scope.persistence
-        owner.rename(writer.session, to: name)
+        runtimeSessionStore.administration.renameLiveSession(
+            sessionID,
+            writer: writer,
+            to: name,
+            localPersistence: persistenceRuntime
+        )
     }
 
     func cleanupACPStateForDeletedSession(_ session: TabSession) async {
@@ -197,56 +164,39 @@ extension AgentModeViewModel {
 
     @discardableResult
     private func cleanUpDeletedSessionRuntime(
-        _ session: TabSession, localOnlyWhileCurrent: (() -> Bool)? = nil
+        _ session: TabSession, localOnlyWhileCurrent: AgentSessionAdministrationRuntime.LocalCleanupCurrencyCheck? = nil
     ) async -> ProviderConversationCleanupOutcome? {
-        guard localOnlyWhileCurrent?() != false else { return nil }
-        cancelPersistedLoad(for: session)
-        session.cancelEphemeralRuntimeState()
-        interactionRuntime.cancelPendingQuestion(for: session)
-        interactionRuntime.cancelPendingApproval(for: session)
-        interactionRuntime.cancelPendingApplyEditsReview(for: session, reason: "Session deleted")
-        await teardownApplyEditsApprovalSessionSync(for: session, cleanupScope: true)
-        guard localOnlyWhileCurrent?() != false else { return nil }
-        AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
-        if localOnlyWhileCurrent != nil {
-            await teardownMCPControl(
-                for: session, cleanupSessionStore: true, publishChanges: false, publishDetachedControlChange: false
-            )
-            return nil
-        }
-        await cleanupACPStateForDeletedSession(session)
-        await teardownMCPControl(for: session, cleanupSessionStore: true)
-        let outcome = await cleanupProviderConversationForDeletedAgentSession(session)
-        await session.disposeProviderIfPresent()
-        await codexCoordinator.shutdownCodexSession(session)
-        await claudeCoordinator.shutdownClaudeSession(session)
-        return outcome
+        let action = GlobalSettingsStore.shared.providerConversationCleanupAction()
+        return await runtimeSessionStore.administration.cleanUpDeletedSessionRuntime(
+            session,
+            action: action,
+            registry: providerConversationCleanupRegistry,
+            interactionRuntime: interactionRuntime,
+            codexCoordinator: codexCoordinator,
+            claudeCoordinator: claudeCoordinator,
+            localOnlyWhileCurrent: localOnlyWhileCurrent,
+            cancelPersistedLoad: { [self] in cancelPersistedLoad(for: $0) },
+            teardownApplyEditsSync: { [self] in
+                await teardownApplyEditsApprovalSessionSync(for: $0, cleanupScope: true)
+            },
+            teardownMCPControl: { [self] session, publish in
+                await teardownMCPControl(
+                    for: session,
+                    cleanupSessionStore: true,
+                    publishChanges: publish,
+                    publishDetachedControlChange: publish
+                )
+            }
+        )
     }
 
     @discardableResult
     func cleanupProviderConversationForDeletedAgentSession(_ session: TabSession) async -> ProviderConversationCleanupOutcome? {
-        guard !session.subscriptionAccountBinding.blocksProviderOperations else { return nil }
-        let action = GlobalSettingsStore.shared.providerConversationCleanupAction()
-        let handle = providerCleanupHandle(
-            provider: session.selectedAgent.rawValue,
-            explicit: session.providerCleanupHandle,
-            providerSessionID: session.providerSessionID,
-            codexConversationID: session.codexConversationID,
-            codexRolloutPath: session.codexRolloutPath
+        await runtimeSessionStore.administration.cleanupProviderConversation(
+            for: session,
+            action: GlobalSettingsStore.shared.providerConversationCleanupAction(),
+            registry: providerConversationCleanupRegistry
         )
-        guard let handle else { return nil }
-
-        let outcome: ProviderConversationCleanupOutcome = if let controller = session.codexController {
-            await controller.cleanupConversation(handle, action: action)
-        } else if let controller = session.claudeController {
-            await controller.cleanupConversation(handle, action: action)
-        } else if let provider = session.provider {
-            await provider.cleanupConversation(handle, action: action)
-        } else {
-            await providerConversationCleanupRegistry.cleanup(handle, action: action)
-        }
-        logProviderConversationCleanupOutcome(outcome, action: action, handle: handle)
-        return outcome
     }
 
     @discardableResult
@@ -257,22 +207,6 @@ extension AgentModeViewModel {
         let outcome = await providerConversationCleanupRegistry.cleanup(handle, action: action)
         logProviderConversationCleanupOutcome(outcome, action: action, handle: handle)
         return outcome
-    }
-
-    private func providerCleanupHandle(
-        provider: String,
-        explicit: ProviderConversationCleanupHandle?,
-        providerSessionID: String?,
-        codexConversationID: String?,
-        codexRolloutPath: String?
-    ) -> ProviderConversationCleanupHandle? {
-        ProviderConversationCleanupHandle.resolved(
-            provider: provider,
-            explicit: explicit,
-            providerSessionID: providerSessionID,
-            codexConversationID: codexConversationID,
-            codexRolloutPath: codexRolloutPath
-        )
     }
 
     private func logProviderConversationCleanupOutcome(
@@ -314,7 +248,7 @@ extension AgentModeViewModel {
         let retiringHost = runtimeHost
         for (session, id, binding) in bindings {
             let tabID = session.tabID
-            let isCurrent = {
+            let isCurrent: AgentSessionAdministrationRuntime.LocalCleanupCurrencyCheck = {
                 self.sessions[tabID] === session && session.activeAgentSessionID == id && binding.matches(session)
             }
             guard isCurrent() else { failures.insert(id)
@@ -324,18 +258,13 @@ extension AgentModeViewModel {
             guard isCurrent() else { failures.insert(id)
                 continue
             }
-            let runID = session.runID
             retireProviders.append(retiringHost.detachProviderResourcesForRetirement(session, retirementOverride: ownedSubagentRetirementOverride))
-            if let runID, retiringHost.route.identity.kind == .legacyWindow {
-                await retiringHost.cleanupRunRouting(.legacyWindow(runID: runID), reason: "agent_manage.cleanup_subagents")
-            }
             guard isCurrent() else { failures.insert(id)
                 continue
             }
             removePendingUIRefresh(for: tabID)
             if activeSessionLoadInProgressTabID == tabID { activeSessionLoadInProgressTabID = nil }
             removeRuntimeSession(tabID: tabID)
-            draftRuntime.unsentTextStore.discard(tabID, in: workspaceID)
             removedTabs.insert(tabID)
         }
         if workspaceManager?.activeWorkspaceID == workspaceID || lastKnownWorkspaceSnapshot?.id == workspaceID {
@@ -463,7 +392,7 @@ extension AgentModeViewModel {
                 liveSession: session,
                 reason: reason
             )
-            removeRuntimeSession(tabID: tabID)
+            if sessions[tabID] === session { removeRuntimeSession(tabID: tabID) }
         }
 
         await releaseSessionWorktreeOwnership(sessionID: sessionID)
@@ -473,7 +402,6 @@ extension AgentModeViewModel {
         }
 
         for tabID in clearedComposeTabIDs.union(clearedStashedTabIDs) {
-            if let workspaceID { draftRuntime.unsentTextStore.discard(tabID, in: workspaceID) }
             postAgentSessionBindingDidChange(
                 tabID: tabID,
                 previousSessionID: sessionID,
@@ -509,32 +437,29 @@ extension AgentModeViewModel {
         return result
     }
 
-    /// Delete a session completely (clear chat and close tab)
+    /// Delete a session completely. Its tab closes too, unless `closesTab` says otherwise.
     @discardableResult
     func deleteSession(
         tabID: UUID,
-        workspace: WorkspaceModel
+        workspace: WorkspaceModel,
+        closesTab: ((ComposeTabState) -> Bool)? = nil
     ) async throws -> ProviderConversationCleanupOutcome? {
         #if DEBUG
             let deleteSessionStartMS = perfRecorder.timestampMSIfEnabled()
         #endif
         let sessionID = boundSessionID(for: tabID)
-        let liveSession = sessions[tabID]
-        if let liveSession {
-            guard await runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore).awaitOracleBackgroundDrain(for: liveSession) else { throw CancellationError() }
-            guard sessions[tabID] === liveSession, liveSession.activeAgentSessionID == sessionID else { throw CancellationError() }
-        }
+        let liveSession = try await runtimeSessionStore.administration.prepareSessionForDeletion(
+            tabID: tabID,
+            expectedSessionID: sessionID,
+            routeID: runtimeHost.routeID,
+            approvalStore: applyEditsApprovalStore
+        )
         if let sessionID {
-            liveSession?.saveDebounceTask?.cancel()
-            liveSession?.saveDebounceTask = nil
-            liveSession?.saveRequestGeneration &+= 1
-            runtimeSessionStore.saveQueue.discardFollowUp(sessionID: sessionID)
             do {
                 try await dataService.deleteAgentSession(id: sessionID, for: workspace)
             } catch {
                 if let liveSession {
-                    liveSession.isDirty = true
-                    persistenceRuntime.scheduleSave(for: tabID)
+                    runtimeSessionStore.administration.restoreDirtyStateAfterFailedDelete(session: liveSession)
                 }
                 throw error
             }
@@ -556,15 +481,27 @@ extension AgentModeViewModel {
         } else {
             removeSessionIndex(forTabID: tabID)
         }
-        tabDraftText.removeValue(forKey: tabID)
-        draftRestorationLedger.remove(tabID: tabID)
-        removeRuntimeSession(tabID: tabID)
-        draftRuntime.unsentTextStore.discard(tabID, in: workspaceID)
-        tabsWithActiveAgentRun.remove(tabID)
-        mcpControlledTabIDs.remove(tabID)
-        sessionIndexStore.removeSortDate(forTabID: tabID)
-        removePendingUIRefresh(for: tabID)
-        await promptManager?.closeComposeTab(tabID)
+        if sessions[tabID] === liveSession {
+            if tabDraftText[tabID] == nil { draftRestorationLedger.remove(tabID: tabID) }
+            removeRuntimeSession(tabID: tabID)
+            tabsWithActiveAgentRun.remove(tabID)
+            mcpControlledTabIDs.remove(tabID)
+            sessionIndexStore.removeSortDate(forTabID: tabID)
+            removePendingUIRefresh(for: tabID)
+        }
+        let keepsTab = closesTab.flatMap { closesTab in
+            workspaceManager?.collectMCPTabContextComposeSnapshot(
+                tabID: tabID, workspaceID: workspaceID, captureActiveUIState: true, flushPendingUISelection: true
+            ).map { !closesTab($0.snapshot) }
+        } ?? false
+        if !keepsTab {
+            _ = await promptManager?.removeComposeTabs(withIDs: [tabID], expandCascade: false, isMutationContextCurrent: { [self] in
+                sessions[tabID] == nil && tabDraftText[tabID] == nil && liveSession?.hasDraftIntake != true
+                    && !draftRuntime.unsentTextStore.hasRecordedInput(for: tabID, in: workspaceID)
+                    && workspaceManager?.activeWorkspaceID == workspaceID
+                    && workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID) == sessionID
+            })
+        }
         if let sessionID {
             await finalizeDeletedAgentSessionReferences(
                 sessionID: sessionID,
@@ -591,8 +528,8 @@ extension AgentModeViewModel {
 
     /// Last activity timestamp for sorting tabs in the UI
     func lastActivityDate(for tabID: UUID) -> Date {
-        if let session = sessions[tabID] {
-            return session.lastActivityAt
+        if let date = runtimeSessionStore.administration.lastActivityDate(forTabID: tabID) {
+            return date
         }
         if let tab = promptManager?.currentComposeTabs.first(where: { $0.id == tabID }) {
             return tab.lastModified
@@ -602,14 +539,8 @@ extension AgentModeViewModel {
 
     /// Last user message timestamp for sorting tabs (user messages and question responses count)
     func lastUserMessageDate(for tabID: UUID) -> Date? {
-        if let session = sessions[tabID] {
-            if let cached = session.lastUserMessageAt {
-                return cached
-            }
-            if let computed = AgentTranscriptIO.lastUserInteractionDate(in: session.items) {
-                return computed
-            }
-            return sessionListSortDate(for: tabID)
+        if let date = runtimeSessionStore.administration.lastUserMessageDate(forTabID: tabID) {
+            return date
         }
         return sessionListSortDate(for: tabID)
     }
@@ -641,33 +572,11 @@ extension AgentModeViewModel {
     /// Returns true when a new-session click should be ignored because the current tab is still untouched.
     /// This prevents creating multiple consecutive empty sessions.
     func shouldSwallowNewSessionClick(for tabID: UUID?) -> Bool {
-        guard let tabID, let session = sessions[tabID],
-              session.isUnsentForegroundComposer || hasLinkedAgentSession(for: tabID)
-        else {
-            return false
-        }
-
-        // If this tab points at a persisted session that has not finished loading,
-        // treat it as unknown instead of empty to avoid false positives.
-        if session.operationAdmissionFailureMessage != nil {
-            return false
-        }
-        if session.activeAgentSessionID != nil && !session.hasLoadedPersistedState {
-            return false
-        }
-
-        let hasTranscript = !session.transcript.turns.isEmpty || !session.items.isEmpty
-        let hasDraft = !session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasPendingAttachments = !session.pendingFileAttachments.isEmpty || !session.pendingTaggedFileAttachments.isEmpty
-        let hasPendingInteraction = session.runState == .waitingForUser
-            || session.hasPendingQuestionUI
-            || session.pendingApproval != nil
-            || session.hasPendingCodexHookReviewWait
-            || session.pendingPermissionsRequest != nil
-            || session.pendingApplyEditsReview != nil
-        let hasActiveRun = session.runState.isActive
-
-        return !(hasTranscript || hasDraft || hasPendingAttachments || hasPendingInteraction || hasActiveRun)
+        guard let tabID else { return false }
+        return runtimeSessionStore.administration.isSessionUntouchedForNewSessionSwallow(
+            tabID: tabID,
+            hasLinkedSession: hasLinkedAgentSession(for: tabID)
+        )
     }
 
     typealias FreshSessionCreation = AgentSessionCreationHandle
@@ -737,35 +646,29 @@ extension AgentModeViewModel {
     func requireSessionConfigurationAdmission(
         _ session: TabSession, creationHandle: AgentSessionCreationHandle?
     ) throws {
-        try Task.checkCancellation()
-        guard !session.isAwaitingWorkspaceAdoption else {
-            throw MCPError.invalidParams(TabSession.loadingAdmissionFailureMessage)
-        }
-        if let creationHandle {
-            guard creationHandle.session === session else { throw PersistentBindingMutationError.staleTransition }
-            try requireCurrentCreationPreparation(creationHandle)
-            guard case .preparing = session.creationState?.phase else {
-                throw MCPError.invalidParams("Initial session configuration is already prepared. Retry its save or create a new session.")
+        try runtimeSessionStore.administration.requireSessionConfigurationAdmission(
+            session,
+            creationHandle: creationHandle,
+            requireCurrentCreation: { [self] in try requireCurrentCreationPreparation($0) },
+            admitCommand: { [self] sessionID, requirement in
+                try runtimeCommand(sessionID: sessionID, requirement: requirement)
             }
-        } else if let message = session.operationAdmissionFailureMessage {
-            throw MCPError.invalidParams(message)
-        }
-        guard let sessionID = session.activeAgentSessionID,
-              let command = try runtimeCommand(
-                  sessionID: sessionID, requirement: creationHandle.map { .creation($0) } ?? .restored
-              ), command.writer.session === session else { throw PersistentBindingMutationError.staleTransition }
+        )
     }
 
     func failSessionCreation(_ handle: AgentSessionCreationHandle?, message: String) {
-        guard let handle, freshSessionCreationIsCurrent(handle) else { return }
-        handle.session.failCreationPreparation(handle, message: message)
+        runtimeSessionStore.administration.failSessionCreation(
+            handle,
+            message: message,
+            isCurrentCreation: { [self] in freshSessionCreationIsCurrent($0) }
+        )
     }
 
     func captureSessionCreationRetry(for session: TabSession) -> AgentSessionCreationHandle? {
-        guard sessions[session.tabID] === session,
-              let handle = session.captureCreationRetryHandle(),
-              freshSessionCreationIsCurrent(handle) else { return nil }
-        return handle
+        runtimeSessionStore.administration.captureSessionCreationRetry(
+            for: session,
+            isCurrentCreation: { [self] in freshSessionCreationIsCurrent($0) }
+        )
     }
 
     @discardableResult
@@ -822,20 +725,29 @@ extension AgentModeViewModel {
     /// Retry restoration of the same identity. An absent payload is never a new-session claim.
     @discardableResult
     func retrySessionRestoration(tabID: UUID, expectedSession: TabSession? = nil) async -> Bool {
-        guard let session = sessions[tabID], expectedSession == nil || expectedSession === session,
-              session.qualifiedRestorationReadiness.terminalFailure != nil || session.qualifiedRestorationReadiness.isInterrupted,
-              !session.runState.isActive else { return false }
-        cancelPersistedLoad(for: session)
-        let generation = session.beginPersistentBindingTransition()
-        session.finishPersistentBindingTransition(generation: generation)
-        let token = session.currentRestorationBindingToken
-        session.hasLoadedPersistedState = false
-        await loadSessionFromDisk(for: session)
-        guard sessions[tabID] === session, session.currentRestorationBindingToken == token else { return false }
-        if currentTabID == tabID {
-            applySessionToBindings(session)
+        guard let retry = runtimeSessionStore.administration.beginSessionRestorationRetry(
+            tabID: tabID,
+            expectedSession: expectedSession,
+            cancelPersistedLoad: { [self] in cancelPersistedLoad(for: $0) }
+        ) else { return false }
+        await loadSessionFromDisk(for: retry.session)
+        guard runtimeSessionStore.administration.isSessionRestorationAuthoritative(
+            tabID: tabID,
+            session: retry.session,
+            expectedToken: retry.token
+        ) else {
+            if sessions[tabID] === retry.session,
+               retry.session.currentRestorationBindingToken == retry.token,
+               currentTabID == tabID
+            {
+                applySessionToBindings(retry.session)
+            }
+            return false
         }
-        return session.qualifiedRestorationReadiness.isAuthoritative
+        if currentTabID == tabID {
+            applySessionToBindings(retry.session)
+        }
+        return true
     }
 
     /// The banner passes a receipt captured from its exact observed runtime and ready stamp.
@@ -849,7 +761,9 @@ extension AgentModeViewModel {
     /// Whether `tabID` is currently an unsent foreground draft opened by New Session
     /// and not yet bound to a canonical Agent session.
     func isUnsentForegroundDraft(tabID: UUID) -> Bool {
-        if let session = sessions[tabID] { return session.localConversationOrigin == .foregroundDraft }
+        if let isDraft = runtimeSessionStore.administration.isUnsentForegroundDraft(forTabID: tabID) {
+            return isDraft
+        }
         guard let workspaceManager, let workspaceID = workspaceManager.activeWorkspaceID,
               !isAwaitingWorkspaceAdoption, sidebarRuntimeWorkspaceID == workspaceID
         else { return false }

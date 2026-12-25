@@ -69,6 +69,10 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
         let owner: DomainAgentSessionCommunicationReadiness
         let sequence: UInt64
         let changes: [UUID: DomainAgentSessionLinkEndpointIdentity?]
+
+        package func containsSessionID(_ id: UUID) -> Bool {
+            changes.keys.contains(id)
+        }
     }
 
     private let lock = NSLock()
@@ -195,6 +199,25 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
                     }
                 }
                 self[id].loss = sequence
+            }
+            return Sample(owner: self, sequence: sequence, changes: changes)
+        }
+    }
+
+    /// Synchronously fences every live communication inventory from any thread when the
+    /// communication tool is withdrawn, avoiding main-actor assumption inside Combine sinks.
+    package func sampleAllWithdrawn() -> Sample {
+        lock.withLock {
+            sequence &+= 1
+            var changes: [UUID: DomainAgentSessionLinkEndpointIdentity?] = [:]
+            for id in Array(inventories.keys) {
+                if self[id].loss == nil {
+                    for peer in self[id].peers {
+                        self[peer].withdrawnPeers += 1
+                    }
+                }
+                self[id].loss = sequence
+                changes[id] = nil
             }
             return Sample(owner: self, sequence: sequence, changes: changes)
         }

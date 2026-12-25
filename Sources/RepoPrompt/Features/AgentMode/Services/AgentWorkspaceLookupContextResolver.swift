@@ -3,18 +3,6 @@ import RepoPromptAgentRuntime
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-enum AgentSessionWorktreeBindingState: Equatable {
-    case notApplicable
-    case hydrated([AgentSessionWorktreeBinding])
-    case unhydrated
-    case unavailable
-
-    var bindings: [AgentSessionWorktreeBinding]? {
-        guard case let .hydrated(bindings) = self else { return nil }
-        return bindings
-    }
-}
-
 struct AgentWorkspaceLookupContextSource: Equatable {
     let activeAgentSessionID: UUID?
     let worktreeBindingState: AgentSessionWorktreeBindingState

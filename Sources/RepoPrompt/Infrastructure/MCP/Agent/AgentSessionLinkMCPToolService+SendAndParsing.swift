@@ -33,6 +33,7 @@ extension AgentSessionLinkMCPToolService {
             generation: target.lease.linkGeneration
         )
         let outcome: AgentSessionLinkAutoWakeSnoozeMutationOutcome
+        let bridge = await resolvedBridge()
         switch await bridge.mutateAutoWakeSnooze(
             observerEndpoint: observerEndpoint,
             targetSessionID: targetSessionID,
@@ -128,6 +129,7 @@ extension AgentSessionLinkMCPToolService {
             observerEndpoint: observerEndpoint,
             targetSessionID: targetSessionID
         )
+        let bridge = await resolvedBridge()
         switch delivery {
         case .immediate:
             return try await Self.sendOutcomeValue(
@@ -181,6 +183,7 @@ extension AgentSessionLinkMCPToolService {
             observerEndpoint: observerEndpoint,
             targetSessionID: targetSessionID
         )
+        let bridge = await resolvedBridge()
         return try await Self.compactOutcomeValue(
             bridge.compact(target: target, idempotencyKey: idempotencyKey),
             targetSessionID: targetSessionID
@@ -239,6 +242,7 @@ extension AgentSessionLinkMCPToolService {
             observerEndpoint: observerEndpoint,
             targetSessionID: targetSessionID
         )
+        let bridge = await resolvedBridge()
         return try await Self.queueOutcomeValue(
             bridge.cancelPendingSend(target: target, idempotencyKey: idempotencyKey),
             targetSessionID: targetSessionID

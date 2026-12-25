@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
@@ -5,6 +6,26 @@ import XCTest
 
 @MainActor
 final class AgentSessionPresentationRuntimeTests: XCTestCase {
+    func testInvalidateWriterRunStateCoalescesBurstIntoSingleActorTurn() async throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let first = UUID(), second = UUID(), third = UUID()
+        let delivered = expectation(description: "coalesced writer run state changes")
+        delivered.assertForOverFulfill = true
+        var batches: [Set<UUID>] = []
+        let subscription = store.writerRunStateChanges.sink { batch in
+            batches.append(batch)
+            delivered.fulfill()
+        }
+        defer { subscription.cancel() }
+
+        for id in [first, second, first, third] {
+            store.invalidateWriterRunState(sessionID: id)
+        }
+        XCTAssertTrue(batches.isEmpty, "The synchronous invalidation turn must not publish a batch")
+        await fulfillment(of: [delivered], timeout: 5)
+        XCTAssertEqual(batches, [Set([first, second, third])])
+    }
+
     func testDroppingPopulatedScopeInvalidatesWriterCensus() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         var scope: AgentSessionRuntimeStore.Scope? = store.makeScope()

@@ -592,9 +592,15 @@ final class AttributedTextMeasuredHeightCache {
         var accessSequence: UInt64
     }
 
-    private let maxEntries = 256
+    private let maxEntries = 1024
+    private let evictionBatchSize = 256
     private var entries: [Key: Entry] = [:]
     private var accessCounter: UInt64 = 0
+    private(set) var evictionCount = 0
+
+    var count: Int {
+        entries.count
+    }
 
     func lookup(_ attributedString: NSAttributedString, width: CGFloat) -> CGFloat? {
         let key = makeKey(attributedString, width: width)
@@ -620,6 +626,7 @@ final class AttributedTextMeasuredHeightCache {
 
     func removeAll() {
         entries.removeAll()
+        evictionCount = 0
     }
 
     private func makeKey(_ attributedString: NSAttributedString, width: CGFloat) -> Key {
@@ -631,10 +638,14 @@ final class AttributedTextMeasuredHeightCache {
 
     private func pruneDeadAndEvictLRU() {
         entries = entries.filter { $0.value.owner != nil }
-        while entries.count > maxEntries,
-              let lruKey = entries.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key
-        {
-            entries.removeValue(forKey: lruKey)
+        guard entries.count > maxEntries else { return }
+        evictionCount += 1
+        let targetCount = max(0, maxEntries - evictionBatchSize)
+        let ordered = entries.map { ($0.key, $0.value.accessSequence) }
+            .sorted { $0.1 < $1.1 }
+        for (key, _) in ordered {
+            guard entries.count > targetCount else { break }
+            entries.removeValue(forKey: key)
         }
     }
 }

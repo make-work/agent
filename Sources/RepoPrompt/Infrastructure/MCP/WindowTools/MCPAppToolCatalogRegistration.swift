@@ -100,7 +100,7 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
             providers: [
                 MCPSelectionToolProvider(runtime: runtime, context: context, selection: selection, files: files),
                 fileProvider,
-                MCPApplyEditsToolProvider(runtime: runtime, context: context, selection: selection),
+                MCPApplyEditsToolProvider(runtime: runtime, files: files.tabFiles),
                 oracleProvider,
                 MCPWorktreeToolProvider(
                     runtime: runtime, execution: execution, context: context, selection: selection,

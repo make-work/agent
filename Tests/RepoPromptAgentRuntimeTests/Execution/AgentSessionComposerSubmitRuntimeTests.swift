@@ -79,6 +79,15 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         XCTAssertFalse(session.blocksOwnedSubagentCleanup)
     }
 
+    func testAnAcceptedFollowUpBlocksDeletionUntilItIsSent() {
+        let (scope, session, _) = boundFixture()
+        defer { withExtendedLifetime(scope) {} }
+        XCTAssertFalse(session.blocksOwnedSubagentCleanup)
+        XCTAssertTrue(session.enqueueDirectFollowUp {})
+        XCTAssertFalse(session.runState.isActive)
+        XCTAssertTrue(session.blocksOwnedSubagentCleanup)
+    }
+
     func testLifecycleMutationClaimIsNotAnAdvertisedPendingInput() throws {
         let (scope, session, command) = boundFixture()
         let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
@@ -484,5 +493,103 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         XCTAssertTrue(scope.submissions.isCurrent(claim))
         XCTAssertThrowsError(try scope.admit(session: session), "Ordinary input still requires the first configured save")
         XCTAssertTrue(scope.submissions.release(claim))
+    }
+
+    func testClaimFirstRefusesDoubleEnterAndClearsOnlyMatchingComposerVersions() throws {
+        let (scope, session, command) = boundFixture()
+        let runtime = scope.submissions
+        let text = "Submitted text"
+        for editAndRevert in [false, true] {
+            scope.drafts.store(tabID: session.tabID, text: text)
+            let version = scope.drafts.composerTextVersion(for: session.tabID)
+            let target = try XCTUnwrap(runtime.programmaticTarget(command))
+            let submission = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 8, noticeRevision: 0, rawDraftSnapshot: text)
+            guard case let .claimed(claim) = runtime.claim(submission, command: command) else { return XCTFail("Expected claim") }
+            defer { runtime.release(claim) }
+            XCTAssertGreaterThan(version, 0)
+            XCTAssertEqual(claim.composerTextVersion, version)
+            XCTAssertNotEqual(session.composerSubmissionToken, target.expectedSubmissionToken)
+            guard case let .rejected(rejection) = runtime.claim(attempt(target), command: command) else {
+                return XCTFail("Duplicate Enter acquired another claim")
+            }
+            XCTAssertEqual(rejection, .activeAttemptExists(activeAttemptID: submission.id))
+            XCTAssertTrue(runtime.shouldClearWindowComposer(for: claim, currentVersion: 8, currentText: text))
+            XCTAssertFalse(runtime.shouldClearWindowComposer(for: claim, currentVersion: 8, currentText: "Newer typing"))
+            XCTAssertFalse(runtime.shouldClearWindowComposer(for: claim, currentVersion: 10, currentText: text))
+            if editAndRevert {
+                scope.drafts.store(tabID: session.tabID, text: text)
+                XCTAssertEqual(session.draftMutationGeneration, claim.draftMutationGeneration)
+                XCTAssertGreaterThan(scope.drafts.composerTextVersion(for: session.tabID), version)
+                XCTAssertFalse(runtime.clearSubmittedDraft(claim), "Matching text and generation do not override a newer version")
+                scope.drafts.store(tabID: session.tabID, text: "Newer typing")
+                XCTAssertFalse(runtime.clearSubmittedDraft(claim))
+                XCTAssertEqual(session.draftText, "Newer typing")
+                scope.drafts.store(tabID: session.tabID, text: text)
+                XCTAssertGreaterThan(scope.drafts.composerTextVersion(for: session.tabID), version)
+                XCTAssertFalse(runtime.clearSubmittedDraft(claim))
+                XCTAssertEqual(session.draftText, text)
+            } else {
+                XCTAssertTrue(runtime.clearSubmittedDraft(claim))
+                XCTAssertTrue(session.draftText.isEmpty)
+            }
+        }
+    }
+
+    func testComposerSubmitAndStopCompleteWithMainThreadBlocked() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
+        )
+
+        let releaseMain = DispatchSemaphore(value: 0)
+        defer { releaseMain.signal() }
+
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                entered.resume()
+                _ = releaseMain.wait(timeout: .now() + 5)
+            }
+        }
+
+        let outcome = try await Task.detached {
+            try await Self.runOffMainComposerStopScenario()
+        }.value
+
+        XCTAssertTrue(outcome.refusedDuplicate)
+        XCTAssertTrue(outcome.cleared)
+        XCTAssertTrue(outcome.withdrew)
+        XCTAssertEqual(outcome.restored, "Original\nNewer typing")
+        XCTAssertTrue(outcome.released)
+        XCTAssertTrue(outcome.finalized)
+    }
+
+    @MainActor
+    private static func runOffMainComposerStopScenario() throws -> (
+        refusedDuplicate: Bool, cleared: Bool, withdrew: Bool, restored: String, released: Bool, finalized: Bool
+    ) {
+        let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        scope.replaceSessions([session.tabID: session])
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        let command = try scope.admit(session: session)
+        let runtime = scope.submissions
+        scope.drafts.store(tabID: session.tabID, text: "Original")
+        let target = try XCTUnwrap(runtime.programmaticTarget(command))
+        let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "Original")
+        guard case let .claimed(claim) = runtime.claim(attempt, command: command) else { throw CocoaError(.featureUnsupported) }
+        let refusedDuplicate: Bool
+        if case let .rejected(rejection) = runtime.claim(attempt, command: command) {
+            refusedDuplicate = rejection == .activeAttemptExists(activeAttemptID: attempt.id)
+        } else {
+            refusedDuplicate = false
+        }
+        let cleared = runtime.clearSubmittedDraft(claim) && session.draftText.isEmpty
+        scope.drafts.store(tabID: session.tabID, text: "Newer typing")
+        let withdrew = claim.cancellation.withdraw(on: session)
+        let released = runtime.release(claim)
+        return (refusedDuplicate, cleared, withdrew, session.draftText, released,
+                claim.cancellation.isFinalized && session.composerStartCancellation == nil && session.activeComposerSubmitAttempt == nil)
     }
 }

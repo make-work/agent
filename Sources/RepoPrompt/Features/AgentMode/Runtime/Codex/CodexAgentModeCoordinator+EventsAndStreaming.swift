@@ -260,7 +260,7 @@ extension CodexAgentModeCoordinator {
         session.assistantDeltaTaskGeneration &+= 1
         let taskGeneration = session.assistantDeltaTaskGeneration
         let assistantDeltaFlushDelayNanos = assistantDeltaFlushDelayNanos
-        session.assistantDeltaFlushTask = Task { @MainActor [weak self, session] in
+        session.assistantDeltaFlushTask = Task { [weak self, session] in
             do {
                 try await Task.sleep(nanoseconds: assistantDeltaFlushDelayNanos)
             } catch {
@@ -947,7 +947,7 @@ extension CodexAgentModeCoordinator {
         sourceController: (any CodexSessionControlling)? = nil,
         dispatchedOnEventTask: Bool
     ) async {
-        AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] handleEvent \(debugCodexEventSummary(event)) tab=\(session.tabID)")
+        logCodex("[AgentModeVM][CodexUI] handleEvent \(debugCodexEventSummary(event)) tab=\(session.tabID)")
         if let sourceController {
             guard let activeController = session.codexController,
                   Self.sameCodexControllerInstance(activeController, sourceController)
@@ -967,6 +967,19 @@ extension CodexAgentModeCoordinator {
                 let metricKind = codexEventMetricKind(event)
                 perfRecorder.increment("provider.codex.event.staleScopeDropped.\(metricKind)", tabID: session.tabID)
             #endif
+            return
+        }
+        // A late chunk may enrich an existing failure, but cannot start a command or
+        // report progress on another turn. A still-live process owns its remaining output.
+        if case let .commandExecutionRunning(update) = event, update.afterCompletion,
+           let id = update.invocationID,
+           existingBashExecutionLookup(invocationID: id, processID: nil, fallbackSignature: nil, session: session) == nil {
+            if applyLateRunningOutputToTerminalBashResultIfNeeded(
+                invocationID: id, argsJSON: nil, processID: nil, appendedOutput: update.appendedOutput, session: session
+            )?.didChange == true {
+                presentationRuntime.requestUIRefresh(for: session)
+                persistenceRuntime?.scheduleSave(for: session)
+            }
             return
         }
         if let ownership = session.activeRunOwnership {
@@ -1133,7 +1146,7 @@ extension CodexAgentModeCoordinator {
             }
             let autoApproveCompanion = CodexComputerUseWorkflow.automaticallyApprovesCompanion(
                 armed: computerUseArmed && session.isCodexComputerUseArmed
-                    && session.codexComputerUseOwnershipTransitionHolds.isEmpty && CodexComputerUseWorkflow.isEnabled,
+                    && session.codexComputerUseOwnershipTransitionHolds.isEmpty && featurePreferences().computerUseEnabled,
                 approvalPolicy: session.permissionProfile.codexApprovalPolicy,
                 sandboxMode: session.permissionProfile.codexSandboxMode
             )
@@ -1199,7 +1212,7 @@ extension CodexAgentModeCoordinator {
                 at: eventTimestamp
             )
             if AgentToolTrackingSupport.isExplicitRepoPromptTool(toolName) {
-                AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] skip native explicit RepoPrompt toolCall tool=\(toolName)")
+                logCodex("[AgentModeVM][CodexUI] skip native explicit RepoPrompt toolCall tool=\(toolName)")
                 return
             }
             guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
@@ -1213,7 +1226,7 @@ extension CodexAgentModeCoordinator {
                     observedAt: eventTimestamp
                 ) != nil
                 if didUpdate {
-                    AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] ensure bash anchor/live-state tool=\(toolName) invocationID=\(invocationID?.uuidString ?? "nil") liveCount=\(session.bashLiveExecutionByKey.count) totalItems=\(session.items.count)")
+                    logCodex("[AgentModeVM][CodexUI] ensure bash anchor/live-state tool=\(toolName) invocationID=\(invocationID?.uuidString ?? "nil") liveCount=\(session.bashLiveExecutionByKey.count) totalItems=\(session.items.count)")
                     presentationRuntime.requestUIRefresh(for: session)
                 }
                 return
@@ -1225,7 +1238,7 @@ extension CodexAgentModeCoordinator {
                 sequenceIndex: session.nextSequenceIndex
             )
             session.appendItem(toolItem)
-            AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] append toolCall tool=\(toolName) invocationID=\(invocationID?.uuidString ?? "nil") argsChars=\(argsJSON?.count ?? 0) totalItems=\(session.items.count)")
+            logCodex("[AgentModeVM][CodexUI] append toolCall tool=\(toolName) invocationID=\(invocationID?.uuidString ?? "nil") argsChars=\(argsJSON?.count ?? 0) totalItems=\(session.items.count)")
             presentationRuntime.requestUIRefresh(for: session)
         case let .toolResult(toolName, invocationID, argsJSON, resultJSON, isError, _):
             guard session.runState.isActive else { return }
@@ -1259,7 +1272,7 @@ extension CodexAgentModeCoordinator {
             }
             // Transcript suppression only; the liveness span above must still close.
             if AgentToolTrackingSupport.isExplicitRepoPromptTool(toolName) {
-                AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] skip native explicit RepoPrompt toolResult tool=\(toolName)")
+                logCodex("[AgentModeVM][CodexUI] skip native explicit RepoPrompt toolResult tool=\(toolName)")
                 return
             }
             guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
@@ -1314,7 +1327,7 @@ extension CodexAgentModeCoordinator {
                     session: session,
                     observedAt: eventTimestamp
                 ) {
-                    AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] finalize bash toolResult tool=\(toolName) invocationID=\(invocationID?.uuidString ?? "nil") liveCount=\(session.bashLiveExecutionByKey.count)")
+                    logCodex("[AgentModeVM][CodexUI] finalize bash toolResult tool=\(toolName) invocationID=\(invocationID?.uuidString ?? "nil") liveCount=\(session.bashLiveExecutionByKey.count)")
                     presentationRuntime.requestUIRefresh(for: session)
                     persistenceRuntime?.scheduleSave(for: session)
                 }
@@ -1358,7 +1371,7 @@ extension CodexAgentModeCoordinator {
                 matchedIndex: matchedIndex, updateInvocationID: !isInvocationMatch, toolName: toolName,
                 invocationID: invocationID, argsJSON: argsJSON, resultJSON: resultJSON, isError: isError, session: session
             )
-            AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] apply toolResult tool=\(toolName) invocationID=\(invocationID?.uuidString ?? "nil") isError=\(isError.map(String.init(describing:)) ?? "nil") resultChars=\(resultJSON.count) totalItems=\(session.items.count)")
+            logCodex("[AgentModeVM][CodexUI] apply toolResult tool=\(toolName) invocationID=\(invocationID?.uuidString ?? "nil") isError=\(isError.map(String.init(describing:)) ?? "nil") resultChars=\(resultJSON.count) totalItems=\(session.items.count)")
             presentationRuntime.requestUIRefresh(for: session)
         case let .commandExecutionRunning(runningUpdate):
             guard session.runState.isActive
@@ -1485,7 +1498,7 @@ extension CodexAgentModeCoordinator {
                     errorMessage: failureMessage,
                     providerSuccessor: providerSuccessor
                 )
-                AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] compact turnCompleted turnID=\(turnID ?? "nil") status=\(status) runState=\(session.runState)")
+                logCodex("[AgentModeVM][CodexUI] compact turnCompleted turnID=\(turnID ?? "nil") status=\(status) runState=\(session.runState)")
                 return
             }
             if session.runState == .cancelled, status != .interrupted {
@@ -1503,7 +1516,7 @@ extension CodexAgentModeCoordinator {
                 classifiesQuietCheckIn: status == .completed && completionOwnership != nil,
                 expectedOwnership: completionOwnership
             )
-            AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] turnCompleted turnID=\(turnID ?? "nil") status=\(status) items=\(session.items.count) runState=\(session.runState)")
+            logCodex("[AgentModeVM][CodexUI] turnCompleted turnID=\(turnID ?? "nil") status=\(status) items=\(session.items.count) runState=\(session.runState)")
         case .contextCompacted:
             markCodexContextCompacted(session)
         case let .livenessActivity(activity):

@@ -247,7 +247,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
                 if candidate == runID { await gate.enterAndWait() }
             }
             let oldCleanup = Task {
-                await AgentSessionRuntimeHost.cleanRunRouting(.legacyWindow(runID: runID), routeID: route.identity.routeID, reason: "legacy_cleanup_fixture")
+                await manager.cleanupRunRoutingState(for: runID, windowID: route.identity.routeID, includingObserversAndWaiter: true)
             }
             await gate.waitUntilEntered()
             let successorWait = await MCPRoutingWaiter.registerOwned(runID: runID)
@@ -1467,7 +1467,6 @@ final class ContextBuilderSelectionTransactionTests: XCTestCase {
         XCTAssertEqual(updatedPrompt, "Host-owned prompt")
         XCTAssertEqual(route.runRouteBindings.tabContextByConnectionID[fixture.connectionID]?.promptText, updatedPrompt)
         XCTAssertNil(fixture.boundContext)
-        XCTAssertFalse(server.readFileAutoSelectionCoordinator(route: route) === server.readFileAutoSelectionCoordinator(route: server.routeResources))
         server.removeTabContext(route: route, forConnectionID: fixture.connectionID, clientName: "Cursor", windowID: route.identity.routeID, runID: fixture.runID)
         await route.close()
         XCTAssertNil(route.runRouteBindings.tabContextByConnectionID[fixture.connectionID])

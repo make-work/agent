@@ -1489,11 +1489,7 @@ import XCTest
                 let manager = fixture.manager
                 let folders = ["First", "Second"].map { name in
                     let path = self.storageRoot.appendingPathComponent(name, isDirectory: true).path
-                    return FolderViewModel(
-                        folder: Folder(name: name, path: path, modificationDate: .distantPast),
-                        rootPath: path,
-                        isExpanded: true
-                    )
+                    return WorkspaceRootRecord(name: name, fullPath: path)
                 }
                 folders.forEach { manager.fileManager.addRootFolder($0) }
                 _ = try await self.establishActiveCaptureBaseline(fixture)
@@ -1530,7 +1526,7 @@ import XCTest
                 try await self.assertCanonicalAndDiskRemain(before, in: fixture)
 
                 // An emptied tree, as during a switch or unload, changes nothing that is saved.
-                folders.forEach { $0.isExpanded = false }
+                folders.forEach { manager.fileManager.detachRootShell(id: $0.id) }
                 manager.markWorkspaceDirty(workspaceID: baseline.id)
                 await manager.debugPerformPollTimerSave()
                 XCTAssertEqual(manager.workspace(withID: baseline.id), baseline)

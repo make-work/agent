@@ -111,6 +111,10 @@ enum AgentManageCleanupDiagnostics {
             detail = "Administrative cleanup only deletes MCP-originated sessions."
             next = "Ask the user to delete this session in the app."
             retryable = false
+        case "unsent_input":
+            detail = "The chat holds input the user has not sent: typed text, attached files, or a message that is waiting or came back. It was not deleted."
+            next = "Ask the user to send or clear that input, then retry cleanup_sessions with this session_id."
+            retryable = false
         case "skipped_active":
             detail = "The session is active or has a pending follow-up; it was not deleted."
             next = "Use agent_run {op: wait, session_id: <this session_id>}; retry cleanup after the session becomes terminal."

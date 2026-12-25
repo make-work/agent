@@ -5,17 +5,20 @@ package struct CodexCommandExecutionRunningUpdate {
     package let processID: String?
     package let appendedOutput: String?
     package let sealsAssistantBoundary: Bool
+    package let afterCompletion: Bool
 
     package init(
         invocationID: UUID?,
         processID: String?,
         appendedOutput: String?,
-        sealsAssistantBoundary: Bool = false
+        sealsAssistantBoundary: Bool = false,
+        afterCompletion: Bool = false
     ) {
         self.invocationID = invocationID
         self.processID = processID
         self.appendedOutput = appendedOutput
         self.sealsAssistantBoundary = sealsAssistantBoundary
+        self.afterCompletion = afterCompletion
     }
 }
 

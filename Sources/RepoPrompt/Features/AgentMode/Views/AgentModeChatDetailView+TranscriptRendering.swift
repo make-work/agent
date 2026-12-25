@@ -6,7 +6,7 @@ import RepoPromptInstrumentation
 import RepoPromptWorkspaceContext
 import SwiftUI
 
-extension AgentModeChatDetailView {
+extension AgentTranscriptPaneView {
     var chatTranscript: some View {
         GeometryReader { geometry in
             ScrollViewReader { proxy in
@@ -329,13 +329,22 @@ extension AgentModeChatDetailView {
                 {
                     markSmoothPinnedSendLayoutMutation("presentationRevisionChangedWhileStreaming")
                 }
-                let isStreamingSameTabRevisionBump = oldSignal.tabID == newSignal.tabID
-                    && oldSignal.bindingsHydrated
-                    && newSignal.bindingsHydrated
-                    && runInteractionSnapshot.runState.isActive
+                let alreadyRemountedOrFreshOnActivation: Bool = if #available(macOS 15.0, *) {
+                    true
+                } else {
+                    activationRepaintRemountCount > 0
+                }
+                let skipSameTabRevisionRemount = AgentTranscriptActivationRepaintRemountPolicy
+                    .shouldSkipSameTabHydratedRevisionRemount(
+                        oldSignal: oldSignal,
+                        newSignal: newSignal,
+                        isRunActive: runInteractionSnapshot.runState.isActive,
+                        hasMountedTranscript: transcriptSnapshot.panePresentation == .transcript,
+                        alreadyRemountedOrFreshOnActivation: alreadyRemountedOrFreshOnActivation
+                    )
                 let justMountedTranscriptScrollView = transcriptSnapshot.panePresentation == .transcript
                     && (oldSignal.tabID != newSignal.tabID || (!oldSignal.bindingsHydrated && newSignal.bindingsHydrated))
-                if !isStreamingSameTabRevisionBump,
+                if !skipSameTabRevisionRemount,
                    let remountKey = AgentTranscriptActivationRepaintRemountPolicy.remountKey(
                        oldSignal: oldSignal,
                        newSignal: newSignal,
@@ -1095,13 +1104,14 @@ extension AgentModeChatDetailView {
                 }
             }
             .padding(.top, entry.assistantChunk.map { $0.isFirstChunk ? (entry.isFirstInBlock ? 0 : -4) : -12 } ?? (entry.isFirstInBlock ? 0 : -4))
-            .modifier(TranscriptBottomRevealWitness(
-                requestID: pendingBottomReveal.flatMap { $0.entryID == entry.id ? $0.witnessID : nil },
-                presentationRevision: pendingBottomReveal?.entryID == entry.id ? currentTranscriptPresentationRevision : 0,
+            // Without a closure the modifier compares equal, so SwiftUI skips it for all other rows.
+            .modifier(pendingBottomReveal?.entryID == entry.id ? TranscriptBottomRevealWitness(
+                requestID: pendingBottomReveal?.witnessID,
+                presentationRevision: currentTranscriptPresentationRevision,
                 onWitness: { witness in
                     applyBottomReveal(.row(witness, viewport: scrollEngine.viewportSize))
                 }
-            ))
+            ) : TranscriptBottomRevealWitness(requestID: nil))
             .id(bottomRevealScrollID(for: entry))
             #if DEBUG
                 .modifier(AgentChatStressReadingProbeModifier(

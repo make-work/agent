@@ -331,6 +331,9 @@ extension AgentModeViewModel {
         stopCursorModelsSubscription()
         uiRefreshTask?.cancel()
         uiRefreshTask = nil
+        visibleTabSnapshotFetchTask?.cancel()
+        visibleTabSnapshotFetchTask = nil
+        visibleTabSnapshotFetchNeedsRerun = false
         pendingUIRefreshScopesByTabID.removeAll()
         pendingAssistantPresentationByTabID.removeAll()
 
@@ -479,14 +482,14 @@ extension AgentModeViewModel {
             )
             let clearStateStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
-        func retryDrafts() -> [UUID: String] {
+        func retryDrafts() -> [UUID: AgentQueuedDraft] {
             guard preservesDrafts, let workspace else { return [:] }
             // Only move drafts for tabs still owned by this workspace. Capture after any
             // suspension during preparation so edits made while Retry runs are included.
             let current = workspaceManager?.activeWorkspace ?? workspace
             return Dictionary(uniqueKeysWithValues: current.composeTabs.compactMap { tab in
-                let text = sessions[tab.id]?.draftText ?? tabDraftText[tab.id]
-                return text.map { (tab.id, $0) }
+                let draft = sessions[tab.id].map { AgentQueuedDraft(text: $0.draftText, tags: [], workflow: nil) } ?? tabDraftText[tab.id]
+                return draft.map { (tab.id, $0) }
             })
         }
         if !preservesOrigin {
@@ -564,8 +567,8 @@ extension AgentModeViewModel {
         }
         if let destination {
             if destination !== outgoing {
-                for (tabID, text) in retryDrafts() {
-                    destination.scope.drafts.write(tabID: tabID, text: text)
+                for (tabID, draft) in retryDrafts() {
+                    destination.scope.drafts.write(tabID: tabID, text: draft.text)
                 }
             }
             destination.scope.retainExecutableHost()
@@ -576,6 +579,9 @@ extension AgentModeViewModel {
             }
             if preservesOrigin, outgoing !== destination { retireEmptyDetachedHost(outgoing) }
             finishDestructiveWorkspaceAdoption(owner)
+            for session in sessions.values {
+                installRestorationRecoveryObserver(on: session)
+            }
             synchronizeRunPresentationAttachments(previous: [:])
             destination.workspaceActivation?.recordLifecycleProjectionOwner(sessionIndexStore, owner: owner)
             completeWorkspaceAdoption(owner)
@@ -1258,7 +1264,6 @@ extension AgentModeViewModel {
             cancelPersistedLoad(for: session)
             session.cancelEphemeralRuntimeState()
             let approvalCleanup = interactionRuntime.beginApprovalSyncTeardown(for: session, cleanupScope: true)
-            let runID = session.runID
             let retire = retiringHost.detachProviderResourcesForRetirement(session, retirementOverride: ownedSubagentRetirementOverride)
             removeRuntimeSession(tabID: tabID)
             transcriptRestoration.removeTab(tabID)
@@ -1269,9 +1274,6 @@ extension AgentModeViewModel {
                 await approvalCleanup.value
                 _ = await settleControl?()
                 await retire()
-                if let runID, retiringHost.route.identity.kind == .legacyWindow {
-                    await retiringHost.cleanupRunRouting(.legacyWindow(runID: runID), reason: "compose_tab_stash")
-                }
                 if let boundID, let workspaceFileContextStore {
                     #if DEBUG
                         await test_beforeExactStashWorktreeRelease?(boundID)
@@ -1410,6 +1412,11 @@ extension AgentModeViewModel {
             if let session = capturedSession {
                 if sessions[tabID] == nil {
                     removePendingUIRefresh(for: tabID)
+                    if reason == .stash {
+                        // The preflight saved both queues with the chat. Cancelling must not return them to the tab too.
+                        session.takeDirectFollowUps()
+                        session.pendingInstructions.removeAll { $0.queuedTurn != nil }
+                    }
                 }
                 cancelPersistedLoad(for: session)
                 session.cancelEphemeralRuntimeState()

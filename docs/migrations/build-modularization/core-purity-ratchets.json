@@ -14,16 +14,13 @@
     "RepoPromptACPProviders": {
       "main_actor": 6
     },
-    "RepoPromptAgentProviderContracts": {
-      "main_actor": 2
-    },
     "RepoPromptAgentRuntime": {
-      "import_combine": 7,
-      "main_actor": 386,
+      "import_combine": 6,
+      "main_actor": 533,
       "userdefaults_standard": 3
     },
     "RepoPromptClaudeProvider": {
-      "main_actor": 2
+      "main_actor": 1
     },
     "RepoPromptDomainRuntime": {
       "import_core_graphics": 2,
@@ -35,9 +32,6 @@
     },
     "RepoPromptInstrumentation": {
       "main_actor": 2
-    },
-    "RepoPromptMCPCore": {
-      "userdefaults_standard": 1
     },
     "RepoPromptMCPServer": {
       "dispatch_semaphore": 7
@@ -56,7 +50,7 @@
     },
     "RepoPromptWorkspaceContext": {
       "import_combine": 3,
-      "main_actor": 11
+      "main_actor": 4
     }
   },
   "file_rules": [
@@ -69,23 +63,42 @@
     "Sources/RepoPrompt/App/AgentHostMCPComposition+ContextBuilder.swift": {
       "main_actor": 4
     },
+    "Sources/RepoPrompt/App/AgentHostMCPComposition+FileActions.swift": {
+      "main_actor": 1
+    },
     "Sources/RepoPrompt/App/AgentHostMCPComposition+Files.swift": {
       "main_actor": 10
     },
+    "Sources/RepoPrompt/App/AgentHostMCPComposition+Git.swift": {
+      "main_actor": 4
+    },
     "Sources/RepoPrompt/App/AgentHostMCPComposition+Oracle.swift": {
-      "main_actor": 1
+      "main_actor": 4
     },
     "Sources/RepoPrompt/App/AgentHostMCPComposition+Selection.swift": {
       "main_actor": 3
     },
+    "Sources/RepoPrompt/App/AgentHostMCPComposition+TabAgents.swift": {
+      "main_actor": 15,
+      "main_actor_run": 3
+    },
+    "Sources/RepoPrompt/App/AgentHostMCPComposition+TabClient.swift": {
+      "main_actor": 16
+    },
+    "Sources/RepoPrompt/App/AgentHostMCPComposition+TabContextBuilder.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPrompt/App/AgentHostMCPComposition+TabOracle.swift": {
+      "main_actor": 10
+    },
     "Sources/RepoPrompt/App/AgentHostMCPComposition.swift": {
-      "main_actor": 1
+      "main_actor": 2
     },
     "Sources/RepoPrompt/App/AgentMCPCanonicalSessionResolver.swift": {
       "main_actor": 9
     },
     "Sources/RepoPrompt/App/AgentRunHostAdmission.swift": {
-      "main_actor": 1
+      "main_actor": 2
     },
     "Sources/RepoPrompt/App/AgentRunHostChildComposition.swift": {
       "main_actor": 4
@@ -117,7 +130,7 @@
       "main_queue": 3
     },
     "Sources/RepoPrompt/App/AppDomainRuntimeComposition.swift": {
-      "main_actor": 21
+      "main_actor": 20
     },
     "Sources/RepoPrompt/App/AppDomainRuntimeRegistration.swift": {
       "main_actor": 6
@@ -126,7 +139,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/App/AppSavedAgentSessionExecution.swift": {
-      "main_actor": 6
+      "main_actor": 10
     },
     "Sources/RepoPrompt/App/AppTerminationCoordinator.swift": {
       "main_actor": 2,
@@ -143,8 +156,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/App/BackgroundProjects.swift": {
-      "main_actor": 5,
-      "main_queue": 1
+      "main_actor": 5
     },
     "Sources/RepoPrompt/App/CLI/CLIPathInstaller.swift": {
       "main_actor": 9
@@ -215,9 +227,7 @@
       "main_actor": 2
     },
     "Sources/RepoPrompt/App/OperatorPresence.swift": {
-      "main_actor": 28,
-      "main_actor_assume_isolated": 8,
-      "main_queue": 1
+      "main_actor": 28
     },
     "Sources/RepoPrompt/App/OptionalFeatureReconciler.swift": {
       "main_actor": 4
@@ -226,7 +236,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/App/SessionAdminWindowsHosts.swift": {
-      "main_actor": 35
+      "main_actor": 23
     },
     "Sources/RepoPrompt/App/SessionLinkPlacementIndex.swift": {
       "main_actor": 1
@@ -281,7 +291,7 @@
       "main_actor": 3
     },
     "Sources/RepoPrompt/App/WindowStateManager.swift": {
-      "main_actor": 16,
+      "main_actor": 14,
       "main_actor_assume_isolated": 2,
       "main_actor_run": 1,
       "main_queue": 3
@@ -293,9 +303,7 @@
       "main_actor": 4
     },
     "Sources/RepoPrompt/App/WindowStatesManager+AgentSessionLinks.swift": {
-      "main_actor": 23,
-      "main_actor_assume_isolated": 1,
-      "main_queue": 1
+      "main_actor": 24
     },
     "Sources/RepoPrompt/App/WorkspaceCommands.swift": {
       "main_actor": 1
@@ -312,11 +320,8 @@
     "Sources/RepoPrompt/Features/AgentMode/Models/AgentWorkflow.swift": {
       "main_actor": 3
     },
-    "Sources/RepoPrompt/Features/AgentMode/Providers/ClaudeCompatible/ClaudeCompatibleNativeSessionAdapter.swift": {
-      "main_actor": 1
-    },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentExternalMCPRunStarter.swift": {
-      "main_actor": 14
+      "main_actor": 15
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentHeadlessHumanTurnRunner.swift": {
       "main_actor": 4
@@ -337,10 +342,10 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentModeRunService.swift": {
-      "main_actor": 13
+      "main_actor": 12
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentModeRunServiceHooks.swift": {
-      "main_actor": 13
+      "main_actor": 31
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentProviderLaunchInput.swift": {
       "main_actor": 5
@@ -349,10 +354,10 @@
       "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentRunExecutionContracts.swift": {
-      "main_actor": 1
+      "main_actor": 6
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentRunResourcePreparation.swift": {
-      "main_actor": 2
+      "main_actor": 8
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentRunStartOutcome+CodexApp.swift": {
       "main_actor": 1
@@ -362,7 +367,7 @@
       "main_queue": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionAdministrationRuntime.swift": {
-      "main_actor": 4
+      "main_actor": 17
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionAppExtensions.swift": {
       "main_actor": 2
@@ -371,22 +376,22 @@
       "main_actor": 5
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionComposerSubmitRuntime+AppAdapters.swift": {
-      "main_actor": 2
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionComposerSubmitRuntime+Launch.swift": {
-      "main_actor": 5
+      "main_actor": 7
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionDataServiceAppIntegration.swift": {
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionHandoffRuntime+Apply.swift": {
-      "main_actor": 8
+      "main_actor": 17
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionHandoffRuntime+AutomaticSwitch.swift": {
       "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionHandoffRuntime+Projection.swift": {
-      "main_actor": 2
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionHandoffRuntime.swift": {
       "main_actor": 5
@@ -398,7 +403,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionHostStartupResources.swift": {
-      "main_actor": 1
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionHostWorkspaceActivation.swift": {
       "main_actor": 9
@@ -434,10 +439,10 @@
       "main_actor": 14
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionLifecycleAuthority.swift": {
-      "main_actor": 12
+      "main_actor": 14
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionMCPRuntime.swift": {
-      "main_actor": 15
+      "main_actor": 13
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionProviderInputRuntime+Context.swift": {
       "main_actor": 10
@@ -446,10 +451,10 @@
       "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionProviderInputRuntime.swift": {
-      "main_actor": 6
+      "main_actor": 5
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRunStartRuntime.swift": {
-      "main_actor": 1
+      "main_actor": 13
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost+Drain.swift": {
       "main_actor": 3
@@ -457,8 +462,8 @@
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost+Input.swift": {
       "main_actor": 1
     },
-    "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost+ManagedLogout.swift": {
-      "main_actor": 1
+    "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost+ModelConfiguration.swift": {
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost+ProviderRouting.swift": {
       "main_actor": 4
@@ -467,33 +472,31 @@
       "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeHost.swift": {
-      "main_actor": 12,
-      "main_actor_assume_isolated": 1
+      "main_actor": 19
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeStore+AppServices.swift": {
-      "main_actor": 6
+      "main_actor": 8
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRuntimeStore+DetachedNotifications.swift": {
-      "main_actor": 1
+      "main_actor": 4
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionStorageInputs.swift": {
-      "main_actor": 1
+      "main_actor": 4
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionStreamRuntime.swift": {
-      "main_actor": 2,
-      "main_actor_run": 3
+      "main_actor": 6
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionWorktreeRuntime+InitialCreation.swift": {
-      "main_actor": 3
+      "main_actor": 4
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionWorktreeRuntime+Merge.swift": {
-      "main_actor": 9
+      "main_actor": 8
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionWorktreeRuntime+SelfRelocation.swift": {
-      "main_actor": 5
+      "main_actor": 4
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionWorktreeRuntime.swift": {
-      "main_actor": 35
+      "main_actor": 30
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSkillCatalog.swift": {
       "main_actor": 9
@@ -508,19 +511,19 @@
       "main_actor": 15
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeAgentModeCoordinator.swift": {
-      "main_actor": 39
+      "main_actor": 23
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeBooleanPreference.swift": {
-      "main_actor": 4
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator+CommandExecution.swift": {
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator+EventsAndStreaming.swift": {
-      "main_actor": 2
+      "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator+FallbackQueue.swift": {
-      "main_actor": 6
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator+MessageDispatch.swift": {
       "main_actor": 9
@@ -538,16 +541,13 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator+WatchdogAndTeardown.swift": {
-      "main_actor": 6
+      "main_actor": 4
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator.swift": {
       "main_actor": 7
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexComputerUseWorkflow.swift": {
       "main_actor": 6
-    },
-    "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexReasoningSummaries.swift": {
-      "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Delegation/DelegationMembershipProjector.swift": {
       "main_actor": 6
@@ -559,9 +559,7 @@
       "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Delegation/DelegationScopeRuntime.swift": {
-      "main_actor": 23,
-      "main_actor_assume_isolated": 1,
-      "main_queue": 1
+      "main_actor": 23
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Delegation/DelegationSpawnAdmission.swift": {
       "main_actor": 1
@@ -570,8 +568,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/ProviderBindings/AgentModeProviderBindingService.swift": {
-      "main_actor": 6,
-      "main_actor_run": 1
+      "main_actor": 10
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/ProviderBindings/AgentProviderPreferenceSnapshotStore.swift": {
       "main_actor": 1
@@ -586,10 +583,10 @@
       "main_actor": 7
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Runners/ACPIntegratedAgentModeRunner.swift": {
-      "main_actor": 10
+      "main_actor": 9
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Runners/ClaudeIntegratedAgentModeRunner.swift": {
-      "main_actor": 6
+      "main_actor": 5
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Runners/CodexIntegratedAgentModeRunner.swift": {
       "main_actor": 1
@@ -604,7 +601,7 @@
       "main_actor": 10
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SelfCompact/AgentSessionLinkExecutionRuntime+SelfCompactScheduling.swift": {
-      "main_actor": 9
+      "main_actor": 8
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionDeletionRegistry.swift": {
       "main_actor": 7,
@@ -617,32 +614,22 @@
       "main_actor": 17
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkCensusStore.swift": {
-      "main_actor": 2,
-      "main_actor_assume_isolated": 2,
-      "main_queue": 2
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkEndpointHost.swift": {
-      "main_actor": 32
+      "main_actor": 33
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Compact.swift": {
-      "main_actor": 3
-    },
-    "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Continuation.swift": {
-      "main_actor": 1
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Interaction.swift": {
       "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+ManagedInput.swift": {
-      "main_actor": 7
+      "main_actor": 10
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Model.swift": {
-      "main_actor": 6
-    },
-    "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Periodic.swift": {
-      "main_actor": 1,
-      "main_actor_assume_isolated": 1,
-      "main_queue": 1
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Prompt.swift": {
       "main_actor": 1
@@ -654,29 +641,19 @@
       "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Send.swift": {
-      "main_actor": 12
-    },
-    "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Steer.swift": {
       "main_actor": 10
     },
-    "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Stop.swift": {
+    "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Steer.swift": {
       "main_actor": 9
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Transcript.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Wake.swift": {
-      "main_actor": 2
-    },
-    "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+WakeAdmissionAndControls.swift": {
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+WakePolicy.swift": {
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime.swift": {
-      "main_actor": 13,
-      "main_actor_assume_isolated": 2
+      "main_actor": 11
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkLaneTransactions.swift": {
       "main_actor": 1
@@ -687,6 +664,9 @@
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkPeerCommunication.swift": {
       "main_actor": 12
     },
+    "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkPresentation.swift": {
+      "main_actor": 1
+    },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkRuntimeBridge+AuthorizationAndSend.swift": {
       "main_actor": 5
     },
@@ -694,7 +674,7 @@
       "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkRuntimeBridge+Continuity.swift": {
-      "main_actor": 14
+      "main_actor": 15
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkRuntimeBridge+Establishment.swift": {
       "main_actor": 9
@@ -712,19 +692,16 @@
       "main_actor": 4
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkRuntimeBridge.swift": {
-      "main_actor": 42,
-      "main_actor_assume_isolated": 2
+      "main_actor": 42
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkTurnBudgetCoordinator.swift": {
-      "main_actor": 10,
-      "main_actor_assume_isolated": 2
+      "main_actor": 10
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkTurnBudgetWiring.swift": {
-      "main_actor": 3,
-      "main_actor_assume_isolated": 1
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionResidentInput.swift": {
-      "main_actor": 9
+      "main_actor": 5
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionRuntimeHost+LaneCreation.swift": {
       "main_actor": 1
@@ -733,19 +710,19 @@
       "main_actor": 13
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/ToolTracking/ClaudeAgentToolTrackingHandler.swift": {
-      "main_actor": 2
+      "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentTranscriptRestorationStore.swift": {
-      "main_actor": 2
+      "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Usage/ACP/ACPContextUsageEstimator.swift": {
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Usage/AgentSessionUsageRuntime.swift": {
-      "main_actor": 1
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Usage/Claude/ClaudeContextUsageEstimator.swift": {
-      "main_actor": 1
+      "main_actor": 5
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/Usage/Codex/CodexContextUsageEstimator.swift": {
       "main_actor": 1
@@ -754,10 +731,10 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/WorkspaceLifetime/AgentWorkspaceSessionIndexStore.swift": {
-      "main_actor": 2
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/Runtime/WorkspaceLifetime/WorkspaceSwitchSessionProvider.swift": {
-      "main_actor": 3
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/Services/AgentExecutionLocationLabels.swift": {
       "main_actor": 1
@@ -814,7 +791,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/Services/SessionAdminStructureHost.swift": {
-      "main_actor": 20
+      "main_actor": 8
     },
     "Sources/RepoPrompt/Features/AgentMode/Services/SessionAdminWorktreeHandler.swift": {
       "main_actor": 3
@@ -823,9 +800,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+AttentionNotifications.swift": {
-      "main_actor": 2,
-      "main_actor_assume_isolated": 3,
-      "main_queue": 3
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+ComposerQueue.swift": {
       "main_actor": 4
@@ -846,8 +821,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+LifecycleAndObservers.swift": {
-      "main_actor": 11,
-      "main_actor_run": 2,
+      "main_actor": 10,
       "main_queue": 5
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+MCPControlPlane.swift": {
@@ -857,14 +831,13 @@
       "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+ModelSelection.swift": {
-      "main_actor": 2,
-      "main_actor_run": 3
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+NotificationActions.swift": {
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+PreparedTurnAndSteering.swift": {
-      "main_actor": 21
+      "main_actor": 22
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+ProviderBindings.swift": {
       "main_actor": 1
@@ -934,7 +907,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+Worktrees.swift": {
-      "main_actor": 6
+      "main_actor": 5
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel.swift": {
       "main_actor": 59,
@@ -967,9 +940,7 @@
       "main_actor": 3
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/SessionLinks/AgentModeViewModel+SessionLinks.swift": {
-      "main_actor": 2,
-      "main_actor_assume_isolated": 2,
-      "main_queue": 2
+      "main_actor": 4
     },
     "Sources/RepoPrompt/Features/AgentMode/ViewModels/UI/AgentComposerPresentation.swift": {
       "main_actor": 1
@@ -1048,7 +1019,7 @@
       "main_actor": 11
     },
     "Sources/RepoPrompt/Features/Chat/Services/OracleConversationExecution.swift": {
-      "main_actor": 2
+      "main_actor": 4
     },
     "Sources/RepoPrompt/Features/Chat/Services/OracleConversationHistory.swift": {
       "main_actor": 5
@@ -1119,11 +1090,14 @@
     "Sources/RepoPrompt/Features/ContextBuilder/Services/ContextBuilderWorkspaceContext.swift": {
       "main_actor": 4
     },
+    "Sources/RepoPrompt/Features/ContextBuilder/Services/HostContextBuilderRun+Answer.swift": {
+      "main_actor": 2
+    },
     "Sources/RepoPrompt/Features/ContextBuilder/Services/HostContextBuilderRun+Tools.swift": {
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/ContextBuilder/Services/HostContextBuilderRun.swift": {
-      "main_actor": 15
+      "main_actor": 17
     },
     "Sources/RepoPrompt/Features/ContextBuilder/ViewModels/ContextBuilderAgentViewModel+AskUserQuestions.swift": {
       "main_actor": 6
@@ -1136,7 +1110,7 @@
       "main_actor_run": 1
     },
     "Sources/RepoPrompt/Features/ContextBuilder/ViewModels/ContextBuilderAgentViewModel+TabsAndRunLifecycle.swift": {
-      "main_actor": 12
+      "main_actor": 13
     },
     "Sources/RepoPrompt/Features/ContextBuilder/ViewModels/ContextBuilderAgentViewModel.swift": {
       "main_actor": 15,
@@ -1187,7 +1161,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/Diagnostics/MCP/MCPConnectionManager+DebugDiagnosticsReadSearchLatency.swift": {
-      "main_actor_run": 6
+      "main_actor_run": 2
     },
     "Sources/RepoPrompt/Features/Diagnostics/MCP/MCPConnectionManager+DebugDiagnosticsWorkspace.swift": {
       "main_actor": 8
@@ -1202,9 +1176,6 @@
       "main_actor_run": 3
     },
     "Sources/RepoPrompt/Features/Prompt/Models/FilesTab.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPrompt/Features/Prompt/Services/CapturedSelectionContext.swift": {
       "main_actor": 1
     },
     "Sources/RepoPrompt/Features/Prompt/ViewModels/Copy/CopyPresetManager.swift": {
@@ -1266,55 +1237,12 @@
       "main_actor": 13,
       "main_queue": 3
     },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/ExpansionManager.swift": {
-      "main_actor": 3
-    },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/FileViewModel.swift": {
-      "main_actor": 14,
-      "main_actor_run": 6
-    },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/FolderViewModel.swift": {
-      "main_actor": 45
-    },
     "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/GitViewModel.swift": {
       "main_actor": 1,
-      "main_actor_run": 2,
       "main_queue": 1
     },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel+AppliedIndexEvents.swift": {
-      "main_actor": 23,
-      "main_actor_run": 1
-    },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel+BulkSelectionAndSlices.swift": {
-      "main_actor": 22,
-      "main_actor_run": 2
-    },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel+CacheAndIgnore.swift": {
-      "main_actor": 50
-    },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel+DeltaReplay.swift": {
-      "main_actor": 35,
-      "main_actor_run": 1
-    },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel+PathLookupAndTeardown.swift": {
-      "main_actor": 31
-    },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel+PathUtilitiesAndCodemap.swift": {
-      "main_actor": 22
-    },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel+RootAliasesAndTesting.swift": {
-      "main_actor": 43,
-      "main_actor_run": 2
-    },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel+RootLifecycle.swift": {
-      "main_actor": 28
-    },
-    "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel+SelectionAndMutations.swift": {
-      "main_actor": 27
-    },
     "Sources/RepoPrompt/Features/WorkspaceFiles/ViewModels/WorkspaceFilesViewModel.swift": {
-      "main_actor": 29,
-      "main_actor_assume_isolated": 2
+      "main_actor": 3
     },
     "Sources/RepoPrompt/Features/Workspaces/LegacyWorkspaceSessionMigration.swift": {
       "main_actor": 1
@@ -1388,7 +1316,7 @@
       "main_actor": 7
     },
     "Sources/RepoPrompt/Features/Workspaces/ViewModels/WorkspaceManagerViewModel+SnapshotPublishing.swift": {
-      "main_actor": 31,
+      "main_actor": 30,
       "main_actor_run": 1
     },
     "Sources/RepoPrompt/Features/Workspaces/ViewModels/WorkspaceManagerViewModel+StateCaptureAndRestore.swift": {
@@ -1401,7 +1329,7 @@
       "main_actor": 7
     },
     "Sources/RepoPrompt/Features/Workspaces/ViewModels/WorkspaceManagerViewModel.swift": {
-      "main_actor": 45,
+      "main_actor": 44,
       "main_queue": 4
     },
     "Sources/RepoPrompt/Features/Workspaces/WorkspaceChooserPresentation.swift": {
@@ -1414,8 +1342,7 @@
       "main_actor": 3
     },
     "Sources/RepoPrompt/Infrastructure/AI/Agents/AgentToolTracker.swift": {
-      "main_actor": 8,
-      "main_actor_run": 5
+      "main_actor": 17
     },
     "Sources/RepoPrompt/Infrastructure/AI/ModelCatalog/ModelCatalogAppAdapters.swift": {
       "main_actor": 1
@@ -1430,15 +1357,10 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/AppServer/CodexNativeSessionController+SessionAndTurns.swift": {
-      "main_actor": 1,
-      "main_actor_run": 3
-    },
-    "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/AppServer/CodexNativeSessionController.swift": {
-      "main_actor_run": 1
+      "main_actor": 1
     },
     "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/AppServer/CodexNativeSessionControllerTypes.swift": {
-      "main_actor": 12,
-      "main_actor_run": 1
+      "main_actor": 8
     },
     "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/CodexModelPollingService.swift": {
       "main_actor": 1,
@@ -1475,10 +1397,7 @@
       "main_actor": 1
     },
     "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentManageMCPToolService.swift": {
-      "main_actor": 16
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentManageSessionSummary.swift": {
-      "main_actor": 1
+      "main_actor": 17
     },
     "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentRunMCPToolService+SnapshotAndParsing.swift": {
       "main_actor": 1
@@ -1508,25 +1427,21 @@
     "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentWorkflowReference.swift": {
       "main_actor": 1
     },
-    "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentsMapDirectSendService.swift": {
-      "main_actor": 7
-    },
     "Sources/RepoPrompt/Infrastructure/MCP/Agent/MCPAgentRoleDefaultsService.swift": {
       "main_actor": 3
     },
     "Sources/RepoPrompt/Infrastructure/MCP/Agent/OverseerGlobalAutoApprove.swift": {
       "main_actor": 2
     },
+    "Sources/RepoPrompt/Infrastructure/MCP/Agent/OverseerWorkspaceOpen.swift": {
+      "main_actor": 6
+    },
     "Sources/RepoPrompt/Infrastructure/MCP/Agent/SessionAdminMCPToolService.swift": {
       "main_actor": 3
     },
     "Sources/RepoPrompt/Infrastructure/MCP/AppSettingsMCPService.swift": {
-      "main_actor": 45,
-      "main_actor_run": 5
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/AppShared/ContextBuilderTeardownPublication.swift": {
-      "main_actor": 3,
-      "main_queue": 1
+      "main_actor": 6,
+      "main_actor_run": 1
     },
     "Sources/RepoPrompt/Infrastructure/MCP/AppShared/DomainWorkspacePresentationBridge.swift": {
       "main_actor": 11,
@@ -1536,32 +1451,16 @@
       "main_actor": 11
     },
     "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPHostRouteResources+Invocation.swift": {
-      "main_actor": 5
+      "main_actor": 2
     },
     "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPHostRouteResources.swift": {
-      "main_actor": 27
+      "main_actor": 19
     },
     "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPRouteIdentity.swift": {
       "main_actor": 1
     },
-    "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPRunRouteBindings+PendingContext.swift": {
+    "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPToolOrigin.swift": {
       "main_actor": 1
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPRunRouteBindings.swift": {
-      "main_actor": 9
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPToolExecutionRuntime+Invocation.swift": {
-      "main_actor": 3
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPToolExecutionRuntime.swift": {
-      "main_actor": 30,
-      "main_actor_run": 1
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPWorkspaceFileRead.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ApplyEdits/WorkspaceFileEditHost.swift": {
-      "main_actor": 2
     },
     "Sources/RepoPrompt/Infrastructure/MCP/MCPAgentOracleTool.swift": {
       "main_actor": 2
@@ -1569,32 +1468,20 @@
     "Sources/RepoPrompt/Infrastructure/MCP/MCPBootstrapLease.swift": {
       "main_actor": 7
     },
-    "Sources/RepoPrompt/Infrastructure/MCP/MCPConnectionManager.swift": {
-      "main_actor_run": 2
-    },
     "Sources/RepoPrompt/Infrastructure/MCP/MCPExternalEventsMonitor.swift": {
-      "main_actor": 3,
+      "main_actor": 1,
       "main_queue": 2
     },
     "Sources/RepoPrompt/Infrastructure/MCP/MCPIntegrationHelper.swift": {
-      "main_actor": 8
+      "main_actor": 3
+    },
+    "Sources/RepoPrompt/Infrastructure/MCP/MCPOracleToolService+Calls.swift": {
+      "main_actor": 1
     },
     "Sources/RepoPrompt/Infrastructure/MCP/MCPOracleToolService.swift": {
-      "main_actor": 2
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/MCPService.swift": {
-      "main_actor_run": 1
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/MCPStartupCatalog.swift": {
-      "main_actor": 2
+      "main_actor": 1
     },
     "Sources/RepoPrompt/Infrastructure/MCP/OperatorPresenceRouting.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/Policies/MCPGitArtifactAdvertisementRegistry.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/Policies/WorkspaceDefaultGitRepositoryElection.swift": {
       "main_actor": 1
     },
     "Sources/RepoPrompt/Infrastructure/MCP/ServerController.swift": {
@@ -1618,11 +1505,10 @@
       "main_actor_run": 1
     },
     "Sources/RepoPrompt/Infrastructure/MCP/ServerNetworkManager+PendingPolicyAndCatalog.swift": {
-      "main_actor_run": 6
+      "main_actor_run": 5
     },
     "Sources/RepoPrompt/Infrastructure/MCP/ServerNetworkManager+RunCatalogAndOverseer.swift": {
-      "main_actor": 4,
-      "main_actor_run": 3
+      "main_actor": 4
     },
     "Sources/RepoPrompt/Infrastructure/MCP/ServerNetworkManager+RunRoutingAndCleanup.swift": {
       "main_actor_run": 5
@@ -1631,9 +1517,6 @@
       "main_actor": 1,
       "main_actor_run": 1
     },
-    "Sources/RepoPrompt/Infrastructure/MCP/ServerNetworkManager+ToolOwnershipAndSelection.swift": {
-      "main_actor": 4
-    },
     "Sources/RepoPrompt/Infrastructure/MCP/Tool.swift": {
       "main_actor": 1
     },
@@ -1641,83 +1524,22 @@
       "main_actor": 1,
       "main_actor_run": 1
     },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalContextBuilderToolService.swift": {
-      "main_actor": 1,
-      "main_actor_run": 5
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalOracleToolService+BackgroundCaller.swift": {
-      "main_actor": 3
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalOracleToolService.swift": {
-      "main_actor": 9
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPReadFileAutoSelectionCoordinator.swift": {
-      "main_actor": 9
-    },
     "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+AutoSelectionAndHelpers.swift": {
-      "main_actor": 14,
-      "main_actor_run": 1
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+CapabilitiesAndProviders.swift": {
-      "main_actor": 17,
-      "main_actor_run": 3
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+ControlAndDashboard.swift": {
-      "main_actor": 52,
-      "main_actor_run": 4
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+CopyPresets.swift": {
-      "main_actor": 5
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+DomainRouting.swift": {
-      "main_actor": 6
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+FileToolLookupContext.swift": {
-      "main_actor": 39
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+Prompt.swift": {
-      "main_actor": 2
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+SelectionCore.swift": {
-      "main_actor": 5,
-      "main_actor_run": 4
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+SelectionEngine.swift": {
-      "main_actor": 6
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+SelectionReply.swift": {
-      "main_actor": 14
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+SessionAdmin.swift": {
-      "main_actor": 7
+      "main_actor": 1
     },
     "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+TabContext.swift": {
-      "main_actor": 41,
+      "main_actor": 1,
       "main_queue": 1
     },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+TabResolutionAndArtifacts.swift": {
-      "main_actor": 35
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+TokenStats.swift": {
-      "main_actor": 6
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+ToolCatalogAndAutoSelection.swift": {
-      "main_actor": 33
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+WorkspaceContext.swift": {
-      "main_actor": 5
-    },
     "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel.swift": {
-      "main_actor": 55,
+      "main_actor": 11,
       "main_queue": 2
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowRoutingService+ToolRegistration.swift": {
-      "main_actor": 1,
-      "main_actor_run": 28
+      "main_actor_run": 1
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowRoutingService.swift": {
-      "main_actor": 11,
-      "main_actor_run": 1
+      "main_actor": 7
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPAgentControlToolProvider.swift": {
       "main_actor": 1
@@ -1727,7 +1549,7 @@
       "main_actor_run": 2
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPAppPhysicalCapabilityAdapters.swift": {
-      "main_actor": 61
+      "main_actor": 47
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPAppToolBinder.swift": {
       "main_actor": 1
@@ -1748,28 +1570,13 @@
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPContextBuilderToolProvider.swift": {
       "main_actor": 2
     },
-    "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPFileActionExecution.swift": {
-      "main_actor": 1
-    },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPFileToolProvider.swift": {
-      "main_actor": 6
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPGitToolAdmissionController.swift": {
-      "main_actor": 2
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPGitToolProjection.swift": {
-      "main_actor": 8
+      "main_actor": 1
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPGitToolProvider.swift": {
-      "main_actor": 7
+      "main_actor_run": 2
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPHistoryToolProvider.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPManageSelectionArtifactResolver.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPMutationRetryableFailure.swift": {
       "main_actor": 1
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPOracleToolProvider.swift": {
@@ -1778,12 +1585,6 @@
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPPromptContextToolProvider.swift": {
       "main_actor": 1,
       "main_actor_run": 1
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPProviderProjectionWorker.swift": {
-      "main_actor": 2
-    },
-    "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPReadFileToolProjection.swift": {
-      "main_actor": 1
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPSelectionToolProvider.swift": {
       "main_actor": 1
@@ -1795,7 +1596,7 @@
       "main_actor": 2
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPWorktreeToolProvider.swift": {
-      "main_actor": 12
+      "main_actor": 13
     },
     "Sources/RepoPrompt/Infrastructure/MCP/WorkspaceApproval/WorkspaceApprovalManager.swift": {
       "main_actor": 1
@@ -1851,9 +1652,6 @@
     "Sources/RepoPromptACPProviders/ACPAgentSessionController.swift": {
       "main_actor": 4
     },
-    "Sources/RepoPromptAgentProviderContracts/NativeAgentRuntimeContracts.swift": {
-      "main_actor": 2
-    },
     "Sources/RepoPromptAgentRuntime/ACP/ACPExecutionPolicy.swift": {
       "main_actor": 2
     },
@@ -1873,22 +1671,19 @@
       "main_actor": 2
     },
     "Sources/RepoPromptAgentRuntime/AgentRunTerminalCommitBarrier.swift": {
-      "main_actor": 4
+      "main_actor": 12
     },
     "Sources/RepoPromptAgentRuntime/AgentRunTerminalSessionBinding.swift": {
       "main_actor": 64
     },
     "Sources/RepoPromptAgentRuntime/AgentSessionMessageDelivery.swift": {
-      "main_actor": 6
+      "main_actor": 12
     },
     "Sources/RepoPromptAgentRuntime/Claude/ClaudeControllerEventListener.swift": {
       "main_actor": 3
     },
     "Sources/RepoPromptAgentRuntime/Claude/ClaudeCoordinatorSession.swift": {
       "main_actor": 7
-    },
-    "Sources/RepoPromptAgentRuntime/Codex/CodexPreferences.swift": {
-      "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Codex/CodexSteerAckTracker.swift": {
       "main_actor": 4
@@ -1903,7 +1698,7 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Delegation/BatchConfirmationCoordinator.swift": {
-      "main_actor": 2
+      "main_actor": 7
     },
     "Sources/RepoPromptAgentRuntime/Delegation/WorktreeOwnershipStore.swift": {
       "main_actor": 3
@@ -1912,7 +1707,7 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentRunExecutionHooks.swift": {
-      "main_actor": 12
+      "main_actor": 75
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentRunStartOutcome.swift": {
       "main_actor": 7
@@ -1921,10 +1716,10 @@
       "main_actor": 3
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentSessionHostDrainRuntime.swift": {
-      "main_actor": 37
+      "main_actor": 34
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentSessionRunContinuationRuntime.swift": {
-      "main_actor": 4
+      "main_actor": 10
     },
     "Sources/RepoPromptAgentRuntime/Execution/ClaudeWakeContextPressure.swift": {
       "main_actor": 5
@@ -1945,10 +1740,10 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/SelfCompact/AgentSelfCompactNativeCompletionCoordinator.swift": {
-      "main_actor": 27
+      "main_actor": 22
     },
     "Sources/RepoPromptAgentRuntime/SelfCompact/AgentSelfCompactTerminalScheduler.swift": {
-      "main_actor": 23
+      "main_actor": 21
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentRunCancellationOutcome.swift": {
       "main_actor": 8
@@ -1964,40 +1759,41 @@
       "main_actor": 10,
       "main_actor_run": 1
     },
-    "Sources/RepoPromptAgentRuntime/Session/AgentSessionDraftRuntime.swift": {
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionDirectory.swift": {
       "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionDraftRuntime.swift": {
+      "main_actor": 4
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionExecutionContracts.swift": {
       "main_actor": 2
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionObservationRuntime.swift": {
-      "main_actor": 3
+      "main_actor": 4
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionPayloadBuilder.swift": {
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionPayloadWriter.swift": {
-      "main_actor": 3
+      "main_actor": 5
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionPersistenceRuntime.swift": {
-      "main_actor": 4
+      "main_actor": 17
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionPresentationRuntime.swift": {
-      "main_actor": 3,
-      "main_queue": 1
+      "main_actor": 18
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionRuntimeStore+Settlement.swift": {
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionRuntimeStore.swift": {
-      "main_actor": 16,
-      "main_queue": 1
+      "main_actor": 48
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionRuntimeSupportTypes.swift": {
       "main_actor": 11
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionSaveRuntime.swift": {
-      "main_actor": 1
+      "main_actor": 2
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionTranscriptRefreshRuntime.swift": {
       "main_actor": 1
@@ -2021,7 +1817,7 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSession.swift": {
-      "main_actor": 10
+      "main_actor": 11
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSessionComposerState.swift": {
       "main_actor": 2
@@ -2033,10 +1829,10 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkDeliveryReadiness+Session.swift": {
-      "main_actor": 6
+      "main_actor": 4
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkManagedSteer.swift": {
-      "main_actor": 2
+      "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkPromptContext.swift": {
       "main_actor": 1
@@ -2053,6 +1849,9 @@
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkStopTransaction.swift": {
       "main_actor": 1
     },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkTurnBudget.swift": {
+      "main_actor": 4
+    },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionOversightLaunchCoordinator.swift": {
       "main_actor": 6
     },
@@ -2060,9 +1859,6 @@
       "main_actor": 2
     },
     "Sources/RepoPromptClaudeProvider/ClaudeHeadlessHost.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPromptClaudeProvider/ClaudeNativeProcessSessionController.swift": {
       "main_actor": 1
     },
     "Sources/RepoPromptInstrumentation/WorkspaceRestorePerfInstrumentation.swift": {
@@ -2081,11 +1877,8 @@
     "Sources/RepoPromptWorkspaceContext/PromptPackaging/StoredPromptPersistenceService.swift": {
       "main_actor": 2
     },
-    "Sources/RepoPromptWorkspaceContext/Search/StoreBackedWorkspaceSearch.swift": {
-      "main_actor": 1
-    },
     "Sources/RepoPromptWorkspaceContext/Selection/WorkspaceSelectionCoordinator.swift": {
-      "main_actor": 8
+      "main_actor": 2
     }
   }
 }

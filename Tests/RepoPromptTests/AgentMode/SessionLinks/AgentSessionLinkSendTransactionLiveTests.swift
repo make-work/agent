@@ -2798,6 +2798,256 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             tabID: paidSendFixture.tabID, session: paidSendFixture.session, completion: .terminalTeardownCompleted
         )
     }
+
+    // MARK: - Named target commands, bidirectional concurrency, and off-main prep
+
+    private actor BidirectionalSendBarrier {
+        private let requiredParties: Int
+        private var arrived = 0
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        init(parties: Int) {
+            requiredParties = parties
+        }
+
+        func arrive() async {
+            arrived += 1
+            if arrived >= requiredParties {
+                let current = waiters
+                waiters.removeAll()
+                current.forEach { $0.resume() }
+                return
+            }
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+    }
+
+    func testNamedCommandsConcurrentBidirectionalSendsFinishWithOneChargeEach() async throws {
+        let fixtureA = try makeFixture(windowID: 10)
+        let fixtureB = try makeFixture(windowID: 11)
+        defer {
+            fixtureA.session.saveDebounceTask?.cancel()
+            fixtureB.session.saveDebounceTask?.cancel()
+        }
+
+        let backing = InMemoryAgentSessionLinkTurnBudgetBacking()
+        let budgetWriter = AgentSessionLinkTurnBudgetWriter(backing: backing)
+        _ = try await budgetWriter.ensureTable().get()
+        let pairAB = try XCTUnwrap(DomainAgentSessionLinkPairKey(fixtureA.sessionID, fixtureB.sessionID))
+
+        let requestAtoB = AgentSessionLinkSendRequest(
+            linkID: UUID(),
+            linkGeneration: 1,
+            observerEndpoint: fixtureA.candidate.domainEndpoint,
+            observerDisplayName: "Chat A",
+            message: "Bidirectional ping A -> B",
+            workflow: nil
+        )
+        let requestBtoA = AgentSessionLinkSendRequest(
+            linkID: UUID(),
+            linkGeneration: 1,
+            observerEndpoint: fixtureB.candidate.domainEndpoint,
+            observerDisplayName: "Chat B",
+            message: "Bidirectional ping B -> A",
+            workflow: nil
+        )
+
+        let barrier = BidirectionalSendBarrier(parties: 2)
+        let cmdAtoB = AgentSessionLinkExecutionRuntime.SendCommand(
+            candidate: fixtureB.candidate,
+            request: requestAtoB,
+            liveness: { Self.liveLiveness }
+        )
+        let cmdBtoA = AgentSessionLinkExecutionRuntime.SendCommand(
+            candidate: fixtureA.candidate,
+            request: requestBtoA,
+            liveness: { Self.liveLiveness }
+        )
+
+        async let outcomeAtoB = fixtureB.viewModel.linkExecutionRuntime.perform(cmdAtoB) {
+            await barrier.arrive()
+            switch await budgetWriter.spendTurn(pair: pairAB, limit: 2) {
+            case .success(.debited): return .committed
+            case .success(.exhausted): return .turnBudgetExhausted
+            case .failure: return .turnBudgetUnavailable
+            }
+        }
+        async let outcomeBtoA = fixtureA.viewModel.linkExecutionRuntime.perform(cmdBtoA) {
+            await barrier.arrive()
+            switch await budgetWriter.spendTurn(pair: pairAB, limit: 2) {
+            case .success(.debited): return .committed
+            case .success(.exhausted): return .turnBudgetExhausted
+            case .failure: return .turnBudgetUnavailable
+            }
+        }
+
+        let (resultAtoB, resultBtoA) = await (outcomeAtoB, outcomeBtoA)
+        guard case let .delivered(deliveryB) = resultAtoB else {
+            return XCTFail("Expected A -> B send to deliver cleanly without deadlock, got \(resultAtoB)")
+        }
+        guard case let .delivered(deliveryA) = resultBtoA else {
+            return XCTFail("Expected B -> A send to deliver cleanly without deadlock, got \(resultBtoA)")
+        }
+        XCTAssertTrue(fixtureB.session.items.contains { $0.id == deliveryB.targetItemID })
+        XCTAssertTrue(fixtureA.session.items.contains { $0.id == deliveryA.targetItemID })
+        XCTAssertFalse(fixtureA.session.isComposerSubmissionInFlight)
+        XCTAssertFalse(fixtureB.session.isComposerSubmissionInFlight)
+
+        let usage = try await budgetWriter.readUsage(pairs: [pairAB]).get()
+        XCTAssertEqual(usage.count, 1)
+        XCTAssertEqual(usage.first?.used, 2, "Both bidirectional sends must charge exactly once each")
+        let thirdSpend = try await budgetWriter.spendTurn(pair: pairAB, limit: 2).get()
+        guard case .exhausted = thirdSpend else {
+            return XCTFail("Pair must be on hold after both bidirectional charges")
+        }
+    }
+
+    func testNamedTargetCommandsReverifyIdentityAndKeepTargetCleanOnDrift() async throws {
+        // 1. SendCommand rejects post-commit target identity drift and releases its composer claim.
+        let sendFixture = try makeFixture(windowID: 20)
+        defer { sendFixture.session.saveDebounceTask?.cancel() }
+        let sendBeforeCount = sendFixture.session.items.count
+        let sendOutcome = await sendFixture.viewModel.linkExecutionRuntime.perform(
+            AgentSessionLinkExecutionRuntime.SendCommand(
+                candidate: sendFixture.candidate,
+                request: makeRequest(message: "Should not land after drift"),
+                liveness: { Self.liveLiveness }
+            )
+        ) {
+            sendFixture.session.bindingRestoration.bindingTransitionGeneration += 1
+            return .committed
+        }
+        XCTAssertEqual(sendOutcome, .blocked(.endpointPostSession))
+        XCTAssertEqual(sendFixture.session.items.count, sendBeforeCount)
+        XCTAssertFalse(sendFixture.session.isComposerSubmissionInFlight)
+
+        // 2. SteerCommand (idle handoff to SendCommand) also refuses target drift cleanly.
+        let steerFixture = try makeFixture(windowID: 21)
+        defer { steerFixture.session.saveDebounceTask?.cancel() }
+        let steerOutcome = await steerFixture.viewModel.linkExecutionRuntime.perform(
+            AgentSessionLinkExecutionRuntime.SteerCommand(
+                candidate: steerFixture.candidate,
+                request: makeRequest(message: "Steer should refuse after drift"),
+                liveness: { Self.liveLiveness }
+            )
+        ) {
+            steerFixture.session.bindingRestoration.bindingTransitionGeneration += 1
+            return .committed
+        }
+        XCTAssertEqual(steerOutcome, .blocked(.endpointPostSession))
+        XCTAssertFalse(steerFixture.session.isComposerSubmissionInFlight)
+
+        // 3. StopCommand refuses target drift across commitAuthorization.
+        let stopFixture = try makeFixture(windowID: 22)
+        defer { stopFixture.session.saveDebounceTask?.cancel() }
+        let stopRequest = AgentSessionLinkStopRequest(
+            requestID: UUID(),
+            linkID: UUID(),
+            linkGeneration: 1,
+            observerEndpoint: Self.observerEndpoint,
+            observerDisplayName: "Planning"
+        )
+        let stopOutcome = await stopFixture.viewModel.linkExecutionRuntime.perform(
+            AgentSessionLinkExecutionRuntime.StopCommand(
+                candidate: stopFixture.candidate,
+                request: stopRequest,
+                liveness: { Self.liveLiveness },
+                queueHasCommittedDrain: { false },
+                withdrawInbound: { true }
+            )
+        ) {
+            stopFixture.session.bindingRestoration.bindingTransitionGeneration += 1
+            return .committed
+        }
+        XCTAssertEqual(stopOutcome, .blocked(.endpointInvalidated))
+
+        // 4. CompactCommand refuses target drift across commitAuthorization and releases its claim.
+        let compactFixture = try makeFixture(windowID: 23)
+        defer { compactFixture.session.saveDebounceTask?.cancel() }
+        compactFixture.session.providerSessionID = "conv-drift-check"
+        let compactRequest = AgentSessionLinkCompactRequest(
+            linkID: UUID(),
+            linkGeneration: 1,
+            observerEndpoint: Self.observerEndpoint,
+            observerDisplayName: "Planning"
+        )
+        let compactOutcome = await compactFixture.viewModel.linkExecutionRuntime.perform(
+            AgentSessionLinkExecutionRuntime.CompactCommand(
+                candidate: compactFixture.candidate,
+                request: compactRequest,
+                liveness: { Self.liveLiveness }
+            )
+        ) {
+            compactFixture.session.bindingRestoration.bindingTransitionGeneration += 1
+            return .committed
+        }
+        XCTAssertEqual(compactOutcome, .blocked(.endpointInvalidated))
+        XCTAssertFalse(compactFixture.session.isComposerSubmissionInFlight)
+    }
+
+    /// Prepared blocked-main test for M4 3B. Skipped until W4 switches sessions and links
+    /// from `@MainActor` to `@AgentSessionActor`.
+    func testOffMainNamedCommandsWhileMainThreadIsBlocked() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Enabled at the W4 @AgentSessionActor switch commit"
+        )
+
+        let fixture = try makeFixture(windowID: 24)
+        defer { fixture.session.saveDebounceTask?.cancel() }
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let candidate = fixture.candidate
+        let request = makeRequest(message: "Off-main send command")
+        let stopRequest = AgentSessionLinkStopRequest(
+            requestID: UUID(),
+            linkID: request.linkID,
+            linkGeneration: request.linkGeneration,
+            observerEndpoint: Self.observerEndpoint,
+            observerDisplayName: "Planning"
+        )
+
+        let outcome = await Task.detached(priority: .userInitiated) {
+            let releaseMain = DispatchSemaphore(value: 0)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                    releaseMain.wait()
+                }
+            }
+            defer { releaseMain.signal() }
+
+            let stopOutcome = await runtime.perform(
+                AgentSessionLinkExecutionRuntime.StopCommand(
+                    candidate: candidate,
+                    request: stopRequest,
+                    liveness: { Self.liveLiveness },
+                    queueHasCommittedDrain: { false },
+                    withdrawInbound: { true }
+                ),
+                commitAuthorization: { .committed }
+            )
+            let sendOutcome = await runtime.perform(
+                AgentSessionLinkExecutionRuntime.SendCommand(
+                    candidate: candidate,
+                    request: request,
+                    liveness: { Self.liveLiveness }
+                ),
+                commitAuthorization: { .committed }
+            )
+            return (stopOutcome, sendOutcome)
+        }.value
+
+        if case let .settled(receipt) = outcome.0 {
+            XCTAssertEqual(receipt.result, .notRunning)
+        } else {
+            XCTFail("Expected settled notRunning stop outcome off-main, got \(outcome.0)")
+        }
+        guard case .delivered = outcome.1 else {
+            return XCTFail("Expected off-main SendCommand delivery while main is blocked, got \(outcome.1)")
+        }
+    }
 }
 
 // MARK: - Event log

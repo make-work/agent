@@ -89,6 +89,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private var eventPollTask: Task<Void, Never>?
     private var detachedObservationPublishTask: Task<Void, Never>?
     private var detachedSessionObservations: [ObjectIdentifier: AnyCancellable] = [:]
+    private var runtimeStoreObserver: AnyCancellable?
     private var liveStatePublisherGeneration: UInt64?
     private var baselineReaders: [CheckedContinuation<Void, Never>] = []
     private var needsLiveStateRepublish = false
@@ -264,6 +265,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         detachedObservationPublishTask?.cancel()
         detachedObservationPublishTask = nil
         detachedSessionObservations.removeAll()
+        runtimeStoreObserver?.cancel()
+        runtimeStoreObserver = nil
         finishLivePublication()
         needsLiveStateRepublish = false
         lastPublishedSnapshot = nil
@@ -643,12 +646,26 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             let state: AgentSessionRunState
             let startedAt: Date?
 
+            init(
+                owner: ObjectIdentifier,
+                sessionID: UUID?,
+                state: AgentSessionRunState,
+                startedAt: Date?
+            ) {
+                self.owner = owner
+                self.sessionID = sessionID
+                self.state = state
+                self.startedAt = startedAt
+            }
+
             @MainActor
             init(_ session: AgentTabSession) {
-                owner = ObjectIdentifier(session)
-                sessionID = session.activeAgentSessionID
-                state = session.runState
-                startedAt = session.activeAgentRunStartedAt
+                self.init(
+                    owner: ObjectIdentifier(session),
+                    sessionID: session.activeAgentSessionID,
+                    state: session.runState,
+                    startedAt: session.activeAgentRunStartedAt
+                )
             }
         }
 
@@ -718,6 +735,14 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     }
 
     private func startEventPolling() {
+        runtimeStoreObserver?.cancel()
+        runtimeStoreObserver = AgentSessionRuntimeStore.shared.writerRunStateChanges
+            .sink { [weak self] _ in
+                guard let self, isRunning else { return }
+                let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
+                guard RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: windows) else { return }
+                scheduleDetachedObservationPublish()
+            }
         eventPollTask?.cancel()
         eventPollTask = Task { [weak self] in
             guard let self else { return }
@@ -973,8 +998,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             let session = resolved.session
             let key = ObjectIdentifier(session)
             guard detachedSessionObservations[key] == nil else { continue }
-            detachedSessionObservations[key] = session.objectWillChange
-                .map { _ in () }
+            detachedSessionObservations[key] = session.stateChangeSignal
                 .merge(with: session.monitorReadinessChangePublisher)
                 .sink { [weak self] _ in
                     self?.scheduleDetachedObservationPublish()

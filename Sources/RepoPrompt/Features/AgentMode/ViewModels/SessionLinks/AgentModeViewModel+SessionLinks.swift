@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -430,7 +431,7 @@ extension AgentModeViewModel {
 
     func rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: Bool = false) {
         // Independent production hosts share the workspace partition installed by WindowStatesManager.
-        guard runtimeHost.route.identity.kind != .independent else { return }
+        guard !runtimeHost.isCanonicalIndependentHost else { return }
         guard let workspaceManager, let workspace = workspaceManager.activeWorkspace, !workspace.composeTabsDecodeWasLossy else {
             agentSessionLinkCensusWorkspaceID = nil
             agentSessionLinkChildRunSubscriptions.removeAll()
@@ -444,11 +445,9 @@ extension AgentModeViewModel {
         if reconcileLiveObservers {
             agentSessionLinkChildRunSubscriptions.removeAll()
             for session in live {
-                agentSessionLinkChildRunSubscriptions[session.tabID] = session.$runState
-                    .dropFirst()
-                    .receive(on: DispatchQueue.main)
+                agentSessionLinkChildRunSubscriptions[session.tabID] = session.runStateDidChangeSignal
                     .sink { [weak self] _ in
-                        MainActor.assumeIsolated {
+                        Task { @MainActor [weak self] in
                             self?.rebuildAgentSessionLinkSubagentCensus()
                         }
                     }
@@ -699,9 +698,10 @@ extension AgentModeViewModel {
             return nil
         }
 
+        let invalidated = OSAllocatedUnfairLock(initialState: false)
         let publishers: [AnyPublisher<Void, Never>] = [
-            session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$items.map { _ in () }.eraseToAnyPublisher()
+            session.runStateDidChangeSignal.map { _ in () }.eraseToAnyPublisher(),
+            session.itemsDidChangeSignal.eraseToAnyPublisher()
         ] + session.interactionStatePublishers(includeHookGate: false) + [
             session.monitorObservationSignal.eraseToAnyPublisher(),
             agentSessionLinkSubagentCensusChanged
@@ -711,16 +711,17 @@ extension AgentModeViewModel {
         ]
 
         let cancellable = Publishers.MergeMany(publishers)
-            // `@Published` fires in `willSet`, so the snapshot must be built on a later turn to read
-            // settled state. `DispatchQueue.main` rather than `RunLoop.main`: a run-loop scheduler
-            // only runs in `.default` mode, so target publications would stall for the whole duration
-            // of a menu tracking session, a scroll/drag, or a modal sheet in the target window. Main
-            // queue blocks are serviced in every run-loop mode.
-            .receive(on: DispatchQueue.main)
+            .prepend(())
             .sink { _ in
-                MainActor.assumeIsolated { onChange() }
+                Task { @MainActor in
+                    guard !invalidated.withLock({ $0 }) else { return }
+                    onChange()
+                }
             }
-        return AgentSessionLinkObservationToken { cancellable.cancel() }
+        return AgentSessionLinkObservationToken {
+            invalidated.withLock { $0 = true }
+            cancellable.cancel()
+        }
     }
 
     /// Stores an Oversee projection for one **exact incarnation** and republishes the status-pill
@@ -788,11 +789,16 @@ extension AgentModeViewModel {
 
     func pauseAgentSessionLinksForWorkspaceSwitch(routeID: Int, workspaceID: UUID) async {
         #if DEBUG
-            let bridge = test_workspaceSwitchOversightBridge ?? AgentSessionLinkRuntimeBridge.shared
-        #else
-            let bridge = AgentSessionLinkRuntimeBridge.shared
+            if let bridge = test_workspaceSwitchOversightBridge {
+                await bridge.pauseOversightForWorkspaceSwitch(
+                    presentationWindowID: windowID,
+                    routeID: routeID,
+                    workspaceID: workspaceID
+                )
+                return
+            }
         #endif
-        await bridge.pauseOversightForWorkspaceSwitch(
+        await AgentSessionLinkRuntimeBridge.shared.pauseOversightForWorkspaceSwitch(
             presentationWindowID: windowID,
             routeID: routeID,
             workspaceID: workspaceID
@@ -949,7 +955,7 @@ extension AgentModeViewModel {
     ) -> AgentSidebarOversightMenuProps? {
         guard let expectedSessionID,
               let endpoint = agentSidebarOversightTargetEndpoint(tabID: tabID, expectedSessionID: expectedSessionID),
-              var menu = AgentSessionLinkRuntimeBridge.shared.sidebarOversightMenu(for: endpoint),
+              var menu = AgentSessionLinkRuntimeBridge.shared.presentation.sidebarOversightMenu(for: endpoint),
               menu.targetEndpoint == endpoint, menu.targetSessionID == expectedSessionID
         else { return nil }
         let creatorID = agentSessionLinkLaneCreatorSessionID(tabID: endpoint.tabID, expectedSessionID: endpoint.sessionID)
@@ -964,7 +970,7 @@ extension AgentModeViewModel {
     func agentSidebarOversightSummary(tabID: UUID, expectedSessionID: UUID?) -> AgentSidebarOversightSummary? {
         guard let expectedSessionID,
               let endpoint = agentSidebarOversightTargetEndpoint(tabID: tabID, expectedSessionID: expectedSessionID),
-              var summary = AgentSessionLinkRuntimeBridge.shared.sidebarOversightSummary(for: endpoint)
+              var summary = AgentSessionLinkRuntimeBridge.shared.presentation.sidebarOversightSummary(for: endpoint)
         else { return nil }
         summary.observerIneligibleReason = agentSessionLinkPersistencePresentation.addBlockerMessage ?? summary.observerIneligibleReason
         return summary
@@ -1035,13 +1041,13 @@ extension AgentModeViewModel {
     func resolveSidebarTargetCandidate(
         rawSessionID: String,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Result<AgentOversightSessionIDResolution, AgentOversightResolutionMessage> {
+    ) async -> Result<AgentOversightSessionIDResolution, AgentOversightResolutionMessage> {
         let existingTargetIDs = Set(
             (monitorPillProps(for: observerEndpoint)?.outbound ?? [])
                 .filter { $0.level == .manage }
                 .map(\.targetSessionID)
         )
-        switch AgentSessionLinkRuntimeBridge.shared
+        switch await AgentSessionLinkRuntimeBridge.shared
             .resolveTargetCandidate(
                 observerSessionID: observerEndpoint.sessionID,
                 rawTargetSessionID: rawSessionID,

@@ -98,7 +98,9 @@ struct RepoPromptSwiftUIApp: App {
         AgentRunCoordinator.shared.installPerfRecorder(AppAgentModePerfRecorder())
         AIProviderFactory.installPerfRecorder(AppAgentModePerfRecorder())
         AgentSessionDeletionRegistry.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
-        AgentSessionLinkRuntimeBridge.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
+        Task {
+            await AgentSessionLinkRuntimeBridge.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
+        }
 
         ProcessDebugLogging.log(
             prefix: "MCPStartup",

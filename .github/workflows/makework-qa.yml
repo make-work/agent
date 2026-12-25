@@ -81,6 +81,19 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+      - id: dsyms
+        run: |
+          set -euo pipefail
+          digest=$(python3 -I Scripts/makework_artifact.py archive-dsyms "$RUNNER_TEMP/MakeWork-dSYMs-arm64.zip" "$GITHUB_SHA")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Upload release debug symbols
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: MakeWork-dSYMs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/MakeWork-dSYMs-arm64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
       - name: Save verified build intermediates
         if: ${{ !inputs.clean_cache && steps.swiftpm.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -159,7 +172,7 @@ jobs:
           name: MakeWork-UNVERIFIED-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/return/MakeWork-signed.zip
-            ${{ runner.temp }}/return/MakeWork-Agent-arm64.dmg
+            ${{ runner.temp }}/return/Minibrain-Agent-arm64.dmg
             ${{ runner.temp }}/return/RepoPrompt-artifact-manifest.json
             ${{ runner.temp }}/return/SHA256SUMS
             ${{ runner.temp }}/return/receipt.json
@@ -253,7 +266,7 @@ jobs:
           name: MakeWork-QA-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/return/MakeWork-signed.zip
-            ${{ runner.temp }}/return/MakeWork-Agent-arm64.dmg
+            ${{ runner.temp }}/return/Minibrain-Agent-arm64.dmg
             ${{ runner.temp }}/return/RepoPrompt-artifact-manifest.json
             ${{ runner.temp }}/return/SHA256SUMS
             ${{ runner.temp }}/return/receipt.json

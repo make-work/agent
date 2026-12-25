@@ -8,7 +8,7 @@ import RepoPromptDomainRuntime
 @MainActor
 extension AgentSessionInteractionRuntime {
     /// Approval decisions an observer may submit. Each one affects only the current request.
-    static let overseerApprovalDecisionLabels: Set<String> = ["accept", "decline", "cancel"]
+    nonisolated static let overseerApprovalDecisionLabels: Set<String> = ["accept", "decline", "cancel"]
 
     func pendingInteraction(for session: AgentTabSession) -> AgentSessionLinkPendingInteractionInspection {
         guard owns(session),
@@ -156,7 +156,7 @@ extension AgentSessionInteractionRuntime {
     // MARK: - Policy
 
     /// A manager can answer only when the same projected question fits its response policy.
-    static func overseerCanAnswerQuestion(_ question: AgentAskUserInteraction) -> Bool {
+    nonisolated static func overseerCanAnswerQuestion(_ question: AgentAskUserInteraction) -> Bool {
         let interaction = AgentSessionMCPRuntime.askUserInteractionSnapshot(question)
         guard !AgentSessionLinkPendingInteractionInspection.rawPromptExceedsWorkLimit(interaction) else { return false }
         return !AgentSessionLinkPendingInteractionInspection(
@@ -208,13 +208,13 @@ extension AgentSessionInteractionRuntime {
 
     /// False only for an ACP request whose provider offered no genuine one-time allow option.
     /// The controller rechecks the live request's options before sending anything.
-    static func overseerMayAccept(_ approval: AgentApprovalRequest) -> Bool {
+    nonisolated static func overseerMayAccept(_ approval: AgentApprovalRequest) -> Bool {
         guard case .acp = approval.requestID else { return true }
         return approval.overseerOneTimeAllowAvailable == true
     }
 
     /// Session-wide and policy-amending approvals reach beyond the one request being answered.
-    static func resolutionWidensAuthority(_ resolution: AgentPendingInteractionResolution) -> Bool {
+    nonisolated static func resolutionWidensAuthority(_ resolution: AgentPendingInteractionResolution) -> Bool {
         switch resolution {
         case let .approval(_, decision), let .permissions(_, decision):
             switch decision {
@@ -228,7 +228,7 @@ extension AgentSessionInteractionRuntime {
         }
     }
 
-    static func overseerDecisionLabel(for resolution: AgentPendingInteractionResolution) -> String? {
+    nonisolated static func overseerDecisionLabel(for resolution: AgentPendingInteractionResolution) -> String? {
         switch resolution {
         case .askUserSkip:
             "skip"
@@ -256,7 +256,7 @@ extension AgentSessionInteractionRuntime {
     ///
     /// Option labels stay verbatim because they are the values an answer must name; free text
     /// (titles, prompts, context, descriptions, details) passes through the oversight redactor.
-    static func overseerProjection(
+    nonisolated static func overseerProjection(
         of interaction: AgentRunMCPSnapshot.Interaction,
         withholdingApprovalDecisions withheld: Set<String> = []
     ) -> AgentRunMCPSnapshot.Interaction {
@@ -353,7 +353,7 @@ extension AgentSessionInteractionRuntime {
         }
     }
 
-    private static func overseerMessage(for error: MCPError) -> String {
+    private nonisolated static func overseerMessage(for error: MCPError) -> String {
         if case let .invalidParams(message) = error, let message {
             return message
         }

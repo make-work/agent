@@ -11,19 +11,10 @@ import RepoPromptWorkspaceCore
 extension AgentSessionRuntimeHost {
     func executeHostGit(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
         let connection = try route.fileReadConnection(metadata: invocation.metadata)
-        let route = route
-        let provider = MCPDomainReadToolProvider(resolveContext: { _, _ in
-            let handle = try await route.fileReadHandle(for: connection)
-            return .init(handle: handle, connectionID: handle.connectionID)
-        }, refreshContext: { handle in
-            guard let coordinator = route.coordinator else { throw MCPFileToolAuthorityFailure.unavailable }
-            return try await coordinator.refreshReadContext(handle)
-        }, backend: .init { [weak self] _, domain, args, effects in
+        return try await route.performRead(MCPWindowToolName.git, args: args, connection: { connection }) { [weak self] _, domain, args, effects in
             guard let self else { throw MCPFileToolAuthorityFailure.superseded }
             return try await executeHostGit(args, invocation: invocation, domain: domain, effects: effects)
-        }, sideEffects: route.readSideEffectCoordinator)
-        guard let binding = provider.binding(named: MCPWindowToolName.git) else { throw MCPFileToolAuthorityFailure.unavailable }
-        return try await binding(args)
+        }
     }
 
     private func executeHostGit(
@@ -51,14 +42,14 @@ extension AgentSessionRuntimeHost {
             workspaceID: workspace.id, workspaceDirectory: directory, repoPaths: workspace.repoPaths,
             tabID: origin.tab.id, selection: origin.tab.selection, lookup: origin.lookup,
             bindingSource: origin.connection.lookupSource, reviewTarget: origin.discovery?.workspaceContext.reviewTargetResolution, files: files, requireCurrent: requireCurrent,
-            validateArtifactSelection: { target in
+            validateArtifactSelection: { @MainActor target in
                 guard let discovery = origin.discovery, discovery.workspaceContext.reviewTargetResolution == .available(target) else { throw MCPFileToolAuthorityFailure.superseded }
                 _ = try await discovery.workspaceContext.authorizeFinalReviewSelection(
                     origin.tab.selection, workspaceID: workspace.id, tabID: origin.tab.id, selectionRevision: origin.contextRevision(in: snapshot), store: files
                 )
                 try await requireCurrent()
                 guard discovery.tab.selection == origin.tab.selection else { throw MCPFileToolAuthorityFailure.superseded }
-            }, ensureGitDataRoot: {
+            }, ensureGitDataRoot: { @MainActor in
                 try await requireCurrent()
                 guard !workspace.isSystemWorkspace else { throw MCPFileToolAuthorityFailure.unavailable }
                 let path = directory.appendingPathComponent("_git_data", isDirectory: true).path
@@ -68,7 +59,7 @@ extension AgentSessionRuntimeHost {
                 gitRootRetentions.append(retained)
                 try await requireCurrent()
                 return retained.root
-            }, commitArtifacts: { candidates in
+            }, commitArtifacts: { @MainActor candidates in
                 let current = try await origin.currentWorkspace()
                 let merge = WorkspaceGitDiffArtifactSelectionService().mergePrimaryArtifacts(existing: origin.tab.selection, candidates: candidates)
                 let committed = try await self.commitToolSelection(
@@ -82,7 +73,7 @@ extension AgentSessionRuntimeHost {
                 origin.selectionCommit.selection = merge.selection
                 let revision = (committed ?? current).revisions.workingRevision
                 return .init(aliases: merge.newlyAddedArtifacts.compactMap(\.clientAlias), selectionRevision: revision)
-            }, advertiseArtifacts: { artifacts, expectedRevision in
+            }, advertiseArtifacts: { @MainActor artifacts, expectedRevision in
                 try await requireCurrent()
                 guard !artifacts.isEmpty else {
                     advertisements.invalidate(identity: identity)
@@ -129,38 +120,18 @@ extension AgentSessionRuntimeHost {
         requested: String, translated: String, start: Int?, count: Int?, lookup: WorkspaceLookupContext,
         worktreeScope: ToolResultDTOs.WorktreeScopeDTO? = nil
     ) async throws -> ToolResultDTOs.ReadFileReply? {
-        let paths = Set([requested, translated].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-        let usesAlias = paths.contains { $0 == "_git_data" || $0.hasPrefix("_git_data/") }
-        guard usesAlias || paths.contains(where: { $0.hasPrefix("/") && $0.contains("/_git_data/") }) else { return nil }
-        let invocation = try MCPInvocationContextBridge.require(toolName: MCPWindowToolName.readFile, expectedWindowID: routeID)
-        let origin = try await captureHostFileInvocation(invocation)
-        let workspace = try WorkspaceModel.sessionWorkspace(from: origin.lease.snapshot.document)
-        let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: route.workspaceStorageDirectory)
-        let artifactRoot = directory.appendingPathComponent("_git_data", isDirectory: true).standardizedFileURL.path
-        guard usesAlias || paths.contains(where: { StandardizedPath.isDescendant($0, of: artifactRoot) }) else { return nil }
-        let denied = MCPError.invalidParams("Cannot read '\(requested)'. Git-data artifacts must already be selected and authorized.")
-        guard let capability = await Self.hostGitArtifactCapability(for: origin, directory: directory) else { throw denied }
-        let authorization = await SelectedGitDiffArtifactAuthorizationService().authorize(.init(
-            physicalSelection: lookup.physicalizeSelection(origin.tab.selection), capability: capability, store: origin.lease.resources.files
-        ))
-        guard let entry = authorization.entries.first(where: {
-            let path = $0.file.standardizedFullPath
-            return paths.contains(path) || authorization.displayAliasesByAbsolutePath[path].map(paths.contains) == true
-        }), let content = entry.loadedContent,
-        let alias = authorization.displayAliasesByAbsolutePath[entry.file.standardizedFullPath]
-        else { throw denied }
-        let prepared = await WorkspaceInteractiveReadProcessor.prepareOffActor(content)
-        do {
-            let reply = try await MCPReadFileToolProjection.makeReply(
-                preparedContent: prepared, startLine1Based: start, lineCount: count, displayPath: alias,
-                worktreeScope: worktreeScope
+        try await MCPWorkspaceFileRead.selectedGitArtifact(
+            requested: requested, translated: translated, start: start, count: count, lookup: lookup, worktreeScope: worktreeScope
+        ) {
+            let invocation = try MCPInvocationContextBridge.require(toolName: MCPWindowToolName.readFile, expectedWindowID: routeID)
+            let origin = try await captureHostFileInvocation(invocation)
+            let workspace = try WorkspaceModel.sessionWorkspace(from: origin.lease.snapshot.document)
+            let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: route.workspaceStorageDirectory)
+            return .init(
+                directory: directory, selection: origin.tab.selection, store: origin.lease.resources.files,
+                capability: { await Self.hostGitArtifactCapability(for: origin, directory: directory) },
+                requireCurrent: origin.requireCurrent
             )
-            try await origin.requireCurrent()
-            return reply.reply
-        } catch WorkspaceInteractiveReadRangeError.limitWithNegativeStart {
-            throw MCPError.invalidParams("limit parameter is not allowed with negative start_line. Use start_line=-N to read the last N lines.")
-        } catch WorkspaceInteractiveReadRangeError.zeroStart {
-            throw MCPError.invalidParams("start_line must be positive (1-based) or negative (tail-like behavior)")
         }
     }
 

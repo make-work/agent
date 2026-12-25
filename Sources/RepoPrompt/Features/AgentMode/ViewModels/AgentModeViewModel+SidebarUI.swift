@@ -586,8 +586,10 @@ extension AgentModeViewModel {
     //    so we don't keep stale entries for tabs that no longer exist.
 
     func observeSidebarRunStateTransition(for session: TabSession) {
-        let tabID = session.tabID
-        let newState = session.runState
+        observeSidebarRunStateTransition(tabID: session.tabID, runState: session.runState)
+    }
+
+    func observeSidebarRunStateTransition(tabID: UUID, runState newState: AgentSessionRunState) {
         let oldState = sidebarObservedRunStateByTabID[tabID]
         guard oldState != newState else { return }
 
@@ -739,26 +741,25 @@ extension AgentModeViewModel {
     func makeSessionSidebarContentFingerprint(for sidebarTabs: [ComposeTabState]? = nil) -> AgentSessionSidebarContentFingerprint {
         let tabs = sidebarTabs ?? sidebarContentFingerprintTabs
         let tabMetadataSignatures = makeSessionSidebarTabMetadataSignatures(for: tabs)
-        let signatures: [AgentSessionSidebarTabSignature] = sessions
+        let snapshots = sidebarLiveSessionSnapshots()
+        let signatures: [AgentSessionSidebarTabSignature] = snapshots
             .keys
             .sorted { $0.uuidString < $1.uuidString }
             .compactMap { tabID -> AgentSessionSidebarTabSignature? in
-                guard let session = sessions[tabID] else { return nil }
+                guard let snapshot = snapshots[tabID] else { return nil }
                 return AgentSessionSidebarTabSignature(
-                    tabID: session.tabID,
-                    activeAgentSessionID: session.activeAgentSessionID,
-                    parentSessionID: session.parentSessionID,
-                    hasLoadedPersistedState: session.hasLoadedPersistedState,
-                    itemsIsEmpty: session.items.isEmpty,
-                    transcriptTurnsIsEmpty: session.transcript.turns.isEmpty,
-                    runState: session.runState,
-                    lastActivityAt: session.lastActivityAt,
-                    lastUserMessageAt: session.lastUserMessageAt,
-                    worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
-                    worktreeMergeAttention: AgentWorktreeMergeBlockerSelector.sidebarAttention(
-                        in: session.worktreeMergeOperations
-                    ),
-                    isUnsentForegroundDraft: session.localConversationOrigin == .foregroundDraft
+                    tabID: snapshot.tabID,
+                    activeAgentSessionID: snapshot.activeAgentSessionID,
+                    parentSessionID: snapshot.parentSessionID,
+                    hasLoadedPersistedState: snapshot.hasLoadedPersistedState,
+                    itemsIsEmpty: !snapshot.hasItems,
+                    transcriptTurnsIsEmpty: !snapshot.hasTranscriptTurns,
+                    runState: snapshot.runState,
+                    lastActivityAt: snapshot.lastActivityAt,
+                    lastUserMessageAt: snapshot.lastUserMessageAt,
+                    worktreeBindingSummaries: snapshot.worktreeBindingSummaries,
+                    worktreeMergeAttention: snapshot.worktreeMergeAttention,
+                    isUnsentForegroundDraft: snapshot.isUnsentForegroundDraft
                 )
             }
         return AgentSessionSidebarContentFingerprint(
