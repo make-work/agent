@@ -83,26 +83,11 @@ final class AttachmentAwareTextView: NSTextView {
     var attachmentDropHandler: ((NSPasteboard) -> Bool)?
     var attachmentDragHoverHandler: ((Bool, NSPasteboard?) -> Void)?
     private var isReportingAttachmentDragHover = false
-    var commandReturnHandler: (() -> Bool)?
-    /// Which key press triggers `commandReturnHandler`; `nil` keeps the fixed Command-Return.
-    var commandReturnMatcher: ((NSEvent) -> Bool)?
     var queueReturnHandler: (() -> Bool)?
     /// Which key press triggers `queueReturnHandler`.
     var queueReturnMatcher: ((NSEvent) -> Bool)?
     var hasActiveOverlayProvider: (() -> Bool)?
-    var readOnlyReturnHandler: (() -> Void)?
-    var beginUserEditingHandler: (() -> Void)?
     private(set) var currentKeyDownEvent: NSEvent?
-
-    override func insertText(_ insertString: Any, replacementRange: NSRange) {
-        if isEditable { beginUserEditingHandler?() }
-        super.insertText(insertString, replacementRange: replacementRange)
-    }
-
-    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        if isEditable { beginUserEditingHandler?() }
-        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
-    }
 
     private var consumedQueueReturnShortcutOnInitialKeyDown = false
 
@@ -117,14 +102,6 @@ final class AttachmentAwareTextView: NSTextView {
         let previousEvent = currentKeyDownEvent
         currentKeyDownEvent = event
         defer { currentKeyDownEvent = previousEvent }
-        if handleReadOnlyReturn(event) { return }
-        // Remapped bindings without Command never reach performKeyEquivalent.
-        if commandReturnMatcher != nil, isEditable, !hasMarkedText(), let commandReturnHandler,
-           isCommandReturnTrigger(event), event.isARepeat || commandReturnHandler()
-        {
-            consumedQueueReturnShortcutOnInitialKeyDown = false
-            return
-        }
         let hasActiveOverlay = hasActiveOverlayProvider?() == true
         if !hasActiveOverlay, isEditable, !hasMarkedText(), let queueReturnHandler,
            isQueueReturnTrigger(event)
@@ -142,39 +119,11 @@ final class AttachmentAwareTextView: NSTextView {
         super.keyDown(with: event)
     }
 
-    func isCommandReturnTrigger(_ event: NSEvent) -> Bool {
-        commandReturnMatcher?(event) ?? Self.isCommandReturn(event)
-    }
-
     func isQueueReturnTrigger(_ event: NSEvent) -> Bool {
         queueReturnMatcher?(event) ?? false
     }
 
-    /// Non-editable NSTextView does not reliably forward insertion commands to its delegate.
-    /// Handle only plain Return here; IME, newline and command shortcuts keep native ownership.
-    func handleReadOnlyReturn(_ event: NSEvent) -> Bool {
-        guard !isEditable, !hasMarkedText(), let readOnlyReturnHandler,
-              event.keyCode == 36 || event.keyCode == 76,
-              event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty else { return false }
-        if !event.isARepeat { readOnlyReturnHandler() }
-        return true
-    }
-
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if window?.firstResponder === self, isEditable, !hasMarkedText(),
-           event.modifierFlags.intersection([.command, .option, .control]) == .command,
-           event.charactersIgnoringModifiers?.lowercased() == "z"
-        {
-            beginUserEditingHandler?()
-        }
-        if isCommandReturnTrigger(event), window?.firstResponder === self, isEditable, !hasMarkedText(),
-           let commandReturnHandler
-        {
-            if event.isARepeat || commandReturnHandler() {
-                consumedQueueReturnShortcutOnInitialKeyDown = false
-                return true
-            }
-        }
         let hasActiveOverlay = hasActiveOverlayProvider?() == true
         if !hasActiveOverlay, isQueueReturnTrigger(event), window?.firstResponder === self, isEditable, !hasMarkedText(),
            let queueReturnHandler
@@ -188,11 +137,6 @@ final class AttachmentAwareTextView: NSTextView {
             }
         }
         return super.performKeyEquivalent(with: event)
-    }
-
-    static func isCommandReturn(_ event: NSEvent) -> Bool {
-        (event.keyCode == 36 || event.keyCode == 76) && event.modifierFlags.contains(.command)
-            && !event.modifierFlags.contains(.shift) && !event.modifierFlags.contains(.option) && !event.modifierFlags.contains(.control)
     }
 
     override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
@@ -320,16 +264,6 @@ struct ResizableTextFieldFeatures {
     }
 }
 
-struct TextFieldExternalEditTransaction: Equatable {
-    let id: UUID
-    let isComplete: Bool
-}
-
-struct TextFieldExternalEditTakeover {
-    let id: UUID
-    let revision: Int
-}
-
 /// One-shot request for a composer to take focus because its session became active.
 struct TextFieldFocusActivationRequest: Equatable {
     /// Bounds the wait for a window on first mount; nothing else is retried.
@@ -404,18 +338,8 @@ struct ResizableTextField: View {
     var features: ResizableTextFieldFeatures = .plain
     /// Revision for intentional programmatic text changes while the editor is focused.
     var externalUpdateTick: Int? = .none
-    var isReadOnly = false
-    var externalEditTransaction: TextFieldExternalEditTransaction?
-    var onUndoExternalEdit: (() -> Void)?
-    /// Checks the live operation against the last yielded ID before native text or IME changes.
-    var onBeginUserEditing: ((String, UUID?) -> TextFieldExternalEditTakeover?)?
-    var onEscape: (() -> Void)?
-    var onCommandReturn: (() -> Bool)?
-    /// Optional configurable trigger for `onCommandReturn`; `nil` keeps Command-Return.
-    var commandReturnMatcher: ((NSEvent) -> Bool)?
     var onQueueReturn: (() -> Bool)?
     var queueReturnMatcher: ((NSEvent) -> Bool)?
-    var onReadOnlyReturn: (() -> Void)?
     /// Explicit, scoped handoff after a transient composer interaction finishes.
     var focusRestoreRequest: UUID?
     /// One-shot request to take focus because the owning session became active.
@@ -482,16 +406,8 @@ struct ResizableTextField: View {
             onAttachmentDragHoverChange: onAttachmentDragHoverChange,
             features: features,
             externalUpdateTick: externalUpdateTick,
-            isReadOnly: isReadOnly,
-            externalEditTransaction: externalEditTransaction,
-            onUndoExternalEdit: onUndoExternalEdit,
-            onBeginUserEditing: onBeginUserEditing,
-            onEscape: onEscape,
-            onCommandReturn: onCommandReturn,
-            commandReturnMatcher: commandReturnMatcher,
             onQueueReturn: onQueueReturn,
             queueReturnMatcher: queueReturnMatcher,
-            onReadOnlyReturn: onReadOnlyReturn,
             focusRestoreRequest: focusRestoreRequest,
             focusActivationRequest: focusActivationRequest,
             nativeEditor: nativeEditor,
@@ -532,18 +448,8 @@ struct CustomTextField: NSViewRepresentable {
     var onAttachmentDragHoverChange: ((Bool, NSPasteboard?) -> Void)?
     var features: ResizableTextFieldFeatures = .plain
     var externalUpdateTick: Int? = .none
-    var isReadOnly = false
-    var externalEditTransaction: TextFieldExternalEditTransaction?
-    var onUndoExternalEdit: (() -> Void)?
-    /// Checks the live operation against the last yielded ID before native text or IME changes.
-    var onBeginUserEditing: ((String, UUID?) -> TextFieldExternalEditTakeover?)?
-    var onEscape: (() -> Void)?
-    var onCommandReturn: (() -> Bool)?
-    /// Optional configurable trigger for `onCommandReturn`; `nil` keeps Command-Return.
-    var commandReturnMatcher: ((NSEvent) -> Bool)?
     var onQueueReturn: (() -> Bool)?
     var queueReturnMatcher: ((NSEvent) -> Bool)?
-    var onReadOnlyReturn: (() -> Void)?
     /// Explicit, scoped handoff after a transient composer interaction finishes.
     var focusRestoreRequest: UUID?
     /// One-shot request to take focus because the owning session became active.
@@ -586,7 +492,6 @@ struct CustomTextField: NSViewRepresentable {
         textView.isEditable = true
         textView.isSelectable = true
         textView.allowsUndo = true
-        textView.isEditable = !isReadOnly
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
@@ -617,25 +522,18 @@ struct CustomTextField: NSViewRepresentable {
         textView.layoutManager?.usesFontLeading = true
 
         textView.delegate = context.coordinator
-        textView.beginUserEditingHandler = { [weak coordinator = context.coordinator, weak textView] in
-            guard let textView else { return }
-            coordinator?.beginUserEditingIfNeeded(textView: textView)
-        }
-        textView.commandReturnHandler = isReadOnly ? nil : onCommandReturn
-        textView.commandReturnMatcher = commandReturnMatcher
-        textView.queueReturnHandler = isReadOnly ? nil : onQueueReturn
+        textView.queueReturnHandler = onQueueReturn
         textView.queueReturnMatcher = queueReturnMatcher
         textView.hasActiveOverlayProvider = { [weak coordinator = context.coordinator] in
             coordinator?.hasActiveOverlay ?? false
         }
-        textView.readOnlyReturnHandler = onReadOnlyReturn
-        textView.attachmentPasteHandler = isReadOnly ? nil : onAttachmentPaste
-        textView.attachmentDropHandler = isReadOnly ? nil : onAttachmentDrop
-        textView.enablesAttachmentPasteHandling = !isReadOnly && onAttachmentPaste != nil
-        textView.attachmentDragHoverHandler = isReadOnly ? nil : onAttachmentDragHoverChange
+        textView.attachmentPasteHandler = onAttachmentPaste
+        textView.attachmentDropHandler = onAttachmentDrop
+        textView.enablesAttachmentPasteHandling = onAttachmentPaste != nil
+        textView.attachmentDragHoverHandler = onAttachmentDragHoverChange
         context.coordinator.configureFileTagSupport(
             textView: textView,
-            enabled: features.enableFileTagOverlay && !isReadOnly,
+            enabled: features.enableFileTagOverlay,
             store: features.fileTagStore,
             searchService: features.fileTagSearchService,
             selectionCoordinator: features.fileTagSelectionCoordinator,
@@ -645,7 +543,7 @@ struct CustomTextField: NSViewRepresentable {
         )
         context.coordinator.configureSlashSkillSupport(
             textView: textView,
-            enabled: features.enableSlashSkillOverlay && !isReadOnly,
+            enabled: features.enableSlashSkillOverlay,
             suggestionsProvider: features.slashSkillSuggestionsProvider
         )
         textView.string = text
@@ -666,22 +564,17 @@ struct CustomTextField: NSViewRepresentable {
         context.coordinator.parent = self
         guard let textView = nsView.documentView as? AttachmentAwareTextView else { return }
         defer { context.coordinator.connectNativeEditor(textView: textView) }
-        textView.isEditable = !isReadOnly
         context.coordinator.restoreFocusIfRequested(textView: textView)
         context.coordinator.activateFocusIfRequested(textView: textView)
-        context.coordinator.beginExternalEditIfNeeded()
-        textView.commandReturnHandler = isReadOnly ? nil : onCommandReturn
-        textView.commandReturnMatcher = commandReturnMatcher
-        textView.queueReturnHandler = isReadOnly ? nil : onQueueReturn
+        textView.queueReturnHandler = onQueueReturn
         textView.queueReturnMatcher = queueReturnMatcher
         textView.hasActiveOverlayProvider = { [weak coordinator = context.coordinator] in
             coordinator?.hasActiveOverlay ?? false
         }
-        textView.readOnlyReturnHandler = onReadOnlyReturn
-        textView.attachmentPasteHandler = isReadOnly ? nil : onAttachmentPaste
-        textView.attachmentDropHandler = isReadOnly ? nil : onAttachmentDrop
-        textView.enablesAttachmentPasteHandling = !isReadOnly && onAttachmentPaste != nil
-        textView.attachmentDragHoverHandler = isReadOnly ? nil : onAttachmentDragHoverChange
+        textView.attachmentPasteHandler = onAttachmentPaste
+        textView.attachmentDropHandler = onAttachmentDrop
+        textView.enablesAttachmentPasteHandling = onAttachmentPaste != nil
+        textView.attachmentDragHoverHandler = onAttachmentDragHoverChange
         if textView.font != fontPreset.nsFont {
             textView.font = fontPreset.nsFont
             Task { @MainActor in
@@ -690,7 +583,7 @@ struct CustomTextField: NSViewRepresentable {
         }
         context.coordinator.configureFileTagSupport(
             textView: textView,
-            enabled: features.enableFileTagOverlay && !isReadOnly,
+            enabled: features.enableFileTagOverlay,
             store: features.fileTagStore,
             searchService: features.fileTagSearchService,
             selectionCoordinator: features.fileTagSelectionCoordinator,
@@ -700,17 +593,9 @@ struct CustomTextField: NSViewRepresentable {
         )
         context.coordinator.configureSlashSkillSupport(
             textView: textView,
-            enabled: features.enableSlashSkillOverlay && !isReadOnly,
+            enabled: features.enableSlashSkillOverlay,
             suggestionsProvider: features.slashSkillSuggestionsProvider
         )
-
-        if context.coordinator.shouldIgnoreYieldedExternalUpdate(externalUpdateTick) {
-            context.coordinator.pendingExternalTextUpdate = nil
-            if let externalUpdateTick {
-                context.coordinator.lastAppliedExternalUpdateTick = max(context.coordinator.lastAppliedExternalUpdateTick ?? externalUpdateTick, externalUpdateTick)
-            }
-            return
-        }
 
         var appliedProgrammaticTextChange = false
         let isFirstResponder = (textView.window?.firstResponder as? NSTextView) == textView
@@ -757,8 +642,7 @@ struct CustomTextField: NSViewRepresentable {
             context.coordinator.isCaretResetPendingForNewDraft = isNativeIdentityChanging && !appliedProgrammaticTextChange
         }
         context.coordinator.nativeEditorIdentity = nativeEditorIdentity
-        context.coordinator.completeExternalEditIfNeeded()
-        if appliedProgrammaticTextChange, !isReadOnly {
+        if appliedProgrammaticTextChange {
             context.coordinator.scheduleFileTagSuggestionsRefresh(for: textView, immediate: true)
             context.coordinator.scheduleSlashSkillSuggestionsRefresh(for: textView, immediate: true)
         }
@@ -772,13 +656,9 @@ struct CustomTextField: NSViewRepresentable {
         textView.attachmentDropHandler = nil
         textView.endAttachmentDragHover()
         textView.attachmentDragHoverHandler = nil
-        textView.commandReturnHandler = nil
-        textView.commandReturnMatcher = nil
         textView.queueReturnHandler = nil
         textView.queueReturnMatcher = nil
         textView.hasActiveOverlayProvider = nil
-        textView.readOnlyReturnHandler = nil
-        textView.beginUserEditingHandler = nil
         coordinator.connectedNativeEditor?.detach(textView)
         coordinator.focusRestorationTask?.cancel()
         coordinator.focusActivationTask?.cancel()
@@ -911,10 +791,6 @@ struct CustomTextField: NSViewRepresentable {
         var pendingExternalTextUpdate: (text: String, tick: Int?, identity: AnyHashable?)?
 
         private let textViewUndoManager = UndoManager()
-        private var externalEditID: UUID?
-        private var externalEditUndoRegistered = false
-        private var yieldedExternalEditID: UUID?
-        private var yieldedExternalUpdateThroughTick: Int?
         private let fileTagHelper = FileTagMentionHelper()
         private let slashSkillHelper = SlashSkillMentionHelper()
 
@@ -927,32 +803,6 @@ struct CustomTextField: NSViewRepresentable {
 
         init(_ parent: CustomTextField) {
             self.parent = parent
-        }
-
-        func shouldIgnoreYieldedExternalUpdate(_ tick: Int?) -> Bool {
-            guard let tick, let yieldedExternalUpdateThroughTick else { return false }
-            return tick <= yieldedExternalUpdateThroughTick
-        }
-
-        func beginUserEditingIfNeeded(textView: NSTextView) {
-            guard isActive, !internalUpdateInProgress, !parent.isReadOnly,
-                  nativeEditorIdentity == parent.nativeEditorIdentity,
-                  let onBeginUserEditing = parent.onBeginUserEditing,
-                  let takeover = onBeginUserEditing(textView.string, yieldedExternalEditID) else { return }
-            beginExternalEditIfNeeded()
-            yieldedExternalEditID = takeover.id
-            yieldedExternalUpdateThroughTick = takeover.revision
-            pendingExternalTextUpdate = nil
-            if parent.externalEditTransaction?.id == takeover.id {
-                registerExternalEditUndoIfNeeded()
-            } else {
-                externalEditUndoRegistered = true
-            }
-        }
-
-        func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
-            if !internalUpdateInProgress { beginUserEditingIfNeeded(textView: textView) }
-            return true
         }
 
         func textDidChange(_ notification: Notification) {
@@ -1015,23 +865,6 @@ struct CustomTextField: NSViewRepresentable {
             // Key-only accessors such as isARepeat raise an Objective-C exception for that event.
             let currentEvent = (textView as? AttachmentAwareTextView)?.currentKeyDownEvent ?? textView.window?.currentEvent
             let event = currentEvent?.type == .keyDown ? currentEvent : nil
-            if parent.isReadOnly, commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-                parent.onEscape?()
-                return true
-            }
-            if parent.isReadOnly {
-                // Preparation locks editing, not the composer's explicit Return override.
-                let flags = event?.modifierFlags.intersection(.deviceIndependentFlagsMask) ?? []
-                if commandSelector == #selector(NSResponder.insertNewline(_:)),
-                   !textView.hasMarkedText(), isActive,
-                   flags.intersection([.shift, .command, .option, .control]).isEmpty,
-                   let onReturn = parent.onReadOnlyReturn
-                {
-                    if event?.isARepeat != true { onReturn() }
-                    return true
-                }
-                return false
-            }
             // IME FIX: if composing, let IME handle keys (Return/space/numbers etc.)
             if textView.hasMarkedText() {
                 return false
@@ -1052,19 +885,10 @@ struct CustomTextField: NSViewRepresentable {
             ) {
                 return true
             }
-            if commandSelector == #selector(NSResponder.cancelOperation(_:)), let onEscape = parent.onEscape {
-                onEscape()
-                return true
-            }
             if commandSelector == #selector(NSResponder.insertNewline(_:)) {
                 let flags = event?.modifierFlags.intersection([.shift, .command, .option, .control]) ?? []
                 if flags == .shift {
                     textView.insertNewline(nil) // Shift+Return → newline
-                } else if flags == .command, let action = parent.onCommandReturn,
-                          parent.commandReturnMatcher.map({ matches in event.map(matches) ?? false }) ?? true
-                {
-                    if event?.isARepeat == true { return true }
-                    return action()
                 } else if flags.isEmpty {
                     // A held Return is not an explicit second press/submit.
                     if event?.isARepeat != true {
@@ -1099,7 +923,7 @@ struct CustomTextField: NSViewRepresentable {
             internalUpdateInProgress = true
 
             let previousSelection = textView.selectedRange()
-            performExternalReplacement(in: textView) {
+            TextViewUndoSafeReplacement.perform(in: textView, undoManager: textViewUndoManager) {
                 textView.string = text
             }
             let nsLength = (text as NSString).length
@@ -1113,60 +937,6 @@ struct CustomTextField: NSViewRepresentable {
                 lastAppliedExternalUpdateTick = externalUpdateTick
             }
             updateHeightIfNeeded(textView: textView)
-        }
-
-        private func performExternalReplacement(
-            in textView: NSTextView,
-            mutation: () -> Void
-        ) {
-            if parent.externalEditTransaction != nil {
-                textViewUndoManager.disableUndoRegistration()
-                mutation()
-                textViewUndoManager.enableUndoRegistration()
-            } else {
-                TextViewUndoSafeReplacement.perform(in: textView, undoManager: textViewUndoManager, mutation: mutation)
-            }
-        }
-
-        func beginExternalEditIfNeeded() {
-            let id = parent.externalEditTransaction?.id
-            guard id != externalEditID else { return }
-            if let id, id == yieldedExternalEditID {
-                externalEditID = id
-                return
-            }
-            if id != nil, !textViewUndoManager.isUndoing, !textViewUndoManager.isRedoing {
-                textViewUndoManager.removeAllActions()
-            }
-            externalEditID = id
-            externalEditUndoRegistered = false
-            yieldedExternalEditID = nil
-            yieldedExternalUpdateThroughTick = nil
-        }
-
-        func completeExternalEditIfNeeded() {
-            guard parent.externalEditTransaction?.isComplete == true else { return }
-            registerExternalEditUndoIfNeeded()
-        }
-
-        private func registerExternalEditUndoIfNeeded() {
-            guard parent.externalEditTransaction != nil, !externalEditUndoRegistered else { return }
-            externalEditUndoRegistered = true
-            let undo = parent.onUndoExternalEdit
-            let ownsUndoGroup = textViewUndoManager.groupingLevel == 0
-            if ownsUndoGroup { textViewUndoManager.beginUndoGrouping() }
-            textViewUndoManager.registerUndo(withTarget: self) { _ in undo?() }
-            textViewUndoManager.setActionName("Re-prompt")
-            if ownsUndoGroup { textViewUndoManager.endUndoGrouping() }
-            // An explicit group can leave the implicit event group open. Split that outer group
-            // after the rewrite, then leave a fresh event group for native typing registration.
-            // Do not toggle groupsByEvent or close explicitly nested/undo/redo-owned groups.
-            if textViewUndoManager.groupsByEvent, textViewUndoManager.groupingLevel == 1,
-               !textViewUndoManager.isUndoing, !textViewUndoManager.isRedoing
-            {
-                textViewUndoManager.endUndoGrouping()
-                textViewUndoManager.beginUndoGrouping()
-            }
         }
 
         func clearUndoHistory() {
