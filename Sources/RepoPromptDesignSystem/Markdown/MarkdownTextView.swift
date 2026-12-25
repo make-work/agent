@@ -183,12 +183,18 @@ final class MarkdownCompiledAttributionCache {
 
     /// Holds the rows of several chats; one chat can show 120. The total length below bounds the memory.
     private let maxEntries = 1024
+    private let evictionBatchSize = 256
     private let maxTotalUTF16Units = 2_000_000
     private let maxSingleEntryUTF8Bytes = 256_000
 
     private var entries: [MarkdownRenderSignature: Entry] = [:]
     private var totalUTF16Units = 0
     private var accessCounter: UInt64 = 0
+    private(set) var evictionCount = 0
+
+    var count: Int {
+        entries.count
+    }
 
     func lookup(_ signature: MarkdownRenderSignature) -> NSAttributedString? {
         guard var entry = entries[signature] else { return nil }
@@ -218,16 +224,25 @@ final class MarkdownCompiledAttributionCache {
     func removeAll() {
         entries.removeAll()
         totalUTF16Units = 0
+        evictionCount = 0
     }
 
     private func evictIfNeeded() {
-        while entries.count > maxEntries || totalUTF16Units > maxTotalUTF16Units {
-            guard let lruKey = entries.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key,
-                  let removed = entries.removeValue(forKey: lruKey)
-            else {
-                break
+        guard entries.count > maxEntries || totalUTF16Units > maxTotalUTF16Units else { return }
+        evictionCount += 1
+        let targetCount = entries.count > maxEntries
+            ? max(0, maxEntries - evictionBatchSize)
+            : entries.count
+        let targetUTF16Units = totalUTF16Units > maxTotalUTF16Units
+            ? max(0, maxTotalUTF16Units - maxTotalUTF16Units / 4)
+            : maxTotalUTF16Units
+        let ordered = entries.map { ($0.key, $0.value.accessSequence) }
+            .sorted { $0.1 < $1.1 }
+        for (key, _) in ordered {
+            guard entries.count > targetCount || totalUTF16Units > targetUTF16Units else { break }
+            if let removed = entries.removeValue(forKey: key) {
+                totalUTF16Units -= removed.utf16Cost
             }
-            totalUTF16Units -= removed.utf16Cost
         }
     }
 }

@@ -172,6 +172,53 @@ final class MarkdownStreamingPerformanceTests: XCTestCase {
         XCTAssertNil(cache.lookup(signature))
     }
 
+    func testCompiledAttributionCacheEvictsInABatchInsteadOfScanningEveryInsert() {
+        let cache = MarkdownCompiledAttributionCache()
+        func makeSignature(_ index: Int) -> MarkdownRenderSignature {
+            MarkdownRenderSignature(
+                text: "Batch entry \(index)",
+                fontSize: 13,
+                forceTextColor: nil,
+                useMonospaced: false,
+                bareURLLinkificationPolicy: .httpHTTPSOnly
+            )
+        }
+
+        for index in 0 ..< 1024 {
+            let sig = makeSignature(index)
+            cache.store(NSAttributedString(string: sig.text), for: sig)
+        }
+        XCTAssertEqual(cache.count, 1024)
+        XCTAssertEqual(cache.evictionCount, 0)
+
+        // Touch the oldest entry so LRU promotion keeps it across the batch eviction.
+        let promoted = makeSignature(0)
+        XCTAssertNotNil(cache.lookup(promoted))
+
+        let overflow = makeSignature(1024)
+        cache.store(NSAttributedString(string: overflow.text), for: overflow)
+        XCTAssertEqual(cache.evictionCount, 1)
+        XCTAssertEqual(cache.count, 768)
+        XCTAssertNotNil(cache.lookup(promoted))
+        XCTAssertNil(cache.lookup(makeSignature(1)))
+        XCTAssertNil(cache.lookup(makeSignature(257)))
+        XCTAssertNotNil(cache.lookup(makeSignature(258)))
+
+        // The next 256 inserts fit into the freed headroom without another eviction scan.
+        for index in 1025 ..< 1281 {
+            let sig = makeSignature(index)
+            cache.store(NSAttributedString(string: sig.text), for: sig)
+        }
+        XCTAssertEqual(cache.count, 1024)
+        XCTAssertEqual(cache.evictionCount, 1)
+
+        // One more insert triggers the second batch eviction.
+        let secondOverflow = makeSignature(1281)
+        cache.store(NSAttributedString(string: secondOverflow.text), for: secondOverflow)
+        XCTAssertEqual(cache.evictionCount, 2)
+        XCTAssertEqual(cache.count, 768)
+    }
+
     func testMeasuredHeightCacheReusesMatchingWidthAndDoesNotRetainOwner() {
         let cache = AttributedTextMeasuredHeightCache()
         let first = NSAttributedString(string: "Measured text")
@@ -187,6 +234,48 @@ final class MarkdownStreamingPerformanceTests: XCTestCase {
             XCTAssertEqual(cache.lookup(transient, width: 640), 18.0)
         }
         XCTAssertNil(weakTransient, "AttributedTextMeasuredHeightCache must not strongly retain NSAttributedString keys")
+    }
+
+    func testMeasuredHeightCacheEvictsInABatchInsteadOfScanningEveryInsert() {
+        let cache = AttributedTextMeasuredHeightCache()
+        var owners: [NSAttributedString] = []
+        owners.reserveCapacity(1282)
+
+        for index in 0 ..< 1024 {
+            let attributed = NSAttributedString(string: "Height \(index)")
+            owners.append(attributed)
+            cache.store(CGFloat(20 + index), for: attributed, width: 640)
+        }
+        XCTAssertEqual(cache.count, 1024)
+        XCTAssertEqual(cache.evictionCount, 0)
+
+        // Touch the oldest entry so LRU promotion keeps it across the batch eviction.
+        XCTAssertEqual(cache.lookup(owners[0], width: 640), 20)
+
+        let overflow = NSAttributedString(string: "Height 1024")
+        owners.append(overflow)
+        cache.store(1044, for: overflow, width: 640)
+        XCTAssertEqual(cache.evictionCount, 1)
+        XCTAssertEqual(cache.count, 768)
+        XCTAssertEqual(cache.lookup(owners[0], width: 640), 20)
+        XCTAssertNil(cache.lookup(owners[1], width: 640))
+        XCTAssertNil(cache.lookup(owners[257], width: 640))
+        XCTAssertEqual(cache.lookup(owners[258], width: 640), 278)
+
+        // The next 256 inserts fit into the freed headroom without another eviction scan.
+        for index in 1025 ..< 1281 {
+            let attributed = NSAttributedString(string: "Height \(index)")
+            owners.append(attributed)
+            cache.store(CGFloat(20 + index), for: attributed, width: 640)
+        }
+        XCTAssertEqual(cache.count, 1024)
+        XCTAssertEqual(cache.evictionCount, 1)
+
+        let secondOverflow = NSAttributedString(string: "Height 1281")
+        owners.append(secondOverflow)
+        cache.store(1301, for: secondOverflow, width: 640)
+        XCTAssertEqual(cache.evictionCount, 2)
+        XCTAssertEqual(cache.count, 768)
     }
 
     func testStreamingCompilePolicyAndAppendDelta() {
