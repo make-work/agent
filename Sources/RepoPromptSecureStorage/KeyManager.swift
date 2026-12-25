@@ -1,5 +1,11 @@
 import Foundation
 
+package extension Notification.Name {
+    /// A stored key, or the address it is sent to, changed. The object is the key manager and
+    /// `userInfo["account"]` says which account. The key itself is never included.
+    static let storedKeyDidChange = Notification.Name("storedKeyDidChange")
+}
+
 package actor SecureStorageKeyManager<Provider: Hashable & Sendable> {
     private let secureService: SecureKeysService
     private let accountForProvider: @Sendable (Provider) -> SecureStorageAccount?
@@ -44,33 +50,53 @@ package actor SecureStorageKeyManager<Provider: Hashable & Sendable> {
         return key
     }
 
-    /// Saves to disk, then to the in-memory cache.
+    /// Saves to disk, then to the in-memory cache. `storeAddress` runs only if that worked, and before
+    /// anyone can read the new key, so a key and the address it is sent to change together.
     package func saveAPIKey(
         _ key: String,
         for provider: Provider,
-        accessMode: KeychainAccessMode = .interactive
+        accessMode: KeychainAccessMode = .interactive,
+        storeAddress: @Sendable () -> Void = {}
     ) throws {
         guard let account = accountForProvider(provider) else { return }
         forget(account)
         try secureService.saveAPIKey(key, for: account, accessMode: accessMode)
         cache.updateValue(key, forKey: account)
+        storeAddress()
+        announceChange(in: account)
     }
 
-    /// Deletes from both in-memory cache and disk.
+    /// Deletes from both in-memory cache and disk. `storeAddress` works as in `saveAPIKey`.
     package func deleteAPIKey(
         for provider: Provider,
-        accessMode: KeychainAccessMode = .interactive
+        accessMode: KeychainAccessMode = .interactive,
+        storeAddress: @Sendable () -> Void = {}
     ) throws {
         guard let account = accountForProvider(provider) else { return }
         forget(account)
         try secureService.deleteAPIKey(for: account, accessMode: accessMode)
         cache.updateValue(nil, forKey: account)
+        storeAddress()
+        announceChange(in: account)
+    }
+
+    /// For a change to the address alone.
+    package func announceAddressChange(for provider: Provider) {
+        if let account = accountForProvider(provider) { announceChange(in: account) }
     }
 
     /// Secure storage repair writes to disk directly, so the next read must go there.
     package func forgetAll() {
+        let known = Array(cache.keys)
         cache = [:]
         reads = [:]
+        for account in known {
+            announceChange(in: account)
+        }
+    }
+
+    private func announceChange(in account: SecureStorageAccount) {
+        NotificationCenter.default.post(name: .storedKeyDidChange, object: self, userInfo: ["account": account])
     }
 
     private func forget(_ account: SecureStorageAccount) {

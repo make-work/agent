@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import RepoPromptSecureStorage
 import XCTest
 
@@ -102,6 +103,36 @@ final class KeyManagerTests: XCTestCase {
         let later = try await keys.getAPIKey(for: "openai")
         XCTAssertEqual(first, "new-value")
         XCTAssertEqual(later, "new-value")
+    }
+
+    func testChangesNameOnlyTheAccountAndMoveTheAddressWithTheKey() async throws {
+        let backend = TestSecureStorageBackend()
+        let keys = manager(backend)
+        // An entry is nil if a change carried anything besides its account.
+        let announced = OSAllocatedUnfairLock<[SecureStorageAccount?]>(initialState: [])
+        let observer = NotificationCenter.default.addObserver(forName: .storedKeyDidChange, object: keys, queue: nil) { change in
+            let details = change.userInfo ?? [:]
+            let account = details.count == 1 ? details["account"] as? SecureStorageAccount : nil
+            announced.withLock { $0.append(account) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let addresses = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+        backend.saveErrors[.openAIAPI] = .invalidOwnerEdit
+        backend.deleteErrors[.openAIAPI] = .invalidOwnerEdit
+        try? await keys.saveAPIKey("fixture-value", for: "openai") { addresses.withLock { $0.append("refused save") } }
+        try? await keys.deleteAPIKey(for: "openai") { addresses.withLock { $0.append("refused delete") } }
+        XCTAssertEqual(announced.withLock { $0 }, [], "Nothing changed")
+        XCTAssertEqual(addresses.withLock { $0 }, [])
+
+        backend.saveErrors = [:]
+        backend.deleteErrors = [:]
+        try await keys.saveAPIKey("fixture-value", for: "openai") { addresses.withLock { $0.append("save") } }
+        try await keys.deleteAPIKey(for: "openai") { addresses.withLock { $0.append("delete") } }
+        await keys.announceAddressChange(for: "openai")
+        await keys.forgetAll()
+        XCTAssertEqual(announced.withLock { $0 }, Array(repeating: .openAIAPI, count: 4))
+        XCTAssertEqual(addresses.withLock { $0 }, ["save", "delete"])
     }
 
     func testRepairedKeyIsReadAfterForgetting() async throws {
