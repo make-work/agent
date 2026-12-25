@@ -449,6 +449,40 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertFalse(settings.reads().contains(.groqAPI))
     }
 
+    func testTurningOnACompatibleBackendTurnsItsProviderOn() throws {
+        preserveDefaults([ClaudeCodeCompatibleBackendStore.configsDefaultsKey])
+        let settings = try makeSettings()
+        var backend = ClaudeCodeCompatibleBackendID.custom.defaultPreset
+        backend.isEnabled = false
+        settings.model.saveCompatibleBackendConfig(backend)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), false)
+
+        backend.isEnabled = true
+        settings.model.saveCompatibleBackendConfig(backend)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), true)
+
+        // Later edits must not undo a switch the user turned off in the list.
+        settings.store.setFeatures([.compatibleBackends: false])
+        backend.displayName = "Renamed"
+        settings.model.saveCompatibleBackendConfig(backend)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), false)
+    }
+
+    func testSetupOffersOnlyInstalledProviders() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("setup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for (name, permissions) in [("cursor-agent", 0o755), ("devin", 0o755), ("grok", 0o644)] {
+            let file = directory.appendingPathComponent(name)
+            try Data("#!/bin/sh\n".utf8).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: file.path)
+        }
+        XCTAssertEqual(
+            AgentOnboardingWizardViewModel.installedProviders(environment: ["PATH": directory.path], additionalPaths: []),
+            [.cursor, .devin]
+        )
+    }
+
     func testDevinIsLookedForUnlessItWasSwitchedOff() throws {
         let diskChecks = Counter()
         let installed: @MainActor () -> Bool = {
