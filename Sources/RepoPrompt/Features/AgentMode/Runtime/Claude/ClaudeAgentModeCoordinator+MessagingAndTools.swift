@@ -814,10 +814,7 @@ extension ClaudeAgentModeCoordinator {
                     if overflowInputEvidenceIsCurrent(evidence, for: session) { overflowEvidence.accept(evidence) }
                 }
                 return outcome
-            } catch NativeAgentRuntimeControllerError.configurationNotCurrent,
-                NativeAgentRuntimeControllerError.cancelledBeforeWrite,
-                NativeAgentRuntimeControllerError.cooperativeSteeringUnsupported
-            {
+            } catch let error where ClaudeCoordinatorPolicy.unsentMessage(for: error) != nil {
                 inputAttemptChanged?(false)
                 providerLaunchInput?.dispatchObservation?.confirmNotAttempted()
                 // The controller guarantees zero writes for these typed refusals. Undo only this
@@ -834,7 +831,7 @@ extension ClaudeAgentModeCoordinator {
                       sessionOwnsClaudeController(controller, for: session)
                 else { return .superseded }
                 return recordSendFailure(
-                    ClaudeCoordinatorPolicy.inputNotSentMessage,
+                    ClaudeCoordinatorPolicy.unsentMessage(for: error) ?? error.localizedDescription,
                     session: session,
                     intent: intent
                 )

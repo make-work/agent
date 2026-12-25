@@ -123,9 +123,9 @@ final class GrokBuildPermissionAndIdentityTests: XCTestCase {
 
     func testGrokControllerReuseKeysOnPermissionAndModel() async throws {
         let workspace = try makeTestDirectory(name: "GrokBuildReuseKeyTests")
-        func makeController(autoApprove: Bool, model: String?) throws -> ACPAgentSessionController {
+        func makeController(autoApprove: Bool, model: String?, keyIsCurrent: Bool = true) throws -> ACPAgentSessionController {
             try ACPAgentSessionController(
-                provider: ReuseKeyFakeGrokProvider(),
+                provider: ReuseKeyFakeGrokProvider(launchKeyIsCurrent: keyIsCurrent),
                 runRequest: ACPRunRequest(
                     agentKind: .grokBuild,
                     modelString: model,
@@ -163,13 +163,20 @@ final class GrokBuildPermissionAndIdentityTests: XCTestCase {
         XCTAssertTrue(explicitSame)
         XCTAssertTrue(explicitCaseVariant, "normalized model raw comparison is case-insensitive")
 
+        let outdated = try makeController(autoApprove: false, model: nil, keyIsCurrent: false)
+        let outdatedCompatible = await outdated.isCompatibleWith(request: request(autoApprove: false, model: nil))
+        XCTAssertFalse(outdatedCompatible, "a changed or deleted key must force a fresh Grok process")
+
         await managed.shutdown()
         await explicit.shutdown()
+        await outdated.shutdown()
     }
 }
 
 /// Minimal Grok provider double for controller-lifecycle tests (no launch resolution).
 private struct ReuseKeyFakeGrokProvider: ACPAgentProvider {
+    let launchKeyIsCurrent: Bool
+
     var providerID: ACPProviderID {
         .grokBuild
     }

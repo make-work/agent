@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import RepoPromptSecureStorage
 import XCTest
 
@@ -102,6 +103,36 @@ final class KeyManagerTests: XCTestCase {
         let later = try await keys.getAPIKey(for: "openai")
         XCTAssertEqual(first, "new-value")
         XCTAssertEqual(later, "new-value")
+    }
+
+    func testOnlyAChangeThatHappenedIsCountedAndAnnouncedWithoutTheKey() async throws {
+        let backend = TestSecureStorageBackend()
+        let keys = manager(backend)
+        let before = SecureKeysService.changes(in: .openAIAPI)
+        let announced = OSAllocatedUnfairLock<[SecureStorageAccount?]>(initialState: [])
+        let observer = NotificationCenter.default.addObserver(forName: .storedKeyDidChange, object: nil, queue: nil) { change in
+            let account = change.userInfo == nil ? change.object as? SecureStorageAccount : nil
+            announced.withLock { $0.append(account) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        backend.saveErrors[.openAIAPI] = .invalidOwnerEdit
+        backend.deleteErrors[.openAIAPI] = .invalidOwnerEdit
+        try? await keys.saveAPIKey("fixture-value", for: "openai")
+        try? await keys.deleteAPIKey(for: "openai")
+        XCTAssertEqual(SecureKeysService.changes(in: .openAIAPI), before)
+
+        backend.saveErrors = [:]
+        backend.deleteErrors = [:]
+        try await keys.saveAPIKey("fixture-value", for: "openai")
+        try await keys.deleteAPIKey(for: "openai")
+        let after = SecureKeysService.changes(in: .openAIAPI)
+        XCTAssertEqual(after.saves, before.saves + 1)
+        XCTAssertEqual(after.deletions, before.deletions + 1)
+        XCTAssertEqual(announced.withLock { $0 }, [.openAIAPI, .openAIAPI])
+
+        try await keys.saveAPIKey("", for: "openai")
+        XCTAssertEqual(SecureKeysService.changes(in: .openAIAPI).deletions, before.deletions + 2, "Clearing the key deletes it")
     }
 
     func testRepairedKeyIsReadAfterForgetting() async throws {

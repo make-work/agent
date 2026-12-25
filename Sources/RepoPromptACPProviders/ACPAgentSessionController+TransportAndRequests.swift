@@ -1068,6 +1068,9 @@ extension ACPAgentSessionController {
         // Encoding and diagnostics can suspend delivery long enough for Stop to win.
         // Check every prompt before claiming its write, including initial requests.
         try Task.checkCancellation()
+        guard provider.launchKeyIsCurrent else {
+            throw ProviderCommandRefusal(reason: "The API key was changed or deleted. Nothing was sent.", sessionIsUsable: false)
+        }
         if let token = dispatch.replacementToken {
             guard heldSteeringReplacement?.token == token else {
                 throw ControllerError.invalidState(expected: "active steering replacement token", actual: state)

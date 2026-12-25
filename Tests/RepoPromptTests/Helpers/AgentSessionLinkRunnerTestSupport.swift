@@ -212,6 +212,7 @@ final class AgentSessionLinkRunnerHarness {
     /// Explicit opt-in for harness-backed overseer message proof and release (fail-closed by default).
     var allowsOverseerMessages = false
     private(set) var restoredDraftTexts: [String] = []
+    private(set) var returnedRowIDs: [UUID] = []
     private(set) var physicalNotAttemptedCount = 0
     private(set) var recoverUnwrittenProviderSwitchCount = 0
     var beforeProviderInputProof: (() async -> Void)?
@@ -329,7 +330,8 @@ final class AgentSessionLinkRunnerHarness {
             queuedWorkRecovery: .init(
                 restoreDraftText: { _, text, _, _ in
                     MainActor.assumeIsolated { harnessBox?.restoredDraftTexts.append(text) }
-                }
+                },
+                restoreRouteRefusedUnsentTurn: { _, rowID, _, _ in harnessBox?.returnedRowIDs.append(rowID) }
             ),
             persistence: .init(
                 scheduleSave: { _ in }
@@ -647,6 +649,7 @@ final class AgentSessionLinkCapturingACPProvider: ACPAgentProvider, @unchecked S
     var usesDefaultNormalizer = false
     /// Classifies `session/prompt` errors with this provider's shipped rules (for example Devin's).
     var promptErrorClassifier: (any ACPAgentProvider)?
+    var launchKeyIsCurrent = true
 
     private let lock = NSLock()
     private var captured: [AgentMessage] = []

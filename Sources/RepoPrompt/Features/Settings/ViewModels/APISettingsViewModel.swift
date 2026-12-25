@@ -240,6 +240,7 @@ public class APISettingsViewModel: ObservableObject {
     var appliedProviders: Set<OptionalFeature> = []
     /// Switches flipped while stored keys load are applied when the load ends.
     var isLoadingStoredKeys = false
+    var accountsChangedDuringLoad: Set<SecureStorageAccount> = []
     var agentAvailabilityCancellable: AnyCancellable?
 
     /// Current Claude Code-compatible backend configurations (GLM/Z.ai, Kimi, Custom), keyed by backend ID.
@@ -681,6 +682,7 @@ public class APISettingsViewModel: ObservableObject {
         appliedProviders = providersOn
         installCLIConnectionObservers()
         installProviderSwitchObserver()
+        installStoredKeyObserver()
         if antigravityCLIInstalledProvider != nil || antigravityRuntimeInstalledProvider != nil || devinRuntimeInstalledProvider != nil {
             let standalone = antigravityCLIInstalledProvider?() ?? false
             let devin = isOn(.devin) && devinRuntimeInstalledProvider?() ?? false

@@ -162,6 +162,41 @@ extension APISettingsViewModel {
             .store(in: &cliConnectionCancellables)
     }
 
+    /// Every window has its own copy of the keys and tests with it.
+    func installStoredKeyObserver() {
+        NotificationCenter.default.publisher(for: .storedKeyDidChange)
+            .compactMap { $0.object as? SecureStorageAccount }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.reloadStoredKey(in: $0) }
+            .store(in: &cliConnectionCancellables)
+    }
+
+    func reloadStoredKey(in account: SecureStorageAccount) {
+        // A running load may hold the old key and would publish it last.
+        guard !isLoadingStoredKeys else {
+            accountsChangedDuringLoad.insert(account)
+            return
+        }
+        guard let provider = Self.storedKeyProviders.first(where: { $0.secureStorageAccount == account }) else { return }
+        Task { [weak self] in
+            guard let self, shouldReadStoredKey(for: provider), !hasPreparedForWindowClose else { return }
+            let credential = await loadStoredAPIKey(for: provider, accessMode: .nonInteractive(reason: .bulkSettingsLoad))
+            guard shouldReadStoredKey(for: provider), !hasPreparedForWindowClose else { return }
+            // This window may show another address than the one a new key was saved for.
+            guard credential == .absent || !hasCustomAddress(provider) else { return }
+            publish(credential, for: provider)
+            await updateAvailableModels()
+        }
+    }
+
+    private func hasCustomAddress(_ provider: AIProviderType) -> Bool {
+        switch provider {
+        case .customProvider, .azure: true
+        case .openAI: !openAIBaseURL.isEmpty || UserDefaults.standard.string(forKey: "customBaseURLOpenAI")?.isEmpty == false
+        default: false
+        }
+    }
+
     /// Connecting a provider, or saving its credential, is turning it on.
     /// - Parameter provider: Skipped while loading stored keys, because the user is replacing its key.
     func turnOn(_ feature: OptionalFeature?, connecting provider: AIProviderType? = nil) {
