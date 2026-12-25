@@ -1,5 +1,7 @@
 # Host-aware resource admission
 
+Code maps were removed in December 2026. The code map passages below record the earlier design and its evidence.
+
 ## Current-main correctness fix
 
 Current main `5feaf80ae` still wraps already-captured CodeMap parsing in `FileSystemService.withCodeMapArtifactBuildPermit`. Foreground content search suppresses that bulk **I/O** permit, so a demand parse that needs no I/O cannot finish until the unrelated search ends; deadline-bound structure queries can omit signatures. This incorrect dependency predates #1717 and remains present after its merge. The fix removes that I/O ownership from captured CPU parsing and classifies demand work as foreground CPU work.

@@ -271,7 +271,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(used, set(ROLES))
 
     def test_bypassing_the_current_identity_fails(self):
-        path = "Sources/RepoPromptPersistence/CodeMapArtifacts/CodeMapV6CacheDeletionScheduler.swift"
+        path = "Sources/RepoPrompt/Features/Chat/Services/ChatHistoryManager.swift"
         problems = self.mutated(path, "MCPFilesystemIdentity.current", "MCPFilesystemIdentity.repoPromptCE(.release)")
         self.assert_reported(problems, "explicit product", "repoPromptCE(")
         problems = self.mutated(path, "MCPFilesystemIdentity.current", "MCPFilesystemIdentity.minibrainAgent(.release)")
