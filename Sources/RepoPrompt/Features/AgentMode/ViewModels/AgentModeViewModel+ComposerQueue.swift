@@ -154,10 +154,12 @@ extension AgentModeViewModel {
             workflowGeneration: workflowGeneration, delivery: delivery
         )
         let firstAfterTurn = isReturn ? session.pendingInstructions.firstIndex { $0.queuedTurn?.delivery == .afterTurn } : nil
-        session.pendingInstructions.insert(.init(
+        let instruction = AgentRunPendingInstruction(
             providerText: composedBaseText, localDraftText: rawDraft, stopFence: AgentRunStartStopFence(session: session),
             skipsSlashExpansion: activeWorkflow != nil, queuedTurn: turn
-        ), at: firstAfterTurn ?? session.pendingInstructions.endIndex)
+        )
+        session.pendingInstructions.insert(instruction, at: firstAfterTurn ?? session.pendingInstructions.endIndex)
+        draftRuntime.keepQueued(instruction, for: session)
         session.composerState.recoveredQueue.removeAll()
         session.noteAcceptedTaskInput()
         let fileIDs = Set(files.map(\.id))
@@ -173,7 +175,7 @@ extension AgentModeViewModel {
         }
         publishQueueChange(session)
         if let workspaceID = persistenceRuntime.composition?.workspaceID {
-            // The unsent-text file just let go of this message, so the chat's file must not wait for a pause.
+            // The chat's file is where this message belongs, so it must not wait for a pause.
             Task { [persistenceRuntime] in _ = await persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: workspaceID) }
         }
         if isReturn {

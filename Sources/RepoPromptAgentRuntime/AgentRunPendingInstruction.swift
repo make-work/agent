@@ -8,6 +8,14 @@ package struct AgentQueuedDraft: Codable, Equatable {
     package let tags: [AgentTaggedFileAttachment]
     package let workflowID: String?
     package let workflowName: String?
+    /// The queued turn this is a copy of. The chat's file and the unsent-text file can both hold one.
+    package var queuedID: UUID?
+
+    /// The same input, whichever file it came from.
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.attachments == rhs.attachments && lhs.tags == rhs.tags
+            && lhs.workflowID == rhs.workflowID && lhs.workflowName == rhs.workflowName
+    }
 
     package init(text: String, attachments: [AgentFileAttachment] = [], tags: [AgentTaggedFileAttachment], workflow: AgentWorkflowDefinition?) {
         self.text = text
@@ -24,6 +32,7 @@ package struct AgentQueuedDraft: Codable, Equatable {
         tags = try values.decode([AgentTaggedFileAttachment].self, forKey: .tags)
         workflowID = try values.decodeIfPresent(String.self, forKey: .workflowID)
         workflowName = try values.decodeIfPresent(String.self, forKey: .workflowName)
+        queuedID = try values.decodeIfPresent(UUID.self, forKey: .queuedID)
     }
 
     /// Persisted paths cannot grant access to files outside the intake directory.
@@ -55,6 +64,7 @@ package struct AgentQueuedDraft: Codable, Equatable {
     package init?(_ instruction: AgentRunPendingInstruction) {
         guard let turn = instruction.queuedTurn, let raw = instruction.localDraftText else { return nil }
         self.init(text: raw, attachments: turn.attachments, tags: turn.tags, workflow: turn.workflow)
+        queuedID = turn.id
     }
 }
 

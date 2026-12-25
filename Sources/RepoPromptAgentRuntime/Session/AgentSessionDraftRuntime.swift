@@ -34,7 +34,9 @@ package final class AgentSessionDraftRuntime {
         }
         for (tabID, text) in pendingTabDrafts {
             // A retried switch copies the text of the chats it closed. That is saved already, with its files.
-            let saved = unsentTextStore.claim(tabID, in: workspaceID, for: self) { $0.owner === self && $0.draft.text == text }
+            let saved = unsentTextStore.claim(tabID, in: workspaceID, for: self) {
+                $0.owner === self && $0.draft.queuedID == nil && $0.draft.text == text
+            }
             guard saved.isEmpty else { continue }
             pendingTabDrafts[tabID] = nil
             setPendingDraft(text, tabID: tabID)
@@ -67,14 +69,19 @@ package final class AgentSessionDraftRuntime {
             if !session.composerState.hasDraft { releaseUnsentText(session.tabID, in: workspaceID) }
             return
         }
+        // The chat's own file already returned these. Taking text drops their IDs, so the copies must be known by then.
+        let returned = session.composerState.recoveredQueue.compactMap(\.queuedID)
+        guard returned.isEmpty || unsentTextStore.isRead(workspaceID) else { return }
+        unsentTextStore.drop(session.tabID, in: workspaceID) { $0.draft.queuedID.map(returned.contains) == true }
+        let waiting = Self.waitingIDs(session)
         let entries = unsentTextStore.claim(session.tabID, in: workspaceID, for: self) {
-            $0.owner === self || $0.owner?.shows(session.tabID) != true
+            $0.draft.queuedID.map(waiting.contains) != true && ($0.owner === self || $0.owner?.shows(session.tabID) != true)
         }
         guard !entries.isEmpty else { return }
         let existing = session.draftText
         let workflow = session.selectedWorkflow ?? entries.lazy.compactMap { $0.draft.workflowID.flatMap(self.workflow) }.first
         // Equal text from anywhere else can be a second message.
-        let text = entries.filter { $0.owner !== self || $0.draft.text != existing }
+        let text = entries.filter { $0.owner !== self || $0.draft.queuedID != nil || $0.draft.text != existing }
             .map { $0.draft.reviewText(selecting: workflow?.id) }.filter { !$0.isEmpty }.joined(separator: "\n")
         if !text.isEmpty {
             // It is older than what was typed here since, but newer than messages the chat's own file returned.
@@ -113,11 +120,31 @@ package final class AgentSessionDraftRuntime {
         return isUnshown
     }
 
+    /// Queuing empties the composer. This copy stays until a finished save has the message.
+    package func keepQueued(_ instruction: AgentRunPendingInstruction, for session: AgentTabSession) {
+        guard let workspaceID, let draft = AgentQueuedDraft(instruction) else { return }
+        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self)
+    }
+
+    private static func waitingIDs(_ session: AgentTabSession) -> Set<UUID> {
+        Set(session.pendingInstructions.compactMap { $0.queuedTurn?.id }).union(session.composerState.dispatchingFiles.keys)
+    }
+
     /// Only a finished save lets the chat's own file replace this composer's entry. Until then a force-quit
-    /// would lose what was typed next to a returned message.
+    /// would lose a queued message, or what was typed next to a returned one.
     package func chatSaved(_ chat: AgentSession, for session: AgentTabSession) {
+        guard let workspaceID else { return }
         // A closed chat's last save must not remove what its tab holds by now.
-        guard let workspaceID, (scope?.sessions[session.tabID] ?? session) === session, pendingTabDrafts[session.tabID] == nil,
+        let isCurrent = (scope?.sessions[session.tabID] ?? session) === session
+        let saved = (chat.pendingComposerQueueRecovery ?? []).compactMap(\.queuedID)
+        let waiting = Self.waitingIDs(session)
+        unsentTextStore.drop(session.tabID, in: workspaceID) { entry in
+            guard let id = entry.draft.queuedID else { return false }
+            // Neither saved nor waiting means sent or returned, unless this save began before the message was queued.
+            return saved.contains(id)
+                || isCurrent && entry.owner === self && entry.recordedAt < chat.savedAt && !waiting.contains(id)
+        }
+        guard isCurrent, pendingTabDrafts[session.tabID] == nil,
               let draft = session.composerState.unsentDraft, chatKeeps(draft, of: session),
               chat.pendingComposerQueueRecovery?.contains(draft) == true else { return }
         unsentTextStore.record(nil, for: session.tabID, in: workspaceID, by: self)
