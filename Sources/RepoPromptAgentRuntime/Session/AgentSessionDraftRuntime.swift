@@ -82,6 +82,7 @@ package final class AgentSessionDraftRuntime {
             $0.draft.queuedID.map { Self.isInChat($0, session) } != true && ($0.owner === self || $0.owner?.shows(session.tabID) != true)
         }
         guard !entries.isEmpty else { return }
+        session.noteReturnedAgentsMapMessages(entries.count { $0.draft.pendingAgentsMapMessage == true && $0.draft.queuedID != nil })
         let existing = session.draftText
         let workflow = session.selectedWorkflow ?? entries.lazy.compactMap { $0.draft.workflowID.flatMap(self.workflow) }.first
         // Equal text from anywhere else can be a second message.
@@ -127,7 +128,10 @@ package final class AgentSessionDraftRuntime {
     /// Queuing or sending empties the composer. This copy stays until a finished save has the message.
     package func keepCopy(_ draft: AgentQueuedDraft?, for session: AgentTabSession) {
         guard let workspaceID, let draft, !draft.isEmpty else { return }
-        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self)
+        unsentTextStore.record(
+            draft, for: session.tabID, in: workspaceID, by: self,
+            shownIn: draft.pendingAgentsMapMessage == true ? session : nil
+        )
     }
 
     /// While closing, only a finished save ends a copy: whatever else has the text by now may go with the app.
@@ -140,6 +144,7 @@ package final class AgentSessionDraftRuntime {
     private static func isInChat(_ id: UUID, _ session: AgentTabSession) -> Bool {
         if let send = session.composerStartCancellation, send.attemptID == id, !send.didRestoreDraft { return true }
         return (session.pendingInstructions + session.composerState.dispatching).contains { $0.queuedTurn?.id == id }
+            || session.directFollowUpDrafts.contains { $0.queuedID == id }
             || session.items.contains { $0.id == id }
     }
 
@@ -558,14 +563,12 @@ package extension AgentTabSession {
     /// person's own Agents Map input to the editor or its saved queue during shutdown.
     func recoverUndeliveredMessages(_ messages: [AgentChatItem], with recovery: AgentQueuedWorkRecoveryHooks, checkoutChanged: Bool) {
         let senders = messages.compactMap(\.crossSessionAttribution)
-        var notices = Dictionary(grouping: senders, by: \.sourceSessionID).values.compactMap { group -> String? in
+        let notices = Dictionary(grouping: senders, by: \.sourceSessionID).values.compactMap { group -> String? in
             guard let name = group.first?.sourceDisplayName else { return nil }
             return group.count == 1 ? "A message from \(name) was not delivered." : "\(group.count) messages from \(name) were not delivered."
         }
-        let drafts = messages.compactMap { row -> AgentQueuedDraft? in
-            guard row.crossSessionAttribution == nil, row.externalInputMetadata?.origin == .agentsMap else { return nil }
-            return AgentQueuedDraft(text: row.text, attachments: row.attachments, tags: row.taggedFileAttachments, workflow: nil, queuedID: row.id)
-        }
+        for text in notices.sorted() { appendDeliveryNotice(text) }
+        let drafts = messages.compactMap(\.agentsMapDraft)
         if !drafts.isEmpty {
             let texts = recovery.takeLocalDrafts(self, drafts.map { (draft: $0, peer: nil) })
             if !texts.isEmpty {
@@ -574,17 +577,23 @@ package extension AgentTabSession {
                     session: self, attachments: drafts.flatMap(\.attachments), taggedFiles: drafts.flatMap(\.tags)
                 )
                 AgentSessionDraftRuntime.preserveQueuedEditor(self)
+                noteReturnedAgentsMapMessages(drafts.count, checkoutChanged: checkoutChanged)
             }
-            let reason = checkoutChanged ? " because the checkout changed" : ""
-            notices.append(drafts.count == 1
-                ? "A message from Agents Map was not sent\(reason). It’s back in the message box."
-                : "\(drafts.count) messages from Agents Map were not sent\(reason). They’re back in the message box.")
         }
-        for text in notices.sorted() {
-            appendItem(.system(text, sequenceIndex: nextSequenceIndex, recoveryDiagnostic: .init(
-                reason: "agentInput", outcome: "notDispatched", text: text
-            )))
-        }
+    }
+
+    func noteReturnedAgentsMapMessages(_ count: Int, checkoutChanged: Bool = false) {
+        guard count > 0 else { return }
+        let reason = checkoutChanged ? " because the checkout changed" : ""
+        appendDeliveryNotice(count == 1
+            ? "A message from Agents Map was not sent\(reason). It’s back in the message box."
+            : "\(count) messages from Agents Map were not sent\(reason). They’re back in the message box.")
+    }
+
+    private func appendDeliveryNotice(_ text: String) {
+        appendItem(.system(text, sequenceIndex: nextSequenceIndex, recoveryDiagnostic: .init(
+            reason: "agentInput", outcome: "notDispatched", text: text
+        )))
     }
 
     /// Draft recovery owns only local rows. A provider queue can also prove nonlocal input was never written.

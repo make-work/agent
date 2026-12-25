@@ -3896,6 +3896,12 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 }
                 XCTAssertEqual(provider.promptedMessages.count, change.delivers ? 2 : 1, "\(change)")
                 XCTAssertEqual(session.items.count(where: { $0.text == text }), change.delivers ? 1 : 0, "\(change)")
+                if change.delivers {
+                    XCTAssertTrue(session.draftText.isEmpty)
+                    XCTAssertNil(AgentSessionPayloadBuilder.queuedDrafts(session))
+                } else {
+                    try await assertAgentsMapRecoveryAfterRestart(text, in: session)
+                }
             }
         }
 

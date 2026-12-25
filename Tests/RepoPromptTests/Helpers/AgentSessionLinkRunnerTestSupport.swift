@@ -11,8 +11,8 @@ import XCTest
 
 /// Save and reopen through a fresh writer. The refused text belongs only to the editable draft.
 @MainActor
-func assertAgentsMapRecoveryAfterRestart(_ text: String, in session: AgentTabSession) async throws {
-    XCTAssertEqual(session.draftText, text)
+func assertAgentsMapRecoveryAfterRestart(_ text: String, in session: AgentTabSession, parked: Bool = false) async throws {
+    XCTAssertEqual(session.draftText, parked ? "" : text)
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("MapRecovery-\(UUID())")
     defer { try? FileManager.default.removeItem(at: folder) }
     let workspace = WorkspaceModel(name: "Recovered", repoPaths: [], customStoragePath: folder)
@@ -44,6 +44,8 @@ func assertAgentsMapRecoveryAfterRestart(_ text: String, in session: AgentTabSes
     XCTAssertTrue(applied.commitReadiness())
     XCTAssertEqual(reopened.draftText, text)
     XCTAssertTrue(reopened.pendingInstructions.isEmpty)
+    XCTAssertFalse(reopened.hasDirectFollowUps)
+    XCTAssertFalse(reopened.composerState.recoveredQueue.contains { $0.pendingAgentsMapMessage == true })
     XCTAssertFalse(AgentTranscriptIO.buildConversationHistory(from: reopened.transcript).contains(text))
     XCTAssertEqual(reopened.items.count(where: { $0.kind == .system && $0.text.contains("from Agents Map was not sent") }), 1)
 }

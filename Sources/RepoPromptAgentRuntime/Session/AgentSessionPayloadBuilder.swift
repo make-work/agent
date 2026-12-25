@@ -22,7 +22,7 @@ package enum AgentSessionPayloadBuilder {
         let entries = session.composerState.recoveredQueue + session.pendingInstructions.compactMap { instruction -> AgentQueuedDraft? in
             guard let fence = instruction.stopFence, fence.binding == session.persistentSessionBindingIdentity else { return nil }
             return AgentQueuedDraft(instruction)
-        }
+        } + session.directFollowUpDrafts
         return entries.isEmpty ? nil : entries
     }
 

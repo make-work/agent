@@ -1297,6 +1297,13 @@ final class AgentModeRunService {
         } ?? []
         session.acpSteeringAttemptLedger = nil
 
+        // Direct sends wait for the visible queue to finish. Prepend them first during recovery.
+        let direct = session.takeDirectFollowUps()
+        if !direct.isEmpty {
+            session.recoverUndeliveredMessages(direct, with: hooks.queuedWorkRecovery, checkoutChanged: false)
+            hooks.persistence.scheduleSave(session)
+            hooks.presentation.requestUIRefresh(session, true)
+        }
         // Each step prepends, so the last message to be sent goes first: the visible queue, then
         // steering drafts, then the follow-ups that already have a row, in FIFO order.
         let queued = restoreLocalFollowUpInputs(session) { $0.queuedTurn != nil }
@@ -1467,6 +1474,7 @@ final class AgentModeRunService {
             let unsent = takeUnsentLocalMessages(session)
             withdrawRolloverRows(session)
             session.composerState.recoveredQueue = unsent + (AgentSessionPayloadBuilder.queuedDrafts(session) ?? [])
+            session.takeDirectFollowUps()
             session.isDirty = true
         }
 

@@ -398,9 +398,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Ephemeral cancellation generation and managed-stop gate; never persisted.
     package var stopState = AgentRunStopState() {
         didSet {
-            let clearQueue = oldValue.explicitStopGeneration != stopState.explicitStopGeneration && !directFollowUps.isEmpty
-            if clearQueue { directFollowUps.removeAll() }
-            if clearQueue || oldValue.cancellationGeneration != stopState.cancellationGeneration
+            if oldValue.explicitStopGeneration != stopState.explicitStopGeneration || oldValue.cancellationGeneration != stopState.cancellationGeneration
                 || oldValue.activeManagedStopID != stopState.activeManagedStopID
             {
                 noteMonitorObservationInputsChanged()
@@ -905,7 +903,28 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     // Direct sends need the original writer, a live tab and a fresh idle submission.
     // PendingInstruction cannot retain that proof and may be consumed by a running agent.
     package typealias DirectFollowUp = @Sendable () async -> Void
-    private var directFollowUps: [DirectFollowUp] = []
+    private var directFollowUps: [(message: AgentChatItem, binding: AgentPersistentSessionBindingIdentity?, submit: DirectFollowUp)] = []
+
+    var directFollowUpDrafts: [AgentQueuedDraft] {
+        directFollowUps.compactMap { $0.binding == persistentSessionBindingIdentity ? $0.message.agentsMapDraft : nil }
+    }
+
+    /// Until the transcript takes over, Stop and retirement can still claim the waiting head.
+    @discardableResult
+    package func takeDirectFollowUps() -> [AgentChatItem] {
+        let waiting = directFollowUps
+        directFollowUps.removeAll()
+        if !waiting.isEmpty { noteMonitorObservationInputsChanged() }
+        return waiting.filter { $0.binding == persistentSessionBindingIdentity }.map(\.message)
+    }
+
+    @discardableResult
+    package func takeDirectFollowUp(_ id: UUID) -> Bool {
+        guard directFollowUps.first?.message.id == id else { return false }
+        directFollowUps.removeFirst()
+        return true
+    }
+
     private var drainingDirectFollowUps = false
 
     package var hasDirectFollowUps: Bool {
@@ -916,10 +935,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         directFollowUps.count >= 8
     }
 
-    package func enqueueDirectFollowUp(_ submit: @escaping DirectFollowUp) -> Bool {
+    package func enqueueDirectFollowUp(_ message: AgentChatItem, submit: @escaping DirectFollowUp) -> Bool {
         guard !directFollowUpQueueIsFull else { return false }
         let wasIdle = !hasDirectFollowUps
-        directFollowUps.append(submit)
+        directFollowUps.append((message, persistentSessionBindingIdentity, submit))
         if wasIdle {
             noteMonitorObservationInputsChanged()
         } else {
@@ -948,10 +967,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 drainingDirectFollowUps = false
                 if directFollowUps.isEmpty { noteMonitorObservationInputsChanged() }
             }
-            while !directFollowUps.isEmpty, canDrainDirectFollowUps {
-                // Consume before suspension. Even an indeterminate write must never be retried.
-                let submit = directFollowUps.removeFirst()
-                await submit()
+            while let head = directFollowUps.first, canDrainDirectFollowUps {
+                await head.submit()
+                // A stale writer can no longer recover or dispatch this message.
+                takeDirectFollowUp(head.message.id)
             }
         }
     }
