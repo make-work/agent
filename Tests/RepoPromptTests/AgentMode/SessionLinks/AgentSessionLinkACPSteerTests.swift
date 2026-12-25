@@ -687,7 +687,9 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             fixture.viewModel.test_beforeScheduledACPFollowUpStart = nil
             fixture.viewModel.test_didFinishScheduledACPFollowUpStart = nil
         }
-        let (batch, sink) = mixedSteeringBatch(fixture)
+        let row = AgentChatItem.user("typed local draft", sequenceIndex: fixture.session.nextSequenceIndex)
+        fixture.session.appendItem(row)
+        let (batch, sink) = mixedSteeringBatch(fixture, localRowID: row.id)
         fixture.viewModel.test_requeueDequeuedACPSteeringAfterStop(
             batch, session: fixture.session, stopFence: .init(session: fixture.session)
         )
@@ -711,8 +713,14 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
         XCTAssertNil(fixture.session.scheduledACPFollowUp)
         XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
+        // A closing composer is saved nowhere, so the message goes to the chat's own file.
+        var chat = AgentSession(name: "Chat")
+        AgentSessionPayloadBuilder.refreshCreationConfiguration(from: fixture.session, name: chat.name, payload: &chat)
+        XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.text), ["typed local draft"])
+        XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.queuedID), [row.id])
+        XCTAssertFalse(fixture.session.items.contains { $0.id == row.id })
         let draft = fixture.viewModel.draftRuntime.text(for: fixture.session.tabID)
-        XCTAssertTrue(draft.contains("typed local draft"))
+        XCTAssertFalse(draft.contains("typed local draft"), "It would come back twice")
         XCTAssertFalse(draft.contains("managed scheduled direction"))
     }
 
