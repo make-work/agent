@@ -4,6 +4,9 @@ package struct AgentEphemeralToolResultPayloadStore: Equatable {
     package var payloadByItemID: [UUID: String] = [:]
     package var revisionByItemID: [UUID: Int] = [:]
     package var nextRevision: Int = 1
+    /// Tool results that changed since the last read. A check reads the whole output, and one event
+    /// can change the same result twice, so only the newest is checked, when its payload is needed.
+    private var unchecked: [UUID: AgentChatItem] = [:]
 
     package init(
         payloadByItemID: [UUID: String] = [:],
@@ -16,6 +19,7 @@ package struct AgentEphemeralToolResultPayloadStore: Equatable {
     }
 
     package mutating func replaceMap(_ payloadByItemID: [UUID: String], liveItemIDs: Set<UUID>) {
+        unchecked = [:]
         let filteredPayloadByItemID = payloadByItemID.filter { itemID, payload in
             liveItemIDs.contains(itemID) && !payload.isEmpty
         }
@@ -33,6 +37,7 @@ package struct AgentEphemeralToolResultPayloadStore: Equatable {
     }
 
     package mutating func setPayload(_ payload: String?, for itemID: UUID) {
+        unchecked[itemID] = nil
         let retainedPayload = payload.flatMap { $0.isEmpty ? nil : $0 }
         let previousPayload = payloadByItemID[itemID]
         guard previousPayload != retainedPayload else { return }
@@ -46,10 +51,20 @@ package struct AgentEphemeralToolResultPayloadStore: Equatable {
     }
 
     package mutating func refresh(for item: AgentChatItem) {
-        if let retainedPayload = AgentToolResultPersistencePolicy.retainedEphemeralRawPayload(for: item) {
-            setPayload(retainedPayload, for: item.id)
+        if item.kind == .toolResult {
+            unchecked[item.id] = item
         } else {
             setPayload(nil, for: item.id)
+        }
+    }
+
+    /// Every reader calls this first.
+    package mutating func checkChangedResults() {
+        guard !unchecked.isEmpty else { return }
+        let changed = unchecked
+        unchecked = [:]
+        for item in changed.values {
+            setPayload(AgentToolResultPersistencePolicy.retainedEphemeralRawPayload(for: item), for: item.id)
         }
     }
 

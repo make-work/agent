@@ -63,6 +63,37 @@ final class AgentTabSessionSubStatesTests: XCTestCase {
         XCTAssertTrue(store.revisionByItemID.isEmpty)
     }
 
+    @MainActor
+    func testToolResultChangedTwiceInOneEventIsCheckedOnce() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        func raw(_ output: String) -> String {
+            #"{"status":"success","output":"\#(output)","exit_code":0}"#
+        }
+        func set(_ output: String, at index: Int) {
+            session.mutateItem(at: index) {
+                $0.text = raw(output)
+                $0.toolResultJSON = raw(output)
+            }
+        }
+        for index in 0 ..< 2 {
+            session.appendItem(.toolResult(name: "read_file", invocationID: UUID(), resultJSON: raw("start"), sequenceIndex: index))
+        }
+        let ids = session.items.map(\.id)
+        XCTAssertEqual(session.ephemeralToolResultPayloadByItemID, [ids[0]: raw("start"), ids[1]: raw("start")])
+        let revision = session.nextEphemeralToolResultPayloadRevision
+
+        set("first change", at: 0)
+        set("second change", at: 0)
+
+        XCTAssertEqual(session.ephemeralToolResultPayloadByItemID, [ids[0]: raw("second change"), ids[1]: raw("start")])
+        XCTAssertEqual(session.ephemeralToolResultPayloadRevisionByItemID[ids[0]], revision)
+        XCTAssertEqual(session.nextEphemeralToolResultPayloadRevision, revision + 1, "Two changes before a read need one check")
+
+        set("changed, then removed", at: 1)
+        session.removeItem(at: 1)
+        XCTAssertEqual(session.ephemeralToolResultPayloadByItemID, [ids[0]: raw("second change")], "A removed result must not come back")
+    }
+
     func testACPModelParameterSelectionTrackerAdvancesRevisionOnChangesAndExplicitWrites() {
         var tracker = AgentACPModelParameterSelectionTracker()
         let selection = ACPModelParameterSelection(
