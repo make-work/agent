@@ -7,88 +7,63 @@ import RepoPromptSettingsCore
 extension AgentModeViewModel {
     /// Refresh only for registry lifecycle mutations, keeping process scans out of rendering.
     func refreshOracleBackgroundCancelTarget(owner: OracleBackgroundInvocationRegistry.Owner) {
-        let tabID = owner.binding.tabID
-        let sessionOwnsWork = sessions[tabID].map { $0.oracleBackgroundOwner == owner && $0.persistentSessionBindingIdentity == owner.binding } ?? false
-        guard sessionOwnsWork || oracleBackgroundLiveEpochs[owner] != nil else { return }
+        let host = runtimeHost
         let registry = oracleBackgroundRegistry
         let epoch = !registry.admissionIsClosed(for: owner) && registry.hasLiveOwner(owner)
             ? registry.awarenessVersion(for: owner).epoch : nil
         guard oracleBackgroundLiveEpochs[owner] != epoch else { return }
+        // Publish the registry epoch immediately; the actor hop only gates the UI refresh.
         oracleBackgroundLiveEpochs[owner] = epoch
-        if tabID == currentTabID { syncComposerUIState(tabID: tabID) }
+        Task { [weak self] in
+            let sessionOwnsWork = await host.w25SessionOwnsOracleBackground(
+                tabID: owner.binding.tabID, sessionID: owner.binding.sessionID, bindingGeneration: owner.binding.generation,
+                workspaceID: owner.workspaceID, bindingWorkspaceID: owner.binding.workspaceID
+            )
+            guard let self, runtimeHost === host, oracleBackgroundLiveEpochs[owner] == epoch else { return }
+            if !sessionOwnsWork { oracleBackgroundLiveEpochs[owner] = nil }
+            if owner.binding.tabID == currentTabID { syncComposerUIState(tabID: owner.binding.tabID) }
+        }
     }
 
     func composerOracleBackgroundCancelTarget(tabID: UUID?) -> OracleBackgroundCancelTarget? {
-        guard let tabID, let session = sessions[tabID], !session.runState.isActive,
-              session.activeRunAttemptID == nil, !session.bindingTransitionInProgress,
-              let owner = session.oracleBackgroundOwner,
-              session.persistentSessionBindingIdentity == owner.binding,
-              workspaceManager?.activeWorkspaceID == owner.workspaceID,
-              let epoch = oracleBackgroundLiveEpochs[owner],
-              !oracleBackgroundRegistry.admissionIsClosed(for: owner),
-              oracleBackgroundRegistry.awarenessVersion(for: owner).epoch == epoch
-        else { return nil }
-        return .init(owner: owner, epoch: epoch, session: session, parentTerminalCommitID: session.lastTerminalCommitRevision?.commitID)
+        runtimeHost.w25ComposerOracleBackgroundCancelTarget(
+            tabID: tabID, workspaceID: workspaceManager?.activeWorkspaceID, liveEpochs: oracleBackgroundLiveEpochs,
+            isEpochCurrent: isOracleBackgroundEpochCurrent
+        )
+    }
+
+    private func isOracleBackgroundEpochCurrent(owner: OracleBackgroundInvocationRegistry.Owner, epoch: UUID) -> Bool {
+        !oracleBackgroundRegistry.admissionIsClosed(for: owner) && oracleBackgroundRegistry.awarenessVersion(for: owner).epoch == epoch
     }
 
     @discardableResult
     func cancelOracleBackground(target: OracleBackgroundCancelTarget) async -> Bool {
-        let tabID = target.owner.binding.tabID
-        guard composerOracleBackgroundCancelTarget(tabID: tabID) == target,
-              let session = sessions[tabID],
-              let drain = interactionRuntime.closeOracleBackground(for: session)
-        else { return false }
-        _ = await OracleBackgroundInvocationRegistry.awaitDrain(drain, timeout: 30)
-        return true
+        guard let session = target.session else { return false }
+        let host = runtimeHost
+        return await host.w25CancelOracleBackground(
+            .init(owner: target.owner, epoch: target.epoch, sessionIdentity: ObjectIdentifier(session),
+                  parentTerminalCommitID: target.parentTerminalCommitID)
+        ) { [weak self] target in
+            await self?.w25IsOracleBackgroundTargetCurrent(target, host: host) == true
+        }
+    }
+
+    private func w25IsOracleBackgroundTargetCurrent(
+        _ target: AgentSessionRuntimeHost.W25OracleBackgroundTarget, host: AgentSessionRuntimeHost
+    ) -> Bool {
+        let owner = target.owner
+        guard runtimeHost === host, workspaceManager?.activeWorkspaceID == target.workspaceID,
+              oracleBackgroundLiveEpochs[owner] == target.epoch else { return false }
+        return isOracleBackgroundEpochCurrent(owner: owner, epoch: target.epoch)
     }
 
     /// The guarded target behind the composer Stop button; `nil` when there is nothing to stop.
     func composerRunCancelTarget(tabID: UUID?) -> AgentRunCancelTarget? {
-        guard let tabID, let session = sessions[tabID] else { return nil }
-        if session.composerStartCancellation?.canWithdraw(on: session) == true {
-            return makeRunCancelTarget(tabID: tabID, session: session)
-        }
-        guard session.runState.isActive,
-              session.runState != .waitingForUser,
-              session.runID != nil
-        else { return nil }
-        return makeRunCancelTarget(tabID: tabID, session: session)
+        runtimeHost.w25ComposerRunCancelTarget(tabID: tabID)
     }
 
-    /// Single read-only value adapter for composer projections; ready for `AgentSessionDirectory`.
     func composerSessionSnapshot(for tabID: UUID, session explicitSession: TabSession? = nil) -> AgentComposerSessionSnapshot? {
-        guard let session = explicitSession ?? sessions[tabID] else { return nil }
-        return AgentComposerSessionSnapshot(
-            tabID: session.tabID,
-            selectedAgent: session.selectedAgent,
-            selectedModelRaw: session.selectedModelRaw,
-            selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
-            runState: session.runState,
-            isMCPControlledOrOriginated: session.isMCPOriginated || session.mcpControlContext != nil,
-            imageAttachmentNotice: session.imageAttachmentNotice,
-            pendingFileAttachments: session.pendingFileAttachments,
-            pendingTaggedFileAttachments: session.pendingTaggedFileAttachments,
-            permissionProfile: session.permissionProfile,
-            parentSessionID: session.parentSessionID,
-            autoEditEnabled: session.autoEditEnabled,
-            draftText: session.draftText,
-            hasSelectedWorkflow: session.selectedWorkflow != nil,
-            acpModelParameterSelections: session.acpModelParameterSelections,
-            bindingTransitionInProgress: session.bindingTransitionInProgress,
-            isCodexComputerUseArmed: session.isCodexComputerUseArmed,
-            isCodexComputerUseBusy: session.codexComputerUseArmingRequestID != nil
-                || !session.codexComputerUseOwnershipTransitionHolds.isEmpty,
-            hasComposerStartCancellation: session.composerStartCancellation != nil,
-            operationAdmissionFailureMessage: session.operationAdmissionFailureMessage,
-            isPreparingInitialWorktree: session.isPreparingInitialWorktree,
-            isChangingExecutionLocation: session.isChangingExecutionLocation,
-            isOwnedByCurrentViewModel: sessions[session.tabID] === session,
-            claudeEffortLevel: claudeCoordinator.displayedClaudeEffortLevel(for: session),
-            canQueueWhileRunning: canQueueComposerMessage(for: session),
-            queuedMessages: session.userQueuedComposerMessages {
-                self.canPromoteQueuedComposerMessage($0, for: session)
-            }
-        )
+        runtimeHost.w25ComposerSessionSnapshot(tabID: tabID, session: explicitSession)
     }
 
     func makeComposerProps(tabID: UUID? = nil) -> AgentComposerProps {
@@ -97,139 +72,33 @@ extension AgentModeViewModel {
 
     /// Pure presentation: no companion lookup, configuration IO, or permission probing.
     func computerUseComposerProps(session: AgentTabSession?) -> AgentComputerUseComposerProps {
-        guard let session, let snapshot = composerSessionSnapshot(for: session.tabID, session: session) else {
-            return .hidden
-        }
-        return computerUseComposerProps(snapshot: snapshot)
+        runtimeHost.w25ComputerUseComposerProps(session: session)
     }
 
     func computerUseComposerProps(snapshot: AgentComposerSessionSnapshot?) -> AgentComputerUseComposerProps {
-        guard let snapshot,
-              snapshot.selectedAgent == .codexExec,
-              snapshot.parentSessionID == nil,
-              snapshot.isOwnedByCurrentViewModel,
-              !snapshot.bindingTransitionInProgress
-        else { return .hidden }
-        return .init(
-            isVisible: true,
-            isOn: snapshot.isCodexComputerUseArmed,
-            isBusy: snapshot.isCodexComputerUseBusy
+        guard let snapshot else { return .hidden }
+        return AgentSessionRuntimeHost.w25ComputerUseComposerProps(
+            isVisible: snapshot.selectedAgent == .codexExec && snapshot.parentSessionID == nil
+                && snapshot.isOwnedByCurrentViewModel && !snapshot.bindingTransitionInProgress,
+            isOn: snapshot.isCodexComputerUseArmed, isBusy: snapshot.isCodexComputerUseBusy
         )
     }
 
     func acpModelParameterControls(session: TabSession?, agent: AgentProviderKind? = nil, model: String? = nil) -> [AgentComposerModelParameterControlProps] {
-        let selectedAgent = agent ?? selectedAgent
-        let selectedModelRaw = model ?? selectedModelRaw
-        guard let providerID = selectedAgent.acpProviderID else { return [] }
-        // Pure projection over the held demand-scoped observation (OpenCode) or the
-        // runtime Cursor snapshot. Never invent choices or launch discovery here. While the OpenCode observation
-        // is loading/failed/has no usable parameters, this yields no parameter set, so the
-        // effort control is omitted while model selection, permissions, and submission stay
-        // usable. Every returned choice renders, including a one-option menu.
-        // Unwrap the KEY itself and pass its possibly-nil workspacePath separately: optional
-        // chaining (`key?.workspacePath`) would collapse "resolution failed" (no key) into
-        // "resolved nil-workspace" (key with workspacePath: nil). A held nil-workspace
-        // observation resolves only via a constructed nil-workspace key, while a failed
-        // authority resolution withholds the control entirely.
-        let workspacePath: String?
-        if providerID == .openCode {
-            guard let key = openCodeParameterDiscoveryKey(session: session, modelRaw: selectedModelRaw) else {
-                return []
-            }
-            workspacePath = key.workspacePath
-        } else if let session {
-            workspacePath = try? effectiveWorkspacePath(for: session)
-        } else {
-            workspacePath = workspacePathProvider()
-        }
-        let resolved = ACPModelParameterResolver.resolve(
-            providerID: providerID,
-            selectedModelRaw: selectedModelRaw,
-            persistedSelections: session?.acpModelParameterSelections ?? [],
-            workspacePath: workspacePath,
-            openCodeParameters: providerID == .openCode ? openCodeModelParameterObservation : nil
+        runtimeHost.w25ACPModelParameterControls(
+            session: session, selectedAgent: agent ?? selectedAgent, selectedModelRaw: model ?? selectedModelRaw,
+            openCodeModelParameterObservation: openCodeModelParameterObservation, fallbackWorkspacePath: workspacePathProvider()
         )
-        return resolved.map { parameter in
-            .init(
-                providerID: providerID,
-                kind: parameter.definition.kind,
-                baseModelRaw: parameter.baseModelRaw,
-                configID: parameter.definition.configID,
-                displayName: parameter.definition.displayName,
-                selectedValueRaw: parameter.selectedChoice.rawValue,
-                savedValueRaw: ACPModelParameterResolver.effectiveSelections(providerID: providerID, selectedModelRaw: selectedModelRaw, persistedSelections: session?.acpModelParameterSelections ?? []).last {
-                    $0.identity == ACPModelParameterIdentity(providerID: providerID, baseModelRaw: parameter.baseModelRaw, kind: parameter.definition.kind)
-                }?.valueRaw,
-                selectedDisplayName: parameter.selectedChoice.displayName,
-                choices: parameter.definition.choices,
-                openCodeDiscoveryKey: providerID == .openCode ? openCodeModelParameterObservation?.key : nil
-            )
-        }
     }
 
     func makeComposerSubmitTarget(tabID: UUID?, session: TabSession?) -> AgentComposerSubmitTarget? {
-        guard let tabID,
-              refusedWorkspaceActivationOwner == nil,
-              canonicalWorkspaceHostPreparation == nil || !isAwaitingWorkspaceAdoption
-        else { return nil }
-        let expectedInitialStartLocation = initialStartLocationProps(tabID: tabID)?.selection
-        if workspaceSwitchInFlight, (expectedInitialStartLocation ?? .local) == .local {
-            return nil
-        }
-        let resolvedSession: TabSession
-        if let heldSession = session ?? sessions[tabID] {
-            resolvedSession = heldSession
-        } else {
-            // Saved-session activation owns materialization. Repainting a composer during
-            // recovery must not recreate a detached runtime from its still-visible carrier.
-            // Refreshing a hidden, empty editor must not pin the workspace by
-            // allocating an unbound session after its adoption fence settles.
-            guard isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
-                  explicitActiveSessionID(for: tabID) == nil else { return nil }
-            resolvedSession = self.session(for: tabID)
-        }
-        guard resolvedSession.operationAdmissionFailureMessage == nil,
-              !resolvedSession.isComposerSubmissionInFlight,
-              !resolvedSession.isPreparingInitialWorktree,
-              !resolvedSession.isChangingExecutionLocation
-        else { return nil }
-        let expectedSourceAgentSessionID = composerSourceAgentSessionID(tabID: tabID, session: resolvedSession)
-        let hasLinkedSession = hasLinkedAgentSession(for: tabID)
-        let route: AgentComposerSubmitTarget.Route
-        let writerIdentity: AgentSessionRuntimeStore.WriterIdentity?
-        if hasLinkedSession {
-            guard let sessionID = expectedSourceAgentSessionID,
-                  let command = try? runtimeCommand(sessionID: sessionID),
-                  command.writer.session === resolvedSession else { return nil }
-            writerIdentity = command.identity
-            route = .existingAgentSession
-        } else {
-            guard expectedSourceAgentSessionID == nil else { return nil }
-            guard !resolvedSession.runState.isActive,
-                  resolvedSession.runID == nil,
-                  resolvedSession.activeRunAttemptID == nil
-            else { return nil }
-            writerIdentity = nil
-            route = .createAgentSessionFromSourceTab
-        }
-
-        let expectedRunState = resolvedSession.runState
-        let expectedRunID = resolvedSession.runID
-        let expectedRunAttemptID = resolvedSession.activeRunAttemptID
-        guard !expectedRunState.isActive || expectedRunID != nil else { return nil }
-        return AgentComposerSubmitTarget(
-            tabID: tabID,
-            route: route,
-            expectedSourceTabSessionIdentity: ObjectIdentifier(resolvedSession),
-            expectedSourceAgentSessionID: expectedSourceAgentSessionID,
-            expectedPersistentBindingIdentity: resolvedSession.persistentSessionBindingIdentity,
-            expectedBindingTransitionGeneration: resolvedSession.bindingTransitionGeneration,
-            expectedRunState: expectedRunState,
-            expectedRunID: expectedRunID,
-            expectedRunAttemptID: expectedRunAttemptID,
-            expectedSubmissionToken: resolvedSession.composerSubmissionToken,
-            expectedInitialStartLocation: expectedInitialStartLocation,
-            expectedWriterIdentity: writerIdentity
+        runtimeHost.w25MakeComposerSubmitTarget(
+            tabID: tabID, session: session, activationAllowsSubmission: refusedWorkspaceActivationOwner == nil
+                && (canonicalWorkspaceHostPreparation == nil || !isAwaitingWorkspaceAdoption),
+            workspaceSwitchInFlight: workspaceSwitchInFlight,
+            allowsMaterialization: isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
+            initialStartLocation: { initialStartLocationProps(tabID: $0)?.selection },
+            carrierSessionID: explicitActiveSessionID(for:), materialize: { self.session(for: $0) }
         )
     }
 

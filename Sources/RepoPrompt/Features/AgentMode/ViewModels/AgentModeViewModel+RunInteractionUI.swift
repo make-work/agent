@@ -2,7 +2,7 @@ import Foundation
 
 /// Immutable value snapshot of live session identity/sequence fields read by run-interaction UI.
 /// Ready to be supplied directly by `AgentSessionDirectory`.
-struct AgentRunInteractionSessionSnapshot: Equatable {
+struct AgentRunInteractionSessionSnapshot: Equatable, Sendable {
     let activeRunID: UUID?
     let activeAgentSessionID: UUID?
     let activeRunAttemptID: UUID?
@@ -12,13 +12,7 @@ struct AgentRunInteractionSessionSnapshot: Equatable {
 @MainActor
 extension AgentModeViewModel {
     func runInteractionSessionSnapshot(for tabID: UUID?) -> AgentRunInteractionSessionSnapshot? {
-        guard let session = tabID.flatMap({ sessions[$0] }) else { return nil }
-        return AgentRunInteractionSessionSnapshot(
-            activeRunID: session.runID,
-            activeAgentSessionID: session.activeAgentSessionID,
-            activeRunAttemptID: session.activeRunAttemptID,
-            latestUserSequenceIndex: session.items.last(where: { $0.kind == .user })?.sequenceIndex
-        )
+        runtimeHost.w25RunInteractionSessionSnapshot(tabID: tabID)
     }
 
     func makeRunInteractionUISnapshot() -> AgentRunInteractionUISnapshot {

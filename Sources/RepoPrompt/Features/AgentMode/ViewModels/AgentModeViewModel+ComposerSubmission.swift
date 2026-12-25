@@ -1,24 +1,31 @@
 import Foundation
 import RepoPromptAgentRuntime
 
-@MainActor
 extension AgentModeViewModel {
     func enqueuePresentedComposerInput(
         _ attempt: AgentComposerSubmitAttempt, text: String, active: Bool, presentationStore: AgentComposerUIStore
     ) -> AgentComposerActions.Submission {
         switch claimComposerSubmitForImmediatePresentation(attempt, requireActiveTabOwnership: active, presentationStore: presentationStore) {
         case let .claimed(claim):
-            .accepted(claim.scope.retainMessageEffect(for: claim.sourceSession) { [self] in
-                defer {
-                    if presentationStore !== ui.composer { presentationStore.pendingSubmissions[claim.attempt.id] = nil }
-                }
-                return await executePresentedComposerSubmitAttempt(
-                    text: text, claim: claim, createAndActivateSessionTab: active ? nil : { nil }
+            .accepted(runtimeHost.w25RetainPresentedComposerInput(claim) { [self] in
+                await w25RunPresentedSubmission(
+                    attemptID: attempt.id, text: text, claim: claim, active: active, presentationStore: presentationStore
                 )
             })
         case let .rejected(rejection):
             .rejected(rejection)
         }
+    }
+
+    private func w25RunPresentedSubmission(
+        attemptID: UUID, text: String, claim: AgentComposerSubmitClaim, active: Bool, presentationStore: AgentComposerUIStore
+    ) async -> UserTurnSubmissionResult {
+        defer {
+            if presentationStore !== ui.composer { presentationStore.pendingSubmissions[attemptID] = nil }
+        }
+        return await executePresentedComposerSubmitAttempt(
+            text: text, claim: claim, createAndActivateSessionTab: active ? nil : { nil }
+        )
     }
 
     /// Local UI handoff, distinct from eventual provider dispatch. The existing claim remains
@@ -39,13 +46,13 @@ extension AgentModeViewModel {
         )
         if let presentationStore, presentationStore !== ui.composer { presentationStore.pendingSubmissions[attempt.id] = ui.composer.pendingSubmissions[attempt.id] }
         // claim captured the exact original before this clear. Any later typing is a new draft.
-        claim.scope.submissions.captureSubmittedDraft(claim)
+        runtimeHost.w25CaptureSubmittedDraft(claim)
         return result
     }
 
     /// Run synchronously at writer admission, before a queued provider can release its input.
     func recordManualComposerResult(_ result: UserTurnSubmissionResult, claim: AgentComposerSubmitClaim?) {
-        guard let claim, let pending = ui.composer.pendingSubmissions[claim.attempt.id],
+        guard let claim, let pending = ui.composer.pendingSubmissions[runtimeHost.w25ComposerAttemptID(claim)],
               let generation = pending.manualPresenceGeneration, pending.destinationTabID == pending.sourceTabID,
               let presence = WindowOperatorPresence.lookup(windowID: windowID), presence.viewModel === self,
               presence.target?.tabID == pending.sourceTabID else { return }
@@ -53,7 +60,11 @@ extension AgentModeViewModel {
     }
 
     func movePendingComposerSubmission(_ claim: AgentComposerSubmitClaim, to tabID: UUID) {
-        guard var pending = ui.composer.pendingSubmissions[claim.attempt.id], pending.destinationTabID != tabID else { return }
+        movePendingComposerSubmission(id: runtimeHost.w25ComposerAttemptID(claim), to: tabID)
+    }
+
+    func movePendingComposerSubmission(id: UUID, to tabID: UUID) {
+        guard var pending = ui.composer.pendingSubmissions[id], pending.destinationTabID != tabID else { return }
         pending.destinationTabID = tabID
         ui.composer.pendingSubmissions[pending.id] = pending
     }
@@ -72,23 +83,10 @@ extension AgentModeViewModel {
 
     private func withdrawPresentedComposerSubmission(id: UUID, explicitCancellation: Bool) {
         guard let pending = ui.composer.pendingSubmissions[id],
-              let session = sessions[pending.sourceTabID],
-              let attempt = session.activeComposerSubmitAttempt, attempt.id == id,
-              let claim = composerSubmitRuntime.cleanupClaim(attempt: attempt, session: session) else { return }
-        // Once a canonical writer is bound, navigation releases presentation only.
-        if !explicitCancellation, claim.canonicalHost != nil,
-           claim.attempt.target.route == .existingAgentSession || claim.sourceSession.isUnsentForegroundComposer
-        {
-            return
-        }
-        // This receipt restores the draft while an entered producer still owes its own finalizer.
-        let withdrawn = if explicitCancellation {
-            claim.cancellation.withdraw(on: session) || claim.cancellation.cancelPresentedInput(on: session)
-        } else {
-            claim.cancellation.withdrawForPresentationDeparture(on: session)
-        }
-        guard withdrawn else { return }
-        finishWithdrawnComposerSubmission(session: session, attemptID: id)
+              runtimeHost.w25WithdrawPresentedComposerSubmission(
+                  id: id, sourceTabID: pending.sourceTabID, explicitCancellation: explicitCancellation
+              ) else { return }
+        finishWithdrawnComposerSubmission(sourceTabID: pending.sourceTabID, attemptID: id)
     }
 
     /// Always finish a UI handoff even if the asynchronous execution rejects a stale claim.
@@ -99,19 +97,18 @@ extension AgentModeViewModel {
         let result = await executeComposerSubmitAttempt(
             text: text, claim: claim, createAndActivateSessionTab: createAndActivateSessionTab
         )
-        if case let .blocked(message) = result {
-            claim.cancellation.restoreOwedDraftIfNeeded(message: message)
-        } else {
-            claim.scope.submissions.endCopyWithoutRow(claim)
-        }
         // The executor owns release. UI cleanup is not evidence of producer completion.
-        ui.composer.pendingSubmissions[claim.attempt.id] = nil
+        let id = await runtimeHost.w25FinishPresentedComposerSubmitAttempt(claim, result: result)
+        ui.composer.pendingSubmissions[id] = nil
         return result
     }
 
     func finishWithdrawnComposerSubmission(session: AgentTabSession, attemptID: UUID) {
-        guard let pending = ui.composer.pendingSubmissions[attemptID],
-              pending.sourceTabID == session.tabID else { return }
+        finishWithdrawnComposerSubmission(sourceTabID: runtimeHost.w25ComposerSourceTabID(session), attemptID: attemptID)
+    }
+
+    private func finishWithdrawnComposerSubmission(sourceTabID: UUID, attemptID: UUID) {
+        guard let pending = ui.composer.pendingSubmissions[attemptID], pending.sourceTabID == sourceTabID else { return }
         ui.composer.pendingSubmissions[attemptID] = nil
     }
 }
