@@ -229,7 +229,8 @@ struct AgentSessionResidentInput {
                 guard let writer = AgentSessionRuntimeStore.WriterReceipt(originatingCommand) else { return busy }
                 let stop = AgentRunStartStopFence(session: session)
                 let provider = session.selectedAgent
-                let queued = session.enqueueDirectFollowUp { @MainActor [weak runtime = runtime, weak session] in
+                let message = AgentChatItem.user(displayText, attachments: attachments, externalInputMetadata: externalInputMetadata)
+                let queued = session.enqueueDirectFollowUp(message) { @MainActor [weak runtime = runtime, weak session] in
                     guard await context.revalidate?() ?? true else { return }
                     guard let runtime, let session, session.selectedAgent == provider,
                           stop.permitsQueuedDelivery(to: session), targetIsCurrent(),

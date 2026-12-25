@@ -1240,11 +1240,48 @@ final class AgentModeRunService {
         hooks.presentation.requestUIRefresh(session, true)
     }
 
+    private func restoreDirectFollowUpsForExecutionLocationChange(
+        session: AgentTabSession,
+        strategy: DraftRestorationStrategy
+    ) {
+        // Direct sends wait for the visible queue to finish. Prepend them first so older
+        // queued drafts end up above them in the restored composer text.
+        let direct = session.takeDirectFollowUps().filter {
+            $0.crossSessionAttribution == nil && $0.externalInputMetadata?.origin == .agentsMap
+        }
+        guard !direct.isEmpty else { return }
+        let drafts = direct.map {
+            (
+                draft: AgentQueuedDraft(
+                    text: $0.text, attachments: $0.attachments, tags: $0.taggedFileAttachments,
+                    workflow: nil, queuedID: $0.id
+                ),
+                peer: nil as AgentPeerInputOrigin?
+            )
+        }
+        let texts = hooks.queuedWorkRecovery.takeLocalDrafts(session, drafts)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !texts.isEmpty {
+            hooks.queuedWorkRecovery.restoreDraftText(
+                session, texts.joined(separator: "\n"), "Restored unsent input from Agents Map", strategy
+            )
+            restoreQueuedFiles(
+                session: session,
+                attachments: direct.flatMap(\.attachments),
+                tags: direct.flatMap(\.taggedFileAttachments)
+            )
+            session.isDirty = true
+            hooks.persistence.scheduleSave(session)
+            hooks.presentation.requestUIRefresh(session, true)
+        }
+    }
+
     private func restoreAllQueuedDraftsForExecutionLocationChange(
         tabID: UUID,
         session: AgentTabSession,
         strategy: DraftRestorationStrategy
     ) {
+        restoreDirectFollowUpsForExecutionLocationChange(session: session, strategy: strategy)
         let claude = session.pendingClaudeSteeringInstructions.filter { $0.runtimeInputAdmission?.ownsCleanup() != false }
         let acp = session.pendingACPSteeringInstructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
         // Files prepend, so the steers' files go last to end up above the queue's, like their text.

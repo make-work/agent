@@ -905,8 +905,16 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     // Direct sends need the originating window's live authority and a fresh idle submission.
     // PendingInstruction cannot retain that proof and may be consumed by a running agent.
     package typealias DirectFollowUp = @Sendable () async -> Void
-    private var directFollowUps: [DirectFollowUp] = []
+    private var directFollowUps: [(message: AgentChatItem?, binding: AgentPersistentSessionBindingIdentity?, submit: DirectFollowUp)] = []
     private var drainingDirectFollowUps = false
+
+    @discardableResult
+    package func takeDirectFollowUps() -> [AgentChatItem] {
+        let waiting = directFollowUps
+        directFollowUps.removeAll()
+        if !waiting.isEmpty { noteMonitorObservationInputsChanged() }
+        return waiting.compactMap { $0.binding == persistentSessionBindingIdentity ? $0.message : nil }
+    }
 
     package var hasDirectFollowUps: Bool {
         drainingDirectFollowUps || !directFollowUps.isEmpty
@@ -916,10 +924,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         directFollowUps.count >= 8
     }
 
-    package func enqueueDirectFollowUp(_ submit: @escaping DirectFollowUp) -> Bool {
+    package func enqueueDirectFollowUp(_ message: AgentChatItem? = nil, submit: @escaping DirectFollowUp) -> Bool {
         guard !directFollowUpQueueIsFull else { return false }
         let wasIdle = !hasDirectFollowUps
-        directFollowUps.append(submit)
+        directFollowUps.append((message, persistentSessionBindingIdentity, submit))
         if wasIdle {
             noteMonitorObservationInputsChanged()
         } else {
@@ -950,8 +958,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             }
             while !directFollowUps.isEmpty, canDrainDirectFollowUps {
                 // Consume before suspension. Even an indeterminate write must never be retried.
-                let submit = directFollowUps.removeFirst()
-                await submit()
+                let entry = directFollowUps.removeFirst()
+                await entry.submit()
             }
         }
     }
