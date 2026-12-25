@@ -282,11 +282,18 @@ extension AgentSessionRuntimeStore.Scope {
 
 extension AgentSessionPersistenceRuntime.CanonicalStorage {
     init(workspaceID: UUID, contexts: DomainContextStore) {
+        self.init(workspaceID: workspaceID, snapshot: contexts.workspaceSnapshot)
+    }
+
+    /// The closure belongs to no actor, so a save that reads a new version decodes it off the main thread.
+    init(workspaceID: UUID, snapshot: @escaping (UUID) async -> DomainWorkspaceSnapshot?) {
         self.init(workspaceID: workspaceID) { id in
-            guard id == workspaceID, let snapshot = await contexts.workspaceSnapshot(id), snapshot.health != .removed,
-                  let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
-                  workspace.id == id else { return nil }
-            return workspace
+            guard id == workspaceID, let first = await snapshot(id) else { return nil }
+            // A rename or move can arrive while a new version is decoded, so the answer comes from
+            // a second read. Both reads normally share one decode.
+            _ = try? WorkspaceModel.sessionWorkspace(from: first.document)
+            guard let newest = await snapshot(id), newest.health != .removed else { return nil }
+            return try? WorkspaceModel.sessionWorkspace(from: newest.document)
         }
     }
 }
