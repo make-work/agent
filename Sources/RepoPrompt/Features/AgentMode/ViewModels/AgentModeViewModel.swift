@@ -1224,7 +1224,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var tabIDsOpeningFromLink: Set<UUID> = []
     var providerSwitchExactOwnerProbe: (@MainActor (TabSession) -> Bool)?
     let windowCloseState = WindowCloseState()
-    static let uiRefreshCoalesceDelayNanos: UInt64 = 75_000_000
     /// The restore service has already loaded and projected all metadata before
     /// it begins yielding preferred rows. Publishing those rows in fixed-size
     /// batches therefore adds no I/O overlap; it only forces the main actor to
@@ -1398,6 +1397,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         setupObservers()
+        ui.screenUpdates.shown
+            .sink { [weak self] in self?.flushPendingUIRefresh() }
+            .store(in: &cancellables)
         runtimeSessionStore.store.writerRunStateChanges
             .sink { [weak self] in self?.refreshSidebarWriters($0) }
             .store(in: &cancellables)
