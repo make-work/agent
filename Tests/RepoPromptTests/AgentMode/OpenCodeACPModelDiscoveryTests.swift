@@ -543,10 +543,9 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
         }
     }
 
-    func testExpiredHeadlessLimitCancelsAndIgnoresDeliveredLatePromptReply() async throws {
+    func testExpiredHeadlessLimitCancelsThePromptAndIgnoresItsLateReply() async throws {
         let (provider, workspace, pidURL) = try makeHeadlessLivenessFixture(scenario: "halt")
-        let lateReply = expectation(description: "The cancelled prompt reply reached the controller")
-        lateReply.assertForOverFulfill = false
+        let cancelSent = expectation(description: "The expired prompt was cancelled")
         let request = ACPRunRequest(
             agentKind: .openCode,
             modelString: nil,
@@ -559,8 +558,11 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
             provider: provider,
             runRequest: request,
             diagnosticSink: { event in
-                if case let .inboundJSON(line) = event, line.contains("\"fixture\": \"cancel-reply\"") {
-                    lateReply.fulfill()
+                if case let .outboundJSON(line) = event,
+                   let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                   message["method"] as? String == "session/cancel"
+                {
+                    cancelSent.fulfill()
                 }
             },
             allowsProviderProcessLaunchForTesting: true
@@ -581,9 +583,8 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
             XCTAssertTrue(error is OpenCodeACPPromptLimit, "Expected the limit failure, got \(error)")
         }
 
-        // The fixture marks the reply it sends in response to session/cancel.
-        // Keep the controller alive until it receives that RPC.
-        await fulfillment(of: [lateReply], timeout: 5)
+        // The fixture answers session/cancel, but the controller stops reading once the prompt has failed.
+        await fulfillment(of: [cancelSent], timeout: 5)
         await controller.shutdown()
         var terminalCount = 0
         for await event in events {

@@ -1,5 +1,6 @@
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptShared
 import XCTest
 
 final class AppNotificationPayloadTests: XCTestCase {
@@ -107,18 +108,19 @@ final class AppNotificationPayloadTests: XCTestCase {
     }
 
     func testStableIdentifiersReplaceRatherThanStack() {
+        let prefix = MCPFilesystemIdentity.current.notificationIdentifierPrefix
         XCTAssertEqual(
             AppNotificationIdentifier.interaction(interactionID),
             AppNotificationIdentifier.interaction(interactionID)
         )
-        XCTAssertEqual(AppNotificationIdentifier.turnComplete(tabID: tabID), "rp.agent.turn.\(tabID.uuidString)")
+        XCTAssertEqual(AppNotificationIdentifier.turnComplete(tabID: tabID), "\(prefix)agent.turn.\(tabID.uuidString)")
         XCTAssertEqual(
             AppNotificationIdentifier.sessionThread(tabID: tabID, sessionID: nil),
-            "rp.agent.session.\(tabID.uuidString)"
+            "\(prefix)agent.session.\(tabID.uuidString)"
         )
         XCTAssertEqual(
             AppNotificationIdentifier.sessionThread(tabID: tabID, sessionID: sessionID),
-            "rp.agent.session.\(sessionID.uuidString)"
+            "\(prefix)agent.session.\(sessionID.uuidString)"
         )
     }
 }

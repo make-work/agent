@@ -247,6 +247,7 @@ final class SessionLinkPlacementIndex {
 
     private func takeSample() async -> Bool {
         remainingSamples -= 1
+        let samplesLeft = remainingSamples
         let (indexed, indexedSequence) = (snapshot, sequence)
         if let store, let reports = windowReports?(indexed) {
             // Asked after the windows were read: if nothing newer exists even now, the index had
@@ -254,8 +255,11 @@ final class SessionLinkPlacementIndex {
             let isCurrent = await store.latestPublicationSequence() == indexedSequence
             guard !Task.isCancelled else { return false }
             let result = Self.compare(indexed, windows: reports, isCurrent: isCurrent)
+            let needsAnotherSample = record(result)
+            // A comparison requested during the wait is about a change this sample did not see.
+            if remainingSamples > samplesLeft { return true }
             // A mismatch first seen by the last sample still gets one more to confirm it.
-            if record(result), remainingSamples > 0 || (remainingSamples == 0 && !unconfirmed.isEmpty) { return true }
+            if needsAnotherSample, remainingSamples > 0 || (remainingSamples == 0 && !unconfirmed.isEmpty) { return true }
             // An absent mismatch only counts as evidence when the windows were actually compared.
             let counts = [
                 reports.count, result.unsettledWindowIDs.count, result.unknownWorkspaceIDs.count, result.differences.count

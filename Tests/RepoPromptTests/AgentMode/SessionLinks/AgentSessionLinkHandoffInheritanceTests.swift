@@ -3476,6 +3476,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             XCTAssertEqual(errors.count, 1, "The real banner entry must not silently drop the existing save failure")
                             if let error = errors.last {
                                 XCTAssertEqual(error.text, phase == "prewrite" ? "Handoff is still preparing this chat's worktree execution location." : String(describing: Fault.write))
+                                // The app publishes new rows when its own background rebuild finishes.
+                                while let refresh = session.derivedTranscriptRefreshTask {
+                                    await refresh.value
+                                }
                                 XCTAssertTrue(vm.transcriptItems.contains { $0.id == error.id }, "The existing captured-session error row must be visibly published")
                             }
                         } else {
