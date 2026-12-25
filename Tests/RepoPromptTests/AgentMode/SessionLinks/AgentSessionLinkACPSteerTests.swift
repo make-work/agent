@@ -3008,6 +3008,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let vm = fixture.viewModel
         let session = fixture.session
         session.selectedAgent = .grokBuild
+        // A send is refused earlier for a provider that is not connected, and tests have no saved connection.
+        try XCTUnwrap(vm.promptManager?.apiSettingsViewModel).isGrokBuildConnected = true
         let links = vm.linkExecutionRuntime
         XCTAssertEqual(links.inputRouting(for: session, hasImages: false).composer, .steer(.acpPrompt))
 
