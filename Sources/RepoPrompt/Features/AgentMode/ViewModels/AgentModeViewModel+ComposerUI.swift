@@ -83,7 +83,7 @@ extension AgentModeViewModel {
             isPreparingInitialWorktree: session.isPreparingInitialWorktree,
             isChangingExecutionLocation: session.isChangingExecutionLocation,
             isOwnedByCurrentViewModel: sessions[session.tabID] === session,
-            claudeEffortLevel: claudeCoordinator.currentClaudeEffortLevel(for: session),
+            claudeEffortLevel: claudeCoordinator.displayedClaudeEffortLevel(for: session),
             canQueueWhileRunning: canQueueComposerMessage(for: session),
             queuedMessages: session.userQueuedComposerMessages {
                 self.canPromoteQueuedComposerMessage($0, for: session)

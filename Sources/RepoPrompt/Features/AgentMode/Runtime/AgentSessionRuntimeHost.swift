@@ -34,6 +34,9 @@ final class AgentSessionRuntimeHost {
 
     let route: MCPHostRouteResources
     private let releaseExecutionRoute: (@MainActor () async -> Void)?
+    #if DEBUG
+        private let usesInjectedTestRouting: Bool
+    #endif
     var routeID: Int {
         route.identity.routeID
     }
@@ -246,6 +249,9 @@ final class AgentSessionRuntimeHost {
         precondition(executionRouteLease == nil || releaseExecutionRoute != nil, "Transfer the execution lease synchronously at acquisition")
         self.route = route
         self.releaseExecutionRoute = releaseExecutionRoute
+        #if DEBUG
+            usesInjectedTestRouting = false
+        #endif
         self.modelRouterSettingsStore = modelRouterSettingsStore
         self.claudeControllerFactory = claudeControllerFactory
         let routeID = route.identity.routeID
@@ -572,8 +578,13 @@ final class AgentSessionRuntimeHost {
         scope.stream.codexCoordinator = codexCoordinator
         precondition(dependencies.windowID == routeID, "Execution must use the composed host route")
         var dependencies = dependencies
-        dependencies.routingOwner = route.identity.kind == .independent ? route : nil
-        if route.identity.kind == .independent {
+        #if DEBUG
+            let ownsRouting = !usesInjectedTestRouting
+        #else
+            let ownsRouting = true
+        #endif
+        dependencies.routingOwner = ownsRouting ? route : nil
+        if ownsRouting {
             dependencies.originatingContextSource = { [weak self, originatingContextSource] in
                 guard let self else { return originatingContextSource }
                 return workspaceActivation == nil ? nil : originatingContextSource
@@ -607,11 +618,13 @@ final class AgentSessionRuntimeHost {
             providerResources: AgentRunProviderComposition,
             runRoutingCleaner: @escaping RunRoutingCleaner, runToolCanceller: @escaping RunToolCanceller,
             activeAgentRunWaitDrain: CodexAgentRunWaitDrain? = nil,
-            providerBindingService: AgentModeProviderBindingService? = nil
+            providerBindingService: AgentModeProviderBindingService? = nil,
+            usesInjectedTestRouting: Bool = false
         ) {
             precondition(!route.isLeaseManaged, "Inject leased hosts through the production initializer")
             self.route = route
             releaseExecutionRoute = nil
+            self.usesInjectedTestRouting = usesInjectedTestRouting
             self.runRoutingCleaner = runRoutingCleaner
             self.runToolCanceller = runToolCanceller
             self.codexCoordinator = codexCoordinator

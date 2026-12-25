@@ -9761,7 +9761,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                     }
                     XCTAssertGreaterThanOrEqual(writes, 2, "Both write and compensating removal failed")
                     XCTAssertEqual(starts, 0)
-                    session.objectWillChange.send()
+                    session.stateChangeSignal.send(())
                     XCTAssertEqual(runtime.test_pendingDecisionCount, 0)
                     XCTAssertEqual(AgentModeViewModel.delegationDecisionOutcome(.blocked(.persistenceIndeterminate)), .indeterminate)
                 } else {
@@ -9791,7 +9791,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                         XCTAssertEqual(starts, 0)
                         XCTAssertEqual(writes, 1)
                         session.mcpFollowUpRunPending = false
-                        session.objectWillChange.send()
+                        session.stateChangeSignal.send(())
                         XCTAssertEqual(runtime.test_pendingDecisionCount, 0)
                     } else {
                         session.mcpFollowUpRunPending = false

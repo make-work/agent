@@ -438,21 +438,18 @@ package final class AgentSessionLinkTurnBudgetWriter: @unchecked Sendable {
 }
 
 /// Process-local sink invoked synchronously when a one-use retained local-composer submission settles.
+@MainActor
 package enum AgentSessionLinkTurnBudgetLocalResetSink {
-    private static let lock = NSLock()
-    private nonisolated(unsafe) static var handler: (@Sendable (UUID, UUID) -> Void)?
+    private static var handler: (@MainActor (UUID, UUID) -> Void)?
 
     @discardableResult
-    package static func setHandler(_ newHandler: (@Sendable (UUID, UUID) -> Void)?) -> (@Sendable (UUID, UUID) -> Void)? {
-        lock.withLock {
-            let previous = handler
-            handler = newHandler
-            return previous
-        }
+    package static func setHandler(_ newHandler: (@MainActor (UUID, UUID) -> Void)?) -> (@MainActor (UUID, UUID) -> Void)? {
+        let previous = handler
+        handler = newHandler
+        return previous
     }
 
     package static func notifySettled(sessionID: UUID, token: UUID) {
-        let current = lock.withLock { handler }
-        current?(sessionID, token)
+        handler?(sessionID, token)
     }
 }

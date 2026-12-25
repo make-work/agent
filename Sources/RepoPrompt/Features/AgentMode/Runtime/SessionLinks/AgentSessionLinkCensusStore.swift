@@ -183,8 +183,17 @@ final class AgentSessionLinkCensusStore {
         }
         if reconcile {
             for session in sessions {
-                observe(session.$parentSessionID.removeDuplicates())
-                session.$runState.map(\.isActive).removeDuplicates().dropFirst()
+                session.parentSessionIDDidChangeSignal
+                    .sink { [weak self] _ in
+                        Task { [weak self] in
+                            self?.rebuild()
+                        }
+                    }.store(in: &subscriptions)
+                session.runStateDidChangeSignal
+                    .map(\.isActive)
+                    .prepend(session.runState.isActive)
+                    .removeDuplicates()
+                    .dropFirst()
                     .sink { [weak self, weak session] _ in
                         Task { [weak self, weak session] in
                             guard let self, let session else { return }

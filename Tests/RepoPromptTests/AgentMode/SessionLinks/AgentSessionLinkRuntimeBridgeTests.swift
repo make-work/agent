@@ -3393,6 +3393,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         var replacement = manager.workspaces
         replacement[0].composeTabs[0].name = "Reloaded creator"
         manager.workspaces = replacement
+        try await AsyncTestWait.waitUntil("reloaded creator name settles") { notifications == 1 }
         XCTAssertEqual(host.candidateReadCount, reads)
         XCTAssertEqual(viewModel.monitorPillPropsByEndpoint, propsBefore)
         XCTAssertEqual(notifications, 1, "Archived/unlinked rows need a settled signal even with equal exact props")
@@ -15979,6 +15980,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
         XCTAssertEqual(catalogNotified, [rootID])
         XCTAssertEqual(scopeDecisions.count, 1)
         XCTAssertNotNil(projector.membershipProof(for: childID, in: granted.grant))
+        XCTAssertEqual(Set(projector.members(of: granted.grant)), [rootID, childID])
         XCTAssertGreaterThan(ancestryLookups, 0)
 
         _ = confirmations.request(

@@ -2,8 +2,8 @@ import Foundation
 import RepoPromptDomainRuntime
 
 /// Owned composer draft, workflow, and pending-attachment state for an `AgentTabSession`.
-/// Kept explicitly separate from authoritative run/persistence/oversight state, and intentionally
-/// NOT `@Published` as a whole so `draftText` keystrokes do not emit `session.objectWillChange`.
+/// Kept explicitly separate from authoritative run/persistence/oversight state so `draftText`
+/// keystrokes never emit session-level change signals; attachment setters signal explicitly.
 @MainActor
 package struct AgentTabSessionComposerState {
     package var hasDraft: Bool {
@@ -125,28 +125,26 @@ package extension AgentTabSession {
             return (notice.id, notice.message)
         }
         set {
-            objectWillChange.send()
             composerState.attachmentNotice = newValue.map { ($0.id, $0.message, bindingTransitionGeneration) }
+            stateChangeSignal.send(())
         }
     }
 
     /// Pending image attachments for the next user turn.
-    /// Emits `objectWillChange` before mutation to preserve `@Published` `willSet` semantics.
     var pendingFileAttachments: [AgentFileAttachment] {
         get { composerState.pendingFileAttachments }
         set {
-            objectWillChange.send()
             composerState.pendingFileAttachments = newValue
+            stateChangeSignal.send(())
         }
     }
 
     /// Pending tagged-file attachments for the next user turn.
-    /// Emits `objectWillChange` before mutation to preserve `@Published` `willSet` semantics.
     var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] {
         get { composerState.pendingTaggedFileAttachments }
         set {
-            objectWillChange.send()
             composerState.pendingTaggedFileAttachments = newValue
+            stateChangeSignal.send(())
         }
     }
 

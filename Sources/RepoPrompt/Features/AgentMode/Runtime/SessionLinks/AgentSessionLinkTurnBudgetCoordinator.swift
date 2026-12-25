@@ -77,7 +77,9 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         previousEffectiveLimit = initialLimit
         cachedEffectiveLimitLock = OSAllocatedUnfairLock(initialState: initialLimit)
         settingsCancellable = resolvedSettings.automaticLinkTurnLimitChanges.sink { [weak self] newLimit in
-            MainActor.assumeIsolated {
+            guard let self else { return }
+            cachedEffectiveLimitLock.withLock { $0 = newLimit }
+            Task { @MainActor [weak self] in
                 self?.handlePolicyChanged(newLimit: newLimit)
             }
         }
@@ -86,15 +88,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     func bind(bridge: AgentSessionLinkRuntimeBridge) {
         self.bridge = bridge
         AgentSessionLinkTurnBudgetLocalResetSink.setHandler { [weak self] sessionID, token in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
-                }
-            } else {
-                Task { @MainActor [weak self] in
-                    self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
-                }
-            }
+            self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
         }
     }
 

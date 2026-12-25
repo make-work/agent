@@ -534,7 +534,9 @@ final class AgentSessionLinkRuntimeBridge {
     var knownTargetEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
     /// Lifecycle coverage only. These endpoints imply neither role nor live rights.
     var knownMessagesEndpoints = AgentSessionLinkIndexedEndpointSet()
-    var cachedMessagesPeersByEndpoint: [DomainAgentSessionLinkEndpointIdentity: [DomainAgentSessionLinkMessagesPeer]] = [:]
+    var cachedMessagesPeersByEndpoint: [DomainAgentSessionLinkEndpointIdentity: [DomainAgentSessionLinkMessagesPeer]] = [:] {
+        didSet { syncSidebarOversightMetadataToPresentation() }
+    }
     let communicationRevisionStore = AgentSessionLinkCommunicationRevisionStore()
     /// Last snapshot accepted for each observed target.
     ///
@@ -609,7 +611,9 @@ final class AgentSessionLinkRuntimeBridge {
         var test_afterMonitorProjection: (@MainActor () async -> Void)?
         /// Fault injection for native tracking tests: hide coherent UI inputs without installing
         /// another catalog or blocking AppKit's nested run loop on an async authority turn.
-        var test_menuCatalogUnavailable = false
+        var test_menuCatalogUnavailable = false {
+            didSet { syncSidebarOversightMetadataToPresentation() }
+        }
 
         /// True while any candidate-presentation work is queued or a sibling task (monitor
         /// repaint, availability notification) is still outstanding.
@@ -824,17 +828,20 @@ final class AgentSessionLinkRuntimeBridge {
         let name = MCPWindowToolName.agentSessionLink
         let enabledLock = OSAllocatedUnfairLock(initialState: tools.isEnabled(name))
         communicationToolEnabled = { enabledLock.withLock { $0 } }
+        let readiness = authority.communicationReadiness
         communicationAvailability = tools.$disabledTools.combineLatest(tools.$globallySuppressedTools)
             .map { disabled, suppressed in disabled.contains(name) || suppressed.contains(name) }
             .removeDuplicates().dropFirst()
             .sink { [weak self] disabled in
                 enabledLock.withLock { $0 = !disabled }
-                // @Published sends in willSet. Fence the proposed loss now; only a
-                // post-set audit of the live store and bindings can restore eligibility.
-                if disabled {
-                    MainActor.assumeIsolated { self?.noteCandidateReadinessChanged(toolDisabled: true) }
-                } else {
-                    Task { @MainActor [weak self] in self?.noteCandidateReadinessChanged() }
+                // @Published sends in willSet. Fence all live inventories synchronously behind
+                // the lock-backed readiness table, then reconcile authority asynchronously.
+                let preSampled = disabled ? readiness.sampleAllWithdrawn() : nil
+                Task { @MainActor [weak self] in
+                    self?.noteCandidateReadinessChanged(
+                        toolDisabled: disabled,
+                        preSampledWithdrawal: preSampled
+                    )
                 }
             }
     }

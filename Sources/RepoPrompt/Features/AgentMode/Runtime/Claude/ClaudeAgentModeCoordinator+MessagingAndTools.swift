@@ -1484,6 +1484,42 @@ extension ClaudeAgentModeCoordinator {
         )
     }
 
+    /// Pure read-only Claude effort resolution for UI snapshots and settings displays.
+    /// Does not mutate `session.selectedClaudeEffortRaw`, mark the session dirty, or schedule saves.
+    func displayedClaudeEffortLevel(for session: AgentTabSession) -> ClaudeCodeEffortLevel {
+        let supported = AgentModelCatalog.supportedClaudeEfforts(
+            forSelectedModelRaw: session.selectedModelRaw,
+            agentKind: session.selectedAgent
+        )
+        if let pinned = Self.validatedMCPPinnedEffort(
+            modelRaw: session.selectedModelRaw,
+            agentKind: session.selectedAgent,
+            pinnedEffortRaw: session.selectedReasoningEffortRaw,
+            isMCPOriginated: session.isMCPOriginated
+        ) {
+            return pinned
+        }
+        if let selected = ClaudeCodeEffortLevel.parse(session.selectedClaudeEffortRaw),
+           supported.contains(selected)
+        {
+            return selected
+        }
+        let stored = providerBindingService?.claudeEffortLevel(
+            forModelRaw: session.selectedModelRaw,
+            agentKind: session.selectedAgent
+        ) ?? ClaudeAgentToolPreferences.effortLevel(
+            forModelRaw: session.selectedModelRaw,
+            agentKind: session.selectedAgent
+        )
+        return Self.resolvedMCPPinnedEffort(
+            modelRaw: session.selectedModelRaw,
+            agentKind: session.selectedAgent,
+            pinnedEffortRaw: session.selectedReasoningEffortRaw,
+            isMCPOriginated: session.isMCPOriginated,
+            stored: stored
+        )
+    }
+
     func currentClaudeEffortLevel(for session: AgentTabSession) -> ClaudeCodeEffortLevel {
         let supported = AgentModelCatalog.supportedClaudeEfforts(
             forSelectedModelRaw: session.selectedModelRaw,
@@ -1504,20 +1540,7 @@ extension ClaudeAgentModeCoordinator {
         {
             return selected
         }
-        let stored = providerBindingService?.claudeEffortLevel(
-            forModelRaw: session.selectedModelRaw,
-            agentKind: session.selectedAgent
-        ) ?? ClaudeAgentToolPreferences.effortLevel(
-            forModelRaw: session.selectedModelRaw,
-            agentKind: session.selectedAgent
-        )
-        let selected = Self.resolvedMCPPinnedEffort(
-            modelRaw: session.selectedModelRaw,
-            agentKind: session.selectedAgent,
-            pinnedEffortRaw: session.selectedReasoningEffortRaw,
-            isMCPOriginated: session.isMCPOriginated,
-            stored: stored
-        )
+        let selected = displayedClaudeEffortLevel(for: session)
         retainClaudeEffort(selected, for: session)
         return selected
     }

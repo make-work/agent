@@ -277,6 +277,26 @@ final class AgentSessionActorTests: XCTestCase {
             XCTAssertTrue(snapshot.onMainThread)
         }
     }
+
+    func testRunExecutesOnSharedAgentSessionActorAndPropagatesErrors() async throws {
+        struct SampleError: Error, Equatable {}
+
+        let expectsOffMain = AgentSessionActor.isRunningOffMain
+        let snapshot = await AgentSessionActor.run {
+            captureContext(for: AgentSessionActor.shared)
+        }
+        XCTAssertTrue(snapshot.onActor)
+        XCTAssertEqual(snapshot.onMainThread, !expectsOffMain)
+
+        do {
+            let _: Int = try await AgentSessionActor.run {
+                throw SampleError()
+            }
+            XCTFail("Expected AgentSessionActor.run to propagate thrown error")
+        } catch is SampleError {
+            // Expected
+        }
+    }
 }
 
 // MARK: - Sendable Test Helpers

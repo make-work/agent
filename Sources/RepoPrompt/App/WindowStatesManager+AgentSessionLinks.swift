@@ -923,13 +923,13 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         onChange: @escaping @MainActor () -> Void
     ) -> AgentSessionLinkObservationToken {
         let publishers = [
-            session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$items.map { _ in () }
+            session.runStateDidChangeSignal.map { _ in () }.eraseToAnyPublisher(),
+            session.itemsDidChangeSignal
                 .throttle(for: .seconds(1), scheduler: DispatchQueue.global(), latest: true).eraseToAnyPublisher(),
             session.monitorObservationSignal.eraseToAnyPublisher()
         ] + session.interactionStatePublishers(includeHookGate: false) + (census.map { [$0] } ?? [])
-        let cancellable = Publishers.MergeMany(publishers).receive(on: DispatchQueue.main).sink { _ in
-            MainActor.assumeIsolated { onChange() }
+        let cancellable = Publishers.MergeMany(publishers).sink { _ in
+            Task { @MainActor in onChange() }
         }
         return AgentSessionLinkObservationToken { cancellable.cancel() }
     }

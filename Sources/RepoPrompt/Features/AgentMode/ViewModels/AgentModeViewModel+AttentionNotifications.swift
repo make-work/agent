@@ -124,16 +124,9 @@ extension AgentModeViewModel {
 
     private static func attentionChangePublisher(for session: TabSession) -> AnyPublisher<Void, Never> {
         Publishers.MergeMany([
-            session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$waitingPrompt.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingAskUser.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingUserInputRequest.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingApproval.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingCodexHookReview.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingPermissionsRequest.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingMCPElicitationRequest.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingApplyEditsReview.map { _ in () }.eraseToAnyPublisher(),
-            session.$pendingWorktreeMergeReview.map { _ in () }.eraseToAnyPublisher()
+            session.runStateDidChangeSignal.map { _ in () }.eraseToAnyPublisher(),
+            session.interactionStateDidChangeSignal.eraseToAnyPublisher(),
+            session.hookGateStateDidChangeSignal.eraseToAnyPublisher()
         ])
         .eraseToAnyPublisher()
     }

@@ -998,8 +998,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             let session = resolved.session
             let key = ObjectIdentifier(session)
             guard detachedSessionObservations[key] == nil else { continue }
-            detachedSessionObservations[key] = session.objectWillChange
-                .map { _ in () }
+            detachedSessionObservations[key] = session.stateChangeSignal
                 .merge(with: session.monitorReadinessChangePublisher)
                 .sink { [weak self] _ in
                     self?.scheduleDetachedObservationPublish()

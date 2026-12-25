@@ -41,11 +41,9 @@ package extension AgentTabSession {
         get { bindingRestoration.restorationReadiness }
         set {
             let oldValue = restorationReadiness
-            if newValue != oldValue {
-                objectWillChange.send()
-            }
             bindingRestoration.restorationReadiness = newValue
             if oldValue != restorationReadiness {
+                stateChangeSignal.send(())
                 noteMonitorObservationInputsChanged()
                 AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
             }

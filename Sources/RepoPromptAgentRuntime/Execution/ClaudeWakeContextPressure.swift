@@ -128,7 +128,7 @@ package struct ClaudeWakeCompactionAdmission: Equatable {
               ClaudeWakeContextPressure.current(for: session) == pressure,
               wakeIsStillEligible()
         else { return false }
-        let resolvedThreshold = thresholdPercent ?? self.thresholdPercent ?? GlobalSettingsStore.shared.claudeWakeCompactionThresholdPercent()
+        let resolvedThreshold = thresholdPercent ?? self.thresholdPercent ?? GlobalSettingsStore.sharedSessionSettings().claudeWakeCompactionThresholdPercent
         return pressure.isHigh(thresholdPercent: resolvedThreshold, pendingOverseerMessageBytes: pendingOverseerMessageBytes)
     }
 }

@@ -173,8 +173,7 @@ final class DelegationScopeRuntime {
     private(set) lazy var authorization = OverseerAuthorizationEngine(scopes: self)
 
     /// Bumped on every authority change so presentation can refresh.
-    /// Transitional `@Published` kept solely for `OperatorPresence` (`$revision`) until 3B switches it.
-    @Published private(set) var revision: UInt64 = 0 {
+    private(set) var revision: UInt64 = 0 {
         didSet { publishScopePresentation() }
     }
 
@@ -1476,7 +1475,7 @@ final class DelegationScopeRuntime {
             // Runtime settlement (terminal barrier, composer claim, hydration and queued
             // follow-up) is not an @Published UI edit. Observe its existing readiness channel
             // as well, or a notice refused during publication can remain parked forever.
-            let observation = session.objectWillChange.map { _ in () }
+            let observation = session.stateChangeSignal
                 .merge(with: session.monitorReadinessChangePublisher)
                 .sink { [weak self, weak session] _ in
                     Task { @MainActor [weak self, weak session] in

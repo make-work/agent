@@ -458,7 +458,7 @@ extension AgentModeViewModel {
             selectedAgent: session.selectedAgent,
             selectedModelRaw: session.selectedModelRaw,
             claudeEffortLevel: session.selectedAgent.usesClaudeTooling
-                ? claudeCoordinator.currentClaudeEffortLevel(for: session) : nil,
+                ? claudeCoordinator.displayedClaudeEffortLevel(for: session) : nil,
             permissionProfile: session.permissionProfile,
             isSubagent: usesSubagentPolicy,
             externallyManagedReason: externallyManagedReason

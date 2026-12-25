@@ -429,7 +429,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
 
         private struct PickerStablePresentationControl: View {
             @ObservedObject var viewModel: AgentModeViewModel
-            @ObservedObject var session: AgentTabSession
+            let session: AgentTabSession
 
             var body: some View {
                 Color.clear.sheet(isPresented: Binding(

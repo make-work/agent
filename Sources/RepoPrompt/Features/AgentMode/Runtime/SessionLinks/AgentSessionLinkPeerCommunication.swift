@@ -602,6 +602,7 @@ enum AgentSessionLinkPeerCommunication {
             )
             store.remainingRetryPassesByEndpoint.removeValue(forKey: endpoint)
         }
+        bridge.syncSidebarOversightMetadataToPresentation()
     }
 
     private static func consumeCrossPathRetryBudget(

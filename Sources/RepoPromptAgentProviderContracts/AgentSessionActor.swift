@@ -102,6 +102,21 @@ public actor AgentSessionActor {
         try await operation(self)
     }
 
+    /// Executes a synchronous operation isolated to `@AgentSessionActor`.
+    public static func run<T: Sendable>(
+        resultType _: T.Type = T.self,
+        body: @AgentSessionActor @Sendable () throws -> T
+    ) async rethrows -> T {
+        try await _runOnActor(body)
+    }
+
+    @AgentSessionActor
+    private static func _runOnActor<T>(
+        _ body: @AgentSessionActor () throws -> T
+    ) rethrows -> T {
+        try body()
+    }
+
     /// Resolves the hidden launch setting from explicit launch inputs.
     /// Precedence: launch argument > environment variable > default (`true`).
     package static func resolveOffMainLaunchSetting(

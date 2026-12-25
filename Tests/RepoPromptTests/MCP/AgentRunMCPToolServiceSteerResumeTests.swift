@@ -112,7 +112,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertNil(deliveredText)
         XCTAssertEqual(runtime.test_pendingDecisionCount, 1)
         var uiChanges = 0
-        let observation = session.objectWillChange.sink { uiChanges += 1 }
+        let observation = session.stateChangeSignal.sink { uiChanges += 1 }
         session.runLifecycle.completeTerminalCommit()
         XCTAssertEqual(uiChanges, 0, "Lifecycle settlement is not a presentation publication")
         observation.cancel()

@@ -291,6 +291,8 @@ extension AgentSessionLinkRuntimeBridge {
                 }
             }
         }
+        var sparseUpdatedCandidates: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] = [:]
+        var sparseRemovedEndpoints = removed
         for endpoint in endpoints {
             guard !isFrozenForTermination, self.host === host else { return }
             // Re-read exact ownership after the authority hop; a displaced endpoint cannot clear
@@ -299,8 +301,12 @@ extension AgentSessionLinkRuntimeBridge {
                   let inputs = snapshot.inputs[endpoint]
             else {
                 projectedEndpoints.remove(endpoint)
+                if host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) == nil {
+                    sparseRemovedEndpoints.insert(endpoint)
+                }
                 continue
             }
+            sparseUpdatedCandidates[endpoint] = candidate
             let projection = await makeProjection(
                 for: candidate,
                 inputs: inputs,
@@ -327,6 +333,11 @@ extension AgentSessionLinkRuntimeBridge {
                 projectedEndpoints.remove(endpoint)
             }
         }
+        if scope.isFull {
+            publishSidebarOversightPresentation(replacingCandidates: fullCandidates, mergingCandidates: fullMap)
+        } else {
+            publishSidebarOversightPresentation(mergingCandidates: sparseUpdatedCandidates, removingEndpoints: sparseRemovedEndpoints)
+        }
         if availabilityChanged { notifyCandidateAvailabilityChanged() }
         // A missing observer cannot reconcile its last-link projection. Retire that exact queue
         // even during sparse refreshes, looking up only existing reducer owners through the host index.
@@ -345,6 +356,7 @@ extension AgentSessionLinkRuntimeBridge {
         guard menuCatalog != nil else { return }
         menuCatalog = nil
         sidebarObserverIndex = nil
+        syncSidebarOversightMetadataToPresentation()
         notifyCandidateAvailabilityChanged()
     }
 
@@ -1076,7 +1088,9 @@ extension AgentSessionLinkRuntimeBridge {
         candidatePresentationRefreshPending = false
         guard !isFrozenForTermination, let host else { return }
         // Keep creator-name publication with its existing owner; it is not menu materialization.
-        settleCreatorNames(host.agentSessionLinkCandidates())
+        let candidates = host.agentSessionLinkCandidates()
+        settleCreatorNames(candidates)
+        publishSidebarOversightPresentation(replacingCandidates: candidates)
         requestMonitorProjectionRefresh(forExactObserverEndpoints: menuCatalog?.endpoints ?? [])
         notifyCandidateAvailabilityChanged()
     }
