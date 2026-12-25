@@ -243,7 +243,7 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
         func testCallQueuedBeforeTheSwitchIsRefusedWhenItsTurnComes() async throws {
             let settings = GlobalSettingsStore.shared
             settings.setFeatures([.history: true])
-            defer { settings.setFeatures([.history: true]) }
+            defer { settings.setFeatures([.history: false]) }
             try await withPhysicalAndIndependentClients { physical, _ in
                 let manager = ServerNetworkManager.shared
                 // The call has passed the arrival check and is about to wait for its turn.
