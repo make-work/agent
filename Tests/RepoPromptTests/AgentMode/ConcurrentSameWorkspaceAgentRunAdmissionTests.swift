@@ -1582,7 +1582,8 @@ import XCTest
 
         private enum MainThreadLoadMode: String, CaseIterable {
             case normal
-            /// The same streamed work, with no window content to update or draw.
+            /// The same windows and streamed work, with nothing in the windows to update or draw. The windows
+            /// stay attached, because without one the app does every refresh at once instead of holding it back.
             case withoutDrawing
             /// The same windows on screen, with nothing streaming.
             case withoutEvents
@@ -1755,7 +1756,10 @@ import XCTest
         }
 
         /// Hosts the app's window content and toolbar. Three windows stay on screen; the rest are hidden after their first layout.
-        private func showLoadWindows(_ windows: [LoadWindow]) -> [(window: NSWindow, host: MainWindowSceneHost)] {
+        private func showLoadWindows(
+            _ windows: [LoadWindow],
+            drawsContent: Bool
+        ) -> [(window: NSWindow, host: MainWindowSceneHost)] {
             windows.enumerated().map { index, load in
                 let host = MainWindowSceneHost(state: load.state)
                 let size = NSSize(width: 1460, height: 830)
@@ -1769,7 +1773,9 @@ import XCTest
                 window.isRestorable = false
                 window.tabbingMode = .disallowed
                 host.attachWindow(window)
-                window.contentView = NSHostingView(rootView: WindowActivationBenchmarkTests.Root(host: host, state: load.state))
+                if drawsContent {
+                    window.contentView = NSHostingView(rootView: WindowActivationBenchmarkTests.Root(host: host, state: load.state))
+                }
                 window.setContentSize(size)
                 let staysOnScreen = index < 3
                 window.alphaValue = staysOnScreen ? 1 : 0
@@ -1809,7 +1815,8 @@ import XCTest
         ) async throws -> [String: Double] {
             let limit = limitMainThreadLoadStep(seconds: 300)
             defer { limit.cancel() }
-            let shown = mode == .withoutDrawing ? [] : showLoadWindows(windows)
+            let drawsContent = mode != .withoutDrawing
+            let shown = showLoadWindows(windows, drawsContent: drawsContent)
             defer {
                 for (window, host) in shown {
                     host.attachWindow(nil)
@@ -1837,10 +1844,14 @@ import XCTest
             await replayLoad(streaming, isWarmup: true)
             try await Task.sleep(for: .seconds(2)) // Leaves setup work out of the recording.
             for (index, entry) in shown.enumerated() {
+                XCTAssertEqual(entry.window.occlusionState.contains(.visible), index < 3, "Window \(index) visibility")
+                let updates = windows[index].state.agentModeViewModel.ui.screenUpdates
+                XCTAssertTrue(updates.hasWindow, "Window \(index) is not attached")
+                XCTAssertEqual(updates.isWindowHidden, index >= 3, "Window \(index) holds back its updates")
+                guard drawsContent else { continue }
                 // Without these checks an onboarding screen or a covered window could pass for real drawing.
                 XCTAssertNotNil(AgentM10DResponsivenessDiagnosticsTests.findComposerTextView(in: entry.window.contentView), "Window \(index) shows no composer")
                 XCTAssertFalse(entry.window.toolbar?.items.isEmpty ?? true, "Window \(index) has no toolbar items")
-                XCTAssertEqual(entry.window.occlusionState.contains(.visible), index < 3, "Window \(index) visibility")
             }
 
             var load = 0.0
