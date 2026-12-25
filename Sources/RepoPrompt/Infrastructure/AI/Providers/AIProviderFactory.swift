@@ -17,6 +17,13 @@ extension OptionalFeatureSnapshot {
     }
 }
 
+extension AgentProviderKind {
+    /// What to tell the user if this agent's provider is switched off, or `nil` if it may be used.
+    var switchedOffMessage: String? {
+        optionalFeature.flatMap { GlobalSettingsStore.sharedOptionalFeatures().refusal(for: $0) }
+    }
+}
+
 class AIProviderFactory {
     /// Installed once by the app composition root; Infrastructure must not construct
     /// the app-side recorder itself (that would be a wrong-way edge into Features).

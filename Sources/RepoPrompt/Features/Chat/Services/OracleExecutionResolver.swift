@@ -226,7 +226,10 @@ enum OracleExecutionResolutionError: LocalizedError, Equatable {
         case let .invalidModel(presetName, laneIndex, modelID):
             "\(laneDescription(presetName: presetName, laneIndex: laneIndex)) uses unknown model '\(modelID)'."
         case let .unavailableModel(presetName, laneIndex, model):
-            "\(laneDescription(presetName: presetName, laneIndex: laneIndex)) uses unavailable model '\(model.displayName)'."
+            [
+                "\(laneDescription(presetName: presetName, laneIndex: laneIndex)) uses unavailable model '\(model.displayName)'.",
+                switchedOffMessage(for: model)
+            ].compactMap(\.self).joined(separator: " ")
         case let .missingMappedChatPreset(presetName, mappingID):
             "Model preset '\(presetName)' maps to missing Chat Preset \(mappingID.uuidString)."
         case let .missingConversationChatPreset(id):
@@ -238,6 +241,12 @@ enum OracleExecutionResolutionError: LocalizedError, Equatable {
         case .missingContextBuilderUISelection:
             "Context Builder UI selection is incomplete."
         }
+    }
+
+    private func switchedOffMessage(for model: AIModel) -> String? {
+        let feature = ClaudeCodeAIModelCatalog.compatibleBackendDescriptor(for: model) == nil
+            ? model.providerType.optionalFeature : .compatibleBackends
+        return feature.flatMap { GlobalSettingsStore.sharedOptionalFeatures().refusal(for: $0) }
     }
 
     private func laneDescription(presetName: String?, laneIndex: Int) -> String {

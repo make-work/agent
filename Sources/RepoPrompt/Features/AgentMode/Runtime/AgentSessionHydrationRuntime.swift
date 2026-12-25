@@ -166,7 +166,10 @@ enum AgentSessionHydrationRuntime {
             effort = CodexReasoningEffort.parse(persisted.agentReasoningEffort)?.rawValue
                 ?? CodexModelSpecifier(raw: raw).reasoningEffort?.rawValue
         }
-        if !AgentModelCatalog.isValid(rawModel: model, for: agent, availability: availability, codexDynamicModels: codexDynamicModels) {
+        // A provider that is switched off has no valid models. Its chats keep what they saved.
+        if agent.switchedOffMessage == nil,
+           !AgentModelCatalog.isValid(rawModel: model, for: agent, availability: availability, codexDynamicModels: codexDynamicModels)
+        {
             model = AgentModelCatalog.defaultModelRaw(for: agent, availability: availability, codexDynamicModels: codexDynamicModels)
         }
         return .init(agent: agent, modelRaw: model, explicitReasoningEffortRaw: effort)

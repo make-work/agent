@@ -205,7 +205,7 @@ enum AgentHeadlessHumanTurnRunner {
         }
         let availability = host.workspaceActivation?.modelAvailability ?? .current
         guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: availability) else {
-            return "\(session.selectedAgent.displayName) is currently unavailable."
+            return session.selectedAgent.switchedOffMessage ?? "\(session.selectedAgent.displayName) is currently unavailable."
         }
         if session.stopState.isStopping(binding: session.persistentSessionBindingIdentity) {
             return "Stopping this run…"

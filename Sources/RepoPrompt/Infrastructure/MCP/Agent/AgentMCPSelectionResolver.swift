@@ -121,6 +121,10 @@ enum AgentMCPSelectionResolver {
             )
         }
 
+        if let message = agent.switchedOffMessage {
+            throw MCPError.invalidParams(message)
+        }
+
         guard AgentModelCatalog.isAgentAvailable(agent, availability: availability) else {
             throw MCPError.invalidParams(
                 "Agent '\(parsed.agentRaw)' is currently unavailable."
@@ -161,6 +165,12 @@ enum AgentMCPSelectionResolver {
                 )
             }
             return (providerSelection, [], false)
+        }
+        // The pin is the user's choice, so the role never moves to another provider by itself.
+        if let message = MCPAgentRoleDefaultsService.switchedOffMessage(
+            for: role, overrides: GlobalSettingsStore.shared.mcpAgentRoleOverrides(workspaceID: workspaceID)
+        ) {
+            throw MCPError.invalidParams(message)
         }
         if let resolution = MCPAgentRoleDefaultsService.effectiveSelection(
             for: role,

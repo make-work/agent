@@ -6,6 +6,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptSettingsCore
 
 extension AgentSessionRuntimeStore.Scope {
     /// Provider events enter through the canonical scope, never through a presenter callback.
@@ -31,7 +32,7 @@ final class AgentModeRunService {
     private let codexRunner: CodexIntegratedAgentModeRunner
     private let claudeRunner: ClaudeIntegratedAgentModeRunner
     private let acpRunner: ACPIntegratedAgentModeRunner
-    private let terminalCommitBarrier: AgentRunTerminalCommitBarrier
+    let terminalCommitBarrier: AgentRunTerminalCommitBarrier
 
     /// Capture before suspension. The barrier remains the producer owner; a host drain retains
     /// this receipt rather than looking up a later run's teardown by tab ID.
@@ -232,7 +233,8 @@ final class AgentModeRunService {
               listener.runtimeFailure == nil,
               !session.runLifecycle.terminalCommitInProgress,
               !session.runState.isActive, session.agentTask == nil,
-              queueAllowsAdoption(), session.operationAdmissionFailureMessage == nil
+              queueAllowsAdoption(), session.operationAdmissionFailureMessage == nil,
+              session.selectedAgent.switchedOffMessage == nil
         else { return listener.subscription != nil ? .accepted : .refused(writer) }
         let prepared = await writer.scope.mcp.prepareClaudeProviderEpoch(command: command, fence: fence)
         if let refusal = admissionRefusal() { return refusal }
@@ -376,6 +378,8 @@ final class AgentModeRunService {
         }
         let workspacePath: String?
         do {
+            // A queued turn can outlive the switch it was sent under. Its text goes back to the user.
+            try GlobalSettingsStore.sharedOptionalFeatures().require(selectedAgent.optionalFeature)
             workspacePath = try workspace.resolve(bindings: session.worktreeBindings)
         } catch {
             let message = AgentRunExecutionContracts.providerStartupFailureMessage(for: error)

@@ -21,10 +21,14 @@ package protocol CodexHookApprovalSettingsProviding {
 /// Windows use WindowSettingsManager to maintain local overlays.
 @MainActor
 package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding {
-    package static let shared = GlobalSettingsStore(
-        optionalFeaturesLock: sharedOptionalFeaturesLock,
-        featureEvidence: sharedFeatureEvidence
-    )
+    package static let shared: GlobalSettingsStore = {
+        let store = GlobalSettingsStore(optionalFeaturesLock: sharedOptionalFeaturesLock)
+        if SettingsProcessEnvironment.isUnitTestProcess {
+            // A test process always has a new profile, but most suites expect every provider.
+            store.setFeatures(Dictionary(uniqueKeysWithValues: OptionalFeature.allCases.filter(\.isProvider).map { ($0, true) }))
+        }
+        return store
+    }()
 
     /// App composition installs a synchronous adapter before settings-driven feature work.
     /// Events are emitted at the original memory/write boundary, including commit=false.
@@ -142,7 +146,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     package private(set) lazy var optionalToolbarButtonChanges = optionalToolbarButtonsSubject.eraseToAnyPublisher()
 
     private let optionalFeaturesLock: OSAllocatedUnfairLock<OptionalFeatureSnapshot>
-    private var featureEvidence: [OptionalFeature: Bool]
     private let optionalFeaturesSubject = PassthroughSubject<OptionalFeatureSnapshot, Never>()
     package private(set) lazy var optionalFeatureChanges = optionalFeaturesSubject.eraseToAnyPublisher()
 
@@ -178,12 +181,10 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         defaults: UserDefaults? = nil,
         fileStore: GlobalSettingsFileStoring = GlobalSettingsFileStore(),
         optionalFeaturesLock: OSAllocatedUnfairLock<OptionalFeatureSnapshot> = .init(initialState: .init()),
-        featureEvidence: [OptionalFeature: Bool] = [:],
         invalidAgentModelsProfileAssertion: @escaping (String) -> Void = { assertionFailure($0) }
     ) {
         self.defaults = defaults ?? Self.defaultUserDefaults
         self.optionalFeaturesLock = optionalFeaturesLock
-        self.featureEvidence = featureEvidence
         persistence = GlobalSettingsPersistence(fileStore: fileStore)
         self.invalidAgentModelsProfileAssertion = invalidAgentModelsProfileAssertion
         load()
@@ -1722,16 +1723,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         sharedOptionalFeaturesLock.withLock { $0 }
     }
 
-    private nonisolated static let sharedOptionalFeaturesLock = OSAllocatedUnfairLock(
-        initialState: OptionalFeatureSnapshot(evidence: sharedFeatureEvidence)
-    )
-
-    /// Most suites predate the provider switches, so a test process starts as a profile that uses
-    /// every provider. Tests of the real defaults build their own store.
-    private nonisolated static let sharedFeatureEvidence: [OptionalFeature: Bool] =
-        SettingsProcessEnvironment.isUnitTestProcess
-            ? Dictionary(uniqueKeysWithValues: OptionalFeature.allCases.filter(\.isProvider).map { ($0, true) })
-            : [:]
+    private nonisolated static let sharedOptionalFeaturesLock = OSAllocatedUnfairLock(initialState: OptionalFeatureSnapshot())
 
     /// The user's saved choice, or `nil` if they have not made one.
     package func storedFeatureChoice(_ feature: OptionalFeature) -> Bool? {
@@ -1757,12 +1749,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         refreshOptionalFeatures()
     }
 
-    /// Notes whether providers appear to be in use. Kept in memory for this process only.
-    package func recordEvidence(_ evidence: [OptionalFeature: Bool]) {
-        featureEvidence.merge(evidence) { _, new in new }
-        refreshOptionalFeatures()
-    }
-
     /// These two switches predate the `features` group. They stay in user defaults so that an older
     /// build never reopens the remote gateway from a stale value.
     static func legacyFeatureDefaultsKey(_ feature: OptionalFeature) -> String? {
@@ -1778,7 +1764,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             $0[$1] = storedFeatureChoice($1)
         }
         let current = optionalFeatures()
-        let updated = current.updated(stored: stored, evidence: featureEvidence)
+        let updated = current.updated(stored: stored)
         guard updated != current else { return }
         objectWillChange.send()
         optionalFeaturesLock.withLock { $0 = updated }

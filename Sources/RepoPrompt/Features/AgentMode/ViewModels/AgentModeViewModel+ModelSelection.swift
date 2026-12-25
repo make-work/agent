@@ -671,6 +671,7 @@ extension AgentModeViewModel {
     }
 
     func unavailableAgentMessage(for agent: AgentProviderKind) -> String {
+        if let message = agent.switchedOffMessage { return message }
         if hasAvailableAgentProviders {
             return "\(agent.displayName) is not connected. Fork or start a new chat to switch providers, or connect it in Settings."
         }

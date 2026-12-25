@@ -118,7 +118,7 @@ enum AgentComposerProjection {
             isGlobalModelRouterControllingFreshTask: router,
             automaticRouterServiceName: routerID.flatMap { vm?.modelRouterRuntime?.serviceDisplayNamesByID[$0] },
             autoEffortServiceName: autoEffort.enabled ? autoEffort.selectedBackendID.flatMap { vm?.modelRouterRuntime?.serviceDisplayNamesByID[$0] } ?? "Unavailable service" : nil,
-            unavailableSelectedAgentMessage: current ? vm?.unavailableSelectedAgentMessage : (available ? nil : "Connect \(agent.displayName) in Settings before sending."),
+            unavailableSelectedAgentMessage: current ? vm?.unavailableSelectedAgentMessage : (available ? nil : agent.switchedOffMessage ?? "Connect \(agent.displayName) in Settings before sending."),
             selectedAgent: agent, selectedModelRaw: model,
             selectedModelDisplayName: current ? (vm?.selectedModelDisplayName ?? model) : (vm?.inputBarModelDisplayName(rawModel: model, agentKind: agent) ?? model),
             selectedReasoningEffortRaw: effort,
