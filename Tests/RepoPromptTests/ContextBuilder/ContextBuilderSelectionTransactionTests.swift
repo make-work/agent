@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -68,7 +69,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
         let runID = UUID()
         let generation = await MCPRoutingWaiter.registerOwned(runID: runID)
         addTeardownBlock { await MCPRoutingWaiter.cleanup(runID: runID, generation: generation) }
-        let lease = MCPBootstrapLease(
+        let lease = await MCPBootstrapLease(
             spec: .agentMode(tabID: UUID(), runID: runID, gateID: UUID(), windowID: 42, agent: .codexExec),
             mcpServerEnabler: {
                 XCTFail("An explicit context without an owner must fail before enabling the server")
@@ -90,7 +91,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
         let manager = ServerNetworkManager.shared
         let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
         let runID = UUID(), tabID = UUID()
-        let spec = MCPBootstrapLeaseSpec.agentMode(
+        let spec = await MCPBootstrapLeaseSpec.agentMode(
             tabID: tabID, runID: runID, gateID: UUID(), windowID: route.identity.routeID, agent: .codexExec
         )
         let originalCommandIsCurrent = OSAllocatedUnfairLock(initialState: true)
@@ -127,7 +128,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
         await manager.cleanupRunRoutingState(ownedBy: firstReceipt)
         let waiterAfterRepeatedProcessCleanup = await MCPRoutingWaiter.generation(runID: runID)
         XCTAssertEqual(waiterAfterRepeatedProcessCleanup, originalGeneration)
-        let replacementSpec = MCPBootstrapLeaseSpec.agentMode(
+        let replacementSpec = await MCPBootstrapLeaseSpec.agentMode(
             tabID: tabID, runID: runID, gateID: UUID(), windowID: route.identity.routeID, agent: .codexExec
         )
         let replacement = MCPBootstrapLease(spec: replacementSpec, routingOwner: route)
@@ -179,7 +180,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
             return true
         }
         let cancellationObserved = expectation(description: "lifetime cleanup stopped originating acquisition")
-        let original = MCPBootstrapLease(
+        let original = await MCPBootstrapLease(
             spec: .agentMode(tabID: tabID, runID: runID, gateID: UUID(), windowID: route.identity.routeID, agent: .codexExec),
             mcpServerEnabler: {
                 await withTaskCancellationHandler {
@@ -192,7 +193,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
         )
         let acquisition = Task { await original.acquire() }
         await gate.waitUntilEntered()
-        let successor = MCPBootstrapLease(
+        let successor = await MCPBootstrapLease(
             spec: .agentMode(tabID: tabID, runID: runID, gateID: UUID(), windowID: route.identity.routeID, agent: .codexExec),
             routingOwner: route
         )
@@ -405,7 +406,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
             promptText: "", selection: .init(), selectedMetaPromptIDs: [], tabName: "Host",
             runID: nil, explicitlyBound: true
         )
-        owner.publishBinding(connectionID: connectionID, context: context)
+        await owner.publishBinding(connectionID: connectionID, context: context)
         await owner.settleRoutingPublications()
         let published = await runtime.routingCoordinator.snapshot()
         let receipt = try XCTUnwrap(published.connections.first { $0.registration.connectionID == connectionID }?.registration)
@@ -415,7 +416,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
         let successor = try XCTUnwrap(replacement.snapshot.connections.first { $0.registration.connectionID == connectionID }?.registration)
         XCTAssertNotEqual(successor, receipt)
         let pendingConnection = UUID()
-        owner.publishBinding(connectionID: pendingConnection, context: context)
+        await owner.publishBinding(connectionID: pendingConnection, context: context)
         await owner.closeDomainRoute()
         await owner.closeDomainRoute()
         let final = await runtime.routingCoordinator.snapshot()
@@ -474,7 +475,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
                     tabID: UUID(), windowID: routeID, workspaceID: nil, promptText: "", selection: .init(),
                     selectedMetaPromptIDs: [], tabName: "Host", runID: runID, explicitlyBound: true
                 )
-                owner.publishBinding(connectionID: connectionID, context: context)
+                await owner.publishBinding(connectionID: connectionID, context: context)
                 await owner.settleRoutingPublications()
                 let originalConnection = try await runtime.routingCoordinator.currentRegistration(connectionID: connectionID)
 
@@ -484,7 +485,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
                 _ = await successor.ensureRegistered(workspaceID: nil, contextID: nil, revision: 0)
                 let successorHandle = try await successor.registerCatalog(catalog())
                 _ = await runtime.routingCoordinator.unregisterConnection(originalConnection, operationID: UUID())
-                successor.publishBinding(connectionID: connectionID, context: context)
+                await successor.publishBinding(connectionID: connectionID, context: context)
                 await successor.settleRoutingPublications()
                 let replacementConnection = try await runtime.routingCoordinator.currentRegistration(connectionID: connectionID)
                 XCTAssertNotEqual(originalConnection, replacementConnection)
@@ -943,6 +944,7 @@ final class MCPRunRouteBindingsTests: XCTestCase {
         XCTAssertNil(routes.connectionIDByRunID[runID])
     }
 
+    @AgentSessionActor
     func testRuntimeRetainsSameMappingStorageWithoutPresentation() throws {
         let scope = AgentSessionRuntimeStore().makeScope()
         var lifetime: MCPRunRouteBindings.OwnerLifetime? = .init()
@@ -1249,21 +1251,25 @@ final class ContextBuilderSelectionTransactionTests: XCTestCase {
                         let registration = try XCTUnwrap(currentProcess)
                         let currentRegistrar = CodexAppServerClient.ExpectedAgentPIDRegistrar.serverNetworkManager(registration: b)
                         var didTransfer = false
-                        route.test_afterProcessConnectionTransfer = { tentative in
-                            didTransfer = true
-                            XCTAssertEqual(route.runRouteBindings.cleanupOwnership(for: fixture.connectionID)?.policyID, tentative.policyID)
-                            XCTAssertNotEqual(tentative.policyID, b.policyID)
-                            await originalPIDRegistrar.clear(pid, clientName, fixture.runID)
-                            if reregister { await currentRegistrar.register(pid, clientName, fixture.runID) }
-                            let duringTransfer = await manager.debugExpectedAgentPIDs(for: clientName, runID: fixture.runID)
-                            XCTAssertEqual(duringTransfer, reregister ? [pid] : [])
+                        await AgentSessionActor.run {
+                            route.test_afterProcessConnectionTransfer = { tentative in
+                                await MainActor.run { didTransfer = true }
+                                XCTAssertEqual(route.runRouteBindings.cleanupOwnership(for: fixture.connectionID)?.policyID, tentative.policyID)
+                                XCTAssertNotEqual(tentative.policyID, b.policyID)
+                                await originalPIDRegistrar.clear(pid, clientName, fixture.runID)
+                                if reregister { await currentRegistrar.register(pid, clientName, fixture.runID) }
+                                let duringTransfer = await manager.debugExpectedAgentPIDs(for: clientName, runID: fixture.runID)
+                                XCTAssertEqual(duringTransfer, reregister ? [pid] : [])
+                            }
                         }
                         let rejected = await manager.installClientConnectionPolicy(
                             for: clientName, windowID: route.identity.routeID, restrictedTools: [], tabID: fixture.tabID,
                             runID: fixture.runID, purpose: .agentModeRun, requiresExpectedAgentPID: true,
                             routingOwner: route, reusingProcess: registration
                         )
-                        route.test_afterProcessConnectionTransfer = nil
+                        await AgentSessionActor.run {
+                            route.test_afterProcessConnectionTransfer = nil
+                        }
                         XCTAssertTrue(didTransfer, "Must exercise the actual cross-actor transfer, not an earlier refusal")
                         XCTAssertNil(rejected, "PID membership and provenance must remain current across the transfer hop")
                         let afterTransfer = await manager.debugExpectedAgentPIDs(for: clientName, runID: fixture.runID)
@@ -1411,7 +1417,9 @@ final class ContextBuilderSelectionTransactionTests: XCTestCase {
         let fixture = try await makeFixture(name: "cursor-initialize-name")
         defer { fixture.cleanup() }
         let server = fixture.window.mcpServer
-        XCTAssertTrue(fixture.window.agentModeViewModel.runtimeHost.route === server.routeResources)
+        let vm = fixture.window.agentModeViewModel
+        let vmRoute = await AgentSessionActor.run { vm.test_runtimeHost.route }
+        XCTAssertTrue(vmRoute === server.routeResources)
         let selection = StoredSelection(selectedPaths: [fixture.fileA.path])
         try await fixture.seedCanonical(selection)
         let activeTabID = fixture.window.workspaceManager.activeWorkspace?.activeComposeTabID
