@@ -48,6 +48,15 @@ import XCTest
                     XCTAssertEqual(host.userTokenStats?.files, window.userTokenStats?.files)
                     XCTAssertEqual(host.selection?.copyPresetProjection, window.selection?.copyPresetProjection)
                 }
+
+                let saved = StoredSelection(manualCodemapPaths: [content], codemapAutoEnabled: false)
+                snapshot.selection = saved
+                let capture = CapturedSelectionContext(config: vm.resolvePromptContext(BuiltInCopyPresets.standard, custom: .init()), metaText: "", missingMeta: false, duplicatePrompt: false, onlyIncludeSelectedRoots: true)
+                let host = try await capture.render(selection: saved, prompt: "", tabID: driver.tabID, files: store, lookup: context.lookupContext, reviewGitContext: context.reviewGitContext, include: ["selection"], display: .relative)
+                let window = try await driver.window.mcpServer.buildTabWorkspaceContext(context: snapshot, include: ["selection"], display: .relative)
+                let notice = "1 saved code-map entry ignored; code maps were removed"
+                XCTAssertEqual(host.tokenStatsNote, notice)
+                XCTAssertEqual(window.tokenStatsNote, notice)
             }
         }
 

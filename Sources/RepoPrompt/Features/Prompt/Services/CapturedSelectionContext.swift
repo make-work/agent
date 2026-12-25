@@ -87,7 +87,7 @@ struct CapturedSelectionContext {
                 refreshPending: false,
                 incompleteComponents: incomplete.isEmpty ? nil : incomplete
             )
-            var notes: [String] = []
+            var notes = MCPSelectionArguments.ignoredCodeMapNotice(for: selection)
             if !missing.isEmpty { notes.append("Unavailable selected paths: " + missing.joined(separator: ", ")) }
             if !incomplete.isEmpty { notes.append("Partial token estimate for " + incomplete.joined(separator: ", ")) }
             let contentTokens = (selected.summary?.fullTokens ?? 0) + (selected.summary?.sliceTokens ?? 0)
@@ -112,7 +112,7 @@ struct CapturedSelectionContext {
 }
 
 extension ToolResultDTOs.PromptContextDTO {
-    func selectionReply(status: String, invalid: [String]) -> ToolResultDTOs.SelectionReply {
+    func selectionReply(status: String, invalid: [String] = []) -> ToolResultDTOs.SelectionReply {
         let diagnostics = invalid + [tokenStatsNote].compactMap(\.self)
         return .init(
             files: selection?.files,

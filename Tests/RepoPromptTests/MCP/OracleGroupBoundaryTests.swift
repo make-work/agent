@@ -1434,6 +1434,16 @@ final class OracleGroupDeliveryContractTests: XCTestCase {
         }
     }
 
+    func testSingleReplyShowsThatSavedCodeMapsWereIgnored() {
+        let reply = MCPAgentOracleTool<Never>.addingCodeMapNotice(
+            to: ["chat_id": "single", "mode": "chat", "response": "answer"],
+            selection: StoredSelection(manualCodemapPaths: ["/workspace/Saved.swift"])
+        )
+        let text = joinedText(ToolOutputFormatter.formatAskOracle(args: [:], value: .object(reply), emitResources: false))
+        XCTAssertTrue(text.contains("1 saved code-map entry ignored; code maps were removed"), text)
+        XCTAssertNil(MCPAgentOracleTool<Never>.addingCodeMapNotice(to: [:], selection: StoredSelection())["warnings"])
+    }
+
     func testInlineGroupPutsGuidanceBeforeLanesAndEndMarkerLast() throws {
         let fields = try groupFields(lanes: [
             lane(index: 0, response: "primary answer"),
