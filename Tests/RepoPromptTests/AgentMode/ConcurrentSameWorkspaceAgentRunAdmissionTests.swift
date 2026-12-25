@@ -1793,16 +1793,20 @@ import XCTest
                 XCTAssertEqual(state.promptManager.activeComposeTabID, tabID)
                 let persistence = state.agentModeViewModel.persistenceRuntime
                 XCTAssertNotNil(persistence.composition?.canonicalStorage, "Saves must read the workspace as the app does")
-                // A save is timed from the end of the app's own delay until its file is written.
-                let delay = persistence.debounce
-                persistence.debounce = { [weak self] in
-                    try await delay()
-                    self?.loadTimings.saveStartedAt[tabID] = LoadTimings.now()
+                // A save is timed from its first admission check until its file is written. The app's own delay
+                // is no starting point, because a chat that never pauses saves without it. Later checks of the
+                // same save, and attempts during it, find it in flight.
+                let admission = persistence.composition?.saveAdmission
+                persistence.composition?.saveAdmission = { [weak self, weak persistence] session in
+                    if let id = session.activeAgentSessionID, persistence?.queue.inFlightSessionIDs.contains(id) == false {
+                        self?.loadTimings.saveStartedAt[id] = LoadTimings.now()
+                    }
+                    return admission?(session)
                 }
                 let save = persistence.saver
                 persistence.saver = { [weak self] session, workspace, itemCount in
                     let url = try await save(session, workspace, itemCount)
-                    if let start = self?.loadTimings.saveStartedAt.removeValue(forKey: tabID) {
+                    if let start = self?.loadTimings.saveStartedAt.removeValue(forKey: session.id) {
                         self?.loadTimings.saveMS.append(LoadTimings.milliseconds(since: start))
                     }
                     return url
@@ -1859,6 +1863,7 @@ import XCTest
         }
 
         /// The first `savingChats` chats each pause once, at staggered turns, for longer than the app's one-second save delay.
+        /// Every chat also saves after five seconds without a pause, and once more when it ends.
         /// Change `savingChats` if saving takes a clearly different share of the main thread than in recordings of the app.
         private func replayLoad(_ windows: some Sequence<LoadWindow>, isWarmup: Bool, savingChats: Int = 19) async {
             await withTaskGroup(of: Void.self) { group in
