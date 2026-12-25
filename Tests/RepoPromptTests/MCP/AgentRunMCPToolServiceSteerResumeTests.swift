@@ -3969,6 +3969,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let second = try await openWindow(fixture, toolsEnabled: false)
             try await assertResolveRefused(fixture, .windowToolsDisabled)
             try await assertSubmitRefused(fixture, target, .windowToolsDisabled)
+            second.mcpServer.updateWindowToolsEnabled(true)
+            let shownTwice = try await resolveReady(fixture)
+            XCTAssertEqual(shownTwice, target, "A second window on the project does not hide the chat's one writer")
             await close(second)
 
             let text = "hello from outside"
