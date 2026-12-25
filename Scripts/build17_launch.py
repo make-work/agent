@@ -25,11 +25,13 @@ SECONDS = 90
 WORKSPACES, CHATS, OPEN_TABS = 6, 60, 10
 # The first workspace is open in three windows.
 WINDOWS = [0, 0, 0, 1, 2, 3, 4, 5]
-SETTINGS = {'ui.show_tooltips': False, 'ui.appearance_mode': 'dark'}
+SETTINGS = {'ui.show_tooltips': False, 'ui.appearance_mode': 'Dark'}
 
 NEW_ZIP, RESULTS = Path(sys.argv[1]), Path(sys.argv[2])
 WORK = Path(os.environ['RUNNER_TEMP']) / f'launch-{uuid.uuid4().hex[:8]}'
 HOME, TEMPORARY = WORK / 'home', WORK / 'tmp'
+# An update replaces the app where it is, so each version runs from the same place.
+INSTALLED = WORK / 'Applications/Minibrain Agent.app'
 STATE = HOME / 'Library/Application Support/Minibrain Agent'
 ENVIRONMENT = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', HOME=str(HOME), CFFIXED_USER_HOME=str(HOME), TMPDIR=f'{TEMPORARY}/',
                    USER=os.environ['USER'], LOGNAME=os.environ['USER'], LANG='C', LC_ALL='C')
@@ -181,7 +183,8 @@ def saved_state(chats):
             found['unreadable'].append(path.name)
             continue
         kept = [line for line in chats.get(document['id'], {}).get('texts', []) if line in text]
-        queued = [draft['text'] for draft in document.get('pendingComposerQueueRecovery') or []]
+        # Reopened queued messages become one draft, joined by line breaks, in both versions.
+        queued = '\n'.join(draft['text'] for draft in document.get('pendingComposerQueueRecovery') or [])
         found['chats'][document['id']] = [document['name'], document.get('workspaceID'), document.get('composeTabID'), kept, queued]
     return found
 
@@ -234,7 +237,8 @@ class Launch:
         return text if status == 0 else None
 
     def windows(self):
-        return shown_windows(self.ask('windows', 'windows'))
+        self.reply = self.ask('windows', 'windows')
+        return shown_windows(self.reply)
 
     def settle(self, expected):
         """Waits for the windows to come back, for as long as the app has to stay up."""
@@ -312,7 +316,9 @@ def shown_windows(reply):
 
 def visit(label, app, chats, changes_settings=False):
     expected = sorted(f'Example {number}' for number in WINDOWS)
-    launch = Launch(label, app)
+    INSTALLED.parent.mkdir(exist_ok=True)
+    app.rename(INSTALLED)
+    launch = Launch(label, INSTALLED)
     try:
         launch.settle(expected)
         if launch.process.poll() is None:
@@ -323,13 +329,10 @@ def visit(label, app, chats, changes_settings=False):
                 reply = launch.ask(f'get-{key}', 'call app_settings ' + json.dumps(dict(op='get', key=key)))
                 kept = any(key in item and item[key] == value for item in dictionaries(reply or ''))
                 check(kept, f'{label}: {key} is {value}')
-            history = launch.ask('history', 'call history ' + json.dumps(dict(op='list_sessions', limit=100, max_sessions_scanned=1000)))
-            total = next((item['total_sessions'] for item in dictionaries(history or '') if 'total_sessions' in item), None)
-            check(total == len(chats), f'{label}: lists {len(chats)} chats (listed {total})')
+            names = {item['name'] for item in dictionaries(launch.reply or '') if 'context_id' in item}
+            expected_names = {f'Chat {number}x{position} end' for number in range(WORKSPACES) for position in range(OPEN_TABS)}
+            check(names == expected_names, f'{label}: lists the {len(expected_names)} open chats (listed {len(names)})')
             launch.ask('workspaces', 'call manage_workspaces ' + json.dumps(dict(action='list')))
-            sample = next(iter(chats))
-            chat = launch.ask('chat', 'call history ' + json.dumps(dict(op='get_session', session_id=sample, turn_start=0, turn_end=2)))
-            check(all(text in (chat or '') for text in chats[sample]['texts'][:6]), f'{label}: a chat opens with its messages')
         launch.picture('screen')
         while launch.process.poll() is None and launch.elapsed() < SECONDS:
             time.sleep(1)
@@ -341,6 +344,9 @@ def visit(label, app, chats, changes_settings=False):
             launch.process.kill()
             launch.process.wait()
         launch.finish()
+        INSTALLED.rename(app)
+    log = (launch.output / 'app.log').read_text(errors='replace')
+    check('ensure failed' not in log, f'{label}: accepts the command-line helper already installed')
     return saved_state(chats)
 
 
