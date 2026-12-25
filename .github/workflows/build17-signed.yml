@@ -8,7 +8,7 @@ on:
     paths: [.github/workflows/build17-signed.yml]
 
 concurrency:
-  group: build17-signed
+  group: build17-signed-51740731959-3
   cancel-in-progress: true
 
 permissions:
@@ -17,9 +17,9 @@ permissions:
 
 env:
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-  SIGNED_RUN: '51712124926'
+  SIGNED_RUN: '51740731959'
   SIGNED_ATTEMPT: '1'
-  APP_COMMIT: b5ed239ecf3b55ded7910ceacdf5549d7955ace1
+  APP_COMMIT: 9ffa41a5b66f8f1ed577d2347b4fd9b72488ad6d
 
 jobs:
   launch:
