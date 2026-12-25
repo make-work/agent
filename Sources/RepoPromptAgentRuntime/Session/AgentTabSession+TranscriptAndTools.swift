@@ -748,7 +748,6 @@ package extension AgentTabSession {
         turnProjectionCaches = [:]
         archivedTranscriptSnapshot = .empty
         isCompressedHistoryRevealed = false
-        transcriptProjectionProtection = .none
         transcriptCanonicalVisibleRowCount = 0
         transcriptProjectionCounts = .zero
         transcriptAnalyticsSnapshot = .init()

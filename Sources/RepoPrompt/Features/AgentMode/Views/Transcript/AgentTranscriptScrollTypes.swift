@@ -92,7 +92,7 @@ enum AgentTranscriptCompressionRestoreStrategy {
 
 enum AgentTranscriptRehydrateRestoreTarget: Equatable {
     case liveBottom
-    case detached(DetachedViewportAuthority?)
+    case detached
 }
 
 enum AgentTranscriptRehydrateRestorePhase: Equatable {
@@ -287,15 +287,6 @@ enum AgentTranscriptPinnedMaintenanceInvalidationReason: String, Equatable {
         var lastScrollToBottomOutcome: String?
     }
 #endif
-
-// MARK: - Detached Rebase
-
-struct AgentDetachedRebaseKey: Equatable {
-    let baseTargetID: AgentTranscriptViewportTargetID?
-    let baseAnchor: AgentTranscriptAnchor?
-    let baseSequenceIndex: Int?
-    let family: AgentDetachedAuthorityFamily?
-}
 
 struct RepinGraceState: Equatable {
     let presentationRevision: Int

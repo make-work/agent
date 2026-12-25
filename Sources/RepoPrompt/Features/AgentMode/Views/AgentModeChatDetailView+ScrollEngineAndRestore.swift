@@ -434,7 +434,7 @@ extension AgentModeChatDetailView {
         interruptSmoothPinnedSend(reason: "manualScrollViewReset")
         transcriptScrollResetRevision &+= 1
         scrollEngine.rehydrate.coldRestoreStartedAt = nil
-        clearLiveTranscriptViewportCaptureState(shouldResetDetachedRebaseTracking: true)
+        clearLiveTranscriptViewportCaptureState()
         applyStoredTranscriptViewportState(for: currentTabID)
         armRehydrateRestore(for: currentTabID, alreadyResetScrollView: true)
         _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
@@ -1203,7 +1203,7 @@ extension AgentModeChatDetailView {
         case .idle, .awaitingHydration:
             break
         }
-        clearLiveTranscriptViewportCaptureState(shouldResetDetachedRebaseTracking: false)
+        clearLiveTranscriptViewportCaptureState()
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -1556,13 +1556,12 @@ extension AgentModeChatDetailView {
             userScroll.reset()
             bottomScrollOutcome.reset()
             resetPinnedBottomRequestState()
-            resetDetachedRebaseTracking()
             clearPendingDetachedSettleCaptureState()
             detachedPresentationRevisionCheckToken &+= 1
             if syncToSession,
                let currentTabID
             {
-                agentModeVM.setTranscriptDetachedFromLiveBottom(tabID: currentTabID, isDetached: false)
+                agentModeVM.setTranscriptAutoFollowArmingState(tabID: currentTabID, state: .armed)
             }
         case let .detached(userInitiated):
             cancelBottomRevealIfNeeded()
@@ -1580,16 +1579,8 @@ extension AgentModeChatDetailView {
             userDetachedAutoFollow = true
             userScroll.reset()
             cancelPendingBottomScrollOutcome(reason: userInitiated ? "manualDetach" : "detachedStateChange")
-            if syncToSession,
-               let currentTabID
-            {
-                agentModeVM.setTranscriptDetachedFromLiveBottom(
-                    tabID: currentTabID,
-                    isDetached: true,
-                    armingState: userInitiated ? .disarmedAfterManualDetach : nil
-                )
-            } else if userInitiated {
-                setCurrentAutoFollowArmingState(.disarmedAfterManualDetach)
+            if userInitiated, let currentTabID {
+                agentModeVM.setTranscriptAutoFollowArmingState(tabID: currentTabID, state: .disarmedAfterManualDetach)
             }
         }
         #if DEBUG

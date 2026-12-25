@@ -12,7 +12,7 @@ import RepoPromptDomainRuntime
 /// Related:
 /// - Low-level helper: TextMiddleTruncation.middleTruncate(text:maxTokens:marker:)
 /// - Tool result sanitization: AgentToolResultPersistencePolicy
-/// - Persistence entry point: AgentTranscriptIO.persistedTranscript(_:protection:)
+/// - Persistence entry point: AgentTranscriptIO.persistedTranscript(_:)
 /// - Compaction: AgentTranscriptCompactor
 package enum AgentTranscriptHistoricalTruncationPolicy {
     // MARK: - Configuration

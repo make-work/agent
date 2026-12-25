@@ -1167,14 +1167,7 @@ final class AgentSessionMCPRuntime {
                 AgentTranscriptIO.terminalAssistantResponseText(in: $0)
             }
             let sourcePreview = AgentTranscriptIO.terminalAssistantResponseText(from: session.items)
-            let projectionProtection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(
-                for: session,
-                transcript: session.transcript
-            )
-            if AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
-                for: session,
-                projectionProtection: projectionProtection
-            ) {
+            if AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: session) {
                 return transcriptPreview ?? sourcePreview
             }
             return session.items.isEmpty ? transcriptPreview : sourcePreview

@@ -233,7 +233,104 @@
             assertMatchesTwin(f)
         }
 
-        func testSecondDroppedResultInARowRebuildsDirectly() async {
+        /// A running agent can insert and remove rows faster than a long chat is built.
+        func testSecondLateResultInARowIsShownInsteadOfBuiltDirectly() async {
+            let f = makeFixture()
+            let opening = [AgentChatItem.user("Question"), .assistant("First")]
+            let output = [AgentChatItem.assistant("Second"), .assistant("Third")]
+            var message = AgentChatItem.user("Follow-up")
+            message.userInputOrigin = .localComposer
+            for chat in [f.session, f.twin] {
+                startRun(chat)
+                append(opening, to: chat)
+            }
+            await settle(f.session)
+            rebuildDirectly(f.twin)
+            let shown = f.session.transcript
+
+            let started = f.gate.holdNextBuild()
+            f.session.appendItem(output[0])
+            await fulfillment(of: [started], timeout: 10)
+            f.session.removeItem(at: 1)
+            let retried = f.gate.holdNextBuild()
+            f.gate.release()
+            await fulfillment(of: [retried], timeout: 10)
+            XCTAssertEqual(f.session.transcript, shown, "The first late result is dropped")
+
+            f.session.removeItem(at: 1)
+            f.session.appendItem(output[1])
+            f.session.appendItem(message)
+            f.session.localInputIndex.settle(message, at: 2)
+            let last = f.gate.holdNextBuild()
+            f.gate.release()
+            await fulfillment(of: [last], timeout: 10)
+            XCTAssertEqual(
+                f.session.transcript.turns.last?.allActivities.map(\.id), [output[0].id],
+                "The second late result is shown until the next one replaces it"
+            )
+            XCTAssertEqual(
+                AgentSessionTranscriptRuntime.unbuiltRequestTurns(for: f.session).map(\.id), [message.id],
+                "The newest message stays visible"
+            )
+            XCTAssertEqual(
+                f.session.localInputIndex.records.map { $0.content?.text }, ["Follow-up"],
+                "A result without the newest message does not delete it for linked chats"
+            )
+            f.gate.release()
+            await settle(f.session)
+            XCTAssertEqual(f.gate.mainThreadBuilds, 0)
+
+            f.twin.removeItem(at: 1)
+            append([output[1], message], to: f.twin)
+            rebuildDirectly(f.twin)
+            // The twin never had the row that was added and removed again, so its numbering differs.
+            XCTAssertEqual(f.session.items.map(\.id), f.twin.items.map(\.id))
+            XCTAssertEqual(f.session.transcript.turns.map(\.id), f.twin.transcript.turns.map(\.id))
+            XCTAssertEqual(
+                f.session.workingTranscriptProjection.workingRows.map(\.id),
+                f.twin.workingTranscriptProjection.workingRows.map(\.id)
+            )
+            XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: f.session))
+        }
+
+        func testRefusedMessageDoesNotReturnWithALateResult() async {
+            let f = makeFixture()
+            let output = AgentChatItem.assistant("Second")
+            let message = AgentChatItem.user("Refused")
+            for chat in [f.session, f.twin] {
+                startRun(chat)
+                append([.user("Question"), .assistant("First")], to: chat)
+            }
+            await settle(f.session)
+
+            let started = f.gate.holdNextBuild()
+            f.session.appendItem(output)
+            await fulfillment(of: [started], timeout: 10)
+            f.session.appendItem(message)
+            let retried = f.gate.holdNextBuild()
+            f.gate.release()
+            await fulfillment(of: [retried], timeout: 10)
+
+            f.session.removeItem(at: 3)
+            let last = f.gate.holdNextBuild()
+            f.gate.release()
+            await fulfillment(of: [last], timeout: 10)
+            XCTAssertFalse(f.session.transcript.turns.contains { $0.request?.id == message.id })
+            XCTAssertFalse(f.session.workingTranscriptProjection.workingRows.contains { $0.id == message.id })
+            f.gate.release()
+            await settle(f.session)
+            XCTAssertEqual(f.gate.mainThreadBuilds, 0)
+
+            f.twin.appendItem(output)
+            rebuildDirectly(f.twin)
+            XCTAssertEqual(f.session.items.map(\.text), f.twin.items.map(\.text))
+            XCTAssertEqual(
+                f.session.workingTranscriptProjection.workingRows.map(\.text),
+                f.twin.workingTranscriptProjection.workingRows.map(\.text)
+            )
+        }
+
+        func testStateChangeDuringEveryRebuildNeverBuildsDirectly() async {
             let f = makeFixture()
             let request = AgentChatItem.user("Question")
             let output = AgentChatItem.assistant("Answer")
@@ -244,59 +341,59 @@
             await settle(f.session)
             let buildsBefore = f.gate.backgroundBuilds
 
-            let started = f.gate.holdNextBuild()
-            f.session.appendItem(output)
-            await fulfillment(of: [started], timeout: 10)
-            f.session.runState = .waitingForUser
-            let retried = f.gate.holdNextBuild()
-            f.gate.release()
-            await fulfillment(of: [retried], timeout: 10)
-            f.session.runState = .running
-            f.gate.release()
-            await settle(f.session)
-            XCTAssertEqual(f.gate.backgroundBuilds, buildsBefore + 2)
-            XCTAssertEqual(f.gate.mainThreadBuilds, 1, "Steady changes cannot postpone the transcript forever")
-
-            f.twin.appendItem(output)
-            rebuildDirectly(f.twin)
-            assertMatchesTwin(f)
-        }
-
-        func testScrollingDuringEveryRebuildStaysInTheBackground() async {
-            let f = makeFixture()
-            let turns = (0 ..< 3).flatMap { [AgentChatItem.user("Question \($0)"), .assistant("Answer \($0)")] }
-            let output = AgentChatItem.assistant("More")
-            for chat in [f.session, f.twin] {
-                startRun(chat)
-                append(turns, to: chat)
-            }
-            await settle(f.session)
-            func scroll(_ chat: AgentTabSession, toTurn index: Int) {
-                chat.transcriptViewportState = .init(isDetachedFromLiveBottom: true, detachedAuthority: .init(
-                    targetID: nil, anchor: .request(turnID: f.session.transcript.turns[index].id),
-                    sequenceIndex: nil, blockID: nil, viewportMinY: nil
-                ))
-            }
-            let buildsBefore = f.gate.backgroundBuilds
-
             var started = f.gate.holdNextBuild()
             f.session.appendItem(output)
-            for turn in 0 ..< 3 {
+            for state in [AgentSessionRunState.waitingForUser, .running, .waitingForUser, .running] {
                 await fulfillment(of: [started], timeout: 10)
-                scroll(f.session, toTurn: turn)
+                f.session.runState = state
                 started = f.gate.holdNextBuild()
                 f.gate.release()
             }
             await fulfillment(of: [started], timeout: 10)
             f.gate.release()
             await settle(f.session)
-            XCTAssertEqual(f.gate.mainThreadBuilds, 0, "Scrolling must not bring the rebuild back to the main thread")
-            XCTAssertEqual(f.gate.backgroundBuilds, buildsBefore + 4)
+            XCTAssertEqual(f.gate.backgroundBuilds, buildsBefore + 5)
+            XCTAssertEqual(f.gate.mainThreadBuilds, 0)
 
             f.twin.appendItem(output)
-            scroll(f.twin, toTurn: 2)
             rebuildDirectly(f.twin)
             assertMatchesTwin(f)
+        }
+
+        func testMessageInALongChatIsAppendedBeforeItsRebuildEnds() async throws {
+            let f = makeFixture()
+            let history = finishedTurns(60)
+            for chat in [f.session, f.twin] {
+                append(history, to: chat)
+                rebuildDirectly(chat)
+            }
+            func shown() -> AgentTranscriptProjection {
+                AgentTranscriptProjectionBuilder.appendingRequests(
+                    of: AgentSessionTranscriptRuntime.unbuiltRequestTurns(for: f.session), to: f.session.workingTranscriptProjection
+                )
+            }
+            let applied = f.session.workingTranscriptProjection
+            XCTAssertEqual(shown(), applied, "Built messages are not added again")
+            let buildsBefore = f.gate.mainThreadBuilds
+
+            let request = AgentChatItem.user("My message")
+            let started = f.gate.holdNextBuild()
+            f.session.appendItem(request)
+            await fulfillment(of: [started], timeout: 10)
+
+            XCTAssertEqual(f.session.workingTranscriptProjection, applied, "precondition: the rebuild has not ended")
+            XCTAssertEqual(shown().workingRows.map(\.id), applied.workingRows.map(\.id) + [request.id])
+            let early = try XCTUnwrap(shown().workingBlocks.last)
+            f.gate.release()
+            await settle(f.session)
+
+            f.twin.appendItem(request)
+            rebuildDirectly(f.twin)
+            assertMatchesTwin(f)
+            XCTAssertEqual(shown(), f.session.workingTranscriptProjection, "The rebuilt row replaces the added one")
+            XCTAssertEqual(shown().workingBlocks.filter { $0.id == early.id }, [early], "The row does not change when it is rebuilt")
+            XCTAssertEqual(shown().workingRows.last?.id, request.id)
+            XCTAssertEqual(f.gate.mainThreadBuilds, buildsBefore, "Showing the message does not build")
         }
 
         /// The copied change covers two turns, but the newer output only the last one. The first
@@ -359,9 +456,9 @@
             XCTAssertNil(f.session.derivedTranscriptRefreshTask, "The late result must not start another rebuild")
         }
 
-        /// The late result compacts old turns, but newer output prevents trimming their items. Applying
-        /// it would repeat those turns after the next user message.
-        func testNewerOutputWhileOldTurnsAreCompactedRebuildsDirectly() async throws {
+        /// The late result compacts old turns while newer rows have arrived. A row of those turns that
+        /// stayed in the chat would repeat its turn after the next user message.
+        func testNewerOutputWhileOldTurnsAreCompactedKeepsOnlyTheRowsStillNeeded() async throws {
             let f = makeFixture()
             let history = finishedTurns(60)
             let longestUncompacted = (1 ... 60).last { count in
@@ -404,9 +501,11 @@
             append(output[compactingStep + 1], to: f.session)
             f.gate.release()
             await settle(f.session)
-            append(output[compactingStep] + output[compactingStep + 1], to: f.twin)
-            rebuildDirectly(f.twin)
-            XCTAssertEqual(f.gate.mainThreadBuilds, directBuildsBefore + 1, "This one rebuild runs directly")
+            for step in [compactingStep, compactingStep + 1] {
+                append(output[step], to: f.twin)
+                rebuildDirectly(f.twin)
+            }
+            XCTAssertEqual(f.gate.mainThreadBuilds, directBuildsBefore)
             XCTAssertTrue(Self.hasCompactedTurn(f.session.transcript))
             assertMatchesTwin(f)
 
@@ -421,6 +520,65 @@
                 (seed.filter { $0.kind == .user } + [request, followUp]).map(\.id),
                 "No turn is repeated or out of order"
             )
+        }
+
+        /// In a long chat the newest tool calls keep taking the detail of old turns, so nearly every
+        /// result compacts something while the next output is already there.
+        func testSteadyOutputInA500TurnChatNeverBuildsDirectly() async {
+            let f = makeFixture()
+            let history = finishedTurns(500)
+            let request = AgentChatItem.user("Next request")
+            for chat in [f.session, f.twin] {
+                chat.setItemsSilently(history, reason: .persistedSessionHydration)
+                chat.nextSequenceIndex = history.count
+                AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: chat, reason: .coldLoad)
+                startRun(chat)
+                chat.appendItem(request)
+                rebuildDirectly(chat)
+            }
+            func fullTurnIDs() -> [UUID] {
+                f.session.transcript.turns.filter { $0.retentionTier == .full }.map(\.id)
+            }
+            let directBuildsBefore = f.gate.mainThreadBuilds
+            let output = (0 ..< 20).map { [AgentChatItem.assistant("Progress \($0)")] + toolItems($0) }
+            var resultsThatCompacted = 0
+
+            var started = f.gate.holdNextBuild()
+            append(output[0], to: f.session)
+            await fulfillment(of: [started], timeout: 10)
+            for step in 1 ..< output.count {
+                let copiedSequenceIndex = f.session.nextSequenceIndex
+                let fullBefore = fullTurnIDs()
+                append(output[step], to: f.session)
+                started = f.gate.holdNextBuild()
+                f.gate.release()
+                await fulfillment(of: [started], timeout: 10)
+                XCTAssertEqual(f.session.transcript.nextSequenceIndex, copiedSequenceIndex, "Step \(step): the late result is shown")
+                resultsThatCompacted += fullTurnIDs() == fullBefore ? 0 : 1
+                XCTAssertEqual(Set(f.session.items.map(\.id)).count, f.session.items.count, "Step \(step): no row twice")
+                XCTAssertEqual(f.session.items.suffix(3).map(\.id), output[step].map(\.id), "Step \(step): the newest rows stay")
+            }
+            f.gate.release()
+            await settle(f.session)
+            XCTAssertGreaterThan(resultsThatCompacted, 0, "precondition: output compacts old turns")
+            for rows in output {
+                append(rows, to: f.twin)
+                rebuildDirectly(f.twin)
+            }
+            assertMatchesTwin(f)
+
+            let followUp = AgentChatItem.user("Follow-up")
+            f.session.appendItem(followUp)
+            await settle(f.session)
+            f.twin.appendItem(followUp)
+            rebuildDirectly(f.twin)
+            assertMatchesTwin(f)
+            XCTAssertEqual(
+                f.session.transcript.turns.map(\.id),
+                (history.filter { $0.kind == .user } + [request, followUp]).map(\.id),
+                "No turn is repeated, missing or out of order"
+            )
+            XCTAssertEqual(f.gate.mainThreadBuilds, directBuildsBefore)
         }
 
         // MARK: - Fixture
@@ -542,10 +700,7 @@
                 label, line: line
             )
             XCTAssertNil(f.session.pendingSourceItemsMutationSummary, label, line: line)
-            XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
-                for: f.session,
-                projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: f.session)
-            ), label, line: line)
+            XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: f.session), label, line: line)
         }
 
         /// Waits for the scheduled refresh and for every refresh that it starts.

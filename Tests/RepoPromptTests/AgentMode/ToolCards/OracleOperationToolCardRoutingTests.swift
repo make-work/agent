@@ -682,7 +682,7 @@ final class OracleLaneCoverageTests: XCTestCase {
                     let transcript = try XCTUnwrap(saved.transcript)
                     let presentation = AgentSessionRestoreSupport.buildTranscriptPresentation(
                         from: transcript, sourceItems: saved.items.map { $0.toItem() }, selectedAgent: .devin,
-                        previousPerformanceSnapshot: .init(), projectionProtection: .none,
+                        previousPerformanceSnapshot: .init(),
                         isCompressedHistoryRevealed: true, isColdLoad: true
                     )
                     let restored = try XCTUnwrap((presentation.fullProjection.workingRows + presentation.fullProjection.archivedRows).first { $0.id == row.id })

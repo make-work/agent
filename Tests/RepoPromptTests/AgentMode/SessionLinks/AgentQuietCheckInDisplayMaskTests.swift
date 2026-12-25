@@ -186,7 +186,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
 
     func testOldToolHeavyCondensedCacheRetainsOnlySummaryMetadataAfterRealCanonicalTrim() throws {
         var source: AgentTranscript? = AgentTranscript(turns: (0 ..< 8).map { _ in AgentQuietCheckInReplay.toolHeavyTurn(date: date) })
-        let old = try AgentTranscriptProjectionBuilder.buildWithCaches(from: XCTUnwrap(source), protection: .none, turnCaches: [:])
+        let old = try AgentTranscriptProjectionBuilder.buildWithCaches(from: XCTUnwrap(source), turnCaches: [:])
         let compacted = try AgentTranscriptCompactor.compact(XCTUnwrap(source))
         source = nil
         XCTAssertTrue(compacted.allActivities.isEmpty)
@@ -203,7 +203,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         )
         XCTAssertTrue(masked.presentation.visibleBlocks.allSatisfy { $0.groupedHistory?.summary.hiddenToolCardCount == 24 })
         XCTAssertTrue(masked.presentation.visibleBlocks.allSatisfy { $0.groupedHistory?.summary.toolSummary?.shortNarration == String(String(repeating: "ordinary explanation ", count: 800).prefix(120)) + "…" })
-        let replacement = AgentTranscriptProjectionBuilder.buildWithCaches(from: compacted, protection: .none, turnCaches: old.updatedTurnCaches)
+        let replacement = AgentTranscriptProjectionBuilder.buildWithCaches(from: compacted, turnCaches: old.updatedTurnCaches)
         XCTAssertTrue(replacement.projection.workingBlocks.flatMap(\.displaySummaryInputs).isEmpty)
         let blockIDBytes = inputs.reduce(0) { $0 + $1.blockID.utf8.count }
         let identityArrayBytes = inputs.reduce(0) { $0 + $1.activityIDs.count * MemoryLayout<UUID>.stride }
@@ -567,10 +567,10 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
 
     func testW4FrozenSummaryInputsSharePreparedStorage() throws {
         let transcript = AgentTranscript(turns: (0 ..< 8).map { _ in AgentQuietCheckInReplay.toolHeavyTurn(date: date) })
-        let built = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, protection: .none, turnCaches: [:])
+        let built = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:])
         var sharedInputBuffers = 0
         for _ in 0 ..< 3 {
-            let reused = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, protection: .none, turnCaches: built.updatedTurnCaches)
+            let reused = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: built.updatedTurnCaches)
             for (id, old) in built.updatedTurnCaches {
                 let current = try XCTUnwrap(reused.updatedTurnCaches[id])
                 let oldBlock = try XCTUnwrap(old.workingBlocks.first)
@@ -2344,9 +2344,7 @@ final class AgentQuietPeerPreviewTests: XCTestCase {
 
         // Stage a quiet wake after the 120 certified turns: staged predecessor stays cached at O(1) without getter mutation.
         session.selectedAgent = .antigravity
-        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(
-            for: session, projectionProtection: session.transcriptProjectionProtection
-        )
+        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(for: session)
         let owner = session.beginRunAttempt(source: "peer-preview-staged-o1")
         session.runState = .running
         let startKey = session.nextSequenceIndex

@@ -307,7 +307,7 @@ extension AgentModeChatDetailView {
                     transcriptScrollResetRevision &+= 1
                 }
                 scrollEngine.rehydrate.coldRestoreStartedAt = nil
-                clearLiveTranscriptViewportCaptureState(shouldResetDetachedRebaseTracking: true)
+                clearLiveTranscriptViewportCaptureState()
                 applyStoredTranscriptViewportState(for: newTabID)
                 armRehydrateRestore(for: newTabID, alreadyResetScrollView: true)
                 _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)

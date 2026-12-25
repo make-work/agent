@@ -1333,6 +1333,66 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        /// The handover refers to turns that only the newest transcript has.
+        func testSwitchSendWaitsForTheTranscriptInsteadOfBuildingIt() async throws {
+            for namesMissingTurn in [false, true] {
+                try await withFixture { fixture in
+                    let session = fixture.sourceSession
+                    let links = fixture.viewModel.linkExecutionRuntime
+                    try installSwitch(fixture)
+                    let reference = try XCTUnwrap(links.providerSwitchHistoryReference(session, destination: session.selectedAgent))
+                    let turns = (0 ..< (namesMissingTurn ? 4 : 3)).map { index in
+                        let request = AgentChatItem.user("Question \(index)", sequenceIndex: index)
+                        return AgentTranscriptTurn(request: .init(from: request), responseSpans: [], conclusionActivityID: nil, terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp)
+                    }
+                    let carrier = try AgentProviderHandover.summary(
+                        "Summary", of: AgentProviderHandover.project(AgentTranscript(turns: turns)),
+                        source: AgentProviderHandover.Source(provider: "source", model: "source-model"), historyReference: reference
+                    )
+
+                    let builds = DirectBuildCounter(tabID: session.tabID)
+                    AgentTranscriptDebugInstrumentation.configure(.init(refreshAttemptHandler: { builds.record($0.tabID) }))
+                    defer { AgentTranscriptDebugInstrumentation.reset() }
+                    for index in 1 ... 2 {
+                        session.appendItem(.user("Question \(index)"))
+                        session.appendItem(.assistant("Answer \(index)"))
+                    }
+                    session.pendingHandoff = .init(
+                        payload: AgentProviderHandover.render(carrier), createdAt: Date(),
+                        sourceItemID: session.items.last?.id, providerSwitchDelivery: .ready
+                    )
+                    XCTAssertEqual(session.transcript.turns.count, 1, "precondition: the new turns are not built yet")
+
+                    let outcome = await links.providerSwitchSendAdmission(session: session, input: "ordinary input")
+                    XCTAssertEqual(builds.count, 0, "The send must not build on the main thread")
+                    XCTAssertEqual(session.transcript.turns.count, 3)
+                    switch outcome {
+                    case let .success(preparation): XCTAssertEqual(preparation != nil, !namesMissingTurn)
+                    case let .failure(refusal): XCTAssertEqual(refusal, namesMissingTurn ? .providerHandoverNeedsReview : nil)
+                    }
+                }
+            }
+        }
+
+        private final class DirectBuildCounter: @unchecked Sendable {
+            private let tabID: UUID
+            private let lock = NSLock()
+            private var builds = 0
+
+            init(tabID: UUID) {
+                self.tabID = tabID
+            }
+
+            var count: Int {
+                lock.withLock { builds }
+            }
+
+            func record(_ tabID: UUID) {
+                guard tabID == self.tabID, Thread.isMainThread else { return }
+                lock.withLock { builds += 1 }
+            }
+        }
+
         func testSwitchPreparationCannotResaveAReacquiredWriterOrLeaveItsDispatchArmed() async throws {
             for duringSave in [false, true] {
                 try await withFixture { fixture in

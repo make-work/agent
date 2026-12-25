@@ -206,10 +206,6 @@ struct DetachedRebaseCaptureState {
     var pendingSettleBlockID: String?
     var pendingSettleMinY: CGFloat?
     var pendingSettleStablePassCount = 0
-    var candidateKey: AgentDetachedRebaseKey?
-    var candidateFirstSeenAt: CFAbsoluteTime?
-    var lastRestoreKey: AgentDetachedRebaseKey?
-    var missingLiveAuthorityCount = 0
     var presentationRevisionCheckToken: UInt64 = 0
 
     mutating func clearSettleCapture() {
@@ -218,8 +214,6 @@ struct DetachedRebaseCaptureState {
         pendingSettleBlockID = nil
         pendingSettleMinY = nil
         pendingSettleStablePassCount = 0
-        candidateKey = nil
-        candidateFirstSeenAt = nil
     }
 
     mutating func clearAll() {

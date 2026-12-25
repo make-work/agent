@@ -32,15 +32,8 @@ package enum AgentTranscriptPolicyPipeline {
         materialize(transcript, purpose: .runtimePresentation)
     }
 
-    package static func persistedTranscript(
-        from transcript: AgentTranscript,
-        protection: AgentTranscriptProjectionProtection = .none
-    ) -> Result {
-        let normalized = AgentTranscriptCompactor.compact(
-            transcript,
-            protection: protection
-        )
-        return persistedNormalizedTranscript(normalized)
+    package static func persistedTranscript(from transcript: AgentTranscript) -> Result {
+        persistedNormalizedTranscript(AgentTranscriptCompactor.compact(transcript))
     }
 
     package static func persistedNormalizedTranscript(_ transcript: AgentTranscript) -> Result {
