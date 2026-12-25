@@ -181,7 +181,8 @@ final class MarkdownCompiledAttributionCache {
         var accessSequence: UInt64
     }
 
-    private let maxEntries = 128
+    /// Holds the rows of several chats; one chat can show 120. The total length below bounds the memory.
+    private let maxEntries = 1024
     private let maxTotalUTF16Units = 2_000_000
     private let maxSingleEntryUTF8Bytes = 256_000
 

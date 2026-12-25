@@ -158,7 +158,7 @@ final class MarkdownStreamingPerformanceTests: XCTestCase {
         cache.store(compiled, for: signature)
         XCTAssertTrue(cache.lookup(signature) === compiled)
 
-        for index in 0 ..< 160 {
+        for index in 0 ..< 1024 {
             let sig = MarkdownRenderSignature(
                 text: "Entry \(index) payload",
                 fontSize: 13,
@@ -168,7 +168,7 @@ final class MarkdownStreamingPerformanceTests: XCTestCase {
             )
             cache.store(NSAttributedString(string: sig.text), for: sig)
         }
-        // Original oldest entry must have been evicted under the 128-entry LRU ceiling.
+        // Original oldest entry must have been evicted under the 1024-entry LRU ceiling.
         XCTAssertNil(cache.lookup(signature))
     }
 

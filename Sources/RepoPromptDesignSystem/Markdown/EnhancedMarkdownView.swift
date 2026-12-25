@@ -592,7 +592,7 @@ final class AttributedTextMeasuredHeightCache {
         var accessSequence: UInt64
     }
 
-    private let maxEntries = 256
+    private let maxEntries = 1024
     private var entries: [Key: Entry] = [:]
     private var accessCounter: UInt64 = 0
 
