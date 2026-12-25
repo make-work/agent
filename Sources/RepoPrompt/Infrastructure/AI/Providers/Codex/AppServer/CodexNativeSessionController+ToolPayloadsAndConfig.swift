@@ -621,6 +621,7 @@ extension CodexNativeSessionController {
     func shouldAcceptCommandExecutionEvent(
         itemID: String?,
         family: CommandExecutionEventFamily,
+        completed: Bool? = nil,
         now: Date = Date()
     ) -> Bool {
         guard let trimmedItemID = itemID?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -629,14 +630,12 @@ extension CodexNativeSessionController {
             return true
         }
         pruneCommandExecutionMirrorState(now: now)
-        if let existing = commandExecutionMirrorStateByItemID[trimmedItemID] {
-            guard existing.family == family else {
-                return false
-            }
-        }
+        let previous = commandExecutionMirrorStateByItemID[trimmedItemID]
+        if let previous, previous.family != family { return false }
         commandExecutionMirrorStateByItemID[trimmedItemID] = .init(
             family: family,
-            lastSeenAt: now
+            lastSeenAt: now,
+            completed: completed ?? previous?.completed ?? false
         )
         return true
     }

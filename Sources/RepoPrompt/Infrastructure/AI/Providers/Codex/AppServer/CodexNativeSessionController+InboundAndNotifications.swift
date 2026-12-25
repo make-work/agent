@@ -911,7 +911,7 @@ extension CodexNativeSessionController {
             if let beginEvent = parseExecCommandBeginEvent(params: params) {
                 guard shouldAcceptCommandExecutionEvent(
                     itemID: beginEvent.dedupKey,
-                    family: .raw
+                    family: .raw, completed: false
                 ) else {
                     break
                 }
@@ -941,7 +941,7 @@ extension CodexNativeSessionController {
             if let completion = parseExecCommandEndEvent(params: params) {
                 guard shouldAcceptCommandExecutionEvent(
                     itemID: completion.dedupKey,
-                    family: .raw
+                    family: .raw, completed: true
                 ) else {
                     break
                 }

@@ -2728,7 +2728,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
 @MainActor
 final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
     #if DEBUG
-        func testLateCommandOutputCannotChangeAnotherInvocationAfterTrimming() throws {
+        func testLateCommandOutputCannotChangeAnotherInvocationAfterTrimming() async throws {
             let scope = AgentSessionRuntimeStore().makeScope()
             let coordinator = makeCoordinator(scope: scope)
             for processID in [nil, "reused"] as [String?] {
@@ -2741,23 +2741,109 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
                     ), isError: true, sequenceIndex: index)
                 }
                 session.setItemsSilently(rows, reason: .testOverride)
-                let late = CodexNativeSessionController.CommandExecutionRunningUpdate(
-                    invocationID: old, processID: processID, appendedOutput: " old"
+                let controller = CodexNativeSessionController(
+                    client: CodexAppServerClient(), runID: UUID(), tabID: session.tabID, windowID: -1, workspacePaths: .uniform(nil)
                 )
+                await controller.test_installThreadState(threadID: "chat", authoritativeTurnID: "old", routingTurnID: "old")
+                if let processID {
+                    await controller.test_handleNotification(method: "codex/event/exec_command_end", params: [
+                        "threadId": .string("chat"), "call_id": .string(old.uuidString), "exit_code": .number(1)
+                    ])
+                    await controller.test_handleNotification(method: "codex/event/exec_command_output_delta", params: [
+                        "threadId": .string("chat"), "call_id": .string(old.uuidString), "process_id": .string(processID), "delta": .string(" old")
+                    ])
+                } else {
+                    await controller.test_handleNotification(method: "item/completed", params: [
+                        "threadId": .string("chat"), "turnId": .string("old"), "item": .object([
+                            "id": .string(old.uuidString), "type": .string("commandExecution"), "status": .string("failed"), "exitCode": .number(1)
+                        ])
+                    ])
+                    await controller.test_handleNotification(method: "item/commandExecution/outputDelta", params: [
+                        "threadId": .string("chat"), "turnId": .string("old"), "itemId": .string(old.uuidString), "delta": .string(" old")
+                    ])
+                }
+                await controller.shutdown()
+                var delta: CodexNativeSessionController.CommandExecutionRunningUpdate?
+                for await event in controller.events {
+                    if case let .commandExecutionRunning(update) = event { delta = update }
+                }
+                let late = try XCTUnwrap(delta)
+                XCTAssertEqual(late.invocationID, old)
+                XCTAssertEqual(late.appendedOutput, " old")
                 XCTAssertTrue(coordinator.shouldApplyCommandExecutionRunningUpdateToInactiveSession(late, session: session))
+                await coordinator.test_handleCodexNativeEvent(.commandExecutionRunning(late), session: session)
+                XCTAssertEqual(BashToolResultParser.parse(raw: session.items.first?.toolResultJSON, argsJSON: nil).output, "failed old")
                 session.setItemsSilentlyForRetentionCompaction([rows[1]])
                 XCTAssertFalse(coordinator.shouldApplyCommandExecutionRunningUpdateToInactiveSession(late, session: session))
 
-                // During a run the two updates can enter the same batch before either is applied.
                 session.runState = .running
-                coordinator.enqueueCommandExecutionRunningUpdate(late, session: session)
+                await coordinator.test_handleCodexNativeEvent(.commandExecutionRunning(late), session: session)
+                coordinator.flushCommandExecutionRunningUpdates(session: session)
+                XCTAssertEqual(session.items, [rows[1]])
+                XCTAssertTrue(session.bashLiveExecutionByKey.isEmpty)
+                XCTAssertTrue(session.codexNativeToolLiveness.inFlight.isEmpty)
                 coordinator.enqueueCommandExecutionRunningUpdate(
                     .init(invocationID: current, processID: processID, appendedOutput: " current"), session: session
                 )
                 coordinator.flushCommandExecutionRunningUpdates(session: session)
                 let kept = try XCTUnwrap(session.items.first { $0.id == rows[1].id })
                 XCTAssertEqual(BashToolResultParser.parse(raw: kept.toolResultJSON, argsJSON: nil).output, "failed current")
-                XCTAssertEqual(session.bashLiveExecutionByKey.values.first { $0.invocationID == old }?.output, " old")
+                XCTAssertEqual(session.items.count, 1)
+            }
+        }
+
+        func testLiveCommandKeepsLastOutputAndFinishesAfterTrimming() throws {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let coordinator = makeCoordinator(scope: scope)
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .codexExec
+            let id = UUID()
+            coordinator.applyLiveBashRunningUpdate(
+                .init(invocationID: id, processID: "42", appendedOutput: "first"), session: session, observedAt: Date()
+            )
+            let original = try XCTUnwrap(session.items.first)
+            session.setItemsSilentlyForRetentionCompaction([])
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: id, processID: "42", appendedOutput: " last"), session: session
+            )
+            XCTAssertTrue(coordinator.finalizeLiveBashExecution(
+                toolName: "bash", invocationID: id, argsJSON: nil,
+                resultJSON: #"{"type":"commandExecution","status":"completed","exitCode":0}"#,
+                statusWord: "completed", isError: false, session: session, observedAt: Date()
+            ))
+            XCTAssertEqual(session.items.map(\.toolInvocationID), [id])
+            let result = BashToolResultParser.parse(raw: session.items.first?.toolResultJSON, argsJSON: nil)
+            XCTAssertEqual(result.output, "first last")
+            XCTAssertEqual(result.exitCode, 0)
+            XCTAssertFalse(result.isRunning)
+            XCTAssertNil(session.bashLiveExecution(for: original.id))
+            XCTAssertTrue(session.bashLiveExecutionByKey.isEmpty)
+        }
+
+        func testPollingAndWritingToStdinStillTargetTheOriginalCommand() throws {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let coordinator = makeCoordinator(scope: scope)
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .codexExec
+            let start = Date()
+            for process in ["42", "43"] {
+                coordinator.applyLiveBashRunningUpdate(
+                    .init(invocationID: UUID(), processID: process, appendedOutput: process), session: session, observedAt: start
+                )
+            }
+            let first = try XCTUnwrap(session.items.first)
+            let second = try XCTUnwrap(session.items.last)
+            for (offset, chars) in ["", "input"].enumerated() {
+                let update = try XCTUnwrap(CodexNativeSessionController.commandExecutionRunningUpdate(
+                    fromToolName: "write_stdin", argsJSON: #"{"session_id":42,"chars":"\#(chars)"}"#,
+                    resultJSON: #"{"status":"running"}"#, isError: false
+                ))
+                XCTAssertNil(update.invocationID)
+                let time = start.addingTimeInterval(Double(offset + 1))
+                coordinator.applyLiveBashRunningUpdate(update, session: session, observedAt: time)
+                XCTAssertEqual(session.bashLiveExecution(for: first.id)?.lastSignalAt, time)
+                XCTAssertEqual(session.bashLiveExecution(for: second.id)?.lastSignalAt, start)
+                XCTAssertEqual(session.items.map(\.id), [first.id, second.id])
             }
         }
 

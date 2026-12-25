@@ -149,6 +149,9 @@ package extension AgentTabSession {
         rebuildSourceItemDerivedState(payloadUpdate: payloadUpdate)
         for removedID in previousIDs.subtracting(liveItemIDs) {
             commandFactsByItemID.removeValue(forKey: removedID)
+            if payloadUpdate == .preserveSurvivingPayloads, let key = uiState.bashLiveExecutionKeyByTranscriptItemID[removedID] {
+                uiState.bashLiveExecutionByKey[key]?.rowWasTrimmed = true
+            }
         }
         if !preservesQuietRange || !previousIDs.isSubset(of: liveItemIDs) {
             reconcileQuietSourceIDs(previousLiveIDs: previousIDs)

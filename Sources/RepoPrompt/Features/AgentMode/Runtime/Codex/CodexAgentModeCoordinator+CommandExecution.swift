@@ -424,7 +424,7 @@ extension CodexAgentModeCoordinator {
             session: session
         ) {
             if existing.key != desiredKey, let desiredKey {
-                let migrated = AgentBashLiveExecutionState(
+                var migrated = AgentBashLiveExecutionState(
                     executionKey: desiredKey,
                     transcriptItemID: existing.state.transcriptItemID,
                     toolName: existing.state.toolName,
@@ -438,6 +438,7 @@ extension CodexAgentModeCoordinator {
                     isSummaryOnly: existing.state.isSummaryOnly,
                     lastSignalAt: observedAt
                 )
+                migrated.rowWasTrimmed = existing.state.rowWasTrimmed
                 session.removeBashLiveExecution(forKey: existing.key)
                 session.setBashLiveExecution(migrated)
                 return migrated
@@ -702,21 +703,28 @@ extension CodexAgentModeCoordinator {
         ) else {
             return false
         }
-        guard let index = session.items.firstIndex(where: { $0.id == liveState.transcriptItemID }) else {
-            session.removeBashLiveExecution(forKey: liveState.executionKey)
-            return false
-        }
-        var item = session.items[index]
+        let index = session.items.firstIndex(where: { $0.id == liveState.transcriptItemID })
         let baseJSON = liveState.renderedResultJSON
         let finalJSON: String = if let resultJSON, !resultJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             CodexNativeSessionController.mergeCommandExecutionCompletionPayload(
                 existing: baseJSON,
                 incoming: resultJSON,
-                argsJSON: argsJSON ?? item.toolArgsJSON
+                argsJSON: argsJSON ?? index.flatMap { session.items[$0].toolArgsJSON }
             )
         } else {
             Self.withCommandExecutionTerminalStatus(raw: baseJSON, status: statusWord)
         }
+        defer { session.removeBashLiveExecution(forKey: liveState.executionKey) }
+        guard let index else {
+            // Keep the final output of a command that outlived its row. A cleared chat stays empty.
+            guard liveState.rowWasTrimmed else { return false }
+            session.appendItem(.toolResult(
+                name: toolName, invocationID: invocationID ?? liveState.invocationID, argsJSON: argsJSON,
+                resultJSON: finalJSON, isError: isError
+            ))
+            return true
+        }
+        var item = session.items[index]
         item.kind = .toolResult
         item.toolInvocationID = invocationID ?? item.toolInvocationID
         item.toolArgsJSON = argsJSON ?? item.toolArgsJSON
@@ -724,7 +732,6 @@ extension CodexAgentModeCoordinator {
         item.toolIsError = isError ?? item.toolIsError
         item.text = finalJSON
         session.replaceItem(at: index, with: item)
-        session.removeBashLiveExecution(forKey: liveState.executionKey)
         return true
     }
 
