@@ -147,6 +147,9 @@ package extension AgentTabSession {
         items = repairedItems
         suppressSourceItemsChanged = false
         rebuildSourceItemDerivedState(payloadUpdate: payloadUpdate)
+        for removedID in previousIDs.subtracting(liveItemIDs) {
+            commandFactsByItemID.removeValue(forKey: removedID)
+        }
         if !preservesQuietRange || !previousIDs.isSubset(of: liveItemIDs) {
             reconcileQuietSourceIDs(previousLiveIDs: previousIDs)
         }

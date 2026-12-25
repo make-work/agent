@@ -293,9 +293,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var onQuietDisplayMaskChanged: ((AgentTabSession) -> Void)?
     package var liveItemIDs: Set<UUID> = []
     package var toolCorrelationIndexes = ToolCorrelationIndexes()
-    /// What a command search needs from each item it has read; nil marks an item that isn't a command.
-    /// An entry lasts until its item changes. It keeps no output, which can be megabytes long.
-    package var commandFactsByItemID: [UUID: AgentCommandItemFacts?] = [:]
+    /// What a command search needs from each item it has read. An entry lasts until its item changes
+    /// or goes. It keeps no output, which can be megabytes long.
+    package var commandFactsByItemID: [UUID: AgentCommandItemFacts] = [:]
     package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
     var writerRunStateDidChange: (() -> Void)?
     var withdrawStartupCatalog: (() -> Void)?

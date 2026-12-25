@@ -2812,6 +2812,30 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
                 XCTAssertFalse(finds(processID), processID)
             }
         }
+
+        func testACommandSearchByArgumentsReadsNoOutputAndForgetsRemovedRows() {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let coordinator = makeCoordinator(scope: scope)
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .codexExec
+            session.setItemsSilently((0 ..< 5).map { index in
+                .toolResult(
+                    name: "bash", invocationID: UUID(), argsJSON: #"{"command":"run \#(index)"}"#,
+                    resultJSON: BashToolResultParser.resultJSON(
+                        statusWord: "completed", command: "run", processID: "finished-\(index)", output: "done", exitCode: 0
+                    ), sequenceIndex: index
+                )
+            }, reason: .testOverride)
+
+            XCTAssertFalse(coordinator.shouldApplyCommandExecutionRunningUpdateToInactiveSession(
+                .init(invocationID: nil, processID: nil, appendedOutput: nil), session: session
+            ))
+            XCTAssertEqual(session.commandFactsByItemID.values.compactMap(\.signatureHash).count, 5)
+            XCTAssertTrue(session.commandFactsByItemID.values.allSatisfy { $0.processID == nil }, "Finding a process ID reads the output")
+
+            session.setItemsSilentlyForRetentionCompaction(Array(session.items.dropFirst(3)))
+            XCTAssertEqual(Set(session.commandFactsByItemID.keys), Set(session.items.map(\.id)))
+        }
     #endif
 
     func testNativeUsageAndActivityContinueWithoutViewModelOrPresentation() async throws {

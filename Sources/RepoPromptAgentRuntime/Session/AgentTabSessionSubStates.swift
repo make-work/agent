@@ -240,12 +240,14 @@ package struct AgentACPSteeringManagedContext {
 }
 
 package struct AgentCommandItemFacts {
-    package let processID: String?
-    package let signatureHash: Int
+    package let isCommand: Bool
+    /// Nil until a search needs it, because finding it reads the whole output. Empty when there is none.
+    package var processID: String?
+    /// Nil until a search needs it.
+    package var signatureHash: Int?
 
-    package init(processID: String?, signatureHash: Int) {
-        self.processID = processID
-        self.signatureHash = signatureHash
+    package init(isCommand: Bool) {
+        self.isCommand = isCommand
     }
 }
 
