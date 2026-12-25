@@ -11,6 +11,34 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SwiftUI
 
+struct DefaultApplicationOpener {
+    typealias OpenHandler = @MainActor (URL) async -> Bool
+
+    private let handler: OpenHandler
+
+    init(open: @escaping OpenHandler) {
+        handler = open
+    }
+
+    func open(_ url: URL) async -> Bool {
+        await handler(url)
+    }
+
+    static let system = DefaultApplicationOpener { url in
+        await withCheckedContinuation { continuation in
+            let configuration = NSWorkspace.OpenConfiguration()
+            NSWorkspace.shared.open(url, configuration: configuration) { application, error in
+                if let error {
+                    print("Unable to open file: \(url.path): \(error)")
+                } else if application == nil {
+                    print("Unable to open file: \(url.path): no application was returned")
+                }
+                continuation.resume(returning: error == nil && application != nil)
+            }
+        }
+    }
+}
+
 /// Lightweight value representation of a selected file derived from `StoredSelection`.
 struct WorkspaceSelectedFile: Identifiable, Equatable, Hashable, Sendable {
     let id: UUID
