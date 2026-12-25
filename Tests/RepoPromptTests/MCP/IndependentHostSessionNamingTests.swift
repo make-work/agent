@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -205,8 +206,13 @@ import XCTest
                     for policy in policies {
                         await manager.cleanupRunRoutingState(ownedBy: policy)
                     }
-                    for (session, attempt) in attempts {
-                        _ = session.endRunAttempt(ifCurrent: attempt, source: "independent set_status test cleanup")
+                    if !attempts.isEmpty {
+                        let activeAttempts = attempts
+                        await AgentSessionActor.run {
+                            for (session, attempt) in activeAttempts {
+                                _ = session.endRunAttempt(ifCurrent: attempt, source: "independent set_status test cleanup")
+                            }
+                        }
                     }
                     await window.agentModeViewModel.test_retireAndCancelFixture()
                     await window.tearDown()
@@ -250,22 +256,33 @@ import XCTest
 
                     let defaultSession = await vm.ensureSessionReady(tabID: defaultTab.id, reconnectActiveProviders: false)
                     let customSession = await vm.ensureSessionReady(tabID: customTab.id, reconnectActiveProviders: false)
-                    XCTAssertTrue(defaultSession.permitsBoundOperationAndSave)
-                    XCTAssertTrue(customSession.permitsBoundOperationAndSave)
-
                     let host = vm.runtimeHost
-                    XCTAssertNotEqual(host.routeID, window.windowID)
+                    let (defaultPermits, customPermits, hostRouteID, hostRoute, hostOriginatingContextSource) = await AgentSessionActor.run {
+                        (
+                            defaultSession.permitsBoundOperationAndSave,
+                            customSession.permitsBoundOperationAndSave,
+                            host.routeID,
+                            host.route,
+                            host.originatingContextSource
+                        )
+                    }
+                    XCTAssertTrue(defaultPermits)
+                    XCTAssertTrue(customPermits)
+                    XCTAssertNotEqual(hostRouteID, window.windowID)
                     await manager.setEnabled(true)
 
                     @MainActor
                     func connectAgent(for session: AgentTabSession, label: String) async throws -> PersistentMCPTestEndpoint {
                         let runID = UUID()
-                        session.installRunID(runID)
-                        attempts.append((session, session.beginRunAttempt(source: label)))
+                        let attempt = await AgentSessionActor.run {
+                            session.installRunID(runID)
+                            return session.beginRunAttempt(source: label)
+                        }
+                        attempts.append((session, attempt))
                         let clientName = "\(label)-\(UUID().uuidString)"
                         let rawPolicy = await manager.installClientConnectionPolicy(
                             for: clientName,
-                            windowID: host.routeID,
+                            windowID: hostRouteID,
                             restrictedTools: AgentModeMCPToolPolicy.restrictedTools,
                             oneShot: true,
                             reason: label,
@@ -276,8 +293,8 @@ import XCTest
                             purpose: .agentModeRun,
                             taskLabelKind: .engineer,
                             allowsAgentExternalControlTools: false,
-                            routingOwner: host.route,
-                            originatingContextSource: host.originatingContextSource
+                            routingOwner: hostRoute,
+                            originatingContextSource: hostOriginatingContextSource
                         )
                         let policy = try XCTUnwrap(rawPolicy)
                         policies.append(policy)
@@ -291,47 +308,63 @@ import XCTest
                         return endpoint
                     }
 
-                    let links = try XCTUnwrap(host.scope.linkExecution)
+                    let rawLinks = await AgentSessionActor.run { host.scope.linkExecution }
+                    let links = try XCTUnwrap(rawLinks)
                     let input = AgentMessage(systemPrompt: "system", userMessage: "Investigate logs", resumeSessionID: "thread")
                     let proof = await links.agentSessionLinkProveProviderInput(for: defaultSession, claim: nil)
-                    @MainActor
-                    func outbound(_ session: AgentTabSession, _ id: AgentSessionLinkPromptDispatchID) -> AgentMessage {
-                        links.agentSessionLinkHandoffProviderInput(for: session, dispatchID: id, claim: nil, proof: proof).message(input)
+                    func outbound(_ session: AgentTabSession, _ id: AgentSessionLinkPromptDispatchID) async -> AgentMessage {
+                        await AgentSessionActor.run {
+                            links.agentSessionLinkHandoffProviderInput(for: session, dispatchID: id, claim: nil, proof: proof).message(input)
+                        }
                     }
-                    XCTAssertEqual(defaultSession.selectedAgent, provider)
-                    XCTAssertEqual(outbound(defaultSession, dispatch), input, "No catalog yet")
+                    let selectedAgent = await AgentSessionActor.run { defaultSession.selectedAgent }
+                    XCTAssertEqual(selectedAgent, provider)
+                    let initialOutbound = await outbound(defaultSession, dispatch)
+                    XCTAssertEqual(initialOutbound, input, "No catalog yet")
                     let defaultEndpoint = try await connectAgent(for: defaultSession, label: "default-tab-agent")
                     let customEndpoint = try await connectAgent(for: customSession, label: "custom-tab-agent")
-                    let observer = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: defaultTab.id))
+                    let rawObserver = await AgentSessionActor.run { links.agentSessionLinkObserverEndpoint(tabID: defaultTab.id) }
+                    let observer = try XCTUnwrap(rawObserver)
                     try await AsyncTestWait.waitUntil("\(provider) returned its tool list") {
-                        links.agentSessionLinkRunCatalogProjectionByEndpoint[observer]?.returnedCatalog?[MCPWindowToolName.setStatus] != nil
+                        await AgentSessionActor.run {
+                            links.agentSessionLinkRunCatalogProjectionByEndpoint[observer]?.returnedCatalog?[MCPWindowToolName.setStatus] != nil
+                        }
                     }
                     var expected = input
                     expected.userMessage = "Give tab “T103” a short task title with `set_status(session_name)`.\n" + input.userMessage
-                    XCTAssertEqual(outbound(defaultSession, dispatch), expected, "\(provider)")
-                    XCTAssertEqual(outbound(defaultSession, .autoWake(wakeID: UUID())), input)
-                    XCTAssertEqual(outbound(customSession, dispatch), input)
+                    let outboundWithCatalog = await outbound(defaultSession, dispatch)
+                    XCTAssertEqual(outboundWithCatalog, expected, "\(provider)")
+                    let outboundAutoWake = await outbound(defaultSession, .autoWake(wakeID: UUID()))
+                    XCTAssertEqual(outboundAutoWake, input)
+                    let outboundCustom = await outbound(customSession, dispatch)
+                    XCTAssertEqual(outboundCustom, input)
                     // Periodic wakes reach the provider with an ordinary transport ID.
-                    defaultSession.oversight.pendingAutoWake = .init(
-                        wakeID: UUID(), observerEndpoint: observer, queueEpoch: nil, queueRevision: 0,
-                        wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
-                        physicalOutcome: .notAttempted, phase: .dispatching, task: nil
-                    )
-                    XCTAssertEqual(outbound(defaultSession, dispatch), input)
-                    defaultSession.oversight.pendingAutoWake = nil
+                    let outboundPeriodicWake = await AgentSessionActor.run {
+                        defaultSession.oversight.pendingAutoWake = .init(
+                            wakeID: UUID(), observerEndpoint: observer, queueEpoch: nil, queueRevision: 0,
+                            wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
+                            physicalOutcome: .notAttempted, phase: .dispatching, task: nil
+                        )
+                        defer { defaultSession.oversight.pendingAutoWake = nil }
+                        return links.agentSessionLinkHandoffProviderInput(for: defaultSession, dispatchID: dispatch, claim: nil, proof: proof).message(input)
+                    }
+                    XCTAssertEqual(outboundPeriodicWake, input)
 
                     if provider == .openCode {
                         await manager.debugSetReturnedCatalogToolsForTesting { tools, _ in tools.filter { $0.name != MCPWindowToolName.setStatus } }
                         _ = try await Self.listTools(from: defaultEndpoint)
                         try await AsyncTestWait.waitUntil("OpenCode catalog withdrew set_status") {
-                            guard let tools = links.agentSessionLinkRunCatalogProjectionByEndpoint[observer]?.returnedCatalog else { return false }
-                            return tools[MCPWindowToolName.setStatus] == nil
+                            await AgentSessionActor.run {
+                                guard let tools = links.agentSessionLinkRunCatalogProjectionByEndpoint[observer]?.returnedCatalog else { return false }
+                                return tools[MCPWindowToolName.setStatus] == nil
+                            }
                         }
-                        XCTAssertEqual(outbound(defaultSession, dispatch), input)
+                        let outboundWithdrawn = await outbound(defaultSession, dispatch)
+                        XCTAssertEqual(outboundWithdrawn, input)
                         await manager.debugSetReturnedCatalogToolsForTesting(nil)
                         _ = try await Self.listTools(from: defaultEndpoint)
                         try await AsyncTestWait.waitUntil("OpenCode catalog restored set_status") {
-                            outbound(defaultSession, dispatch) == expected
+                            await outbound(defaultSession, dispatch) == expected
                         }
                     }
 
@@ -352,14 +385,15 @@ import XCTest
                     XCTAssertEqual(firstReply["session_name"] as? String, "Fix independent host naming")
                     let nameAfterFirst = try await Self.canonicalTabName(tabID: defaultTab.id, in: workspace.id, authority: authority)
                     XCTAssertEqual(nameAfterFirst, "Fix independent host naming")
-                    XCTAssertEqual(outbound(defaultSession, dispatch), input, "A renamed tab adds zero bytes")
-                    let defaultLinkEndpoint = try XCTUnwrap(
-                        host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: defaultTab.id)
-                    )
-                    XCTAssertEqual(
-                        host.workspaceActivation?.executionSessionTitle(for: defaultLinkEndpoint),
-                        "Fix independent host naming"
-                    )
+                    let outboundAfterRename = await outbound(defaultSession, dispatch)
+                    XCTAssertEqual(outboundAfterRename, input, "A renamed tab adds zero bytes")
+                    let (rawDefaultLinkEndpoint, executionTitle) = await AgentSessionActor.run {
+                        let endpoint = host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: defaultTab.id)
+                        let title = endpoint.flatMap { host.workspaceActivation?.executionSessionTitle(for: $0) }
+                        return (endpoint, title)
+                    }
+                    _ = try XCTUnwrap(rawDefaultLinkEndpoint)
+                    XCTAssertEqual(executionTitle, "Fix independent host naming")
                     try await AsyncTestWait.waitUntil("presented compose tab reflects canonical rename") {
                         window.promptManager.currentComposeTabs.first(where: { $0.id == defaultTab.id })?.name == "Fix independent host naming"
                     }
@@ -409,24 +443,25 @@ import XCTest
                 await window.tearDown()
             }
 
-            let activeSessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let rawActiveSessionID = await AgentSessionActor.run { session.activeAgentSessionID }
+            let activeSessionID = try XCTUnwrap(rawActiveSessionID)
             let target = AgentSessionLifecycleAuthority.MutationTarget(
                 tabID: tab.id,
                 identity: vm.agentSessionLifecycleIdentity(tabID: tab.id, expectedSessionID: activeSessionID)
             )
 
-            let appliedFirst = try vm.renameSession(target: target, to: "Initial Descriptive Name", onlyIfDefaultName: true)
+            let appliedFirst = try await vm.renameSession(target: target, to: "Initial Descriptive Name", onlyIfDefaultName: true)
             XCTAssertTrue(appliedFirst)
             XCTAssertEqual(window.workspaceManager.composeTab(with: tab.id)?.name, "Initial Descriptive Name")
 
-            let appliedSecond = try vm.renameSession(target: target, to: "working on logs", onlyIfDefaultName: true)
+            let appliedSecond = try await vm.renameSession(target: target, to: "working on logs", onlyIfDefaultName: true)
             XCTAssertFalse(appliedSecond)
             XCTAssertEqual(window.workspaceManager.composeTab(with: tab.id)?.name, "Initial Descriptive Name")
 
             vm.renameSession(tabID: tab.id, to: "User Manual Override")
             XCTAssertEqual(window.workspaceManager.composeTab(with: tab.id)?.name, "User Manual Override")
 
-            let appliedAfterManual = try vm.renameSession(target: target, to: "Another transient update", onlyIfDefaultName: true)
+            let appliedAfterManual = try await vm.renameSession(target: target, to: "Another transient update", onlyIfDefaultName: true)
             XCTAssertFalse(appliedAfterManual)
             XCTAssertEqual(window.workspaceManager.composeTab(with: tab.id)?.name, "User Manual Override")
         }
@@ -482,19 +517,23 @@ import XCTest
 
             manager.activeWorkspace = other
             let current = try vm.resolveAgentSessionLifecycleMutationTarget(tabID: tab.id, expectedSessionID: nil, intent: .setStatus)
-            XCTAssertFalse(try vm.renameSession(target: current, to: "Transient", onlyIfDefaultName: true))
+            let renamedCustom = try await vm.renameSession(target: current, to: "Transient", onlyIfDefaultName: true)
+            XCTAssertFalse(renamedCustom)
             XCTAssertEqual(manager.activeWorkspace?.composeTabs.first?.name, "Custom name")
 
             let otherIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == other.id })
             manager.workspaces[otherIndex].composeTabs[0].name = "T2"
-            XCTAssertFalse(try vm.renameSession(target: original, to: "Wrong workspace", onlyIfDefaultName: true))
+            let renamedWrongWorkspace = try await vm.renameSession(target: original, to: "Wrong workspace", onlyIfDefaultName: true)
+            XCTAssertFalse(renamedWrongWorkspace)
             XCTAssertEqual(manager.activeWorkspace?.composeTabs.first?.name, "T2")
             manager.workspaces[otherIndex].composeTabs[0].activeAgentSessionID = UUID()
-            XCTAssertFalse(try vm.renameSession(target: current, to: "Wrong session", onlyIfDefaultName: true))
+            let renamedWrongSession = try await vm.renameSession(target: current, to: "Wrong session", onlyIfDefaultName: true)
+            XCTAssertFalse(renamedWrongSession)
             XCTAssertEqual(manager.activeWorkspace?.composeTabs.first?.name, "T2")
 
             manager.activeWorkspace = source
-            XCTAssertTrue(try vm.renameSession(target: original, to: "First title", onlyIfDefaultName: true))
+            let renamedOriginal = try await vm.renameSession(target: original, to: "First title", onlyIfDefaultName: true)
+            XCTAssertTrue(renamedOriginal)
             XCTAssertEqual(manager.activeWorkspace?.composeTabs.first?.name, "First title")
         }
 
@@ -718,6 +757,17 @@ import XCTest
             case discovery, selectionWhileEditing, discoveryWhileEditing, overlap
         }
 
+        @AgentSessionActor
+        private final class ProjectionValidationState {
+            var validations = 0
+            var competingWrite: Task<Void, Never>?
+        }
+
+        @AgentSessionActor
+        private final class LifecycleEventRecorder {
+            var events: [AgentSessionLifecycleAuthority.Event] = []
+        }
+
         private func verifyProjection(_ update: Update) async throws {
             try await MCPSharedServerTestLease.shared.withLease { _ in
                 try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
@@ -738,14 +788,24 @@ import XCTest
                 let fileURL = window.workspaceManager.workspaceFileURL(for: workspace)
                 var attempts: [(AgentTabSession, AgentRunOwnership)] = []
                 var createdWorkspace = false
-                var events: [AgentSessionLifecycleAuthority.Event] = []
-                AgentSessionLifecycleAuthority.setEventObserverForTesting { events.append($0) }
+                let eventRecorder = await AgentSessionActor.run { () -> LifecycleEventRecorder in
+                    let recorder = LifecycleEventRecorder()
+                    AgentSessionLifecycleAuthority.setEventObserverForTesting { recorder.events.append($0) }
+                    return recorder
+                }
 
                 @MainActor
                 func cleanup() async {
-                    AgentSessionLifecycleAuthority.setEventObserverForTesting(nil)
-                    for (session, attempt) in attempts {
-                        _ = session.endRunAttempt(ifCurrent: attempt, source: "host context commit projection cleanup")
+                    await AgentSessionActor.run {
+                        AgentSessionLifecycleAuthority.setEventObserverForTesting(nil)
+                    }
+                    if !attempts.isEmpty {
+                        let activeAttempts = attempts
+                        await AgentSessionActor.run {
+                            for (session, attempt) in activeAttempts {
+                                _ = session.endRunAttempt(ifCurrent: attempt, source: "host context commit projection cleanup")
+                            }
+                        }
                     }
                     await window.agentModeViewModel.test_retireAndCancelFixture()
                     await window.tearDown()
@@ -796,10 +856,17 @@ import XCTest
                     XCTAssertTrue(adopted)
                     window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: false)
                     let session = await vm.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false)
-                    XCTAssertTrue(session.permitsBoundOperationAndSave)
-                    let activation = try XCTUnwrap(vm.runtimeHost.workspaceActivation, "session must run on the independent host")
-                    session.installRunID(UUID())
-                    attempts.append((session, session.beginRunAttempt(source: "host context commit projection")))
+                    let host = vm.runtimeHost
+                    let (permitsBound, rawActivation, attempt) = await AgentSessionActor.run {
+                        let permits = session.permitsBoundOperationAndSave
+                        let activation = host.workspaceActivation
+                        session.installRunID(UUID())
+                        let attempt = session.beginRunAttempt(source: "host context commit projection")
+                        return (permits, activation, attempt)
+                    }
+                    XCTAssertTrue(permitsBound)
+                    let activation = try XCTUnwrap(rawActivation, "session must run on the independent host")
+                    attempts.append((session, attempt))
 
                     let newPrompt = "Prompt written by context_builder discovery"
                     let newSelection = StoredSelection(selectedPaths: ["/fixture/Sources/Discovered.swift"])
@@ -811,67 +878,75 @@ import XCTest
                     let initialSave = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspace.id)
                     XCTAssertEqual(initialSave.workspaceID, workspace.id, initialSave.diagnosticCategory)
                     await window.workspaceManager.debugDrainScheduledSaves()
-                    events.removeAll()
+                    await AgentSessionActor.run { eventRecorder.events.removeAll() }
                     let rawSnapshot = await authority.canonicalWorkspaceSnapshot(workspace.id)
                     let snapshot = try XCTUnwrap(rawSnapshot)
-                    let command = try XCTUnwrap(SessionAdminWindows.command(for: sessionID))
                     let before = try await canonicalTab().tab
-                    var validations = 0
-                    var competingWrite: Task<Void, Never>?
-                    let validate: @MainActor @Sendable () async -> Bool = {
-                        validations += 1
-                        // The second check is inside the mutation gate, before durable IO.
-                        // The editor has advanced beyond the tab's last captured text.
-                        if update == .overlap, validations == 2 {
-                            // Hold the first write inside the authority gate until a second
-                            // writer has read exactly the same canonical snapshot.
-                            let admitted = XCTestExpectation(description: "second writer saw the original snapshot")
-                            competingWrite = Task { @MainActor in
-                                do {
-                                    _ = try await activation.commitHostSelection(
-                                        StoredSelection(selectedPaths: ["/fixture/Later.swift"]),
-                                        replacing: before.selection, in: snapshot, command: command, connectionID: UUID(),
-                                        validatesOrigin: {
-                                            admitted.fulfill()
-                                            return true
-                                        }
-                                    )
-                                    XCTFail("Both writes used the same revision")
-                                } catch AgentHostWorkspaceResources.Failure.contextChanged {
-                                    // The first write owns this revision.
-                                } catch {
-                                    XCTFail("Unexpected overlapping write error: \(error)")
+                    let workspaceID = workspace.id
+                    let tabID = tab.id
+                    let (receipt, validations): (DomainWorkspaceSnapshot?, Int) = try await Task { @AgentSessionActor in
+                        let command = try XCTUnwrap(try SessionAdminWindows.command(for: sessionID))
+                        let state = ProjectionValidationState()
+                        let validate: @AgentSessionActor @Sendable () async -> Bool = {
+                            state.validations += 1
+                            // The second check is inside the mutation gate, before durable IO.
+                            // The editor has advanced beyond the tab's last captured text.
+                            if update == .overlap, state.validations == 2 {
+                                // Hold the first write inside the authority gate until a second
+                                // writer has read exactly the same canonical snapshot.
+                                let admitted = XCTestExpectation(description: "second writer saw the original snapshot")
+                                state.competingWrite = Task { @AgentSessionActor in
+                                    do {
+                                        _ = try await activation.commitHostSelection(
+                                            StoredSelection(selectedPaths: ["/fixture/Later.swift"]),
+                                            replacing: before.selection, in: snapshot, command: command, connectionID: UUID(),
+                                            validatesOrigin: {
+                                                admitted.fulfill()
+                                                return true
+                                            }
+                                        )
+                                        XCTFail("Both writes used the same revision")
+                                    } catch AgentHostWorkspaceResources.Failure.contextChanged {
+                                        // The first write owns this revision.
+                                    } catch {
+                                        XCTFail("Unexpected overlapping write error: \(error)")
+                                    }
+                                }
+                                let status = await XCTWaiter.fulfillment(of: [admitted], timeout: 3)
+                                XCTAssertEqual(status, .completed)
+                            }
+                            if editing, state.validations == 2 {
+                                await MainActor.run {
+                                    if var current = window.workspaceManager.workspace(withID: workspaceID)?.composeTabs.first(where: { $0.id == tabID }) {
+                                        current.name = typedName
+                                        current.contextOverrides.useOverridePrompt = true
+                                        current.contextOverrides.overridePromptText = "Window override"
+                                        window.workspaceManager.updateComposeTabStoredOnly(current, inWorkspaceID: workspaceID)
+                                        window.promptManager.promptText = typedText
+                                    }
                                 }
                             }
-                            let status = await XCTWaiter.fulfillment(of: [admitted], timeout: 3)
-                            XCTAssertEqual(status, .completed)
+                            return true
                         }
-                        if editing, validations == 2, var current = windowTab() {
-                            current.name = typedName
-                            current.contextOverrides.useOverridePrompt = true
-                            current.contextOverrides.overridePromptText = "Window override"
-                            window.workspaceManager.updateComposeTabStoredOnly(current, inWorkspaceID: workspace.id)
-                            window.promptManager.promptText = typedText
-                        }
-                        return true
-                    }
 
-                    let receipt: DomainWorkspaceSnapshot? = if update == .selectionWhileEditing {
-                        try await activation.commitHostSelection(
-                            newSelection, replacing: before.selection, in: snapshot, command: command,
-                            connectionID: UUID(), validatesOrigin: validate
-                        )
-                    } else {
-                        try await activation.commitHostContext(
-                            selection: newSelection, previous: before.selection, prompt: newPrompt, clearsPromptOverride: true,
-                            in: snapshot, command: command, connectionID: UUID(), validatesOrigin: validate
-                        )
-                    }
+                        let receipt: DomainWorkspaceSnapshot? = if update == .selectionWhileEditing {
+                            try await activation.commitHostSelection(
+                                newSelection, replacing: before.selection, in: snapshot, command: command,
+                                connectionID: UUID(), validatesOrigin: validate
+                            )
+                        } else {
+                            try await activation.commitHostContext(
+                                selection: newSelection, previous: before.selection, prompt: newPrompt, clearsPromptOverride: true,
+                                in: snapshot, command: command, connectionID: UUID(), validatesOrigin: validate
+                            )
+                        }
+                        if update == .overlap {
+                            let attempted = try XCTUnwrap(state.competingWrite)
+                            await attempted.value
+                        }
+                        return (receipt, state.validations)
+                    }.value
                     XCTAssertNotNil(receipt)
-                    if update == .overlap {
-                        let attempted = try XCTUnwrap(competingWrite)
-                        await attempted.value
-                    }
                     XCTAssertGreaterThanOrEqual(validations, 2)
                     let committed = try await canonicalTab()
                     XCTAssertEqual(committed.tab.promptText, update == .selectionWhileEditing ? before.promptText : newPrompt)
@@ -888,7 +963,10 @@ import XCTest
                         XCTAssertEqual(windowTab()?.contextOverrides.overridePromptText, "Window override")
                     } else {
                         XCTAssertEqual(windowTab()?.promptText, newPrompt)
-                        XCTAssertFalse(events.contains { $0.reason == "stale_projection_reconciled" })
+                        let sawStaleReconciliation = await AgentSessionActor.run {
+                            eventRecorder.events.contains { $0.reason == "stale_projection_reconciled" }
+                        }
+                        XCTAssertFalse(sawStaleReconciliation)
                     }
 
                     // Require a real autosave. A skipped or rejected capture would leave the
@@ -919,7 +997,9 @@ import XCTest
                     var edited = try XCTUnwrap(windowTab())
                     edited.promptText = "Unsaved window edit"
                     window.workspaceManager.updateComposeTabStoredOnly(edited)
-                    XCTAssertNil(activation.hostContextWrites(for: edited.id), "An adopted commit must not be offered again")
+                    let editedTabID = edited.id
+                    let remainingWrites = await AgentSessionActor.run { activation.hostContextWrites(for: editedTabID) }
+                    XCTAssertNil(remainingWrites, "An adopted commit must not be offered again")
                 } catch {
                     await cleanup()
                     throw error

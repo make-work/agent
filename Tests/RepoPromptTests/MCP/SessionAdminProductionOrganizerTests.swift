@@ -1,12 +1,22 @@
 import Combine
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import RepoPromptWorkspaceContext
 import XCTest
+
+@AgentSessionActor
+private final class SessionActorBox<Value> {
+    var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+}
 
 // MARK: - Delegation placement persistence
 
@@ -57,25 +67,37 @@ final class DelegationPlacementPersistenceTests: XCTestCase {
         )
         viewModel.workspaceManager = manager
         viewModel.test_setCurrentTabIDOverride(tabID)
-        viewModel.test_setAgentSessionSaver { session, workspace, count in
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let saver: AgentModeViewModel.AgentSessionSaver = { session, workspace, count in
             try await dataService.saveAgentSession(
                 session, for: workspace, preparation: .alreadyCanonicalTranscript,
                 trustedCanonicalItemCount: count
             )
         }
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        session.hasLoadedPersistedState = true
+        viewModel.test_setAgentSessionSaver(saver)
+        await viewModel.runtimeHost.w25_setPersistenceSaver { session, workspace, count in
+            try await saver(session, workspace, count)
+        }
+        let session = await viewModel.session(for: tabID)
+        await AgentSessionActor.run {
+            session.selectedAgent = .claudeCode
+            session.hasLoadedPersistedState = true
+        }
         // Placement operates on an existing restored owner, not a provisional creation claim.
         let sessionID = UUID()
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+        let binding = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, updateWorkspaceMetadata: true
-        ))
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        XCTAssertTrue(session.permitsBoundOperationAndSave)
-        XCTAssertNil(session.restorationAdmissionFailureMessage)
+        )
+        _ = try XCTUnwrap(binding)
+        await AgentSessionActor.run {
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            XCTAssertTrue(session.permitsBoundOperationAndSave)
+            XCTAssertNil(session.restorationAdmissionFailureMessage)
+        }
         addTeardownBlock { @MainActor in
-            session.saveDebounceTask?.cancel()
+            await AgentSessionActor.run {
+                session.saveDebounceTask?.cancel()
+            }
             viewModel.test_setCurrentTabIDOverride(nil)
             _ = manager
             try? FileManager.default.removeItem(at: root)
@@ -97,12 +119,14 @@ final class DelegationPlacementPersistenceTests: XCTestCase {
     func testLivePlacementAcknowledgementSurvivesReopen() async throws {
         let fixture = try await makeFixture()
         let parent = UUID(), scope = UUID(), spawnParent = UUID()
-        fixture.session.parentSessionID = spawnParent
-        let commit = try XCTUnwrap(fixture.viewModel.commitDelegationPlacement(
+        await AgentSessionActor.run { fixture.session.parentSessionID = spawnParent }
+        let maybeCommit = try await fixture.viewModel.commitDelegationPlacement(
             sessionID: fixture.sessionID, organizationalParentID: parent, delegationScopeID: scope
-        ))
+        )
+        let commit = try XCTUnwrap(maybeCommit)
         try await commit.persisted()
-        XCTAssertFalse(fixture.session.isDirty)
+        let isDirty = await AgentSessionActor.run { fixture.session.isDirty }
+        XCTAssertFalse(isDirty)
         let restored = try await reopen(fixture)
         XCTAssertEqual(restored?.organizationalParentID, parent)
         XCTAssertEqual(restored?.delegationScopeID, scope)
@@ -118,13 +142,18 @@ final class DelegationPlacementPersistenceTests: XCTestCase {
         original.organizationalParentID = priorParent
         _ = try await fixture.dataService.saveAgentSession(original, for: fixture.workspace)
         var saveAttempts = 0
-        fixture.viewModel.test_setAgentSessionSaver { _, _, _ in
+        let failingSaver: AgentModeViewModel.AgentSessionSaver = { _, _, _ in
             saveAttempts += 1
             throw SaveFailure()
         }
-        let commit = try XCTUnwrap(fixture.viewModel.commitDelegationPlacement(
+        fixture.viewModel.test_setAgentSessionSaver(failingSaver)
+        await fixture.viewModel.runtimeHost.w25_setPersistenceSaver { session, workspace, count in
+            try await failingSaver(session, workspace, count)
+        }
+        let maybeCommit = try await fixture.viewModel.commitDelegationPlacement(
             sessionID: fixture.sessionID, organizationalParentID: nextParent, delegationScopeID: UUID()
-        ))
+        )
+        let commit = try XCTUnwrap(maybeCommit)
         do {
             try await commit.persisted()
             XCTFail("A failed save cannot acknowledge durable placement")
@@ -132,8 +161,10 @@ final class DelegationPlacementPersistenceTests: XCTestCase {
             // Expected: the caller can return applied-in-memory with persistence failure.
         }
         XCTAssertEqual(saveAttempts, 1, "The durable acknowledgement must reach the injected failing saver")
-        XCTAssertEqual(fixture.session.organizationalParentID, nextParent)
-        XCTAssertTrue(fixture.session.isDirty, "The failed owner remains dirty for recovery")
+        await AgentSessionActor.run {
+            XCTAssertEqual(fixture.session.organizationalParentID, nextParent)
+            XCTAssertTrue(fixture.session.isDirty, "The failed owner remains dirty for recovery")
+        }
         let restored = try await reopen(fixture)
         XCTAssertEqual(restored?.organizationalParentID, priorParent)
     }
@@ -142,12 +173,14 @@ final class DelegationPlacementPersistenceTests: XCTestCase {
         let fixture = try await makeFixture()
         let firstParent = UUID(), secondParent = UUID(), scope = UUID()
         // Both commits apply synchronously before either queued persistence task can start.
-        let first = try XCTUnwrap(fixture.viewModel.commitDelegationPlacement(
+        let maybeFirst = try await fixture.viewModel.commitDelegationPlacement(
             sessionID: fixture.sessionID, organizationalParentID: firstParent, delegationScopeID: scope
-        ))
-        let second = try XCTUnwrap(fixture.viewModel.commitDelegationPlacement(
+        )
+        let first = try XCTUnwrap(maybeFirst)
+        let maybeSecond = try await fixture.viewModel.commitDelegationPlacement(
             sessionID: fixture.sessionID, organizationalParentID: secondParent, delegationScopeID: scope
-        ))
+        )
+        let second = try XCTUnwrap(maybeSecond)
         do {
             try await first.persisted()
             XCTFail("Saving a successor must not acknowledge the superseded placement")
@@ -161,15 +194,20 @@ final class DelegationPlacementPersistenceTests: XCTestCase {
     func testUnloadedPlacementCannotRewriteSavedPayloadWithoutAWriter() async throws {
         let fixture = try await makeFixture()
         let originalParent = UUID(), scope = UUID(), creator = UUID()
-        fixture.session.createdByOverseerSessionID = creator
-        let initial = try XCTUnwrap(fixture.viewModel.commitDelegationPlacement(
+        await AgentSessionActor.run { fixture.session.createdByOverseerSessionID = creator }
+        let maybeInitial = try await fixture.viewModel.commitDelegationPlacement(
             sessionID: fixture.sessionID, organizationalParentID: originalParent, delegationScopeID: scope
-        ))
+        )
+        let initial = try XCTUnwrap(maybeInitial)
         try await initial.persisted()
         fixture.viewModel.test_removeSession(tabID: fixture.session.tabID)
-        XCTAssertNil(try fixture.viewModel.commitDelegationPlacement(
+        try await AsyncTestWait.waitUntil("removed session cleared from runtime scope") {
+            await AgentSessionActor.run { fixture.viewModel.test_session(for: fixture.session.tabID) == nil }
+        }
+        let rejected = try await fixture.viewModel.commitDelegationPlacement(
             sessionID: fixture.sessionID, organizationalParentID: UUID(), delegationScopeID: UUID()
-        ), "Saved metadata cannot bypass preparation and writer admission")
+        )
+        XCTAssertNil(rejected, "Saved metadata cannot bypass preparation and writer admission")
         let restored = try await reopen(fixture)
         XCTAssertEqual(restored?.organizationalParentID, originalParent)
         XCTAssertEqual(restored?.delegationScopeID, scope)
@@ -178,17 +216,22 @@ final class DelegationPlacementPersistenceTests: XCTestCase {
 
     func testRetirementAfterPlacementCommitStillAcknowledgesOriginatingWriter() async throws {
         let fixture = try await makeFixture()
-        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        let maybeCommand = try await fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID)
+        let command = try XCTUnwrap(maybeCommand)
         let parent = UUID()
-        let commit = try XCTUnwrap(fixture.viewModel.commitDelegationPlacement(
+        let maybeCommit = try await fixture.viewModel.commitDelegationPlacement(
             sessionID: fixture.sessionID, organizationalParentID: parent, delegationScopeID: UUID()
-        ))
-        command.writer.scope.beginRetirement()
-        XCTAssertFalse(command.isCurrent)
+        )
+        let commit = try XCTUnwrap(maybeCommit)
+        await AgentSessionActor.run {
+            command.writer.scope.beginRetirement()
+            XCTAssertFalse(command.isCurrent)
+        }
         try await commit.persisted()
         let restored = try await reopen(fixture)
         XCTAssertEqual(restored?.organizationalParentID, parent)
-        XCTAssertTrue(command.writer.isCurrent)
+        let writerCurrent = await AgentSessionActor.run { command.writer.isCurrent }
+        XCTAssertTrue(writerCurrent)
     }
 }
 
@@ -221,6 +264,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             window.workspaceManager.activeWorkspace = workspace
             window.promptManager.loadComposeTabsFromWorkspace(workspace)
             let viewModel = window.agentModeViewModel
+            await viewModel.test_ensureRuntimeBootstrapped()
             for tabID in Array(viewModel.sessions.keys) {
                 viewModel.test_removeSession(tabID: tabID)
             }
@@ -236,80 +280,109 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
         }
         do { try await body(windows, workspace, tab, target) } catch {
             for window in windows.reversed() {
-                window.agentModeViewModel.runService.testBeforeCancellationCommit = nil
+                let viewModel = window.agentModeViewModel
+                await AgentSessionActor.run {
+                    viewModel.test_execution?.testBeforeCancellationCommit = nil
+                }
                 await window.tearDown()
             }
             throw error
         }
         for window in windows.reversed() {
-            window.agentModeViewModel.runService.testBeforeCancellationCommit = nil
+            let viewModel = window.agentModeViewModel
+            await AgentSessionActor.run {
+                viewModel.test_execution?.testBeforeCancellationCommit = nil
+            }
             await window.tearDown()
         }
     }
 
     private func installStopRun(
         in window: WindowState, tabID: UUID, sessionID: UUID, injectConflictingWriter: Bool = false
-    ) throws -> AgentModeViewModel.TabSession {
-        let session = AgentModeViewModel.TabSession(tabID: tabID)
-        session.selectedAgent = .claudeCode
-        session.hasLoadedPersistedState = true
-        window.agentModeViewModel.test_installLiveSession(session)
-        if injectConflictingWriter {
-            XCTAssertEqual(window.agentModeViewModel.runtimeSessionStore.bindingRejection(sessionID, on: session), .conflictingWriter)
-            XCTAssertNil(window.agentModeViewModel.test_installPersistentSessionBinding(
-                sessionID: sessionID, on: session
-            ))
-            XCTAssertNil(session.persistentSessionBindingIdentity)
-            // Deliberately inject corrupt legacy state to exercise the resolver's defensive
-            // conflict path. Ordinary writer admission above must refuse this second claim.
-            _ = session.beginPersistentBindingTransition()
-            try session.installPersistentSessionBinding(.init(
-                tabID: tabID, sessionID: sessionID, workspaceID: XCTUnwrap(window.workspaceManager.activeWorkspaceID)
-            ))
-        } else {
-            _ = try XCTUnwrap(window.agentModeViewModel.test_installPersistentSessionBinding(
-                sessionID: sessionID, on: session
-            ))
+    ) async throws -> AgentModeViewModel.TabSession {
+        let activeWorkspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        let session = await AgentSessionActor.run {
+            let session = AgentModeViewModel.TabSession(tabID: tabID)
+            session.selectedAgent = .claudeCode
+            session.hasLoadedPersistedState = true
+            return session
         }
-        XCTAssertEqual(session.persistentSessionBindingIdentity?.workspaceID, window.workspaceManager.activeWorkspaceID)
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        session.runState = .running
-        session.installRunID(UUID())
-        _ = session.beginRunAttempt(source: "session-admin-stop-integration")
+        let viewModel = window.agentModeViewModel
+        await viewModel.test_installLiveSession(session)
+        if injectConflictingWriter {
+            await AgentSessionActor.run {
+                XCTAssertEqual(
+                    viewModel.test_runtimeScope.bindingRejection(sessionID, on: session),
+                    .conflictingWriter
+                )
+            }
+            let rejected = await viewModel.test_installPersistentSessionBinding(
+                sessionID: sessionID, on: session
+            )
+            XCTAssertNil(rejected)
+            await AgentSessionActor.run {
+                XCTAssertNil(session.persistentSessionBindingIdentity)
+                // Deliberately inject corrupt legacy state to exercise the resolver's defensive
+                // conflict path. Ordinary writer admission above must refuse this second claim.
+                _ = session.beginPersistentBindingTransition()
+                session.installPersistentSessionBinding(.init(
+                    tabID: tabID, sessionID: sessionID, workspaceID: activeWorkspaceID
+                ))
+            }
+        } else {
+            let installed = await window.agentModeViewModel.test_installPersistentSessionBinding(
+                sessionID: sessionID, on: session
+            )
+            _ = try XCTUnwrap(installed)
+        }
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.persistentSessionBindingIdentity?.workspaceID, activeWorkspaceID)
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.runState = .running
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "session-admin-stop-integration")
+        }
         return session
     }
 
     func testPlacementRechecksRevokedLeaseAfterPreparationAndReleasesHold() async throws {
-        let fixture = SessionAdminStructureTests.Fixture()
         let root = UUID(), target = UUID(), destination = UUID()
-        fixture.provenance.add(root, parent: nil)
-        fixture.provenance.add(target, parent: root)
-        fixture.provenance.add(destination, parent: root)
-        let grant = try fixture.grant(root)
-        var preparations = 0
-        let host = SessionAdminWindowsStructureHost(preparation: { id, isStillAuthorized in
-            XCTAssertEqual(id, target)
-            XCTAssertTrue(isStillAuthorized())
-            preparations += 1
-            fixture.runtime.revoke(scopeID: grant.id)
-            XCTAssertFalse(isStillAuthorized())
-            return .ready
-        })
-        let context = SessionAdminHandlerContext(scopes: fixture.runtime, projector: fixture.projector)
-        fixture.core.register(SessionAdminRestructureHandler(context: context, host: host))
+        let (fixture, preparations) = try await AgentSessionActor.run {
+            let fixture = SessionAdminStructureTests.Fixture()
+            fixture.provenance.add(root, parent: nil)
+            fixture.provenance.add(target, parent: root)
+            fixture.provenance.add(destination, parent: root)
+            let grant = try fixture.grant(root)
+            let preparations = SessionActorBox(0)
+            let host = SessionAdminWindowsStructureHost(preparation: { id, isStillAuthorized in
+                XCTAssertEqual(id, target)
+                XCTAssertTrue(isStillAuthorized())
+                preparations.value += 1
+                fixture.runtime.revoke(scopeID: grant.id)
+                XCTAssertFalse(isStillAuthorized())
+                return .ready
+            })
+            let context = SessionAdminHandlerContext(scopes: fixture.runtime, projector: fixture.projector)
+            fixture.core.register(SessionAdminRestructureHandler(context: context, host: host))
+            return (fixture, preparations)
+        }
         let reply = try await fixture.value(
             .adminReparent, caller: root, targets: [target],
             args: ["parent_session_id": .string(destination.uuidString)]
         )
-        XCTAssertEqual(preparations, 1)
         XCTAssertEqual(reply["changed_count"], .int(0))
         let item = try XCTUnwrap(reply["items"]?.arrayValue?.first?.objectValue)
         XCTAssertEqual(item["code"], .string("scope_revoked"))
-        XCTAssertNil(fixture.provenance.sessions[target]?.organizationalParentID)
         XCTAssertNil(WindowStatesManager.shared.preparedOversightPreparationInFlight[target])
-        guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: target) else {
-            return XCTFail("Preparation refusal must not install a writer")
+        let writerAbsent = await AgentSessionActor.run {
+            XCTAssertEqual(preparations.value, 1)
+            XCTAssertNil(fixture.provenance.sessions[target]?.organizationalParentID)
+            if case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: target) {
+                return true
+            }
+            return false
         }
+        XCTAssertTrue(writerAbsent, "Preparation refusal must not install a writer")
     }
 
     func testForkUsesCanonicalWriterWithAgreeingReplicaAndAcknowledgesSavedDestination() async throws {
@@ -319,38 +392,54 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             do {
                 let viewModel = fixture.window.agentModeViewModel
                 let sourceID = try XCTUnwrap(fixture.targetTab.activeAgentSessionID)
-                let source = viewModel.session(for: fixture.targetTab.id)
-                _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+                let source = await viewModel.session(for: fixture.targetTab.id)
+                let binding = await viewModel.test_installPersistentSessionBinding(
                     sessionID: sourceID, on: source, updateWorkspaceMetadata: true
-                ))
-                source.recordRestorationAuthoritative(.persistedPayloadApplied)
-                source.hasLoadedPersistedState = true
-                source.replaceItems([.user("Fork source", sequenceIndex: 0)])
-                let command = try XCTUnwrap(SessionAdminWindows.command(for: sourceID))
-                XCTAssertTrue(command.writer.session === source)
-                var preparations = 0
-                let host = SessionAdminWindowsStructureHost(preparation: { _, _ in
-                    preparations += 1
-                    return .changed
-                })
-                var authorized = true
-                var acknowledgements = 0
-                viewModel.test_afterConfiguredCreationAcknowledgement = { _ in
-                    acknowledgements += 1
-                    authorized = false
-                    withUnsafeCurrentTask { $0?.cancel() }
+                )
+                _ = try XCTUnwrap(binding)
+                let (preparations, authorized, acknowledgements, host) = try await AgentSessionActor.run {
+                    source.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    source.hasLoadedPersistedState = true
+                    source.replaceItems([.user("Fork source", sequenceIndex: 0)])
+                    let command = try XCTUnwrap(SessionAdminWindows.command(for: sourceID))
+                    XCTAssertTrue(command.writer.session === source)
+                    let preparations = SessionActorBox(0)
+                    let authorized = SessionActorBox(true)
+                    let acknowledgements = SessionActorBox(0)
+                    viewModel.test_persistence.test_afterConfiguredCreationAcknowledgement = { _ in
+                        acknowledgements.value += 1
+                        authorized.value = false
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                    let host = SessionAdminWindowsStructureHost(preparation: { _, _ in
+                        preparations.value += 1
+                        return .changed
+                    })
+                    return (preparations, authorized, acknowledgements, host)
                 }
-                defer { viewModel.test_afterConfiguredCreationAcknowledgement = nil }
-                let fork = Task { @MainActor in
-                    try await host.fork(sessionID: sourceID, upToItemID: nil, isStillAuthorized: { authorized })
+                let fork = Task { @AgentSessionActor in
+                    try await host.fork(sessionID: sourceID, upToItemID: nil, isStillAuthorized: { authorized.value })
                 }
-                let destinationID = try await fork.value
+                let destinationID: UUID
+                do {
+                    destinationID = try await fork.value
+                } catch {
+                    await AgentSessionActor.run {
+                        viewModel.test_persistence.test_afterConfiguredCreationAcknowledgement = nil
+                    }
+                    throw error
+                }
+                await AgentSessionActor.run {
+                    viewModel.test_persistence.test_afterConfiguredCreationAcknowledgement = nil
+                    XCTAssertEqual(acknowledgements.value, 1)
+                    XCTAssertEqual(preparations.value, 0, "An agreeing UI witness must not trigger a second writer")
+                }
                 XCTAssertTrue(fork.isCancelled)
-                XCTAssertEqual(acknowledgements, 1)
-                XCTAssertEqual(preparations, 0, "An agreeing UI witness must not trigger a second writer")
                 XCTAssertNotEqual(destinationID, sourceID)
-                let destinationCommand = try XCTUnwrap(SessionAdminWindows.command(for: destinationID))
-                XCTAssertFalse(destinationCommand.writer.session.isDirty)
+                try await AgentSessionActor.run {
+                    let destinationCommand = try XCTUnwrap(SessionAdminWindows.command(for: destinationID))
+                    XCTAssertFalse(destinationCommand.writer.session.isDirty)
+                }
                 let workspace = try fixture.workspace()
                 let saved = try await AgentSessionDataService.shared.loadAgentSession(id: destinationID, for: workspace)
                 XCTAssertEqual(saved?.id, destinationID, "Success must acknowledge the configured first save without a test flush")
@@ -385,22 +474,31 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                             name: "Saved source", items: [AgentChatItemPersist(from: .user("Saved fork source", sequenceIndex: 0))]
                         ), for: canonical
                     )
-                    let source = fixture.window.agentModeViewModel.session(for: fixture.targetTab.id)
-                    _ = try XCTUnwrap(fixture.window.agentModeViewModel.test_installPersistentSessionBinding(
+                    let source = await fixture.window.agentModeViewModel.session(for: fixture.targetTab.id)
+                    let binding = await fixture.window.agentModeViewModel.test_installPersistentSessionBinding(
                         sessionID: sourceID, on: source, updateWorkspaceMetadata: true
-                    ))
-                    XCTAssertFalse(source.hasLoadedPersistedState)
-                    XCTAssertFalse(source.permitsBoundOperationAndSave)
-                    var preparations = 0
-                    let host = SessionAdminWindowsStructureHost(preparation: { id, authorized in
-                        preparations += 1
-                        XCTAssertEqual(id, sourceID)
-                        XCTAssertEqual(WindowStatesManager.shared.preparedOversightPreparationInFlight[id], 1)
-                        return await SessionAdminWindowsStructureHost.savedTargetPreparation(id, authorized)
-                    })
+                    )
+                    _ = try XCTUnwrap(binding)
+                    let (preparations, host) = await AgentSessionActor.run {
+                        XCTAssertFalse(source.hasLoadedPersistedState)
+                        XCTAssertFalse(source.permitsBoundOperationAndSave)
+                        let preparations = SessionActorBox(0)
+                        let host = SessionAdminWindowsStructureHost(preparation: { id, authorized in
+                            preparations.value += 1
+                            XCTAssertEqual(id, sourceID)
+                            let inFlight = await MainActor.run {
+                                WindowStatesManager.shared.preparedOversightPreparationInFlight[id]
+                            }
+                            XCTAssertEqual(inFlight, 1)
+                            return await SessionAdminWindowsStructureHost.savedTargetPreparation(id, authorized)
+                        })
+                        return (preparations, host)
+                    }
                     let destinationID = try await host.fork(sessionID: sourceID, upToItemID: nil, isStillAuthorized: { true })
-                    XCTAssertEqual(preparations, 1)
-                    XCTAssertTrue(source.hasLoadedPersistedState)
+                    await AgentSessionActor.run {
+                        XCTAssertEqual(preparations.value, 1)
+                        XCTAssertTrue(source.hasLoadedPersistedState)
+                    }
                     let saved = try await AgentSessionDataService.shared.loadAgentSession(id: destinationID, for: canonical)
                     XCTAssertEqual(saved?.items.first(where: { $0.kind == .user })?.text, "Saved fork source")
                     XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.callerTab.id)
@@ -447,26 +545,31 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                             for: canonical
                         )
                         let windowCount = WindowState.windowCounter
-                        guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: target) else {
-                            throw SessionAdminHostError.invalid("The target must start cold")
-                        }
-                        fixture.frontDoor.registerStructureHandlers(scopes: fixture.scopes, worktreeOwnership: fixture.ownership)
                         let caller = try XCTUnwrap(fixture.callerTab.activeAgentSessionID)
-                        let requested = try fixture.scopes.requestScope(
-                            requesterSessionID: caller, requesterTabID: fixture.callerTab.id,
-                            kind: .workspace(workspaceID: workspace.id), capabilities: [.observe, .restructure],
-                            guardrails: .init(), reason: nil, idempotencyKey: nil
-                        ).get()
-                        let granted = try fixture.scopes.approve(requestID: requested.id).get()
+                        let frontDoor = try XCTUnwrap(fixture.frontDoor)
+                        let grantedID = try await AgentSessionActor.run {
+                            guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: target) else {
+                                throw SessionAdminHostError.invalid("The target must start cold")
+                            }
+                            frontDoor.registerStructureHandlers(scopes: fixture.scopes, worktreeOwnership: fixture.ownership)
+                            let requested = try fixture.scopes.requestScope(
+                                requesterSessionID: caller, requesterTabID: fixture.callerTab.id,
+                                kind: .workspace(workspaceID: workspace.id), capabilities: [.observe, .restructure],
+                                guardrails: .init(), reason: nil, idempotencyKey: nil
+                            ).get()
+                            return try fixture.scopes.approve(requestID: requested.id).get().id
+                        }
                         let fields: [String: Value] = [
-                            "scope_id": .string(granted.id.uuidString), "parent_session_id": .string(caller.uuidString)
+                            "scope_id": .string(grantedID.uuidString), "parent_session_id": .string(caller.uuidString)
                         ]
                         var previewFields = fields
                         previewFields["preview"] = .bool(true)
                         let preview = try await fixture.call("reparent", previewFields)
                         XCTAssertEqual(preview["result"], .string("preview"))
-                        guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: target) else {
-                            throw SessionAdminHostError.invalid("Preview must not elect or hydrate a writer")
+                        try await AgentSessionActor.run {
+                            guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: target) else {
+                                throw SessionAdminHostError.invalid("Preview must not elect or hydrate a writer")
+                            }
                         }
                         await service.test_setBeforeSessionWriteHook { url in
                             guard url.lastPathComponent.localizedCaseInsensitiveContains(target.uuidString) else { return }
@@ -486,33 +589,38 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                             XCTAssertEqual(window.agentModeViewModel.ownerValidatedSessionIndex[target]?.organizationalParentID, caller)
                             XCTAssertNil(window.agentModeViewModel.sessions[fixture.targetTab.id])
                         }
-                        guard case let .unique(firstWriter) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: target) else {
-                            throw SessionAdminHostError.invalid("The production transaction must leave one exact writer")
-                        }
-                        let owner = try XCTUnwrap(firstWriter.scope.executableHost)
-                        XCTAssertEqual(owner.route.identity.kind, .independent)
-                        XCTAssertEqual(firstWriter.session.tabID, fixture.targetTab.id)
                         XCTAssertEqual(WindowState.windowCounter, windowCount)
                         XCTAssertEqual(manager.preparedOversightPreparationInFlight[target], 1, "Only the test's inspection hold may remain after the transaction")
-                        let host = SessionAdminWindowsStructureHost()
-                        let hold = try await host.prepareOrganizationalPlacement(sessionID: target, isStillAuthorized: { true })
-                        defer { hold.release() }
-                        let parent = UUID(), scope = UUID()
-                        let commit = try XCTUnwrap(hold.commit?(parent, scope))
-                        // The host owns the mutation while the visible windows project the result.
-                        for window in [fixture.window, mirror] {
-                            XCTAssertEqual(window.agentModeViewModel.ownerValidatedSessionIndex[target]?.organizationalParentID, parent)
-                            XCTAssertEqual(window.agentModeViewModel.ownerValidatedSessionIndex[target]?.delegationScopeID, scope)
+                        @AgentSessionActor func verifyPreparedPlacement() async throws {
+                            guard case let .unique(firstWriter) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: target) else {
+                                throw SessionAdminHostError.invalid("The production transaction must leave one exact writer")
+                            }
+                            let owner = try XCTUnwrap(firstWriter.scope.executableHost)
+                            XCTAssertEqual(owner.route.identity.kind, .independent)
+                            XCTAssertEqual(firstWriter.session.tabID, fixture.targetTab.id)
+                            let host = SessionAdminWindowsStructureHost()
+                            let hold = try await host.prepareOrganizationalPlacement(sessionID: target, isStillAuthorized: { true })
+                            defer { hold.release() }
+                            let parent = UUID(), scope = UUID()
+                            let commit = try XCTUnwrap(hold.commit?(parent, scope))
+                            // The host owns the mutation while the visible windows project the result.
+                            await MainActor.run {
+                                for window in [fixture.window, mirror] {
+                                    XCTAssertEqual(window.agentModeViewModel.ownerValidatedSessionIndex[target]?.organizationalParentID, parent)
+                                    XCTAssertEqual(window.agentModeViewModel.ownerValidatedSessionIndex[target]?.delegationScopeID, scope)
+                                }
+                            }
+                            XCTAssertEqual(firstWriter.session.organizationalParentID, parent)
+                            XCTAssertEqual(firstWriter.session.delegationScopeID, scope)
+                            try await commit.persisted()
+                            let reopened = try await AgentSessionDataService().loadAgentSession(id: target, for: canonical)
+                            XCTAssertEqual(reopened?.organizationalParentID, parent)
+                            XCTAssertEqual(reopened?.delegationScopeID, scope)
+                            let again = try await host.prepareOrganizationalPlacement(sessionID: target, isStillAuthorized: { true })
+                            again.release()
+                            XCTAssertEqual(try SessionAdminWindows.command(for: target)?.identity, firstWriter.identity)
                         }
-                        XCTAssertEqual(firstWriter.session.organizationalParentID, parent)
-                        XCTAssertEqual(firstWriter.session.delegationScopeID, scope)
-                        try await commit.persisted()
-                        let reopened = try await AgentSessionDataService().loadAgentSession(id: target, for: canonical)
-                        XCTAssertEqual(reopened?.organizationalParentID, parent)
-                        XCTAssertEqual(reopened?.delegationScopeID, scope)
-                        let again = try await host.prepareOrganizationalPlacement(sessionID: target, isStillAuthorized: { true })
-                        again.release()
-                        XCTAssertEqual(try SessionAdminWindows.command(for: target)?.identity, firstWriter.identity)
+                        try await verifyPreparedPlacement()
                         XCTAssertNil(fixture.window.agentModeViewModel.sessions[fixture.targetTab.id])
                         XCTAssertNil(mirror.agentModeViewModel.sessions[fixture.targetTab.id])
                     } catch {
@@ -537,18 +645,23 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 try await withStopCarrierWindows(count: 2) { windows, _, tab, target in
                     let cold = windows[0]
                     let live = windows[1]
-                    let session = try installStopRun(in: live, tabID: tab.id, sessionID: target)
-                    var cancelledObjects: [ObjectIdentifier] = []
-                    live.agentModeViewModel.runService.testBeforeCancellationCommit = { candidate in
-                        cancelledObjects.append(ObjectIdentifier(candidate))
-                    }
+                    let session = try await installStopRun(in: live, tabID: tab.id, sessionID: target)
                     let ordered = liveFirst ? [live, cold] : [cold, live]
-                    let organizer = OpenWindowsAgentSessionOrganizer(windows: { ordered })
+                    let liveViewModel = live.agentModeViewModel
+                    let (cancelledObjects, organizer) = await AgentSessionActor.run {
+                        let cancelledObjects = SessionActorBox<[ObjectIdentifier]>([])
+                        liveViewModel.test_execution?.testBeforeCancellationCommit = { candidate in
+                            cancelledObjects.value.append(ObjectIdentifier(candidate))
+                        }
+                        return (cancelledObjects, OpenWindowsAgentSessionOrganizer(windows: { ordered }))
+                    }
                     let outcome = await organizer.stopRun(target, isStillAuthorized: { true })
                     XCTAssertTrue(outcome.initiatedCancellation, "liveFirst=\(liveFirst)")
                     XCTAssertTrue(outcome.stopped, "liveFirst=\(liveFirst)")
-                    XCTAssertEqual(cancelledObjects, [ObjectIdentifier(session)])
-                    XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .cancelled)
+                    await AgentSessionActor.run {
+                        XCTAssertEqual(cancelledObjects.value, [ObjectIdentifier(session)])
+                        XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .cancelled)
+                    }
                     XCTAssertNil(cold.agentModeViewModel.sessions[tab.id], "Stop must not hydrate a cold replica")
                     for window in windows {
                         XCTAssertEqual(window.workspaceManager.activeWorkspace?.activeComposeTabID, tab.id)
@@ -562,24 +675,38 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
     func testStopRejectsDistinctLiveObjectsAtTheSameCanonicalAddress() async throws {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             try await withStopCarrierWindows(count: 2) { windows, _, tab, target in
-                let sessions = try windows.enumerated().map {
-                    try installStopRun(in: $0.element, tabID: tab.id, sessionID: target, injectConflictingWriter: $0.offset > 0)
+                var sessions: [AgentModeViewModel.TabSession] = []
+                for (offset, window) in windows.enumerated() {
+                    sessions.append(try await installStopRun(
+                        in: window, tabID: tab.id, sessionID: target, injectConflictingWriter: offset > 0
+                    ))
                 }
-                let generations = sessions.map(\.stopState.cancellationGeneration)
-                let runIDs = sessions.map(\.runID)
-                var cancellationCommits = 0
-                for window in windows {
-                    window.agentModeViewModel.runService.testBeforeCancellationCommit = { _ in cancellationCommits += 1 }
+                let liveSessions = sessions
+                let windowViewModels = windows.map(\.agentModeViewModel)
+                let (cancellationCommits, generations, runIDs) = await AgentSessionActor.run {
+                    let cancellationCommits = SessionActorBox(0)
+                    for viewModel in windowViewModels {
+                        viewModel.test_execution?.testBeforeCancellationCommit = { _ in
+                            cancellationCommits.value += 1
+                        }
+                    }
+                    return (
+                        cancellationCommits,
+                        liveSessions.map(\.stopState.cancellationGeneration),
+                        liveSessions.map(\.runID)
+                    )
                 }
                 for ordered in [windows, Array(windows.reversed())] {
-                    let organizer = OpenWindowsAgentSessionOrganizer(windows: { ordered })
+                    let organizer = await AgentSessionActor.run { OpenWindowsAgentSessionOrganizer(windows: { ordered }) }
                     let outcome = await organizer.stopRun(target, isStillAuthorized: { true })
                     XCTAssertFalse(outcome.initiatedCancellation)
                     XCTAssertFalse(outcome.stopped)
-                    XCTAssertEqual(sessions.map(\.runState), [.running, .running])
-                    XCTAssertEqual(sessions.map(\.runID), runIDs)
-                    XCTAssertEqual(sessions.map(\.stopState.cancellationGeneration), generations)
-                    XCTAssertEqual(cancellationCommits, 0)
+                    await AgentSessionActor.run {
+                        XCTAssertEqual(liveSessions.map(\.runState), [.running, .running])
+                        XCTAssertEqual(liveSessions.map(\.runID), runIDs)
+                        XCTAssertEqual(liveSessions.map(\.stopState.cancellationGeneration), generations)
+                        XCTAssertEqual(cancellationCommits.value, 0)
+                    }
                 }
             }
         }
@@ -588,37 +715,52 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
     func testStopRechecksAuthorizationAndCarrierIdentityBeforeCancellationClaim() async throws {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             for change in ["revoked", "rebound", "duplicate_carrier"] {
-                try await withStopCarrierWindows(count: 1) { windows, _, tab, target in
+                try await withStopCarrierWindows(count: change == "duplicate_carrier" ? 2 : 1) { windows, _, tab, target in
                     let window = windows[0]
-                    let session = try installStopRun(in: window, tabID: tab.id, sessionID: target)
-                    let generation = session.stopState.cancellationGeneration
-                    let runID = session.runID
-                    var cancellationCommits = 0
-                    var authorityChecked = false
-                    window.agentModeViewModel.runService.testBeforeCancellationCommit = { _ in cancellationCommits += 1 }
-                    let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
+                    if change == "duplicate_carrier" {
+                        windows[1].workspaceManager.workspaces[0].composeTabs.append(
+                            ComposeTabState(name: "Conflicting carrier", activeAgentSessionID: target)
+                        )
+                    }
+                    let session = try await installStopRun(in: window, tabID: tab.id, sessionID: target)
+                    let windowViewModel = window.agentModeViewModel
+                    let (cancellationCommits, authorityChecked, showDuplicateCarrier, generation, runID, organizer) = await AgentSessionActor.run {
+                        let cancellationCommits = SessionActorBox(0)
+                        let authorityChecked = SessionActorBox(false)
+                        let showDuplicateCarrier = SessionActorBox(false)
+                        windowViewModel.test_execution?.testBeforeCancellationCommit = { _ in
+                            cancellationCommits.value += 1
+                        }
+                        let organizer = OpenWindowsAgentSessionOrganizer(windows: {
+                            showDuplicateCarrier.value ? windows : [window]
+                        })
+                        return (
+                            cancellationCommits, authorityChecked, showDuplicateCarrier,
+                            session.stopState.cancellationGeneration, session.runID, organizer
+                        )
+                    }
                     let outcome = await organizer.stopRun(target, isStillAuthorized: {
                         // This callback runs after the target was captured, immediately before claim.
-                        if !authorityChecked {
-                            authorityChecked = true
+                        if !authorityChecked.value {
+                            authorityChecked.value = true
                             if change == "rebound" {
                                 session.testInstallPersistentSessionBinding(sessionID: UUID())
                             } else if change == "duplicate_carrier" {
-                                window.workspaceManager.workspaces[0].composeTabs.append(
-                                    ComposeTabState(name: "Conflicting carrier", activeAgentSessionID: target)
-                                )
+                                showDuplicateCarrier.value = true
                             }
                         }
                         return change != "revoked"
                     })
-                    XCTAssertTrue(authorityChecked, change)
                     XCTAssertFalse(outcome.initiatedCancellation, change)
                     XCTAssertFalse(outcome.stopped, change)
-                    XCTAssertEqual(cancellationCommits, 0, change)
-                    XCTAssertEqual(session.stopState.cancellationGeneration, generation, change)
-                    XCTAssertEqual(session.runID, runID, change)
-                    XCTAssertEqual(session.runState, .running, change)
-                    XCTAssertNil(session.lastTerminalCommitRevision, change)
+                    await AgentSessionActor.run {
+                        XCTAssertTrue(authorityChecked.value, change)
+                        XCTAssertEqual(cancellationCommits.value, 0, change)
+                        XCTAssertEqual(session.stopState.cancellationGeneration, generation, change)
+                        XCTAssertEqual(session.runID, runID, change)
+                        XCTAssertEqual(session.runState, .running, change)
+                        XCTAssertNil(session.lastTerminalCommitRevision, change)
+                    }
                 }
             }
         }
@@ -629,19 +771,23 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             try await withStopCarrierWindows(count: 1) { windows, _, tab, target in
                 let window = windows[0]
                 let viewModel = window.agentModeViewModel
-                let session = try installStopRun(in: window, tabID: tab.id, sessionID: target)
-                var completedObjects: [ObjectIdentifier] = []
-                viewModel.runService.testBeforeCancellationCommit = { candidate in
-                    completedObjects.append(ObjectIdentifier(candidate))
-                    await viewModel.runService.test_publishNaturalCompletion(candidate)
+                let session = try await installStopRun(in: window, tabID: tab.id, sessionID: target)
+                let (completedObjects, organizer) = await AgentSessionActor.run {
+                    let completedObjects = SessionActorBox<[ObjectIdentifier]>([])
+                    viewModel.test_execution?.testBeforeCancellationCommit = { candidate in
+                        completedObjects.value.append(ObjectIdentifier(candidate))
+                        await viewModel.test_execution?.test_publishNaturalCompletion(candidate)
+                    }
+                    return (completedObjects, OpenWindowsAgentSessionOrganizer(windows: { windows }))
                 }
-                let organizer = OpenWindowsAgentSessionOrganizer(windows: { windows })
                 let outcome = await organizer.stopRun(target, isStillAuthorized: { true })
                 XCTAssertTrue(outcome.initiatedCancellation)
                 XCTAssertFalse(outcome.stopped)
-                XCTAssertEqual(completedObjects, [ObjectIdentifier(session)])
-                XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .completed)
-                XCTAssertEqual(session.runState, .completed)
+                await AgentSessionActor.run {
+                    XCTAssertEqual(completedObjects.value, [ObjectIdentifier(session)])
+                    XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .completed)
+                    XCTAssertEqual(session.runState, .completed)
+                }
             }
         }
     }
@@ -658,17 +804,21 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 do {
                     let callerID = caller.callerTab.activeAgentSessionID!
                     let ids = [destination.callerTab.activeAgentSessionID!, destination.targetTab.activeAgentSessionID!]
+                    let destinationWorkspaceID = try XCTUnwrap(destination.workspaceID)
                     var scope: UUID?
                     if !enabled {
-                        let request = try caller.scopes.requestScope(
-                            requesterSessionID: callerID, requesterTabID: caller.callerTab.id,
-                            kind: .workspace(workspaceID: destination.workspaceID), capabilities: [.observe, .organize],
-                            guardrails: .init(bulkConfirmationThreshold: 1), reason: nil, idempotencyKey: nil
-                        ).get()
-                        scope = try caller.scopes.approve(requestID: request.id).get().id
+                        scope = try await AgentSessionActor.run {
+                            let request = try caller.scopes.requestScope(
+                                requesterSessionID: callerID, requesterTabID: caller.callerTab.id,
+                                kind: .workspace(workspaceID: destinationWorkspaceID), capabilities: [.observe, .organize],
+                                guardrails: .init(bulkConfirmationThreshold: 1), reason: nil, idempotencyKey: nil
+                            ).get()
+                            return try caller.scopes.approve(requestID: request.id).get().id
+                        }
                     }
                     @MainActor func perform(_ operation: DomainAgentSessionTargetOperation, targets: [UUID] = [], arguments: [String: Value], key: String) async throws -> [String: Value] {
-                        let result = try await caller.frontDoor.perform(.init(
+                        let frontDoor = try XCTUnwrap(caller.frontDoor)
+                        let result = try await frontDoor.perform(.init(
                             operation: operation, caller: .agentSession(callerID), callerTabID: caller.callerTab.id,
                             scopeID: scope, targetSessionIDs: targets, idempotencyKey: key, arguments: arguments
                         ))
@@ -678,18 +828,22 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                             XCTAssertFalse(enabled, "ON must never raise a card")
                             let before = try destination.workspace()
                             if key == "set" { XCTAssertTrue(before.composeTabs.allSatisfy { $0.sidebarGroup == nil }) }
-                            await caller.frontDoor.approveAndApply(
+                            await frontDoor.approveAndApply(
                                 confirmationID: card.id, presentedTabID: caller.callerTab.id, presentedSessionID: callerID
                             )
-                            return try XCTUnwrap(caller.frontDoor.appliedResult(forConfirmation: card.id)?.objectValue)
+                            let applied = await AgentSessionActor.run {
+                                frontDoor.appliedResult(forConfirmation: card.id)?.objectValue
+                            }
+                            return try XCTUnwrap(applied)
                         default: XCTFail("Unexpected authorization outcome for \(operation) (full access \(enabled)): \(result)")
                             return [:]
                         }
                     }
                     let set = try await perform(.adminSetGroup, targets: ids, arguments: ["group": .string("Alpha")], key: "set")
                     XCTAssertEqual(set["result"], .string("applied"))
-                    if enabled { XCTAssertTrue(caller.scopes.confirmations.confirmations.isEmpty) }
-                    else { XCTAssertFalse(caller.scopes.confirmations.confirmations.isEmpty, "OFF must use a real batch card") }
+                    let confirmationsEmpty = await AgentSessionActor.run { caller.scopes.confirmations.confirmations.isEmpty }
+                    if enabled { XCTAssertTrue(confirmationsEmpty) }
+                    else { XCTAssertFalse(confirmationsEmpty, "OFF must use a real batch card") }
                     let changed = try await perform(.adminSetGroup, targets: [ids[1]], arguments: ["group": .string("Beta")], key: "change")
                     XCTAssertEqual(changed["changed_count"], .int(1))
                     var reorder: [String: Value] = [
@@ -749,24 +903,26 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                     let mirror = try await destination.addReplica()
                     replica = mirror
                     let ids = Set([destination.callerTab.activeAgentSessionID!, destination.targetTab.activeAgentSessionID!])
-                    let proof = AgentSessionCarrierResolver.capture(windows: [destination.window, mirror], sessionIDs: ids)
-                    XCTAssertEqual(proof.replicatedSessionIDs, ids)
-                    XCTAssertTrue(proof.ambiguousSessionIDs.isEmpty)
-                    XCTAssertTrue(
-                        caller.scopes.allLiveScopes().isEmpty || !fullAccess,
-                        "The first full-access MCP call must materialize its own scope"
-                    )
-                    var arguments: [String: Value] = ["workspace": .string(destination.workspaceID.uuidString)]
-                    if !fullAccess || namedRestrictedScope {
+                    let scopedWorkspaceID = try XCTUnwrap(namedRestrictedScope ? caller.workspaceID : destination.workspaceID)
+                    let scopeID: UUID? = try await AgentSessionActor.run {
+                        let proof = AgentSessionCarrierResolver.capture(windows: [destination.window, mirror], sessionIDs: ids)
+                        XCTAssertEqual(proof.replicatedSessionIDs, ids)
+                        XCTAssertTrue(proof.ambiguousSessionIDs.isEmpty)
+                        XCTAssertTrue(
+                            caller.scopes.allLiveScopes().isEmpty || !fullAccess,
+                            "The first full-access MCP call must materialize its own scope"
+                        )
+                        guard !fullAccess || namedRestrictedScope else { return nil }
                         let request = try caller.scopes.requestScope(
                             requesterSessionID: caller.callerTab.activeAgentSessionID!, requesterTabID: caller.callerTab.id,
-                            kind: .workspace(workspaceID: namedRestrictedScope ? caller.workspaceID : destination.workspaceID),
+                            kind: .workspace(workspaceID: scopedWorkspaceID),
                             capabilities: namedRestrictedScope ? [.observe] : [.observe, .organize],
                             guardrails: .init(), reason: nil, idempotencyKey: nil
                         ).get()
-                        let granted = try caller.scopes.approve(requestID: request.id).get()
-                        arguments["scope_id"] = .string(granted.id.uuidString)
+                        return try caller.scopes.approve(requestID: request.id).get().id
                     }
+                    var arguments: [String: Value] = ["workspace": .string(destination.workspaceID.uuidString)]
+                    if let scopeID { arguments["scope_id"] = .string(scopeID.uuidString) }
                     destination.window.promptManager.promptText = "Writer's unsaved user draft"
                     destination.window.promptManager.testSetDirtyTabIDs([destination.callerTab.id])
                     mirror.promptManager.promptText = "Peer's independent unsaved user draft"
@@ -784,7 +940,8 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                     XCTAssertEqual(previewed["result"], .string("preview"))
                     XCTAssertEqual(destination.window.workspaceManager.activeWorkspace?.composeTabs.map(\.sidebarGroupOrder), [4, 9])
                     XCTAssertEqual(mirror.workspaceManager.activeWorkspace?.composeTabs.map(\.sidebarGroupOrder), [4, 9])
-                    XCTAssertTrue(caller.scopes.confirmations.confirmations.isEmpty, "Incomplete order arguments must never mint a batch card")
+                    let confirmationsEmpty = await AgentSessionActor.run { caller.scopes.confirmations.confirmations.isEmpty }
+                    XCTAssertTrue(confirmationsEmpty, "Incomplete order arguments must never mint a batch card")
                     let next = try XCTUnwrap(discovery["next_call"]?.objectValue)
                     XCTAssertEqual(next["tool"], .string("session_admin"))
                     var followup = try XCTUnwrap(next["arguments"]?.objectValue)
@@ -863,31 +1020,37 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                             "Every replica needs owner-valid placement metadata before membership can be proven"
                         )
                     }
-                    let request = try caller.scopes.requestScope(
-                        requesterSessionID: caller.callerTab.activeAgentSessionID!, requesterTabID: caller.callerTab.id,
-                        kind: .workspace(workspaceID: destination.workspaceID), capabilities: [.observe, .organize],
-                        guardrails: .init(), reason: nil, idempotencyKey: nil
-                    ).get()
-                    let granted = try caller.scopes.approve(requestID: request.id).get()
-                    XCTAssertTrue(manager.canCommitComposeTabPresentation(workspaceID: destination.workspaceID))
+                    let destinationWorkspaceID = try XCTUnwrap(destination.workspaceID)
+                    let grantedID = try await AgentSessionActor.run {
+                        let request = try caller.scopes.requestScope(
+                            requesterSessionID: caller.callerTab.activeAgentSessionID!, requesterTabID: caller.callerTab.id,
+                            kind: .workspace(workspaceID: destinationWorkspaceID), capabilities: [.observe, .organize],
+                            guardrails: .init(), reason: nil, idempotencyKey: nil
+                        ).get()
+                        return try caller.scopes.approve(requestID: request.id).get().id
+                    }
+                    XCTAssertTrue(manager.canCommitComposeTabPresentation(workspaceID: destinationWorkspaceID))
                     let evidence = GroupOrderSaveEvidence()
                     let replacement = UUID()
                     manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { workspaceID, _, _ in
-                        await MainActor.run {
-                            guard workspaceID == destination.workspaceID, !evidence.didSuspend else { return }
+                        let shouldAct = await MainActor.run { () -> Bool in
+                            guard workspaceID == destinationWorkspaceID, !evidence.didSuspend else { return false }
                             evidence.didSuspend = true
-                            if change == "scope" { caller.scopes.revoke(scopeID: granted.id) }
-                            else {
-                                let session = mirror.agentModeViewModel.session(for: destination.targetTab.id)
-                                session.hasLoadedPersistedState = true
-                                _ = mirror.agentModeViewModel.test_installPersistentSessionBinding(
-                                    sessionID: replacement, on: session, updateWorkspaceMetadata: true
-                                )
-                            }
+                            return true
+                        }
+                        guard shouldAct else { return }
+                        if change == "scope" {
+                            _ = await AgentSessionActor.run { caller.scopes.revoke(scopeID: grantedID) }
+                        } else {
+                            let session = await mirror.agentModeViewModel.session(for: destination.targetTab.id)
+                            await AgentSessionActor.run { session.hasLoadedPersistedState = true }
+                            _ = await mirror.agentModeViewModel.test_installPersistentSessionBinding(
+                                sessionID: replacement, on: session, updateWorkspaceMetadata: true
+                            )
                         }
                     }
                     let reply = try await caller.call("reorder_groups", [
-                        "workspace": .string(destination.workspaceID.uuidString), "scope_id": .string(granted.id.uuidString),
+                        "workspace": .string(destination.workspaceID.uuidString), "scope_id": .string(grantedID.uuidString),
                         "order": .array([.string("Beta"), .string("Alpha")]),
                         "expected_order": .array([.string("Alpha"), .string("Beta")])
                     ])
@@ -935,22 +1098,24 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 )
                 manager.workspaces.insert(recovery, at: 0)
 
-                @MainActor func assertCanonicalOwner(archived: Bool = false) {
-                    let capture = AgentSessionCarrierResolver.capture(windows: [fixture.window], sessionIDs: [targetID])
-                    XCTAssertTrue(capture.ambiguousSessionIDs.isEmpty)
-                    XCTAssertTrue(capture.placementConflictSessionIDs.isEmpty)
-                    XCTAssertEqual(capture.claimedWorkspaceIDs[targetID], [canonical.id])
-                    XCTAssertEqual(capture.uniqueLocations[targetID]?.workspaceID, canonical.id)
+                @MainActor func assertCanonicalOwner(archived: Bool = false) async {
+                    await AgentSessionActor.run {
+                        let capture = AgentSessionCarrierResolver.capture(windows: [fixture.window], sessionIDs: [targetID])
+                        XCTAssertTrue(capture.ambiguousSessionIDs.isEmpty)
+                        XCTAssertTrue(capture.placementConflictSessionIDs.isEmpty)
+                        XCTAssertEqual(capture.claimedWorkspaceIDs[targetID], [canonical.id])
+                        XCTAssertEqual(capture.uniqueLocations[targetID]?.workspaceID, canonical.id)
+                    }
                     XCTAssertEqual(manager.agentSessionLifecycleWorkspaceID(tabID: fixture.targetTab.id, sessionID: targetID), archived ? nil : canonical.id)
                     XCTAssertEqual(manager.sessionCarriers(sessionIDs: [targetID]).count, 1)
                 }
-                assertCanonicalOwner()
+                await assertCanonicalOwner()
                 // The structural delta path must not reinsert a recovery copy into the indexes.
                 XCTAssertTrue(manager.replaceComposeTabCarriers(
                     workspaceID: recovery.id, composeTabs: recovery.composeTabs,
                     stashedTabs: recovery.stashedTabs + [StashedTab(tab: ComposeTabState(name: "Unrelated recovery tab", activeAgentSessionID: UUID()))]
                 ))
-                assertCanonicalOwner()
+                await assertCanonicalOwner()
                 let savedRecovery = try XCTUnwrap(manager.workspace(withID: recovery.id))
                 try await fixture.assertReadTarget(name: "Target", pinned: false, loadedOnly: true)
                 let rename = try await fixture.call("rename", ["name": .string("Recovered lane")])
@@ -970,7 +1135,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 let archive = try await fixture.call("archive", [:])
                 XCTAssertEqual(archive["result"], .string("applied"))
                 try await fixture.assertReadTarget(name: "Recovered lane", pinned: true, archived: true, loadedOnly: true)
-                assertCanonicalOwner(archived: true)
+                await assertCanonicalOwner(archived: true)
                 XCTAssertEqual(manager.workspace(withID: recovery.id), savedRecovery, "Organization must not mutate recovery data")
                 await fixture.cleanup()
             } catch {
@@ -987,12 +1152,13 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 let window = fixture.window
                 let viewModel = window.agentModeViewModel
                 let sessionID = try XCTUnwrap(fixture.targetTab.activeAgentSessionID)
-                let session = viewModel.session(for: fixture.targetTab.id)
-                session.hasLoadedPersistedState = true
-                _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+                let session = await viewModel.session(for: fixture.targetTab.id)
+                await AgentSessionActor.run { session.hasLoadedPersistedState = true }
+                let binding = await viewModel.test_installPersistentSessionBinding(
                     sessionID: sessionID, on: session, updateWorkspaceMetadata: true
-                ))
-                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                )
+                _ = try XCTUnwrap(binding)
+                await AgentSessionActor.run { session.recordRestorationAuthoritative(.persistedPayloadApplied) }
                 let canonical = try fixture.workspace()
                 let recovery = WorkspaceModel(
                     name: "Resume recovery", repoPaths: [], ephemeralFlag: true,
@@ -1009,8 +1175,10 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 )
                 let reply = try await service.execute(args: ["op": .string("resume_session"), "session_id": .string(sessionID.uuidString)])
                 XCTAssertEqual(reply.objectValue?["session_id"], .string(sessionID.uuidString))
-                XCTAssertTrue(viewModel.session(for: fixture.targetTab.id, createIfNeeded: false) === session)
-                XCTAssertEqual(session.mcpControlContext?.sessionID, sessionID)
+                let liveSession = await viewModel.session(for: fixture.targetTab.id, createIfNeeded: false)
+                XCTAssertTrue(liveSession === session)
+                let controlSessionID = await AgentSessionActor.run { session.mcpControlContext?.sessionID }
+                XCTAssertEqual(controlSessionID, sessionID)
                 XCTAssertEqual(window.workspaceManager.workspace(withID: recovery.id), recovery)
                 await fixture.cleanup()
             } catch {
@@ -1083,22 +1251,29 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 isHiddenInMenus: true, composeTabs: canonical.composeTabs, activeComposeTabID: canonical.activeComposeTabID
             )
             manager.workspaces.insert(duplicate, at: 0)
-            @MainActor func capture() -> AgentSessionCarrierResolver.Snapshot {
-                AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: [target])
+            @MainActor func captureSummary() async -> (ambiguous: Bool, uniqueWorkspaceID: UUID?) {
+                await AgentSessionActor.run {
+                    let snapshot = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: [target])
+                    return (snapshot.ambiguousSessionIDs.contains(target), snapshot.uniqueLocations[target]?.workspaceID)
+                }
             }
-            XCTAssertTrue(capture().ambiguousSessionIDs.contains(target))
+            let firstCapture = await captureSummary()
+            XCTAssertTrue(firstCapture.ambiguous)
             let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == duplicate.id })
             manager.workspaces[index].consolidatedIntoWorkspaceID = canonical.id
-            XCTAssertTrue(capture().ambiguousSessionIDs.isEmpty)
-            XCTAssertEqual(capture().uniqueLocations[target]?.workspaceID, canonical.id)
+            let consolidatedCapture = await captureSummary()
+            XCTAssertFalse(consolidatedCapture.ambiguous)
+            XCTAssertEqual(consolidatedCapture.uniqueWorkspaceID, canonical.id)
             XCTAssertEqual(manager.agentSessionLifecycleWorkspaceID(tabID: tab.id, sessionID: target), canonical.id)
             manager.workspaces[index].consolidatedIntoWorkspaceID = nil
-            XCTAssertTrue(capture().ambiguousSessionIDs.contains(target), "Restoring a copy restores its real conflict evidence")
+            let restoredCapture = await captureSummary()
+            XCTAssertTrue(restoredCapture.ambiguous, "Restoring a copy restores its real conflict evidence")
             manager.workspaces[index].consolidatedIntoWorkspaceID = UUID() // Missing destination is still recovery provenance.
             manager.workspaces.removeAll { $0.id == canonical.id }
             XCTAssertTrue(manager.sessionCarriers(sessionIDs: [target], tabIDs: [tab.id]).isEmpty)
             XCTAssertNil(manager.agentSessionLifecycleWorkspaceID(tabID: tab.id, sessionID: target))
-            XCTAssertNil(capture().uniqueLocations[target])
+            let removedCapture = await captureSummary()
+            XCTAssertNil(removedCapture.uniqueWorkspaceID)
         }
     }
 
@@ -1138,21 +1313,20 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
     func testUnscopedSelfRenameUsesRealWorkspaceCarrierAndSelectionIsUnchanged() async throws {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             let fixture = try await Fixture.make()
+            let session = await fixture.window.agentModeViewModel.session(for: fixture.callerTab.id)
+            let original = await AgentSessionActor.run { SessionActorBox(session.subscriptionAccountBinding) }
             do {
-                let session = fixture.window.agentModeViewModel.session(for: fixture.callerTab.id)
-                let original = session.subscriptionAccountBinding
-                defer { session.subscriptionAccountBinding = original }
                 let arguments: [String: Value] = [
                     "session_id": .string("self"), "name": .string("Inherent caller name"),
                     "idempotency_key": .string("carrier-write")
                 ]
-                session.subscriptionAccountBinding = .detached
+                await AgentSessionActor.run { session.subscriptionAccountBinding = .detached }
                 let rejected = try await fixture.call("rename", arguments)
                 XCTAssertEqual(rejected["changed_count"], .int(0))
                 XCTAssertEqual(rejected["items"]?.arrayValue?.first?.objectValue?["reason"], .string("mutation_rejected"))
                 let unchanged = try fixture.workspace()
                 XCTAssertEqual(unchanged.composeTabs.first { $0.id == fixture.callerTab.id }?.name, fixture.callerTab.name)
-                session.subscriptionAccountBinding = original
+                await AgentSessionActor.run { session.subscriptionAccountBinding = original.value }
                 let reply = try await fixture.call("rename", arguments)
                 XCTAssertNotEqual(reply["idempotent_replay"], .bool(true))
                 XCTAssertEqual(reply["result"], .string("applied"))
@@ -1168,6 +1342,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 XCTAssertEqual(windowSelection(fixture.window), fixture.callerTab.id)
                 await fixture.cleanup()
             } catch {
+                await AgentSessionActor.run { session.subscriptionAccountBinding = original.value }
                 await fixture.cleanup()
                 throw error
             }
@@ -1225,11 +1400,12 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 for pinAfterRename in [false, true] {
                     let fixture = try await Fixture.make(ephemeral: false)
                     do {
-                        let targetSession = fixture.window.agentModeViewModel.session(for: fixture.targetTab.id)
-                        targetSession.hasLoadedPersistedState = true
-                        _ = try XCTUnwrap(fixture.window.agentModeViewModel.test_installPersistentSessionBinding(
+                        let targetSession = await fixture.window.agentModeViewModel.session(for: fixture.targetTab.id)
+                        await AgentSessionActor.run { targetSession.hasLoadedPersistedState = true }
+                        let targetBinding = await fixture.window.agentModeViewModel.test_installPersistentSessionBinding(
                             sessionID: fixture.targetTab.activeAgentSessionID, on: targetSession, updateWorkspaceMetadata: true
-                        ))
+                        )
+                        _ = try XCTUnwrap(targetBinding)
                         var independent = ComposeTabState(name: "Independent user lane")
                         independent.promptText = "Unrelated user payload"
                         independent.isPinned = true
@@ -1825,13 +2001,17 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             do {
                 let archived = try await fixture.call("archive", [:])
                 XCTAssertEqual(archived["changed_count"], .int(1))
-                let scopeIDs = fixture.scopes.liveScopes(grantedTo: fixture.callerTab.activeAgentSessionID!).map(\.id)
+                let scopeIDs = await AgentSessionActor.run {
+                    fixture.scopes.liveScopes(grantedTo: fixture.callerTab.activeAgentSessionID!).map(\.id)
+                }
                 XCTAssertFalse(scopeIDs.isEmpty)
                 manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { workspaceID, _, _ in
-                    await MainActor.run {
-                        guard workspaceID == fixture.workspaceID,
-                              manager.modelRoutingTab(workspaceID: workspaceID, tabID: fixture.targetTab.id) != nil
-                        else { return }
+                    let shouldRevoke = await MainActor.run {
+                        workspaceID == fixture.workspaceID
+                            && manager.modelRoutingTab(workspaceID: workspaceID, tabID: fixture.targetTab.id) != nil
+                    }
+                    guard shouldRevoke else { return }
+                    await AgentSessionActor.run {
                         for id in scopeIDs where fixture.scopes.record(id: id)?.isActive == true {
                             fixture.scopes.revoke(scopeID: id)
                         }
@@ -1839,7 +2019,10 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 }
                 let reply = try await fixture.undo(archived)
                 manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
-                XCTAssertTrue(scopeIDs.allSatisfy { fixture.scopes.record(id: $0)?.state == .revoked })
+                let allRevoked = await AgentSessionActor.run {
+                    scopeIDs.allSatisfy { fixture.scopes.record(id: $0)?.state == .revoked }
+                }
+                XCTAssertTrue(allRevoked)
                 XCTAssertEqual(reply["result"], .string("partially_undone"))
                 XCTAssertEqual(reply["changed_count"], .int(0))
                 XCTAssertEqual(reply[AgentSessionAdminRendering.committedChangesKey], .bool(true))
@@ -1923,7 +2106,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             for op in ["set_group", "unarchive"] {
                 let fixture = try await Fixture.make()
                 var listenerID: UUID?
-                var flushObserver: NSObjectProtocol?
+                let evidence = DraftCaptureEvidence()
                 do {
                     if op == "unarchive" { _ = try await fixture.call("archive", [:]) }
                     let old = try XCTUnwrap(fixture.workspace().composeTabs.first { $0.id == fixture.callerTab.id })
@@ -1931,22 +2114,23 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                     fixture.window.promptManager.promptText = draft
                     fixture.window.promptManager.testSetDirtyTabIDs([fixture.callerTab.id])
                     XCTAssertNotEqual(old.promptText, draft)
-                    let evidence = DraftCaptureEvidence()
                     // Both are synchronous pre-capture boundaries. A direct UI flush may capture
                     // the draft before a later save clears dirty state; neither path may erase it.
-                    flushObserver = NotificationCenter.default.addObserver(
-                        forName: .willSwitchComposeTab, object: nil, queue: nil
-                    ) { notification in
-                        MainActor.assumeIsolated {
-                            guard notification.userInfo?["windowID"] as? Int == fixture.window.windowID else { return }
-                            if fixture.window.promptManager.promptText == draft,
-                               fixture.window.promptManager.isTabDirty(fixture.callerTab),
-                               fixture.window.promptManager.activeComposeTabID == fixture.callerTab.id
-                            {
-                                evidence.observedDirtyDraftBeforeCapture = true
-                            }
+                    evidence.onWillSwitchComposeTab = { notification in
+                        guard notification.userInfo?["windowID"] as? Int == fixture.window.windowID else { return }
+                        if fixture.window.promptManager.promptText == draft,
+                           fixture.window.promptManager.isTabDirty(fixture.callerTab),
+                           fixture.window.promptManager.activeComposeTabID == fixture.callerTab.id
+                        {
+                            evidence.observedDirtyDraftBeforeCapture = true
                         }
                     }
+                    NotificationCenter.default.addObserver(
+                        evidence,
+                        selector: #selector(DraftCaptureEvidence.handleWillSwitchComposeTab(_:)),
+                        name: .willSwitchComposeTab,
+                        object: nil
+                    )
                     listenerID = fixture.window.workspaceManager.addBeforeSaveListener { workspace in
                         guard workspace.id == fixture.workspaceID else { return }
                         if fixture.window.promptManager.promptText == draft,
@@ -1979,11 +2163,11 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                     // A subsequent normal dirty-state update may clear the flag once the draft has
                     // been captured. Its earlier preservation, not perpetual dirtiness, is required.
                     if let listenerID { fixture.window.workspaceManager.removeBeforeSaveListener(listenerID) }
-                    if let flushObserver { NotificationCenter.default.removeObserver(flushObserver) }
+                    NotificationCenter.default.removeObserver(evidence, name: .willSwitchComposeTab, object: nil)
                     await fixture.cleanup()
                 } catch {
                     if let listenerID { fixture.window.workspaceManager.removeBeforeSaveListener(listenerID) }
-                    if let flushObserver { NotificationCenter.default.removeObserver(flushObserver) }
+                    NotificationCenter.default.removeObserver(evidence, name: .willSwitchComposeTab, object: nil)
                     await fixture.cleanup()
                     throw error
                 }
@@ -1997,8 +2181,13 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
     }
 
     @MainActor
-    private final class DraftCaptureEvidence {
+    private final class DraftCaptureEvidence: NSObject {
         var observedDirtyDraftBeforeCapture = false
+        var onWillSwitchComposeTab: (@MainActor (Foundation.Notification) -> Void)?
+
+        @objc func handleWillSwitchComposeTab(_ notification: Foundation.Notification) {
+            onWillSwitchComposeTab?(notification)
+        }
     }
 
     @MainActor
@@ -2008,8 +2197,8 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
         let runtime: MCPDomainRuntime?
         let callerTab = ComposeTabState(name: "Overseer", activeAgentSessionID: UUID())
         let targetTab = ComposeTabState(name: "Target", activeAgentSessionID: UUID())
-        let scopes = DelegationScopeRuntime(persistenceMode: .ephemeral)
-        let ownership = WorktreeOwnershipStore()
+        let scopes: DelegationScopeRuntime
+        let ownership: WorktreeOwnershipStore
         var workspaceID: UUID!
         var frontDoor: AgentSessionAdministrationFrontDoor!
         var beforeCallerResolution: (@MainActor () -> Void)?
@@ -2025,10 +2214,18 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
             ])
         }
 
-        private init(window: WindowState, directory: URL, runtime: MCPDomainRuntime? = nil) {
+        private init(
+            window: WindowState,
+            directory: URL,
+            runtime: MCPDomainRuntime? = nil,
+            scopes: DelegationScopeRuntime,
+            ownership: WorktreeOwnershipStore
+        ) {
             self.window = window
             self.directory = directory
             self.runtime = runtime
+            self.scopes = scopes
+            self.ownership = ownership
         }
 
         static func make(ephemeral: Bool = true, isolated: Bool = false, runtimeBacked: Bool = false) async throws -> Fixture {
@@ -2049,7 +2246,10 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 runtime = authority
             } else { runtime = nil }
             let window = runtime.map { WindowState(domainRuntime: $0) } ?? WindowState()
-            let fixture = Fixture(window: window, directory: directory, runtime: runtime)
+            let (scopes, ownership) = await AgentSessionActor.run {
+                (DelegationScopeRuntime(persistenceMode: .ephemeral), WorktreeOwnershipStore())
+            }
+            let fixture = Fixture(window: window, directory: directory, runtime: runtime, scopes: scopes, ownership: ownership)
             WindowStatesManager.shared.registerWindowState(window)
             do {
                 await window.workspaceManager.awaitInitialized()
@@ -2115,10 +2315,13 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 XCTAssertEqual(window.promptManager.currentComposeTabs.map(\.id), [fixture.callerTab.id, fixture.targetTab.id])
                 XCTAssertEqual(window.promptManager.activeComposeTabID, fixture.callerTab.id)
                 let agent = window.agentModeViewModel
+                await agent.test_ensureRuntimeBootstrapped()
                 if runtime != nil {
                     let caller = await agent.ensureSessionReady(tabID: fixture.callerTab.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
-                    XCTAssertTrue(caller.qualifiedRestorationReadiness.isAuthoritative)
-                    _ = try XCTUnwrap(caller.persistentSessionBindingIdentity)
+                    try await AgentSessionActor.run {
+                        XCTAssertTrue(caller.qualifiedRestorationReadiness.isAuthoritative)
+                        _ = try XCTUnwrap(caller.persistentSessionBindingIdentity)
+                    }
                     agent.test_refreshSessionListCache(for: installed)
                     await agent.test_waitForSessionListCacheRefresh()
                 } else {
@@ -2138,13 +2341,14 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                         Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) }),
                         owner: owner, latestOwner: owner, activeWorkspace: installed
                     )
-                    let caller = agent.session(for: fixture.callerTab.id)
-                    caller.hasLoadedPersistedState = true
-                    _ = try XCTUnwrap(agent.test_installPersistentSessionBinding(
+                    let caller = await agent.session(for: fixture.callerTab.id)
+                    await AgentSessionActor.run { caller.hasLoadedPersistedState = true }
+                    let callerBinding = await agent.test_installPersistentSessionBinding(
                         sessionID: fixture.callerTab.activeAgentSessionID, on: caller, updateWorkspaceMetadata: true
-                    ))
+                    )
+                    _ = try XCTUnwrap(callerBinding)
                 }
-                _ = try AgentSessionLinkEndpointTestSupport.endpoint(window.agentModeViewModel, tabID: fixture.callerTab.id)
+                _ = try await AgentSessionLinkEndpointTestSupport.endpoint(window.agentModeViewModel, tabID: fixture.callerTab.id)
                 let ready = try fixture.workspace()
                 for expected in [fixture.callerTab, fixture.targetTab] {
                     let carrier = try XCTUnwrap(ready.composeTabs.first { $0.id == expected.id })
@@ -2155,7 +2359,6 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                     window.agentModeViewModel.explicitActiveSessionID(for: fixture.callerTab.id),
                     fixture.callerTab.activeAgentSessionID
                 )
-                let core = AgentSessionAdministrationCore.makeProduction(scopes: fixture.scopes, worktreeOwnership: fixture.ownership)
                 // This fixture owns one custom storage directory, including its ephemeral form.
                 // Do not introduce a global runtime into the production organizer journey.
                 let location = HistoryWorkspaceLocation(
@@ -2171,16 +2374,22 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                         .notRegistered
                     }
                 })
-                fixture.frontDoor = AgentSessionAdministrationFrontDoor.production(
-                    core: core, scopes: fixture.scopes, workspaceLocations: locations
-                )
-                if !OverseerGlobalAutoApprove.isEnabled() {
-                    let requested = try fixture.scopes.requestScope(
-                        requesterSessionID: fixture.callerTab.activeAgentSessionID!, requesterTabID: fixture.callerTab.id,
-                        kind: .workspace(workspaceID: workspace.id), capabilities: [.observe, .organize],
-                        guardrails: .init(), reason: nil, idempotencyKey: nil
-                    ).get()
-                    _ = try fixture.scopes.approve(requestID: requested.id).get()
+                let autoApproveEnabled = OverseerGlobalAutoApprove.isEnabled()
+                let workspaceID = workspace.id
+                fixture.frontDoor = try await AgentSessionActor.run {
+                    let core = AgentSessionAdministrationCore.makeProduction(scopes: fixture.scopes, worktreeOwnership: fixture.ownership)
+                    let frontDoor = AgentSessionAdministrationFrontDoor.production(
+                        core: core, scopes: fixture.scopes, workspaceLocations: locations
+                    )
+                    if !autoApproveEnabled {
+                        let requested = try fixture.scopes.requestScope(
+                            requesterSessionID: fixture.callerTab.activeAgentSessionID!, requesterTabID: fixture.callerTab.id,
+                            kind: .workspace(workspaceID: workspaceID), capabilities: [.observe, .organize],
+                            guardrails: .init(), reason: nil, idempotencyKey: nil
+                        ).get()
+                        _ = try fixture.scopes.approve(requestID: requested.id).get()
+                    }
+                    return frontDoor
                 }
                 return fixture
             } catch {
@@ -2228,6 +2437,8 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
         }
 
         private func execute(_ arguments: [String: Value]) async throws -> Value {
+            let viewModel = window.agentModeViewModel
+            let callerTabID = callerTab.id
             let service = SessionAdminMCPToolService(
                 captureRequestMetadata: {
                     self.beforeCallerResolution?()
@@ -2235,7 +2446,9 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 },
                 requireTargetWindow: { self.window },
                 resolveObserverEndpoint: { _, _ in
-                    self.window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: self.callerTab.id)
+                    await AgentSessionActor.run {
+                        viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: callerTabID)
+                    }
                 },
                 scopes: { self.scopes }, administration: { self.frontDoor }, isToolEnabled: { true }
             )
@@ -2348,50 +2561,67 @@ final class AgentSessionInventoryScalingTests: XCTestCase {
         let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
         let vm = window.agentModeViewModel
         vm.test_installSessionIndexSnapshot(Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) }), owner: owner, latestOwner: owner, activeWorkspace: workspace)
-        var windowReads = 0
-        let organizer = OpenWindowsAgentSessionOrganizer(windows: { windowReads += 1
-            return [window]
-        })
+        let (windowReads, organizer) = await AgentSessionActor.run {
+            let windowReads = SessionActorBox(0)
+            let organizer = OpenWindowsAgentSessionOrganizer(windows: {
+                windowReads.value += 1
+                return [window]
+            })
+            return (windowReads, organizer)
+        }
         vm.test_resetPersistentBindingResolutionSnapshotBuildCount()
-        let states = organizer.states(of: ids)
-        XCTAssertEqual(Set(states.keys), Set(ids.dropFirst()))
-        XCTAssertEqual(states.values.count(where: \.isArchived), 50)
-        XCTAssertNil(states[ids[0]], "Ambiguous carriers must not supply an actionable presentation")
-        XCTAssertEqual(states[ids[1]]?.runState, .idle)
-        XCTAssertEqual(windowReads, 1, "Do not rediscover windows/carriers per target")
+        await AgentSessionActor.run {
+            let states = organizer.states(of: ids)
+            XCTAssertEqual(Set(states.keys), Set(ids.dropFirst()))
+            XCTAssertEqual(states.values.count(where: \.isArchived), 50)
+            XCTAssertNil(states[ids[0]], "Ambiguous carriers must not supply an actionable presentation")
+            XCTAssertEqual(states[ids[1]]?.runState, .idle)
+            XCTAssertEqual(windowReads.value, 1, "Do not rediscover windows/carriers per target")
+        }
         XCTAssertEqual(vm.test_persistentBindingResolutionBuildCount, 1)
         XCTAssertLessThanOrEqual(vm.test_sidebarSessionRowsBuildCount, 1)
 
-        windowReads = 0
-        let changed = organizer.setGroup("Grouped", order: 3, sessionIDs: ids)
+        await AgentSessionActor.run { windowReads.value = 0 }
+        let changed = await organizer.setGroup("Grouped", order: 3, sessionIDs: ids)
         let writableIDs = Set(ids[1 ..< 200])
         XCTAssertEqual(changed, writableIDs)
-        XCTAssertEqual(windowReads, 1, "One carrier census per synchronous mutation region")
+        let setGroupReads = await AgentSessionActor.run { windowReads.value }
+        XCTAssertEqual(setGroupReads, 1, "One carrier census per synchronous mutation region")
         for tabID in [tabs[0].id, tabs[1250].id] {
             let tab = window.workspaceManager.activeWorkspace?.composeTabs.first { $0.id == tabID }
             XCTAssertNotNil(tab)
             XCTAssertNil(tab?.sidebarGroup, "Neither duplicate carrier may be mutated")
             XCTAssertNil(tab?.sidebarGroupOrder)
         }
-        let fresh = organizer.states(of: ids)
-        XCTAssertEqual(fresh[ids[1]]?.sidebarGroup, "Grouped")
-        XCTAssertNil(fresh[ids[249]]?.sidebarGroup, "Nil-bound stashes must not be mistaken for active tabs")
-
-        windowReads = 0
+        await AgentSessionActor.run {
+            let fresh = organizer.states(of: ids)
+            XCTAssertEqual(fresh[ids[1]]?.sidebarGroup, "Grouped")
+            XCTAssertNil(fresh[ids[249]]?.sidebarGroup, "Nil-bound stashes must not be mistaken for active tabs")
+            windowReads.value = 0
+        }
         let restoredGroups = Dictionary(uniqueKeysWithValues: ids.prefix(200).map { ($0, (name: String?.none, order: Int?.none)) })
-        XCTAssertEqual(organizer.setGroups(restoredGroups), writableIDs)
-        XCTAssertEqual(windowReads, 1, "Distinct undo group values must share one carrier census")
-        windowReads = 0
+        let restoredSet = await organizer.setGroups(restoredGroups)
+        XCTAssertEqual(restoredSet, writableIDs)
+        let restoreReads = await AgentSessionActor.run {
+            let reads = windowReads.value
+            windowReads.value = 0
+            return reads
+        }
+        XCTAssertEqual(restoreReads, 1, "Distinct undo group values must share one carrier census")
         let unarchived = await organizer.unarchive(Array(ids.suffix(50)), isAuthorized: { _ in true })
         XCTAssertEqual(unarchived.restored, Set(ids.suffix(50)))
         XCTAssertTrue(unarchived.failures.isEmpty)
-        XCTAssertEqual(windowReads, 3, "One indexed capture before grouping, after draft flush, and after persistence; never one per target")
+        let unarchiveReads = await AgentSessionActor.run { windowReads.value }
+        XCTAssertEqual(unarchiveReads, 3, "One indexed capture before grouping, after draft flush, and after persistence; never one per target")
         XCTAssertTrue(window.workspaceManager.activeWorkspace?.stashedTabs.isEmpty == true)
         XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.suffix(50).map(\.id), stashes.map(\.tab.id))
-        XCTAssertEqual(organizer.states(of: ids).values.count(where: \.isArchived), 0)
-        XCTAssertEqual(organizer.loadedSessionIDs().count, 250)
+        await AgentSessionActor.run {
+            XCTAssertEqual(organizer.states(of: ids).values.count(where: \.isArchived), 0)
+            XCTAssertEqual(organizer.loadedSessionIDs().count, 250)
+        }
     }
 
+    @AgentSessionActor
     func testChainMembershipAndUsageReuseOneFreshSynchronousCensus() {
         let ids = (0 ..< 250).map { _ in UUID() }
         let workspace = UUID()
@@ -2419,6 +2649,7 @@ final class AgentSessionInventoryScalingTests: XCTestCase {
         XCTAssertEqual(source.censusReads, 2)
     }
 
+    @AgentSessionActor
     private final class CountingSource: DelegationProvenanceSource {
         var rows: [DelegationSessionProvenance]
         var censusReads = 0
@@ -2446,7 +2677,7 @@ final class AgentSessionInventoryScalingTests: XCTestCase {
 /// - Worktree filesystem probes and planning run off the main thread.
 /// - Live session lookup and run-state queries resolve through `AgentSessionRuntimeStore`
 ///   without requiring open windows.
-@MainActor
+@AgentSessionActor
 final class SessionAdminOffMainPrepTests: XCTestCase {
     private final class StaticProvenanceSource: DelegationProvenanceSource {
         var records: [UUID: DelegationSessionProvenance] = [:]
@@ -2473,7 +2704,7 @@ final class SessionAdminOffMainPrepTests: XCTestCase {
 
     private final class StubWorktreeHost: SessionAdminWorktreeHost {
         var createdInfo: SessionAdminWorktreeInfo
-        var onCreate: (@MainActor () -> Void)?
+        var onCreate: (@AgentSessionActor () -> Void)?
         private(set) var createCalls = 0
         private(set) var bindCalls = 0
         private(set) var unbindCalls = 0
@@ -2487,7 +2718,7 @@ final class SessionAdminOffMainPrepTests: XCTestCase {
             repoRoot _: String?,
             branch _: String?,
             baseRef _: String?,
-            isStillAuthorized _: @escaping @MainActor () -> Bool
+            isStillAuthorized _: @escaping AgentDispatchCondition
         ) async throws -> SessionAdminWorktreeInfo {
             createCalls += 1
             onCreate?()
@@ -2498,9 +2729,9 @@ final class SessionAdminOffMainPrepTests: XCTestCase {
             sessionID _: UUID,
             worktree _: String,
             repoRoot _: String?,
-            isStillAuthorized _: @escaping @MainActor () -> Bool,
-            admitBindings _: @escaping @MainActor (Set<String>) throws -> Void,
-            bindingsCommitted _: @escaping @MainActor (Set<String>) -> Void
+            isStillAuthorized _: @escaping AgentDispatchCondition,
+            admitBindings _: @escaping @AgentSessionActor (Set<String>) throws -> Void,
+            bindingsCommitted _: @escaping @AgentSessionActor (Set<String>) -> Void
         ) async throws -> SessionAdminWorktreeInfo {
             bindCalls += 1
             return createdInfo
@@ -2509,8 +2740,8 @@ final class SessionAdminOffMainPrepTests: XCTestCase {
         func unbindWorktrees(
             sessionID _: UUID,
             worktreeID _: String?,
-            isStillAuthorized _: @escaping @MainActor () -> Bool,
-            bindingsRemoved _: @escaping @MainActor (Set<String>) -> Void
+            isStillAuthorized _: @escaping AgentDispatchCondition,
+            bindingsRemoved _: @escaping @AgentSessionActor (Set<String>) -> Void
         ) async throws -> [String] {
             unbindCalls += 1
             return []
@@ -2542,7 +2773,7 @@ final class SessionAdminOffMainPrepTests: XCTestCase {
             sessionID _: UUID,
             repoRoot _: String?,
             mergeTarget _: String?,
-            isStillAuthorized _: @escaping @MainActor () -> Bool
+            isStillAuthorized _: @escaping AgentDispatchCondition
         ) async throws -> Value {
             .object([:])
         }
@@ -2550,7 +2781,7 @@ final class SessionAdminOffMainPrepTests: XCTestCase {
         func applyMerge(
             sessionID _: UUID,
             operationID _: String,
-            isStillAuthorized _: @escaping @MainActor () -> Bool
+            isStillAuthorized _: @escaping AgentDispatchCondition
         ) async throws -> Value {
             .object([:])
         }
@@ -2709,8 +2940,8 @@ final class SessionAdminOffMainPrepTests: XCTestCase {
         XCTAssertTrue(worktreeHost.isIdleForWorktreeTransition(sessionID: sessionID))
     }
 
-    /// Runs windowless runtime-store and worktree-host probes on the session-admin actor.
-    /// Currently `@MainActor`; flips with W4 to `@AgentSessionActor` for the blocked-main barrier test.
+    /// Runs windowless runtime-store and worktree-host probes on `@AgentSessionActor`
+    /// for the blocked-main barrier test.
     static func runWindowlessSessionAdminProbe(existingPath: String, missingPath: String) async throws -> (
         runningState: DomainDelegationScopeTargetState,
         existingPrunable: Bool,

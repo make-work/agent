@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import XCTest
@@ -18,15 +19,21 @@ final class AgentSessionOversightRestorationHydrationTests: XCTestCase {
         fixture.vm.completeAgentSessionLinkDiscoveryEpoch(successor)
         gate.release()
         await fulfillment(of: [finished], timeout: 5)
+        let obsoleteSession = await AgentSessionActor.run { fixture.vm.test_session(for: fixture.tabID) }
+        XCTAssertNil(obsoleteSession, "Obsolete queued work must not create runtime state")
         XCTAssertNil(fixture.vm.sessions[fixture.tabID], "Obsolete queued work must not create runtime state")
         fixture.vm.test_beforeRestorationHydrationAdmission = nil
         let loaded = expectation(description: "successor passive load finishes")
         fixture.vm.test_restorationHydrationTaskDidFinish = { loaded.fulfill() }
         fixture.vm.agentSessionLinkRequestRestorationHydration(sessionIDs: [fixture.sessionID])
         await fulfillment(of: [loaded], timeout: 5)
-        let session = try XCTUnwrap(fixture.vm.sessions[fixture.tabID])
-        XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
-        XCTAssertEqual(session.activeAgentSessionID, fixture.sessionID)
+        let rawSession = await AgentSessionActor.run { fixture.vm.test_session(for: fixture.tabID) }
+        let session = try XCTUnwrap(rawSession)
+        let (isAuthoritative, activeSessionID) = await AgentSessionActor.run {
+            (session.qualifiedRestorationReadiness.isAuthoritative, session.activeAgentSessionID)
+        }
+        XCTAssertTrue(isAuthoritative)
+        XCTAssertEqual(activeSessionID, fixture.sessionID)
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
     }
 
@@ -50,31 +57,42 @@ final class AgentSessionOversightRestorationHydrationTests: XCTestCase {
                 fixture.vm.agentSessionLinkRequestRestorationHydration(sessionIDs: [fixture.sessionID])
             }
             guard await gate.waitUntilEntered() else { return }
-            let original = try XCTUnwrap(fixture.vm.sessions[fixture.tabID])
-            XCTAssertNotNil(original.persistedLoadTask)
+            let rawOriginal = await AgentSessionActor.run { fixture.vm.test_session(for: fixture.tabID) }
+            let original = try XCTUnwrap(rawOriginal)
+            let hasPersistedLoadTask = await AgentSessionActor.run { original.persistedLoadTask != nil }
+            XCTAssertTrue(hasPersistedLoadTask)
             for _ in 0 ..< 5 {
                 fixture.vm.agentSessionLinkRequestRestorationHydration(sessionIDs: [fixture.sessionID])
             }
             if discard {
-                let replacement = AgentModeViewModel.TabSession(tabID: fixture.tabID)
-                fixture.vm.test_replaceSessionForDeferredHydration(tabID: fixture.tabID, with: replacement)
-                _ = fixture.vm.test_installPersistentSessionBinding(
+                let replacement = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: fixture.tabID) }
+                await fixture.vm.test_replaceSessionForDeferredHydration(tabID: fixture.tabID, with: replacement)
+                _ = await fixture.vm.test_installPersistentSessionBinding(
                     sessionID: fixture.sessionID, on: replacement, updateWorkspaceMetadata: false
                 )
             }
             gate.release()
             await fulfillment(of: [finished], timeout: 5)
             XCTAssertEqual(preparations.events, ["prepare"], "Queued wrappers must share one gated preparation")
-            let current = try XCTUnwrap(fixture.vm.sessions[fixture.tabID])
+            let rawCurrent = await AgentSessionActor.run { fixture.vm.test_session(for: fixture.tabID) }
+            let current = try XCTUnwrap(rawCurrent)
+            let state = await AgentSessionActor.run {
+                (
+                    hasLoadedPersistedState: current.hasLoadedPersistedState,
+                    currentAuthoritative: current.qualifiedRestorationReadiness.isAuthoritative,
+                    originalAuthoritative: original.qualifiedRestorationReadiness.isAuthoritative,
+                    activeSessionID: current.activeAgentSessionID
+                )
+            }
             if discard {
                 XCTAssertFalse(current === original)
-                XCTAssertFalse(current.hasLoadedPersistedState)
-                XCTAssertFalse(current.qualifiedRestorationReadiness.isAuthoritative)
-                XCTAssertFalse(original.qualifiedRestorationReadiness.isAuthoritative)
+                XCTAssertFalse(state.hasLoadedPersistedState)
+                XCTAssertFalse(state.currentAuthoritative)
+                XCTAssertFalse(state.originalAuthoritative)
             } else {
                 XCTAssertTrue(current === original)
-                XCTAssertTrue(current.qualifiedRestorationReadiness.isAuthoritative)
-                XCTAssertEqual(current.activeAgentSessionID, fixture.sessionID)
+                XCTAssertTrue(state.currentAuthoritative)
+                XCTAssertEqual(state.activeSessionID, fixture.sessionID)
             }
             XCTAssertTrue(fixture.providerRequests.events.isEmpty)
             await AgentSessionDataService.shared.test_setBeforeLoadRepairWriteHook(nil)
@@ -132,6 +150,7 @@ final class AgentSessionOversightRestorationHydrationTests: XCTestCase {
         workspace.composeTabs[0].activeAgentSessionID = sessionID
         manager.workspaces = [workspace]
         manager.activeWorkspace = workspace
+        await vm.test_ensureRuntimeBootstrapped()
         var persisted = AgentSession(id: sessionID, workspaceID: workspace.id, name: "Cold endpoint", autoEditEnabled: false)
         let fileURL = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
         // Existing load-repair seam gates a real temporary-file preparation, with no new loader hook.

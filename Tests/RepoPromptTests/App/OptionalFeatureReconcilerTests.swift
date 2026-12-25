@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -59,27 +60,40 @@ final class OptionalFeatureReconcilerTests: XCTestCase {
             manager.unregisterWindowState(window)
             await window.tearDown()
         }
-        let shown = AgentTabSession(tabID: UUID())
-        shown.selectedAgent = .cursor
-        window.agentModeViewModel.test_installLiveSession(shown)
+        await window.agentModeViewModel.test_ensureRuntimeBootstrapped()
+        let shown = await AgentSessionActor.run {
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .cursor
+            return session
+        }
+        await window.agentModeViewModel.test_installLiveSession(shown)
 
-        let scope = makeRetainedScope()
-        let hidden = scope.makeSession(tabID: UUID()), other = scope.makeSession(tabID: UUID())
-        hidden.selectedAgent = .cursor
-        other.selectedAgent = .claudeCode
+        let scope = await makeRetainedScope()
         let sessionID = UUID()
-        hidden.installPersistentSessionBinding(.init(tabID: hidden.tabID, sessionID: sessionID, workspaceID: UUID()))
-        hidden.recordRestorationAuthoritative(.persistedPayloadApplied)
-        scope.replaceSessions([hidden.tabID: hidden, other.tabID: other])
+        let (hidden, other) = await AgentSessionActor.run {
+            let hidden = scope.makeSession(tabID: UUID()), other = scope.makeSession(tabID: UUID())
+            hidden.selectedAgent = .cursor
+            other.selectedAgent = .claudeCode
+            hidden.installPersistentSessionBinding(.init(tabID: hidden.tabID, sessionID: sessionID, workspaceID: UUID()))
+            hidden.recordRestorationAuthoritative(.persistedPayloadApplied)
+            scope.replaceSessions([hidden.tabID: hidden, other.tabID: other])
+            return (hidden, other)
+        }
 
         let settings = try makeSettings([.cursor: true, .devin: true])
         let reconciler = makeReconciler(settings, manager: manager)
         reconciler.start()
+        await settleAsyncReconciliation()
         await deliverRunStates(of: sessionID)
         settings.setFeatures([.devin: false])
+        await settleAsyncReconciliation()
         XCTAssertFalse(retired.contains(hidden.tabID), "Another provider's switch does not retire this chat")
 
         settings.setFeatures([.cursor: false])
+        try await AsyncTestWait.waitUntil("disabled cursor feature retires shown and hidden chats") {
+            self.retired.contains(shown.tabID) && self.retired.contains(hidden.tabID)
+        }
+        await settleAsyncReconciliation()
         // The runtime store is process-wide, so chats left by other suites can appear here too.
         for tab in [shown.tabID, hidden.tabID] {
             XCTAssertEqual(retired.count(where: { $0 == tab }), 1)
@@ -89,11 +103,14 @@ final class OptionalFeatureReconcilerTests: XCTestCase {
         // The turn that was running at the switch has ended.
         retired = []
         await deliverRunStates(of: sessionID)
-        XCTAssertTrue(retired.contains(hidden.tabID))
+        try await AsyncTestWait.waitUntil("ended turn retires hidden cursor chat") {
+            self.retired.contains(hidden.tabID)
+        }
 
         retired = []
         settings.setFeatures([.cursor: true])
         await deliverRunStates(of: sessionID)
+        await settleAsyncReconciliation()
         XCTAssertFalse(retired.contains(hidden.tabID))
     }
 
@@ -135,7 +152,7 @@ final class OptionalFeatureReconcilerTests: XCTestCase {
         )
     }
 
-    private func makeRetainedScope() -> AgentSessionRuntimeStore.Scope {
+    private func makeRetainedScope() async -> AgentSessionRuntimeStore.Scope {
         let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
         let host = AgentSessionRuntimeHost(
             route: route,
@@ -148,22 +165,39 @@ final class OptionalFeatureReconcilerTests: XCTestCase {
             claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in nil }),
             providerResources: .live(), runRoutingCleaner: { _, _, _ in }, runToolCanceller: { _, _ in 0 }
         )
-        host.scope.retainExecutableHost()
-        addTeardownBlock { @MainActor in
-            host.scope.replaceSessions([:])
-            let drain = host.beginRetirement(adapters: .init(
-                managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
-                captureProvider: { _ in throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-            ))
-            drain.attemptRecovery()
+        let scope = await AgentSessionActor.run {
+            host.finishBootstrapSetupIfNeeded()
+            host.scope.retainExecutableHost()
+            return host.scope
+        }
+        addTeardownBlock {
+            let drain = await AgentSessionActor.run {
+                host.scope.replaceSessions([:])
+                let drain = host.beginRetirement(adapters: .init(
+                    managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
+                    captureProvider: { _ in throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+                ))
+                drain.attemptRecovery()
+                return drain
+            }
             _ = await drain.wait(until: .now.advanced(by: .seconds(5)))
         }
-        return host.scope
+        return scope
     }
 
-    /// Run-state changes are published on the next main-queue turn.
+    /// Run-state changes are published asynchronously across `@AgentSessionActor` and `@MainActor`.
     private func deliverRunStates(of sessionID: UUID) async {
-        AgentSessionRuntimeStore.shared.invalidateWriterRunState(sessionID: sessionID)
-        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        await AgentSessionActor.run {
+            AgentSessionRuntimeStore.shared.invalidateWriterRunState(sessionID: sessionID)
+        }
+        await settleAsyncReconciliation()
+    }
+
+    private func settleAsyncReconciliation() async {
+        for _ in 0 ..< 3 {
+            await AgentSessionActor.run {}
+            await Task.yield()
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        }
     }
 }

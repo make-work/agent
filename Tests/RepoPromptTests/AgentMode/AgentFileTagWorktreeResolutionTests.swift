@@ -10,7 +10,7 @@ import RepoPromptWorkspaceCore
 import XCTest
 
 final class AgentFileTagWorktreeResolutionTests: XCTestCase {
-    @MainActor
+    @AgentSessionActor
     func testRuntimeProviderInputUsesCapturedWorktreeContentWithoutPresentation() async throws {
         let fixture = try await makeBoundFixture(includeBranchOnly: false)
         let source = AgentSessionProviderInputRuntime.WorkspaceSource(
@@ -73,7 +73,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         XCTAssertEqual(resumed, "Inspect")
     }
 
-    @MainActor
+    @AgentSessionActor
     func testRuntimeInputRechecksAdmissionAfterAsyncCanonicalCapture() async throws {
         let fixture = try await makeBoundFixture(includeBranchOnly: false)
         let source = AgentSessionProviderInputRuntime.WorkspaceSource(
@@ -89,7 +89,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         for initialContext in [false, true] {
             let gate = AgentFileTagTestAsyncGate()
             var current = true
-            let task = Task { @MainActor in
+            let task = Task { @AgentSessionActor in
                 if initialContext {
                     return await input.buildInitialThreadMessageIfNeeded(
                         session: session, initialMessage: "Inspect", input: {
@@ -130,7 +130,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testRuntimeInputResolvesPresentationSourceAfterSkillsAndHonorsRefusal() async throws {
         let fixture = try await makeBoundFixture(includeBranchOnly: true)
         _ = await makeLookupContext(fixture: fixture)
@@ -184,7 +184,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         XCTAssertEqual(refused, "@Sources/App.swift")
     }
 
-    @MainActor
+    @AgentSessionActor
     func testRuntimeSkillExpansionUsesExplicitRootsAndPreservesNativeCompactNamespace() async throws {
         let root = try makeTemporaryRoot(name: "RuntimeProviderSkills")
         let commands = root.appendingPathComponent(".claude/commands")
@@ -210,7 +210,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         XCTAssertNil(freshCatalog.resolve(name: "compact"), "A refused discovery must not publish a skill catalog")
     }
 
-    @MainActor
+    @AgentSessionActor
     func testRuntimeSkillExpansionReadsJustInstalledSkillWithoutWatcherSignal() async throws {
         let root = try makeTemporaryRoot(name: "ProviderInputNewSkill")
         let catalog = AgentSkillCatalog(homeDirectoryURL: root.appendingPathComponent("home"))
@@ -231,14 +231,22 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         let root = try makeTemporaryRoot(name: "SharedSkillScan")
         try write("Review instructions", to: root.appendingPathComponent(".agents/skills/review/SKILL.md"))
         let counter = SkillFolderScanCounter()
-        let entries = AgentSkillCatalog.Entries(fileManager: counter, homeDirectoryURL: root.appendingPathComponent("home"))
         // Hold the first scan until both windows have asked for their skills.
         let gate = AgentFileTagTestAsyncGate()
         addTeardownBlock { await gate.open() }
-        let windows = (0 ..< 2).map { _ in
-            let catalog = AgentSkillCatalog(sharing: entries)
-            catalog.test_beforeSecondRoot = { await gate.wait() }
-            return makeSkillWindow(root: root, catalog: catalog)
+        let catalogs = await AgentSessionActor.run {
+            let entries = AgentSkillCatalog.Entries(fileManager: counter, homeDirectoryURL: root.appendingPathComponent("home"))
+            return (0 ..< 2).map { _ in
+                let catalog = AgentSkillCatalog(sharing: entries)
+                catalog.test_beforeSecondRoot = { await gate.wait() }
+                return catalog
+            }
+        }
+        var windows: [AgentModeViewModel] = []
+        for catalog in catalogs {
+            let window = makeSkillWindow(root: root, catalog: catalog)
+            await window.test_ensureRuntimeBootstrapped()
+            windows.append(window)
         }
         addTeardownBlock { @MainActor in
             for window in windows {
@@ -262,38 +270,58 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         let root = try makeTemporaryRoot(name: "LateFileChangeScan")
         try write("Claude instructions", to: root.appendingPathComponent(".claude/skills/claude-only/SKILL.md"))
         try write("Review instructions", to: root.appendingPathComponent(".agents/skills/review/SKILL.md"))
-        let catalog = AgentSkillCatalog(homeDirectoryURL: root.appendingPathComponent("home"))
+        let catalog = await AgentSessionActor.run {
+            AgentSkillCatalog(homeDirectoryURL: root.appendingPathComponent("home"))
+        }
         let window = makeSkillWindow(root: root, catalog: catalog)
+        await window.test_ensureRuntimeBootstrapped()
         addTeardownBlock { await window.test_retireAndCancelFixture() }
-        let session = AgentTabSession(tabID: UUID())
-        session.selectedAgent = .claudeCode
-        window.test_installLiveSession(session)
+        let session = await AgentSessionActor.run {
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = .claudeCode
+            return session
+        }
+        await window.test_installLiveSession(session)
         window.test_setCurrentTabIDOverride(session.tabID)
         _ = await window.slashSkillSuggestions(for: "review")
-        XCTAssertNotNil(catalog.resolve(name: "claude-only"))
+        let initialClaude = await AgentSessionActor.run { catalog.resolve(name: "claude-only") }
+        XCTAssertNotNil(initialClaude)
 
         let gate = AgentFileTagTestAsyncGate()
-        catalog.test_beforeSecondRoot = { await gate.wait() }
-        catalog.markDirty(folder: root.path)
+        await AgentSessionActor.run {
+            catalog.test_beforeSecondRoot = { await gate.wait() }
+            catalog.markDirty(folder: root.path)
+        }
         let late = Task { await window.refreshSkillCatalogAfterFileChange() }
         addTeardownBlock {
             await gate.open()
             await late.value
         }
         await gate.waitUntilEntered()
-        catalog.test_beforeSecondRoot = nil
-        session.selectedAgent = .cursor
+        await AgentSessionActor.run {
+            catalog.test_beforeSecondRoot = nil
+            session.selectedAgent = .cursor
+        }
+        window.isRestoringState = true
+        window.selectedAgent = .cursor
+        window.isRestoringState = false
         _ = await window.slashSkillSuggestions(for: "review")
-        XCTAssertNotNil(catalog.resolve(name: "review"))
-        XCTAssertNil(catalog.resolve(name: "claude-only"))
+        let (cursorReview, cursorClaude) = await AgentSessionActor.run {
+            (catalog.resolve(name: "review"), catalog.resolve(name: "claude-only"))
+        }
+        XCTAssertNotNil(cursorReview)
+        XCTAssertNil(cursorClaude)
 
         await gate.open()
         await late.value
-        XCTAssertNil(catalog.resolve(name: "claude-only"), "The late scan must not bring back the previous provider's skills")
-        XCTAssertNotNil(catalog.resolve(name: "review"))
+        let (finalClaude, finalReview) = await AgentSessionActor.run {
+            (catalog.resolve(name: "claude-only"), catalog.resolve(name: "review"))
+        }
+        XCTAssertNil(finalClaude, "The late scan must not bring back the previous provider's skills")
+        XCTAssertNotNil(finalReview)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testFolderChangeDuringScanCausesOneMoreScan() async throws {
         let root = try makeTemporaryRoot(name: "ChangeDuringSkillScan")
         let skill = root.appendingPathComponent(".agents/skills/review/SKILL.md")
@@ -322,7 +350,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         XCTAssertEqual(counter.scans(of: root.appendingPathComponent(".agents/skills")), 2)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testWindowsWithDifferentFoldersFindTheirOwnSkillAndRescanOnlyChangedFolders() async throws {
         let root = try makeTemporaryRoot(name: "SeparateSkillFolders")
         let folders = ["first", "second"].map { root.appendingPathComponent($0) }
@@ -347,7 +375,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         XCTAssertEqual(folders.map { counter.scans(of: $0.appendingPathComponent(".agents/skills")) }, [2, 1])
     }
 
-    @MainActor
+    @AgentSessionActor
     func testSharedSkillEntryIsReleasedWithItsLastCatalog() async throws {
         let root = try makeTemporaryRoot(name: "ReleasedSkillEntry")
         let entries = AgentSkillCatalog.Entries(homeDirectoryURL: root.appendingPathComponent("home"))
@@ -364,7 +392,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         XCTAssertEqual(entries.test_liveEntryCount, 0)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testNewChatFindsGlobalSkillChangedWhileAnotherChatHoldsTheEntry() async throws {
         let root = try makeTemporaryRoot(name: "ChangedGlobalSkill")
         let home = root.appendingPathComponent("home")
@@ -386,7 +414,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         XCTAssertTrue(shared.contains("New deploy steps"), "The newer scan must reach every holder: \(shared)")
     }
 
-    @MainActor
+    @AgentSessionActor
     func testOlderSkillScanFinishingLateDoesNotReplaceNewerResult() async throws {
         let root = try makeTemporaryRoot(name: "LateSkillScan")
         let skill = root.appendingPathComponent(".agents/skills/review/SKILL.md")
@@ -413,7 +441,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         XCTAssertEqual(slow.resolve(name: "review")?.template, "New instructions")
     }
 
-    @MainActor
+    @AgentSessionActor
     func testNewerRefreshDoesNotCutShortAScanAnotherWindowJoined() async throws {
         let root = try makeTemporaryRoot(name: "JoinedSkillScan")
         try write("Review instructions", to: root.appendingPathComponent(".agents/skills/review/SKILL.md"))
@@ -429,7 +457,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         await gate.waitUntilEntered()
         // The lookup joins the scan before it first suspends, so seeing the flag means it has joined.
         var hasJoined = false
-        let joined = Task { @MainActor in
+        let joined = Task { @AgentSessionActor in
             hasJoined = true
             await joining.refreshIfNeeded(workspacePaths: [root.path], agentKind: .openCode)
         }
@@ -446,7 +474,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         )
     }
 
-    @MainActor
+    @AgentSessionActor
     func testRuntimeTaggedFileExpansionRetainsConcurrentCatalogPublication() async throws {
         let points: [WorkspaceFileContextStore.ExactFileSuspensionPoint] = [
             .candidateEligibility, .candidateObservation, .explicitMaterializationEligibility, .explicitManagedRegistration
@@ -458,12 +486,12 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testRuntimeTaggedFileExpansionRetainsPublisherFileAddition() async throws {
         try await assertRuntimeTaggedFileExpansion(point: .candidateEligibility, relativePath: false, viaPublisher: true)
     }
 
-    @MainActor
+    @AgentSessionActor
     private func assertRuntimeTaggedFileExpansion(
         point: WorkspaceFileContextStore.ExactFileSuspensionPoint,
         relativePath: Bool,
