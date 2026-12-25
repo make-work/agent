@@ -637,7 +637,10 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
                 let target = try XCTUnwrap(window.workspaceManager.workspace(withID: workspace.id))
                 _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "sharedRanges")
                 await window.awaitWorkspaceRuntimeSyncForTesting()
+                // The window that moves a tab's ranges passes them on to the other registered windows.
+                WindowStatesManager.shared.registerWindowState(window)
             }
+            defer { windows.forEach { WindowStatesManager.shared.unregisterWindowState($0) } }
             let store = try XCTUnwrap(windows[0].activeWorkspaceRuntime).fileContextStore
             XCTAssertTrue(windows[1].workspaceFileContextStore === store)
             let roots = await store.rootRecords(forRootFolderPaths: [repo.path])
