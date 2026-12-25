@@ -278,6 +278,32 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertEqual(replaced.agent, .claudeCode)
     }
 
+    func testRolePinnedToAnOffProviderIsRefusedByName() throws {
+        let store = GlobalSettingsStore.shared
+        let role = AgentModelCatalog.TaskLabelKind.explore
+        let savedPins = store.mcpAgentRoleOverrides(scope: .global)
+        defer { store.updateMCPAgentRoleOverrides(savedPins, scope: .global, commit: true) }
+        MCPAgentRoleDefaultsService.setSelection(.init(agent: .cursor, modelRaw: "pinned-model"), for: role, scope: .global)
+        let pins = store.mcpAgentRoleOverrides(scope: .global)
+        turn(.cursor, on: false)
+        let message = try XCTUnwrap(AgentProviderKind.cursor.switchedOffMessage)
+
+        // With and without another agent that could serve as the recommended default.
+        for availability in [AgentModelCatalog.AvailabilityContext.none, .none.assumingAvailable(.claudeCode)] {
+            for modelID in [role.rawValue, "cursor:pinned-model"] {
+                XCTAssertThrowsError(try AgentMCPSelectionResolver.resolve(modelID: modelID, availability: availability)) { error in
+                    guard case let MCPError.invalidParams(detail) = error else { return XCTFail("\(error)") }
+                    XCTAssertEqual(detail, message)
+                }
+            }
+        }
+        let resolution = try XCTUnwrap(MCPAgentRoleDefaultsService.effectiveSelection(
+            for: role, availability: .none.assumingAvailable(.claudeCode)
+        ))
+        XCTAssertEqual(resolution.pinState.message, message, "Settings must not promise another provider")
+        XCTAssertEqual(store.mcpAgentRoleOverrides(scope: .global), pins)
+    }
+
     // MARK: - Settings tool
 
     func testSettingsToolListsModelsOnlyFromProvidersThatAreOn() async throws {

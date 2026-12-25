@@ -385,6 +385,27 @@ final class OracleExecutionResolverTests: XCTestCase {
         ]
     }
 
+    func testModelOfASwitchedOffProviderIsRefusedByName() throws {
+        defer { GlobalSettingsStore.shared.setFeatures([.otherHTTP: true]) }
+        let model = AIModel.deepseekChat
+        let resolver = makeResolver(available: [.gpt54])
+        let snapshot = makeSnapshot(presets: [], profile: AgentModelsSettingsProfile(planningModelRaw: model.rawValue))
+        func refusal() -> String? {
+            do {
+                _ = try resolver.resolve(choice: .automatic, mode: "chat", snapshot: snapshot)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        GlobalSettingsStore.shared.setFeatures([.otherHTTP: false])
+        let message = try XCTUnwrap(GlobalSettingsStore.sharedOptionalFeatures().refusal(for: .otherHTTP))
+        XCTAssertTrue(try XCTUnwrap(refusal()).hasSuffix(message))
+
+        GlobalSettingsStore.shared.setFeatures([.otherHTTP: true])
+        XCTAssertFalse(try XCTUnwrap(refusal()).contains("turned off"))
+    }
+
     private func makeSnapshot(
         presets: [ModelPreset],
         profile: AgentModelsSettingsProfile = AgentModelsSettingsProfile(

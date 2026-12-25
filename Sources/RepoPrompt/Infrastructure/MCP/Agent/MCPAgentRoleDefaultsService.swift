@@ -94,6 +94,7 @@ enum MCPAgentRoleDefaultsService {
     enum PinState: Equatable {
         case none
         case unavailable
+        case switchedOff(message: String)
         case custom(recommendedDisplayName: String)
         case pinnedToRecommended
 
@@ -103,6 +104,8 @@ enum MCPAgentRoleDefaultsService {
                 nil
             case .unavailable:
                 "Saved pin unavailable; using recommended default."
+            case let .switchedOff(message):
+                message
             case let .custom(recommendedDisplayName):
                 "Recommended: \(recommendedDisplayName)"
             case .pinnedToRecommended:
@@ -114,7 +117,7 @@ enum MCPAgentRoleDefaultsService {
             switch self {
             case .none:
                 nil
-            case .unavailable, .pinnedToRecommended:
+            case .unavailable, .switchedOff, .pinnedToRecommended:
                 "Clear Pin"
             case .custom:
                 "Apply"
@@ -123,7 +126,7 @@ enum MCPAgentRoleDefaultsService {
 
         var usesWarningStyle: Bool {
             switch self {
-            case .unavailable, .custom:
+            case .unavailable, .switchedOff, .custom:
                 true
             case .none, .pinnedToRecommended:
                 false
@@ -150,6 +153,8 @@ enum MCPAgentRoleDefaultsService {
         /// The effective selection differs from the current recommendation.
         let hasCustomOverride: Bool
         let overrideUnavailable: Bool
+        /// Set when the saved pin's provider is switched off. Starting this role is then refused.
+        let switchedOffMessage: String?
 
         /// The stored OpenCode effort pin for this role, filtered to the effective selection's
         /// provider and canonical model. Empty when the role has no valid explicit choice or the
@@ -167,6 +172,9 @@ enum MCPAgentRoleDefaultsService {
 
         var pinState: PinState {
             guard hasStoredOverride else { return .none }
+            if let switchedOffMessage {
+                return .switchedOff(message: switchedOffMessage)
+            }
             if overrideUnavailable {
                 return .unavailable
             }
@@ -245,6 +253,12 @@ enum MCPAgentRoleDefaultsService {
             workspaceID: workspaceID,
             settingsStore: settingsStore
         )?.effective
+    }
+
+    /// What to tell the user if the provider of this role's saved pin is switched off.
+    static func switchedOffMessage(for role: AgentModelCatalog.TaskLabelKind, overrides: [String: String]?) -> String? {
+        guard let pin = overrides?[role.rawValue].flatMap(AgentModelSelectionID.parse) else { return nil }
+        return AgentProviderKind(rawValue: pin.agentRaw)?.switchedOffMessage
     }
 
     /// Validate an explicit role pin independently of whether a recommended default exists.
@@ -372,6 +386,7 @@ enum MCPAgentRoleDefaultsService {
             hasStoredOverride: hasStoredOverride,
             hasCustomOverride: hasCustomOverride,
             overrideUnavailable: overrideUnavailable,
+            switchedOffMessage: switchedOffMessage(for: kind, overrides: overrides),
             modelParameters: storedSelection?.modelParameters ?? []
         )
     }
