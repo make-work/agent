@@ -168,7 +168,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         let session = window.addSession(UUID(), isBound: true)
         await open(window)?.value
         let queued = queue("yes", in: session)
-        window.drafts.keepQueued(queued, for: session)
+        window.drafts.keepCopy(.init(queued), for: session)
         window.drafts.store(tabID: session.tabID, text: "yes")
         await window.save()
         XCTAssertEqual(try saved()[session.tabID], ["yes", "yes"], "Equal text typed next is a second message")
@@ -191,7 +191,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertEqual(try saved(), [:], "It was sent")
 
         session.pendingInstructions = [queued]
-        window.drafts.keepQueued(queued, for: session)
+        window.drafts.keepCopy(.init(queued), for: session)
         session.pendingInstructions = []
         window.returnMessage("yes", to: session)
         await window.save()
@@ -201,7 +201,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertEqual(try saved(), [:], "The user cleared it")
 
         session.pendingInstructions = [queued]
-        window.drafts.keepQueued(queued, for: session)
+        window.drafts.keepCopy(.init(queued), for: session)
         window.drafts.chatSaved(chat, for: session)
         await window.save()
         XCTAssertEqual(try saved(), [:], "The chat's own file has it")
@@ -212,7 +212,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         let window = Window(AgentUnsentTextStore())
         let session = window.addSession(tabID, isBound: true)
         await open(window)?.value
-        window.drafts.keepQueued(queue("continue", in: session), for: session)
+        window.drafts.keepCopy(.init(queue("continue", in: session)), for: session)
         window.drafts.store(tabID: tabID, text: "continue")
         window.scope.beginRetirement()
         let chat = payload(of: session)

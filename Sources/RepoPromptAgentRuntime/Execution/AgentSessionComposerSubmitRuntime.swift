@@ -273,10 +273,15 @@ package final class AgentSessionComposerSubmitRuntime {
         claim.scope.drafts.keepCopy(copy, for: session)
     }
 
+    /// A control command was sent, but has no row that a save could have.
+    package func endCopyWithoutRow(_ claim: AgentSessionComposerSubmitClaim) {
+        if claim.cancellation.optimisticUserItemID == nil { endCopy(claim.cancellation) }
+    }
+
     /// The text is back in `session`, or no row will come. A chat that can save writes the text to its
     /// own file, and that save replaces the copy.
-    package func endCopy(_ cancellation: AgentComposerStartCancellation, returnedTo session: AgentTabSession? = nil) {
-        guard let scope, !scope.isRetiring, session.map(scope.drafts.savesReturnedInput) != true else { return }
+    private func endCopy(_ cancellation: AgentComposerStartCancellation, returnedTo session: AgentTabSession? = nil) {
+        guard let scope, session.map(scope.drafts.savesReturnedInput) != true else { return }
         for tabID in [cancellation.sourceTabID, cancellation.destination?.tabID].compactMap(\.self) {
             scope.drafts.dropCopy(cancellation.attemptID, of: tabID)
         }
@@ -411,6 +416,7 @@ package final class AgentSessionComposerSubmitRuntime {
         // on the originating object (or in pending-tab storage), never in a recycled tab object.
         if let current = scope.sessions[cancellation.sourceTabID], ObjectIdentifier(current) != cancellation.sourceObjectIdentity { return }
         guard let draft = cancellation.takeOwedDraft() else { return }
+        if let copy = cancellation.copy, let source = cancellation.source, scope.drafts.park(copy, for: source) { return }
         scope.drafts.restore(tabID: cancellation.sourceTabID, text: draft, message: message, strategy: .prependAlways)
         endCopy(cancellation, returnedTo: scope.sessions[cancellation.sourceTabID])
     }
@@ -421,7 +427,8 @@ package final class AgentSessionComposerSubmitRuntime {
               let itemID = cancellation.optimisticUserItemID else { return }
         if let index = session.items.firstIndex(where: { $0.id == itemID }) {
             let row = session.items[index]
-            if !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty {
+            // While closing, `restoreDraft` parks the whole message instead.
+            if !scope.isRetiring, !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty {
                 // A first send may publish on a different tab. Restore to its original composer
                 // while it exists, otherwise keep the files with the exact destination.
                 let source = cancellation.source.flatMap { scope.sessions[$0.tabID] === $0 ? $0 : nil }

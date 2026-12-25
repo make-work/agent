@@ -75,11 +75,13 @@ extension AgentModeViewModel {
                 claim.cancellation.peerInput = peerInput
                 claim.scope.submissions.keepCopy(claim)
             }
-            return await executeComposerSubmitAttempt(
+            let result = await executeComposerSubmitAttempt(
                 text: text,
                 claim: claim,
                 createAndActivateSessionTab: createAndActivateSessionTab
             )
+            if result == .submitted { claim.scope.submissions.endCopyWithoutRow(claim) }
+            return result
         case .rejected:
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }

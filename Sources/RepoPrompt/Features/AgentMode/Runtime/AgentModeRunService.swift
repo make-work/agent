@@ -1157,7 +1157,7 @@ final class AgentModeRunService {
         let returned = unsent.filter { !$0.draftText.isEmpty || !$0.attachments.isEmpty || !$0.taggedFileAttachments.isEmpty }
         session.withdrawUnsentRows(Set(returned.compactMap(\.optimisticUserItemID)))
         restoreQueuedFiles(session: session, attachments: unsent.flatMap(\.attachments), tags: unsent.flatMap(\.taggedFileAttachments))
-        let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, unsent.map { (draft: $0.draftText, peer: $0.peerOrigin) })
+        let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, unsent.map(\.returnedInput))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !drafts.isEmpty else { return }
@@ -1168,41 +1168,22 @@ final class AgentModeRunService {
     /// Takes the messages no provider has out of a closing chat, in the order sent, with their rows.
     /// Another window's message goes back to that window, unless it has closed.
     private func takeUnsentLocalMessages(_ session: AgentTabSession) -> [AgentQueuedDraft] {
-        var unsent: [(draft: AgentQueuedDraft, peer: AgentPeerInputOrigin?, rowID: UUID?)] = []
-        func add(
-            _ text: String, _ files: [AgentFileAttachment] = [], _ tags: [AgentTaggedFileAttachment] = [],
-            peer: AgentPeerInputOrigin?, rowID: UUID?
-        ) {
-            guard !text.isEmpty || !files.isEmpty || !tags.isEmpty else { return }
-            unsent.append((.init(text: text, attachments: files, tags: tags, workflow: nil, queuedID: UUID()), peer, rowID))
-        }
-        func addACP(_ steers: [AgentTabSession.ACPSteeringInstruction]) {
-            for steer in steers where steer.managed == nil && steer.runtimeInputAdmission?.ownsCleanup() != false {
-                add(steer.draftText, steer.attachments, steer.taggedFileAttachments, peer: steer.peerOrigin, rowID: steer.optimisticUserItemID)
-            }
-        }
         let followUps = session.pendingInstructions.filter {
             $0.queuedTurn == nil && ($0.stopFence == nil || $0.stopFence?.binding == session.persistentSessionBindingIdentity)
         }
-        for followUp in followUps + takeScheduledACPFollowUps(session) {
-            if let context = followUp.acpManagedContext {
-                addACP(context.segments)
-            } else {
-                add(followUp.localDraftText ?? "", peer: followUp.peerOrigin, rowID: followUp.rowID)
-            }
-        }
-        addACP(session.pendingACPSteeringInstructions)
-        for steer in session.pendingClaudeSteeringInstructions where steer.runtimeInputAdmission?.ownsCleanup() != false {
-            add(steer.draftText, steer.attachments, steer.taggedFileAttachments, peer: steer.peerOrigin, rowID: steer.optimisticUserItemID)
-        }
+        var unsent = (followUps + takeScheduledACPFollowUps(session)).flatMap(\.restorableDrafts)
+        unsent += session.pendingACPSteeringInstructions
+            .filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }.map(\.returnedInput)
+        unsent += session.pendingClaudeSteeringInstructions
+            .filter { $0.runtimeInputAdmission?.ownsCleanup() != false }.map(\.returnedInput)
+        session.withdrawUnsentRows(Set(unsent.compactMap { $0.draft.queuedID }))
         // Codex withdraws its own rows when it empties this queue.
         for entry in session.codexFallbackQueue {
             guard case .manual = entry.origin else { continue }
-            add(entry.draftText, entry.attachments, entry.taggedFileAttachments, peer: entry.peerOrigin, rowID: nil)
+            unsent.append(entry.returnedInput)
         }
-        session.withdrawUnsentRows(Set(unsent.compactMap(\.rowID)))
         // Each return lands above the window's current text, so go backwards to keep the order sent.
-        return unsent.reversed().filter { $0.peer?.input.restore() != true }.reversed().map(\.draft)
+        return unsent.reversed().filter { !$0.draft.isEmpty && $0.peer?.input.restore() != true }.reversed().map { $0.draft }
     }
 
     /// The task keeps a follow-up it has installed; only that task knows whether it was written.
@@ -1274,7 +1255,7 @@ final class AgentModeRunService {
         )
         let drafts = (
             hooks.queuedWorkRecovery.takeLocalDrafts(
-                session, claude.map { (draft: $0.draftText, peer: $0.peerOrigin) } + acp.map { (draft: $0.draftText, peer: $0.peerOrigin) }
+                session, claude.map(\.returnedInput) + acp.map(\.returnedInput)
             ) + followUps
         )
         .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
