@@ -93,22 +93,43 @@ extension AgentTranscriptIO {
         var lastMiddleSequenceIndex = Int.min
         var lastAssistant: AgentTranscriptActivity?
         var lastSubstantiveAssistant: AgentTranscriptActivity?
+        var lastNoopAssistant: AgentTranscriptActivity?
+        var preservedConclusion: AgentTranscriptActivity?
+        var sawTrailingUncertifiedNoop = false
         var lastActivityAt: Date?
 
         var conclusionID: UUID? {
-            lastSubstantiveAssistant?.id ?? lastAssistant?.id
+            if let ordinary = lastSubstantiveAssistant?.id ?? lastAssistant?.id {
+                return ordinary
+            }
+            if sawTrailingUncertifiedNoop, let preserved = preservedConclusion?.id {
+                return preserved
+            }
+            return lastNoopAssistant?.id
         }
 
         mutating func append(_ activity: AgentTranscriptActivity) {
             lastActivityAt = activity.timestamp
             guard activity.itemKind == .assistant || activity.itemKind == .assistantInline else {
+                if let current = lastSubstantiveAssistant ?? lastAssistant {
+                    preservedConclusion = current
+                }
                 lastMiddleSequenceIndex = activity.sequenceIndex
                 lastAssistant = nil
                 lastSubstantiveAssistant = nil
+                lastNoopAssistant = nil
                 return
             }
             guard activity.sequenceIndex > lastMiddleSequenceIndex,
                   AgentDisplayableText.hasDisplayableBody(activity.text) else { return }
+            if activity.quietCheckInWakeID == nil, AgentQuietCheckInMode.isExactToken(activity.text) {
+                sawTrailingUncertifiedNoop = true
+                lastNoopAssistant = activity
+                return
+            }
+            sawTrailingUncertifiedNoop = false
+            preservedConclusion = nil
+            lastNoopAssistant = nil
             lastAssistant = activity
             if activity.isSubstantiveAssistant {
                 lastSubstantiveAssistant = activity
@@ -167,7 +188,9 @@ extension AgentTranscriptIO {
             middleCount += 1
             if activity.itemKind == .assistant || activity.itemKind == .assistantInline, AgentDisplayableText.hasDisplayableBody(activity.text) {
                 assistantCount += 1
-                lastAssistantText = activity.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !AgentQuietCheckInMode.isExactToken(activity.text) {
+                    lastAssistantText = activity.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
             if activity.itemKind == .thinking {
                 progressCount += 1

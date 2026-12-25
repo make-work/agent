@@ -113,6 +113,65 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
         }
     }
 
+    func testCheckoutChangeRestoresQueuedDirectMessagesBelowOlderQueuedDrafts() async throws {
+        let harness = AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }
+        )
+        let host = harness.host
+        let tabID = UUID()
+        let workspace = AgentSessionLinkEndpointTestSupport.installWorkspace(on: host, tabID: tabID, name: "Checkout queue order")
+        let session = host.session(for: tabID)
+        _ = try XCTUnwrap(host.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.selectedAgent = .antigravity
+        session.installRunID(UUID())
+        _ = session.beginRunAttempt(source: "checkout-queue-order")
+        session.runState = .running
+        let execution = host.test_initializeRunService()
+        defer {
+            session.saveDebounceTask?.cancel()
+            withExtendedLifetime(workspace) {}
+        }
+
+        host.storeDraftText(for: tabID, "Unsent draft")
+        session.pendingInstructions.append(
+            AgentRunPendingInstruction(providerText: "From chat", localDraftText: "From chat")
+        )
+
+        @MainActor
+        final class SubmitSpy {
+            var triggered = false
+        }
+        let spy = SubmitSpy()
+        let directMessage = AgentChatItem.user(
+            "From Map",
+            externalInputMetadata: .init(origin: .agentsMap, clientLabel: "Agents Map")
+        )
+        let peerMessage = AgentChatItem.user(
+            "From peer",
+            crossSessionAttribution: AgentCrossSessionAttribution(
+                sourceSessionID: UUID(),
+                sourceName: "Peer",
+                linkID: UUID()
+            )
+        )
+        XCTAssertTrue(session.enqueueDirectFollowUp(directMessage) { @MainActor in spy.triggered = true })
+        XCTAssertTrue(session.enqueueDirectFollowUp(peerMessage) { @MainActor in spy.triggered = true })
+        XCTAssertTrue(session.hasDirectFollowUps)
+
+        await execution.cancelRun(
+            tabID: tabID,
+            session: session,
+            intent: .executionLocationChange,
+            completion: .terminalPublished
+        )
+
+        XCTAssertFalse(session.hasDirectFollowUps)
+        XCTAssertFalse(spy.triggered)
+        XCTAssertEqual(host.draftRuntime.text(for: tabID), "From chat\nFrom Map\nUnsent draft")
+    }
+
     private func assertWaitingSteer(agents: [AgentProviderKind], delayCodexTurnStarted: Bool = false) async throws {
         for agent in agents {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("WaitingOwner-\(UUID().uuidString)")

@@ -945,7 +945,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         directFollowUps.count >= 8
     }
 
-    package func enqueueDirectFollowUp(_ message: AgentChatItem, submit: @escaping DirectFollowUp) -> Bool {
+    package func enqueueDirectFollowUp(_ message: AgentChatItem = .user(""), submit: @escaping DirectFollowUp) -> Bool {
         guard !directFollowUpQueueIsFull else { return false }
         let wasIdle = !hasDirectFollowUps
         directFollowUps.append((message, persistentSessionBindingIdentity, submit))
