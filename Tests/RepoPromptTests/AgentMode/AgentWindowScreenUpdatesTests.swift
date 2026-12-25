@@ -9,7 +9,8 @@ import RepoPromptDomainRuntime
 import XCTest
 
 /// Counts each store's own redraw signal. While a window is visible the tests don't suspend, so the
-/// real display link can't fire and `run()` stands in for one display refresh.
+/// real display link can't fire: `run()` stands in for one display refresh, and `finishRebuild` for
+/// the background transcript rebuild that a change starts.
 @MainActor
 final class AgentWindowScreenUpdatesTests: XCTestCase {
     private struct Fixture {
@@ -69,7 +70,7 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
             mcpServerEnabler: { true }
         )
-        // As in the app, new rows are rebuilt on the next actor turn instead of inside each change.
+        // As in the app, new rows are rebuilt in the background instead of inside each change.
         viewModel.test_allowsScheduledDerivedTranscriptRefreshWithoutPromptManager = true
         let workspace = AgentSessionLinkEndpointTestSupport.installWorkspace(on: viewModel, tabID: tabID, name: "Screen updates")
         try loadChat(tabID: tabID, in: viewModel)
@@ -79,8 +80,15 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         )
         // Publish the chat once, so the counts below start from a chat that is already on screen.
         viewModel.testAppendMockTranscriptMessage(tabID: tabID, role: .user, text: "Start")
-        XCTAssertEqual(fixture.lastRowText, "Start", "precondition: without a window the refresh is immediate")
+        finishRebuild(of: tabID, in: viewModel)
+        XCTAssertEqual(fixture.lastRowText, "Start", "precondition: without a window finished rows are shown at once")
         return fixture
+    }
+
+    private func finishRebuild(of tabID: UUID, in viewModel: AgentModeViewModel, publishes: Bool = true) {
+        viewModel.refreshDerivedTranscriptState(
+            for: viewModel.session(for: tabID), reason: .liveMutation, publishActivePresentation: publishes
+        )
     }
 
     private func loadChat(tabID: UUID, in viewModel: AgentModeViewModel) throws {
@@ -91,6 +99,7 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
             sessionID: UUID(), on: session, updateWorkspaceMetadata: true
         ))
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.markCurrentBindingHydrated()
     }
 
     private func makeWindow() -> NSWindow {
@@ -100,13 +109,14 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         return window
     }
 
-    private func changeChatSidebarAndLink(_ fixture: Fixture, times: Int) {
+    private func changeChatSidebarAndLink(_ fixture: Fixture, times: Int, afterEach: () -> Void = {}) {
         for index in 1 ... times {
             fixture.viewModel.testAppendMockTranscriptMessage(tabID: fixture.tabID, role: .user, text: "Message \(index)")
             fixture.ui.sessionSidebar.refresh()
             var pills = fixture.ui.statusPills.snapshot
             pills.keepAlive = .init(endpoint: fixture.endpoint, enabled: true, requiresOversight: false, intervalSeconds: index)
             fixture.ui.statusPills.update(pills)
+            afterEach()
         }
     }
 
@@ -120,6 +130,8 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         let sidebarRevision = fixture.ui.sessionSidebar.snapshot.rowContentRevision
 
         changeChatSidebarAndLink(fixture, times: 100)
+
+        finishRebuild(of: fixture.tabID, in: fixture.viewModel)
 
         XCTAssertEqual(redraws.total, 0)
         XCTAssertEqual(fixture.ui.statusPills.snapshot.keepAlive?.intervalSeconds, 100, "Values don't wait")
@@ -136,16 +148,20 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertEqual(redraws.all, settled, "Nothing is left for the next display refresh")
     }
 
-    func testWithoutAWindowEveryChangeRedrawsAtOnce() throws {
+    func testWithoutAWindowEveryChangeRedrawsAtOnce() async throws {
         let fixture = try makeFixture()
         let redraws = Redraws(fixture.ui)
 
-        changeChatSidebarAndLink(fixture, times: 100)
+        changeChatSidebarAndLink(fixture, times: 100) { finishRebuild(of: fixture.tabID, in: fixture.viewModel) }
 
         for count in [redraws.transcript, redraws.statusPills, redraws.sidebar] {
             XCTAssertGreaterThanOrEqual(count, 100)
         }
         XCTAssertEqual(fixture.lastRowText, "Message 100")
+
+        fixture.viewModel.testAppendMockTranscriptMessage(tabID: fixture.tabID, role: .user, text: "Last")
+        await fixture.viewModel.test_drainScheduledDerivedTranscriptRefresh(tabID: fixture.tabID)
+        XCTAssertEqual(fixture.lastRowText, "Last", "The background rebuild shows its rows without another change")
     }
 
     func testReadingRightAfterAnUrgentRefreshCanFinishItFirst() throws {
@@ -156,6 +172,8 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         defer { updates.attach(to: nil) }
 
         fixture.viewModel.testAppendMockTranscriptMessage(tabID: fixture.tabID, role: .user, text: "Newest")
+        finishRebuild(of: fixture.tabID, in: fixture.viewModel, publishes: false)
+        XCTAssertEqual(fixture.lastRowText, "Start", "precondition: the refresh waits for the display")
         fixture.viewModel.flushPendingUIRefresh()
 
         XCTAssertEqual(fixture.lastRowText, "Newest")
@@ -182,7 +200,10 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         viewModel.testAppendMockTranscriptMessage(tabID: other.id, role: .user, text: "New chat")
 
         XCTAssertEqual(fixture.ui.transcript.snapshot.currentTabID, other.id, "Which chat is shown can't wait")
+        finishRebuild(of: other.id, in: viewModel)
         XCTAssertEqual(fixture.lastRowText, "New chat")
+        finishRebuild(of: fixture.tabID, in: viewModel)
+        XCTAssertEqual(fixture.lastRowText, "New chat", "A late rebuild of the old chat isn't shown")
         updates.run()
         XCTAssertEqual(fixture.ui.transcript.snapshot.currentTabID, other.id)
         XCTAssertEqual(fixture.lastRowText, "New chat")
@@ -267,6 +288,7 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
                 try await AsyncTestWait.waitUntil("the streaming pace ends") { viewModel.uiRefreshTask == nil }
             }
         }
+        await viewModel.test_drainScheduledDerivedTranscriptRefresh(tabID: fixture.tabID)
         XCTAssertEqual(redraws.total, 0)
 
         updates.setVisible(true)
@@ -279,6 +301,11 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
     func testSidebarRowsAreComparedOnceAndReadersStillGetCurrentRows() throws {
         let fixture = try makeFixture()
         let viewModel = fixture.viewModel
+        // The sidebar has no rows until the window has taken over its workspace's chat list.
+        let workspace = try XCTUnwrap(fixture.workspace.activeWorkspace)
+        let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+        viewModel.test_installSessionIndexSnapshot([:], owner: owner, latestOwner: owner, activeWorkspace: workspace)
+        viewModel.syncTranscriptUIState()
         let updates = fixture.ui.screenUpdates
         let window = makeWindow()
         updates.attach(to: window)
@@ -353,7 +380,7 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertEqual(redraws.total, 0)
     }
 
-    func testHiddenWindowKeepsTheValuesOtherCodeReadsCurrent() throws {
+    func testHiddenWindowKeepsTheValuesOtherCodeReadsCurrent() async throws {
         let fixture = try makeFixture()
         let viewModel = fixture.viewModel
         let updates = fixture.ui.screenUpdates
@@ -375,6 +402,7 @@ final class AgentWindowScreenUpdatesTests: XCTestCase {
         XCTAssertEqual(fixture.ui.composer.props.selectedModelRaw, "changed-model")
         XCTAssertEqual(viewModel.session(for: UUID()).selectedModelRaw, "changed-model", "A new chat copies the current model")
         XCTAssertEqual(fixture.lastRowText, "Start", "Rebuilding the rows waits")
+        await viewModel.test_drainScheduledDerivedTranscriptRefresh(tabID: fixture.tabID)
         XCTAssertEqual(redraws.total, 0)
 
         updates.setVisible(true)
