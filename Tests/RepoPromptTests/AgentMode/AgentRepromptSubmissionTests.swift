@@ -233,8 +233,8 @@ final class AgentRepromptSubmissionTests: XCTestCase {
                 await drafts.unsentTextStore.flushAll()
                 let file = folder.appendingPathComponent(AgentUnsentTextStore.filename)
                 let entries = FileManager.default.fileExists(atPath: file.path)
-                    ? try JSONDecoder().decode([String: AgentQueuedDraft].self, from: Data(contentsOf: file)) : [:]
-                let texts = (chat.pendingComposerQueueRecovery ?? []).map(\.text) + entries.values.map(\.text)
+                    ? try JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: Data(contentsOf: file)) : [:]
+                let texts = (chat.pendingComposerQueueRecovery ?? []).map(\.text) + entries.values.joined().map(\.text)
                 return texts.flatMap { $0.split(separator: "\n").map(String.init) }
             }
 

@@ -3143,6 +3143,30 @@ extension AgentTranscriptRestorationLifecycleTests {
             XCTAssertNil(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt, "attempt dropped")
         }
     }
+
+    func testClosedTabsLoseTheirUnsentTextAndStashedTabsKeepIt() async throws {
+        let cases: [(PromptViewModel.ComposeTabRemovalReason, Bool, Bool)] = [
+            (.close, true, false), (.close, false, false), (.stash, true, true)
+        ]
+        for (reason, isActive, isKept) in cases {
+            try await withSavedSelectedTab { fixture in
+                await fixture.gate.open()
+                let drafts = fixture.viewModel.draftRuntime
+                let store = AgentUnsentTextStore()
+                drafts.unsentTextStore = store
+                var workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+                store.open(workspace.id) { nil }
+                store.record(.init(text: "Draft", tags: [], workflow: nil), for: fixture.tabID, in: workspace.id, by: drafts)
+
+                workspace.composeTabs.removeAll { $0.id == fixture.tabID }
+                fixture.manager.workspaces = [workspace]
+                fixture.manager.activeWorkspace = isActive ? workspace : nil
+                _ = await fixture.viewModel.handleComposeTabsDidRemove([fixture.tabID], reason: reason, workspaceID: workspace.id)
+                let kept = store.claim(fixture.tabID, in: workspace.id, for: nil) { _ in true }
+                XCTAssertEqual(kept.map(\.draft.text), isKept ? ["Draft"] : [], "\(reason), active: \(isActive)")
+            }
+        }
+    }
 }
 
 extension AgentTranscriptPaneSnapshotPublicationTests {
