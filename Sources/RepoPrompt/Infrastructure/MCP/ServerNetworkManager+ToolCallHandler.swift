@@ -388,10 +388,9 @@ extension ServerNetworkManager {
                     // for workspace-catalog actions (list, switch, create, hide, unhide, delete).
                     guard Self.allowsEmptyChooserTargetWindow(toolName: toolName, args: cleanedArguments),
                           routePolicy.purpose == .unknown, extractedContextID == nil, extractedTabID == nil,
-                          let windowID = extractedWindowID, await MainActor.run(body: {
-                              guard let window = WindowStatesManager.shared.mcpEnabledWindow(withID: windowID) else { return false }
-                              return window.workspaceManager.activeWorkspaceID == nil
-                          })
+                          let windowID = extractedWindowID,
+                          let window = MCPRoutingInventory.shared.snapshot.window(withID: windowID),
+                          window.toolsEnabled, window.workspaceID == nil
                     else {
                         return Self.toolErrorResult(rawJSON: capturedRawJSON, message: error.localizedDescription)
                     }
@@ -634,20 +633,19 @@ extension ServerNetworkManager {
         // Tool definitions and handlers are resolved exactly once from the domain registry
         // after window routing chooses the canonical application/window scope.
         let bypassWindowRoutingForSnapshot = globalRouting || isMemoryOnlyModelCall || Self.shouldBypassWindowRouting(for: toolName)
-        connectionLog("tools/call \(toolName): reading MainActor routing state")
+        connectionLog("tools/call \(toolName): reading routing state")
         if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
             return await finishRequestProgress(admissionTimeout)
         }
-        let routingSnapshot: (Int, Bool) = await EditFlowPerf.measure(
+        let routingSnapshot: (Int, Bool) = EditFlowPerf.measure(
             EditFlowPerf.Stage.MCPToolCall.routingSnapshot,
             EditFlowPerf.Dimensions(toolName: toolName)
         ) {
-            await MainActor.run {
-                guard !bypassWindowRoutingForSnapshot, builderRegistration == nil else {
-                    return (0, false)
-                }
-                return WindowStatesManager.shared.windowCountAndMode()
+            guard !bypassWindowRoutingForSnapshot, builderRegistration == nil else {
+                return (0, false)
             }
+            let inventory = MCPRoutingInventory.shared.snapshot
+            return (inventory.sceneCount, inventory.isMultiWindow)
         }
         if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
             return await finishRequestProgress(admissionTimeout)
@@ -941,8 +939,7 @@ extension ServerNetworkManager {
                                 // When provided, _windowID always takes precedence, even over
                                 // existing connection mappings. This enables explicit window targeting.
                                 if !bypassWindowRouting, let requestedWindowID = capturedWindowID {
-                                    let windowValid = await WindowStatesManager.shared.hasWindowWithMCPEnabled(requestedWindowID)
-                                    guard windowValid else {
+                                    guard MCPRoutingInventory.shared.snapshot.window(withID: requestedWindowID)?.toolsEnabled == true else {
                                         return Self.toolErrorResult(
                                             rawJSON: capturedRawJSON,
                                             message: Self.invalidWindowSelectionGuidance(
@@ -1032,7 +1029,7 @@ extension ServerNetworkManager {
 
                                 // Connection-time topology is not an established binding.
                                 if !bypassWindowRouting, chosenID == nil, !multiWindowModeEffective, windowCount == 1 {
-                                    if let activeID = await WindowStatesManager.shared.firstMCPEnabledWindow()?.windowID {
+                                    if let activeID = MCPRoutingInventory.shared.snapshot.windows.first(where: \.toolsEnabled)?.windowID {
                                         if await self.setAutomaticConnectionWindowMapping(connectionID, windowID: activeID) {
                                             chosenID = activeID
                                         } else {
@@ -1855,7 +1852,7 @@ extension ServerNetworkManager {
         windowID: Int?,
         expectedRegistrationHandle: MCPDomainToolRegistrationHandle?
     ) async -> Set<String> {
-        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let disabled = await ToolAvailability.disabledTools()
         let targetWindowID = presentationWindowByConnection[connectionID] ?? windowID
         let routeSupport = await resolvedRouteToolSupport(
             forConnection: connectionID,

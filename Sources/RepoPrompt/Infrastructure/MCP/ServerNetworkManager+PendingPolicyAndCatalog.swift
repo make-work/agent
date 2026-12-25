@@ -249,9 +249,9 @@ extension ServerNetworkManager {
             return restored
         }
 
-        if let preferredWindowID = await preferredWindowID(for: clientName, sessionKey: sessionKey),
+        if let preferredWindowID = preferredWindowID(for: clientName, sessionKey: sessionKey),
            runCatalogSocketIsCurrent(incarnation),
-           await setAutomaticConnectionWindowMapping(connectionID, windowID: preferredWindowID),
+           setAutomaticConnectionWindowMapping(connectionID, windowID: preferredWindowID),
            runCatalogSocketIsCurrent(incarnation)
         {
             await updateRoutingRecordForConnection(connectionID, clientID: clientName)
@@ -305,8 +305,8 @@ extension ServerNetworkManager {
             return
         }
 
-        if let preferredWindowID = await preferredWindowID(for: clientName, sessionKey: sessionKey),
-           await setAutomaticConnectionWindowMapping(connectionID, windowID: preferredWindowID)
+        if let preferredWindowID = preferredWindowID(for: clientName, sessionKey: sessionKey),
+           setAutomaticConnectionWindowMapping(connectionID, windowID: preferredWindowID)
         {
             connectionLog("Applying persisted routing affinity: client \(clientName) → window \(preferredWindowID)")
             await updateRoutingRecordForConnection(connectionID, clientID: clientName)
@@ -1528,11 +1528,15 @@ extension ServerNetworkManager {
         }
         if let receipt = cached.cleanupReceipt, let routeOwner = receipt.routeOwner {
             guard ownsRunRegistration(receipt), receipt.routeID == windowID else { return false }
-            let bound = await MainActor.run {
-                routeOwner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID)
-                    && routeOwner.runRouteBindings.cleanupOwnership(for: connectionID)?.policyID == receipt.policyID
-            }
-            return bound && ownsRunRegistration(receipt)
+            return routeOwner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID)
+                && routeOwner.runRouteBindings.cleanupOwnership(for: connectionID)?.policyID == receipt.policyID
+        }
+        // Fast path: already bound to this exact tab and run in this window.
+        if let bindings = Self.runRouteBindings(windowID: windowID, registration: nil),
+           bindings.connectionIDToRunID[connectionID] == runID,
+           let bound = bindings.tabContextByConnectionID[connectionID], bound.windowID == windowID, bound.tabID == tabID
+        {
+            return true
         }
         let resolvedClientName = clientName ?? clientIdentifier(forConnection: connectionID)
         do {
@@ -1540,7 +1544,7 @@ extension ServerNetworkManager {
                 guard let windowState = WindowStatesManager.shared.window(withID: windowID) else {
                     throw MCPError.invalidParams("Window \(windowID) not found")
                 }
-                // Fast path: already bound to this exact tab+run in this window.
+                // Another call may have bound it while this one waited for the main thread.
                 let alreadyBoundTab = windowState.mcpServer.boundTabID(route: windowState.mcpServer.routeResources, forConnection: connectionID) == tabID
                 let alreadyBoundRun = windowState.mcpServer.runRouteBindings.connectionIDToRunID[connectionID] == runID
                 if alreadyBoundTab, alreadyBoundRun {
@@ -1599,7 +1603,7 @@ extension ServerNetworkManager {
         var support: MCPRouteToolSupport = if runPolicy?.purpose == .agentModeRun, let windowID {
             await resolvedRouteToolSupport(forConnection: connectionID, windowID: windowID)
         } else { .none }
-        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let disabled = await ToolAvailability.disabledTools()
         var isParented = false
         if let registration, let owner = registration.routeOwner, owner.identity.kind == .independent {
             let runID = registration.runID

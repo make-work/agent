@@ -1,12 +1,10 @@
 import Combine
 import Foundation
+import os
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
-#if DEBUG
-    import os
-#endif
 import RepoPromptDomainRuntime
 
 private enum AppDomainRuntimeMetrics {
@@ -53,7 +51,7 @@ final class AppDomainRuntimeComposition: Sendable {
 
     /// A weak receipt index, not host retention or routing authority. Every resolution checks
     /// the canonical domain generation; resource teardown removes only its own exact entry.
-    @MainActor var independentRouteOwners: [ObjectIdentifier: [Int: WeakRouteResources]] = [:]
+    let independentRouteOwners = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: [Int: WeakRouteResources]]())
 
     /// Process-owned lightweight workspace catalog stores keyed by `MCPDomainRuntime.identity.runtimeID`.
     /// All windows bound to the same runtime share a single `WorkspaceCatalogStore`.

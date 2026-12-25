@@ -150,7 +150,12 @@ final class WindowRestoreCoordinator {
     private(set) var phase: Phase = .idle
     private(set) var slots: [Slot] = []
     private(set) var preferredSlotID: UUID?
-    private(set) var persistenceGate = WindowSessionRestorePersistenceGate()
+    private(set) var persistenceGate = WindowSessionRestorePersistenceGate() {
+        didSet { onDispatchStateChange?() }
+    }
+
+    /// Called synchronously whenever `persistenceGate` or `hasEagerDispatch` can have changed.
+    var onDispatchStateChange: (() -> Void)?
 
     var openWindow: OpenWindow?
     var onDispatchDeadline: (() -> Void)?
@@ -171,7 +176,10 @@ final class WindowRestoreCoordinator {
         let continuation: CheckedContinuation<Bool, Never>
     }
 
-    private var dispatches: [(windowID: Int, background: Bool)] = []
+    private var dispatches: [(windowID: Int, background: Bool)] = [] {
+        didSet { onDispatchStateChange?() }
+    }
+
     private(set) var deadlineExpired = false
     private var dispatchWaiters: [DispatchWaiter] = []
 
@@ -503,7 +511,10 @@ final class WindowRestoreCoordinator {
     }
 
     private var sceneIndex: [UUID: Int] = [:]
-    private var ownedSlot: [Int: Int] = [:]
+    private var ownedSlot: [Int: Int] = [:] {
+        didSet { onDispatchStateChange?() }
+    }
+
     private var earlyScenes: [UUID: Int] = [:]
     private var closedEarlyScenes: Set<UUID> = []
     private var awaitingNativeRestoration = false
@@ -1091,11 +1102,12 @@ final class WindowRestoreCoordinator {
         blockedKeys.remove(slots[index].id)
         ownedSlot[windowID] = index
         let slot = slots[index]
+        // Begin before consuming: routing reads each step, and must never see restore as finished here.
+        persistenceGate.beginRestoringWindow(windowID)
         if consumePendingEntry {
             persistenceGate.consumePendingRestoreEntry()
         }
         slots[index].state = .applying(windowID: windowID)
-        persistenceGate.beginRestoringWindow(windowID)
         // A failed slot may return after the opening loop settled and cancelled its timer.
         // Reuse the progress deadline without replaying the loop or refunding permits.
         if case .settled = phase {

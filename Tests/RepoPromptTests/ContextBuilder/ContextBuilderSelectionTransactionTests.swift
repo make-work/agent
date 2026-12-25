@@ -657,10 +657,10 @@ final class MCPHostRouteResourceTests: XCTestCase {
                 _ = await owner.ensureRegistered(workspaceID: nil, contextID: nil, revision: 0)
             }
             let key = ObjectIdentifier(runtime)
-            XCTAssertNotNil(app.independentRouteOwners[key]?[identity.routeID])
+            XCTAssertNotNil(app.independentRouteOwners.withLock { $0[key]?[identity.routeID] })
             let owners = await app.liveIndependentRouteOwners()
             XCTAssertTrue(owners.isEmpty)
-            XCTAssertNil(app.independentRouteOwners[key])
+            XCTAssertNil(app.independentRouteOwners.withLock { $0[key] })
         }
     }
 
@@ -892,6 +892,29 @@ final class MCPRunRouteBindingsTests: XCTestCase {
         XCTAssertFalse(routes.hasCurrentMapping(runID: runID, connectionID: replacement, expectedTabID: tabID), "Both mapping directions remain required")
         XCTAssertNil(routes.connectionID(forRunID: runID))
         XCTAssertTrue(routes.liveRunIDsBound(toTabID: tabID).isEmpty)
+    }
+
+    /// Another thread sees the old connection or the new one, never a run with neither.
+    func testReplacingAConnectionIsNeverSeenHalfDone() async {
+        let lifetime = MCPRunRouteBindings.OwnerLifetime()
+        defer { withExtendedLifetime(lifetime) {} }
+        let routes = MCPRunRouteBindings(ownerLifetime: lifetime)
+        let runID = UUID(), connections = [UUID(), UUID()]
+        _ = routes.register(connectionID: connections[0], runID: runID, windowID: 41)
+        let reader = Task.detached {
+            var missing = 0, reads = 0
+            while !Task.isCancelled || reads == 0 {
+                if routes.connectionID(forRunID: runID) == nil { missing += 1 }
+                reads += 1
+            }
+            return missing
+        }
+        for index in 1 ... 20000 {
+            _ = routes.register(connectionID: connections[index % 2], runID: runID, windowID: 41)
+        }
+        reader.cancel()
+        let missing = await reader.value
+        XCTAssertEqual(missing, 0)
     }
 
     func testPendingReplacementRestoresCommittedPredecessorButNeverPendingPredecessor() throws {
