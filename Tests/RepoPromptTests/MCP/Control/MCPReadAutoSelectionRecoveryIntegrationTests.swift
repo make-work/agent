@@ -311,10 +311,10 @@ import XCTest
                     _ = await coordinator.persistSelection(
                         foregroundSelection, for: foregroundIdentity, source: .mcpTabContext
                     )
-                    try await AsyncTestWait.waitUntil("the window shows the foreground selection") {
-                        let mirror = coordinator.selectionMirrorDebugSnapshot()
-                        return mirror.activePhysicalWorkerCount == 0 && mirror.pendingDemandCount == 0
-                    }
+                    XCTAssertEqual(
+                        Set(context.window.workspaceFilesViewModel.selectedFiles.map(\.fullPath)),
+                        Set(foregroundSelection.selectedPaths)
+                    )
                     let foregroundUIPaths = Set(context.window.workspaceFilesViewModel.selectedFiles.map(\.fullPath))
 
                     var latest = try XCTUnwrap(manager.composeTab(for: identity))

@@ -816,7 +816,6 @@ import XCTest
                     let snapshot = try XCTUnwrap(rawSnapshot)
                     let command = try XCTUnwrap(SessionAdminWindows.command(for: sessionID))
                     let before = try await canonicalTab().tab
-                    let mirrorsBefore = coordinator.selectionMirrorDebugSnapshot().workersCreated
                     var validations = 0
                     var competingWrite: Task<Void, Never>?
                     let validate: @MainActor @Sendable () async -> Bool = {
@@ -877,10 +876,9 @@ import XCTest
                     let committed = try await canonicalTab()
                     XCTAssertEqual(committed.tab.promptText, update == .selectionWhileEditing ? before.promptText : newPrompt)
 
-                    try await AsyncTestWait.waitUntil("presenting window mirrors the host selection") {
-                        let mirror = coordinator.selectionMirrorDebugSnapshot()
-                        return windowTab()?.selection == newSelection && mirror.workersCreated > mirrorsBefore
-                            && mirror.workersExited == mirror.workersCreated
+                    try await AsyncTestWait.waitUntil("presenting window applies the host selection") {
+                        windowTab()?.selection == newSelection
+                            && Set(window.workspaceFilesViewModel.selectedFiles.map(\.fullPath)) == Set(newSelection.selectedPaths)
                             && !window.workspaceManager.isSnapshotCommitSuspended(forTabID: tab.id)
                     }
                     XCTAssertEqual(window.promptManager.promptText, editing ? typedText : newPrompt)

@@ -232,7 +232,6 @@ extension WorkspaceManagerViewModel {
     private func applyComposeTabHeavyFileState(_ tab: ComposeTabState) async {
         guard !Task.isCancelled else { return }
         guard let active = activeWorkspace, active.activeComposeTabID == tab.id else { return }
-        await fileManager.restoreExpansionState(from: tab.expandedFolders)
         await fileManager.onActiveTabChangedHeavy(for: tab.id, selection: tab.selection)
         selectionCoordinator?.refreshDeferredUISelectionFence(forTabID: tab.id)
     }
@@ -264,7 +263,6 @@ extension WorkspaceManagerViewModel {
         beginApplyingTabContext(forTabID: snapshot.tabID)
         defer { endApplyingTabContext(forTabID: snapshot.tabID) }
         await fileManager.withDeferredSelectionSliceSnapshotRebuild(reason: "workspaceRestore.postHydrationReplay") {
-            await fileManager.restoreExpansionState(from: currentTab.expandedFolders)
             await fileManager.onActiveTabChangedHeavy(for: currentTab.id, selection: currentTab.selection)
             selectionCoordinator?.refreshDeferredUISelectionFence(forTabID: currentTab.id)
         }
@@ -762,29 +760,7 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    /// Performs one selection mirror attempt. The coordinator owns identity fencing and repair.
-    @MainActor
-    func performApplySelectionMirrorAttempt(
-        _ selection: StoredSelection,
-        forTabID tabID: UUID,
-        workspaceID: UUID
-    ) async {
-        guard let active = activeWorkspace,
-              active.id == workspaceID,
-              active.activeComposeTabID == tabID
-        else { return }
-
-        // A coordinated mirror already fences the transient file UI. Keep editor
-        // saves available while the selection loads. An uncoordinated apply still
-        // needs the full suspension to avoid capturing a partial selection.
-        let suspendTab = selectionCoordinator?.isApplyingSelectionMirror != true
-        if suspendTab { beginApplyingTabContext(forTabID: tabID) }
-        defer { if suspendTab { endApplyingTabContext(forTabID: tabID) } }
-        await fileManager.applyStoredSelection(selection)
-        promptViewModel.tokenCountingViewModel.markDirty(.selection)
-    }
-
-    /// Publishes canonical selection for the exact tab; only the active tab updates the file UI.
+    /// Publishes canonical selection for the exact tab directly without a TREE mirror.
     @MainActor
     func applyStoredSelectionMirror(
         for identity: WorkspaceSelectionIdentity
@@ -802,12 +778,13 @@ extension WorkspaceManagerViewModel {
         let outcome: WorkspaceSelectionCoordinator.SelectionMirrorOutcome
         if let selectionCoordinator {
             outcome = await selectionCoordinator.mirrorSelectionToActiveUI(tab.selection, forTabID: identity.tabID)
+            if outcome == .converged {
+                promptViewModel.tokenCountingViewModel.markDirty(.selection)
+            }
         } else {
-            await applySelectionMirrorAttempt(
-                tab.selection,
-                forTabID: identity.tabID,
-                workspaceID: identity.workspaceID
-            )
+            await fileManager.applyStoredSelection(tab.selection)
+            updateComposeTabSelectionPresentation(tab.selection, for: identity)
+            promptViewModel.tokenCountingViewModel.markDirty(.selection)
             outcome = composeTab(for: identity)?.selection == tab.selection ? .converged : .invalidated
         }
         guard !Task.isCancelled, outcome != .cancelled else { return .cancelled }
@@ -888,11 +865,8 @@ extension WorkspaceManagerViewModel {
                    peer.activeWorkspace?.id == propagation.identity.workspaceID,
                    peer.activeWorkspace?.activeComposeTabID == propagation.identity.tabID
                 {
-                    await peer.applySelectionMirrorAttempt(
-                        propagation.selection,
-                        forTabID: propagation.identity.tabID,
-                        workspaceID: propagation.identity.workspaceID
-                    )
+                    await peer.fileManager.applyStoredSelection(propagation.selection)
+                    peer.promptViewModel.tokenCountingViewModel.markDirty(.selection)
                 }
             }
         }

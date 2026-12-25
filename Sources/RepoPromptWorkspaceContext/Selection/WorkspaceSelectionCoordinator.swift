@@ -70,24 +70,9 @@ package struct MCPSelectionPeerMutationFence: Equatable {
     }
 }
 
-private struct WorkspaceSelectionMirrorTarget: Equatable {
-    let identity: WorkspaceSelectionIdentity
-    let selection: StoredSelection
-    let contextRevision: UInt64
-
-    var workspaceID: UUID {
-        identity.workspaceID
-    }
-
-    var tabID: UUID {
-        identity.tabID
-    }
-}
-
 @MainActor
 package protocol WorkspaceSelectionHost: AnyObject {
     var activeSelectionWorkspace: WorkspaceSelectionWorkspace? { get }
-    var selectionMirrorContextRevision: UInt64 { get }
     var liveUISelectionRevision: UInt64 { get }
     func selectionTab(for identity: WorkspaceSelectionIdentity) -> WorkspaceSelectionTab?
     func publishActiveComposeTabSnapshot(commitToMemory: Bool, touchModified: Bool)
@@ -101,11 +86,6 @@ package protocol WorkspaceSelectionHost: AnyObject {
     func acceptMCPPeerSelectionRevision(_ revision: UInt64, for identity: WorkspaceSelectionIdentity) -> Bool
     func canCommitMCPSelectionPeerMutation(_ fence: MCPSelectionPeerMutationFence) -> Bool
     func propagateMCPSelectionToPeerHosts(_ propagation: MCPSelectionPeerPropagation) async
-    func applySelectionMirrorAttempt(
-        _ selection: StoredSelection,
-        forTabID tabID: UUID,
-        workspaceID: UUID
-    ) async
 }
 
 extension WorkspaceSelectionHost {
@@ -136,22 +116,8 @@ extension WorkspaceSelectionHost {
     func propagateMCPSelectionToPeerHosts(_: MCPSelectionPeerPropagation) async {}
 }
 
-private extension WorkspaceSelectionHost {
-    func activeSelectionMirrorTarget() -> WorkspaceSelectionMirrorTarget? {
-        guard let workspace = activeSelectionWorkspace,
-              let tabID = workspace.activeComposeTabID ?? workspace.firstComposeTabID,
-              let tab = selectionTab(for: WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: tabID))
-        else { return nil }
-        return WorkspaceSelectionMirrorTarget(
-            identity: WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: tabID),
-            selection: tab.selection,
-            contextRevision: selectionMirrorContextRevision
-        )
-    }
-}
-
-/// Window-scoped coordinator that makes compose-tab `StoredSelection` the runtime
-/// selection source while the WorkspaceFiles UI adapter still owns checkbox state.
+/// Window-scoped coordinator that owns canonical compose-tab `StoredSelection`
+/// persistence and direct change publication without a main-actor TREE mirror.
 @MainActor
 package final class WorkspaceSelectionCoordinator {
     private enum SelectionPersistenceResult {
@@ -221,21 +187,6 @@ package final class WorkspaceSelectionCoordinator {
         case cancelled
     }
 
-    package typealias MCPSelectionMirrorDeadlineWait = @MainActor @Sendable (Duration) async throws -> Void
-
-    private struct MCPSelectionMirrorDemand {
-        let requestID: UInt64
-        /// `nil` denotes a coalesced repair that resolves the latest active target when it runs.
-        let target: WorkspaceSelectionMirrorTarget?
-        let selectionRevision: UInt64?
-        let peerMutationFence: MCPSelectionPeerMutationFence?
-    }
-
-    private struct MCPSelectionMirrorWorker {
-        let demand: MCPSelectionMirrorDemand
-        let task: Task<Void, Never>
-    }
-
     private struct DeferredUISelectionFence {
         let selection: StoredSelection
         let liveUISelectionRevision: UInt64
@@ -244,52 +195,6 @@ package final class WorkspaceSelectionCoordinator {
     private var nextSelectionRevision: UInt64 = 0
     private var selectionRevisionByIdentity: [WorkspaceSelectionIdentity: UInt64] = [:]
     private var deferredUISelectionFenceByIdentity: [WorkspaceSelectionIdentity: DeferredUISelectionFence] = [:]
-    private var nextSelectionMirrorTaskID: UInt64 = 0
-    private var mcpSelectionMirrorWorker: MCPSelectionMirrorWorker?
-    private var pendingMCPSelectionMirrorDemand: MCPSelectionMirrorDemand?
-    private var mcpSelectionMirrorWaiters: [UInt64: CheckedContinuation<SelectionMirrorOutcome, Never>] = [:]
-    private var mcpSelectionMirrorDeadlineTasks: [UInt64: Task<Void, Never>] = [:]
-    private let mcpSelectionMirrorTimeout: Duration
-    private let waitForMCPSelectionMirrorDeadline: MCPSelectionMirrorDeadlineWait
-
-    #if DEBUG
-        struct SelectionMirrorDebugSnapshot: Equatable {
-            let activePhysicalWorkerCount: Int
-            let pendingDemandCount: Int
-            let logicalWaiterCount: Int
-            let liveDeadlineCount: Int
-            let workersCreated: UInt64
-            let workersExited: UInt64
-            let deadlinesCreated: UInt64
-            let deadlinesCancelled: UInt64
-            let deadlinesFired: UInt64
-            let deadlinesExited: UInt64
-        }
-
-        private var selectionMirrorWorkersCreated: UInt64 = 0
-        private var selectionMirrorWorkersExited: UInt64 = 0
-        private var selectionMirrorDeadlinesCreated: UInt64 = 0
-        private var selectionMirrorDeadlinesCancelled: UInt64 = 0
-        private var selectionMirrorDeadlinesFired: UInt64 = 0
-        private var selectionMirrorDeadlinesExited: UInt64 = 0
-
-        func selectionMirrorDebugSnapshot() -> SelectionMirrorDebugSnapshot {
-            SelectionMirrorDebugSnapshot(
-                activePhysicalWorkerCount: mcpSelectionMirrorWorker == nil ? 0 : 1,
-                pendingDemandCount: pendingMCPSelectionMirrorDemand == nil ? 0 : 1,
-                logicalWaiterCount: mcpSelectionMirrorWaiters.count,
-                liveDeadlineCount: mcpSelectionMirrorDeadlineTasks.count,
-                workersCreated: selectionMirrorWorkersCreated,
-                workersExited: selectionMirrorWorkersExited,
-                deadlinesCreated: selectionMirrorDeadlinesCreated,
-                deadlinesCancelled: selectionMirrorDeadlinesCancelled,
-                deadlinesFired: selectionMirrorDeadlinesFired,
-                deadlinesExited: selectionMirrorDeadlinesExited
-            )
-        }
-    #endif
-
-    static let defaultMCPSelectionMirrorTimeout: Duration = .seconds(10)
 
     package var changes: AnyPublisher<Change, Never> {
         changeSubject.eraseToAnyPublisher()
@@ -302,17 +207,11 @@ package final class WorkspaceSelectionCoordinator {
     package init(
         workspaceManager: (any WorkspaceSelectionHost)? = nil,
         store: WorkspaceFileContextStore,
-        mutationService: WorkspaceSelectionMutationService? = nil,
-        mcpSelectionMirrorTimeout: Duration = WorkspaceSelectionCoordinator.defaultMCPSelectionMirrorTimeout,
-        waitForMCPSelectionMirrorDeadline: @escaping MCPSelectionMirrorDeadlineWait = { timeout in
-            try await Task.sleep(for: timeout)
-        }
+        mutationService: WorkspaceSelectionMutationService? = nil
     ) {
         self.workspaceManager = workspaceManager
         self.store = store
         self.mutationService = mutationService ?? WorkspaceSelectionMutationService(store: store)
-        self.mcpSelectionMirrorTimeout = mcpSelectionMirrorTimeout
-        self.waitForMCPSelectionMirrorDeadline = waitForMCPSelectionMirrorDeadline
     }
 
     func attachWorkspaceManager(_ workspaceManager: any WorkspaceSelectionHost) {
@@ -523,13 +422,11 @@ package final class WorkspaceSelectionCoordinator {
                 )
             }
             if mirrorToUI, source.isMCPSelectionSource {
-                let revision = recordSelectionRevision(for: identity)
-                startMCPSelectionMirror(
-                    selection,
-                    for: identity,
-                    revision: revision,
-                    peerMutationFence: peerMutationFence
-                )
+                recordSelectionRevision(for: identity)
+                await applySelectionMirror {
+                    changeSubject.send(Change(tabID: identity.tabID, selection: selection, source: source))
+                }
+                refreshDeferredUISelectionFence(forTabID: identity.tabID)
             }
             if let propagationRegistration {
                 await workspaceManager.propagateMCPSelectionToPeerHosts(
@@ -546,11 +443,11 @@ package final class WorkspaceSelectionCoordinator {
         }
 
         let requiredPeerMutationFence = source == .mcpPeerContext ? peerMutationFence : nil
-        guard let revision = persist(
+        guard persist(
             selection,
             for: identity,
             peerMutationFence: requiredPeerMutationFence
-        ) else { return .targetUnavailable }
+        ) != nil else { return .targetUnavailable }
         guard canCommitPeerMutation(
             peerMutationFence,
             source: source,
@@ -564,17 +461,12 @@ package final class WorkspaceSelectionCoordinator {
             )
         }
         let change = Change(tabID: identity.tabID, selection: selection, source: source)
-        if mirrorToUI, source.isMCPSelectionSource {
-            changeSubject.send(change)
-            startMCPSelectionMirror(
-                selection,
-                for: identity,
-                revision: revision,
-                peerMutationFence: peerMutationFence
-            )
-        } else if mirrorToUI {
+        if mirrorToUI {
             await applySelectionMirror {
                 changeSubject.send(change)
+            }
+            if source.isMCPSelectionSource {
+                refreshDeferredUISelectionFence(forTabID: identity.tabID)
             }
         } else {
             changeSubject.send(change)
@@ -615,35 +507,31 @@ package final class WorkspaceSelectionCoordinator {
         let isActive = identity == activeSelectionIdentity()
         let mirrorToUI = isActive && mirrorToUIIfActive
         let canonicalRevision: UInt64
-        let mirrorRevision: UInt64
 
         if after == before {
             canonicalRevision = workspaceManager.committedSelectionRevision(for: identity)
-            mirrorRevision = selectionRevisionByIdentity[identity] ?? recordSelectionRevision(for: identity)
+            if selectionRevisionByIdentity[identity] == nil {
+                recordSelectionRevision(for: identity)
+            }
         } else {
-            guard let persistedRevision = persist(after, for: identity) else { return nil }
+            guard persist(after, for: identity) != nil else { return nil }
             canonicalRevision = workspaceManager.committedSelectionRevision(for: identity)
-            mirrorRevision = persistedRevision
         }
 
         if shouldUpdateSelectionPresentation(source: source, mirrorToUI: mirrorToUI) {
             updateSelectionPresentation(after, for: identity, workspaceManager: workspaceManager)
         }
-        if after != before, !mirrorToUI || source.isMCPSelectionSource {
-            changeSubject.send(Change(tabID: identity.tabID, selection: after, source: source))
-        }
-
-        if mirrorToUI, source.isMCPSelectionSource {
-            startMCPSelectionMirror(
-                after,
-                for: identity,
-                revision: mirrorRevision,
-                peerMutationFence: nil
-            )
-        } else if mirrorToUI, after != before {
-            await applySelectionMirror {
-                changeSubject.send(Change(tabID: identity.tabID, selection: after, source: source))
+        if mirrorToUI {
+            if after != before || source.isMCPSelectionSource {
+                await applySelectionMirror {
+                    changeSubject.send(Change(tabID: identity.tabID, selection: after, source: source))
+                }
+                if source.isMCPSelectionSource {
+                    refreshDeferredUISelectionFence(forTabID: identity.tabID)
+                }
             }
+        } else if after != before {
+            changeSubject.send(Change(tabID: identity.tabID, selection: after, source: source))
         }
 
         if let propagationRegistration {
@@ -872,223 +760,16 @@ package final class WorkspaceSelectionCoordinator {
     ) async -> SelectionMirrorOutcome {
         guard !Task.isCancelled else { return .cancelled }
         guard let workspaceManager,
-              let target = workspaceManager.activeSelectionMirrorTarget(),
-              target.tabID == tabID,
-              target.selection == selection
+              let identity = activeSelectionIdentity(),
+              identity.tabID == tabID,
+              workspaceManager.selectionTab(for: identity)?.selection == selection
         else { return .invalidated }
-        let revision = selectionRevisionByIdentity[target.identity]
-        return await enqueueSelectionMirror(target, selectionRevision: revision == 0 ? nil : revision)
-    }
-
-    /// Shows a saved tool selection. Nothing waits for it: a busy window must not hold up a reply.
-    private func startMCPSelectionMirror(
-        _ selection: StoredSelection,
-        for identity: WorkspaceSelectionIdentity,
-        revision: UInt64,
-        peerMutationFence: MCPSelectionPeerMutationFence?
-    ) {
-        guard let target = workspaceManager?.activeSelectionMirrorTarget(),
-              target.identity == identity,
-              target.selection == selection
-        else { return }
-        enqueueSelectionMirrorDemand(MCPSelectionMirrorDemand(
-            requestID: allocateSelectionMirrorTaskID(),
-            target: target,
-            selectionRevision: revision,
-            peerMutationFence: peerMutationFence
-        ))
-    }
-
-    private func enqueueSelectionMirror(
-        _ target: WorkspaceSelectionMirrorTarget,
-        selectionRevision: UInt64?,
-        peerMutationFence: MCPSelectionPeerMutationFence? = nil
-    ) async -> SelectionMirrorOutcome {
-        let requestID = allocateSelectionMirrorTaskID()
-        let demand = MCPSelectionMirrorDemand(
-            requestID: requestID,
-            target: target,
-            selectionRevision: selectionRevision,
-            peerMutationFence: peerMutationFence
-        )
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                guard !Task.isCancelled else {
-                    continuation.resume(returning: .cancelled)
-                    return
-                }
-                mcpSelectionMirrorWaiters[requestID] = continuation
-                let timeout = mcpSelectionMirrorTimeout
-                #if DEBUG
-                    selectionMirrorDeadlinesCreated &+= 1
-                #endif
-                let waitForDeadline = waitForMCPSelectionMirrorDeadline
-                mcpSelectionMirrorDeadlineTasks[requestID] = Task { @MainActor [weak self] in
-                    defer { self?.selectionMirrorDeadlineExited() }
-                    do {
-                        try await waitForDeadline(timeout)
-                    } catch {
-                        return
-                    }
-                    self?.selectionMirrorDeadlineFired(requestID)
-                }
-                enqueueSelectionMirrorDemand(demand)
-            }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.cancelSelectionMirrorRequest(requestID)
-            }
+        updateSelectionPresentation(selection, for: identity, workspaceManager: workspaceManager)
+        await applySelectionMirror {
+            changeSubject.send(Change(tabID: tabID, selection: selection, source: .mirror))
         }
-    }
-
-    private func enqueueSelectionMirrorDemand(_ demand: MCPSelectionMirrorDemand) {
-        if let worker = mcpSelectionMirrorWorker {
-            if let pending = pendingMCPSelectionMirrorDemand {
-                finishSelectionMirrorRequest(pending.requestID, outcome: .deferred)
-            }
-            pendingMCPSelectionMirrorDemand = demand
-            finishSelectionMirrorRequest(worker.demand.requestID, outcome: .deferred)
-            worker.task.cancel()
-            return
-        }
-        startSelectionMirrorWorker(for: demand)
-    }
-
-    private func startSelectionMirrorWorker(for demand: MCPSelectionMirrorDemand) {
-        precondition(mcpSelectionMirrorWorker == nil)
-        #if DEBUG
-            selectionMirrorWorkersCreated &+= 1
-        #endif
-        let task = Task { @MainActor [weak self, weak workspaceManager] in
-            guard let self else { return }
-            guard let workspaceManager else {
-                selectionMirrorWorkerExited(demand.requestID, attemptedTarget: nil, outcome: .invalidated)
-                return
-            }
-            var outcome: SelectionMirrorOutcome = .invalidated
-            var attemptedTarget: WorkspaceSelectionMirrorTarget?
-            if mcpSelectionMirrorWorker?.demand.requestID == demand.requestID,
-               canApplyPeerMirror(demand.peerMutationFence, workspaceManager: workspaceManager),
-               let target = demand.target ?? workspaceManager.activeSelectionMirrorTarget()
-            {
-                let revisionIsCurrent = demand.selectionRevision.map {
-                    selectionRevisionByIdentity[target.identity] == $0
-                } ?? true
-                if revisionIsCurrent, workspaceManager.activeSelectionMirrorTarget() == target {
-                    attemptedTarget = target
-                    await applySelectionMirror {
-                        await workspaceManager.applySelectionMirrorAttempt(
-                            target.selection,
-                            forTabID: target.tabID,
-                            workspaceID: target.workspaceID
-                        )
-                    }
-                    if mcpSelectionMirrorWorker?.demand.requestID == demand.requestID,
-                       canApplyPeerMirror(demand.peerMutationFence, workspaceManager: workspaceManager),
-                       workspaceManager.activeSelectionMirrorTarget() == target,
-                       !Task.isCancelled
-                    {
-                        refreshDeferredUISelectionFence(forTabID: target.tabID)
-                        outcome = .converged
-                    } else {
-                        outcome = .deferred
-                    }
-                }
-            }
-            selectionMirrorWorkerExited(demand.requestID, attemptedTarget: attemptedTarget, outcome: outcome)
-        }
-        mcpSelectionMirrorWorker = MCPSelectionMirrorWorker(demand: demand, task: task)
-    }
-
-    private func selectionMirrorWorkerExited(
-        _ requestID: UInt64,
-        attemptedTarget: WorkspaceSelectionMirrorTarget?,
-        outcome: SelectionMirrorOutcome
-    ) {
-        guard let worker = mcpSelectionMirrorWorker, worker.demand.requestID == requestID else { return }
-        #if DEBUG
-            selectionMirrorWorkersExited &+= 1
-        #endif
-        mcpSelectionMirrorWorker = nil
-        finishSelectionMirrorRequest(worker.demand.requestID, outcome: outcome)
-
-        guard let workspaceManager else {
-            if let pending = pendingMCPSelectionMirrorDemand {
-                pendingMCPSelectionMirrorDemand = nil
-                finishSelectionMirrorRequest(pending.requestID, outcome: .invalidated)
-            }
-            return
-        }
-        let currentTarget = workspaceManager.activeSelectionMirrorTarget()
-        if pendingMCPSelectionMirrorDemand == nil,
-           currentTarget != attemptedTarget,
-           currentTarget != nil,
-           canApplyPeerMirror(worker.demand.peerMutationFence, workspaceManager: workspaceManager)
-        {
-            pendingMCPSelectionMirrorDemand = MCPSelectionMirrorDemand(
-                requestID: allocateSelectionMirrorTaskID(),
-                target: nil,
-                selectionRevision: nil,
-                peerMutationFence: worker.demand.peerMutationFence
-            )
-        }
-        if let pending = pendingMCPSelectionMirrorDemand {
-            pendingMCPSelectionMirrorDemand = nil
-            startSelectionMirrorWorker(for: pending)
-        }
-    }
-
-    private func selectionMirrorDeadlineFired(_ requestID: UInt64) {
-        guard mcpSelectionMirrorWaiters[requestID] != nil else { return }
-        #if DEBUG
-            selectionMirrorDeadlinesFired &+= 1
-        #endif
-        finishSelectionMirrorRequest(requestID, outcome: .deferred)
-        if let worker = mcpSelectionMirrorWorker, worker.demand.requestID == requestID {
-            worker.task.cancel()
-            if pendingMCPSelectionMirrorDemand == nil {
-                pendingMCPSelectionMirrorDemand = MCPSelectionMirrorDemand(
-                    requestID: allocateSelectionMirrorTaskID(),
-                    target: nil,
-                    selectionRevision: nil,
-                    peerMutationFence: worker.demand.peerMutationFence
-                )
-            }
-        }
-    }
-
-    private func selectionMirrorDeadlineExited() {
-        #if DEBUG
-            selectionMirrorDeadlinesExited &+= 1
-        #endif
-    }
-
-    private func cancelSelectionMirrorRequest(_ requestID: UInt64) {
-        guard mcpSelectionMirrorWaiters[requestID] != nil else { return }
-        finishSelectionMirrorRequest(requestID, outcome: .cancelled)
-        if let worker = mcpSelectionMirrorWorker, worker.demand.requestID == requestID {
-            worker.task.cancel()
-            if pendingMCPSelectionMirrorDemand == nil {
-                // Cancellation settles only the logical caller. The active task continues to own
-                // the physical slot until exit, then this repair resolves latest canonical state.
-                pendingMCPSelectionMirrorDemand = MCPSelectionMirrorDemand(
-                    requestID: allocateSelectionMirrorTaskID(),
-                    target: nil,
-                    selectionRevision: nil,
-                    peerMutationFence: worker.demand.peerMutationFence
-                )
-            }
-        }
-    }
-
-    private func finishSelectionMirrorRequest(_ requestID: UInt64, outcome: SelectionMirrorOutcome) {
-        if let deadline = mcpSelectionMirrorDeadlineTasks.removeValue(forKey: requestID) {
-            deadline.cancel()
-            #if DEBUG
-                selectionMirrorDeadlinesCancelled &+= 1
-            #endif
-        }
-        mcpSelectionMirrorWaiters.removeValue(forKey: requestID)?.resume(returning: outcome)
+        refreshDeferredUISelectionFence(forTabID: tabID)
+        return .converged
     }
 
     private func canCommitPeerMutation(
@@ -1118,19 +799,14 @@ package final class WorkspaceSelectionCoordinator {
         for identity: WorkspaceSelectionIdentity,
         workspaceManager: any WorkspaceSelectionHost
     ) {
-        // Fence already-enqueued UI snapshots before either the active mirror or a deferred
-        // worktree presentation can run. A genuinely newer UI mutation advances the live
-        // revision and is still allowed to replace canonical selection.
+        // Fence already-enqueued UI snapshots before a canonical update finishes
+        // propagating. A genuinely newer UI mutation advances the live revision
+        // and is still allowed to replace canonical selection.
         deferredUISelectionFenceByIdentity[identity] = DeferredUISelectionFence(
             selection: selection,
             liveUISelectionRevision: workspaceManager.liveUISelectionRevision
         )
         workspaceManager.updateComposeTabSelectionPresentation(selection, for: identity)
-    }
-
-    private func allocateSelectionMirrorTaskID() -> UInt64 {
-        nextSelectionMirrorTaskID &+= 1
-        return nextSelectionMirrorTaskID
     }
 
     @discardableResult

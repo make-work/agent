@@ -18,47 +18,27 @@ final class WorkspaceFilesAutoCodemapModeTests: XCTestCase {
     }
 }
 
-/// A closed window must release its view model and its subscription on the shared store.
-/// The observation loop captures the store and re-acquires `self` for each event.
+/// Without a main-actor TREE projection, `WorkspaceFilesViewModel` holds no per-window
+/// `appliedIndexEvents` stream subscription and deallocates cleanly when closed.
 @MainActor
 final class WorkspaceFilesViewModelStreamLifetimeTests: XCTestCase {
-    private func waitUntil(
-        _ condition: @MainActor () async -> Bool,
-        timeout: TimeInterval = 5,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if await condition() { return }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        let satisfied = await condition()
-        XCTAssertTrue(satisfied, "Timed out waiting for condition", file: file, line: line)
-    }
-
-    func testViewModelDeallocatesAndStoreStreamsEndAfterRelease() async {
+    func testViewModelDeallocatesWithoutOpeningAppliedIndexStreams() async {
         let store = WorkspaceFileContextStore()
         var viewModel: WorkspaceFilesViewModel? =
             WorkspaceFilesViewModel(workspaceFileContextStore: store)
         weak var weakVM = viewModel
 
-        // The subscription registers asynchronously from the observation task.
-        await waitUntil {
-            await store.appliedIndexContinuationCountForTesting() == 1
-        }
+        let countWhileLive = await store.appliedIndexContinuationCountForTesting()
+        XCTAssertEqual(countWhileLive, 0)
 
         viewModel = nil
+        XCTAssertNil(weakVM)
 
-        await waitUntil { weakVM == nil }
-        await waitUntil {
-            await store.appliedIndexContinuationCountForTesting() == 0
-        }
+        let countAfterRelease = await store.appliedIndexContinuationCountForTesting()
+        XCTAssertEqual(countAfterRelease, 0)
     }
 
-    /// Releasing one window's view model must not disturb another window's
-    /// subscriptions on the same store.
-    func testReleasingOneViewModelKeepsSiblingSubscriptionsAlive() async {
+    func testReleasingOneViewModelKeepsSiblingAlive() async {
         let store = WorkspaceFileContextStore()
         var closingVM: WorkspaceFilesViewModel? =
             WorkspaceFilesViewModel(workspaceFileContextStore: store)
@@ -66,16 +46,11 @@ final class WorkspaceFilesViewModelStreamLifetimeTests: XCTestCase {
         weak var weakClosing = closingVM
         weak var weakLive = liveVM
 
-        await waitUntil {
-            await store.appliedIndexContinuationCountForTesting() == 2
-        }
-
         closingVM = nil
-
-        await waitUntil { weakClosing == nil }
-        await waitUntil {
-            await store.appliedIndexContinuationCountForTesting() == 1
-        }
+        XCTAssertNil(weakClosing)
         XCTAssertNotNil(weakLive)
+
+        let count = await store.appliedIndexContinuationCountForTesting()
+        XCTAssertEqual(count, 0)
     }
 }

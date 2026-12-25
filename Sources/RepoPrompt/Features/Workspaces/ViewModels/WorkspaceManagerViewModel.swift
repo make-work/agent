@@ -1457,18 +1457,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         bumpStateVersion(for: activeWorkspaceID)
     }
 
-    func checkIfActivePresetIsDirty(with newSelection: [FileViewModel]) {
+    func checkIfActivePresetIsDirty(with newSelection: [WorkspaceSelectedFile]) {
         performCheckIfActivePresetIsDirty(with: newSelection)
-    }
-
-    /// Performs one selection mirror attempt. The coordinator owns identity fencing and repair.
-    @MainActor
-    func applySelectionMirrorAttempt(
-        _ selection: StoredSelection,
-        forTabID tabID: UUID,
-        workspaceID: UUID
-    ) async {
-        await performApplySelectionMirrorAttempt(selection, forTabID: tabID, workspaceID: workspaceID)
     }
 }
 

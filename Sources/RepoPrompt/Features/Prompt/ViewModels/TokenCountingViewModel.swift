@@ -4,6 +4,7 @@ import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import SwiftUI
 
 @MainActor
@@ -19,6 +20,7 @@ class TokenCountingViewModel: ObservableObject {
     @Published private(set) var gitDiffTokenCountString: String = "0.00k"
     @Published private(set) var folderTokenInfo: [String: TokenInfo] = [:]
     @Published private(set) var fileTokenInfo: [UUID: TokenInfo] = [:]
+    private var fileTokenInfoByFullPath: [String: TokenInfo] = [:]
     @Published private(set) var fileTreeContent: String = ""
     @Published private(set) var copyContextTotalTokens: Int = 0
     @Published private(set) var copyContextTokenCountString: String = "0.00k"
@@ -370,8 +372,7 @@ class TokenCountingViewModel: ObservableObject {
     }
 
     func latestPublishedTokenInfo(forFullPath fullPath: String) -> TokenInfo? {
-        guard let fileID = fileManager?.findFileByFullPath(fullPath)?.id else { return nil }
-        return fileTokenInfo[fileID]
+        fileTokenInfoByFullPath[StandardizedPath.absolute(fullPath)]
     }
 
     #if DEBUG
@@ -690,10 +691,10 @@ class TokenCountingViewModel: ObservableObject {
                 ]
             )
         #endif
-        fileTokenInfo = remapStoreFileTokenInfo(
+        fileTokenInfo = result.fileTokenInfo
+        fileTokenInfoByFullPath = buildFileTokenInfoByFullPath(
             result.fileTokenInfo,
-            resolvedEntries: accountingResult.resolvedEntries,
-            fileManager: fileManager
+            resolvedEntries: accountingResult.resolvedEntries
         )
         folderTokenInfo = result.folderTokenInfo
         fileTreeContent = result.fileTreeContent
@@ -748,17 +749,14 @@ class TokenCountingViewModel: ObservableObject {
         #endif
     }
 
-    private func remapStoreFileTokenInfo(
+    private func buildFileTokenInfoByFullPath(
         _ storeFileTokenInfo: [UUID: TokenInfo],
-        resolvedEntries: [ResolvedPromptFileEntry],
-        fileManager: WorkspaceFilesViewModel
-    ) -> [UUID: TokenInfo] {
-        var mapped: [UUID: TokenInfo] = [:]
+        resolvedEntries: [ResolvedPromptFileEntry]
+    ) -> [String: TokenInfo] {
+        var mapped: [String: TokenInfo] = [:]
         for entry in resolvedEntries {
-            guard let tokenInfo = storeFileTokenInfo[entry.file.id],
-                  let liveFile = fileManager.findFileByFullPath(entry.file.standardizedFullPath)
-            else { continue }
-            mapped[liveFile.id] = tokenInfo
+            guard let tokenInfo = storeFileTokenInfo[entry.file.id] else { continue }
+            mapped[StandardizedPath.absolute(entry.file.standardizedFullPath)] = tokenInfo
         }
         return mapped
     }
@@ -949,6 +947,7 @@ class TokenCountingViewModel: ObservableObject {
         // Immediately clear caches used by UI previews so we don't show stale data
         lastPublishedEntryMetricsSnapshot = .empty
         lastPublishedFilePathDisplay = nil
+        fileTokenInfoByFullPath = [:]
         fileTreeContent = ""
         lastFileTreeTokens = 0
 

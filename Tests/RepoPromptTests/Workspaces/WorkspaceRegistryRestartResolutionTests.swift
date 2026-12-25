@@ -645,12 +645,9 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             XCTAssertTrue(windows[1].workspaceFileContextStore === store)
             let roots = await store.rootRecords(forRootFolderPaths: [repo.path])
             let root = try XCTUnwrap(roots.first)
-            // Each window keeps its own copy of the old text, so each of them can move the ranges.
-            for window in windows {
-                let shownFile = try XCTUnwrap(window.workspaceFilesViewModel.findFileByFullPath(file.path))
-                let text = await shownFile.latestContent
-                XCTAssertEqual(text, original)
-            }
+            // Seed the store's baseline content snapshot so the off-main slice rebase worker can move ranges.
+            let initialText = try await store.readContent(rootID: root.id, relativePath: "Ranges.swift")
+            XCTAssertEqual(initialText, original)
 
             let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: tab.id)
             for added in 1 ... 2 {

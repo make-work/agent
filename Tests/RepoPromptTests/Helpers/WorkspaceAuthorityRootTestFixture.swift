@@ -123,8 +123,7 @@ import XCTest
         @MainActor
         final class RecordingManager: WorkspaceManagerViewModel {
             var dirtyMarkDidFinish: (() -> Void)?
-            var selectionObservationDidFinish: (([FileViewModel]) -> Void)?
-            var selectionMirrorWillApply: (() async -> Void)?
+            var selectionObservationDidFinish: (([WorkspaceSelectedFile]) -> Void)?
             /// Negative control only: omit production request triggers after real setup.
             var omitRootReconciliationRequests = false
 
@@ -138,15 +137,10 @@ import XCTest
                 dirtyMarkDidFinish?()
             }
 
-            override func checkIfActivePresetIsDirty(with newSelection: [FileViewModel]) {
+            override func checkIfActivePresetIsDirty(with newSelection: [WorkspaceSelectedFile]) {
                 super.checkIfActivePresetIsDirty(with: newSelection)
                 // The synchronous selection sink publishes its tab snapshot after this returns.
                 selectionObservationDidFinish?(newSelection)
-            }
-
-            override func applySelectionMirrorAttempt(_ selection: StoredSelection, forTabID tabID: UUID, workspaceID: UUID) async {
-                await selectionMirrorWillApply?()
-                await super.applySelectionMirrorAttempt(selection, forTabID: tabID, workspaceID: workspaceID)
             }
         }
 

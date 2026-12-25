@@ -1,7 +1,7 @@
 import AppKit
 import Combine
 import Foundation
-import RepoPromptAgentRuntime
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -10,164 +10,54 @@ import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SwiftUI
-#if DEBUG || EDIT_FLOW_PERF
-    import os
-#endif
 
-@MainActor
-class WorkspaceFilesViewModel: ObservableObject {
-    let allFoldersUnloadedPublisher = PassthroughSubject<Void, Never>()
+/// Lightweight value representation of a selected file derived from `StoredSelection`.
+struct WorkspaceSelectedFile: Identifiable, Equatable, Hashable, Sendable {
+    let id: UUID
+    let fullPath: String
+    let relativePath: String
 
-    /// New: O(1) lookup cache
-    var fileHierarchyIndex = FileHierarchyIndex()
-
-    // Track window focus
-    var isWindowFocused: Bool = true
-    let deferredReplay = DeferredReplayBufferActor()
-    var deferredReplayRoutingVersion: UInt64 = 0
-
-    // ─────────────────────────────────────────────────────────────
-    // MARK: ‑ Deferred replay routing
-
-    // ─────────────────────────────────────────────────────────────
-    // MARK: - Root-keyed storage (stable string keys instead of URL to avoid key instability)
-
-    typealias RootKey = String
-
-    struct RootLoadToken: Equatable {
-        let rootKey: RootKey
-        let lifecycleGeneration: UInt64
-        let rootGeneration: UInt64
+    var standardizedFullPath: String {
+        StandardizedPath.absolute(fullPath)
     }
 
-    /// Bumped whenever all in-flight root loads should become obsolete (workspace unload,
-    /// explicit load cancellation). Per-root generations let one root be invalidated without
-    /// making independent root loads stale.
-    var rootLoadLifecycleGeneration: UInt64 = 0
-    var rootLoadGenerationByRootKey: [RootKey: UInt64] = [:]
-    var rootReplayIngressGenerationByRoot: [RootKey: UInt64] = [:]
-
-    /// Result of an identity-pinned root teardown. `superseded` means a different lifetime owns
-    /// the path; its selections, load token and state were left untouched.
-    enum RootUnloadOutcome: Equatable {
-        case unloaded, alreadyAbsent, superseded
+    var standardizedRelativePath: String {
+        StandardizedPath.relative(relativePath)
     }
 
-    /// One identity-pinned teardown per standardized root key. It is registered synchronously
-    /// before the teardown's first suspension, and `loadFolder` waits on it, so a same-key load
-    /// cannot observe or reuse the lifetime being unloaded before Store marks the path unloading.
-    struct RootTeardownFlight {
-        let id: UUID
-        let expectedRootID: UUID
-        let task: Task<RootUnloadOutcome, Never>
+    init(id: UUID = UUID(), fullPath: String, relativePath: String? = nil) {
+        let standardized = StandardizedPath.absolute(fullPath)
+        self.id = id
+        self.fullPath = standardized
+        self.relativePath = relativePath.map(StandardizedPath.relative)
+            ?? (standardized as NSString).lastPathComponent
     }
+}
 
-    var rootTeardownsByRootKey: [RootKey: RootTeardownFlight] = [:]
-    /// Same-key loads that claimed a load token and have not returned. Teardown admission treats
-    /// one as a possibly unpublished successor when the expected root is already absent.
-    var activeRootLoadCountByRootKey: [RootKey: Int] = [:]
-    #if DEBUG
-        var rootLoadDidAttachRootShellHandler: (@Sendable (_ standardizedRootPath: String, _ rootID: UUID) async -> Void)?
-        var rootTeardownWillUnloadStoreRootHandler: (@Sendable (_ standardizedRootPath: String, _ rootID: UUID) async -> Void)?
-    #endif
+enum WorkspaceRootShellError: LocalizedError, Equatable {
+    case conflictingRootShell(path: String, existingID: UUID, incomingID: UUID)
 
-    /// True while `flushPendingDeltas()` is actively replaying queued bursts.
-    /// Incoming live FSEvents are re-queued when this is set, guaranteeing that
-    /// only a single writer mutates the file-tree at any given time.
-    var isReplayingDeltas = false
-
-    /// The currently running delta replay task, if any. Used to await completion
-    /// instead of spin-waiting with Task.yield().
-    var deltaReplayTask: Task<Void, Never>?
-    /// Run ID to safely clear deltaReplayTask only if it matches the current run.
-    var deltaReplayRunID: UUID?
-
-    // ─────────────────────────────────────────────────────────────
-    // MARK: - Child insertion coalescer (same-tick batching)
-
-    /// ─────────────────────────────────────────────────────────────
-    /// Coalesces repeated child insertions (typically bursts of `.fileAdded`)
-    /// into a single `addChildrenBatch` per parent folder.
-    @MainActor var pendingChildInserts: [UUID: [FileSystemItemType]] = [:]
-    /// Stores the actual parent instances to avoid re-walking the tree / index by UUID.
-    @MainActor var pendingInsertParents: [UUID: FolderViewModel] = [:]
-    @MainActor var isInsertFlushScheduled: Bool = false
-
-    let fileTogglePublisher = PassthroughSubject<FileViewModel, Never>()
-    let folderDidFinishLoadingPublisher = PassthroughSubject<FolderViewModel, Never>()
-    var cancellables = Set<AnyCancellable>()
-    let folderRefreshPublisher = PassthroughSubject<FolderViewModel, Never>()
-    let selectionClearedPublisher = PassthroughSubject<Void, Never>()
-    let fileSystemChangedPublisher = PassthroughSubject<Void, Never>() // Publisher for file system changes
-
-    /// Emitted once after a prepared root delta pass is finalized.
-    /// Provides path context so consumers can filter for specific concerns (e.g. skill files).
-    let fileSystemDeltasAppliedPublisher = PassthroughSubject<FileSystemDeltasAppliedEvent, Never>()
-
-    /// Summary of a coalesced delta batch applied to a single root.
-    struct FileSystemDeltasAppliedEvent {
-        let rootKey: String // standardized root full path
-        let deltas: [FileSystemDeltaDigest] // minimal path-only summaries
-    }
-
-    /// Lightweight, path-only digest of a `FileSystemDelta` for consumer filtering.
-    enum FileSystemDeltaDigest {
-        case fileAdded(String)
-        case fileRemoved(String)
-        case folderAdded(String)
-        case folderRemoved(String)
-        case fileModified(String)
-        case folderModified(String)
-
-        /// The relative path carried by this digest entry.
-        var relativePath: String {
-            switch self {
-            case let .fileAdded(p), let .fileRemoved(p),
-                 let .folderAdded(p), let .folderRemoved(p),
-                 let .fileModified(p), let .folderModified(p):
-                p
-            }
+    var errorDescription: String? {
+        switch self {
+        case let .conflictingRootShell(path, existingID, incomingID):
+            "A root shell is already attached for \(path) with id \(existingID); cannot attach root id \(incomingID)."
         }
     }
+}
 
-    /// Monotonic signature for "any root changed".
-    var hierarchyGenerationSignature: UInt64 = 0
-
-    /// Per-root hierarchy generations, keyed by standardized root path.
-    /// Only topology changes for that root bump its generation.
-    @MainActor
-    var rootHierarchyGenerations: [String: UInt64] = [:]
-
-    /// Snapshot of per-root generation values keyed by standardized root full path.
-    @MainActor
-    var hierarchyGenerationByRoot: [String: UInt64] {
-        rootHierarchyGenerations
-    }
-
-    /// Monotonic signature that bumps whenever workspace file hierarchy changes.
-    @MainActor
-    func currentHierarchyGenerationSignature() -> UInt64 {
-        hierarchyGenerationSignature
-    }
-
-    var newlyCreatedFilePaths = Set<String>()
-    weak var workspaceManager: WorkspaceManagerViewModel?
-    private(set) var currentWorkspaceID: UUID?
-    var currentTabID: UUID?
-
-    /// Tracks root shells currently attached in `rootFolders`; descendants remain store-owned.
-    var rootShellLoadedPaths = Set<String>()
-
-    /// A simple computed property to check if *any* folder is being loaded
-    var isAnyFolderLoading: Bool {
-        isLoading
-    }
-
-    @Published private(set) var rootFolders: [FolderViewModel] = []
-
+/// Thin window-scoped facade over `WorkspaceFileContextStore` for root lifecycle, settings, and
+/// canonical `StoredSelection` access. Does not maintain a main-actor file/folder tree or checkbox mirror.
+@MainActor
+final class WorkspaceFilesViewModel: ObservableObject {
     enum RootKind {
         case user
         case supplementalSystem
+    }
+
+    enum RootUnloadOutcome: Equatable {
+        case unloaded
+        case alreadyAbsent
+        case superseded
     }
 
     enum GitDataRootLoadError: LocalizedError, Equatable {
@@ -184,517 +74,36 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
     }
 
-    func workspaceRootKind(for rootKind: RootKind, url: URL) -> WorkspaceRootKind {
-        switch rootKind {
-        case .user:
-            .primaryWorkspace
-        case .supplementalSystem:
-            url.lastPathComponent == "_git_data" ? .workspaceGitData : .supplementalSystem
-        }
+    struct FileSystemDeltasAppliedEvent {
+        let rootKey: String
+        let deltas: [FileSystemDeltaDigest]
     }
 
-    typealias LookupRootScope = WorkspaceLookupRootScope
+    enum FileSystemDeltaDigest {
+        case fileAdded(String)
+        case fileRemoved(String)
+        case folderAdded(String)
+        case folderRemoved(String)
+        case fileModified(String)
+        case folderModified(String)
 
-    // Cache expanded folder paths to avoid recursive traversal
-    var expandedFolderPaths: Set<String> = []
-    var expansionSubscriptions: [UUID: AnyCancellable] = [:]
-    var isApplyingExpansionState = false
-
-    // No longer using ExpansionManager - expansion state is stored directly in FolderViewModel
-
-    @AppStorage("fileTreeSortMethod") private var storedSortMethod: String = SortMethod.nameAscending.rawValue
-
-    /// Use a published property that syncs with the AppStorage value.
-    @Published var currentSortMethod: SortMethod = .nameAscending {
-        didSet {
-            // Guard against redundant UserDefaults writes (and cross-window ping-pong)
-            let raw = currentSortMethod.rawValue
-            if storedSortMethod != raw {
-                storedSortMethod = raw
+        var relativePath: String {
+            switch self {
+            case let .fileAdded(path), let .fileRemoved(path),
+                 let .folderAdded(path), let .folderRemoved(path),
+                 let .fileModified(path), let .folderModified(path):
+                path
             }
         }
     }
 
-    @MainActor
-    func addRootFolder(_ folder: FolderViewModel) {
-        rootFolders.append(folder)
-        registerExpansionTracking(for: folder)
-        // Mark snapshot cache as dirty
-        invalidateStaticSnapshot(forRootFullPath: folder.standardizedFullPath)
-        publishRootFoldersChanged()
-    }
-
-    @MainActor
-    func removeRootFolder(_ folder: FolderViewModel) {
-        let stdPath = folder.standardizedFullPath
-        let rootKey = rootKey(forPath: folder.fullPath)
-        appliedIndexProjectionHandledGenerationByRootID.removeValue(forKey: folder.id)
-        unregisterExpansionTracking(for: folder)
-        rootFolders.removeAll { $0.id == folder.id }
-        rootShellPersistenceKeysByRootKey.removeValue(forKey: rootKey)
-        if workspaceFileContextRootsByRootKey[rootKey]?.id == folder.id {
-            workspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
-        }
-        if preloadedWorkspaceFileContextRootsByRootKey[rootKey]?.id == folder.id {
-            preloadedWorkspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
-        }
-
-        // Topology: root disappeared - remove per-root generation entry
-        removeHierarchyGenerationEntry(forRootFullPath: stdPath)
-        // Mark global path snapshot dirty (don't bump removed root)
-        invalidateStaticSnapshot(forRootFullPath: nil)
-
-        if rootFolders.isEmpty {
-            allFoldersUnloadedPublisher.send(())
-        }
-        publishRootFoldersChanged()
-    }
-
-    @MainActor
-    func refreshSortingIfNeeded(_ method: SortMethod) {
-        for root in rootFolders {
-            root.markDirtyRecursively() // Mark entire hierarchy as needing resort
-            root.sortChildrenIfNeeded(method)
-        }
-    }
-
-    /// Single entry point for changing the file tree sort method.
-    /// Sets the method and reorders the tree without recomputing checkbox state.
-    @MainActor
-    func setFileTreeSortMethod(_ method: SortMethod) {
-        guard currentSortMethod != method else { return }
-        currentSortMethod = method
-        for root in rootFolders {
-            root.markDirtyRecursively()
-            root.sortChildrenIfNeeded(method, recomputeCheckbox: false)
-        }
-    }
-
-    @Published private(set) var selectionStateRevision: UInt64 = 0
-
-    @Published private(set) var selectedFiles: [FileViewModel] = [] {
-        didSet {
-            guard selectedFiles.map(\.id) != oldValue.map(\.id) else { return }
-            selectionStateRevision &+= 1
-        }
-    }
-
-    /// Code-map paths from an older saved selection. Only carried so saving keeps them.
-    var savedCodemapPaths: [String] = []
-
-    /// Read from an older saved selection and saved back unchanged.
-    @Published var codemapAutoEnabled: Bool = true {
-        didSet {
-            guard codemapAutoEnabled != oldValue else { return }
-            selectionStateRevision &+= 1
-        }
-    }
-
-    @Published private(set) var isLoading: Bool = false
-    @Published private(set) var error: FileManagerError?
-
-    var showEmptyFolders: Bool = false
-    var skipSymlinks: Bool = true
-    var respectRepoIgnore: Bool = true
-    var respectCursorignore: Bool = true
-    var enableHierarchicalIgnores: Bool = true
-
-    var onRootFoldersChanged: (() -> Void)?
-
-    @MainActor
-    func publishRootFoldersChanged() {
-        onRootFoldersChanged?()
-    }
-
-    @Published var selectedFileIDs: Set<UUID> = []
-    var isSelectionBatching = false
-    var pendingSelectionAdds = [FileViewModel]()
-    var pendingSelectionRemoves = [FileViewModel]()
-    @Published var folderBeingAdded: FolderViewModel?
-
-    @Published private(set) var workspaceFileContextStore: WorkspaceFileContextStore
-
-    /// The shown roots of whichever store the window is bound to. Values can arrive on any thread.
-    var shownRootsPublisher: AnyPublisher<[WorkspaceRootRecord], Never> {
-        $workspaceFileContextStore
-            .map(\.shownRootsPublisher)
-            .switchToLatest()
-            .eraseToAnyPublisher()
-    }
-
-    private(set) var runtimeViewportID: DomainWorkspaceViewportID?
-
-    @discardableResult
-    func bindFileStore(_ store: WorkspaceFileContextStore, viewportID: DomainWorkspaceViewportID?) -> [Task<Void, Never>] {
-        if workspaceFileContextStore === store {
-            runtimeViewportID = viewportID
-            return []
-        }
-        let previous = [workspaceStoreDeltaBridgeTask].compactMap(\.self)
-        for task in previous {
-            task.cancel()
-        }
-        workspaceFileContextStore = store
-        runtimeViewportID = viewportID
-        subscribeToWorkspaceStoreDeltaEvents()
-        return previous
-    }
-
-    func unloadPresentationRoots(_ ids: [UUID], preservingRetentions: Bool = false) async {
-        if preservingRetentions || runtimeViewportID != nil {
-            await workspaceFileContextStore.detachRootPresentations(ids: ids, viewportID: runtimeViewportID)
-        } else {
-            await workspaceFileContextStore.unloadRoots(ids: ids)
-        }
-    }
-
-    private weak var selectionCoordinator: WorkspaceSelectionCoordinator?
-    private var selectionCoordinatorCancellable: AnyCancellable?
-    private var pendingPresentationTasks: [UUID: Task<Void, Never>] = [:]
-    var workspaceFileContextRootsByRootKey: [RootKey: WorkspaceRootRecord] = [:]
-    var preloadedWorkspaceFileContextRootsByRootKey: [RootKey: WorkspaceRootRecord] = [:]
-    var rootShellPersistenceKeysByRootKey: [RootKey: WorkspaceRootShellPersistenceKey] = [:]
-    var partitionStoreSaveCancellable: AnyCancellable?
-    var fileSystemSettingsCancellable: AnyCancellable?
-    var forceReloadOnNextFileSystemSettingsRefresh = false
-
-    let selectionSliceCoordinator = SelectionSliceCoordinator()
-    var currentSlicesByRoot: [String: [String: PartitionStore.StoredSlices]] = [:]
-    @Published private(set) var selectionSlicesByFileID: [UUID: [LineRange]] = [:] {
-        didSet {
-            guard selectionSlicesByFileID != oldValue else { return }
-            selectionStateRevision &+= 1
-        }
-    }
-
-    var sliceSnapshotRebuildDeferralDepth = 0
-    var sliceSnapshotRebuildPending = false
-    #if DEBUG
-        var sliceSnapshotRebuildPendingReasons = Set<String>()
-    #endif
-    var sliceRebaseTasksByFullPath: [String: Task<Void, Never>] = [:]
-    var sliceRebaseTaskIDsByFullPath: [String: UUID] = [:]
-    var sliceRebaseRegistrationGenerationByFullPath: [String: UInt64] = [:]
-    var sliceRebaseSourceSnapshotByFullPath: [String: SliceRebaseSourceSnapshot] = [:]
-    var sliceRebaseCommitTasksByFullPath: [String: Task<Void, Never>] = [:]
-    var sliceRebaseCommitIDsByFullPath: [String: UUID] = [:]
-    var sessionWorktreeBindingStatesProvider: (@MainActor (Set<UUID>) -> [UUID: AgentSessionWorktreeBindingState])?
-    var hiddenSessionHandledGenerationByRootLifetime: [HiddenSessionRootLifetimeKey: UInt64] = [:]
-    var hiddenSessionRootLifetimeByPhysicalPath: [String: HiddenSessionRootLifetimeKey] = [:]
-    /// Monotonic revision incremented for any partition save seen in the current workspace.
-    /// Used to avoid re-checking files already confirmed as "no slices" until new saves occur.
-    var partitionSliceSaveRevision: UInt64 = 0
-    /// Cache of files confirmed to have no slices at `partitionSliceSaveRevision`.
-    var noSlicesKnownRevisionByFullPath: [String: UInt64] = [:]
-    var workspaceSaveDebounceTask: Task<Void, Never>?
-
-    // MARK: - Path Search Caches
-
-    struct MarkdownPathSearchEntry {
-        let queryPath: String
-        let fileFullPath: String
-    }
-
-    var markdownPathSearchIndex: PathSearchIndex?
-    var markdownPathSearchEntries: [MarkdownPathSearchEntry] = []
-    var markdownPathSearchGeneration: UInt64?
-
-    @MainActor
-    private func bumpHierarchyGeneration(forRootFullPath rootFullPath: String?) {
-        if let path = rootFullPath {
-            // Bump only this root
-            rootHierarchyGenerations[path, default: 0] &+= 1
-        } else {
-            // Unknown / multi-root change: conservatively bump all known roots
-            for key in rootHierarchyGenerations.keys {
-                rootHierarchyGenerations[key]! &+= 1
-            }
-        }
-        // Always bump global signature
-        hierarchyGenerationSignature &+= 1
-    }
-
-    @MainActor
-    func removeHierarchyGenerationEntry(forRootFullPath rootFullPath: String) {
-        if rootHierarchyGenerations.removeValue(forKey: rootFullPath) != nil {
-            // Root disappearing is also a topology change for external consumers.
-            hierarchyGenerationSignature &+= 1
-        }
-    }
-
-    @MainActor
-    func clearPathResolutionCaches() async {
-        markdownPathSearchIndex = nil
-        markdownPathSearchEntries.removeAll(keepingCapacity: false)
-        markdownPathSearchGeneration = nil
-    }
-
-    @discardableResult
-    func beginRootLoadToken(forRootKey rootKey: RootKey) -> RootLoadToken {
-        let nextRootGeneration = (rootLoadGenerationByRootKey[rootKey] ?? 0) &+ 1
-        rootLoadGenerationByRootKey[rootKey] = nextRootGeneration
-        return RootLoadToken(
-            rootKey: rootKey,
-            lifecycleGeneration: rootLoadLifecycleGeneration,
-            rootGeneration: nextRootGeneration
-        )
-    }
-
-    func invalidateRootLoadToken(forRootKey rootKey: RootKey) {
-        rootLoadGenerationByRootKey[rootKey, default: 0] &+= 1
-    }
-
-    func invalidateAllRootLoadTokens() {
-        rootLoadLifecycleGeneration &+= 1
-        rootLoadGenerationByRootKey.removeAll(keepingCapacity: true)
-    }
-
-    func isRootLoadTokenCurrent(_ token: RootLoadToken) -> Bool {
-        rootLoadLifecycleGeneration == token.lifecycleGeneration
-            && rootLoadGenerationByRootKey[token.rootKey] == token.rootGeneration
-    }
-
-    func validateRootLoadToken(_ token: RootLoadToken) throws {
-        try Task.checkCancellation()
-        guard isRootLoadTokenCurrent(token) else {
-            throw CancellationError()
-        }
+    struct RestorePerfLoadedTreeCounts: Equatable {
+        let rootCount: Int
+        let folderCount: Int
+        let fileCount: Int
     }
 
     #if DEBUG
-        func setRootLoadDidAttachRootShellHandler(
-            _ handler: (@Sendable (_ standardizedRootPath: String, _ rootID: UUID) async -> Void)?
-        ) {
-            rootLoadDidAttachRootShellHandler = handler
-        }
-
-        /// Holds an admitted identity-pinned teardown after gate registration and its cleanup,
-        /// before the actor re-read and ordinary Store unload, so before Store's unload mark.
-        func setRootTeardownWillUnloadStoreRootHandler(
-            _ handler: (@Sendable (_ standardizedRootPath: String, _ rootID: UUID) async -> Void)?
-        ) {
-            rootTeardownWillUnloadStoreRootHandler = handler
-        }
-    #endif
-
-    #if DEBUG
-        func debugPerfTimestampMS() -> Double {
-            CFAbsoluteTimeGetCurrent() * 1000
-        }
-
-        func debugPerfElapsedMS(since startMS: Double) -> Double {
-            debugPerfTimestampMS() - startMS
-        }
-
-        func restorePerfRootKindName(_ rootKind: RootKind) -> String {
-            switch rootKind {
-            case .user:
-                "user"
-            case .supplementalSystem:
-                "supplementalSystem"
-            }
-        }
-
-        /// Secondary UI projection counts for workspace-loading diagnostics; canonical workspace size
-        /// comes from `WorkspaceFileContextStore.catalogDiagnostics(...)`.
-        func restorePerfLoadedTreeCounts() -> (rootCount: Int, folderCount: Int, fileCount: Int) {
-            (
-                rootFolders.count,
-                fileHierarchyIndex.foldersByFullPath.count,
-                fileHierarchyIndex.filesByFullPath.count
-            )
-        }
-
-        static var isRootCleanupOwnershipIntegrityValidationEnabled: Bool {
-            UserDefaults.standard.bool(forKey: "enableWorkspaceFilesOwnershipIntegrityValidation")
-        }
-
-        @MainActor
-        func invalidateStaticSnapshot(forRootFullPath rootFullPath: String? = nil) {
-            bumpHierarchyGeneration(forRootFullPath: rootFullPath)
-            // Notify subscribers that file system has changed
-            fileSystemChangedPublisher.send()
-        }
-    #else
-        @MainActor
-        func invalidateStaticSnapshot(forRootFullPath rootFullPath: String? = nil) {
-            bumpHierarchyGeneration(forRootFullPath: rootFullPath)
-            // Notify subscribers that file system has changed
-            fileSystemChangedPublisher.send()
-        }
-    #endif
-
-    /// Shared instance to avoid recreating a search actor for every query
-    let fileSearchActor = FileSearchActor()
-    let deltaReplayPreparationActor = DeltaReplayPreparationActor()
-
-    // We'll keep your existing references to isLoading, selectedFiles, etc.
-    // If you don't need these placeholders, remove them.
-    var currentFolderLoadingTask: Task<Void, Error>?
-    var currentFolderLoadingTaskID: UUID?
-
-    #if !DEBUG
-        typealias RootReplayPassPerfSample = Never
-    #endif
-
-    var appliedIndexProjectionHandledGenerationByRootID: [UUID: UInt64] = [:]
-
-    #if DEBUG
-        struct IndexRebuildPerfSample: Equatable {
-            let rootKey: String
-            let totalFolderKeysBefore: Int
-            let totalFileKeysBefore: Int
-            let ownedFolderKeysBefore: Int
-            let ownedFileKeysBefore: Int
-            let cleanupCandidateFolderKeys: Int
-            let cleanupCandidateFileKeys: Int
-            let usedOwnershipFallback: Bool
-            let cleanupCandidateSelectionDurationMS: Double
-            let cleanupFolderRemovalDurationMS: Double
-            let cleanupFileRemovalDurationMS: Double
-            let reindexTraversalDurationMS: Double
-            let reindexVisitedFolderCount: Int
-            let reindexVisitedFileCount: Int
-            let totalDurationMS: Double
-        }
-
-        struct RootReplayPerfSample: Equatable {
-            let rootKey: String
-            var passIndex: Int = 0
-            var chunkIndexInPass: Int = 0
-            var chunkCountInPass: Int = 0
-            var coalesceDurationMS: Double = 0
-            var preparationDurationMS: Double = 0
-            var applyAwaitDurationMS: Double = 0
-            var yieldedAfterChunk = false
-            var yieldDurationMSAfterChunk: Double = 0
-            var interChunkSleepDurationMSAfterChunk: Double = 0
-            let batchQueuedDeltaCount: Int
-            let batchCoalescedDeltaCount: Int
-            let batchDiscardedDeltaCount: Int
-            let chunkDeltaCount: Int
-            let fileAddedCount: Int
-            let fileRemovedCount: Int
-            let folderAddedCount: Int
-            let folderRemovedCount: Int
-            let modifiedCount: Int
-            let folderModifiedCount: Int
-            let folderModifiedCarriedDateCount: Int
-            let folderModifiedFallbackStatSuccessCount: Int
-            let folderModifiedSkippedNoDateCount: Int
-            let parentLookupCount: Int
-            let removedSubtreeDescendantLookupCount: Int
-            let deltaLoopDurationMS: Double
-            let pendingInsertRootCountBeforeFlush: Int
-            let pendingInsertEntryCountBeforeFlush: Int
-            let pendingInsertEntryCountForReplayedRootBeforeFlush: Int
-            let pendingInsertEntryCountRemainingAfterFlush: Int
-            let flushPendingInsertsDurationMS: Double
-            let updateFolderStatesDurationMS: Double
-            let usedFullRootFolderStateRefresh: Bool
-            let dirtyFolderStateStartCount: Int
-            let onRootFoldersChangedDurationMS: Double
-            let usedIncrementalIndexCleanup: Bool
-            let incrementalIndexCleanupDurationMS: Double
-            let incrementalRemovedFolderCount: Int
-            let incrementalRemovedFileCount: Int
-            let incrementalIndexCleanupFallbackToRebuild: Bool
-            let rebuildDurationMS: Double?
-            let rebuildCleanupCandidateSelectionDurationMS: Double?
-            let rebuildCleanupFolderRemovalDurationMS: Double?
-            let rebuildCleanupFileRemovalDurationMS: Double?
-            let rebuildTraversalDurationMS: Double?
-            let rebuildCleanupCandidateFolderKeys: Int?
-            let rebuildCleanupCandidateFileKeys: Int?
-            let rebuildUsedOwnershipFallback: Bool?
-            let sliceRebaseBatchInvocationCount: Int
-            let sliceRebaseCandidateCount: Int
-            let invalidateSnapshotDurationMS: Double
-            let totalApplyDurationMS: Double
-        }
-
-        struct RootReplayPassPerfSample: Equatable {
-            let rootKey: String
-            let passIndex: Int
-            let chunkCount: Int
-            let digestCount: Int
-            let topologyChanged: Bool
-            let onRootFoldersChangedInvocationCount: Int
-            let snapshotInvalidationCount: Int
-            let deltaAppliedPublisherInvocationCount: Int
-            let sliceRebaseBatchInvocationCount: Int
-            let sliceRebaseCandidateCount: Int
-            let onRootFoldersChangedDurationMS: Double
-            let invalidateSnapshotDurationMS: Double
-            let finalizeDurationMS: Double
-        }
-
-        struct ImmediateReplayPerfSample: Equatable {
-            let rootKey: String
-            let passIndex: Int
-            let chunkCount: Int
-            let totalDeltaCount: Int
-            let queuedDeltaCount: Int
-            let coalescedDeltaCount: Int
-            let discardedDeltaCount: Int
-            let replayedChunks: [RootReplayPerfSample]
-            let rootPass: RootReplayPassPerfSample?
-            let totalDurationMS: Double
-        }
-
-        struct DeltaReplayPerfSample: Equatable {
-            struct ServiceFlushSample: Equatable {
-                let rootKey: String
-                let pendingRawEventCountBeforeFlush: Int
-            }
-
-            let aggressive: Bool
-            let pendingRootCountAtStart: Int
-            let pendingDeltaCountAtStart: Int
-            let whileLoopPassCount: Int
-            let totalRootPassCount: Int
-            let totalChunkCount: Int
-            let totalRootPassFinalizeDurationMS: Double
-            let totalCoalescedDeltaCount: Int
-            let totalDiscardedDeltaCount: Int
-            let totalCoalesceDurationMS: Double
-            let totalPreparationDurationMS: Double
-            let totalApplyAwaitDurationMS: Double
-            let totalYieldDurationMS: Double
-            let totalInterChunkSleepDurationMS: Double
-            let totalDeltaLoopDurationMS: Double
-            let totalFlushPendingInsertsDurationMS: Double
-            let totalUpdateFolderStatesDurationMS: Double
-            let totalIncrementalIndexCleanupDurationMS: Double
-            let totalOnRootFoldersChangedDurationMS: Double
-            let totalOnRootFoldersChangedInvocationCount: Int
-            let totalSnapshotInvalidationCount: Int
-            let totalDeltaAppliedPublisherInvocationCount: Int
-            let totalReplaySliceRebaseBatchInvocationCount: Int
-            let totalRebuildDurationMS: Double
-            let totalSliceRebaseCandidateCount: Int
-            let totalInvalidateSnapshotDurationMS: Double
-            let preReplayServiceFlushes: [ServiceFlushSample]
-            let postReplayServiceFlushes: [ServiceFlushSample]
-            let replayedRoots: [RootReplayPerfSample]
-            let rootPasses: [RootReplayPassPerfSample]
-            let totalDurationMS: Double
-        }
-
-        struct PendingInsertPerfSnapshot {
-            let rootCount: Int
-            let entryCount: Int
-            let entryCountForRoot: Int
-        }
-
-        var lastIndexRebuildPerfSample: IndexRebuildPerfSample?
-        var lastDeltaReplayPerfSample: DeltaReplayPerfSample?
-        var lastImmediateReplayPerfSample: ImmediateReplayPerfSample?
-        var currentRootReplayPerfSample: RootReplayPerfSample?
-        var currentReplayParentLookupCount = 0
-        var deltaReplayChunkSizeOverride: Int?
-        var deltaReplayInterChunkDelayNanosecondsOverride: UInt64?
-
         struct AppliedIndexProjectionDiagnosticsSnapshot: Equatable {
             let handledEventCount: Int
             let handledGenerationByRootID: [UUID: UInt64]
@@ -714,99 +123,104 @@ class WorkspaceFilesViewModel: ObservableObject {
             let registrationGeneration: UInt64
             let hasPendingRebaseTask: Bool
         }
-
-        var appliedIndexProjectionHandledEventCount = 0
-        var appliedIndexProjectionDirectFileIDLookupCount = 0
-        var appliedIndexProjectionDirectFolderIDLookupCount = 0
-        var appliedIndexProjectionDirectIDLookupMissCount = 0
-        var appliedIndexProjectionCanonicalResyncCount = 0
-        var appliedIndexProjectionIndexRebuildCount = 0
-        var appliedIndexProjectionIndexRebuildTotalDurationMS: Double = 0
-        var appliedIndexProjectionIndexRebuildTraversalDurationMS: Double = 0
-        var appliedIndexProjectionIndexRebuildVisitedFolderCount = 0
-        var appliedIndexProjectionIndexRebuildVisitedFileCount = 0
-        var appliedIndexProjectionWillHandleHandler: (@Sendable (UUID, UInt64) async -> Void)?
-        var hiddenSessionSliceRebaseWillCommitHandler: (@Sendable (String) async -> Void)?
-        private var appliedIndexProjectionStateObserver: ((AppliedIndexProjectionDiagnosticsSnapshot) -> Void)?
-
-        func setAppliedIndexProjectionWillHandleHandlerForTesting(
-            _ handler: (@Sendable (UUID, UInt64) async -> Void)?
-        ) {
-            appliedIndexProjectionWillHandleHandler = handler
-        }
-
-        func setHiddenSessionSliceRebaseWillCommitHandlerForTesting(
-            _ handler: (@Sendable (String) async -> Void)?
-        ) {
-            hiddenSessionSliceRebaseWillCommitHandler = handler
-        }
-
-        func setAppliedIndexProjectionStateObserverForTesting(
-            _ observer: ((AppliedIndexProjectionDiagnosticsSnapshot) -> Void)?
-        ) {
-            appliedIndexProjectionStateObserver = observer
-            observer?(appliedIndexProjectionDiagnosticsSnapshot())
-        }
-
-        @MainActor
-        func debugApplyEditsRebaseProbePathSnapshot(
-            fullPath rawFullPath: String,
-            rootID: UUID
-        ) -> ApplyEditsRebaseProbePathSnapshot {
-            let fullPath = StandardizedPath.absolute(rawFullPath)
-            return ApplyEditsRebaseProbePathSnapshot(
-                handledGeneration: appliedIndexProjectionHandledGenerationByRootID[rootID] ?? 0,
-                registrationGeneration: sliceRebaseRegistrationGenerationByFullPath[fullPath] ?? 0,
-                hasPendingRebaseTask: sliceRebaseTasksByFullPath[fullPath] != nil
-            )
-        }
-
-        @MainActor
-        func debugWaitForAppliedIndexGeneration(
-            rootID: UUID,
-            targetGeneration: UInt64,
-            deadline: ContinuousClock.Instant
-        ) async -> Bool {
-            let clock = ContinuousClock()
-            while appliedIndexProjectionHandledGenerationByRootID[rootID, default: 0] < targetGeneration,
-                  clock.now < deadline
-            {
-                try? await Task.sleep(for: .milliseconds(5))
-            }
-            return appliedIndexProjectionHandledGenerationByRootID[rootID, default: 0] >= targetGeneration
-        }
-
-        func appliedIndexProjectionDiagnosticsSnapshot() -> AppliedIndexProjectionDiagnosticsSnapshot {
-            AppliedIndexProjectionDiagnosticsSnapshot(
-                handledEventCount: appliedIndexProjectionHandledEventCount,
-                handledGenerationByRootID: appliedIndexProjectionHandledGenerationByRootID,
-                directFileIDLookupCount: appliedIndexProjectionDirectFileIDLookupCount,
-                directFolderIDLookupCount: appliedIndexProjectionDirectFolderIDLookupCount,
-                directIDLookupMissCount: appliedIndexProjectionDirectIDLookupMissCount,
-                canonicalResyncCount: appliedIndexProjectionCanonicalResyncCount,
-                indexRebuildCount: appliedIndexProjectionIndexRebuildCount,
-                indexRebuildTotalDurationMS: appliedIndexProjectionIndexRebuildTotalDurationMS,
-                indexRebuildTraversalDurationMS: appliedIndexProjectionIndexRebuildTraversalDurationMS,
-                indexRebuildVisitedFolderCount: appliedIndexProjectionIndexRebuildVisitedFolderCount,
-                indexRebuildVisitedFileCount: appliedIndexProjectionIndexRebuildVisitedFileCount
-            )
-        }
-
-        func notifyAppliedIndexProjectionStateChanged() {
-            appliedIndexProjectionStateObserver?(appliedIndexProjectionDiagnosticsSnapshot())
-        }
-
-        func resetAppliedIndexProjectionLookupDiagnosticsForTesting() {
-            appliedIndexProjectionDirectFileIDLookupCount = 0
-            appliedIndexProjectionDirectFolderIDLookupCount = 0
-            appliedIndexProjectionDirectIDLookupMissCount = 0
-        }
     #endif
-    var workspaceStoreDeltaBridgeTask: Task<Void, Never>?
+
+    private struct RootTeardownFlight {
+        let id: UUID
+        let expectedRootID: UUID
+        let task: Task<RootUnloadOutcome, Never>
+    }
+
+    // MARK: - Store & Root State
+
+    private(set) var workspaceFileContextStore: WorkspaceFileContextStore
+    private let fileStoreSubject: CurrentValueSubject<WorkspaceFileContextStore, Never>
+    private(set) var runtimeViewportID: DomainWorkspaceViewportID?
+
+    @Published private(set) var rootFolders: [WorkspaceRootRecord] = []
+    private(set) var workspaceFileContextRootsByRootKey: [String: WorkspaceRootRecord] = [:]
+    private var preloadedWorkspaceFileContextRootsByRootKey: [String: WorkspaceRootRecord] = [:]
+    private var activeRootTeardownFlightsByRootKey: [String: RootTeardownFlight] = [:]
+    private var rootLoadLifecycleGeneration: UInt64 = 0
+    private var currentFolderLoadingTask: Task<Void, Error>?
+    private var currentFolderLoadingTaskID: UUID?
+
+    var visibleRootFolders: [WorkspaceRootRecord] {
+        rootFolders.filter { !$0.isSystemRoot }
+    }
+
+    var shownRootsPublisher: AnyPublisher<[WorkspaceRootRecord], Never> {
+        fileStoreSubject
+            .map(\.shownRootsPublisher)
+            .switchToLatest()
+            .eraseToAnyPublisher()
+    }
+
+    // MARK: - Canonical Selection Record State
+
+    @Published private(set) var storedSelection = StoredSelection()
+    @Published private(set) var selectedFiles: [WorkspaceSelectedFile] = []
+    @Published private(set) var selectionSlicesByFileID: [UUID: [LineRange]] = [:]
+    @Published var codemapAutoEnabled: Bool = true {
+        didSet {
+            guard codemapAutoEnabled != storedSelection.codemapAutoEnabled else { return }
+            storedSelection.codemapAutoEnabled = codemapAutoEnabled
+            bumpSelectionStateRevision()
+        }
+    }
+
+    @Published private(set) var selectionStateRevision: UInt64 = 0
+    private var fileIDsByStandardizedPath: [String: UUID] = [:]
+
+    // MARK: - Settings & Publishers
+
+    @AppStorage("fileTreeSortMethod") private var storedSortMethod: String = SortMethod.nameAscending.rawValue
+    @Published var currentSortMethod: SortMethod = .nameAscending {
+        didSet {
+            let raw = currentSortMethod.rawValue
+            if storedSortMethod != raw {
+                storedSortMethod = raw
+            }
+        }
+    }
+
+    @Published var respectRepoIgnore: Bool = true
+    @Published var respectCursorignore: Bool = true
+    @Published var skipSymlinks: Bool = true
+    @Published var enableHierarchicalIgnores: Bool = true
+    @Published var isLoading: Bool = false
+
+    let allFoldersUnloadedPublisher = PassthroughSubject<Void, Never>()
+    let selectionClearedPublisher = PassthroughSubject<Void, Never>()
+    let fileSystemChangedPublisher = PassthroughSubject<Void, Never>()
+    let fileSystemDeltasAppliedPublisher = PassthroughSubject<FileSystemDeltasAppliedEvent, Never>()
+
+    var onRootFoldersChanged: (() -> Void)?
+    var onRequestRefresh: (() -> Void)?
+
+    weak var workspaceManager: WorkspaceManagerViewModel?
+    weak var selectionCoordinator: WorkspaceSelectionCoordinator?
+    private(set) var currentWorkspaceID: UUID?
+    var currentTabID: UUID?
+
+    private var hierarchyGenerationSignature: UInt64 = 0
+    private var fileSystemSettingsCancellable: AnyCancellable?
+    private var selectionCoordinatorCancellable: AnyCancellable?
+    private var workerSliceRebaseSyncTask: Task<Void, Never>?
+
     let alwaysReadableHomeDirectoryURL: URL
     let defaultApplicationOpener: DefaultApplicationOpener
     let settingsStore: GlobalSettingsStore
     let restorePerfRecorder: any WorkspaceRestorePerfRecording
+
+    #if DEBUG
+        private var rootLoadDidAttachRootShellHandler: (@Sendable (String, UUID) async -> Void)?
+        private var rootTeardownWillUnloadStoreRootHandler: (@Sendable (String, UUID) async -> Void)?
+        private var debugSliceRebaseTasksByFullPath: [String: Task<Void, Never>] = [:]
+        private var debugSliceRebaseRegistrationGenerationByFullPath: [String: UInt64] = [:]
+    #endif
+
+    // MARK: - Init & Lifecycle
 
     init(
         alwaysReadableHomeDirectoryURL: URL? = nil,
@@ -819,20 +233,10 @@ class WorkspaceFilesViewModel: ObservableObject {
         self.settingsStore = settingsStore
         self.alwaysReadableHomeDirectoryURL = (alwaysReadableHomeDirectoryURL ?? FileManager.default.homeDirectoryForCurrentUser).standardizedFileURL
         self.workspaceFileContextStore = workspaceFileContextStore
+        fileStoreSubject = CurrentValueSubject(workspaceFileContextStore)
         self.defaultApplicationOpener = defaultApplicationOpener
-        // If you store sortMethod in user defaults, do that here
-        if let loaded = SortMethod(rawValue: storedSortMethod) {
-            currentSortMethod = loaded
-        } else {
-            currentSortMethod = .nameAscending
-        }
-
-        // Initialize runtime file-system flags from the JSON-backed source of truth
-        // before any FileSystemService instances can be created for loaded folders.
+        currentSortMethod = SortMethod(rawValue: storedSortMethod) ?? .nameAscending
         syncFileSystemPreferencesFromGlobalSettings()
-
-        subscribeToWorkspaceStoreDeltaEvents()
-        subscribeToPartitionStoreSaves()
         subscribeToFileSystemPreferenceChanges()
     }
 
@@ -846,243 +250,869 @@ class WorkspaceFilesViewModel: ObservableObject {
     #endif
 
     deinit {
-        // Cancel the subscriptions if this VM goes away
-        workspaceStoreDeltaBridgeTask?.cancel()
-        for task in sliceRebaseTasksByFullPath.values {
-            task.cancel()
-        }
-        sliceRebaseTasksByFullPath.removeAll()
-        sliceRebaseTaskIDsByFullPath.removeAll()
-        workspaceSaveDebounceTask?.cancel()
-        for task in pendingPresentationTasks.values {
-            task.cancel()
-        }
-        pendingPresentationTasks.removeAll()
-        selectionCoordinatorCancellable?.cancel()
-        partitionStoreSaveCancellable?.cancel()
-        fileSystemSettingsCancellable?.cancel()
+        currentFolderLoadingTask?.cancel()
+        workerSliceRebaseSyncTask?.cancel()
     }
 
-    /// Compatibility setter for narrow callers. Production composition installs
-    /// the batch provider below so a multi-tab projection shares one authority scan.
-    func setSessionWorktreeBindingsProvider(
-        _ provider: @escaping @MainActor (UUID) -> [AgentSessionWorktreeBinding]
-    ) {
-        sessionWorktreeBindingStatesProvider = { sessionIDs in
-            Dictionary(uniqueKeysWithValues: sessionIDs.map { sessionID in
-                (sessionID, .hydrated(provider(sessionID)))
-            })
-        }
-    }
-
-    func setSessionWorktreeBindingStatesProvider(
-        _ provider: @escaping @MainActor (Set<UUID>) -> [UUID: AgentSessionWorktreeBindingState]
-    ) {
-        sessionWorktreeBindingStatesProvider = provider
-    }
-
-    func sessionWorktreeBindingState(for sessionID: UUID) -> AgentSessionWorktreeBindingState {
-        sessionWorktreeBindingStatesProvider?([sessionID])[sessionID] ?? .unavailable
+    func setWorkspaceManager(_ manager: WorkspaceManagerViewModel) {
+        workspaceManager = manager
     }
 
     func attachSelectionCoordinator(_ coordinator: WorkspaceSelectionCoordinator) {
         selectionCoordinator = coordinator
         selectionCoordinatorCancellable?.cancel()
-        selectionCoordinatorCancellable = coordinator.changes
-            .sink { [weak self, weak coordinator] change in
-                guard change.source != .uiFlush, !change.source.isMCPSelectionSource else { return }
-                MainActor.assumeIsolated {
-                    self?.launchPresentationTask { [weak self, weak coordinator] in
-                        guard let self, let coordinator else { return }
-                        if let changeTabID = change.tabID {
-                            guard let activeIdentity = coordinator.activeSelectionIdentity(),
-                                  activeIdentity.tabID == changeTabID,
-                                  coordinator.selectionSnapshot(
-                                      for: activeIdentity,
-                                      flushPendingUIIfActive: false
-                                  )?.selection == change.selection
-                            else { return }
-                        }
-                        let current = snapshotSelection()
-                        guard current != change.selection else { return }
-                        await coordinator.withApplyingSelectionMirror {
-                            await self.applyStoredSelection(change.selection)
-                        }
-                    }
-                }
-            }
-    }
-
-    func setWorkspaceManager(_ manager: WorkspaceManagerViewModel) {
-        workspaceManager = manager
-        currentWorkspaceID = manager.activeWorkspaceID
-        manager.addWorkspaceDidSwitchListener(label: "fileManager") { [weak self] workspace in
-            MainActor.assumeIsolated {
-                self?.launchPresentationTask { [weak self] in
-                    await self?.handleWorkspaceSwitch(to: workspace)
-                }
-            }
-        }
-        if let activeWorkspace = manager.activeWorkspace {
-            launchPresentationTask { [weak self] in
-                await self?.handleWorkspaceSwitch(to: activeWorkspace)
-            }
-        } else {
-            currentSlicesByRoot.removeAll()
-            requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
+        selectionCoordinatorCancellable = coordinator.changes.sink { [weak self] change in
+            guard let self else { return }
+            guard change.tabID == nil || change.tabID == currentTabID else { return }
+            installStoredSelection(change.selection)
         }
     }
 
-    private func launchPresentationTask(
-        _ operation: @escaping @MainActor () async -> Void
-    ) {
-        let taskID = UUID()
-        let task = Task { @MainActor [weak self] in
-            defer { self?.pendingPresentationTasks.removeValue(forKey: taskID) }
-            await operation()
-        }
-        pendingPresentationTasks[taskID] = task
-    }
-
-    /// Waits for concrete workspace-switch and stored-selection presentation tasks that were
-    /// synchronously registered before this barrier, including work they register in turn.
-    /// Callers must not invoke this from inside a tracked presentation task.
-    func waitForPendingPresentationTasks() async {
-        while !pendingPresentationTasks.isEmpty {
-            let tasks = Array(pendingPresentationTasks.values)
-            for task in tasks {
-                await task.value
-            }
-        }
-    }
-
-    /// Explicitly set the current workspace ID (used during workspace restoration to ensure timing)
-    @MainActor
     func setCurrentWorkspaceID(_ id: UUID?) {
         currentWorkspaceID = id
     }
 
-    @MainActor
-    private func handleWorkspaceSwitch(to workspace: WorkspaceModel?) async {
-        #if DEBUG
-            let switchSlicesStartMS = restorePerfRecorder.timestampMSIfEnabled()
-        #endif
-        currentWorkspaceID = workspace?.id
-        // A switch restores the active tab and its line ranges before it notifies. Clearing them
-        // here would leave the window without ranges, and its next snapshot would save that.
-        if let currentTabID, workspace?.composeTabs.contains(where: { $0.id == currentTabID }) == true { return }
-        currentTabID = nil
-        guard let workspaceID = workspace?.id else {
-            currentSlicesByRoot.removeAll()
-            requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
-            #if DEBUG
-                restorePerfRecorder.event(
-                    "workspaceFiles.workspaceSwitchSlices.clear",
-                    fields: [
-                        "duration": switchSlicesStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
-                    ]
-                )
-            #endif
-            return
-        }
-
-        #if DEBUG
-            restorePerfRecorder.event(
-                "workspaceFiles.workspaceSwitchSlices.begin",
-                fields: [
-                    "workspaceID": restorePerfRecorder.shortID(workspaceID),
-                    "rootCount": "\(rootFolders.count)"
-                ]
-            )
-        #endif
-        var refreshed: [String: [String: PartitionStore.StoredSlices]] = [:]
-        for root in rootFolders {
-            let rootPath = root.standardizedFullPath
-            let data = await selectionSliceCoordinator.loadSlices(
-                forRootPath: rootPath,
-                scope: PartitionScope(workspaceID: workspaceID)
-            )
-            if !data.isEmpty {
-                refreshed[rootPath] = data
-            }
-        }
-        guard currentWorkspaceID == workspaceID, currentTabID == nil else { return }
-        currentSlicesByRoot = refreshed
-        requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
-        #if DEBUG
-            restorePerfRecorder.event(
-                "workspaceFiles.workspaceSwitchSlices.end",
-                fields: [
-                    "workspaceID": restorePerfRecorder.shortID(workspaceID),
-                    "rootCount": "\(rootFolders.count)",
-                    "rootsWithSlices": "\(refreshed.count)",
-                    "duration": switchSlicesStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
-                ]
-            )
-        #endif
-    }
-
-    @MainActor
     func setActiveTabID(_ id: UUID?) {
         currentTabID = id
     }
 
-    #if DEBUG
-        @MainActor
-        var currentTabIDForDebugOwnerTrace: UUID? {
-            currentTabID
-        }
-    #endif
+    func setWindowFocused(_: Bool) {}
 
-    /// Place this property along with other publishers near the top of the class
-    var onRequestRefresh: (() -> Void)?
-
-    @MainActor var cachedSearchFolderSuffixIndexByScope: [LookupRootScope: (generation: UInt64, index: SearchFolderSuffixIndex<FolderViewModel>)] = [:]
-
-    // MARK: - Encapsulated State Mutators (preserving private(set) boundaries)
-
-    func appendRootFolder(_ folder: FolderViewModel) {
-        rootFolders.append(folder)
-    }
-
-    func removeRootFolders(where shouldBeRemoved: (FolderViewModel) -> Bool) {
-        rootFolders.removeAll(where: shouldBeRemoved)
-    }
-
-    func removeAllRootFolders() {
-        rootFolders.removeAll()
-    }
-
-    func replaceRootFolders(_ folders: [FolderViewModel]) {
-        rootFolders = folders
-    }
-
-    func setSelectedFiles(_ files: [FileViewModel]) {
-        selectedFiles = files
-    }
-
-    func setIsLoading(_ loading: Bool) {
-        isLoading = loading
-    }
-
-    func setError(_ newError: FileManagerError?) {
-        error = newError
-    }
-
-    func setSelectionSlices(_ ranges: [LineRange], forFileID fileID: UUID) {
-        selectionSlicesByFileID[fileID] = ranges
+    func currentHierarchyGenerationSignature() -> UInt64 {
+        hierarchyGenerationSignature
     }
 
     @discardableResult
-    func removeSelectionSlices(forFileID fileID: UUID) -> [LineRange]? {
-        selectionSlicesByFileID.removeValue(forKey: fileID)
+    func bindFileStore(
+        _ store: WorkspaceFileContextStore,
+        viewportID: DomainWorkspaceViewportID?
+    ) -> WorkspaceFileContextStore {
+        let previous = workspaceFileContextStore
+        runtimeViewportID = viewportID
+        guard previous !== store else { return previous }
+        workspaceFileContextStore = store
+        fileStoreSubject.send(store)
+        return previous
     }
 
-    func removeAllSelectionSlices() {
-        selectionSlicesByFileID.removeAll()
+    // MARK: - Settings
+
+    private func syncFileSystemPreferencesFromGlobalSettings() {
+        let settings = settingsStore.fileSystemSettings()
+        respectRepoIgnore = settings.respectRepoIgnore
+        respectCursorignore = settings.respectCursorignore
+        skipSymlinks = settings.skipSymlinks
+        enableHierarchicalIgnores = settings.enableHierarchicalIgnores
     }
 
-    func replaceSelectionSlicesByFileID(_ snapshot: [UUID: [LineRange]]) {
-        selectionSlicesByFileID = snapshot
+    private func subscribeToFileSystemPreferenceChanges() {
+        fileSystemSettingsCancellable = NotificationCenter.default
+            .publisher(for: GlobalSettingsStore.didChangeNotification)
+            .sink { [weak self] _ in
+                Task { [weak self] in
+                    self?.syncFileSystemPreferencesFromGlobalSettings()
+                }
+            }
     }
+
+    // MARK: - Path Utilities
+
+    func rootKey(forPath path: String) -> String {
+        StandardizedPath.absolute(path)
+    }
+
+    func workspaceRootIdentity(for input: String) -> String? {
+        StandardizedPath.canonicalWorkspaceRootPath(input)
+    }
+
+    func canonicalURL(for path: String, assumingDirectory: Bool = false) -> URL {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let standardized = (expanded as NSString).standardizingPath
+        return URL(fileURLWithPath: standardized, isDirectory: assumingDirectory)
+    }
+
+    func canonicalURL(for url: URL, assumingDirectory: Bool = false) -> URL {
+        canonicalURL(for: url.path, assumingDirectory: assumingDirectory)
+    }
+
+    func workspaceRootKind(for rootKind: RootKind, url: URL) -> WorkspaceRootKind {
+        switch rootKind {
+        case .user:
+            .primaryWorkspace
+        case .supplementalSystem:
+            url.lastPathComponent == "_git_data" ? .workspaceGitData : .supplementalSystem
+        }
+    }
+
+    func findFileByFullPath(_ path: String) -> WorkspaceSelectedFile? {
+        let standardized = StandardizedPath.absolute(path)
+        guard let matchedRoot = rootFolders.first(where: { root in
+            standardized == root.standardizedFullPath
+                || standardized.hasPrefix(root.standardizedFullPath + "/")
+        }) else {
+            return nil
+        }
+        if let existing = selectedFiles.first(where: { $0.standardizedFullPath == standardized }) {
+            return existing
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: standardized, isDirectory: &isDirectory),
+              !isDirectory.boolValue
+        else {
+            return nil
+        }
+        let relative = relativePath(of: standardized, under: matchedRoot.standardizedFullPath)
+        return WorkspaceSelectedFile(
+            id: stableFileID(forStandardizedPath: standardized),
+            fullPath: standardized,
+            relativePath: relative
+        )
+    }
+
+    func findFile(atPath path: String) async -> WorkspaceFileRecord? {
+        let standardized = StandardizedPath.absolute(path)
+        if standardized.hasPrefix("/"),
+           let exact = await workspaceFileContextStore.lookupPath(
+               WorkspacePathLookupRequest(
+                   userPath: standardized,
+                   profile: .moveSourceExact,
+                   rootScope: .allLoaded
+               )
+           )?.file
+        {
+            return exact
+        }
+        let result = await workspaceFileContextStore.lookupPath(
+            WorkspacePathLookupRequest(userPath: path, rootScope: .visibleWorkspace)
+        )
+        return result?.file
+    }
+
+    func openFileForMarkdownLink(_ target: MarkdownFileLinkTarget) async -> Bool {
+        if let record = await findFile(atPath: target.normalizedPath) {
+            return await defaultApplicationOpener.open(URL(fileURLWithPath: record.standardizedFullPath))
+        }
+        let standardizedPath = (target.normalizedPath as NSString).standardizingPath
+        guard standardizedPath.hasPrefix("/") else { return false }
+        return await defaultApplicationOpener.open(URL(fileURLWithPath: standardizedPath))
+    }
+
+    // MARK: - Root Lifecycle
+
+    func addRootFolder(_ record: WorkspaceRootRecord) {
+        let key = rootKey(forPath: record.standardizedFullPath)
+        workspaceFileContextRootsByRootKey[key] = record
+        if let existingIndex = rootFolders.firstIndex(where: { $0.standardizedFullPath == key }) {
+            rootFolders[existingIndex] = record
+        } else {
+            rootFolders.append(record)
+        }
+        publishRootFoldersChanged()
+    }
+
+    @discardableResult
+    func attachRootShell(
+        for rootRecord: WorkspaceRootRecord,
+        workspaceID: UUID?
+    ) throws -> WorkspaceRootRecord {
+        let key = rootKey(forPath: rootRecord.standardizedFullPath)
+        if let existing = rootFolders.first(where: { $0.standardizedFullPath == key }) {
+            guard existing.id == rootRecord.id else {
+                throw WorkspaceRootShellError.conflictingRootShell(
+                    path: key,
+                    existingID: existing.id,
+                    incomingID: rootRecord.id
+                )
+            }
+            workspaceFileContextRootsByRootKey[key] = rootRecord
+            return existing
+        }
+        if let workspaceID, currentWorkspaceID == nil {
+            currentWorkspaceID = workspaceID
+        }
+        workspaceFileContextRootsByRootKey[key] = rootRecord
+        preloadedWorkspaceFileContextRootsByRootKey.removeValue(forKey: key)
+        rootFolders.append(rootRecord)
+        publishRootFoldersChanged()
+        return rootRecord
+    }
+
+    func detachRootShell(id rootID: UUID) {
+        guard let index = rootFolders.firstIndex(where: { $0.id == rootID }) else { return }
+        let removed = rootFolders.remove(at: index)
+        let key = rootKey(forPath: removed.standardizedFullPath)
+        if workspaceFileContextRootsByRootKey[key]?.id == rootID {
+            workspaceFileContextRootsByRootKey.removeValue(forKey: key)
+        }
+        if preloadedWorkspaceFileContextRootsByRootKey[key]?.id == rootID {
+            preloadedWorkspaceFileContextRootsByRootKey.removeValue(forKey: key)
+        }
+        publishRootFoldersChanged()
+        if rootFolders.isEmpty {
+            allFoldersUnloadedPublisher.send()
+        }
+    }
+
+    func ownsActiveVisibleRootShell(rootID: UUID) -> Bool {
+        if rootFolders.contains(where: { $0.id == rootID }) {
+            return true
+        }
+        return preloadedWorkspaceFileContextRootsByRootKey.values.contains(where: { $0.id == rootID })
+    }
+
+    func registerPreloadedWorkspaceRoot(_ root: WorkspaceRootRecord) {
+        preloadedWorkspaceFileContextRootsByRootKey[rootKey(forPath: root.standardizedFullPath)] = root
+    }
+
+    func detachRootPresentationsIfUnowned(ids: [UUID]) async {
+        let unowned = ids.filter { !ownsActiveVisibleRootShell(rootID: $0) }
+        guard !unowned.isEmpty else { return }
+        await workspaceFileContextStore.detachRootPresentations(ids: unowned, viewportID: runtimeViewportID)
+    }
+
+    func settleRootPresentation(
+        _ presentation: WorkspaceFileContextStore.RootPresentationHandoff,
+        attached: Bool,
+        mayDetach: Bool = true
+    ) async {
+        let isCurrentStore = workspaceFileContextStore === presentation.store
+        await presentation.store.settleRootPresentation(
+            presentation,
+            attached: attached && isCurrentStore,
+            detachIfUnowned: !isCurrentStore || (mayDetach && !ownsActiveVisibleRootShell(rootID: presentation.root.id)),
+            viewportID: runtimeViewportID
+        )
+    }
+
+    func loadFolder(
+        at url: URL,
+        for workspace: WorkspaceModel,
+        freshStart: Bool = false,
+        rootKind: RootKind = .user,
+        refreshRootFolderStateAfterLoad _: Bool = true
+    ) async throws {
+        if freshStart {
+            await detachAllRootFolderPresentations()
+        }
+        let stdURL = canonicalURL(for: url, assumingDirectory: true)
+        let key = rootKey(forPath: stdURL.path)
+        let lifecycleGeneration = rootLoadLifecycleGeneration
+        let loadTaskID = UUID()
+        let isSystemRoot = rootKind == .supplementalSystem
+        let storeRootKind = workspaceRootKind(for: rootKind, url: stdURL)
+
+        if let flight = activeRootTeardownFlightsByRootKey[key] {
+            _ = await flight.task.value
+        }
+
+        isLoading = true
+        currentWorkspaceID = workspace.id
+
+        let loadTask = Task<Void, Error> {
+            var pendingPresentation: WorkspaceFileContextStore.RootPresentationHandoff?
+            var attachedRecord: WorkspaceRootRecord?
+            do {
+                let presentation = try await workspaceFileContextStore.loadRootForPresentation(
+                    path: stdURL.path,
+                    isSystemRoot: isSystemRoot,
+                    kind: storeRootKind,
+                    respectRepoIgnore: isSystemRoot ? false : respectRepoIgnore,
+                    respectCursorignore: isSystemRoot ? false : respectCursorignore,
+                    skipSymlinks: skipSymlinks,
+                    enableHierarchicalIgnores: isSystemRoot ? false : enableHierarchicalIgnores,
+                    cancellationOwnerID: loadTaskID
+                )
+                pendingPresentation = presentation
+                guard !Task.isCancelled, rootLoadLifecycleGeneration == lifecycleGeneration else {
+                    throw CancellationError()
+                }
+                let attached = try attachRootShell(for: presentation.root, workspaceID: workspace.id)
+                attachedRecord = attached
+                await settleRootPresentation(presentation, attached: true, mayDetach: false)
+                pendingPresentation = nil
+                #if DEBUG
+                    if let rootLoadDidAttachRootShellHandler {
+                        await rootLoadDidAttachRootShellHandler(key, attached.id)
+                    }
+                #endif
+                guard !Task.isCancelled, rootLoadLifecycleGeneration == lifecycleGeneration else {
+                    throw CancellationError()
+                }
+                try await performPostCatalogRootWork(for: attached, workspace: workspace, rootKind: rootKind)
+                isLoading = false
+            } catch {
+                let lifecycleCurrent = rootLoadLifecycleGeneration == lifecycleGeneration
+                if lifecycleCurrent {
+                    await workspaceFileContextStore.cancelRootLoad(path: stdURL.path, ownerID: loadTaskID)
+                }
+                if let pendingPresentation {
+                    await settleRootPresentation(
+                        pendingPresentation,
+                        attached: false,
+                        mayDetach: lifecycleCurrent
+                    )
+                } else if let attachedRecord, lifecycleCurrent,
+                          workspaceFileContextRootsByRootKey[key]?.id == attachedRecord.id
+                {
+                    detachRootShell(id: attachedRecord.id)
+                    await detachRootPresentationsIfUnowned(ids: [attachedRecord.id])
+                }
+                isLoading = false
+                throw error
+            }
+        }
+        currentFolderLoadingTask = loadTask
+        currentFolderLoadingTaskID = loadTaskID
+        defer {
+            if currentFolderLoadingTaskID == loadTaskID {
+                currentFolderLoadingTask = nil
+                currentFolderLoadingTaskID = nil
+            }
+        }
+        try await withTaskCancellationHandler {
+            try await loadTask.value
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelFolderLoadIfCurrent(loadTaskID: loadTaskID, path: stdURL.path)
+            }
+        }
+    }
+
+    private func cancelFolderLoadIfCurrent(loadTaskID: UUID, path: String) async {
+        guard currentFolderLoadingTaskID == loadTaskID else { return }
+        currentFolderLoadingTask?.cancel()
+        await workspaceFileContextStore.cancelRootLoad(path: path, ownerID: loadTaskID)
+    }
+
+    func performPostCatalogRootWork(
+        for rootRecord: WorkspaceRootRecord,
+        workspace: WorkspaceModel,
+        rootKind _: RootKind
+    ) async throws {
+        let key = rootKey(forPath: rootRecord.standardizedFullPath)
+        guard workspaceFileContextRootsByRootKey[key]?.id == rootRecord.id else { return }
+        setCurrentWorkspaceID(workspace.id)
+        try await workspaceFileContextStore.startWatchingRoot(id: rootRecord.id)
+    }
+
+    func ensureGitDataRootLoaded(
+        workspace: WorkspaceModel,
+        workspaceManager: WorkspaceManagerViewModel,
+        refreshRootFolderStateAfterLoad _: Bool = true
+    ) async throws -> WorkspaceRootRef {
+        guard workspace.isSystemWorkspace == false else {
+            throw GitDataRootLoadError.systemWorkspace(workspaceID: workspace.id)
+        }
+        let gitDataURL = workspaceManager.gitDataDirectory(for: workspace)
+        let key = rootKey(forPath: gitDataURL.path)
+        if workspaceFileContextRootsByRootKey[key] == nil {
+            let record = try await workspaceFileContextStore.loadRoot(
+                path: gitDataURL.path,
+                isSystemRoot: true,
+                kind: .workspaceGitData,
+                respectRepoIgnore: false,
+                respectCursorignore: false,
+                skipSymlinks: skipSymlinks,
+                enableHierarchicalIgnores: false
+            )
+            addRootFolder(record)
+            try? await workspaceFileContextStore.startWatchingRoot(id: record.id)
+        }
+        guard let exactRoot = await workspaceFileContextStore.exactRootRef(
+            path: gitDataURL.path,
+            kind: .workspaceGitData
+        ) else {
+            throw GitDataRootLoadError.exactRootUnavailable(path: gitDataURL.path)
+        }
+        return exactRoot
+    }
+
+    func unloadRootFolder(_ root: WorkspaceRootRecord) async {
+        _ = await unloadRootFolder(
+            WorkspaceRootRef(id: root.id, name: root.name, fullPath: root.fullPath),
+            kind: root.kind
+        )
+    }
+
+    @discardableResult
+    func unloadRootFolder(
+        _ rootRef: WorkspaceRootRef,
+        kind _: WorkspaceRootKind = .primaryWorkspace
+    ) async -> RootUnloadOutcome {
+        let key = rootKey(forPath: rootRef.standardizedFullPath)
+        if let existing = activeRootTeardownFlightsByRootKey[key] {
+            if existing.expectedRootID == rootRef.id {
+                return await existing.task.value
+            }
+            return .superseded
+        }
+        let currentAttached = workspaceFileContextRootsByRootKey[key]
+        let hasStoreRoot = await workspaceFileContextStore.roots().contains { $0.id == rootRef.id }
+        if currentAttached == nil, !hasStoreRoot {
+            return .alreadyAbsent
+        }
+        if let currentAttached, currentAttached.id != rootRef.id {
+            return .superseded
+        }
+
+        let flightID = UUID()
+        let task = Task<RootUnloadOutcome, Never> {
+            #if DEBUG
+                if let rootTeardownWillUnloadStoreRootHandler {
+                    await rootTeardownWillUnloadStoreRootHandler(key, rootRef.id)
+                }
+            #endif
+            if workspaceFileContextRootsByRootKey[key]?.id == rootRef.id {
+                detachRootShell(id: rootRef.id)
+            }
+            await workspaceFileContextStore.unloadRoot(id: rootRef.id)
+            return .unloaded
+        }
+        activeRootTeardownFlightsByRootKey[key] = RootTeardownFlight(
+            id: flightID,
+            expectedRootID: rootRef.id,
+            task: task
+        )
+        let outcome = await task.value
+        if activeRootTeardownFlightsByRootKey[key]?.id == flightID {
+            activeRootTeardownFlightsByRootKey.removeValue(forKey: key)
+        }
+        return outcome
+    }
+
+    func unloadRootFolderPath(_ path: String) async {
+        let key = rootKey(forPath: canonicalURL(for: path, assumingDirectory: true).path)
+        if let attached = workspaceFileContextRootsByRootKey[key] {
+            await unloadRootFolder(attached)
+            return
+        }
+        if let storeRoot = await workspaceFileContextStore.roots().first(where: { $0.standardizedFullPath == key }) {
+            await unloadRootFolder(storeRoot)
+        }
+    }
+
+    func unloadAllRootFolders() async {
+        await clearAllRootPresentations(preservingRetainedLifetimes: false)
+    }
+
+    func detachAllRootFolderPresentations() async {
+        await clearAllRootPresentations(preservingRetainedLifetimes: true)
+    }
+
+    private func clearAllRootPresentations(preservingRetainedLifetimes: Bool) async {
+        rootLoadLifecycleGeneration &+= 1
+        currentFolderLoadingTask?.cancel()
+        currentFolderLoadingTask = nil
+        currentFolderLoadingTaskID = nil
+
+        let rootIDs = Array(Set(
+            rootFolders.map(\.id)
+                + workspaceFileContextRootsByRootKey.values.map(\.id)
+                + preloadedWorkspaceFileContextRootsByRootKey.values.map(\.id)
+        ))
+        rootFolders.removeAll()
+        workspaceFileContextRootsByRootKey.removeAll()
+        preloadedWorkspaceFileContextRootsByRootKey.removeAll()
+        publishRootFoldersChanged()
+        allFoldersUnloadedPublisher.send()
+
+        if preservingRetainedLifetimes {
+            if let runtimeViewportID {
+                await workspaceFileContextStore.detachAllRootPresentations(viewportID: runtimeViewportID)
+            } else if !rootIDs.isEmpty {
+                await workspaceFileContextStore.detachRootPresentations(ids: rootIDs)
+            }
+        } else if !rootIDs.isEmpty {
+            await workspaceFileContextStore.unloadRoots(ids: rootIDs)
+        }
+    }
+
+    @discardableResult
+    func reorderRootFolders(to desiredOrder: [String]) -> Bool {
+        let canonical: (String) -> String = { ($0 as NSString).standardizingPath.lowercased() }
+        let systemRoots = orderedSystemRoots(rootFolders.filter(\.isSystemRoot))
+        var userRoots = rootFolders.filter { !$0.isSystemRoot }
+
+        var seen = Set<String>()
+        var desiredKeys: [String] = []
+        for path in desiredOrder {
+            let key = canonical(path)
+            if seen.insert(key).inserted {
+                desiredKeys.append(key)
+            }
+        }
+
+        var reorderedUsers: [WorkspaceRootRecord] = []
+        for key in desiredKeys {
+            if let index = userRoots.firstIndex(where: { canonical($0.standardizedFullPath) == key }) {
+                reorderedUsers.append(userRoots.remove(at: index))
+            }
+        }
+        reorderedUsers.append(contentsOf: userRoots)
+
+        let next = reorderedUsers + systemRoots
+        guard next.map(\.id) != rootFolders.map(\.id) else { return false }
+        rootFolders = next
+        publishRootFoldersChanged()
+        return true
+    }
+
+    private func orderedSystemRoots(_ roots: [WorkspaceRootRecord]) -> [WorkspaceRootRecord] {
+        let nonGitData = roots.filter { $0.name != "_git_data" }
+        let gitData = roots.filter { $0.name == "_git_data" }
+        return nonGitData + gitData
+    }
+
+    func refreshContents(model: WorkspaceModel, forceRefresh _: Bool = false) async {
+        let existingShown = workspaceFileContextStore.shownRoots
+        if existingShown.isEmpty, !model.repoPaths.isEmpty {
+            await workspaceFileContextStore.setRootOrder(model.repoPaths)
+        }
+        fileSystemChangedPublisher.send()
+    }
+
+    func refreshRootFolderState() {}
+
+    func cancelAllLoadingTasks() {
+        rootLoadLifecycleGeneration &+= 1
+        currentFolderLoadingTask?.cancel()
+        currentFolderLoadingTask = nil
+        currentFolderLoadingTaskID = nil
+        isLoading = false
+    }
+
+    private func publishRootFoldersChanged() {
+        hierarchyGenerationSignature &+= 1
+        onRootFoldersChanged?()
+    }
+
+    // MARK: - Canonical Selection Operations (No TREE Mirror)
+
+    func snapshotSelection() -> StoredSelection {
+        storedSelection
+    }
+
+    func applyStoredSelection(_ stored: StoredSelection) async {
+        installStoredSelection(stored)
+    }
+
+    func clearSelection() async {
+        let next = StoredSelection(
+            selectedPaths: [],
+            manualCodemapPaths: [],
+            slices: [:],
+            codemapAutoEnabled: storedSelection.codemapAutoEnabled
+        )
+        installStoredSelection(next)
+        if let selectionCoordinator {
+            _ = await selectionCoordinator.persistActiveSelection(next, source: .runtimeMutation, mirrorToUI: false)
+        }
+        selectionClearedPublisher.send()
+    }
+
+    func selectFiles(withPaths paths: [String], allowEmpty: Bool = false, clear: Bool = true) async {
+        if paths.isEmpty, !allowEmpty {
+            return
+        }
+        var nextPaths: [String] = clear ? [] : storedSelection.selectedPaths
+        var existingSet = Set(nextPaths.map(StandardizedPath.absolute))
+        for raw in paths {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let resolvedPath: String = if trimmed.hasPrefix("/") {
+                StandardizedPath.absolute(trimmed)
+            } else if let record = await findFile(atPath: trimmed) {
+                record.standardizedFullPath
+            } else {
+                StandardizedPath.absolute(trimmed)
+            }
+            if existingSet.insert(resolvedPath).inserted {
+                nextPaths.append(resolvedPath)
+            }
+        }
+        let next = StoredSelection(
+            selectedPaths: nextPaths,
+            manualCodemapPaths: clear ? [] : storedSelection.manualCodemapPaths,
+            slices: clear ? [:] : storedSelection.slices,
+            codemapAutoEnabled: storedSelection.codemapAutoEnabled
+        )
+        installStoredSelection(next)
+        if let selectionCoordinator {
+            _ = await selectionCoordinator.persistActiveSelection(next, source: .runtimeMutation, mirrorToUI: false)
+        }
+    }
+
+    func selectPath(_ path: String, kind _: MentionKind?) {
+        let standardized = StandardizedPath.absolute(path)
+        guard !storedSelection.selectedPaths.contains(where: { StandardizedPath.absolute($0) == standardized }) else {
+            return
+        }
+        var next = storedSelection
+        next.selectedPaths.append(standardized)
+        installStoredSelection(next)
+    }
+
+    func deselectPath(_ path: String, kind _: MentionKind?) {
+        let standardized = StandardizedPath.absolute(path)
+        var next = storedSelection
+        next.selectedPaths.removeAll { StandardizedPath.absolute($0) == standardized }
+        next.slices.removeValue(forKey: standardized)
+        installStoredSelection(next)
+    }
+
+    func setFileToggled(_ file: WorkspaceSelectedFile, isToggled: Bool) {
+        if isToggled {
+            selectPath(file.standardizedFullPath, kind: .file)
+        } else {
+            deselectPath(file.standardizedFullPath, kind: .file)
+        }
+    }
+
+    func isFileSelected(_ requestedPath: String) -> Bool {
+        let trimmed = requestedPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selectedFullPaths = selectedFiles.map(\.fullPath)
+        return String.findClosestPath(trimmed, among: selectedFullPaths) != nil
+    }
+
+    func onActiveTabChangedFast(_ tab: ComposeTabState) {
+        setActiveTabID(tab.id)
+        installStoredSelection(tab.selection)
+    }
+
+    func onActiveTabChangedHeavy(for tabID: UUID, selection: StoredSelection) async {
+        guard currentTabID == nil || currentTabID == tabID else { return }
+        installStoredSelection(selection)
+    }
+
+    func hydrateSlicesForActiveTab(from tabSelection: StoredSelection) async {
+        installStoredSelection(tabSelection)
+    }
+
+    func withDeferredSelectionSliceSnapshotRebuild<T>(
+        reason _: String,
+        operation: () async throws -> T
+    ) async rethrows -> T {
+        try await operation()
+    }
+
+    func waitForPendingSliceRebasesAndCaptureFence(
+        affectingCandidatePaths candidatePaths: [String]
+    ) async -> WorkspaceSliceRebaseFence {
+        var registrationGenerationsByFullPath: [String: UInt64] = [:]
+        var unresolvedPaths = Set<String>()
+
+        for rawPath in candidatePaths {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let standardized = StandardizedPath.absolute(trimmed)
+            #if DEBUG
+                if let task = debugSliceRebaseTasksByFullPath[standardized] {
+                    await task.value
+                }
+                if let debugGeneration = debugSliceRebaseRegistrationGenerationByFullPath[standardized] {
+                    registrationGenerationsByFullPath[standardized] = debugGeneration
+                }
+            #endif
+            guard standardized.hasPrefix("/") else {
+                unresolvedPaths.insert(trimmed)
+                continue
+            }
+            if let state = await workspaceFileContextStore.sliceRebasePathState(fullPath: standardized),
+               state.appliedIndexGeneration > 0
+            {
+                let summary = await workspaceFileContextStore.waitForSliceRebaseWorker(
+                    rootID: state.rootID,
+                    rootLifetimeID: state.rootLifetimeID,
+                    throughGeneration: state.appliedIndexGeneration
+                )
+                registrationGenerationsByFullPath[standardized] = max(
+                    registrationGenerationsByFullPath[standardized] ?? 0,
+                    summary?.generation ?? state.appliedIndexGeneration
+                )
+                if let summary, let workspaceManager, !summary.rebasedFiles.isEmpty,
+                   let worker = await workspaceFileContextStore.sliceRebaseWorkerIfStarted()
+                {
+                    for fileChange in summary.rebasedFiles where fileChange.fullPath == standardized {
+                        let oldText = fileChange.sourceSnapshot?.text ?? fileChange.loadedSnapshot.text
+                        let newText = fileChange.loadedSnapshot.text
+                        await workspaceManager.rebaseSlicesForFileAcrossTabs(
+                            fullPath: fileChange.fullPath,
+                            change: .init(
+                                filePath: fileChange.fullPath,
+                                source: fileChange.sourceSnapshot?.modificationTime ?? fileChange.loadedSnapshot.modificationTime,
+                                loaded: fileChange.loadedSnapshot.modificationTime
+                            ),
+                            asyncTransform: { _, currentRanges in
+                                await worker.rebaseRangesOffMain(
+                                    oldText: oldText,
+                                    newText: newText,
+                                    oldRanges: currentRanges
+                                )
+                            }
+                        )
+                    }
+                }
+            } else if registrationGenerationsByFullPath[standardized] == nil {
+                registrationGenerationsByFullPath[standardized] = 0
+            }
+        }
+
+        return WorkspaceSliceRebaseFence(
+            registrationGenerationsByFullPath: registrationGenerationsByFullPath,
+            unresolvedCandidatePaths: unresolvedPaths
+        )
+    }
+
+    func isSliceRebaseFenceCurrent(_ fence: WorkspaceSliceRebaseFence) -> Bool {
+        guard fence.unresolvedCandidatePaths.isEmpty else { return false }
+        #if DEBUG
+            for (fullPath, capturedGeneration) in fence.registrationGenerationsByFullPath {
+                if debugSliceRebaseTasksByFullPath[fullPath] != nil {
+                    return false
+                }
+                if let debugGen = debugSliceRebaseRegistrationGenerationByFullPath[fullPath],
+                   debugGen != capturedGeneration
+                {
+                    return false
+                }
+            }
+        #endif
+        return true
+    }
+
+    private func installStoredSelection(_ stored: StoredSelection) {
+        let normalizedPaths = stored.selectedPaths.map(StandardizedPath.absolute)
+        let normalizedSlices = StoredSelectionPathNormalization.standardizedSlices(stored.slices)
+        let next = StoredSelection(
+            selectedPaths: normalizedPaths,
+            manualCodemapPaths: stored.manualCodemapPaths.map(StandardizedPath.absolute),
+            slices: normalizedSlices,
+            codemapAutoEnabled: stored.codemapAutoEnabled
+        )
+        storedSelection = next
+        if codemapAutoEnabled != next.codemapAutoEnabled {
+            codemapAutoEnabled = next.codemapAutoEnabled
+        }
+        selectedFiles = normalizedPaths.map { path in
+            let root = rootFolders.first {
+                path == $0.standardizedFullPath || path.hasPrefix($0.standardizedFullPath + "/")
+            }
+            let relative = root.map { relativePath(of: path, under: $0.standardizedFullPath) }
+                ?? (path as NSString).lastPathComponent
+            return WorkspaceSelectedFile(
+                id: stableFileID(forStandardizedPath: path),
+                fullPath: path,
+                relativePath: relative
+            )
+        }
+        var nextSlicesByID: [UUID: [LineRange]] = [:]
+        for (path, ranges) in normalizedSlices where !ranges.isEmpty {
+            nextSlicesByID[stableFileID(forStandardizedPath: path)] = ranges
+        }
+        if selectionSlicesByFileID != nextSlicesByID {
+            selectionSlicesByFileID = nextSlicesByID
+        }
+        bumpSelectionStateRevision()
+    }
+
+    private func stableFileID(forStandardizedPath standardizedPath: String) -> UUID {
+        if let existing = fileIDsByStandardizedPath[standardizedPath] {
+            return existing
+        }
+        let created = UUID()
+        fileIDsByStandardizedPath[standardizedPath] = created
+        return created
+    }
+
+    private func relativePath(of standardizedFullPath: String, under standardizedRootPath: String) -> String {
+        guard standardizedFullPath.hasPrefix(standardizedRootPath + "/") else {
+            return (standardizedFullPath as NSString).lastPathComponent
+        }
+        return StandardizedPath.relative(String(standardizedFullPath.dropFirst(standardizedRootPath.count + 1)))
+    }
+
+    private func bumpSelectionStateRevision() {
+        selectionStateRevision &+= 1
+    }
+
+    // MARK: - Diagnostics & Testing Hooks
+
+    func restorePerfLoadedTreeCounts() -> RestorePerfLoadedTreeCounts {
+        RestorePerfLoadedTreeCounts(
+            rootCount: rootFolders.count,
+            folderCount: 0,
+            fileCount: 0
+        )
+    }
+
+    #if DEBUG
+        var currentTabIDForDebugOwnerTrace: UUID? {
+            currentTabID
+        }
+
+        func setRootLoadDidAttachRootShellHandler(_ handler: (@Sendable (String, UUID) async -> Void)?) {
+            rootLoadDidAttachRootShellHandler = handler
+        }
+
+        func setRootTeardownWillUnloadStoreRootHandler(_ handler: (@Sendable (String, UUID) async -> Void)?) {
+            rootTeardownWillUnloadStoreRootHandler = handler
+        }
+
+        func waitForPendingPresentationTasks() async {}
+
+        func debugRegisterSliceRebaseTask(
+            fullPath: String,
+            operation: @escaping @MainActor () async -> Void
+        ) {
+            let standardized = StandardizedPath.absolute(fullPath)
+            debugSliceRebaseTasksByFullPath[standardized]?.cancel()
+            debugSliceRebaseRegistrationGenerationByFullPath[standardized, default: 0] &+= 1
+            let task = Task { [weak self] in
+                await operation()
+                self?.debugSliceRebaseTasksByFullPath.removeValue(forKey: standardized)
+            }
+            debugSliceRebaseTasksByFullPath[standardized] = task
+        }
+
+        func debugApplyEditsRebaseProbePathSnapshot(
+            fullPath: String,
+            rootID _: UUID
+        ) -> ApplyEditsRebaseProbePathSnapshot {
+            let standardized = StandardizedPath.absolute(fullPath)
+            return ApplyEditsRebaseProbePathSnapshot(
+                handledGeneration: 0,
+                registrationGeneration: debugSliceRebaseRegistrationGenerationByFullPath[standardized, default: 0],
+                hasPendingRebaseTask: debugSliceRebaseTasksByFullPath[standardized] != nil
+            )
+        }
+
+        func debugWaitForAppliedIndexGeneration(
+            rootID: UUID,
+            targetGeneration: UInt64,
+            deadline _: ContinuousClock.Instant
+        ) async -> Bool {
+            _ = await workspaceFileContextStore.waitForSliceRebaseWorker(
+                rootID: rootID,
+                throughGeneration: targetGeneration
+            )
+            return true
+        }
+
+        func appliedIndexProjectionDiagnosticsSnapshot() -> AppliedIndexProjectionDiagnosticsSnapshot {
+            AppliedIndexProjectionDiagnosticsSnapshot(
+                handledEventCount: 0,
+                handledGenerationByRootID: [:],
+                directFileIDLookupCount: 0,
+                directFolderIDLookupCount: 0,
+                directIDLookupMissCount: 0,
+                canonicalResyncCount: 0,
+                indexRebuildCount: 0,
+                indexRebuildTotalDurationMS: 0,
+                indexRebuildTraversalDurationMS: 0,
+                indexRebuildVisitedFolderCount: 0,
+                indexRebuildVisitedFileCount: 0
+            )
+        }
+    #endif
 }

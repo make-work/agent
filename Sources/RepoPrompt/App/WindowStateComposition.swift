@@ -229,7 +229,7 @@ enum WindowStateCompositionFactory {
             WorkspaceRootLoadFieldHooks.install(AppWorkspaceRootLoadFieldProvider())
             WorkspaceApplyEditsRebaseProbeHooks.install(AppWorkspaceApplyEditsRebaseProbeRecorder())
         #endif
-        // 1) Workspace file context store + visible file-tree UI adapter
+        // 1) Workspace file context store + thin root/selection facade
         let workspaceResources = AgentHostWorkspaceResources(
             files: injectedWorkspaceFileContextStore ?? AgentHostWorkspaceResources.makeFiles(),
             contexts: domainRuntime?.contextStore
@@ -480,9 +480,6 @@ enum WindowStateCompositionFactory {
             #else
                 return false
             #endif
-        }
-        workspaceFilesViewModel.setSessionWorktreeBindingStatesProvider { [weak agentModeViewModel] sessionIDs in
-            agentModeViewModel?.worktreeBindingStates(forAgentSessionIDs: sessionIDs) ?? [:]
         }
 
         #if DEBUG
