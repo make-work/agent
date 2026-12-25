@@ -752,18 +752,19 @@ package final class AgentSessionPersistenceRuntime {
     /// Quit only. A chat's drain saves after its provider has exited, so a provider that hangs
     /// would lose the chat's last messages. Write what each chat has without waiting for that.
     package func finishSavesForQuit() async {
-        await withTaskGroup(of: Void.self) { group in
-            for session in sessions.values {
-                guard let sessionID = session.activeAgentSessionID else { continue }
-                group.addTask { @MainActor [self] in
-                    while queue.inFlightSessionIDs.contains(sessionID) {
-                        await waitForInFlightSave(sessionID: sessionID)
-                    }
-                    guard session.isDirty, sessions[session.tabID] === session,
-                          scope?.store.deletionStatus(sessionID) == .live else { return }
-                    await flushSave(for: session.tabID)
+        let saves = sessions.values.compactMap { session -> Task<Void, Never>? in
+            guard let sessionID = session.activeAgentSessionID else { return nil }
+            return Task { [self] in
+                while queue.inFlightSessionIDs.contains(sessionID) {
+                    await waitForInFlightSave(sessionID: sessionID)
                 }
+                guard session.isDirty, sessions[session.tabID] === session,
+                      scope?.store.deletionStatus(sessionID) == .live else { return }
+                await flushSave(for: session.tabID)
             }
+        }
+        for save in saves {
+            await save.value
         }
     }
 
