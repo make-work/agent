@@ -527,7 +527,6 @@ package final class AgentSessionDraftRuntime {
 
 package extension AgentTabSession {
     /// Removes the rows of messages that go back to the composer. Left here they would look sent.
-    @MainActor
     @discardableResult
     func withdrawUnsentRows(_ ids: Set<UUID>) -> Bool {
         let rows = items.indices.filter { ids.contains(items[$0].id) && items[$0].kind == .user && !items[$0].hasNonLocalProvenance }
