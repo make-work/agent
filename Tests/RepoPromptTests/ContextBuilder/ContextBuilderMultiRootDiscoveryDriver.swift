@@ -351,7 +351,7 @@ import XCTest
             let network = ServerNetworkManager.shared
             let server = try BootstrapSocketConnectionManager(
                 connectionID: id, sessionToken: token, clientPid: Int(getpid()), observedKernelPeerPID: Int(peerPID),
-                clientName: name, purpose: purpose, codeMapsDisabled: true, connectedFD: descriptors[0], parentManager: network
+                clientName: name, purpose: purpose, connectedFD: descriptors[0], parentManager: network
             )
             descriptors[0] = -1
             let transport = try UnixSocketMCPTransport(connectedFD: descriptors[1], connectionID: id, correlationConnectionID: token)

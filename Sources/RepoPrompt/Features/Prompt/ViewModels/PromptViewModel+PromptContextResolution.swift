@@ -719,8 +719,6 @@ extension PromptViewModel {
         return OraclePromptPackaging.resolvedContext(
             preset: chatPreset,
             tree: fileTreeOptionForChat,
-            codeMaps: codeMapUsageForChat,
-            codeMapsDisabled: codeMapsGloballyDisabled,
             git: git
         )
     }

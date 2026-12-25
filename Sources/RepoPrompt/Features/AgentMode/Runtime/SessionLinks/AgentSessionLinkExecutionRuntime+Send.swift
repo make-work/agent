@@ -162,8 +162,7 @@ extension AgentSessionLinkExecutionRuntime {
     ) -> [String] {
         let agent = destination ?? session.selectedAgent
         let prompt = SystemPromptService.agentModePrompt(
-            agentKind: agent, taskLabelKind: session.mcpControlContext?.taskLabelKind,
-            codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
+            agentKind: agent, taskLabelKind: session.mcpControlContext?.taskLabelKind
         )
         let packagedPrompt = agent.usesClaudeNativeRuntime
             ? ClaudeCompatiblePluginBridge.providerBoundUserMessage("", instructions: prompt, delivery: ClaudeAgentToolPreferences.agentModePromptDelivery()) : ""

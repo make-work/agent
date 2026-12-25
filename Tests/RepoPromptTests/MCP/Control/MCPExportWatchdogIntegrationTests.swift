@@ -7691,7 +7691,6 @@ import XCTest
                 observedKernelPeerPID: Int(getpid()),
                 clientName: clientName,
                 purpose: .unknown,
-                codeMapsDisabled: false,
                 connectedFD: socketFDs[1],
                 parentManager: networkManager
             )

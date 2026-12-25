@@ -22,7 +22,6 @@ Continue your current workflow using \(toolDesc) instead of built-in alternative
 | Search paths/content | \(variant == .cli ? "`search`" : "`file_search`") | grep, find, Glob |
 | Read file (whole or sliced) | \(variant == .cli ? "`read`" : "`read_file`") | cat, head, Read |
 | Directory tree | \(variant == .cli ? "`tree`" : "`get_file_tree`") | ls, find |
-| Signatures / overview | \(variant == .cli ? "`structure`" : "`get_code_structure`") | reading whole files |
 | Edit file | \(variant == .cli ? "`edit`" : "`apply_edits`") | sed, Edit |
 | Create / delete / move | \(variant == .cli ? "`file`" : "`file_actions`") | touch, rm, mv, Write |
 | Git status / diff / log / blame | `git` | shelling out for analysis |
@@ -31,7 +30,7 @@ Continue your current workflow using \(toolDesc) instead of built-in alternative
 
 | Tool | Use for |
 |------|---------|
-| `manage_selection` | Curate the file set used by chat, builder, and exports. Refresh before each planning call. Modes: `full`, `slices`, `codemap_only`. |
+| `manage_selection` | Curate the file set used by chat, builder, and exports. Refresh before each planning call. Modes: `full`, `slices`. |
 | `workspace_context` | Snapshot current prompt + selection + token budget; also exports. |
 | `prompt` | Read/set the shared prompt; list or select copy presets. |
 | `context_builder` | Heavy discovery sub-agent — describe the task, it curates files + rewrites the prompt. `response_type`: `clarify` / `plan` / `question` / `review`. Pass `export_response:true` to hand the result to a child agent. |

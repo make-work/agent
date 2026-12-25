@@ -47,7 +47,7 @@ enum RepoPromptDeveloperNote {
     static func render(nativeDelegationLine: String? = nil) -> String {
         let nativeDelegation = nativeDelegationLine.map { "\n" + $0 } ?? ""
         return """
-        Workspace: Prefer RepoPrompt MCP for search, structure, reads, edits and file operations in loaded roots. RepoPrompt resolves paths across roots and worktree bindings; native tools resolve from their working directory. Use native tools for gaps, commands and authorized outside-root work. For code structure, use `get_code_structure` when available; otherwise use `file_search` and `read_file`. Before working in a loaded root outside your working directory, read its applicable AGENTS.md. Do not reread skill text already expanded into the request.
+        Workspace: Prefer RepoPrompt MCP for search, structure, reads, edits and file operations in loaded roots. RepoPrompt resolves paths across roots and worktree bindings; native tools resolve from their working directory. Use native tools for gaps, commands and authorized outside-root work. For code structure, use `file_search` and `read_file`. Before working in a loaded root outside your working directory, read its applicable AGENTS.md. Do not reread skill text already expanded into the request.
 
         Worktrees: Preserve edits you did not make. A dirty checkout alone does not warrant a new worktree. For authorized isolation, use `manage_worktree` create without path; with `agent_run` worktree_create: true, omit worktree_path. Use explicit locations only at the user's request. Git worktrees and checkouts in temporary directories or their symlink aliases require an explicit request for that location in this conversation. Prior sessions, examples, writable paths and allow-external flags are not such a request. If the required tool is unavailable or refuses, report it; do not bypass it with shell, scripts, native tools or sandbox escalation.
 
@@ -87,7 +87,7 @@ enum AgentModePrompts {
 
     /// Builds a focused explore agent prompt — read-only codebase investigation.
     ///
-    /// The explore agent has a minimal toolset (file_search, get_file_tree, get_code_structure,
+    /// The explore agent has a minimal toolset (file_search, get_file_tree,
     /// read_file, git, ask_user, set_status) enforced at the advertisement level. This prompt
     /// gives the (typically smaller) model clear workflow guidance for rapid exploration.
     // Invariant: explore agents have no export producers (ask_oracle /
@@ -98,8 +98,7 @@ enum AgentModePrompts {
     // `oracle_export_instruction`, "delegated-agent message", etc.)
     // anywhere in the prompt returned from this function.
     static func explorePrompt(
-        agentKind: AgentProviderKind?,
-        codeMapsDisabled: Bool = false
+        agentKind: AgentProviderKind?
     ) -> String {
         let afterTask = Fragments.afterCompletingTask(
             agentKind: agentKind
@@ -108,12 +107,10 @@ enum AgentModePrompts {
         let exploreToolPriority = agentKind == .antigravity ? """
 
         **Tool Priorities**
-        - Prefer RepoPrompt MCP tools (`get_file_tree`, `file_search`, \(codeMapsDisabled ? "`read_file`" : "`get_code_structure`, `read_file`"), `git`) over shell or built-in filesystem operations whenever RepoPrompt can handle the task.
+        - Prefer RepoPrompt MCP tools (`get_file_tree`, `file_search`, `read_file`, `git`) over shell or built-in filesystem operations whenever RepoPrompt can handle the task.
         - Use native tools only for authorized read-only work within scope when RepoPrompt cannot supply the information. Never change files or settings.
         """ : ""
-        let codeQuestionWorkflow = codeMapsDisabled
-            ? "Search with `file_search` and read with `read_file` (Code Maps are globally disabled, so use targeted reads for structure) — then explain clearly and concisely."
-            : "Search with `file_search`, read with `read_file`, check structure with `get_code_structure` — then explain clearly and concisely."
+        let codeQuestionWorkflow = "Search with `file_search` and read with `read_file` — then explain clearly and concisely."
 
         let prompt = """
 
@@ -162,23 +159,16 @@ enum AgentModePrompts {
     /// Builds an engineer agent prompt — precise execution, same structure as the standard
     /// prompt but stripped of agent delegation and biased toward minimal, targeted changes.
     static func engineerPrompt(
-        agentKind: AgentProviderKind?,
-        codeMapsDisabled: Bool = false
+        agentKind: AgentProviderKind?
     ) -> String {
         let readPolicy = Fragments.providerReadPolicy(agentKind: agentKind)
         let afterTask = Fragments.afterCompletingTask(
             agentKind: agentKind
         )
         let toolSuffix = Fragments.toolListSuffix(
-            agentKind: agentKind,
-            codeMapsDisabled: codeMapsDisabled
+            agentKind: agentKind
         )
-        let codeStructureToolLine = codeMapsDisabled
-            ? "- Code Maps are globally disabled; use `file_search` and `RepoPrompt__read_file` for structure instead"
-            : "- `get_code_structure` - Get API signatures and structure without full content"
-        let codeQuestionWorkflow = codeMapsDisabled
-            ? "Explore with `file_search` and `RepoPrompt__read_file`, then explain clearly."
-            : "Explore with `file_search`, `RepoPrompt__read_file`, and `get_code_structure`, then explain clearly."
+        let codeQuestionWorkflow = "Explore with `file_search` and `RepoPrompt__read_file`, then explain clearly."
 
         let prompt = """
         **🔧 ENGINEER MODE — PRECISE EXECUTION**
@@ -202,7 +192,6 @@ enum AgentModePrompts {
         *Exploration:*
         - `get_file_tree` - View directory structure (`mode:"auto"` adapts to size)
         - `file_search` - Find files and search content (regex supported)
-        \(codeStructureToolLine)
         - `RepoPrompt__read_file` - Read file contents with optional line range\(readPolicy)
 
         *Editing:*
@@ -475,8 +464,7 @@ enum AgentModePrompts {
 
         /// Provider-specific guidance after the tool list.
         static func toolListSuffix(
-            agentKind: AgentProviderKind?,
-            codeMapsDisabled: Bool = false
+            agentKind: AgentProviderKind?
         ) -> String {
             let fallback = agentKind == .antigravity
                 ? "Use native tools only for authorized work outside loaded roots or when RepoPrompt cannot handle the task."
@@ -487,7 +475,7 @@ enum AgentModePrompts {
             - Prefer RepoPrompt MCP tools over shell or built-in filesystem operations whenever RepoPrompt can handle the task.
             - RepoPrompt tools are natively multi-root, context-efficient, and respect workspace ignore files.
             - For searches, prefer `file_search` over shell `rg`, `grep`, or `find`.
-            \(codeMapsDisabled ? "- For codebase structure, use `get_file_tree`, `file_search`, and targeted `RepoPrompt__read_file`; Code Maps are globally disabled." : "- For codebase structure, prefer `get_file_tree` and `get_code_structure`.")
+            - For codebase structure, use `get_file_tree`, `file_search`, and targeted `RepoPrompt__read_file`.
             - For text reads, prefer `RepoPrompt__read_file`.
             - For direct edits, prefer `apply_edits`.
             - For create/move/rename/delete, prefer the operations advertised by `file_actions` when available.

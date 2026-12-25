@@ -534,8 +534,7 @@ final class AgentSessionProviderInputRuntime {
         // Create agent message with system prompt for interactive assistance
         let systemPrompt = SystemPromptService.agentModePrompt(
             agentKind: session.selectedAgent,
-            taskLabelKind: session.mcpControlContext?.taskLabelKind,
-            codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
+            taskLabelKind: session.mcpControlContext?.taskLabelKind
         )
         return AgentMessage(systemPrompt: systemPrompt, userMessage: fullMessage, resumeSessionID: resumeSessionID)
     }

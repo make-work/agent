@@ -2719,7 +2719,7 @@ private final class ExecutionCounter: @unchecked Sendable {
             let server = try BootstrapSocketConnectionManager(
                 connectionID: id, sessionToken: token, clientPid: Int(peerPID),
                 observedKernelPeerPID: Int(peerPID), clientName: clientName,
-                purpose: .unknown, codeMapsDisabled: true, connectedFD: descriptors[0], parentManager: network
+                purpose: .unknown, connectedFD: descriptors[0], parentManager: network
             )
             descriptors[0] = -1
             let transport = try UnixSocketMCPTransport(connectedFD: descriptors[1], connectionID: id, correlationConnectionID: token)

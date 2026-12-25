@@ -374,10 +374,6 @@ extension ServerNetworkManager {
             runBindingTicket: runBindingTicket, observedKernelPeerPID: observedKernelPeerPID
         )
 
-        // Do not block first-frame MCP startup on MainActor/global settings during bootstrap.
-        // The instructions resource path reads the live Code Maps setting later; defaulting
-        // the initial server instructions to enabled keeps CLI initialize responsive.
-        let codeMapsDisabled = false
         return try BootstrapSocketConnectionManager(
             connectionID: connectionID,
             sessionToken: sessionToken,
@@ -385,7 +381,6 @@ extension ServerNetworkManager {
             observedKernelPeerPID: observedKernelPeerPID,
             clientName: clientName,
             purpose: purpose,
-            codeMapsDisabled: codeMapsDisabled,
             connectedFD: clientFD,
             parentManager: self
         )

@@ -1485,8 +1485,7 @@ extension CodexAgentModeCoordinator {
         let selection = effectiveCodexSelection(for: session)
         let basePrompt = SystemPromptService.agentModePrompt(
             agentKind: .codexExec,
-            taskLabelKind: session.mcpControlContext?.taskLabelKind,
-            codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
+            taskLabelKind: session.mcpControlContext?.taskLabelKind
         )
         let developerInstructions = Self.codexDeveloperInstructionPlan(for: session)
         let resumeCandidate = Self.codexResumeCandidate(
