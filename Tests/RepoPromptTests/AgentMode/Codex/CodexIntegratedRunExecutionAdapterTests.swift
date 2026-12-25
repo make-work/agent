@@ -270,13 +270,19 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
     }
 
     func testAdmissionCoalescesAsyncChecksCachesSuccessAndRetriesOnlyExplicitly() async throws {
-        var loads = 0
-        var release: CheckedContinuation<String?, Never>?
+        struct LoadState {
+            var loads = 0
+            var release: CheckedContinuation<String?, Never>?
+        }
+        let state = OSAllocatedUnfairLock(initialState: LoadState())
         let probe = CodexComputerUseWorkflow.RuntimeAdmissionPreflight(load: {
-            loads += 1
-            if loads == 1 { return "transient version-probe failure" }
+            let count = state.withLock { current -> Int in
+                current.loads += 1
+                return current.loads
+            }
+            if count == 1 { return "transient version-probe failure" }
             return await withCheckedContinuation { continuation in
-                release = continuation
+                state.withLock { $0.release = continuation }
             }
         })
         XCTAssertEqual(probe.cachedMessage, CodexComputerUseWorkflow.checkingRuntimeMessage)
@@ -284,9 +290,11 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertEqual(failure, "transient version-probe failure")
         XCTAssertEqual(probe.cachedMessage, failure)
         probe.startIfNeeded()
-        XCTAssertEqual(loads, 1, "UI reads must not retry failed probes")
+        XCTAssertEqual(state.withLock { $0.loads }, 1, "UI reads must not retry failed probes")
         let retry = Task { await probe.check() }
-        try await AsyncTestWait.waitUntil("runtime admission reaches suspended check", timeout: 3) { release != nil }
+        try await AsyncTestWait.waitUntil("runtime admission reaches suspended check", timeout: 3) {
+            state.withLock { $0.release != nil }
+        }
         // MainActor remains responsive while the shared preflight is suspended.
         XCTAssertEqual(probe.cachedMessage, failure)
         var secondCallerEntered = false
@@ -295,8 +303,13 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             return await probe.check()
         }
         try await AsyncTestWait.waitUntil("second MainActor caller enters the shared check", timeout: 3) { secondCallerEntered }
-        XCTAssertEqual(loads, 2, "Both callers must share the still-suspended load")
-        release?.resume(returning: nil)
+        XCTAssertEqual(state.withLock { $0.loads }, 2, "Both callers must share the still-suspended load")
+        let continuation = state.withLock { current -> CheckedContinuation<String?, Never>? in
+            let pending = current.release
+            current.release = nil
+            return pending
+        }
+        continuation?.resume(returning: nil)
         let retryMessage = await retry.value
         let coalescedMessage = await coalesced.value
         XCTAssertNil(retryMessage)
@@ -304,7 +317,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertNil(probe.cachedMessage)
         let cached = await probe.check()
         XCTAssertNil(cached)
-        XCTAssertEqual(loads, 2, "Successful admission must not repeatedly resolve or hash the runtime")
+        XCTAssertEqual(state.withLock { $0.loads }, 2, "Successful admission must not repeatedly resolve or hash the runtime")
     }
 
     func testPreflightUsesCapturedInterpreterEnvironmentAndChecksSignatureOffMain() async throws {
@@ -427,7 +440,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
 
     func testControllerUsesUserReviewWithoutElevatingSandbox() async throws {
         for (enabled, path, expected) in [(true, Optional("/fake/SkyComputerUseClient"), CodexAgentToolPreferences.ApprovalPolicy.onRequest), (false, Optional("/fake/SkyComputerUseClient"), .never)] {
-            let options = CodexNativeSessionController.Options.agentModeDefault(approvalPolicyProvider: { .never }, sandboxModeProvider: { .readOnly }, approvalReviewerProvider: { .autoReview }, computerUseEnabledProvider: { enabled }, computerUseClientPathProvider: { path }, mcpServerEntriesProvider: { [] })
+            let options = CodexNativeSessionController.Options.agentModeDefault(approvalPolicyProvider: { .never }, sandboxModeProvider: { .readOnly }, approvalReviewerProvider: { .autoReview }, computerUseEnabled: enabled, computerUseClientPathProvider: { path }, mcpServerEntriesProvider: { [] })
             let controller = makeController(options: options)
             let policy = try await controller.test_computerUseApprovalPolicy()
             XCTAssertEqual(policy.0, expected)
@@ -439,10 +452,8 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
 
     func testElicitationUnderStricterPolicyIsEmittedNotAutoaccepted() async throws {
         for server in ["computer-use", "Not\(ownServer)"] {
-            var armed = true
-            let controller = makeController(options: .agentModeDefault(approvalPolicyProvider: { .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { armed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
+            let controller = makeController(options: .agentModeDefault(approvalPolicyProvider: { .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabled: true, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
             _ = try await controller.test_computerUseApprovalPolicy()
-            armed = false
             var events = controller.events.makeAsyncIterator()
             await controller.test_handleServerRequest(receipt: .fixture(.int(42)), method: "mcpServer/elicitation/request", params: ["serverName": .string(server), "threadId": .string("thread"), "turnId": .string("turn"), "message": .string("Allow computer interaction?"), "requestedSchema": .object(["type": .string("object"), "properties": .object([:])])])
             guard case let .mcpElicitationRequest(request) = await events.next() else {
@@ -508,11 +519,9 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             )
             await client.updateProcessLaunchPolicy(featurePolicy: .defaultDisabled, modelReasoningSummary: nil)
             try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await client.startIfNeeded() }
-            var armed = enabled
-            let controller = CodexNativeSessionController(client: client, runID: UUID(), tabID: UUID(), windowID: 1, workspacePaths: .uniform(nil), options: .agentModeDefault(approvalPolicyProvider: { fullAccess ? .never : .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { armed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
+            let controller = CodexNativeSessionController(client: client, runID: UUID(), tabID: UUID(), windowID: 1, workspacePaths: .uniform(nil), options: .agentModeDefault(approvalPolicyProvider: { fullAccess ? .never : .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabled: enabled, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
             _ = try await controller.test_computerUseApprovalPolicy()
             try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await client.startIfNeeded() }
-            armed = false
             if revoked { controller.revokeComputerUseAutoApproval() }
             var params: [String: CodexJSONValue] = ["toolName": .string(tool), "threadId": .string("thread"), "turnId": .string("turn"), "message": .string("Approve app tool call?"), "requestedSchema": .object(["type": .string("object"), "properties": .object([:])])]
             if let server { params["serverName"] = .string(server) }
@@ -543,8 +552,8 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         for armed in [true, false] {
             let options = CodexNativeSessionController.Options.agentModeDefault(
                 approvalPolicyProvider: { .never }, sandboxModeProvider: { .dangerFullAccess },
-                approvalReviewerProvider: { .autoReview }, capabilitiesProvider: { ordinaryCapabilities },
-                computerUseEnabledProvider: { armed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" },
+                approvalReviewerProvider: { .autoReview }, capabilities: ordinaryCapabilities,
+                computerUseEnabled: armed, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" },
                 mcpServerEntriesProvider: { [] }
             )
             let controller = makeController(options: options, requestExecutor: { _, _, _ in ["config": [:]] })
@@ -612,7 +621,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             session.codexControllerFeatureState = .init(computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false, capabilities: .init(appsEnabled: false, pluginsEnabled: false, mcpElicitationEnabled: true, toolSuggestionsEnabled: false))
             let controller = CodexNativeSessionController(
                 client: client, runID: runID, tabID: session.tabID, windowID: 1, workspacePaths: .uniform(nil),
-                options: .agentModeDefault(approvalPolicyProvider: { fullAccess ? .never : .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { true }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] })
+                options: .agentModeDefault(approvalPolicyProvider: { fullAccess ? .never : .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabled: true, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] })
             )
             session.codexController = controller
             addTeardownBlock { await controller.shutdown() }
@@ -694,10 +703,8 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
     }
 
     func testPermissionRequestIsSurfacedAndCannotBeRememberedOrSurviveTeardown() async throws {
-        var armed = true
-        let controller = makeController(options: .agentModeDefault(approvalPolicyProvider: { .never }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { armed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
+        let controller = makeController(options: .agentModeDefault(approvalPolicyProvider: { .never }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabled: true, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
         _ = try await controller.test_computerUseApprovalPolicy()
-        armed = false
         var events = controller.events.makeAsyncIterator()
         await controller.test_handleServerRequest(receipt: .fixture(.int(42)), method: "item/permissions/requestApproval", params: ["threadId": .string("thread"), "turnId": .string("turn"), "itemId": .string("permission-item"), "cwd": .string("/tmp"), "reason": .string("Allow computer interaction?"), "permissions": .object(["network": .object(["enabled": .bool(true)])])])
         guard case let .permissionsRequest(request) = await events.next() else {
@@ -781,9 +788,16 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         proposed["features.computer_use"] = false
         let baseMap = CodexOverrides.appServerMCPServerMap(entries: [entry], policy: .enableSelected(enabledNormalizedNames: [], repoPromptNormalizedName: MCPIntegrationHelper.repoPromptMCPServerName, exceptBroken: []))
         XCTAssertEqual(baseMap["mcp_servers.computer-use.enabled"] as? Bool, false)
-        var options = CodexNativeSessionController.Options.agentModeDefault(computerUseEnabledProvider: { false }, computerUseClientPathProvider: { nil }, mcpServerEntriesProvider: { [entry] })
+        var options = CodexNativeSessionController.Options.agentModeDefault(
+            computerUseEnabled: false,
+            computerUseClientPathProvider: { nil },
+            mcpServerEntriesProvider: { [MCPIntegrationHelper.CodexServerEntry(rawName: "computer-use", normalizedName: "computer-use", cliPathComponent: "computer-use")] }
+        )
         let supplied = proposed
-        options.configOverridesProvider = { supplied }
+        let suppliedData = try JSONSerialization.data(withJSONObject: supplied)
+        options.configOverridesProvider = {
+            (try? JSONSerialization.jsonObject(with: suppliedData)) as? [String: Any] ?? [:]
+        }
         let requests = OffStartupRequestRecorder()
         let controller = makeController(options: options, requestExecutor: { method, _, _ in
             requests.record(method)
@@ -802,7 +816,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         for optedIn in [false, true] {
             CodexComputerUseWorkflow.setEnabledForTesting(optedIn)
             let requests = OffStartupRequestRecorder()
-            let controller = makeController(options: .agentModeDefault(computerUseEnabledProvider: { false }, mcpServerEntriesProvider: { [] }), requestExecutor: { method, _, _ in
+            let controller = makeController(options: .agentModeDefault(computerUseEnabled: false, mcpServerEntriesProvider: { [] }), requestExecutor: { method, _, _ in
                 requests.record(method)
                 throw CodexAppServerClient.ClientError.invalidResponse
             })
@@ -896,7 +910,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
     }
 
     func testArmedEffectiveLayerCollisionAtControllerBoundary() async throws {
-        let controller = makeController(options: .agentModeDefault(computerUseEnabledProvider: { true }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }), requestExecutor: { method, params, _ in
+        let controller = makeController(options: .agentModeDefault(computerUseEnabled: true, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }), requestExecutor: { method, params, _ in
             XCTAssertEqual(method, "config/read")
             XCTAssertEqual(params?["includeLayers"] as? Bool, false)
             // No owned-file entry: this represents trusted project/managed configuration.
@@ -912,17 +926,20 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
     }
 
     func testReadinessCannotEnableCompanionAfterPermissivePolicyDecision() async throws {
-        var pathReads = 0
-        let options = CodexNativeSessionController.Options.agentModeDefault(approvalPolicyProvider: { .never }, sandboxModeProvider: { .dangerFullAccess }, approvalReviewerProvider: { .autoReview }, computerUseEnabledProvider: { true }, computerUseClientPathProvider: {
-            pathReads += 1
-            return pathReads == 1 ? nil : "/fake/SkyComputerUseClient"
+        let pathReads = OSAllocatedUnfairLock(initialState: 0)
+        let options = CodexNativeSessionController.Options.agentModeDefault(approvalPolicyProvider: { .never }, sandboxModeProvider: { .dangerFullAccess }, approvalReviewerProvider: { .autoReview }, computerUseEnabled: true, computerUseClientPathProvider: {
+            let read = pathReads.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            return read == 1 ? nil : "/fake/SkyComputerUseClient"
         }, mcpServerEntriesProvider: { [] })
         let controller = makeController(options: options, requestExecutor: { _, _, _ in ["config": [:]] })
         do {
             _ = try await controller.test_computerUseStartupConfig()
             XCTFail("Missing readiness must abort, never downgrade scope")
         } catch {
-            XCTAssertEqual(pathReads, 1)
+            XCTAssertEqual(pathReads.withLock { $0 }, 1)
         }
         let policy = try await controller.test_computerUseApprovalPolicy()
         XCTAssertEqual(policy.0, .onRequest)
@@ -931,10 +948,13 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertEqual((config["mcp_servers.computer-use"] as? [String: Any])?["command"] as? String, "/fake/SkyComputerUseClient")
         await controller.shutdown()
 
-        var acceptedReads = 0
-        let frozen = makeController(options: .agentModeDefault(computerUseEnabledProvider: { true }, computerUseClientPathProvider: {
-            acceptedReads += 1
-            return acceptedReads == 1 ? "/accepted/SkyComputerUseClient" : nil
+        let acceptedReads = OSAllocatedUnfairLock(initialState: 0)
+        let frozen = makeController(options: .agentModeDefault(computerUseEnabled: true, computerUseClientPathProvider: {
+            let read = acceptedReads.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            return read == 1 ? "/accepted/SkyComputerUseClient" : nil
         }, mcpServerEntriesProvider: { [] }), requestExecutor: { _, _, _ in ["config": [:]] })
         let frozenConfig = try await frozen.test_computerUseStartupConfig()
         XCTAssertEqual((frozenConfig["mcp_servers.computer-use"] as? [String: Any])?["command"] as? String, "/accepted/SkyComputerUseClient")

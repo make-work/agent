@@ -16,7 +16,7 @@ import RepoPromptShared
 @MainActor
 extension CodexAgentModeCoordinator {
     func logCodex(_ message: @autoclosure () -> String) {
-        AgentModeViewModel.logCodexDebug(message())
+        CodexNativeSessionController.logCodexDebug(message())
     }
 
     func logCodexTranscriptOrdering(
@@ -575,7 +575,7 @@ extension CodexAgentModeCoordinator {
 
     private func snapshotToolKindIsCompatible(
         _ item: CodexNativeSessionController.ThreadSnapshot.ToolItemObservation,
-        execution: AgentModeViewModel.CodexNativeToolLivenessState.Execution
+        execution: AgentCodexNativeToolLivenessState.Execution
     ) -> Bool {
         let normalizedToolName = Self.normalizedExternalToolName(execution.toolName)
         return switch item.kind {
@@ -702,7 +702,7 @@ extension CodexAgentModeCoordinator {
             }
 
             if item.kind == .commandExecution {
-                let liveState: AgentModeViewModel.BashLiveExecutionState?
+                let liveState: AgentBashLiveExecutionState?
                 switch match.identity {
                 case .invocationID:
                     liveState = existingBashExecutionLookup(
@@ -864,7 +864,7 @@ extension CodexAgentModeCoordinator {
         now: Date
     ) -> Bool {
         let state = session.codexWatchdogState
-        let grace: AgentModeViewModel.CodexWatchdogState.ActiveTurnGrace
+        let grace: AgentCodexWatchdogState.ActiveTurnGrace
         if let existing = state.activeTurnGrace {
             guard existing.until > now else { return false }
             grace = existing

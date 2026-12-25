@@ -15,6 +15,10 @@ import RepoPromptShared
 
 @MainActor
 extension CodexAgentModeCoordinator {
+    typealias RunBooleanQuery = @MainActor (_ runID: UUID) -> Bool
+    typealias ActiveToolQuery = RunBooleanQuery
+    typealias ActiveAgentRunWaitQuery = RunBooleanQuery
+
     func scheduleCodexIdleShutdownIfNeeded(
         for session: AgentTabSession,
         reason: String,
@@ -714,7 +718,7 @@ extension CodexAgentModeCoordinator {
                                 expectedTurnID: authoritativeTurnIdentity.turnID
                             )
                         } catch {
-                            AgentModeViewModel.logCodexDebug(
+                            CodexNativeSessionController.logCodexDebug(
                                 "[AgentModeVM][CodexCancel] interrupt reconciliation failed: \(error.localizedDescription)"
                             )
                         }
@@ -722,7 +726,7 @@ extension CodexAgentModeCoordinator {
                         do {
                             _ = try await controller.reconcileAndInterruptCurrentTurn()
                         } catch {
-                            AgentModeViewModel.logCodexDebug(
+                            CodexNativeSessionController.logCodexDebug(
                                 "[AgentModeVM][CodexCancel] active-turn reconciliation failed: \(error.localizedDescription)"
                             )
                         }
@@ -898,8 +902,8 @@ extension CodexAgentModeCoordinator {
 }
 
 #if DEBUG
+    @MainActor
     extension CodexAgentModeCoordinator {
-        @MainActor
         func testSimulateRepoPromptToolCall(
             invocationID: UUID?,
             toolName: String,
@@ -909,7 +913,6 @@ extension CodexAgentModeCoordinator {
             handleCodexToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
         }
 
-        @MainActor
         func testSimulateRepoPromptToolResult(
             invocationID: UUID?,
             toolName: String,
@@ -928,7 +931,6 @@ extension CodexAgentModeCoordinator {
             )
         }
 
-        @MainActor
         func testFinalizePendingToolCalls(
             in session: AgentTabSession,
             turnStatus: CodexNativeSessionController.TurnStatus
@@ -936,7 +938,6 @@ extension CodexAgentModeCoordinator {
             finalizePendingToolCalls(in: session, turnStatus: turnStatus)
         }
 
-        @MainActor
         func testSimulateBashRunningUpdate(
             invocationID: UUID?,
             processID: String,

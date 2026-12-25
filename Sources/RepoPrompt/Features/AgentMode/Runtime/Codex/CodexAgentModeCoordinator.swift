@@ -16,18 +16,6 @@ import RepoPromptShared
 
 @MainActor
 final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
-    typealias CodexControllerFactory = (
-        _ runID: UUID,
-        _ tabID: UUID,
-        _ windowID: Int,
-        _ workspacePaths: CodexRuntimeWorkspacePaths,
-        _ permissionProfile: AgentProviderPermissionProfile,
-        _ taskLabelKind: AgentModelCatalog.TaskLabelKind?,
-        _ computerUseEnabled: Bool,
-        _ capabilities: CodexCapabilitySettings,
-        _ contextWindowSelection: CodexContextWindowPreferences.Selection
-    ) -> any CodexSessionControlling
-
     typealias ConnectionPolicyInstaller = AgentRunExecutionContracts.ConnectionPolicyInstaller
     typealias CodexRouteOwnerValidator = @MainActor (
         _ controller: any CodexSessionControlling,
@@ -35,8 +23,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         _ windowID: Int,
         _ tabID: UUID
     ) async -> Bool
-    typealias ActiveToolQuery = (_ runID: UUID) -> Bool
-    typealias ActiveAgentRunWaitQuery = (_ runID: UUID) -> Bool
+    typealias TerminalSessionBinder = @MainActor (AgentTabSession) -> AgentRunTerminalSessionBinding
     typealias ActiveAgentRunWaitDrain = AgentSessionRuntimeHost.CodexAgentRunWaitDrain
     typealias NativeToolLivenessState = AgentCodexNativeToolLivenessState
 
@@ -163,7 +150,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     private(set) var attachmentRuntime: AgentSessionAttachmentRuntime?
     private(set) var mcpRuntime: AgentSessionMCPRuntime?
     private(set) var terminalCommitBarrier: AgentRunTerminalCommitBarrier?
-    private(set) var terminalSessionBinder: (@MainActor (AgentTabSession) -> AgentRunTerminalSessionBinding)?
+    private(set) var terminalSessionBinder: TerminalSessionBinder?
     #if DEBUG
         var testWorkspaceResolutionFailurePublicationGate: (@Sendable () async -> Void)?
     #endif
@@ -190,8 +177,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     let activeToolQuery: ActiveToolQuery
     let activeAgentRunWaitQuery: ActiveAgentRunWaitQuery
     private(set) var activeAgentRunWaitDrain: ActiveAgentRunWaitDrain
+    private let featurePreferencesProvider: FeaturePreferencesProvider
     #if DEBUG
-        var testCodexSendObserverWaitEntered: (() -> Void)?
+        var testCodexSendObserverWaitEntered: (@MainActor () -> Void)?
     #endif
     let authRecovery: any CodexManagedAuthRecovering
     let codexHookApprovalSettings: any CodexHookApprovalSettingsProviding
@@ -288,7 +276,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         catalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink = NoopAgentSessionLinkCatalogEventSink(),
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
         initialLastUsedReasoningEffort: CodexReasoningEffort? = nil,
-        initialLastUsedReasoningEffortsByModelSlug: [String: CodexReasoningEffort] = [:]
+        initialLastUsedReasoningEffortsByModelSlug: [String: CodexReasoningEffort] = [:],
+        featurePreferencesProvider: @escaping FeaturePreferencesProvider = { CodexAgentModeCoordinator.liveFeaturePreferences() }
     ) {
         precondition(routingOwner == nil || routingOwner?.identity.routeID == windowID, "Bootstrap must use its originating host route")
         self.windowID = windowID
@@ -313,6 +302,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         self.activeToolQuery = activeToolQuery
         self.activeAgentRunWaitQuery = activeAgentRunWaitQuery
         self.activeAgentRunWaitDrain = activeAgentRunWaitDrain
+        self.featurePreferencesProvider = featurePreferencesProvider
         let watchdogConfiguration = CodexWatchdogConfiguration(
             leaseRoutingTimeoutMs: leaseRoutingTimeoutMs,
             idleShutdownDelayNanos: idleShutdownDelayNanos,
@@ -382,7 +372,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     func installTerminalCommitBarrier(
         _ barrier: AgentRunTerminalCommitBarrier,
-        terminalSessionBinder: @escaping @MainActor (AgentTabSession) -> AgentRunTerminalSessionBinding
+        terminalSessionBinder: @escaping TerminalSessionBinder
     ) {
         terminalCommitBarrier = barrier
         self.terminalSessionBinder = terminalSessionBinder
@@ -822,8 +812,12 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         return await computerUseRuntimePreflight()
     }
 
+    func featurePreferences() -> FeaturePreferences {
+        featurePreferencesProvider()
+    }
+
     func computerUseAdmissionMessage(session: AgentTabSession, checkRuntime: Bool = true) -> String? {
-        guard CodexComputerUseWorkflow.isEnabled else { return CodexComputerUseWorkflow.disabledMessage }
+        guard featurePreferences().computerUseEnabled else { return CodexComputerUseWorkflow.disabledMessage }
         guard session.selectedAgent == .codexExec, session.parentSessionID == nil,
               presentationRuntime.admissionAttachment(for: session) != nil,
               session.codexComputerUseOwnershipTransitionHolds.isEmpty,

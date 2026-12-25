@@ -184,7 +184,7 @@ extension CodexAgentModeCoordinator {
             }
             return nil
         case .goal:
-            guard CodexGoalSupport.isEnabled else {
+            guard featurePreferences().goalSupportEnabled else {
                 return CodexGoalSupport.disabledMessage
             }
             if runState.isActive,
@@ -213,7 +213,8 @@ extension CodexAgentModeCoordinator {
         argumentsText: String,
         session: AgentTabSession,
         selectedWorkflowForGoal: AgentWorkflowDefinition? = nil,
-        semanticRunStateForControlCommand: AgentSessionRunState? = nil
+        semanticRunStateForControlCommand: AgentSessionRunState? = nil,
+        includeBuiltInWorkflowCleanupGuidance: Bool? = nil
     ) async -> NativeSlashCommandExecutionResult {
         switch command {
         case .compact:
@@ -223,7 +224,8 @@ extension CodexAgentModeCoordinator {
                 argumentsText: argumentsText,
                 session: session,
                 selectedWorkflow: selectedWorkflowForGoal,
-                semanticRunState: semanticRunStateForControlCommand
+                semanticRunState: semanticRunStateForControlCommand,
+                includeBuiltInWorkflowCleanupGuidance: includeBuiltInWorkflowCleanupGuidance
             )
         case .computerUse:
             .failed("/computer-use starts a guided Codex turn and cannot be executed as a control-plane command.")
@@ -364,7 +366,8 @@ extension CodexAgentModeCoordinator {
         argumentsText: String,
         session: AgentTabSession,
         selectedWorkflow: AgentWorkflowDefinition?,
-        semanticRunState: AgentSessionRunState?
+        semanticRunState: AgentSessionRunState?,
+        includeBuiltInWorkflowCleanupGuidance: Bool? = nil
     ) async -> NativeSlashCommandExecutionResult {
         let effectiveRunState = semanticRunState ?? session.runState
         if let message = nativeSlashCommandAvailabilityMessage(
@@ -419,7 +422,7 @@ extension CodexAgentModeCoordinator {
                 let goal = try await controller.setThreadGoalStatus(.active)
                 return .succeeded("Resumed Codex goal: \(Self.shortObjective(goal.objective))")
             case let .setObjective(objective):
-                let includeBuiltInCleanupGuidance = GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance()
+                let includeBuiltInCleanupGuidance = includeBuiltInWorkflowCleanupGuidance ?? featurePreferences().showBuiltInWorkflowCleanupGuidance
                 let composition: GoalObjectiveComposition
                 switch Self.composeGoalObjective(
                     rawObjective: objective,
