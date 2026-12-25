@@ -230,6 +230,32 @@ package actor WorkspaceSliceRebaseWorker {
         }
     }
 
+    /// Waits off-main until `throughGeneration` is handled, returning all cached summaries
+    /// in `(afterGeneration ... throughGeneration]` in generation order.
+    package func waitForHandledSummaries(
+        rootID: UUID,
+        rootLifetimeID: UUID? = nil,
+        afterGeneration: UInt64,
+        throughGeneration targetGeneration: UInt64
+    ) async -> [WorkspaceSliceRebaseBatchSummary] {
+        guard !isStopped, targetGeneration > 0 else { return [] }
+        _ = await waitForHandled(
+            rootID: rootID,
+            rootLifetimeID: rootLifetimeID,
+            throughGeneration: targetGeneration
+        )
+        guard let history = recentSummariesByRootID[rootID] else { return [] }
+        return history.filter { summary in
+            guard summary.generation > afterGeneration, summary.generation <= targetGeneration else {
+                return false
+            }
+            if let rootLifetimeID, let summaryLifetime = summary.rootLifetimeID, summaryLifetime != rootLifetimeID {
+                return false
+            }
+            return true
+        }
+    }
+
     /// Runs pure `SliceRebaseEngine` range rebasing off-main for callers updating in-memory tab slices.
     package func rebaseRangesOffMain(
         oldText: String?,

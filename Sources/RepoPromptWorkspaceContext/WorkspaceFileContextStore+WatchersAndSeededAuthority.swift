@@ -100,6 +100,27 @@ extension WorkspaceFileContextStore {
         )
     }
 
+    /// Waits off-main until the store's slice-rebase worker has processed `throughGeneration`
+    /// for `rootID`, returning all cached summaries in `(afterGeneration ... throughGeneration]`
+    /// in generation order.
+    package func waitForSliceRebaseWorkerSummaries(
+        rootID: UUID,
+        rootLifetimeID: UUID? = nil,
+        afterGeneration: UInt64,
+        throughGeneration: UInt64
+    ) async -> [WorkspaceSliceRebaseBatchSummary] {
+        guard let worker = sliceRebaseWorkerIfStarted() else { return [] }
+        let publishedGeneration = appliedIndexGenerationsByRootID[rootID] ?? 0
+        let targetGeneration = min(throughGeneration, publishedGeneration)
+        guard targetGeneration > 0 else { return [] }
+        return await worker.waitForHandledSummaries(
+            rootID: rootID,
+            rootLifetimeID: rootLifetimeID,
+            afterGeneration: afterGeneration,
+            throughGeneration: targetGeneration
+        )
+    }
+
     private func attachSliceRebaseWorkerStream(
         worker: WorkspaceSliceRebaseWorker,
         storeID: ObjectIdentifier,

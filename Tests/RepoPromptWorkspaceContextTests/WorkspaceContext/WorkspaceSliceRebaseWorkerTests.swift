@@ -310,6 +310,62 @@ final class WorkspaceSliceRebaseWorkerTests: XCTestCase {
         XCTAssertEqual(stored["BlockedMain.swift"]?.ranges, [LineRange(start: 7, end: 8)])
     }
 
+    func testReadContentSeedsBaselineForConsecutiveEditsAndSummaryReplay() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+
+        let targetURL = fixture.hiddenRootURL.appendingPathComponent("OpenTab.swift")
+        let siblingURL = fixture.hiddenRootURL.appendingPathComponent("Sibling.swift")
+        try Data(sampleLines.utf8).write(to: targetURL)
+        try Data("sibling\n".utf8).write(to: siblingURL)
+
+        let store = WorkspaceFileContextStore()
+        let worker = await store.configureSliceRebaseWorkerForTesting(sliceCoordinator: fixture.sliceCoordinator)
+        let root = try await store.loadRoot(path: fixture.hiddenRootURL.path, kind: .sessionWorktree)
+        defer { Task { await store.unloadRoot(id: root.id) } }
+
+        // No PartitionStore slices exist on disk; reading through the store seeds the baseline snapshot.
+        let initialText = try await store.readContent(rootID: root.id, relativePath: "OpenTab.swift")
+        XCTAssertEqual(initialText, sampleLines)
+
+        let firstEdit = "added\n" + sampleLines
+        _ = try await store.editFile(rootID: root.id, relativePath: "OpenTab.swift", newContent: firstEdit)
+        // An intervening edit on a sibling advances the root generation without hiding the first edit's summary.
+        _ = try await store.editFile(rootID: root.id, relativePath: "Sibling.swift", newContent: "sibling updated\n")
+        let secondEdit = "added\nadded\n" + sampleLines
+        _ = try await store.editFile(rootID: root.id, relativePath: "OpenTab.swift", newContent: secondEdit)
+
+        let fullPath = StandardizedPath.join(
+            standardizedRoot: root.standardizedFullPath,
+            standardizedRelativePath: "OpenTab.swift"
+        )
+        let rawState = await store.sliceRebasePathState(fullPath: fullPath)
+        let state = try XCTUnwrap(rawState)
+        let summaries = await store.waitForSliceRebaseWorkerSummaries(
+            rootID: state.rootID,
+            rootLifetimeID: state.rootLifetimeID,
+            afterGeneration: 0,
+            throughGeneration: state.appliedIndexGeneration
+        )
+        let changes = summaries.flatMap(\.rebasedFiles).filter { $0.fullPath == fullPath }
+        XCTAssertEqual(changes.count, 2)
+        XCTAssertEqual(changes[0].sourceSnapshot?.text, sampleLines)
+        XCTAssertEqual(changes[0].loadedSnapshot.text, firstEdit)
+        XCTAssertEqual(changes[1].sourceSnapshot?.text, firstEdit)
+        XCTAssertEqual(changes[1].loadedSnapshot.text, secondEdit)
+
+        var ranges = [LineRange(start: 5, end: 6)]
+        for change in changes {
+            let oldText = change.sourceSnapshot?.text ?? change.loadedSnapshot.text
+            ranges = await worker.rebaseRangesOffMain(
+                oldText: oldText,
+                newText: change.loadedSnapshot.text,
+                oldRanges: ranges
+            )
+        }
+        XCTAssertEqual(ranges, [LineRange(start: 7, end: 8)])
+    }
+
     // MARK: - Helpers
 
     private struct Fixture {

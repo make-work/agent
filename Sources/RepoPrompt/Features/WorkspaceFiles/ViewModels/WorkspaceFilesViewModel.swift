@@ -238,10 +238,16 @@ final class WorkspaceFilesViewModel: ObservableObject {
     private(set) var currentWorkspaceID: UUID?
     var currentTabID: UUID?
 
+    private struct AppliedSliceRebasePathKey: Hashable {
+        let rootID: UUID
+        let rootLifetimeID: UUID
+        let standardizedFullPath: String
+    }
+
     private var hierarchyGenerationSignature: UInt64 = 0
     private var fileSystemSettingsCancellable: AnyCancellable?
     private var selectionCoordinatorCancellable: AnyCancellable?
-    private var workerSliceRebaseSyncTask: Task<Void, Never>?
+    private var appliedSliceRebaseGenerationByPath: [AppliedSliceRebasePathKey: UInt64] = [:]
 
     let alwaysReadableHomeDirectoryURL: URL
     let defaultApplicationOpener: DefaultApplicationOpener
@@ -286,7 +292,6 @@ final class WorkspaceFilesViewModel: ObservableObject {
 
     deinit {
         currentFolderLoadingTask?.cancel()
-        workerSliceRebaseSyncTask?.cancel()
     }
 
     func setWorkspaceManager(_ manager: WorkspaceManagerViewModel) {
@@ -326,6 +331,7 @@ final class WorkspaceFilesViewModel: ObservableObject {
         runtimeViewportID = viewportID
         guard previous !== store else { return previous }
         workspaceFileContextStore = store
+        appliedSliceRebaseGenerationByPath.removeAll()
         fileStoreSubject.send(store)
         return previous
     }
@@ -483,6 +489,7 @@ final class WorkspaceFilesViewModel: ObservableObject {
         if preloadedWorkspaceFileContextRootsByRootKey[key]?.id == rootID {
             preloadedWorkspaceFileContextRootsByRootKey.removeValue(forKey: key)
         }
+        appliedSliceRebaseGenerationByPath = appliedSliceRebaseGenerationByPath.filter { $0.key.rootID != rootID }
         if shouldDropSelections {
             dropSelections(underFolderFullPath: removed.standardizedFullPath)
         }
@@ -619,6 +626,9 @@ final class WorkspaceFilesViewModel: ObservableObject {
                 }
                 let attached = try attachRootShell(for: presentation.root, workspaceID: workspace.id)
                 attachedRecord = attached
+                if rootKind == .user {
+                    reorderRootFolders(to: workspace.repoPaths)
+                }
                 await settleRootPresentation(presentation, attached: true, mayDetach: false)
                 pendingPresentation = nil
                 #if DEBUG
@@ -905,6 +915,7 @@ final class WorkspaceFilesViewModel: ObservableObject {
         rootFolders.removeAll()
         workspaceFileContextRootsByRootKey.removeAll()
         preloadedWorkspaceFileContextRootsByRootKey.removeAll()
+        appliedSliceRebaseGenerationByPath.removeAll()
         publishRootFoldersChanged()
         allFoldersUnloadedPublisher.send()
 
@@ -1126,37 +1137,54 @@ final class WorkspaceFilesViewModel: ObservableObject {
             if let state = await workspaceFileContextStore.sliceRebasePathState(fullPath: standardized),
                state.appliedIndexGeneration > 0
             {
-                let summary = await workspaceFileContextStore.waitForSliceRebaseWorker(
+                let pathKey = AppliedSliceRebasePathKey(
                     rootID: state.rootID,
                     rootLifetimeID: state.rootLifetimeID,
+                    standardizedFullPath: standardized
+                )
+                let afterGeneration = appliedSliceRebaseGenerationByPath[pathKey] ?? 0
+                let summaries = await workspaceFileContextStore.waitForSliceRebaseWorkerSummaries(
+                    rootID: state.rootID,
+                    rootLifetimeID: state.rootLifetimeID,
+                    afterGeneration: afterGeneration,
                     throughGeneration: state.appliedIndexGeneration
+                )
+                let latestGeneration = max(
+                    afterGeneration,
+                    summaries.last?.generation ?? state.appliedIndexGeneration
                 )
                 registrationGenerationsByFullPath[standardized] = max(
                     registrationGenerationsByFullPath[standardized] ?? 0,
-                    summary?.generation ?? state.appliedIndexGeneration
+                    latestGeneration
                 )
-                if let summary, let workspaceManager, !summary.rebasedFiles.isEmpty,
+                if let workspaceManager,
                    let worker = await workspaceFileContextStore.sliceRebaseWorkerIfStarted()
                 {
-                    for fileChange in summary.rebasedFiles where fileChange.fullPath == standardized {
-                        let oldText = fileChange.sourceSnapshot?.text ?? fileChange.loadedSnapshot.text
-                        let newText = fileChange.loadedSnapshot.text
-                        await workspaceManager.rebaseSlicesForFileAcrossTabs(
-                            fullPath: fileChange.fullPath,
-                            change: .init(
-                                filePath: fileChange.fullPath,
-                                source: fileChange.sourceSnapshot?.modificationTime ?? fileChange.loadedSnapshot.modificationTime,
-                                loaded: fileChange.loadedSnapshot.modificationTime
-                            ),
-                            asyncTransform: { _, currentRanges in
-                                await worker.rebaseRangesOffMain(
-                                    oldText: oldText,
-                                    newText: newText,
-                                    oldRanges: currentRanges
-                                )
-                            }
-                        )
+                    for summary in summaries {
+                        for fileChange in summary.rebasedFiles where fileChange.fullPath == standardized {
+                            let oldText = fileChange.sourceSnapshot?.text ?? fileChange.loadedSnapshot.text
+                            let newText = fileChange.loadedSnapshot.text
+                            await workspaceManager.rebaseSlicesForFileAcrossTabs(
+                                fullPath: fileChange.fullPath,
+                                change: .init(
+                                    filePath: fileChange.fullPath,
+                                    source: fileChange.sourceSnapshot?.modificationTime ?? fileChange.loadedSnapshot.modificationTime,
+                                    loaded: fileChange.loadedSnapshot.modificationTime
+                                ),
+                                asyncTransform: { _, currentRanges in
+                                    await worker.rebaseRangesOffMain(
+                                        oldText: oldText,
+                                        newText: newText,
+                                        oldRanges: currentRanges
+                                    )
+                                }
+                            )
+                        }
                     }
+                    appliedSliceRebaseGenerationByPath[pathKey] = max(
+                        appliedSliceRebaseGenerationByPath[pathKey] ?? 0,
+                        latestGeneration
+                    )
                 }
             } else if registrationGenerationsByFullPath[standardized] == nil {
                 registrationGenerationsByFullPath[standardized] = 0

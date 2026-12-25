@@ -337,6 +337,10 @@ package extension WorkspaceFileContextStore {
             phase: "before_read"
         )
         let state = try state(for: rootID)
+        let standardizedRelativePath = StandardizedPath.relative(relativePath)
+        let expectedLifetimeID = state.lifetimeID
+        let expectedFile = file(rootID: rootID, relativePath: standardizedRelativePath)
+        let expectedEpoch = expectedFile.map { searchContentInvalidationEpochsByFileID[$0.id] ?? 0 }
         let lifecycleCorrelation = EditFlowPerf.currentLifecycleCorrelation
         EditFlowPerf.lifecycleEvent(
             EditFlowPerf.Lifecycle.ReadFile.storeReadContentEntered,
@@ -351,8 +355,8 @@ package extension WorkspaceFileContextStore {
             EditFlowPerf.Dimensions(workloadClass: workloadClass.rawValue)
         )
         do {
-            let content = try await state.service.loadContent(
-                ofRelativePath: StandardizedPath.relative(relativePath),
+            let loaded = try await state.service.loadContentSnapshot(
+                ofRelativePath: standardizedRelativePath,
                 workloadClass: workloadClass
             )
             try await requirePublishedSeededAuthorityFresh(
@@ -360,6 +364,19 @@ package extension WorkspaceFileContextStore {
                 editDeadline: authorityDeadline,
                 phase: "after_read"
             )
+            if let content = loaded.content,
+               let modificationDate = loaded.modificationDate,
+               let expectedFile,
+               let expectedEpoch,
+               searchContentRecordIsCurrent(expectedFile, invalidationEpoch: expectedEpoch)
+            {
+                retainSliceRebaseSource(
+                    content: content,
+                    modificationDate: modificationDate,
+                    file: expectedFile,
+                    rootLifetimeID: expectedLifetimeID
+                )
+            }
             EditFlowPerf.end(
                 EditFlowPerf.Stage.ReadFile.storeReadContentForwardAwait,
                 forwardState,
@@ -374,7 +391,7 @@ package extension WorkspaceFileContextStore {
                     rootToken: state.service.diagnosticRootToken.uuidString
                 )
             )
-            return content
+            return loaded.content
         } catch {
             EditFlowPerf.end(
                 EditFlowPerf.Stage.ReadFile.storeReadContentForwardAwait,
@@ -419,6 +436,10 @@ package extension WorkspaceFileContextStore {
     ) async throws -> (content: String?, modificationDate: Date) {
         try await requirePublishedSeededAuthorityFresh(rootID: rootID)
         let state = try state(for: rootID)
+        let standardizedRelativePath = StandardizedPath.relative(relativePath)
+        let expectedLifetimeID = state.lifetimeID
+        let expectedFile = file(rootID: rootID, relativePath: standardizedRelativePath)
+        let expectedEpoch = expectedFile.map { searchContentInvalidationEpochsByFileID[$0.id] ?? 0 }
         let lifecycleCorrelation = EditFlowPerf.currentLifecycleCorrelation
         EditFlowPerf.lifecycleEvent(
             EditFlowPerf.Lifecycle.ReadFile.storeReadContentEntered,
@@ -434,10 +455,23 @@ package extension WorkspaceFileContextStore {
         )
         do {
             let loaded = try await state.service.loadContentWithDate(
-                ofRelativePath: StandardizedPath.relative(relativePath),
+                ofRelativePath: standardizedRelativePath,
                 workloadClass: workloadClass
             )
             try await requirePublishedSeededAuthorityFresh(rootID: rootID)
+            if let content = loaded.content,
+               !content.hasPrefix("[File too large: "),
+               let expectedFile,
+               let expectedEpoch,
+               searchContentRecordIsCurrent(expectedFile, invalidationEpoch: expectedEpoch)
+            {
+                retainSliceRebaseSource(
+                    content: content,
+                    modificationDate: loaded.modificationDate,
+                    file: expectedFile,
+                    rootLifetimeID: expectedLifetimeID
+                )
+            }
             EditFlowPerf.end(
                 EditFlowPerf.Stage.ReadFile.storeReadContentForwardAwait,
                 forwardState,
