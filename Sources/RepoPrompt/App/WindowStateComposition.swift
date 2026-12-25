@@ -332,7 +332,7 @@ enum WindowStateCompositionFactory {
         let resolvedDomainRuntime = domainRuntime ?? AppDomainRuntimeComposition.shared.runtime
         let routeResources = MCPHostRouteResources(
             identity: MCPHostRouteIdentity(id: UUID(), routeID: windowID, kind: .independent),
-            coordinator: domainRuntime?.routingCoordinator,
+            coordinator: resolvedDomainRuntime.routingCoordinator,
             runtime: resolvedDomainRuntime
         )
         let windowTabClient = MCPTabClientResources.window(

@@ -264,19 +264,41 @@ final class MCPRunRouteBindings: @unchecked Sendable {
         cleanupOwnershipByConnectionID[connectionID]
     }
 
+    /// Whether this request presents server-installed, handed-over, or pending run-scoped tab
+    /// context. A bare `connectionIDToRunID` mapping alone is deliberately not sufficient because
+    /// an external supervisor connection that started a run carries one too.
     func hasExactRunScopedBinding(metadata: MCPRequestMetadata) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if let connectionID = metadata.connectionID {
-            if let runID = connectionIDToRunID[connectionID],
-               connectionIDByRunID[runID] == connectionID
-            {
-                return true
-            }
-            if let bound = tabContextByConnectionID[connectionID], bound.runID != nil {
-                return true
-            }
+        guard let connectionID = metadata.connectionID else { return false }
+        let resolvedWindowID = metadata.windowID ?? presentationWindowByConnection[connectionID]
+        let requiredRunID = connectionIDToRunID[connectionID]
+
+        if let bound = tabContextByConnectionID[connectionID],
+           let boundRunID = bound.runID,
+           requiredRunID.map({ boundRunID == $0 }) ?? true
+        {
+            return true
         }
+
+        if let runID = requiredRunID,
+           let previousConnection = connectionIDByRunID[runID],
+           previousConnection != connectionID,
+           let existing = tabContextByConnectionID[previousConnection],
+           existing.runID == runID,
+           resolvedWindowID.map({ existing.windowID == $0 }) ?? true
+        {
+            return true
+        }
+
+        if let runID = requiredRunID,
+           let clientName = metadata.clientName,
+           let windowID = resolvedWindowID,
+           _pendingRunScopedTabContexts.contains(clientName: clientName, windowID: windowID, runID: runID)
+        {
+            return true
+        }
+
         return false
     }
 }

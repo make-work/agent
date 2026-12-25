@@ -577,12 +577,60 @@ final class MCPHostRouteResources {
                 guard let registration else { return }
                 replaceConnection(connectionID, with: RetainedConnection(registration: registration, policyID: ownership?.policyID))
                 guard !isClosing, ownership?.isConsumed != true else { return }
+                if case let .context(context, _) = binding {
+                    _ = await ensureWindowReadWorkspaceRegistered(
+                        workspaceID: context.workspaceID,
+                        tabID: context.contextID
+                    )
+                }
                 let bound = await coordinator.bind(connection: registration, binding: binding, operationID: UUID())
                 if bound.disposition != .applied, bound.disposition != .unchanged {
                     logger.warning("Domain routing bind rejected: \(bound.diagnostic ?? String(describing: bound.disposition))")
                 }
             }
         }
+    }
+
+    /// Registers an open window's in-memory or ephemeral workspace into the domain store's
+    /// routing-only read overlay when no canonical persisted record exists for it.
+    nonisolated func ensureWindowReadWorkspaceRegistered(
+        workspaceID: UUID,
+        tabID: UUID? = nil
+    ) async -> DomainWorkspaceSnapshot? {
+        if let canonical = await domainRuntime.workspaceStore.readyCanonicalWorkspaceSnapshot(workspaceID) {
+            return canonical
+        }
+        let inventory = MCPRoutingInventory.shared.snapshot
+        let candidate: WorkspaceModel? = {
+            if let own = inventory.window(withID: identity.routeID),
+               !own.isClosing,
+               let match = own.workspaces.first(where: { workspace in
+                   workspace.id == workspaceID
+                       && (tabID == nil || workspace.composeTabs.contains { $0.id == tabID })
+               })
+            {
+                return match
+            }
+            for window in inventory.windows where !window.isClosing {
+                if let match = window.workspaces.first(where: { workspace in
+                    workspace.id == workspaceID
+                        && (tabID == nil || workspace.composeTabs.contains { $0.id == tabID })
+                }) {
+                    return match
+                }
+            }
+            return nil
+        }()
+        if let workspace = candidate {
+            let fileURL = WorkspaceManagerViewModel.documentURL(
+                for: workspace,
+                baseRoot: workspaceStorageDirectory
+            )
+            if let document = try? DomainWorkspaceAuthorityClient.document(for: workspace, fileURL: fileURL) {
+                return await domainRuntime.workspaceStore.registerReadDocument(document)
+            }
+        }
+        return await domainRuntime.workspaceStore.workspaceSnapshot(workspaceID)
     }
 
     private nonisolated var routingPublicationTail: Task<Void, Never>? {

@@ -69,7 +69,7 @@ extension MCPHostRouteResources {
             return try await executeIndependentReadInvocation(
                 context, requiresBoundFileContext: requiresBoundFileContext, origin: origin, validateInvocation: validateInvocation
             ) {
-                try await MCPToolOrigin.$admittedUnboundCallID.withValue(isUnboundTabClient ? context.invocationID : nil) {
+                try await MCPToolOrigin.admittedUnboundCallID.withValue(isUnboundTabClient ? context.invocationID : nil) {
                     try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin.call) {
                         try await implementation(.init(toolName: name, windowID: self.identity.routeID, context: context), arguments)
                     }
