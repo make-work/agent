@@ -381,7 +381,11 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
             XCTAssertEqual(reloaded.revisions, DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3))
             XCTAssertEqual(reloaded.document.contentDigest, nextDocument.contentDigest)
             let unchanged = reloaded.contexts.first { $0.metadata.identity.contextID == fixture.contextID }
-            XCTAssertEqual(unchanged?.revisions, DomainRevisionState(workingRevision: 2, savedRevision: 2, dirtyRevision: nil))
+            XCTAssertEqual(
+                unchanged?.revisions,
+                DomainRevisionState(workingRevision: 2, savedRevision: 2, dirtyRevision: nil, executionRevision: 1),
+                "Only its name changed"
+            )
 
             // Metadata edits compare disk with the live saved baseline. A stale one mistakes
             // this runtime's own save for an external change.
@@ -473,7 +477,11 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
             XCTAssertEqual(result.workspace, live)
             XCTAssertEqual(live?.document.contentDigest, edit.contentDigest)
             XCTAssertEqual(live?.revisions, DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3))
-            XCTAssertEqual(live?.contexts.first?.revisions, live?.revisions)
+            XCTAssertEqual(
+                live?.contexts.first?.revisions,
+                DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3, executionRevision: 1),
+                "Only its name changed"
+            )
             let replay = await fixture.authority().execute(save)
             XCTAssertEqual(replay.disposition, .deduplicated)
             XCTAssertEqual(replay.after, result.after)
