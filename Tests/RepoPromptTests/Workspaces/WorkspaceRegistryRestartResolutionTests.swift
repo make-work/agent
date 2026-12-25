@@ -1,6 +1,7 @@
 import MCP
 @testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime
+import RepoPromptFoundation
 import RepoPromptMCPToolOutput
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
@@ -599,6 +600,67 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             if let registry = window2.workspaceRuntimeRegistry {
                 let remainingRuntime = await registry.runtime(for: workspace.id)
                 XCTAssertNil(remainingRuntime)
+            }
+        }
+    #endif
+
+    #if DEBUG
+        func testTwoWindowsMoveSavedLineRangesOncePerFileChange() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let repo = fixture.root.appendingPathComponent("ranges-repo", isDirectory: true)
+            try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+            let file = repo.appendingPathComponent("Ranges.swift")
+            let original = (1 ... 12).map { "line \($0)" }.joined(separator: "\n")
+            try Data(original.utf8).write(to: file)
+
+            let runtime = fixture.makeRuntime()
+            try await runtime.start()
+            defer { Task { _ = await runtime.shutdown() } }
+            var tab = ComposeTabState(name: "Ranges")
+            tab.selection = StoredSelection(
+                selectedPaths: [file.path], slices: [file.path: [LineRange(start: 5, end: 6)]]
+            )
+            let workspace = WorkspaceModel(
+                name: "Shared Ranges", repoPaths: [repo.path], isSavedWorkspace: true,
+                composeTabs: [tab], activeComposeTabID: tab.id
+            )
+            _ = try await fixture.create(workspace, in: runtime)
+            let sequence = await runtime.workspaceStore.snapshot().publicationSequence
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+
+            let windows = [WindowState(domainRuntime: runtime), WindowState(domainRuntime: runtime)]
+            for window in windows {
+                _ = await window.domainWorkspacePresentationBridgeForTesting?.waitUntilProjected(through: sequence)
+                let target = try XCTUnwrap(window.workspaceManager.workspace(withID: workspace.id))
+                _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "sharedRanges")
+                await window.awaitWorkspaceRuntimeSyncForTesting()
+            }
+            let store = try XCTUnwrap(windows[0].activeWorkspaceRuntime).fileContextStore
+            XCTAssertTrue(windows[1].workspaceFileContextStore === store)
+            let roots = await store.rootRecords(forRootFolderPaths: [repo.path])
+            let root = try XCTUnwrap(roots.first)
+            _ = try await store.readContent(rootID: root.id, relativePath: "Ranges.swift")
+
+            try await store.editFile(rootID: root.id, relativePath: "Ranges.swift", newContent: "added\n" + original)
+
+            let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: tab.id)
+            for window in windows {
+                let fence = await window.workspaceFilesViewModel.waitForPendingSliceRebasesAndCaptureFence(
+                    affectingCandidatePaths: [file.path]
+                )
+                XCTAssertTrue(fence.unresolvedCandidatePaths.isEmpty)
+            }
+            for window in windows {
+                let ranges = window.workspaceManager.composeTab(for: identity)?.selection.slices.values.first
+                XCTAssertEqual(ranges?.map(\.start), [6])
+                XCTAssertEqual(ranges?.map(\.end), [7])
+            }
+            for window in windows {
+                await window.domainWorkspacePresentationBridgeForTesting?.stopAndJoinForTesting()
+                await window.tearDown()
             }
         }
     #endif
