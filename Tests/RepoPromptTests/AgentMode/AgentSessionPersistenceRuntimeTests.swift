@@ -92,12 +92,78 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         f.session.appendItem(.init(kind: .assistant, text: "More output", sequenceIndex: 2))
         XCTAssertEqual(f.session.saveDeadline, deadline, "New output must not move the deadline")
 
-        f.session.saveDeadline = .now
+        // Less time is left than one pause takes, so the save must not wait for a whole pause.
+        f.session.saveDeadline = .now + .milliseconds(100)
         f.session.appendItem(.init(kind: .assistant, text: "Even more output", sequenceIndex: 3))
         await f.session.saveDebounceTask?.value
         XCTAssertEqual(written.map { $0.pendingComposerQueueRecovery?.map(\.text) }, [["Returned"]])
         XCTAssertNil(f.session.saveDeadline, "The next change starts a new wait")
     }
+
+    #if DEBUG
+        @MainActor private final class Counter {
+            var value = 0
+        }
+
+        /// Output arrives after the save has waited for the background refresh, as it does when an
+        /// agent never pauses. A message must not be missing from a save that no longer queues it.
+        func testPeriodicSaveOfARunningChatLeavesNewOutputForTheNextSave() async throws {
+            for late in [AgentChatItem.assistant("Late", sequenceIndex: 3), .user("Late", sequenceIndex: 3)] {
+                let f = try Fixture(canonicalOnly: true)
+                defer { f.cleanUp() }
+                let workspace = f.placement.workspace
+                f.session.hasLoadedPersistedState = true
+                f.session.runState = .running
+                AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: f.session)
+                f.scope.observation.install(on: f.session)
+                let sessionID = try XCTUnwrap(f.session.activeAgentSessionID)
+                f.scope.persistence.debounce = {
+                    while f.scope.persistence.queue.inFlightSessionIDs.contains(sessionID) {
+                        await Task.yield()
+                    }
+                }
+                var written: [[String]] = []
+                f.scope.persistence.saver = { payload, workspace, count in
+                    let transcript = try XCTUnwrap(payload.transcript)
+                    written.append(AgentTranscriptIO.flattenFullTranscript(transcript).map(\.text))
+                    return try await AgentSessionDataService.shared.saveAgentSession(
+                        payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                    )
+                }
+                var readWorkspace = false, arrived = false
+                f.scope.persistence.composition?.canonicalStorage = .init(workspaceID: workspace.id) { _ in
+                    readWorkspace = true
+                    return workspace
+                }
+                f.scope.persistence.composition?.saveAdmission = { session in
+                    // The save prepares its transcript after this check, without a suspension in between.
+                    if readWorkspace, !arrived {
+                        arrived = true
+                        session.appendItem(late)
+                    }
+                    return nil
+                }
+                let mainThreadBuilds = Counter()
+                AgentTranscriptDebugInstrumentation.configure(.init(projectionIdentityHandler: { _ in
+                    if Thread.isMainThread { MainActor.assumeIsolated { mainThreadBuilds.value += 1 } }
+                }))
+                defer { AgentTranscriptDebugInstrumentation.reset() }
+
+                f.session.appendItem(.assistant("Output", sequenceIndex: 2))
+                try await f.settleSaves()
+
+                XCTAssertTrue(arrived)
+                XCTAssertEqual(mainThreadBuilds.value, 0)
+                let first = try XCTUnwrap(written.first)
+                XCTAssertTrue(first.contains("Output"))
+                XCTAssertEqual(first.contains("Late"), late.kind == .user)
+                XCTAssertFalse(f.session.isDirty)
+                try await f.assertSaved(
+                    name: f.placement.tabName, messages: ["Persist me without a window", "A real saved response", "Output", "Late"]
+                )
+            }
+        }
+    #endif
 
     func testRunHookPersistsWithoutPresentationAndRetainsScopeUntilDebounceSettles() async throws {
         var fixture: Fixture? = try Fixture()

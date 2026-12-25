@@ -357,6 +357,15 @@ package final class AgentSessionObservationRuntime {
         startRefreshTask(for: session, owner: owner, delayed: delayed)
     }
 
+    /// The refresh that a periodic save waits for. Starts one if the transcript is old and none is on its way.
+    func backgroundRefresh(for session: AgentTabSession) -> Task<Void, Never>? {
+        guard let scope, canSynchronizeDerivedTranscript(for: session) else { return nil }
+        if session.derivedTranscriptRefreshTask == nil {
+            startRefreshTask(for: session, owner: scope, delayed: false)
+        }
+        return session.derivedTranscriptRefreshTask
+    }
+
     /// Only coalesce background updates behind a delay while the current provider run is streaming.
     /// A completed turn is refreshed without a delay; readers that need it at once catch up first.
     private func delaysForBackground(_ session: AgentTabSession, owner: AgentSessionRuntimeStore.Scope) -> Bool {
