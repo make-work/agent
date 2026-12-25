@@ -841,32 +841,6 @@ private enum AppSettingsMCPRegistry {
             read: { .bool($0.codexReasoningSummariesEnabled()) },
             write: { try $0.setCodexReasoningSummariesEnabled(requiredBool(from: $1)) }
         ),
-        boolSetting(
-            key: "agent_mode.claude_usage_quota_enabled",
-            group: "agent_mode",
-            label: "Claude Run Rate-Limit Telemetry (Passive)",
-            description: "Default-off passive diagnostics: records rate-limit events reported during new first-party Claude runs. Starts no request or polling and never reads Claude credentials. This setting does NOT authorize Claude account usage reads. The app does not currently display these records.",
-            read: { .bool($0.claudeUsageQuotaEnabled()) },
-            write: { try $0.setClaudeUsageQuotaEnabled(requiredBool(from: $1)) },
-            afterWrite: { _, value, _ in
-                guard let enabled = value.boolValue else { return }
-                ClaudeUsageQuotaRuntimeBridge.applyEnabled(enabled)
-            }
-        ),
-        boolSetting(
-            key: "agent_mode.codex_usage_quota_enabled",
-            group: "agent_mode",
-            label: "Codex Usage Quota (Observe-Only)",
-            description: "Opt-in for observe-only reads of Codex account usage limits. Defaults off. The app does not currently display them, so neither value starts a quota client, process, subscription, or polling. Quota values are not exposed over MCP.",
-            read: { .bool($0.codexUsageQuotaEnabled()) },
-            write: { try $0.setCodexUsageQuotaEnabled(requiredBool(from: $1)) },
-            // Persisting the flag does not apply it. Enabling creates no transport on its own:
-            // the service only starts once something subscribes.
-            afterWrite: { _, value, _ in
-                guard let enabled = value.boolValue else { return }
-                CodexUsageQuotaRuntimeBridge.applyEnabled(enabled)
-            }
-        ),
         stringEnumSetting(
             key: "agent_mode.provider_conversation_cleanup_action",
             group: "agent_mode",

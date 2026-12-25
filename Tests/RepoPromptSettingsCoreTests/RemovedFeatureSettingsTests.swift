@@ -2,7 +2,7 @@ import Foundation
 @testable import RepoPromptSettingsCore
 import XCTest
 
-/// Model routing, automatic effort and workflow, usage balancing and message rewriting are gone.
+/// Model routing, automatic effort and workflow, usage limits and message rewriting are gone.
 /// What people saved for them must outlive every later edit.
 @MainActor
 final class RemovedFeatureSettingsTests: XCTestCase {
@@ -18,7 +18,7 @@ final class RemovedFeatureSettingsTests: XCTestCase {
         }
         let before = try removedValues(in: file, workspaceID: workspaceID)
         XCTAssertEqual(before["schemaVersion"] as? Int, GlobalSettingsDocument.workspaceRepromptActivationSchemaVersion)
-        XCTAssertEqual(before.count, 20, "Every removed value must be on disk before the first edit: \(before.keys)")
+        XCTAssertEqual(before.count, 26, "Every removed value must be on disk before the first edit: \(before.keys)")
 
         let router = try XCTUnwrap(before["scalars.modelRouter"] as? [String: Any])
         XCTAssertEqual((router["futurePolicy"] as? [String: Any])?["mode"] as? String, "strict")
@@ -82,14 +82,6 @@ final class RemovedFeatureSettingsTests: XCTestCase {
         ), .unsupportedFutureSchema(onDiskVersion: 12, supportedVersion: 10))
     }
 
-    func testUsageGrantKeepsItsSetupState() throws {
-        let old = try JSONDecoder().decode(ClaudeCLIUsageGrant.self, from: Data(#"{"credentialProfileID":"fixture","grantedAt":0,"consentVersion":1}"#.utf8))
-        XCTAssertTrue(old.isReady)
-        let pending = ClaudeCLIUsageGrant(credentialProfileID: "fixture", grantedAt: Date(), setupCompleted: false)
-        let decoded = try JSONDecoder().decode(ClaudeCLIUsageGrant.self, from: JSONEncoder().encode(pending))
-        XCTAssertFalse(decoded.isReady, "Pending setup must not become ready after a relaunch")
-    }
-
     private func savedDocument(workspaceID: UUID) -> GlobalSettingsDocument {
         var router = GlobalScalarPreferences.ModelRouterSettings(
             enabled: true,
@@ -110,6 +102,12 @@ final class RemovedFeatureSettingsTests: XCTestCase {
         agentMode.autoWorkflowEnabled = true
         agentMode.autoEffortEnabled = true
         agentMode.autoEffortBackendRawValue = "openai-decisions"
+        agentMode.codexUsageQuotaEnabled = true
+        agentMode.antigravityUsageQuotaEnabled = true
+        agentMode.claudeUsageQuotaEnabled = false
+        agentMode.usageLimitsDisplayEnabled = true
+        agentMode.claudeAccountUsageGrant = .init(credentialProfileID: "fixture", grantedAt: Date(timeIntervalSince1970: 1_790_000_000))
+        agentMode.claudeCLIUsageGrant = .init(credentialProfileID: "fixture", grantedAt: Date(timeIntervalSince1970: 1_790_000_000), setupCompleted: false)
         agentMode.claudeBalancingRefreshGrant = .init(credentialProfileID: "fixture", grantedAt: Date(timeIntervalSince1970: 1_790_000_000))
 
         var ui = GlobalScalarPreferences.UISettings()
@@ -162,7 +160,9 @@ final class RemovedFeatureSettingsTests: XCTestCase {
         result["schemaVersion"] = root["schemaVersion"]
         collect("scalars", scalars, ["modelRouter", "modelRoutingProfiles"])
         collect("agentMode", scalars["agentMode"], [
-            "autoWorkflowEnabled", "autoEffortEnabled", "autoEffortBackendRawValue", "claudeBalancingRefreshGrant"
+            "autoWorkflowEnabled", "autoEffortEnabled", "autoEffortBackendRawValue", "claudeBalancingRefreshGrant",
+            "codexUsageQuotaEnabled", "antigravityUsageQuotaEnabled", "claudeUsageQuotaEnabled", "usageLimitsDisplayEnabled",
+            "claudeAccountUsageGrant", "claudeCLIUsageGrant"
         ])
         collect("ui", scalars["ui"], ["showRepromptButton", "showModelRouterButton", "showAutoEffortButton"])
         collect("modelSelection", scalars["modelSelection"], reprompt)

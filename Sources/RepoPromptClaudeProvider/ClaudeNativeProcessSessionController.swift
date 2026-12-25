@@ -5,7 +5,6 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptProcess
-import RepoPromptProviderQuota
 
 package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeControlling {
     private static let rawEventTimestampFormatter: ISO8601DateFormatter = {
@@ -932,17 +931,10 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         ))
         activeLaunchEnvironmentSignature = LaunchEnvironmentSignature(launchEnvironment)
         launchAutoCompactWindowTokens = ClaudeCompatiblePluginAutoCompactWindow.tokens(in: environment)
-        var arguments = buildArguments(
+        let arguments = buildArguments(
             existingSessionID: existingSessionID,
             model: nil
         )
-        #if DEBUG
-            arguments += host.debugStatusLineArguments(
-                launchArguments: ProcessInfo.processInfo.arguments,
-                isFirstParty: launchEnvironment.backendID == nil,
-                providerArguments: arguments
-            )
-        #endif
 
         try Task.checkCancellation()
         guard !isShuttingDown, configurationLifetime == origin else { throw ControllerError.processNotRunning }
@@ -1863,13 +1855,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
 
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
             return
-        }
-        // Preserve quota telemetry separately from transcript events, including routine
-        // "allowed" events that the transcript translator intentionally suppresses.
-        if payload["type"] as? String == "rate_limit_event",
-           let rateLimit = ClaudeCompatiblePluginRateLimitInfo.decodeEvent(data)
-        {
-            emit(.rateLimit(ClaudeCompatibleProviderRuntimeBridge.quotaObservation(from: rateLimit)))
         }
         // Translation always runs, even when output has no host owner: it maintains
         // provider session/model and tool-invocation context.

@@ -49,7 +49,6 @@ Sources/
   RepoPromptVCS/              # repository/worktree query contracts and reusable VCS substrate
   RepoPromptPersistence/      # durable artifact storage; presets remain app-owned
   RepoPromptSettingsCore/     # app-only persisted settings values/store and global-ignore facet
-  RepoPromptProviderQuota/    # account quota values, injected acquisition coordination, cached consumer signals; no concrete IO
   RepoPromptAIContracts/      # Foundation-only model and provider vocabulary, ACP canonicalization; no catalog or storage authority
   RepoPromptACPProviders/    # app-free ACP registry, Devin catalog, Cursor probing and ACP polling
   RepoPromptRegexCore/          # standalone PCRE2 wrapper/JIT runtime exposed via the `RepoPromptRegex` library product (`Public/` facade over `package` internals)
@@ -69,7 +68,6 @@ Tests/
   RepoPromptRegexPublicAPITests/ # public-API-only consumer verification for the `RepoPromptRegex` library product (no `@testable import`)
   RepoPromptWorkspaceCoreTests/  # direct deterministic tests owned by RepoPromptWorkspaceCore
   RepoPromptDomainRuntimeTests/  # direct headless runtime, workspace/context, and diff-application owner tests
-  RepoPromptProviderQuotaTests/  # direct quota model/mapper/coordination/consumer tests; injected transports only
   RepoPromptAIContractsTests/    # direct model interpretation and compatibility tests; no app dependency
   RepoPromptACPProvidersTests/   # ACP registry, Devin catalog and Cursor/Grok/OpenCode owner tests; no app dependency
   RepoPromptMCPCoreTests/        # MCP CLI owner tests; no RepoPromptApp dependency
@@ -102,8 +100,6 @@ the same writer through dispatch. The accepted input owns this work across chang
 The host's workspace receipt carries canonical chat and storage identity separately from project
 file authority. An unavailable folder allows a plain conversation in a private temporary working
 directory. File tools and worktree operations still require the exact project catalog lease.
-
-`RepoPromptProviderQuota` is an internal, Foundation-only owner with no first-party target dependencies. It owns provider/account/window quota facts, pure mapping and presentation, injected acquisition ports/coordinators, and cached advisory signals. Concrete HTTP, credential access, and app-server adapters remain in the app's `Infrastructure/AI/Providers/` owners; composition stays in `App/ProviderQuotaRuntime.swift`. Settings projections depend on the quota owner, not the generic MCP runtime. Acquisition consent and presentation preferences are independent. Router policy is not part of this quota module, and cached lookup never acquires data.
 
 The legacy top-level layer buckets under `Sources/RepoPrompt` have been pruned and must not be recreated:
 

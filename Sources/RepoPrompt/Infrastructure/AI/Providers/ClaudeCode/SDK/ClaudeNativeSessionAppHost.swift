@@ -75,16 +75,6 @@ struct ClaudeNativeSessionAppHost: ClaudeNativeSessionHosting {
         variant.agentKind.mcpClientNameHint
     }
 
-    #if DEBUG
-        func debugStatusLineArguments(launchArguments: [String], isFirstParty: Bool, providerArguments: [String]) -> [String] {
-            ClaudeStatusLineCompatibilityProbe.claimSettingsArguments(
-                launchArguments: launchArguments,
-                isFirstParty: isFirstParty,
-                providerArguments: providerArguments
-            )
-        }
-    #endif
-
     func isRawEventFileLoggingEnabled() -> Bool {
         #if DEBUG
             UserDefaults.standard.bool(forKey: "claudeRawEventLoggingEnabled")

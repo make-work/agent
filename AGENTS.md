@@ -14,7 +14,7 @@ RepoPrompt CE is modularized into app-free SwiftPM targets beneath a thin app/co
 | Headless runtime & domain | `RepoPromptDomainRuntime`, `RepoPromptAgentRuntime`, `RepoPromptWorkspaceContext`, `RepoPromptWorkspaceCore` | MCP domain runtime, canonical tool catalog, session/run lifecycle, context/indexing, workspace path policies |
 | Core & platform substrate | `RepoPromptFoundation`, `RepoPromptFileSystem`, `RepoPromptVCS`, `RepoPromptPersistence`, `RepoPromptSettingsCore`, `RepoPromptRegexCore`, `RepoPromptProcess`, `RepoPromptInstrumentation`, `RepoPromptSecureStorage` | Reusable non-UI mechanics; never depend on `RepoPromptApp` |
 | MCP & shared wire | `RepoPromptShared` (`MCP/`, `Workflows/`), `RepoPromptMCPCore`, `RepoPromptMCPServer`, `RepoPromptMCPToolOutput` | Shared app/CLI protocol (`MCPControlMessages.swift` stays single-sourced here), CLI implementation, server transport, output DTOs |
-| AI providers | `RepoPromptAIContracts`, `RepoPromptAgentProviderContracts`, `RepoPromptProviderQuota`, `RepoPromptClaudeProvider`, `RepoPromptCodexProvider`, `RepoPromptACPProviders`, `RepoPromptHTTPProviders`, `Packages/RepoPromptAgentProviders` | Provider contracts, codecs, launch/polling, quota models |
+| AI providers | `RepoPromptAIContracts`, `RepoPromptAgentProviderContracts`, `RepoPromptClaudeProvider`, `RepoPromptCodexProvider`, `RepoPromptACPProviders`, `RepoPromptHTTPProviders`, `Packages/RepoPromptAgentProviders` | Provider contracts, codecs, launch/polling |
 | C / binary support | `RepoPromptC`, `CSwiftPCRE2`, `Sparkle` | Leaf C/binary support; **no Objective-C bridging headers** anywhere |
 
 Key layout invariants:

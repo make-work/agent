@@ -1,6 +1,5 @@
 import Foundation
 import RepoPromptDomainRuntime
-import RepoPromptProviderQuota
 
 package enum NativeAgentRuntimeTurnStatus: Equatable {
     case completed
@@ -135,7 +134,6 @@ package struct NativeAgentRuntimeRuntimeInitStatus: Equatable {
 
 package enum NativeAgentRuntimeEvent {
     case stream(RepoPromptDomainRuntime.AIStreamResult)
-    case rateLimit(ClaudeProviderQuotaObservation)
     case runtimeInit(NativeAgentRuntimeRuntimeInitStatus)
     case approvalRequest(AgentApprovalRequest)
     case approvalCancelled(requestID: String)

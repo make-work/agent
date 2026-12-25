@@ -74,12 +74,6 @@ final class ClaudeNativeSessionHostTests: XCTestCase {
             false
         }
 
-        #if DEBUG
-            nonisolated func debugStatusLineArguments(launchArguments _: [String], isFirstParty _: Bool, providerArguments _: [String]) -> [String] {
-                []
-            }
-        #endif
-
         func isMCPServerRunning() async -> Bool {
             calls.append("readiness")
             return false

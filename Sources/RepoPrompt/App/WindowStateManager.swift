@@ -129,9 +129,6 @@ class WindowStatesManager: ObservableObject {
     /// credentials and availability services out of ordinary window/test setup.
     lazy var remoteGatewayController = RemoteGatewayController()
 
-    /// Default-off, app-scoped usage observers; construction starts no provider process.
-    let providerQuotaRuntime = ProviderQuotaRuntime()
-
     /// One key cache for every window. Weak, so keys leave memory with the last window.
     private weak var sharedKeyManager: KeyManager?
     var keyManager: KeyManager {
@@ -1678,11 +1675,9 @@ class WindowStatesManager: ObservableObject {
             participants: participants,
             additionalTeardown: {
                 await CodexModelPollingService.shared.suspendForManagedSignOut()
-                await WindowStatesManager.shared.providerQuotaRuntime.codex.handleSignOutOrAccountChange()
             },
             failedLogoutRecovery: {
                 await CodexModelPollingService.shared.resumeAfterManagedAuthentication()
-                await WindowStatesManager.shared.providerQuotaRuntime.codex.resumeAfterManagedAuthentication()
             }
         )
     }
@@ -1750,9 +1745,6 @@ class WindowStatesManager: ObservableObject {
         }
         // Stop dedicated CLI model polling so background refreshes cannot race shutdown.
         await CodexModelPollingService.shared.shutdown()
-        await providerQuotaRuntime.codex.shutdown()
-        await providerQuotaRuntime.claude.shutdown()
-        await providerQuotaRuntime.claudeTelemetry.shutdown()
         await OpenCodeACPModelPollingService.shared.shutdown()
         await CursorACPModelPollingService.shared.shutdown()
         await GrokBuildACPModelPollingService.shared.shutdown()
@@ -1931,54 +1923,6 @@ extension WindowStatesManager: WorkspaceWindowRegistry {
 }
 
 extension WindowStatesManager: SettingsProviderRuntimeHost {
-    var codexQuotaUI: ProviderQuotaUIStore {
-        providerQuotaRuntime.codexUI
-    }
-
-    var claudeQuotaUI: ProviderQuotaUIStore {
-        providerQuotaRuntime.claudeUI
-    }
-
-    var antigravityQuotaUI: ProviderQuotaUIStore {
-        providerQuotaRuntime.antigravityUI
-    }
-
-    var currentClaudeUsageProfileID: String {
-        providerQuotaRuntime.currentClaudeUsageProfileID
-    }
-
-    func invalidateClaudeQuota() async {
-        await providerQuotaRuntime.claude.invalidate()
-    }
-
-    func applyAcquisitionConsent() {
-        providerQuotaRuntime.applyAcquisitionConsent()
-    }
-
-    func applyCodexUsageEnabled(_ enabled: Bool) {
-        providerQuotaRuntime.applyCodexUsageEnabled(enabled)
-    }
-
-    func applyAntigravityUsageEnabled(_ enabled: Bool) {
-        providerQuotaRuntime.applyAntigravityUsageEnabled(enabled)
-    }
-
-    func connectClaudeUsage(startReading: Bool) {
-        providerQuotaRuntime.connectClaudeUsage(startReading: startReading)
-    }
-
-    func disconnectClaudeUsage() {
-        providerQuotaRuntime.disconnectClaudeUsage()
-    }
-
-    func prepareClaudeUsageSetup() async throws -> URL {
-        try await providerQuotaRuntime.prepareClaudeUsageSetup()
-    }
-
-    func completeClaudeUsageSetup() async throws {
-        try await providerQuotaRuntime.completeClaudeUsageSetup()
-    }
-
     func configureRemoteGateway() {
         remoteGatewayController.configure(windowStatesManager: self)
     }

@@ -51,7 +51,6 @@
         "RepoPromptVCS",
         "RepoPromptPersistence",
         "RepoPromptSettingsCore",
-        "RepoPromptProviderQuota",
         "RepoPromptShared",
         "RepoPromptWorkspaceCore",
         "Sparkle",
@@ -73,7 +72,7 @@
     },
     "RepoPromptClaudeProvider": {
       "source_root": "Sources/RepoPromptClaudeProvider",
-      "allowed_dependencies": ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptFoundation", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptClaudeCompatibleProvider"],
+      "allowed_dependencies": ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptFoundation", "RepoPromptProcess", "RepoPromptClaudeCompatibleProvider"],
       "test_target": "RepoPromptClaudeProviderTests",
       "app_free_tests": true
     },
@@ -83,7 +82,7 @@
     },
     "RepoPromptAgentProviderContracts": {
       "source_root": "Sources/RepoPromptAgentProviderContracts",
-      "allowed_dependencies": ["RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptProviderQuota"],
+      "allowed_dependencies": ["RepoPromptAIContracts", "RepoPromptDomainRuntime"],
       "test_target": "RepoPromptAgentProviderContractsTests",
       "app_free_tests": true
     },
@@ -103,7 +102,7 @@
     },
     "RepoPromptCodexProvider": {
       "source_root": "Sources/RepoPromptCodexProvider",
-      "allowed_dependencies": ["CCodexZstdDecoder", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptMCPCore", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptShared", "RepoPromptAgentProviderContracts", "RepoPromptFoundation"],
+      "allowed_dependencies": ["CCodexZstdDecoder", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptMCPCore", "RepoPromptProcess", "RepoPromptShared", "RepoPromptAgentProviderContracts", "RepoPromptFoundation"],
       "test_target": "RepoPromptCodexProviderTests",
       "app_free_tests": true
     },
@@ -130,18 +129,6 @@
     "RepoPromptAIContractsTests": {
       "source_root": "Tests/RepoPromptAIContractsTests",
       "allowed_dependencies": ["RepoPromptAIContracts"]
-    },
-    "RepoPromptProviderQuota": {
-      "source_root": "Sources/RepoPromptProviderQuota",
-      "allowed_dependencies": [],
-      "test_target": "RepoPromptProviderQuotaTests",
-      "app_free_tests": true
-    },
-    "RepoPromptProviderQuotaTests": {
-      "source_root": "Tests/RepoPromptProviderQuotaTests",
-      "allowed_dependencies": [
-        "RepoPromptProviderQuota"
-      ]
     },
     "RepoPromptAgentRuntime": {
       "source_root": "Sources/RepoPromptAgentRuntime",
@@ -345,7 +332,6 @@
         "RepoPromptAIContracts",
         "RepoPromptFoundation",
         "RepoPromptDomainRuntime",
-        "RepoPromptProviderQuota",
         "RepoPromptShared"
       ],
       "test_target": "RepoPromptSettingsCoreTests",
@@ -397,7 +383,6 @@
         "RepoPromptVCS",
         "RepoPromptPersistence",
         "RepoPromptSettingsCore",
-        "RepoPromptProviderQuota",
         "RepoPromptShared",
         "RepoPromptTestSandboxPreflight",
         "RepoPromptTestSupport",
@@ -447,8 +432,7 @@
     "RepoPromptSettingsCoreTests": {
       "source_root": "Tests/RepoPromptSettingsCoreTests",
       "allowed_dependencies": [
-        "RepoPromptSettingsCore",
-        "RepoPromptProviderQuota"
+        "RepoPromptSettingsCore"
       ]
     },
     "RepoPromptWorkspaceContext": {
