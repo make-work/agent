@@ -172,7 +172,7 @@ jobs:
           name: MakeWork-UNVERIFIED-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/return/MakeWork-signed.zip
-            ${{ runner.temp }}/return/MakeWork-Agent-arm64.dmg
+            ${{ runner.temp }}/return/Minibrain-Agent-arm64.dmg
             ${{ runner.temp }}/return/RepoPrompt-artifact-manifest.json
             ${{ runner.temp }}/return/SHA256SUMS
             ${{ runner.temp }}/return/receipt.json
@@ -266,7 +266,7 @@ jobs:
           name: MakeWork-QA-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/return/MakeWork-signed.zip
-            ${{ runner.temp }}/return/MakeWork-Agent-arm64.dmg
+            ${{ runner.temp }}/return/Minibrain-Agent-arm64.dmg
             ${{ runner.temp }}/return/RepoPrompt-artifact-manifest.json
             ${{ runner.temp }}/return/SHA256SUMS
             ${{ runner.temp }}/return/receipt.json

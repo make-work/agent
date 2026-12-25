@@ -25,6 +25,8 @@ ANCHOR_BUILD = 67
 ANCHOR_XML_SHA256 = 'cdc6ed6c81283db6483011c647ab8d859f10aa04591bea4e2fb1e7d3700d3afe'
 XML, STABLE, LIMIT = 'appcast.xml', 'stable/appcast.xml', 1 << 20
 FILES = (ZIP, DMG, MANIFEST, 'SHA256SUMS', XML)
+# Builds before 80 published the DMG under this filename; history replay still validates them.
+HISTORICAL_FILES = (ZIP, 'MakeWork-Agent-arm64.dmg', MANIFEST, 'SHA256SUMS', XML)
 DOWNLOAD = f'https://github.com/{SOURCE}/releases/download/'
 SPARKLE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
 ENV = os.environ
@@ -94,9 +96,10 @@ def unique(pairs):
     require(len(dict(pairs)) == len(pairs), 'duplicate JSON keys')
     return dict(pairs)
 
-def validate(record):
+def validate(record, *, allow_historical=False):
+    allowed_assets = (set(FILES), set(HISTORICAL_FILES)) if allow_historical else (set(FILES),)
     require(set(record) == set('build tag commit predecessor runId qaId xmlId stageSha256 receiptSha256 assets'.split())
-            and type(record['build']) is int and mw.FLOOR < record['build'] <= 9999 and set(record['assets']) == set(FILES)
+            and type(record['build']) is int and mw.FLOOR < record['build'] <= 9999 and set(record['assets']) in allowed_assets
             and all(re.fullmatch('[1-9][0-9]*', record[k]) for k in ('runId', 'qaId', 'xmlId'))
             and all(re.fullmatch('[0-9a-f]{40}', record[k]) for k in ('commit', 'predecessor'))
             and all(re.fullmatch('[0-9a-f]{64}', record[k]) for k in ('stageSha256', 'receiptSha256')), 'release record')
@@ -118,7 +121,7 @@ def read_state(git, sha):
             and mw.FLOOR <= state['highWater'] <= 9999, 'state schema')
     for slot in ('stable', 'pending'):
         if state[slot] is not None:
-            validate(state[slot])
+            validate(state[slot], allow_historical=True)
     return state, files.get(STABLE)
 
 def read_blob(git, oid):

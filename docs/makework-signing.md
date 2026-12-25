@@ -51,7 +51,7 @@ This stops before notarization and keeps the local stage build number. Never dis
 | `MakeWork-QA-<run>-<attempt>` | 7 days | Test build uploaded only after successful qualification |
 | `MakeWork-XML-<run>-<attempt>` | 7 days | Release only; signed `appcast.xml` alone, not evidence of qualification |
 
-Use only the QA artifact for testing. Both signed artifacts contain the same five files, `MakeWork-signed.zip`, `MakeWork-Agent-arm64.dmg`, `RepoPrompt-artifact-manifest.json`, `SHA256SUMS` and `receipt.json`. Check the outer artifact name and successful run before installing. The inner ZIP name alone cannot establish qualification.
+Use only the QA artifact for testing. Both signed artifacts contain the same five files, `MakeWork-signed.zip`, `Minibrain-Agent-arm64.dmg`, `RepoPrompt-artifact-manifest.json`, `SHA256SUMS` and `receipt.json`. Check the outer artifact name and successful run before installing. The inner ZIP name alone cannot establish qualification.
 
 ## Read-only preflight
 

@@ -55,6 +55,7 @@ display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAp
 display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAppAdapters.swift	1	case let .unresolvedCommand(serverName, command):	RepoPrompt CLI
 display	Sources/RepoPromptMCPCore/Exec/ExecMCPService.swift	2	fputs(	RepoPrompt.app
 display	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	1	case .cli:	RepoPrompt CLI
+distribution	.github/workflows/makework-qa.yml	2	${{	Minibrain-Agent-arm64
 distribution	.github/workflows/makework-qa.yml	1	MAKEWORK_PRODUCT=	minibrain-agent
 distribution	.github/workflows/makework-qa.yml	1	cat	minibrain-agent.rb
 distribution	.github/workflows/makework-qa.yml	1	echo	minibrain-agent.rb
@@ -65,10 +66,12 @@ distribution	.github/workflows/makework-qa.yml	1	restore-keys:	minibrain-agent-a
 distribution	AppBundle/Info.plist.template	1	<key>SUBundleName</key><string>Minibrain	Minibrain Agent
 distribution	Scripts/makework_artifact.py	1	BUNDLE=	dev.minibrain.agent
 distribution	Scripts/makework_artifact.py	1	CASK=	minibrain-agent
+distribution	Scripts/makework_artifact.py	1	DMG=	Minibrain-Agent-arm64
 distribution	Scripts/makework_artifact.py	1	FEED=	minibrain-agent
 distribution	Scripts/makework_artifact.py	1	REPOPROMPT_CE_FEED=	agent-updates/main/stable/appcast.xml
 distribution	Scripts/makework_artifact.py	1	name=	RepoPrompt CE
 distribution	Scripts/makework_ci.sh	1	app=	Minibrain Agent.app
+distribution	Scripts/makework_ci.sh	1	request=	Minibrain-Agent-arm64
 distribution	Scripts/makework_updates.py	1	SOURCE_BRANCH,	minibrain-agent
 distribution	Scripts/package_app.sh	1	APP_NAME=	RepoPrompt CE
 distribution	Scripts/package_app.sh	1	BUNDLE_ID=	com.repoprompt.ce.debug
