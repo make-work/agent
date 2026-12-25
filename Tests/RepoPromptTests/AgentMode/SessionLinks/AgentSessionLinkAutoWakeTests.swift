@@ -2325,6 +2325,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .firstMessage(.newChat))
     }
 
+    func testModelChangeDuringTheFirstSaveKeepsTheDraft() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .firstMessage(.changeModel))
+    }
+
+    func testFailedFirstSaveKeepsTheDraft() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .firstMessage(.failSave))
+    }
+
     func testPinningDuringFirstSaveKeepsTheFirstMessageAndWriter() async throws {
         try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .firstMessage(.pin))
     }
@@ -2454,7 +2462,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     private enum FirstSaveAction: Equatable {
-        case send, newChat, pin, switchTabs, stop
+        case send, newChat, changeModel, failSave, pin, switchTabs, stop
     }
 
     private static let newChatReply = "Reply in the new chat."
@@ -4169,7 +4177,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let agent = window.agentModeViewModel
         let navigation = AgentModeNavigationController()
         navigation.onAppear(isEmptyWorkspace: false, windowState: window, agentModeVM: agent)
-        let openedNewChat = action == .newChat
+        let openedNewChat = [.newChat, .changeModel, .failSave].contains(action)
         if openedNewChat {
             await agent.openNewAgentComposer()
         }
@@ -4197,6 +4205,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         host.scope.persistence.saver = { payload, workspace, count in
             saving = true
             _ = await saveGate.requirement()
+            if action == .failSave { throw CocoaError(.fileWriteNoPermission) }
             return try await originalSaver(payload, workspace, count)
         }
         defer {
@@ -4229,6 +4238,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             }
             XCTAssertEqual(window.workspaceManager.activeWorkspace?.activeComposeTabID, destinationTabID)
             XCTAssertEqual(agent.currentTabID, destinationTabID)
+        case .changeModel, .failSave:
+            if action == .changeModel { destination.selectedModelRaw = "another-model" }
+            await saveGate.open()
+            guard case .blocked = await send.value else { return XCTFail("The message was sent") }
+            XCTAssertEqual(host.scope.drafts.text(for: editorTabID), prompt)
+            XCTAssertTrue(destination.items.isEmpty)
+            XCTAssertTrue(provider.promptedMessages.isEmpty)
+            return
         case .pin:
             window.promptManager.setComposeTabPinned(true, for: destinationTabID)
             XCTAssertEqual(window.workspaceManager.composeTab(with: destinationTabID)?.isPinned, true)

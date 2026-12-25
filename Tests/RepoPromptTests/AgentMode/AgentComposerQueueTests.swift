@@ -424,6 +424,45 @@ final class AgentComposerQueueTests: XCTestCase {
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 0))
     }
 
+    func testUnsentTextSurvivesLeavingATabAndReturning() async throws {
+        let fixture = try AgentComposerTestFixture()
+        defer { fixture.cleanUp() }
+        let vm = fixture.viewModel
+        let tab = fixture.session.tabID, other = vm.session(for: UUID()).tabID
+        func composer(_ tab: UUID) -> some View {
+            QueueComposerHost(vm: vm, tab: tab, props: AgentComposerProjection.props(vm: vm, subject: .tab(tab)))
+                .frame(width: 640, height: 300)
+        }
+        vm.storeDraftText(for: other, "other draft")
+        let host = NSHostingView(rootView: composer(tab))
+        let window = NSWindow(
+            contentRect: .init(x: 0, y: 0, width: 640, height: 300), styleMask: .borderless, backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        func editor() throws -> AttachmentAwareTextView {
+            func descendants(_ view: NSView) -> [NSView] {
+                [view] + view.subviews.flatMap { descendants($0) }
+            }
+            host.layoutSubtreeIfNeeded()
+            return try XCTUnwrap(descendants(host).compactMap { $0 as? AttachmentAwareTextView }.first)
+        }
+        XCTAssertTrue(try window.makeFirstResponder(editor()))
+        try editor().insertText("unsent words", replacementRange: NSRange(location: 0, length: 0))
+
+        host.rootView = composer(other)
+        try await AsyncTestWait.waitUntil("the other tab shows its own draft") { try editor().string == "other draft" }
+        XCTAssertEqual(vm.draftRuntime.text(for: tab), "unsent words")
+
+        host.rootView = composer(tab)
+        try await AsyncTestWait.waitUntil("the typed text returns") { try editor().string == "unsent words" }
+        XCTAssertEqual(vm.draftRuntime.text(for: other), "other draft")
+    }
+
     func testComposerQueueCreatesRowOnlyAtLaunchAndRollsBackRefusal() async throws {
         let fixture = try AgentComposerTestFixture()
         defer { fixture.cleanUp() }
