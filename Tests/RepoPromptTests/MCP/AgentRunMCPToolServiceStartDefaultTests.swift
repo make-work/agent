@@ -1,5 +1,7 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 @testable import RepoPromptWorkspaceContext
@@ -7,6 +9,7 @@ import XCTest
 
 @MainActor
 final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
+    @AgentSessionActor
     func testInheritedRestrictiveCodexSettingsRemainRestrictive() throws {
         let suiteName = "AgentRunMCPToolServiceStartDefaultTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -34,6 +37,7 @@ final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
         XCTAssertFalse(profile.codexSuppressesThirdPartyMCPServers)
     }
 
+    @AgentSessionActor
     func testCustomRestrictiveCodexOverrideWinsOverSafeManagedDefaults() throws {
         let suiteName = "AgentRunMCPToolServiceStartDefaultTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -65,6 +69,7 @@ final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
         XCTAssertFalse(profile.codexSuppressesThirdPartyMCPServers)
     }
 
+    @AgentSessionActor
     func testSubagentPolicyStorageFailureUsesCodexSafeManagedSnapshot() throws {
         let suiteName = "AgentRunMCPToolServiceStartDefaultTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -134,6 +139,7 @@ final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
         )
     }
 
+    @AgentSessionActor
     private func makeBindingService(
         defaults: UserDefaults,
         secureStore: AgentPermissionSecureStore? = nil

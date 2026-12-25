@@ -1,12 +1,13 @@
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionTranscriptRuntimeTests: XCTestCase {
     func testRealSavedPayloadAppliesCanonicalTranscriptWithoutPresentationModels() async throws {
         try await withPayload { payload in
@@ -306,7 +307,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
                     tabID: session.tabID, sessionID: payload.sessionID, workspaceID: payload.sourceWorkspaceID
                 ))
                 let attempt = try hydrationAttempt(for: session)
-                @MainActor func apply() -> AgentSessionHydrationRuntime.AppliedPayload? {
+                @AgentSessionActor func apply() -> AgentSessionHydrationRuntime.AppliedPayload? {
                     AgentSessionHydrationRuntime.apply(
                         payload, attempt: attempt,
                         selection: .init(agent: .codexExec, modelRaw: "gpt-5", explicitReasoningEffortRaw: nil),
@@ -361,21 +362,25 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
     func testRestoredKeepAliveArmsOnlyAfterAuthoritativeCommit() async throws {
         for standalone in [false, true] {
             try await withPayload(keepAlive: true, standaloneKeepAlive: standalone) { payload in
-                let viewModel = AgentModeViewModel(
-                    testWindowID: 42,
-                    codexControllerFactory: { _, _, _, _, _, _ in fatalError("Hydration must not start a provider") }
-                )
-                let runtime = viewModel.linkExecutionRuntime
+                let viewModel = await MainActor.run {
+                    AgentModeViewModel(
+                        testWindowID: 42,
+                        codexControllerFactory: { _, _, _, _, _, _ in fatalError("Hydration must not start a provider") }
+                    )
+                }
+                await viewModel.test_ensureRuntimeBootstrapped()
+                let runtime = viewModel.test_linkExecution
                 let scope = try XCTUnwrap(runtime.scope)
-                let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
-                viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+                let clock = await AgentSessionLinkAutoWakeSnoozeTestClock()
+                let snoozeClock = await clock.clock
+                runtime.agentSessionLinkPeriodicObserverIsLive = { _ in true }
                 for _ in 0 ..< 2 {
                     let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
                     session.installPersistentSessionBinding(.init(
                         tabID: session.tabID, sessionID: payload.sessionID, workspaceID: payload.sourceWorkspaceID
                     ))
                     scope.replaceSessions([session.tabID: session])
-                    session.oversight.snoozeClock = clock.clock
+                    session.oversight.snoozeClock = snoozeClock
                     let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
                         session, in: scope, transition: session.persistentBindingTransitionToken()
                     ))
@@ -389,10 +394,11 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
                     XCTAssertEqual(session.oversight.periodicIdleWakeRequiresOversight, !standalone)
                     XCTAssertNil(session.oversight.periodicDeadline)
                     XCTAssertTrue(applied.commitReadiness())
-                    XCTAssertEqual(session.oversight.periodicDeadline, standalone ? clock.instant.advanced(by: .seconds(7200)) : nil)
+                    let clockInstant = await clock.instant
+                    XCTAssertEqual(session.oversight.periodicDeadline, standalone ? clockInstant.advanced(by: .seconds(7200)) : nil)
                     XCTAssertNil(session.oversight.pendingAutoWake)
                     session.oversight.retirePeriodicScheduling()
-                    clock.advanceWithoutFiring(seconds: 10000)
+                    await clock.advanceWithoutFiring(seconds: 10000)
                 }
             }
         }
@@ -405,7 +411,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         keepAlive: Bool = false,
         standaloneKeepAlive: Bool = false,
         mutateSavedTranscript: ((inout AgentTranscript) throws -> Void)? = nil,
-        _ body: (AgentSessionHydrationPayload) throws -> Void
+        _ body: (AgentSessionHydrationPayload) async throws -> Void
     ) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9TranscriptRuntime-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -445,13 +451,13 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
             hasPendingQuestionUI: hasPendingQuestionUI, isCompressedHistoryRevealed: false,
             initialPerformanceSnapshot: .empty
         ))
-        try body(XCTUnwrap(payload))
+        try await body(XCTUnwrap(payload))
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionObservationRuntimeTests: XCTestCase {
-    @MainActor
+    @AgentSessionActor
     private struct Fixture {
         let store = AgentSessionRuntimeStore()
         let scope: AgentSessionRuntimeStore.Scope

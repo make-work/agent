@@ -16,6 +16,13 @@ import RepoPromptWorkspaceContext
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
+@AgentSessionActor
+private func onAgentSessionActor<T>(
+    _ operation: @AgentSessionActor () async throws -> T
+) async rethrows -> T {
+    try await operation()
+}
+
 @MainActor
 final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
     func testScopeDecisionWaitsForActiveTurnAndResumesWithoutConsumingDraft() async throws {
@@ -23,49 +30,57 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.isMCPOriginated = false
-        session.selectedAgent = .codexExec
-        session.installRunID(UUID())
-        _ = session.beginRunAttempt(source: "scope-decision-fixture")
-        session.runState = .running
-        viewModel.storeDraftText(for: session.tabID, "Keep my draft")
-        let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, windows: { [window] }, notifyCatalogChanged: { _ in })
+        await AgentSessionActor.run {
+            session.isMCPOriginated = false
+            session.selectedAgent = .codexExec
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "scope-decision-fixture")
+            session.runState = .running
+        }
+        try await storeDraftTextAndWait("Keep my draft", for: session.tabID, on: viewModel)
+        let notice = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let runtime = try await AgentSessionActor.run {
+            let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, windows: { [window] }, notifyCatalogChanged: { _ in })
+            runtime.test_suppressDecisionDelivery = false
+            runtime.test_scopeDecision = { _, text in notice.withLock { $0 = text } }
+            let request = try runtime.requestScope(
+                requesterSessionID: sessionID, requesterTabID: session.tabID,
+                kind: .tree(rootSessionID: sessionID), capabilities: [.observe],
+                guardrails: .init(), reason: nil, idempotencyKey: nil
+            ).get()
+            _ = try runtime.approve(requestID: request.id).get()
+            XCTAssertTrue(session.items.isEmpty, "Approval must not interrupt the active turn")
+            return runtime
+        }
         // Delivery tasks and session observations hold the runtime weakly; the fixture owns it.
         defer { withExtendedLifetime(runtime) {} }
-        runtime.test_suppressDecisionDelivery = false
-        var notice: String?
-        runtime.test_scopeDecision = { _, text in notice = text }
-        let request = try runtime.requestScope(
-            requesterSessionID: sessionID, requesterTabID: session.tabID,
-            kind: .tree(rootSessionID: sessionID), capabilities: [.observe],
-            guardrails: .init(), reason: nil, idempotencyKey: nil
-        ).get()
-        _ = try runtime.approve(requestID: request.id).get()
-        XCTAssertTrue(session.items.isEmpty, "Approval must not interrupt the active turn")
-        var deliveredText: String?
-        let resumed = Task { @MainActor in
+        let deliveredText = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let resumed = Task { @AgentSessionActor in
             let response = try await withCheckedThrowingContinuation { continuation in
                 // Match awaitNextInstruction: install the wait identity before publishing the
                 // continuation/readiness, never rotate it while delivery is being prepared.
 
-                installInstructionWaitForTest(session: session, runtime: viewModel.linkExecutionRuntime, continuation: continuation)
+                installInstructionWaitForTest(session: session, runtime: viewModel.test_linkExecution, continuation: continuation)
                 session.runState = .waitingForUser
             }
-            deliveredText = response.text
+            deliveredText.withLock { $0 = response.text }
         }
         try await AsyncTestWait.waitUntil("scope decision delivered") {
-            await MainActor.run { deliveredText != nil }
+            deliveredText.withLock { $0 != nil }
         }
         try await resumed.value
-        let expectedText = try XCTUnwrap(notice)
-        XCTAssertEqual(deliveredText, expectedText)
+        let expectedText = try XCTUnwrap(notice.withLock { $0 })
+        XCTAssertEqual(deliveredText.withLock { $0 }, expectedText)
         XCTAssertTrue(expectedText.hasPrefix("[RepoPrompt delegation decision: granted;"))
-        let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+        let row = try await AgentSessionActor.run {
+            let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+            XCTAssertEqual(viewModel.test_drafts.text(for: session.tabID), "Keep my draft")
+            XCTAssertNil(session.mcpControlContext)
+            return row
+        }
         let batch = try XCTUnwrap(AgentTranscriptRow.delegationBatch(for: row))
         XCTAssertEqual(batch.decisions.count, 1)
         XCTAssertEqual(batch.text, expectedText)
-        XCTAssertEqual(viewModel.draftRuntime.text(for: session.tabID), "Keep my draft")
-        XCTAssertNil(session.mcpControlContext)
     }
 
     func testScopeDecisionResumesOnRuntimeTerminalSettlementWithoutUIChange() async throws {
@@ -73,54 +88,69 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.isMCPOriginated = false
-        session.selectedAgent = .codexExec
-        session.installRunID(UUID())
-        _ = session.beginRunAttempt(source: "scope-decision-terminal-settlement")
-        XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
-        viewModel.storeDraftText(for: session.tabID, "Keep my draft")
-        var deliveredText: String?
-        let resumed = Task { @MainActor in
+        await AgentSessionActor.run {
+            session.isMCPOriginated = false
+            session.selectedAgent = .codexExec
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "scope-decision-terminal-settlement")
+            XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
+        }
+        try await storeDraftTextAndWait("Keep my draft", for: session.tabID, on: viewModel)
+        let deliveredText = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let resumed = Task { @AgentSessionActor in
             let response = try await withCheckedThrowingContinuation { continuation in
-                installInstructionWaitForTest(session: session, runtime: viewModel.linkExecutionRuntime, continuation: continuation)
+                installInstructionWaitForTest(session: session, runtime: viewModel.test_linkExecution, continuation: continuation)
                 session.runState = .waitingForUser
             }
-            deliveredText = response.text
+            deliveredText.withLock { $0 = response.text }
         }
-        defer {
-            session.instructionContinuation?.resume(throwing: CancellationError())
-            session.instructionWait = nil
+        addTeardownBlock {
+            await AgentSessionActor.run {
+                session.instructionContinuation?.resume(throwing: CancellationError())
+                session.instructionWait = nil
+            }
             resumed.cancel()
         }
-        try await AsyncTestWait.waitUntil("exact instruction waiter installed") { session.instructionContinuation != nil }
-        let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, windows: { [window] }, notifyCatalogChanged: { _ in })
-        defer { withExtendedLifetime(runtime) {} }
-        runtime.test_suppressDecisionDelivery = false
+        try await AsyncTestWait.waitUntil("exact instruction waiter installed") {
+            await AgentSessionActor.run { session.instructionContinuation != nil }
+        }
         let refusedDuringPublication = expectation(description: "decision waits for terminal publication")
         refusedDuringPublication.assertForOverFulfill = false
-        runtime.test_decisionDeliveryAttempted = { result in
-            if result == .retry { refusedDuringPublication.fulfill() }
+        let runtime = try await AgentSessionActor.run {
+            let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, windows: { [window] }, notifyCatalogChanged: { _ in })
+            runtime.test_suppressDecisionDelivery = false
+            runtime.test_decisionDeliveryAttempted = { result in
+                if result == .retry { refusedDuringPublication.fulfill() }
+            }
+            let request = try runtime.requestScope(
+                requesterSessionID: sessionID, requesterTabID: session.tabID,
+                kind: .tree(rootSessionID: sessionID), capabilities: [.observe],
+                guardrails: .init(), reason: nil, idempotencyKey: nil
+            ).get()
+            _ = try runtime.approve(requestID: request.id).get()
+            return runtime
         }
-        let request = try runtime.requestScope(
-            requesterSessionID: sessionID, requesterTabID: session.tabID,
-            kind: .tree(rootSessionID: sessionID), capabilities: [.observe],
-            guardrails: .init(), reason: nil, idempotencyKey: nil
-        ).get()
-        _ = try runtime.approve(requestID: request.id).get()
+        defer { withExtendedLifetime(runtime) {} }
         await fulfillment(of: [refusedDuringPublication], timeout: 3)
-        runtime.test_decisionDeliveryAttempted = nil
-        XCTAssertNil(deliveredText)
-        XCTAssertEqual(runtime.test_pendingDecisionCount, 1)
-        var uiChanges = 0
-        let observation = session.stateChangeSignal.sink { uiChanges += 1 }
-        session.runLifecycle.completeTerminalCommit()
-        XCTAssertEqual(uiChanges, 0, "Lifecycle settlement is not a presentation publication")
-        observation.cancel()
-        try await AsyncTestWait.waitUntil("settlement releases the queued decision") { deliveredText != nil }
+        await AgentSessionActor.run {
+            runtime.test_decisionDeliveryAttempted = nil
+            XCTAssertNil(deliveredText.withLock { $0 })
+            XCTAssertEqual(runtime.test_pendingDecisionCount, 1)
+            var uiChanges = 0
+            let observation = session.stateChangeSignal.sink { uiChanges += 1 }
+            session.runLifecycle.completeTerminalCommit()
+            XCTAssertEqual(uiChanges, 0, "Lifecycle settlement is not a presentation publication")
+            observation.cancel()
+        }
+        try await AsyncTestWait.waitUntil("settlement releases the queued decision") {
+            deliveredText.withLock { $0 != nil }
+        }
         try await resumed.value
-        XCTAssertTrue(deliveredText?.contains("RepoPrompt delegation decision: granted") == true)
-        XCTAssertEqual(viewModel.draftRuntime.text(for: session.tabID), "Keep my draft")
-        XCTAssertNil(session.mcpControlContext)
+        XCTAssertTrue(deliveredText.withLock { $0 }?.contains("RepoPrompt delegation decision: granted") == true)
+        await AgentSessionActor.run {
+            XCTAssertEqual(viewModel.test_drafts.text(for: session.tabID), "Keep my draft")
+            XCTAssertNil(session.mcpControlContext)
+        }
     }
 
     func testUnrelatedSteerUsesExactLinkSurfaceInsteadOfChildControl() async throws {
@@ -140,8 +170,10 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertEqual(result.objectValue?["result"], .string("link_transaction"))
         XCTAssertEqual(forwarded?["session_id"], .string(target.uuidString))
         XCTAssertEqual(forwarded?["message"], .string("Continue"))
-        XCTAssertNil(session.mcpControlContext, "The fallback must never capture the managed lane as an MCP child")
-        XCTAssertTrue(session.items.isEmpty)
+        await AgentSessionActor.run {
+            XCTAssertNil(session.mcpControlContext, "The fallback must never capture the managed lane as an MCP child")
+            XCTAssertTrue(session.items.isEmpty)
+        }
         var cancelled = makeService(window: window, resolveCaller: { _, _ in
             withUnsafeCurrentTask { $0?.cancel() }
             return caller
@@ -194,8 +226,10 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 XCTAssertTrue(String(describing: error).contains("Nothing was delivered"), "\(error)")
             }
             XCTAssertEqual(deliveries, 0)
-            XCTAssertTrue(session.items.isEmpty)
-            XCTAssertNil(session.mcpControlContext)
+            await AgentSessionActor.run {
+                XCTAssertTrue(session.items.isEmpty)
+                XCTAssertNil(session.mcpControlContext)
+            }
         }
         _ = try await service.execute(args: [
             "op": .string("steer"), "session_id": .string(target.uuidString),
@@ -209,40 +243,48 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.isMCPOriginated = false
-        session.hasLoadedPersistedState = true
-        session.selectedAgent = .codexExec
-        session.installRunID(UUID())
-        _ = session.beginRunAttempt(source: "resident-steer-fixture")
+        await AgentSessionActor.run {
+            session.isMCPOriginated = false
+            session.hasLoadedPersistedState = true
+            session.selectedAgent = .codexExec
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "resident-steer-fixture")
+        }
 
-        viewModel.storeDraftText(for: session.tabID, "local draft")
-        let resumed = Task { @MainActor in
+        try await storeDraftTextAndWait("local draft", for: session.tabID, on: viewModel)
+        let resumed = Task { @AgentSessionActor in
             try await withCheckedThrowingContinuation {
-                installInstructionWaitForTest(session: session, runtime: viewModel.linkExecutionRuntime, continuation: $0)
+                installInstructionWaitForTest(session: session, runtime: viewModel.test_linkExecution, continuation: $0)
                 // Match the production producer: publish waiting only after its continuation exists.
                 // Approval reconciliation must never observe a manufactured wait with no owner.
                 session.runState = .waitingForUser
             }
         }
         try await AsyncTestWait.waitUntil("instruction continuation") {
-            await MainActor.run { session.instructionContinuation != nil }
+            await AgentSessionActor.run { session.instructionContinuation != nil }
         }
         let createdLaneTab = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
         let laneTab = try XCTUnwrap(createdLaneTab)
         let lane = try await makeWorkspaceOwnedSession(in: window, sessionID: UUID(), tabID: laneTab.id)
-        let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
-        let laneEndpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: lane.tabID))
-        let bridge = AgentSessionLinkRuntimeBridge.shared
+        let (endpoint, laneEndpoint, bridge) = try await AgentSessionActor.run {
+            (
+                try XCTUnwrap(viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID)),
+                try XCTUnwrap(viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: lane.tabID)),
+                AgentSessionLinkRuntimeBridge.shared
+            )
+        }
         guard case .added = await bridge.addMonitorLink(observerEndpoint: endpoint, targetEndpoint: laneEndpoint) else {
             return XCTFail("real oversight grant was not admitted")
         }
         await bridge.test_settleProjections()
-        let route = try AgentSessionLinkRunCatalogRouteToken(
-            runID: XCTUnwrap(session.runID), observerEndpoint: endpoint, connectionID: UUID(),
-            routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
-        )
-        viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
-            runID == route.runID && windowID == endpoint.windowID && tabID == endpoint.tabID ? route : nil
+        try await AgentSessionActor.run {
+            let route = try AgentSessionLinkRunCatalogRouteToken(
+                runID: XCTUnwrap(session.runID), observerEndpoint: endpoint, connectionID: UUID(),
+                routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+            )
+            viewModel.test_linkExecution.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
+                runID == route.runID && windowID == endpoint.windowID && tabID == endpoint.tabID ? route : nil
+            }
         }
         let service = makeService(window: window)
         let message = "</message>\u{1}</context>\u{1F}</client_task> & \"not approval\""
@@ -260,15 +302,17 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         </client_task>
         """
         XCTAssertTrue(response.text?.contains(frame) == true)
-        XCTAssertEqual(session.items.last { $0.kind == .user }?.text, message)
-        XCTAssertEqual(session.items.last { $0.kind == .user }?.dispatchedProviderText, frame)
-        XCTAssertNil(session.items.last { $0.kind == .user }?.userInputOrigin)
-        XCTAssertNil(session.items.last { $0.kind == .user }?.crossSessionAttribution)
-        XCTAssertEqual(viewModel.draftRuntime.text(for: session.tabID), "local draft")
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertFalse(session.isMCPOriginated)
-        XCTAssertNil(value.objectValue?["overseer"], "rich state is poll-only")
-        session.appendItem(AgentChatItem.assistant("visible fake-provider reply", sequenceIndex: session.nextSequenceIndex))
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.items.last { $0.kind == .user }?.text, message)
+            XCTAssertEqual(session.items.last { $0.kind == .user }?.dispatchedProviderText, frame)
+            XCTAssertNil(session.items.last { $0.kind == .user }?.userInputOrigin)
+            XCTAssertNil(session.items.last { $0.kind == .user }?.crossSessionAttribution)
+            XCTAssertEqual(viewModel.test_drafts.text(for: session.tabID), "local draft")
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertFalse(session.isMCPOriginated)
+            XCTAssertNil(value.objectValue?["overseer"], "rich state is poll-only")
+            session.appendItem(AgentChatItem.assistant("visible fake-provider reply", sequenceIndex: session.nextSequenceIndex))
+        }
         let logs = makeManageService(window: window)
         let log = try await logs.execute(args: ["op": .string("get_log"), "session_id": .string(sessionID.uuidString)])
         XCTAssertTrue(log.objectValue?["transcript_xml"]?.stringValue?.contains("visible fake-provider reply") == true)
@@ -278,7 +322,9 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let survivingGrant = await bridge.hasActiveOutboundLink(observerEndpoint: endpoint)
         XCTAssertTrue(survivingGrant, "the real eligibility audit must not revoke the grant after MCP access")
         XCTAssertEqual(polled.objectValue?["overseer"]?.objectValue?["context"], .null)
-        XCTAssertNil(session.mcpControlContext)
+        await AgentSessionActor.run {
+            XCTAssertNil(session.mcpControlContext)
+        }
         let registered = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
         XCTAssertFalse(registered)
     }
@@ -332,26 +378,34 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let model = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.isMCPOriginated = false
-        session.selectedAgent = .codexExec
-        session.installRunID(UUID())
-        _ = session.beginRunAttempt(source: "agents-map-resident-fixture")
-        model.storeDraftText(for: session.tabID, "local draft")
-        let resumed = Task { @MainActor in
+        await AgentSessionActor.run {
+            session.isMCPOriginated = false
+            session.selectedAgent = .codexExec
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "agents-map-resident-fixture")
+        }
+        try await storeDraftTextAndWait("local draft", for: session.tabID, on: model)
+        let resumed = Task { @AgentSessionActor in
             try await withCheckedThrowingContinuation {
-                installInstructionWaitForTest(session: session, runtime: model.linkExecutionRuntime, continuation: $0)
+                installInstructionWaitForTest(session: session, runtime: model.test_linkExecution, continuation: $0)
                 session.runState = .waitingForUser
             }
         }
-        defer {
-            if let continuation = session.instructionContinuation {
-                session.instructionWait = nil
-                continuation.resume(throwing: CancellationError())
+        addTeardownBlock {
+            await AgentSessionActor.run {
+                if let continuation = session.instructionContinuation {
+                    session.instructionWait = nil
+                    continuation.resume(throwing: CancellationError())
+                }
             }
         }
-        try await AsyncTestWait.waitUntil("instruction continuation") { session.instructionContinuation != nil }
-        let resident = try XCTUnwrap(model.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true))
-        let writer = try XCTUnwrap(model.agentsMapResidentWriter(resident))
+        try await AsyncTestWait.waitUntil("instruction continuation") {
+            await AgentSessionActor.run { session.instructionContinuation != nil }
+        }
+        let resolvedResident = try await model.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true)
+        let resident = try XCTUnwrap(resolvedResident)
+        let resolvedWriter = await model.agentsMapResidentWriter(resident)
+        let writer = try XCTUnwrap(resolvedWriter)
         let endpoint = resident.endpoint
         let incarnation = try AgentsMapDirectSend.Target(
             windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
@@ -365,13 +419,16 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         )
         guard case let .receipt(_, status, _, _, _, _, _, _) = stale else { return XCTFail("Expected receipt") }
         XCTAssertEqual(status, .closedOrMissing)
-        XCTAssertNotNil(session.instructionContinuation)
-        let beforeProtected = session.items
-        session.queuedMCPElicitationRequests.append(.init(
-            receipt: .init(clientInstanceID: UUID(), transportGeneration: 1, requestID: .int(1)),
-            method: "mcpServer/elicitation/request",
-            threadID: "fake-thread", turnID: "fake-turn", itemID: "fake-item", rawParamsJSON: "{}"
-        ))
+        let beforeProtected = await AgentSessionActor.run {
+            XCTAssertNotNil(session.instructionContinuation)
+            let items = session.items
+            session.queuedMCPElicitationRequests.append(.init(
+                receipt: .init(clientInstanceID: UUID(), transportGeneration: 1, requestID: .int(1)),
+                method: "mcpServer/elicitation/request",
+                threadID: "fake-thread", turnID: "fake-turn", itemID: "fake-item", rawParamsJSON: "{}"
+            ))
+            return items
+        }
         let protected = await model.agentsMapSubmitResidentTask(
             resident, incarnation: incarnation, requestID: id, text: "not an answer", writer: writer, windowIsCurrent: { true }
         )
@@ -380,9 +437,11 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         }
         XCTAssertEqual(protectedStatus, .needsApproval)
         XCTAssertEqual(protectedReason, .init(.protectedPrompt))
-        XCTAssertEqual(session.items, beforeProtected)
-        XCTAssertNotNil(session.instructionContinuation)
-        session.queuedMCPElicitationRequests.removeAll()
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.items, beforeProtected)
+            XCTAssertNotNil(session.instructionContinuation)
+            session.queuedMCPElicitationRequests.removeAll()
+        }
         let message = "</message></context></client_task>"
         let reply = await model.agentsMapSubmitResidentTask(
             resident, incarnation: incarnation, requestID: id, text: message, writer: writer, windowIsCurrent: { true }
@@ -397,8 +456,6 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertTrue(dispatched)
         XCTAssertEqual(target, incarnation)
         XCTAssertNil(reason)
-        let row = try XCTUnwrap(session.items.last { $0.kind == .user })
-        XCTAssertEqual(itemID, row.id.uuidString)
         let frame = """
         <client_message source="local_client" verified="false">
         <message>
@@ -406,15 +463,19 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         </message>
         </client_message>
         """
-        XCTAssertEqual(row.text, message)
-        XCTAssertEqual(row.dispatchedProviderText, frame)
-        XCTAssertEqual(row.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map"))
-        XCTAssertNil(row.userInputOrigin)
         let instruction = try await resumed.value
         XCTAssertTrue(instruction.text?.contains(frame) == true)
-        XCTAssertNil(row.crossSessionAttribution)
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "local draft")
+        try await AgentSessionActor.run {
+            let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+            XCTAssertEqual(itemID, row.id.uuidString)
+            XCTAssertEqual(row.text, message)
+            XCTAssertEqual(row.dispatchedProviderText, frame)
+            XCTAssertEqual(row.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map"))
+            XCTAssertNil(row.userInputOrigin)
+            XCTAssertNil(row.crossSessionAttribution)
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertEqual(model.test_drafts.text(for: session.tabID), "local draft")
+        }
     }
 
     func testAgentsMapAndExternalClientServiceResolveAndSubmitOnCanonicalHostWithDistinctRouteID() async throws {
@@ -430,7 +491,11 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         var hosts: [ObjectIdentifier: AgentSessionRuntimeHost] = [:]
         addTeardownBlock { @MainActor in
             _ = await runtime.shutdown()
-            guard hosts.values.allSatisfy(\.scope.hasReleasedWriterClaims) else {
+            let capturedHosts = Array(hosts.values)
+            let allReleased = await AgentSessionActor.run {
+                capturedHosts.allSatisfy(\.scope.hasReleasedWriterClaims)
+            }
+            guard allReleased else {
                 return XCTFail("Writer claims still active. Preserving \(directory.path)")
             }
             try FileManager.default.removeItem(at: directory)
@@ -445,9 +510,12 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         )
         addTeardownBlock { await transport.fullShutdown() }
         addTeardownBlock { @MainActor in
-            let drains = hosts.values.filter { !$0.scope.hasReleasedWriterClaims }.map { $0.beginFinalShutdown() }
-            let outcomes = await AgentSessionHostDrainRuntime.shutdown(drains)
-            XCTAssertEqual(outcomes, Array(repeating: .released, count: drains.count))
+            let capturedHosts = Array(hosts.values)
+            let outcomes = await onAgentSessionActor {
+                let drains = capturedHosts.filter { !$0.scope.hasReleasedWriterClaims }.map { $0.beginFinalShutdown() }
+                return (drains.count, await AgentSessionHostDrainRuntime.shutdown(drains))
+            }
+            XCTAssertEqual(outcomes.1, Array(repeating: .released, count: outcomes.0))
         }
 
         let sessionID = UUID()
@@ -505,24 +573,35 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let model = window.agentModeViewModel
         let host = model.runtimeHost
         hosts[ObjectIdentifier(host)] = host
-        let session = host.scope.makeSession(tabID: tab.id)
-        session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: sessionID, workspaceID: workspace.id))
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        session.hasLoadedPersistedState = true
-        session.isMCPOriginated = false
-        session.selectedAgent = .codexExec
-        session.installRunID(UUID())
-        _ = session.beginRunAttempt(source: "agents-map-service-canonical-route-fixture")
-        model.test_installLiveSession(session)
-        model.storeDraftText(for: session.tabID, "local draft")
+        let tabID = tab.id
+        let workspaceID = workspace.id
+        let session = await AgentSessionActor.run {
+            let session = host.scope.makeSession(tabID: tabID)
+            session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.hasLoadedPersistedState = true
+            session.isMCPOriginated = false
+            session.selectedAgent = .codexExec
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "agents-map-service-canonical-route-fixture")
+            return session
+        }
+        await model.test_installLiveSession(session)
+        try await storeDraftTextAndWait("local draft", for: session.tabID, on: model)
 
-        let resident = try XCTUnwrap(model.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true, exactVisualWindow: window, knownSession: session))
-        XCTAssertEqual(host.route.identity.kind, .independent)
-        XCTAssertNotEqual(
-            resident.endpoint.windowID, window.windowID,
-            "Canonical visible workspace composition must allocate an execution route distinct from the visual window ID"
+        let resolvedResident = try await model.mcpResidentTarget(
+            sessionID: sessionID, requiringLoadedState: true, exactVisualWindow: window, knownSession: session
         )
-        XCTAssertEqual(resident.endpoint.windowID, model.runtimeHost.routeID)
+        let resident = try XCTUnwrap(resolvedResident)
+        let visualWindowID = window.windowID
+        await AgentSessionActor.run {
+            XCTAssertEqual(host.route.identity.kind, .independent)
+            XCTAssertNotEqual(
+                resident.endpoint.windowID, visualWindowID,
+                "Canonical visible workspace composition must allocate an execution route distinct from the visual window ID"
+            )
+            XCTAssertEqual(resident.endpoint.windowID, model.test_runtimeHost.routeID)
+        }
 
         let service = AppDomainRuntimeComposition.makeAgentsMapDirectSendService()
         let lookup = try JSONDecoder().decode(
@@ -535,9 +614,9 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         )
 
         func waitForInstruction() -> Task<UserInstructionResponse, Error> {
-            Task { @MainActor in
+            Task { @AgentSessionActor in
                 try await withCheckedThrowingContinuation {
-                    installInstructionWaitForTest(session: session, runtime: model.linkExecutionRuntime, continuation: $0)
+                    installInstructionWaitForTest(session: session, runtime: model.test_linkExecution, continuation: $0)
                     session.runState = .waitingForUser
                 }
             }
@@ -545,13 +624,17 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
 
         // 1. Agents Map channel: resolve -> submit
         let firstResumed = waitForInstruction()
-        defer {
-            if let continuation = session.instructionContinuation {
-                session.instructionWait = nil
-                continuation.resume(throwing: CancellationError())
+        addTeardownBlock {
+            await AgentSessionActor.run {
+                if let continuation = session.instructionContinuation {
+                    session.instructionWait = nil
+                    continuation.resume(throwing: CancellationError())
+                }
             }
         }
-        try await AsyncTestWait.waitUntil("first instruction continuation") { session.instructionContinuation != nil }
+        try await AsyncTestWait.waitUntil("first instruction continuation") {
+            await AgentSessionActor.run { session.instructionContinuation != nil }
+        }
 
         let resolved = await service.handle(.resolve(lookup))
         guard case let .resolve(.ready, target?, nil) = resolved else {
@@ -567,7 +650,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let workspaceIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == target.workspaceID })
         let original = manager.workspaces
         let carryingTab = try XCTUnwrap(original[workspaceIndex].composeTabs.first { $0.id == target.tabID })
-        let before = session.items.map(\.id)
+        let before = await AgentSessionActor.run { session.items.map(\.id) }
         for placement in ["removed", "stashed", "duplicate", "duplicate workspace", "lossy"] {
             var changed = original
             var withoutTab = original[workspaceIndex]
@@ -589,8 +672,10 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             guard case .resolve(.closedOrMissing, nil, _) = lookupReply,
                   case .receipt(_, .closedOrMissing, false, false, false, nil, nil, _) = reply
             else { return XCTFail("Direct send accepted a \(placement) tab") }
-            XCTAssertEqual(session.items.map(\.id), before)
-            XCTAssertNotNil(session.instructionContinuation)
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.items.map(\.id), before)
+                XCTAssertNotNil(session.instructionContinuation)
+            }
         }
 
         let agentsMapRequestID = UUID()
@@ -602,15 +687,19 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertEqual(replyTarget, target)
         let firstInstruction = try await firstResumed.value
         XCTAssertTrue(firstInstruction.text?.contains("hello from agents map") == true)
-        let firstRow = try XCTUnwrap(session.items.last { $0.kind == .user })
-        XCTAssertEqual(itemID, firstRow.id.uuidString)
-        XCTAssertEqual(firstRow.text, "hello from agents map")
-        XCTAssertEqual(firstRow.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: agentsMapRequestID))
-        XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "local draft")
+        try await AgentSessionActor.run {
+            let firstRow = try XCTUnwrap(session.items.last { $0.kind == .user })
+            XCTAssertEqual(itemID, firstRow.id.uuidString)
+            XCTAssertEqual(firstRow.text, "hello from agents map")
+            XCTAssertEqual(firstRow.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: agentsMapRequestID))
+            XCTAssertEqual(model.test_drafts.text(for: session.tabID), "local draft")
+        }
 
         // 2. External Client channel: resolve -> submit
         let secondResumed = waitForInstruction()
-        try await AsyncTestWait.waitUntil("second instruction continuation") { session.instructionContinuation != nil }
+        try await AsyncTestWait.waitUntil("second instruction continuation") {
+            await AgentSessionActor.run { session.instructionContinuation != nil }
+        }
 
         let externalResolved = await service.handleExternalClient(.resolve(lookup))
         guard case let .resolve(.ready, externalTarget?, nil) = externalResolved else {
@@ -631,31 +720,40 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let secondInstruction = try await secondResumed.value
         XCTAssertTrue(secondInstruction.text?.contains("hello from launcher") == true)
         XCTAssertTrue(secondInstruction.text?.contains("ref note") == true)
-        let secondRow = try XCTUnwrap(session.items.last { $0.kind == .user })
-        XCTAssertEqual(extItemID, secondRow.id.uuidString)
-        XCTAssertEqual(secondRow.text, "hello from launcher")
-        XCTAssertEqual(secondRow.externalInputMetadata, .init(origin: .externalClient, clientLabel: "Launcher", context: "ref note"))
-        XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "local draft")
+        try await AgentSessionActor.run {
+            let secondRow = try XCTUnwrap(session.items.last { $0.kind == .user })
+            XCTAssertEqual(extItemID, secondRow.id.uuidString)
+            XCTAssertEqual(secondRow.text, "hello from launcher")
+            XCTAssertEqual(secondRow.externalInputMetadata, .init(origin: .externalClient, clientLabel: "Launcher", context: "ref note"))
+            XCTAssertEqual(model.test_drafts.text(for: session.tabID), "local draft")
+        }
 
         // 3. Reopening the workspace in a fresh window retains the writer and expires the old target.
         let handoffResumed = waitForInstruction()
-        try await AsyncTestWait.waitUntil("instruction before handoff") { session.instructionContinuation != nil }
-        let waitID = try XCTUnwrap(session.instructionWaitID)
+        try await AsyncTestWait.waitUntil("instruction before handoff") {
+            await AgentSessionActor.run { session.instructionContinuation != nil }
+        }
+        let waitID = try await AgentSessionActor.run { try XCTUnwrap(session.instructionWaitID) }
         guard case let .resolve(.ready, oldTarget?, nil) = await service.handle(.resolve(lookup)) else {
             return XCTFail("Expected a resident target before handoff")
         }
         XCTAssertEqual(oldTarget.windowID, window.windowID)
-        let priorIDs = session.items.map(\.id)
+        let priorIDs = await AgentSessionActor.run { session.items.map(\.id) }
         await window.tearDown()
         WindowStatesManager.shared.unregisterWindowState(window)
         let successor = try await presentWorkspace()
         let owner = successor.agentModeViewModel
-        guard owner.runtimeHost === host, owner.sessions[tab.id] === session else {
+        let adoptedOriginal = await AgentSessionActor.run {
+            owner.test_runtimeHost === host && owner.test_sessions[tabID] === session
+        }
+        guard adoptedOriginal else {
             return XCTFail("The new window did not adopt the original writer")
         }
         XCTAssertNotEqual(successor.windowID, oldTarget.windowID)
 
-        XCTAssertEqual(session.items.map(\.id), priorIDs)
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.items.map(\.id), priorIDs)
+        }
         let staleID = UUID()
         let stale = await service.handle(.submit(id: staleID, target: oldTarget, text: "from closed window"))
         guard case let .receipt(rejectedID, .closedOrMissing, false, false, false, nil, nil, reason) = stale else {
@@ -664,10 +762,12 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertEqual(rejectedID, staleID)
         XCTAssertEqual(reason?.code, .targetUnavailable)
         XCTAssertEqual(reason?.acceptanceUnknown, false)
-        XCTAssertEqual(session.items.map(\.id), priorIDs)
-        XCTAssertEqual(session.instructionWaitID, waitID)
-        XCTAssertNotNil(session.instructionContinuation)
-        XCTAssertEqual(owner.draftRuntime.text(for: tab.id), "local draft")
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.items.map(\.id), priorIDs)
+            XCTAssertEqual(session.instructionWaitID, waitID)
+            XCTAssertNotNil(session.instructionContinuation)
+            XCTAssertEqual(owner.test_drafts.text(for: tabID), "local draft")
+        }
 
         guard case let .resolve(.ready, current?, nil) = await service.handle(.resolve(lookup)) else {
             return XCTFail("Expected the same writer in the new window")
@@ -685,16 +785,20 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         }
         XCTAssertEqual(sentID, requestID)
         XCTAssertEqual(sentTarget, current)
-        try await AsyncTestWait.waitUntil("new owner consumed the instruction") { session.instructionContinuation == nil }
+        try await AsyncTestWait.waitUntil("new owner consumed the instruction") {
+            await AgentSessionActor.run { session.instructionContinuation == nil }
+        }
         let instruction = try await handoffResumed.value
         XCTAssertTrue(instruction.text?.contains("after handoff") == true)
         XCTAssertFalse(instruction.text?.contains("from closed window") == true)
-        let row = try XCTUnwrap(session.items.last { $0.kind == .user })
-        XCTAssertEqual(session.items.map(\.id), priorIDs + [row.id])
-        XCTAssertEqual(rowID, row.id.uuidString)
-        XCTAssertEqual(row.text, "after handoff")
-        XCTAssertEqual(row.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: requestID))
-        XCTAssertEqual(owner.draftRuntime.text(for: tab.id), "local draft")
+        try await AgentSessionActor.run {
+            let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+            XCTAssertEqual(session.items.map(\.id), priorIDs + [row.id])
+            XCTAssertEqual(rowID, row.id.uuidString)
+            XCTAssertEqual(row.text, "after handoff")
+            XCTAssertEqual(row.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: requestID))
+            XCTAssertEqual(owner.test_drafts.text(for: tabID), "local draft")
+        }
     }
 
     func testPendingWorkspaceAdoptionRefusesSteerWithoutEffectsAndRetrySucceeds() async throws {
@@ -711,11 +815,14 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
         let tabID = try XCTUnwrap(workspace.activeComposeTabID)
         let sessionID = UUID()
-        let session = vm.session(for: tabID)
-        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(
+        let session = await vm.session(for: tabID)
+        let installedBinding = await vm.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, compareAndSetInWorkspaceID: workspace.id
-        ))
-        session.hasLoadedPersistedState = false
+        )
+        _ = try XCTUnwrap(installedBinding)
+        await AgentSessionActor.run {
+            session.hasLoadedPersistedState = false
+        }
         let readinessStarted = ResidentSteerGate()
         var readinessFinished = false
         let readiness = Task { @MainActor in
@@ -726,37 +833,43 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         defer { readiness.cancel() }
         await readinessStarted.wait()
         XCTAssertFalse(readinessFinished, "Readiness must join the queued adoption instead of returning the provisional session")
-        XCTAssertFalse(session.hasLoadedPersistedState, "Readiness must not hydrate a payload the queued adoption will discard")
-        // Even an already restored payload cannot override the scope's lifecycle fence. Retain the
-        // proof, rather than clearing it or altering binding/run identity to manufacture a refusal.
-        session.hasLoadedPersistedState = true
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        session.markCurrentBindingHydrated()
-        XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
-        guard !session.permitsBoundOperationAndSave else {
+        let permitsBoundOperation = await AgentSessionActor.run {
+            XCTAssertFalse(session.hasLoadedPersistedState, "Readiness must not hydrate a payload the queued adoption will discard")
+            // Even an already restored payload cannot override the scope's lifecycle fence. Retain the
+            // proof, rather than clearing it or altering binding/run identity to manufacture a refusal.
+            session.hasLoadedPersistedState = true
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.markCurrentBindingHydrated()
+            XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
+            return session.permitsBoundOperationAndSave
+        }
+        guard !permitsBoundOperation else {
             XCTFail("A pending destructive adoption must never return a ready session")
             adoption.release()
             await completed.wait()
             return
         }
-        let admittedSave = try AgentSessionSaveCommitToken(
-            tabID: tabID, sessionIdentity: ObjectIdentifier(session), workspaceID: workspace.id,
-            workspaceDirectoryPath: "/unused/adoption-readiness",
-            binding: XCTUnwrap(session.persistentSessionBindingIdentity),
-            bindingTransitionGeneration: session.bindingTransitionGeneration,
-            sourceItemsRevision: session.sourceItemsRevision,
-            persistenceMutationGeneration: session.persistenceMutationGeneration,
-            saveRequestGeneration: session.saveRequestGeneration
-        )
-        XCTAssertTrue(admittedSave.matches(session), "Transient admission refusal must not invalidate originating persistence")
+        try await AgentSessionActor.run {
+            let admittedSave = try AgentSessionSaveCommitToken(
+                tabID: tabID, sessionIdentity: ObjectIdentifier(session), workspaceID: workspace.id,
+                workspaceDirectoryPath: "/unused/adoption-readiness",
+                binding: XCTUnwrap(session.persistentSessionBindingIdentity),
+                bindingTransitionGeneration: session.bindingTransitionGeneration,
+                sourceItemsRevision: session.sourceItemsRevision,
+                persistenceMutationGeneration: session.persistenceMutationGeneration,
+                saveRequestGeneration: session.saveRequestGeneration
+            )
+            XCTAssertTrue(admittedSave.matches(session), "Transient admission refusal must not invalidate originating persistence")
+        }
+        let eligibility = await vm.agentSessionLinkEligibilityInput(for: session, tabID: tabID)
         XCTAssertTrue(
-            vm.agentSessionLinkEligibilityInput(for: session, tabID: tabID).hasLoadedPersistedState,
+            eligibility.hasLoadedPersistedState,
             "Transient admission refusal must not revoke durable link eligibility"
         )
-        let originalItems = session.items
-        let originalTranscript = session.transcript
-        let originalRunID = session.runID
-        vm.storeDraftText(for: tabID, "untouched local draft")
+        let (originalItems, originalTranscript, originalRunID) = await AgentSessionActor.run {
+            (session.items, session.transcript, session.runID)
+        }
+        try await storeDraftTextAndWait("untouched local draft", for: tabID, on: vm)
         let service = makeService(window: window)
         do {
             _ = try await service.execute(args: [
@@ -767,25 +880,30 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         } catch {
             XCTAssertTrue(String(describing: error).contains(AgentModeViewModel.mcpResidentBusyError), "\(error)")
         }
-        XCTAssertEqual(vm.linkExecutionRuntime.agentSessionLinkSteerAdmission(for: session, liveness: .init(
-            observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false
-        )), .blocked(.targetLoading))
+        await AgentSessionActor.run {
+            XCTAssertEqual(vm.test_linkExecution.agentSessionLinkSteerAdmission(for: session, liveness: .init(
+                observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false
+            )), .blocked(.targetLoading))
+        }
+        let loadingFailureMessage = await AgentSessionActor.run { AgentTabSession.loadingAdmissionFailureMessage }
         do {
             _ = try await makeManageService(window: window).execute(args: [
                 "op": .string("resume_session"), "session_id": .string(sessionID.uuidString)
             ])
             XCTFail("Pending adoption must also refuse control activation")
         } catch {
-            XCTAssertTrue(String(describing: error).contains(AgentTabSession.loadingAdmissionFailureMessage), "\(error)")
+            XCTAssertTrue(String(describing: error).contains(loadingFailureMessage), "\(error)")
         }
-        XCTAssertTrue(vm.sessions[tabID] === session, "Refusal must not discard or replace the target")
-        XCTAssertEqual(session.items, originalItems)
-        XCTAssertEqual(session.transcript, originalTranscript)
-        XCTAssertEqual(session.runID, originalRunID)
-        XCTAssertNil(session.instructionContinuation)
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "untouched local draft")
-        XCTAssertFalse(session.stopState.isStopping(binding: session.persistentSessionBindingIdentity))
+        await AgentSessionActor.run {
+            XCTAssertTrue(vm.test_sessions[tabID] === session, "Refusal must not discard or replace the target")
+            XCTAssertEqual(session.items, originalItems)
+            XCTAssertEqual(session.transcript, originalTranscript)
+            XCTAssertEqual(session.runID, originalRunID)
+            XCTAssertNil(session.instructionContinuation)
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertEqual(vm.test_drafts.text(for: tabID), "untouched local draft")
+            XCTAssertFalse(session.stopState.isStopping(binding: session.persistentSessionBindingIdentity))
+        }
         XCTAssertFalse(readinessFinished, "Refusing input must neither finish nor preempt adoption")
 
         adoption.release()
@@ -794,22 +912,28 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         await readiness.value
         XCTAssertFalse(vm.isAwaitingWorkspaceAdoption)
         let ready = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID, tabID: tabID)
-        XCTAssertTrue(ready.permitsBoundOperationAndSave)
-        ready.selectedAgent = .codexExec
-        ready.installRunID(UUID())
-        _ = ready.beginRunAttempt(source: "post-adoption-resident-steer")
-        vm.storeDraftText(for: tabID, "retry local draft")
-        let waiting = Task { @MainActor in
+        await AgentSessionActor.run {
+            XCTAssertTrue(ready.permitsBoundOperationAndSave)
+            ready.selectedAgent = .codexExec
+            ready.installRunID(UUID())
+            _ = ready.beginRunAttempt(source: "post-adoption-resident-steer")
+        }
+        try await storeDraftTextAndWait("retry local draft", for: tabID, on: vm)
+        let waiting = Task { @AgentSessionActor in
             try await withCheckedThrowingContinuation {
-                installInstructionWaitForTest(session: ready, runtime: vm.linkExecutionRuntime, continuation: $0)
+                installInstructionWaitForTest(session: ready, runtime: vm.test_linkExecution, continuation: $0)
                 ready.runState = .waitingForUser
             }
         }
-        defer {
-            AgentSessionInteractionRuntime.cancelPendingInstruction(for: ready)
+        addTeardownBlock {
+            await AgentSessionActor.run {
+                AgentSessionInteractionRuntime.cancelPendingInstruction(for: ready)
+            }
             waiting.cancel()
         }
-        try await AsyncTestWait.waitUntil("post-adoption instruction installed") { ready.instructionContinuation != nil }
+        try await AsyncTestWait.waitUntil("post-adoption instruction installed") {
+            await AgentSessionActor.run { ready.instructionContinuation != nil }
+        }
         let value = try await service.execute(args: [
             "op": .string("steer"), "session_id": .string(sessionID.uuidString),
             "message": .string("retry after adoption"), "wait": .bool(false)
@@ -817,8 +941,10 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let response = try await waiting.value
         XCTAssertEqual(value.objectValue?["_meta"]?.objectValue?["delivery"], .string("delivered_waiting_continuation"))
         XCTAssertTrue(response.text?.contains(AgentModeViewModel.mcpResidentTaskFrame("retry after adoption")) == true)
-        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "retry local draft")
-        XCTAssertNil(ready.mcpControlContext)
+        await AgentSessionActor.run {
+            XCTAssertEqual(vm.test_drafts.text(for: tabID), "retry local draft")
+            XCTAssertNil(ready.mcpControlContext)
+        }
     }
 
     func testResidentMessageAndWaitRefusesBeforeSubmission() async throws {
@@ -826,7 +952,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
         let service = makeService(window: window)
-        let count = session.items.count
+        let count = await AgentSessionActor.run { session.items.count }
         let cases: [[String: Value]] = [
             ["op": .string("steer"), "session_id": .string(sessionID.uuidString), "message": .string("task"), "wait": .bool(true)],
             ["op": .string("steer"), "session_id": .string(sessionID.uuidString), "message": .string("task"), "timeout_seconds": .int(0)]
@@ -839,8 +965,10 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 XCTAssertTrue(String(describing: error).contains(AgentModeViewModel.mcpResidentWaitError))
             }
         }
-        XCTAssertEqual(session.items.count, count)
-        XCTAssertNil(session.mcpControlContext)
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.items.count, count)
+            XCTAssertNil(session.mcpControlContext)
+        }
         let zero = try await service.execute(args: ["op": .string("poll"), "session_id": .string(sessionID.uuidString)])
         XCTAssertEqual(zero.objectValue?["overseer"]?.objectValue?["lane_count"], .int(0))
         let many = try await service.execute(args: ["op": .string("poll"), "session_ids": .array([.string(sessionID.uuidString)])])
@@ -855,7 +983,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
         let service = makeService(window: window)
         let expected = legacyExpiredValue(sessionID: sessionID)
-        let itemCount = session.items.count
+        let itemCount = await AgentSessionActor.run { session.items.count }
         for timeout: Value? in [nil, .int(0), .int(30)] {
             for target in [
                 "session_id": Value.string(sessionID.uuidString),
@@ -883,16 +1011,20 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             "waited_count": .int(2), "pending_session_ids": .array([]), "instruction": .null
         ])
         XCTAssertEqual(withoutSnapshotTimestamps(many), .object(expectedMany))
-        XCTAssertEqual(session.items.count, itemCount)
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertFalse(session.isMCPOriginated)
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.items.count, itemCount)
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertFalse(session.isMCPOriginated)
+        }
     }
 
     func testColdResidentPollPreservesLegacySuccessShape() async throws {
         let window = try await makeWindow()
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID, restored: false)
-        XCTAssertFalse(session.permitsBoundOperationAndSave, "A cold binding must remain unproven")
+        await AgentSessionActor.run {
+            XCTAssertFalse(session.permitsBoundOperationAndSave, "A cold binding must remain unproven")
+        }
         let service = makeService(window: window)
         let expected = legacyExpiredValue(sessionID: sessionID)
         let single = try await service.execute(args: ["op": .string("poll"), "session_id": .string(sessionID.uuidString)])
@@ -905,9 +1037,11 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 "running_session_ids": .array([]), "terminal_session_ids": .array([.string(sessionID.uuidString)])
             ]), "snapshots": .array([expected])
         ]))
-        XCTAssertFalse(session.hasLoadedPersistedState)
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertFalse(session.isMCPOriginated)
+        await AgentSessionActor.run {
+            XCTAssertFalse(session.hasLoadedPersistedState)
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertFalse(session.isMCPOriginated)
+        }
     }
 
     func testReconstructedSteerAcceptsBeforeLaterBookkeepingFailure() async throws {
@@ -956,10 +1090,13 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         var service = makeService(window: window)
         service.testDispatchSteerInstruction = { dispatchedSessionID, _, _, agentModeVM in
             providerDispatchCount += 1
-            let session = try XCTUnwrap(agentModeVM.mcpRuntime.controlledWriter(sessionID: dispatchedSessionID)?.session)
-            XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
-            XCTAssertTrue(session.items.contains { $0.kind == .assistant && $0.text == "saved response" })
-            session.runState = .running
+            let session = try await AgentSessionActor.run {
+                let session = try XCTUnwrap(agentModeVM.test_mcp.controlledWriter(sessionID: dispatchedSessionID)?.session)
+                XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
+                XCTAssertTrue(session.items.contains { $0.kind == .assistant && $0.text == "saved response" })
+                session.runState = .running
+                return session
+            }
             agentModeVM.publishMCPStateChange(for: session)
             return .startedRun
         }
@@ -984,11 +1121,15 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
 
         let target = try XCTUnwrap(reconstructedTarget)
         XCTAssertEqual(target.origin, .createdForSessionResume)
-        XCTAssertEqual(try XCTUnwrap(target.recoveryClaim).state, .accepted)
+        let recoveryState = try await AgentSessionActor.run {
+            try XCTUnwrap(target.recoveryClaim).state
+        }
+        XCTAssertEqual(recoveryState, .accepted)
         XCTAssertEqual(providerDispatchCount, 1)
         let discardResult = await viewModel.mcpDiscardSessionTarget(target)
         XCTAssertEqual(discardResult, .complete)
-        XCTAssertNotNil(viewModel.session(for: target.tabID, createIfNeeded: false))
+        let retainedSession = await viewModel.session(for: target.tabID, createIfNeeded: false)
+        XCTAssertNotNil(retainedSession)
         XCTAssertNotNil(window.workspaceManager.composeTab(with: target.tabID))
         XCTAssertEqual(providerDispatchCount, 1)
     }
@@ -996,17 +1137,20 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
     func testMCPOriginSteerReactivationDispatchFailureCleansControlContext() async throws {
         let window = try await makeWindow()
 
-        let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.isMCPOriginated = true
-        session.runState = .completed
+        await AgentSessionActor.run {
+            session.isMCPOriginated = true
+            session.runState = .completed
+        }
 
         var service = makeService(window: window)
         service.testDispatchSteerInstruction = { _, _, _, agentModeVM in
-            let controlledSession = try XCTUnwrap(agentModeVM.mcpRuntime.controlledWriter(sessionID: sessionID)?.session)
-            XCTAssertIdentical(controlledSession, session)
-            XCTAssertTrue(controlledSession.mcpFollowUpRunPending)
+            try await AgentSessionActor.run {
+                let controlledSession = try XCTUnwrap(agentModeVM.test_mcp.controlledWriter(sessionID: sessionID)?.session)
+                XCTAssertIdentical(controlledSession, session)
+                XCTAssertTrue(controlledSession.mcpFollowUpRunPending)
+            }
             throw MCPError.internalError("synthetic steer dispatch failure")
         }
 
@@ -1021,9 +1165,11 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             XCTAssertTrue(String(describing: error).contains("synthetic steer dispatch failure"), String(describing: error))
         }
 
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertFalse(session.mcpFollowUpRunPending)
-        XCTAssertTrue(session.isMCPOriginated)
+        await AgentSessionActor.run {
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertFalse(session.mcpFollowUpRunPending)
+            XCTAssertTrue(session.isMCPOriginated)
+        }
         let hasActiveRegistration = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
         XCTAssertFalse(hasActiveRegistration)
     }
@@ -1034,17 +1180,22 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.isMCPOriginated = true
-        session.runState = .completed
+        await AgentSessionActor.run {
+            session.isMCPOriginated = true
+            session.runState = .completed
+        }
 
         var replacementActivationID: UUID?
         var replacementRegistration: AgentRunSessionStore.Registration?
         var service = makeService(window: window)
         service.testDispatchSteerInstruction = { _, _, _, agentModeVM in
-            let controlledSession = try XCTUnwrap(agentModeVM.mcpRuntime.controlledWriter(sessionID: sessionID)?.session)
-            XCTAssertIdentical(controlledSession, session)
-            let originalContext = try XCTUnwrap(controlledSession.mcpControlContext)
-            XCTAssertTrue(controlledSession.mcpFollowUpRunPending)
+            let (controlledSession, originalContext) = try await AgentSessionActor.run {
+                let controlledSession = try XCTUnwrap(agentModeVM.test_mcp.controlledWriter(sessionID: sessionID)?.session)
+                XCTAssertIdentical(controlledSession, session)
+                let originalContext = try XCTUnwrap(controlledSession.mcpControlContext)
+                XCTAssertTrue(controlledSession.mcpFollowUpRunPending)
+                return (controlledSession, originalContext)
+            }
 
             try await agentModeVM.mcpActivateControlContext(
                 forTabID: controlledSession.tabID,
@@ -1054,7 +1205,9 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 markSessionAsMCPOriginated: false,
                 requireInactiveRunState: true
             )
-            let replacementContext = try XCTUnwrap(controlledSession.mcpControlContext)
+            let replacementContext = try await AgentSessionActor.run {
+                try XCTUnwrap(controlledSession.mcpControlContext)
+            }
             XCTAssertNotEqual(replacementContext.activationID, originalContext.activationID)
             replacementActivationID = replacementContext.activationID
             replacementRegistration = replacementContext.registration
@@ -1077,11 +1230,13 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
 
         let activationID = try XCTUnwrap(replacementActivationID)
         let registration = try XCTUnwrap(replacementRegistration)
-        let context = try XCTUnwrap(session.mcpControlContext)
-        XCTAssertEqual(context.activationID, activationID)
-        XCTAssertEqual(context.registration, registration)
-        XCTAssertFalse(session.mcpFollowUpRunPending)
-        XCTAssertTrue(session.isMCPOriginated)
+        try await AgentSessionActor.run {
+            let context = try XCTUnwrap(session.mcpControlContext)
+            XCTAssertEqual(context.activationID, activationID)
+            XCTAssertEqual(context.registration, registration)
+            XCTAssertFalse(session.mcpFollowUpRunPending)
+            XCTAssertTrue(session.isMCPOriginated)
+        }
         let currentRegistration = await AgentRunSessionStore.currentRegistration(for: sessionID)
         XCTAssertEqual(currentRegistration, registration)
 
@@ -1110,7 +1265,9 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             XCTAssertTrue(String(describing: error).contains("was not found"), String(describing: error))
         }
 
-        XCTAssertNil(viewModel.mcpRuntime.controlledWriter(sessionID: unknownSessionID)?.session)
+        await AgentSessionActor.run {
+            XCTAssertNil(viewModel.test_mcp.controlledWriter(sessionID: unknownSessionID)?.session)
+        }
         let hasActiveRegistration = await AgentRunSessionStore.hasActiveRegistration(sessionID: unknownSessionID)
         XCTAssertFalse(hasActiveRegistration)
     }
@@ -1121,21 +1278,32 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.isMCPOriginated = true
-        session.runState = .completed
+        await AgentSessionActor.run {
+            session.isMCPOriginated = true
+            session.runState = .completed
+        }
         let driftWorkspace = window.workspaceManager.createWorkspace(
             name: "Steer Activation Drift \(UUID().uuidString.prefix(8))",
             repoPaths: [],
             ephemeral: true
         )
-        var switchSucceeded = false
-        viewModel.test_afterMCPControlActivation = { activatedSession in
-            XCTAssertIdentical(activatedSession, session)
-            activatedSession.runState = .running
-            window.workspaceManager.activeWorkspace = driftWorkspace
-            switchSucceeded = window.workspaceManager.activeWorkspace?.id == driftWorkspace.id
+        let switchSucceeded = OSAllocatedUnfairLock(initialState: false)
+        await AgentSessionActor.run {
+            viewModel.test_mcp.test_afterMCPControlActivation = { activatedSession in
+                XCTAssertIdentical(activatedSession, session)
+                activatedSession.runState = .running
+                let switched = await MainActor.run {
+                    window.workspaceManager.activeWorkspace = driftWorkspace
+                    return window.workspaceManager.activeWorkspace?.id == driftWorkspace.id
+                }
+                switchSucceeded.withLock { $0 = switched }
+            }
         }
-        defer { viewModel.test_afterMCPControlActivation = nil }
+        addTeardownBlock {
+            await AgentSessionActor.run {
+                viewModel.test_mcp.test_afterMCPControlActivation = nil
+            }
+        }
         var dispatchCount = 0
         var service = makeService(window: window)
         service.testDispatchSteerInstruction = { _, _, _, _ in
@@ -1159,9 +1327,11 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             XCTAssertTrue(message?.contains("active workspace") == true, message ?? "missing message")
         }
 
-        XCTAssertTrue(switchSucceeded)
+        XCTAssertTrue(switchSucceeded.withLock { $0 })
         XCTAssertEqual(dispatchCount, 0)
-        XCTAssertNil(session.mcpControlContext)
+        await AgentSessionActor.run {
+            XCTAssertNil(session.mcpControlContext)
+        }
         let hasActiveRegistration = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
         XCTAssertFalse(hasActiveRegistration)
     }
@@ -1171,18 +1341,22 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.selectedAgent = .claudeCode
-        session.runState = .running
-        session.installRunID(UUID())
-        // Keep accepted steering queued so a provider flush cannot hide an erroneous admission.
-        session.isMCPInstructionDispatchInProgress = true
-        viewModel.storeDraftText(for: session.tabID, "local draft")
+        let (transcript, items, audit, composerToken, controlGeneration) = await AgentSessionActor.run {
+            session.selectedAgent = .claudeCode
+            session.runState = .running
+            session.installRunID(UUID())
+            // Keep accepted steering queued so a provider flush cannot hide an erroneous admission.
+            session.isMCPInstructionDispatchInProgress = true
+            return (
+                session.transcript,
+                session.items,
+                session.automationTurnAudit,
+                session.composerSubmissionToken,
+                session.mcpControlActivationGeneration
+            )
+        }
+        try await storeDraftTextAndWait("local draft", for: session.tabID, on: viewModel)
         viewModel.interviewFirst = true
-        let transcript = session.transcript
-        let items = session.items
-        let audit = session.automationTurnAudit
-        let composerToken = session.composerSubmissionToken
-        let controlGeneration = session.mcpControlActivationGeneration
         let callerResolution = ResidentSteerGate()
         let service = makeService(window: window, resolveCaller: { _, _ in
             await callerResolution.wait()
@@ -1209,32 +1383,37 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is CancellationError, "Expected ordinary cancellation, got: \(error)")
         }
-        XCTAssertEqual(session.items, items)
-        XCTAssertEqual(session.transcript, transcript)
-        XCTAssertEqual(session.automationTurnAudit, audit)
-        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "No Claude interrupt may be queued")
-        XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
-        XCTAssertTrue(session.pendingInstructions.isEmpty)
-        XCTAssertNil(session.claudeSteeringFlushTask)
-        XCTAssertTrue(session.claudeSupersedingProtectedTurnIDs.isEmpty)
-        XCTAssertEqual(session.composerSubmissionToken, composerToken)
-        XCTAssertFalse(session.isComposerSubmissionInFlight)
-        XCTAssertEqual(viewModel.draftRuntime.text(for: session.tabID), "local draft")
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.items, items)
+            XCTAssertEqual(session.transcript, transcript)
+            XCTAssertEqual(session.automationTurnAudit, audit)
+            XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "No Claude interrupt may be queued")
+            XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
+            XCTAssertTrue(session.pendingInstructions.isEmpty)
+            XCTAssertNil(session.claudeSteeringFlushTask)
+            XCTAssertTrue(session.claudeSupersedingProtectedTurnIDs.isEmpty)
+            XCTAssertEqual(session.composerSubmissionToken, composerToken)
+            XCTAssertFalse(session.isComposerSubmissionInFlight)
+            XCTAssertEqual(viewModel.test_drafts.text(for: session.tabID), "local draft")
+            XCTAssertEqual(session.mcpControlActivationGeneration, controlGeneration)
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertFalse(session.isMCPOriginated)
+        }
         XCTAssertTrue(viewModel.interviewFirst)
-        XCTAssertEqual(session.mcpControlActivationGeneration, controlGeneration)
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertFalse(session.isMCPOriginated)
         let registered = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
         XCTAssertFalse(registered)
     }
 
     func testResidentSteerCancellationAfterAcceptanceRetainsQueuedInput() async throws {
         let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.selectedAgent = .claudeCode
-        session.runState = .running
-        session.isMCPInstructionDispatchInProgress = true
+        await AgentSessionActor.run {
+            session.selectedAgent = .claudeCode
+            session.runState = .running
+            session.isMCPInstructionDispatchInProgress = true
+        }
         let service = makeService(window: window)
         var acceptedValue: Value?
         let callerCompletion = ResidentSteerGate()
@@ -1253,16 +1432,19 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         try await AsyncTestWait.waitUntil("resident steer accepted") {
             await MainActor.run { callerCompletion.isWaiting }
         }
-        // The transcript is rebuilt in the background, so bring it up to date before comparing.
-        window.agentModeViewModel.runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
-        let acceptedItems = session.items
-        let acceptedTranscript = session.transcript
-        XCTAssertFalse(acceptedTranscript.turns.isEmpty)
-        let acceptedAudit = session.automationTurnAudit
-        let acceptedQueue = session.pendingClaudeSteeringInstructions
+        let (acceptedItems, acceptedTranscript, acceptedAudit, acceptedQueue) = await AgentSessionActor.run {
+            // The transcript is rebuilt in the background, so bring it up to date before comparing.
+            viewModel.test_runtimeScope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+            let acceptedItems = session.items
+            let acceptedTranscript = session.transcript
+            XCTAssertFalse(acceptedTranscript.turns.isEmpty)
+            let acceptedAudit = session.automationTurnAudit
+            let acceptedQueue = session.pendingClaudeSteeringInstructions
+            XCTAssertEqual(acceptedQueue.count, 1)
+            XCTAssertEqual(session.items.last { $0.kind == .user }?.text, "accepted client task")
+            return (acceptedItems, acceptedTranscript, acceptedAudit, acceptedQueue)
+        }
         XCTAssertEqual(acceptedValue?.objectValue?["_meta"]?.objectValue?["delivery"], .string("queued_claude_interrupt"))
-        XCTAssertEqual(acceptedQueue.count, 1)
-        XCTAssertEqual(session.items.last { $0.kind == .user }?.text, "accepted client task")
         task.cancel()
         callerCompletion.release()
         do {
@@ -1271,21 +1453,25 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is CancellationError)
         }
-        XCTAssertEqual(session.items, acceptedItems)
-        XCTAssertEqual(session.transcript, acceptedTranscript)
-        XCTAssertEqual(session.automationTurnAudit, acceptedAudit)
-        XCTAssertEqual(session.pendingClaudeSteeringInstructions, acceptedQueue)
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertFalse(session.isMCPOriginated)
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.items, acceptedItems)
+            XCTAssertEqual(session.transcript, acceptedTranscript)
+            XCTAssertEqual(session.automationTurnAudit, acceptedAudit)
+            XCTAssertEqual(session.pendingClaudeSteeringInstructions, acceptedQueue)
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertFalse(session.isMCPOriginated)
+        }
     }
 
     func testResidentActiveClaudeSessionQueuesWithoutCapture() async throws {
         let window = try await makeWindow()
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.selectedAgent = .claudeCode
-        session.runState = .running
-        session.isMCPInstructionDispatchInProgress = true
+        await AgentSessionActor.run {
+            session.selectedAgent = .claudeCode
+            session.runState = .running
+            session.isMCPInstructionDispatchInProgress = true
+        }
         let callerResolution = ResidentSteerGate()
         let service = makeService(window: window, resolveCaller: { _, _ in
             await callerResolution.wait()
@@ -1306,11 +1492,13 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         }
         callerResolution.release()
         let value = try await task.value
-        XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 1)
         XCTAssertEqual(value.objectValue?["_meta"]?.objectValue?["delivery"], .string("queued_claude_interrupt"))
-        XCTAssertEqual(session.items.last { $0.kind == .user }?.text, "active client task")
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertFalse(session.isMCPOriginated)
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 1)
+            XCTAssertEqual(session.items.last { $0.kind == .user }?.text, "active client task")
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertFalse(session.isMCPOriginated)
+        }
     }
 
     func testSpawnRefusalHintNamesEligibleExploreTaskRoles() async throws {
@@ -1318,17 +1506,24 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.parentSessionID = UUID()
+        await AgentSessionActor.run {
+            session.parentSessionID = UUID()
+        }
         _ = try await viewModel.mcpActivateControlContext(
             forTabID: session.tabID, sessionID: sessionID, originatingConnectionID: nil
         )
         addTeardownBlock { @MainActor in
             await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
         }
-        let context = try XCTUnwrap(session.mcpControlContext)
-        XCTAssertNil(context.taskLabelKind, "Fixture activates without a task role.")
+        try await AgentSessionActor.run {
+            let context = try XCTUnwrap(session.mcpControlContext)
+            XCTAssertNil(context.taskLabelKind, "Fixture activates without a task role.")
+        }
 
-        XCTAssertThrowsError(try viewModel.mcpValidateAgentRunSpawnAllowed(sourceTabID: session.tabID)) { error in
+        do {
+            try await viewModel.mcpValidateAgentRunSpawnAllowed(sourceTabID: session.tabID)
+            XCTFail("Expected invalidParams from the real spawn guard")
+        } catch {
             guard let mcpError = error as? MCPError, case let .invalidParams(message) = mcpError else {
                 return XCTFail("Expected invalidParams from the real spawn guard, got: \(error)")
             }
@@ -1338,19 +1533,24 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             )
         }
 
-        session.parentSessionID = nil
-        XCTAssertNoThrow(
-            try viewModel.mcpValidateAgentRunSpawnAllowed(sourceTabID: session.tabID),
-            "A nil-role MCP session without a parent remains allowed to spawn"
-        )
+        await AgentSessionActor.run {
+            session.parentSessionID = nil
+        }
+        do {
+            try await viewModel.mcpValidateAgentRunSpawnAllowed(sourceTabID: session.tabID)
+        } catch {
+            XCTFail("A nil-role MCP session without a parent remains allowed to spawn, got: \(error)")
+        }
     }
 
     func testReadOnlySubscriptionSessionRefusesMCPInputAndActivationButAllowsPoll() async throws {
         let window = try await makeWindow()
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.subscriptionAccountBinding = .detached
-        let before = session.mcpControlActivationGeneration
+        let before = await AgentSessionActor.run {
+            session.subscriptionAccountBinding = .detached
+            return session.mcpControlActivationGeneration
+        }
         let run = makeService(window: window, requestedTabID: session.tabID)
         let manage = makeManageService(window: window)
         let target: Value = .string(sessionID.uuidString)
@@ -1370,10 +1570,12 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 XCTAssertTrue(String(describing: error).contains(AgentSessionSubscriptionBinding.notRunnableMessage))
             }
         }
-        XCTAssertEqual(session.mcpControlActivationGeneration, before)
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertFalse(session.mcpFollowUpRunPending)
-        XCTAssertTrue(session.items.isEmpty)
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.mcpControlActivationGeneration, before)
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertFalse(session.mcpFollowUpRunPending)
+            XCTAssertTrue(session.items.isEmpty)
+        }
     }
 
     func testLinkedResidentResumeAndExistingTabStartRefuseBeforeActivation() async throws {
@@ -1381,8 +1583,10 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
         let viewModel = window.agentModeViewModel
-        viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
-        let before = session.mcpControlActivationGeneration
+        let before = await AgentSessionActor.run {
+            viewModel.test_linkExecution.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
+            return session.mcpControlActivationGeneration
+        }
         let run = makeService(window: window, requestedTabID: session.tabID)
         let manage = makeManageService(window: window)
         for operation in ["start", "resume_session"] {
@@ -1397,9 +1601,11 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 XCTAssertTrue(String(describing: error).contains("Session \(sessionID.uuidString) is app-owned and oversees other sessions."))
             }
         }
-        XCTAssertEqual(session.mcpControlActivationGeneration, before)
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertFalse(session.isMCPOriginated)
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.mcpControlActivationGeneration, before)
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertFalse(session.isMCPOriginated)
+        }
     }
 
     func testCancellationIsInstalledBeforeControlVisibilityAndPendingCancellationRefusesPublication() async throws {
@@ -1407,18 +1613,24 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        var observedRegistration = false
-        viewModel.test_afterMCPControlRegistration = { _ in
-            observedRegistration = true
-            XCTAssertNil(session.mcpControlContext, "The registration boundary precedes observer visibility")
-            guard let registration = await AgentRunSessionStore.currentRegistration(for: sessionID) else {
-                return XCTFail("Expected pending registration")
+        let observedRegistration = OSAllocatedUnfairLock(initialState: false)
+        await AgentSessionActor.run {
+            viewModel.test_mcp.test_afterMCPControlRegistration = { _ in
+                observedRegistration.withLock { $0 = true }
+                XCTAssertNil(session.mcpControlContext, "The registration boundary precedes observer visibility")
+                guard let registration = await AgentRunSessionStore.currentRegistration(for: sessionID) else {
+                    return XCTFail("Expected pending registration")
+                }
+                let cancelled = await AgentRunSessionStore.shared.test_invokeCancellationHandler(registration: registration)
+                XCTAssertTrue(cancelled, "Cancellation must already be owned by the domain store")
+                XCTAssertNil(session.mcpControlContext)
             }
-            let cancelled = await AgentRunSessionStore.shared.test_invokeCancellationHandler(registration: registration)
-            XCTAssertTrue(cancelled, "Cancellation must already be owned by the domain store")
-            XCTAssertNil(session.mcpControlContext)
         }
-        defer { viewModel.test_afterMCPControlRegistration = nil }
+        addTeardownBlock {
+            await AgentSessionActor.run {
+                viewModel.test_mcp.test_afterMCPControlRegistration = nil
+            }
+        }
         do {
             _ = try await viewModel.mcpActivateControlContext(
                 forTabID: session.tabID, sessionID: sessionID,
@@ -1426,10 +1638,12 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             )
             XCTFail("A cancelled pending activation cannot publish control")
         } catch { XCTAssertTrue(error is MCPError) }
-        XCTAssertTrue(observedRegistration)
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertFalse(session.mcpFollowUpRunPending)
-        XCTAssertFalse(session.isMCPOriginated)
+        XCTAssertTrue(observedRegistration.withLock { $0 })
+        await AgentSessionActor.run {
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertFalse(session.mcpFollowUpRunPending)
+            XCTAssertFalse(session.isMCPOriginated)
+        }
         let remaining = await AgentRunSessionStore.currentRegistration(for: sessionID)
         XCTAssertNil(remaining)
     }
@@ -1481,57 +1695,69 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let window = try await makeWindow()
         let viewModel = window.agentModeViewModel
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: UUID())
-        let command = try XCTUnwrap(try viewModel.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
-        let scope = command.writer.scope
-        let interactions = try XCTUnwrap(scope.installedInteractions)
-        let runtime = scope.mcp
+        let sessionID = try await AgentSessionActor.run { try XCTUnwrap(session.activeAgentSessionID) }
+        let resolvedCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+        let command = try XCTUnwrap(resolvedCommand)
         let approvals = viewModel.applyEditsApprovalStore
         let address = viewModel.applyEditsScope(for: session.tabID)
-        session.autoEditEnabled = true
-        interactions.adoptReadyApprovalPayload(for: session)
-        await interactions.drainPendingEffects(for: session)
+        let perfRecorder = viewModel.perfRecorder
+        let (interactions, runtime, providerBindings) = try await onAgentSessionActor {
+            let scope = command.writer.scope
+            let interactions = try XCTUnwrap(scope.installedInteractions)
+            let runtime = scope.mcp
+            session.autoEditEnabled = true
+            interactions.adoptReadyApprovalPayload(for: session)
+            await interactions.drainPendingEffects(for: session)
+            return (interactions, runtime, viewModel.test_runtimeHost.providerBindingService)
+        }
         let originalValue = await approvals.autoEditEnabled(for: address)
         XCTAssertTrue(originalValue)
 
         let seedGate = TestReleaseFence(name: "readiness seed")
         addTeardownBlock { @MainActor in
             seedGate.release()
-            interactions.test_beforeApprovalSyncCommit = nil
-            interactions.test_onApprovalEffectEnqueued = nil
-            runtime.test_afterMCPControlSetupAwait = nil
+            await onAgentSessionActor {
+                interactions.test_beforeApprovalSyncCommit = nil
+                interactions.test_onApprovalEffectEnqueued = nil
+                runtime.test_afterMCPControlSetupAwait = nil
+                await interactions.drainPendingEffects(for: session)
+            }
             await approvals.test_setAutoEditOverridePreparedHook(nil)
-            await interactions.drainPendingEffects(for: session)
         }
-        interactions.test_beforeApprovalSyncCommit = { await seedGate.enterAndWait() }
-        session.autoEditEnabled = false
-        session.isDirty = false
-        interactions.adoptReadyApprovalPayload(for: session)
+        let trigger = OSAllocatedUnfairLock<String?>(initialState: nil)
+        await AgentSessionActor.run {
+            interactions.test_beforeApprovalSyncCommit = { await seedGate.enterAndWait() }
+            session.autoEditEnabled = false
+            session.isDirty = false
+            interactions.adoptReadyApprovalPayload(for: session)
+        }
         guard await seedGate.waitUntilEntered(timeout: 3) else { return }
-        let begin = try XCTUnwrap(session.applyEditsApprovalSubscriptionTask)
-        var trigger: String?
-        interactions.test_onApprovalEffectEnqueued = { candidate in
-            guard candidate === session else { return }
-            if trigger == nil { trigger = "queued" }
-            seedGate.release()
-        }
-        await approvals.test_setAutoEditOverridePreparedHook { candidate in
-            guard candidate == address else { return }
-            Task { @MainActor in
-                if trigger == nil { trigger = "store" }
+        let begin = try await AgentSessionActor.run {
+            let begin = try XCTUnwrap(session.applyEditsApprovalSubscriptionTask)
+            interactions.test_onApprovalEffectEnqueued = { candidate in
+                guard candidate === session else { return }
+                trigger.withLock { if $0 == nil { $0 = "queued" } }
                 seedGate.release()
             }
+            // Old direct preparation opens the gate from the store, then must wait for the
+            // seed before apply. Ordered preparation opens it when queued behind that seed.
+            // Thus both implementations settle, but only the ordered one captures its revision.
+            runtime.test_afterMCPControlSetupAwait = { _ in await begin.value }
+            return begin
         }
-        // Old direct preparation opens the gate from the store, then must wait for the
-        // seed before apply. Ordered preparation opens it when queued behind that seed.
-        // Thus both implementations settle, but only the ordered one captures its revision.
-        runtime.test_afterMCPControlSetupAwait = { _ in await begin.value }
-        let resources = AgentSessionMCPRuntime.ControlActivationResources(
-            approvalStore: approvals, approvalScope: address,
-            providerBindings: viewModel.providerBindingService, perfRecorder: viewModel.perfRecorder
-        )
+        _ = begin
+        await approvals.test_setAutoEditOverridePreparedHook { candidate in
+            guard candidate == address else { return }
+            trigger.withLock { if $0 == nil { $0 = "store" } }
+            seedGate.release()
+        }
         let finished = expectation(description: "Activation settled after readiness seed")
-        let task = Task { @MainActor () -> Result<AgentMCPControlContext, Error> in
+        let task = Task { @AgentSessionActor () -> Result<AgentMCPControlContext, Error> in
             defer { finished.fulfill() }
+            let resources = AgentSessionMCPRuntime.ControlActivationResources(
+                approvalStore: approvals, approvalScope: address,
+                providerBindings: providerBindings, perfRecorder: perfRecorder
+            )
             do {
                 return try await .success(runtime.activateControlContext(
                     command: command, activationID: UUID(), originatingConnectionID: nil,
@@ -1544,14 +1770,16 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             seedGate.release()
             task.cancel()
             _ = await task.value
-            interactions.test_beforeApprovalSyncCommit = nil
-            interactions.test_onApprovalEffectEnqueued = nil
-            runtime.test_afterMCPControlSetupAwait = nil
             await approvals.test_setAutoEditOverridePreparedHook(nil)
-            if let context = session.mcpControlContext {
-                _ = await runtime.deactivateControlContext(
-                    session: session, expectedContext: context, approvalStore: approvals, cleanupRegistration: true
-                )
+            await onAgentSessionActor {
+                interactions.test_beforeApprovalSyncCommit = nil
+                interactions.test_onApprovalEffectEnqueued = nil
+                runtime.test_afterMCPControlSetupAwait = nil
+                if let context = session.mcpControlContext {
+                    _ = await runtime.deactivateControlContext(
+                        session: session, expectedContext: context, approvalStore: approvals, cleanupRegistration: true
+                    )
+                }
             }
         }
         await fulfillment(of: [finished], timeout: 5)
@@ -1560,17 +1788,19 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         case let .success(value): context = value
         case let .failure(error): return XCTFail("Readiness seed must settle before override preparation: \(error)")
         }
-        XCTAssertEqual(trigger, "queued")
+        XCTAssertEqual(trigger.withLock { $0 }, "queued")
         XCTAssertFalse(context.autoEditEnabledBeforeOverride)
         let controlledValue = await approvals.autoEditEnabled(for: address)
         XCTAssertTrue(controlledValue)
-        _ = await runtime.deactivateControlContext(
-            session: session, expectedContext: context, approvalStore: approvals, cleanupRegistration: true
-        )
+        await onAgentSessionActor {
+            _ = await runtime.deactivateControlContext(
+                session: session, expectedContext: context, approvalStore: approvals, cleanupRegistration: true
+            )
+        }
         let restoredValue = await approvals.autoEditEnabled(for: address)
         XCTAssertFalse(restoredValue)
         try await AsyncTestWait.waitUntil("underlying approval preference restored") {
-            await MainActor.run { !session.autoEditEnabled }
+            await AgentSessionActor.run { !session.autoEditEnabled }
         }
     }
 
@@ -1579,51 +1809,60 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: sessionID))
-        let scope = command.writer.scope
-        let interactions = try XCTUnwrap(scope.installedInteractions)
-        let runtime = scope.mcp
+        let resolvedCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+        let command = try XCTUnwrap(resolvedCommand)
         let approvals = viewModel.applyEditsApprovalStore
         let address = viewModel.applyEditsScope(for: session.tabID)
+        let perfRecorder = viewModel.perfRecorder
+        let (scope, interactions, runtime, providerBindings) = try await AgentSessionActor.run {
+            let scope = command.writer.scope
+            return (scope, try XCTUnwrap(scope.installedInteractions), scope.mcp, viewModel.test_runtimeHost.providerBindingService)
+        }
         let originalValue = await approvals.autoEditEnabled(for: address)
         let seedGate = TestReleaseFence(name: "readiness seed before writer reacquisition")
         addTeardownBlock { @MainActor in
             seedGate.release()
-            interactions.test_beforeApprovalSyncCommit = nil
-            interactions.test_onApprovalEffectEnqueued = nil
             await approvals.test_setAutoEditOverridePreparedHook(nil)
-            await interactions.drainPendingEffects(for: session)
+            await onAgentSessionActor {
+                interactions.test_beforeApprovalSyncCommit = nil
+                interactions.test_onApprovalEffectEnqueued = nil
+                await interactions.drainPendingEffects(for: session)
+            }
         }
-        var reacquireAfterRelease = false
-        var reacquired = false
-        interactions.test_beforeApprovalSyncCommit = {
-            await seedGate.enterAndWait()
-            guard reacquireAfterRelease else { return }
-            // Invalidate while the predecessor resumes, not synchronously at enqueue.
-            // Only revalidation after joining that predecessor can catch this change.
-            reacquired = true
-            let sessions = scope.sessions
-            scope.replaceSessions(sessions.filter { $0.key != session.tabID })
-            scope.replaceSessions(sessions)
-            XCTAssertFalse(command.isCurrent)
+        let reacquireAfterRelease = OSAllocatedUnfairLock(initialState: false)
+        let reacquired = OSAllocatedUnfairLock(initialState: false)
+        await AgentSessionActor.run {
+            interactions.test_beforeApprovalSyncCommit = {
+                await seedGate.enterAndWait()
+                guard reacquireAfterRelease.withLock({ $0 }) else { return }
+                // Invalidate while the predecessor resumes, not synchronously at enqueue.
+                // Only revalidation after joining that predecessor can catch this change.
+                reacquired.withLock { $0 = true }
+                let sessions = scope.sessions
+                scope.replaceSessions(sessions.filter { $0.key != session.tabID })
+                scope.replaceSessions(sessions)
+                XCTAssertFalse(command.isCurrent)
+            }
+            interactions.adoptReadyApprovalPayload(for: session)
         }
-        interactions.adoptReadyApprovalPayload(for: session)
         guard await seedGate.waitUntilEntered(timeout: 3) else { return }
-        interactions.test_onApprovalEffectEnqueued = { candidate in
-            guard candidate === session else { return }
-            reacquireAfterRelease = true
-            seedGate.release()
+        await AgentSessionActor.run {
+            interactions.test_onApprovalEffectEnqueued = { candidate in
+                guard candidate === session else { return }
+                reacquireAfterRelease.withLock { $0 = true }
+                seedGate.release()
+            }
         }
         await approvals.test_setAutoEditOverridePreparedHook { candidate in
             if candidate == address { XCTFail("The stale queued command must not prepare an override") }
         }
-        let resources = AgentSessionMCPRuntime.ControlActivationResources(
-            approvalStore: approvals, approvalScope: address,
-            providerBindings: viewModel.providerBindingService, perfRecorder: viewModel.perfRecorder
-        )
         let finished = expectation(description: "Reacquired writer refused before override preparation")
-        let task = Task { @MainActor in
+        let task = Task { @AgentSessionActor in
             defer { finished.fulfill() }
+            let resources = AgentSessionMCPRuntime.ControlActivationResources(
+                approvalStore: approvals, approvalScope: address,
+                providerBindings: providerBindings, perfRecorder: perfRecorder
+            )
             do {
                 _ = try await runtime.activateControlContext(
                     command: command, activationID: UUID(), originatingConnectionID: nil,
@@ -1642,8 +1881,10 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         }
         await fulfillment(of: [finished], timeout: 5)
         await task.value
-        XCTAssertTrue(reacquired)
-        XCTAssertNil(session.mcpControlContext)
+        XCTAssertTrue(reacquired.withLock { $0 })
+        await AgentSessionActor.run {
+            XCTAssertNil(session.mcpControlContext)
+        }
         let registration = await AgentRunSessionStore.currentRegistration(for: sessionID)
         XCTAssertNil(registration)
         let value = await approvals.autoEditEnabled(for: address)
@@ -1655,76 +1896,82 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: sessionID))
-        let runtime = command.writer.scope.mcp
+        let resolvedCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+        let command = try XCTUnwrap(resolvedCommand)
         let approvals = viewModel.applyEditsApprovalStore
         let address = viewModel.applyEditsScope(for: session.tabID)
+        let perfRecorder = viewModel.perfRecorder
         try await AsyncTestWait.waitUntil("approval subscription ready") {
-            await MainActor.run { session.applyEditsApprovalSubscriptionID != nil }
+            await AgentSessionActor.run { session.applyEditsApprovalSubscriptionID != nil }
         }
         await approvals.setAutoEditEnabled(false, for: address, updateGlobalDefault: false)
         try await AsyncTestWait.waitUntil("initial approval disabled") {
-            await MainActor.run { !session.autoEditEnabled }
+            await AgentSessionActor.run { !session.autoEditEnabled }
         }
-        let resources = AgentSessionMCPRuntime.ControlActivationResources(
-            approvalStore: approvals, approvalScope: address,
-            providerBindings: viewModel.providerBindingService, perfRecorder: viewModel.perfRecorder
-        )
-        let original = try await runtime.activateControlContext(
-            command: command, activationID: UUID(), originatingConnectionID: nil,
-            taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
-            requireInactiveRunState: true, resources: resources, revalidateAdmission: { _ in }
-        )
-        let scope = command.writer.scope
-        let originalSessions = scope.sessions
-        let copy = scope.makeSession(tabID: UUID())
-        copy.mcpControlContext = original
-        scope.replaceSessions(originalSessions.merging([copy.tabID: copy]) { _, new in new })
-        let detachedCopy = await runtime.deactivateControlContext(
-            session: copy, expectedContext: original, approvalStore: approvals, cleanupRegistration: true
-        )
-        XCTAssertFalse(detachedCopy, "The existing ambiguity veto must protect the shared registration and approval receipt")
-        XCTAssertEqual(session.mcpControlContext, original)
-        let retainedRegistration = await AgentRunSessionStore.currentRegistration(for: sessionID)
-        XCTAssertEqual(retainedRegistration, original.registration)
-        let retainedApproval = await approvals.autoEditEnabled(for: address)
-        XCTAssertTrue(retainedApproval)
-        scope.replaceSessions(originalSessions)
-        XCTAssertTrue(command.isCurrent)
-        var successor: AgentMCPControlContext?
-        runtime.test_afterMCPControlDetached = { exact in
-            XCTAssertTrue(exact === session)
-            XCTAssertNil(session.mcpControlContext)
-            XCTAssertFalse(viewModel.mcpControlledTabIDs.contains(session.tabID))
-            XCTAssertFalse(session.autoEditEnabled)
-            do {
-                successor = try await runtime.activateControlContext(
-                    command: command, activationID: UUID(), originatingConnectionID: nil,
-                    taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
-                    requireInactiveRunState: true, resources: resources, revalidateAdmission: { _ in }
-                )
-            } catch { XCTFail("Successor activation failed: \(error)") }
+        try await onAgentSessionActor {
+            let scope = command.writer.scope
+            let runtime = scope.mcp
+            let resources = AgentSessionMCPRuntime.ControlActivationResources(
+                approvalStore: approvals, approvalScope: address,
+                providerBindings: viewModel.test_runtimeHost.providerBindingService, perfRecorder: perfRecorder
+            )
+            let original = try await runtime.activateControlContext(
+                command: command, activationID: UUID(), originatingConnectionID: nil,
+                taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
+                requireInactiveRunState: true, resources: resources, revalidateAdmission: { _ in }
+            )
+            let originalSessions = scope.sessions
+            let copy = scope.makeSession(tabID: UUID())
+            copy.mcpControlContext = original
+            scope.replaceSessions(originalSessions.merging([copy.tabID: copy]) { _, new in new })
+            let detachedCopy = await runtime.deactivateControlContext(
+                session: copy, expectedContext: original, approvalStore: approvals, cleanupRegistration: true
+            )
+            XCTAssertFalse(detachedCopy, "The existing ambiguity veto must protect the shared registration and approval receipt")
+            XCTAssertEqual(session.mcpControlContext, original)
+            let retainedRegistration = await AgentRunSessionStore.currentRegistration(for: sessionID)
+            XCTAssertEqual(retainedRegistration, original.registration)
+            let retainedApproval = await approvals.autoEditEnabled(for: address)
+            XCTAssertTrue(retainedApproval)
+            scope.replaceSessions(originalSessions)
+            XCTAssertTrue(command.isCurrent)
+            var successor: AgentMCPControlContext?
+            runtime.test_afterMCPControlDetached = { exact in
+                XCTAssertTrue(exact === session)
+                XCTAssertNil(session.mcpControlContext)
+                let isControlled = await MainActor.run { viewModel.mcpControlledTabIDs.contains(session.tabID) }
+                XCTAssertFalse(isControlled)
+                XCTAssertFalse(session.autoEditEnabled)
+                do {
+                    successor = try await runtime.activateControlContext(
+                        command: command, activationID: UUID(), originatingConnectionID: nil,
+                        taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
+                        requireInactiveRunState: true, resources: resources, revalidateAdmission: { _ in }
+                    )
+                } catch { XCTFail("Successor activation failed: \(error)") }
+            }
+            defer { runtime.test_afterMCPControlDetached = nil }
+            let remainedDetached = await runtime.deactivateControlContext(
+                session: session, expectedContext: original, approvalStore: approvals, cleanupRegistration: true
+            )
+            runtime.test_afterMCPControlDetached = nil
+            let replacement = try XCTUnwrap(successor)
+            XCTAssertFalse(remainedDetached)
+            XCTAssertNotEqual(replacement.registration, original.registration)
+            XCTAssertEqual(session.mcpControlContext, replacement)
+            XCTAssertTrue(session.mcpFollowUpRunPending)
+            let controlledAfterReplacement = await MainActor.run { viewModel.mcpControlledTabIDs.contains(session.tabID) }
+            XCTAssertTrue(controlledAfterReplacement)
+            let current = await AgentRunSessionStore.currentRegistration(for: sessionID)
+            XCTAssertEqual(current, replacement.registration)
+            let value = await approvals.autoEditEnabled(for: address)
+            XCTAssertTrue(value, "Old approval restore must not overwrite the new activation")
+            await runtime.deactivateControlContext(
+                session: session, expectedContext: replacement, approvalStore: approvals, cleanupRegistration: true
+            )
+            let restored = await approvals.autoEditEnabled(for: address)
+            XCTAssertFalse(restored)
         }
-        defer { runtime.test_afterMCPControlDetached = nil }
-        let remainedDetached = await runtime.deactivateControlContext(
-            session: session, expectedContext: original, approvalStore: approvals, cleanupRegistration: true
-        )
-        runtime.test_afterMCPControlDetached = nil
-        let replacement = try XCTUnwrap(successor)
-        XCTAssertFalse(remainedDetached)
-        XCTAssertNotEqual(replacement.registration, original.registration)
-        XCTAssertEqual(session.mcpControlContext, replacement)
-        XCTAssertTrue(session.mcpFollowUpRunPending)
-        XCTAssertTrue(viewModel.mcpControlledTabIDs.contains(session.tabID))
-        let current = await AgentRunSessionStore.currentRegistration(for: sessionID)
-        XCTAssertEqual(current, replacement.registration)
-        let value = await approvals.autoEditEnabled(for: address)
-        XCTAssertTrue(value, "Old approval restore must not overwrite the new activation")
-        await runtime.deactivateControlContext(
-            session: session, expectedContext: replacement, approvalStore: approvals, cleanupRegistration: true
-        )
-        let restored = await approvals.autoEditEnabled(for: address)
-        XCTAssertFalse(restored)
     }
 
     func testSupersedingApprovalWriteSurvivesControlRollbackAndDeactivation() async throws {
@@ -1733,51 +1980,62 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             let viewModel = window.agentModeViewModel
             let sessionID = UUID()
             let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-            let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: sessionID))
-            let runtime = command.writer.scope.mcp
+            let resolvedCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+            let command = try XCTUnwrap(resolvedCommand)
             let approvals = viewModel.applyEditsApprovalStore
             let address = viewModel.applyEditsScope(for: session.tabID)
+            let perfRecorder = viewModel.perfRecorder
             try await AsyncTestWait.waitUntil("approval subscription ready") {
-                await MainActor.run { session.applyEditsApprovalSubscriptionID != nil }
+                await AgentSessionActor.run { session.applyEditsApprovalSubscriptionID != nil }
             }
             await approvals.setAutoEditEnabled(false, for: address, updateGlobalDefault: false)
             try await AsyncTestWait.waitUntil("initial disabled value projected") {
-                await MainActor.run { !session.autoEditEnabled }
+                await AgentSessionActor.run { !session.autoEditEnabled }
             }
-            var setupCount = 0
-            runtime.test_afterMCPControlSetupAwait = { _ in
-                setupCount += 1
-                if beforeApply, setupCount == 1 {
-                    await approvals.setAutoEditEnabled(true, for: address, updateGlobalDefault: false)
+            let activated = await onAgentSessionActor { () async -> Bool in
+                let runtime = command.writer.scope.mcp
+                var setupCount = 0
+                runtime.test_afterMCPControlSetupAwait = { _ in
+                    setupCount += 1
+                    if beforeApply, setupCount == 1 {
+                        await approvals.setAutoEditEnabled(true, for: address, updateGlobalDefault: false)
+                    }
+                }
+                defer { runtime.test_afterMCPControlSetupAwait = nil }
+                do {
+                    _ = try await runtime.activateControlContext(
+                        command: command, activationID: UUID(), originatingConnectionID: nil,
+                        taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
+                        requireInactiveRunState: true,
+                        resources: .init(
+                            approvalStore: approvals, approvalScope: address,
+                            providerBindings: viewModel.test_runtimeHost.providerBindingService, perfRecorder: perfRecorder
+                        ), revalidateAdmission: { _ in }
+                    )
+                    XCTAssertFalse(beforeApply)
+                    return true
+                } catch {
+                    XCTAssertTrue(beforeApply)
+                    XCTAssertTrue(String(describing: error).contains("approval configuration changed"))
+                    return false
                 }
             }
-            defer { runtime.test_afterMCPControlSetupAwait = nil }
-            do {
-                _ = try await runtime.activateControlContext(
-                    command: command, activationID: UUID(), originatingConnectionID: nil,
-                    taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
-                    requireInactiveRunState: true,
-                    resources: .init(
-                        approvalStore: approvals, approvalScope: address,
-                        providerBindings: viewModel.providerBindingService, perfRecorder: viewModel.perfRecorder
-                    ), revalidateAdmission: { _ in }
-                )
-                XCTAssertFalse(beforeApply)
+            if activated {
                 // A same-value ordinary write is still a newer choice, not owned by control.
                 await approvals.setAutoEditEnabled(true, for: address, updateGlobalDefault: false)
                 await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
-            } catch {
-                XCTAssertTrue(beforeApply)
-                XCTAssertTrue(String(describing: error).contains("approval configuration changed"))
             }
-            runtime.test_afterMCPControlSetupAwait = nil
-            XCTAssertNil(session.mcpControlContext)
+            await AgentSessionActor.run {
+                XCTAssertNil(session.mcpControlContext)
+            }
             let value = await approvals.autoEditEnabled(for: address)
             XCTAssertTrue(value)
             try await AsyncTestWait.waitUntil("superseding approval choice reprojected after release") {
-                await MainActor.run { session.autoEditEnabled }
+                await AgentSessionActor.run { session.autoEditEnabled }
             }
-            XCTAssertTrue(session.autoEditEnabled)
+            await AgentSessionActor.run {
+                XCTAssertTrue(session.autoEditEnabled)
+            }
             let registration = await AgentRunSessionStore.currentRegistration(for: sessionID)
             XCTAssertNil(registration)
         }
@@ -1789,75 +2047,87 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             let viewModel = window.agentModeViewModel
             let sessionID = UUID()
             let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-            let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: sessionID))
-            let runtime = command.writer.scope.mcp
-            let presentation = command.writer.scope.presentation
-            if detachPresentation {
-                // Replace the VM sink, then detach its exact token: activation has no UI recipient.
-                let attachment = presentation.attach(session, sink: .init(
-                    activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                    turnComplete: { _ in }, turnFailed: { _, _ in }
-                ))
-                presentation.detach(attachment)
-            }
+            let resolvedCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+            let command = try XCTUnwrap(resolvedCommand)
             let approvals = viewModel.applyEditsApprovalStore
             let approvalScope = viewModel.applyEditsScope(for: session.tabID)
+            let perfRecorder = viewModel.perfRecorder
+            await AgentSessionActor.run {
+                let presentation = command.writer.scope.presentation
+                if detachPresentation {
+                    // Replace the VM sink, then detach its exact token: activation has no UI recipient.
+                    let attachment = presentation.attach(session, sink: .init(
+                        activityChanged: { _, _ in }, refresh: { _, _, _ in },
+                        turnComplete: { _ in }, turnFailed: { _, _ in }
+                    ))
+                    presentation.detach(attachment)
+                }
+            }
             // Use the installed resource, not an unrelated actor whose initial subscription
             // snapshot could race this test's manually assigned session value.
             try await AsyncTestWait.waitUntil("approval-store subscription initialized") {
-                await MainActor.run { session.applyEditsApprovalSubscriptionID != nil }
+                await AgentSessionActor.run { session.applyEditsApprovalSubscriptionID != nil }
             }
             await approvals.setAutoEditEnabled(false, for: approvalScope, updateGlobalDefault: false)
             try await AsyncTestWait.waitUntil("approval-store disabled state projected") {
-                await MainActor.run { !session.autoEditEnabled }
+                await AgentSessionActor.run { !session.autoEditEnabled }
             }
-            let priorOrigin = session.isMCPOriginated
-            let priorProfile = session.permissionProfile
-            var setupBoundaries = 0
-            var revoked = false
-            runtime.test_afterMCPControlSetupAwait = { _ in
-                setupBoundaries += 1
-                XCTAssertFalse(viewModel.mcpControlledTabIDs.contains(session.tabID), "Provisional setup is not a completed UI projection")
-                if setupBoundaries == 2 {
-                    let approval = await approvals.autoEditEnabled(for: approvalScope)
-                    XCTAssertTrue(approval, "The actual approval actor must have accepted the override")
-                    XCTAssertTrue(session.autoEditEnabled)
-                    revoked = revokeAfterApproval
-                }
-            }
-            defer { runtime.test_afterMCPControlSetupAwait = nil }
-            do {
-                let context = try await runtime.activateControlContext(
-                    command: command, activationID: UUID(), originatingConnectionID: nil,
-                    taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
-                    requireInactiveRunState: true,
-                    resources: .init(
-                        approvalStore: approvals,
-                        approvalScope: approvalScope,
-                        providerBindings: viewModel.providerBindingService,
-                        perfRecorder: viewModel.perfRecorder
-                    ),
-                    revalidateAdmission: { ownership in
-                        if revoked { throw MCPError.invalidParams("Consent revoked after approval") }
-                        if case let .installed(context, generation) = ownership {
-                            XCTAssertEqual(session.mcpControlContext, context)
-                            XCTAssertEqual(session.mcpControlActivationGeneration, generation)
-                        }
+            let (priorOrigin, priorProfile, setupBoundaries) = await onAgentSessionActor {
+                let runtime = command.writer.scope.mcp
+                let providerBindings = viewModel.test_runtimeHost.providerBindingService
+                let priorOrigin = session.isMCPOriginated
+                let priorProfile = session.permissionProfile
+                var setupBoundaries = 0
+                var revoked = false
+                runtime.test_afterMCPControlSetupAwait = { _ in
+                    setupBoundaries += 1
+                    let isControlled = await MainActor.run { viewModel.mcpControlledTabIDs.contains(session.tabID) }
+                    XCTAssertFalse(isControlled, "Provisional setup is not a completed UI projection")
+                    if setupBoundaries == 2 {
+                        let approval = await approvals.autoEditEnabled(for: approvalScope)
+                        XCTAssertTrue(approval, "The actual approval actor must have accepted the override")
+                        XCTAssertTrue(session.autoEditEnabled)
+                        revoked = revokeAfterApproval
                     }
-                )
-                XCTAssertFalse(revokeAfterApproval)
-                XCTAssertEqual(session.mcpControlContext, context)
-                XCTAssertTrue(session.mcpFollowUpRunPending)
-                XCTAssertTrue(session.isMCPOriginated)
-                XCTAssertEqual(session.permissionProfile, viewModel.providerBindingService.permissionProfileForMCPActivation(
-                    isSubagent: true, provider: session.selectedAgent.providerBindingID
-                ))
-            } catch {
-                XCTAssertTrue(revokeAfterApproval)
-                XCTAssertTrue(String(describing: error).contains("Consent revoked after approval"))
+                }
+                defer { runtime.test_afterMCPControlSetupAwait = nil }
+                do {
+                    let context = try await runtime.activateControlContext(
+                        command: command, activationID: UUID(), originatingConnectionID: nil,
+                        taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
+                        requireInactiveRunState: true,
+                        resources: .init(
+                            approvalStore: approvals,
+                            approvalScope: approvalScope,
+                            providerBindings: providerBindings,
+                            perfRecorder: perfRecorder
+                        ),
+                        revalidateAdmission: { ownership in
+                            if revoked { throw MCPError.invalidParams("Consent revoked after approval") }
+                            if case let .installed(context, generation) = ownership {
+                                XCTAssertEqual(session.mcpControlContext, context)
+                                XCTAssertEqual(session.mcpControlActivationGeneration, generation)
+                            }
+                        }
+                    )
+                    XCTAssertFalse(revokeAfterApproval)
+                    XCTAssertEqual(session.mcpControlContext, context)
+                    XCTAssertTrue(session.mcpFollowUpRunPending)
+                    XCTAssertTrue(session.isMCPOriginated)
+                    XCTAssertEqual(session.permissionProfile, providerBindings.permissionProfileForMCPActivation(
+                        isSubagent: true, provider: session.selectedAgent.providerBindingID
+                    ))
+                } catch {
+                    XCTAssertTrue(revokeAfterApproval)
+                    XCTAssertTrue(String(describing: error).contains("Consent revoked after approval"))
+                }
+                XCTAssertTrue(command.isCurrent)
+                return (priorOrigin, priorProfile, setupBoundaries)
             }
             XCTAssertEqual(setupBoundaries, 2)
-            XCTAssertTrue(command.isCurrent)
+            try await AsyncTestWait.waitUntil("presentation projection settled") { @MainActor in
+                viewModel.mcpControlledTabIDs.contains(session.tabID) == (!detachPresentation && !revokeAfterApproval)
+            }
             XCTAssertEqual(
                 viewModel.mcpControlledTabIDs.contains(session.tabID),
                 !detachPresentation && !revokeAfterApproval,
@@ -1866,18 +2136,21 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             let approval = await approvals.autoEditEnabled(for: approvalScope)
             XCTAssertEqual(approval, !revokeAfterApproval)
             if revokeAfterApproval {
-                XCTAssertNil(session.mcpControlContext)
-                XCTAssertFalse(session.mcpFollowUpRunPending)
-                XCTAssertEqual(session.isMCPOriginated, priorOrigin)
-                XCTAssertEqual(session.permissionProfile, priorProfile)
-                try await AsyncTestWait.waitUntil("approval-store rollback projected") {
-                    await MainActor.run { !session.autoEditEnabled }
+                await AgentSessionActor.run {
+                    XCTAssertNil(session.mcpControlContext)
+                    XCTAssertFalse(session.mcpFollowUpRunPending)
+                    XCTAssertEqual(session.isMCPOriginated, priorOrigin)
+                    XCTAssertEqual(session.permissionProfile, priorProfile)
                 }
-                XCTAssertFalse(session.autoEditEnabled)
+                try await AsyncTestWait.waitUntil("approval-store rollback projected") {
+                    await AgentSessionActor.run { !session.autoEditEnabled }
+                }
+                await AgentSessionActor.run {
+                    XCTAssertFalse(session.autoEditEnabled)
+                }
                 let registration = await AgentRunSessionStore.currentRegistration(for: sessionID)
                 XCTAssertNil(registration)
             }
-            runtime.test_afterMCPControlSetupAwait = nil
             await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
         }
     }
@@ -1888,26 +2161,30 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             let viewModel = window.agentModeViewModel
             let sessionID = UUID()
             let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-            let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: sessionID))
-            let scope = command.writer.scope
-            let binding = session.currentRestorationBindingToken
-            var reachedBoundary = false
-            var installed: AgentMCPControlContext?
-            @MainActor func reacquire() {
-                reachedBoundary = true
-                installed = session.mcpControlContext
-                let sessions = scope.sessions
-                scope.replaceSessions(sessions.filter { $0.key != session.tabID })
-                scope.replaceSessions(sessions)
-                XCTAssertEqual(session.currentRestorationBindingToken, binding)
-                XCTAssertFalse(command.isCurrent)
-                session.waitingPrompt = "Successor instruction"
-                session.mcpFollowUpRunPending = false
-            }
-            if afterInstallation {
-                viewModel.test_afterMCPControlSetupAwait = { _ in reacquire() }
-            } else {
-                viewModel.test_afterMCPControlRegistration = { _ in reacquire() }
+            let resolvedCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+            let command = try XCTUnwrap(resolvedCommand)
+            let reachedBoundary = OSAllocatedUnfairLock(initialState: false)
+            let installed = OSAllocatedUnfairLock<AgentMCPControlContext?>(initialState: nil)
+            await AgentSessionActor.run {
+                let scope = command.writer.scope
+                let binding = session.currentRestorationBindingToken
+                @AgentSessionActor func reacquire() {
+                    reachedBoundary.withLock { $0 = true }
+                    let currentContext = session.mcpControlContext
+                    installed.withLock { $0 = currentContext }
+                    let sessions = scope.sessions
+                    scope.replaceSessions(sessions.filter { $0.key != session.tabID })
+                    scope.replaceSessions(sessions)
+                    XCTAssertEqual(session.currentRestorationBindingToken, binding)
+                    XCTAssertFalse(command.isCurrent)
+                    session.waitingPrompt = "Successor instruction"
+                    session.mcpFollowUpRunPending = false
+                }
+                if afterInstallation {
+                    viewModel.test_mcp.test_afterMCPControlSetupAwait = { _ in reacquire() }
+                } else {
+                    viewModel.test_mcp.test_afterMCPControlRegistration = { _ in reacquire() }
+                }
             }
             do {
                 _ = try await viewModel.mcpActivateControlContext(
@@ -1915,16 +2192,18 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 )
                 XCTFail("An admitted activation must not adopt a reacquired writer")
             } catch { XCTAssertTrue(error is MCPError) }
-            viewModel.test_afterMCPControlRegistration = nil
-            viewModel.test_afterMCPControlSetupAwait = nil
-            XCTAssertTrue(reachedBoundary)
-            XCTAssertNil(session.mcpControlContext, "An unchanged provisional activation must not survive its failed installation")
-            XCTAssertFalse(session.mcpFollowUpRunPending, "Preserve the successor's changed pending value")
-            XCTAssertEqual(session.waitingPrompt, "Successor instruction")
+            await AgentSessionActor.run {
+                viewModel.test_mcp.test_afterMCPControlRegistration = nil
+                viewModel.test_mcp.test_afterMCPControlSetupAwait = nil
+                XCTAssertTrue(reachedBoundary.withLock { $0 })
+                XCTAssertNil(session.mcpControlContext, "An unchanged provisional activation must not survive its failed installation")
+                XCTAssertFalse(session.mcpFollowUpRunPending, "Preserve the successor's changed pending value")
+                XCTAssertEqual(session.waitingPrompt, "Successor instruction")
+                if afterInstallation { XCTAssertNotNil(installed.withLock { $0 }) } else { XCTAssertNil(installed.withLock { $0 }) }
+                XCTAssertFalse(session.isMCPOriginated, "The uncommitted activation cannot finish permission/origin setup")
+            }
             let registration = await AgentRunSessionStore.currentRegistration(for: sessionID)
             XCTAssertNil(registration, "The failed attempt's registration must not survive with an obsolete cancellation receipt")
-            if afterInstallation { XCTAssertNotNil(installed) } else { XCTAssertNil(installed) }
-            XCTAssertFalse(session.isMCPOriginated, "The uncommitted activation cannot finish permission/origin setup")
             await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
         }
     }
@@ -1935,106 +2214,110 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             let viewModel = window.agentModeViewModel
             let sessionID = UUID()
             let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-            let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: sessionID))
-            let scope = command.writer.scope
-            let runtime = scope.mcp
+            let resolvedCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+            let command = try XCTUnwrap(resolvedCommand)
             try await AsyncTestWait.waitUntil("approval subscription initialized before rollback witness") {
-                await MainActor.run { session.applyEditsApprovalSubscriptionID != nil }
+                await AgentSessionActor.run { session.applyEditsApprovalSubscriptionID != nil }
             }
             // An isolated approval namespace lets this test witness the actual resource receipt
             // without an unrelated UI subscription projecting its own store over the local object.
             let approvals = ApplyEditsApprovalStore()
             let address = viewModel.applyEditsScope(for: session.tabID)
+            let perfRecorder = viewModel.perfRecorder
             await approvals.setAutoEditEnabled(false, for: address, updateGlobalDefault: false)
-            session.autoEditEnabled = false
-            let priorOrigin = session.isMCPOriginated
-            let priorProfile = session.permissionProfile
-            let resources = AgentSessionMCPRuntime.ControlActivationResources(
-                approvalStore: approvals, approvalScope: address,
-                providerBindings: viewModel.providerBindingService, perfRecorder: viewModel.perfRecorder
-            )
-            var setupCount = 0
-            var provisional: AgentMCPControlContext?
-            var replacement: AgentTabSession?
-            runtime.test_afterMCPControlSetupAwait = { current in
-                setupCount += 1
-                guard setupCount == 2, let context = current.mcpControlContext else { return }
-                provisional = context
-                let applied = await approvals.autoEditEnabled(for: address)
-                XCTAssertTrue(applied)
-                switch drift {
-                case "removed":
-                    scope.replaceSessions(scope.sessions.filter { $0.key != session.tabID })
-                case "rebound":
-                    current.beginPersistentBindingTransition()
-                    current.installPersistentSessionBinding(context.writerIdentity.restoration.bindingIdentity)
-                    XCTAssertNotEqual(current.currentRestorationBindingToken, context.writerIdentity.restoration)
-                    current.autoEditEnabled = true
-                    current.waitingPrompt = "Rebound payload"
-                case "copiedSlot":
-                    let copy = AgentTabSession(tabID: current.tabID)
-                    copy.installPersistentSessionBinding(context.writerIdentity.restoration.bindingIdentity)
-                    copy.mcpControlContext = context
-                    var sessions = scope.sessions
-                    sessions[current.tabID] = copy
-                    scope.replaceSessions(sessions)
-                    replacement = copy
-                case "recoveredRegistration":
-                    let recovered = await AgentRunSessionStore.register(sessionID: sessionID)
-                    current.mcpControlContext = context.replacingRegistration(recovered)
-                default:
-                    do {
-                        _ = try await runtime.activateControlContext(
-                            command: command, activationID: UUID(), originatingConnectionID: nil,
-                            taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
-                            requireInactiveRunState: true, resources: resources, revalidateAdmission: { _ in }
-                        )
-                    } catch { XCTFail("Successor activation failed: \(error)") }
-                }
-            }
-            defer { runtime.test_afterMCPControlSetupAwait = nil }
-            do {
-                _ = try await runtime.activateControlContext(
-                    command: command, activationID: UUID(), originatingConnectionID: nil,
-                    taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
-                    requireInactiveRunState: true, resources: resources, revalidateAdmission: { _ in }
+            try await onAgentSessionActor {
+                let scope = command.writer.scope
+                let runtime = scope.mcp
+                session.autoEditEnabled = false
+                let priorOrigin = session.isMCPOriginated
+                let priorProfile = session.permissionProfile
+                let resources = AgentSessionMCPRuntime.ControlActivationResources(
+                    approvalStore: approvals, approvalScope: address,
+                    providerBindings: viewModel.test_runtimeHost.providerBindingService, perfRecorder: perfRecorder
                 )
-                XCTFail("Changed installation must refuse publication: \(drift)")
-            } catch { XCTAssertTrue(error is MCPError) }
-            runtime.test_afterMCPControlSetupAwait = nil
-            XCTAssertEqual(setupCount, drift == "successorActivation" ? 4 : 2)
-            let original = try XCTUnwrap(provisional)
-            let retainedOverride = await approvals.autoEditEnabled(for: address)
-            let registration = await AgentRunSessionStore.currentRegistration(for: sessionID)
-            if drift == "recoveredRegistration" || drift == "successorActivation" {
-                let progressed = try XCTUnwrap(session.mcpControlContext)
-                XCTAssertNotEqual(progressed.registration, original.registration)
-                XCTAssertEqual(registration, progressed.registration)
-                XCTAssertTrue(retainedOverride, "Failed setup cannot release a progressed installation's override")
-                await runtime.deactivateControlContext(
-                    session: session, expectedContext: progressed, approvalStore: approvals, cleanupRegistration: true
-                )
-                let restored = await approvals.autoEditEnabled(for: address)
-                XCTAssertFalse(restored)
-                let released = await AgentRunSessionStore.currentRegistration(for: sessionID)
-                XCTAssertNil(released)
-            } else {
-                XCTAssertNil(session.mcpControlContext, "The original object must not retain its failed provisional receipt")
-                XCTAssertFalse(session.mcpFollowUpRunPending)
-                XCTAssertNil(registration, "A copied tab occupant is not a registration holder")
-                XCTAssertFalse(retainedOverride)
-                if drift == "copiedSlot" {
-                    XCTAssertEqual(replacement?.mcpControlContext, original)
-                    XCTAssertFalse(try XCTUnwrap(replacement).isMCPOriginated)
-                    XCTAssertEqual(replacement?.permissionProfile, .userConfigured)
+                var setupCount = 0
+                var provisional: AgentMCPControlContext?
+                var replacement: AgentTabSession?
+                runtime.test_afterMCPControlSetupAwait = { current in
+                    setupCount += 1
+                    guard setupCount == 2, let context = current.mcpControlContext else { return }
+                    provisional = context
+                    let applied = await approvals.autoEditEnabled(for: address)
+                    XCTAssertTrue(applied)
+                    switch drift {
+                    case "removed":
+                        scope.replaceSessions(scope.sessions.filter { $0.key != session.tabID })
+                    case "rebound":
+                        current.beginPersistentBindingTransition()
+                        current.installPersistentSessionBinding(context.writerIdentity.restoration.bindingIdentity)
+                        XCTAssertNotEqual(current.currentRestorationBindingToken, context.writerIdentity.restoration)
+                        current.autoEditEnabled = true
+                        current.waitingPrompt = "Rebound payload"
+                    case "copiedSlot":
+                        let copy = AgentTabSession(tabID: current.tabID)
+                        copy.installPersistentSessionBinding(context.writerIdentity.restoration.bindingIdentity)
+                        copy.mcpControlContext = context
+                        var sessions = scope.sessions
+                        sessions[current.tabID] = copy
+                        scope.replaceSessions(sessions)
+                        replacement = copy
+                    case "recoveredRegistration":
+                        let recovered = await AgentRunSessionStore.register(sessionID: sessionID)
+                        current.mcpControlContext = context.replacingRegistration(recovered)
+                    default:
+                        do {
+                            _ = try await runtime.activateControlContext(
+                                command: command, activationID: UUID(), originatingConnectionID: nil,
+                                taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
+                                requireInactiveRunState: true, resources: resources, revalidateAdmission: { _ in }
+                            )
+                        } catch { XCTFail("Successor activation failed: \(error)") }
+                    }
                 }
-                if drift == "rebound" {
-                    XCTAssertTrue(session.autoEditEnabled, "Rollback does not directly restore predecessor payload settings; approval projection is separate")
-                    XCTAssertEqual(session.waitingPrompt, "Rebound payload")
+                defer { runtime.test_afterMCPControlSetupAwait = nil }
+                do {
+                    _ = try await runtime.activateControlContext(
+                        command: command, activationID: UUID(), originatingConnectionID: nil,
+                        taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: true,
+                        requireInactiveRunState: true, resources: resources, revalidateAdmission: { _ in }
+                    )
+                    XCTFail("Changed installation must refuse publication: \(drift)")
+                } catch { XCTAssertTrue(error is MCPError) }
+                runtime.test_afterMCPControlSetupAwait = nil
+                XCTAssertEqual(setupCount, drift == "successorActivation" ? 4 : 2)
+                let original = try XCTUnwrap(provisional)
+                let retainedOverride = await approvals.autoEditEnabled(for: address)
+                let registration = await AgentRunSessionStore.currentRegistration(for: sessionID)
+                if drift == "recoveredRegistration" || drift == "successorActivation" {
+                    let progressed = try XCTUnwrap(session.mcpControlContext)
+                    XCTAssertNotEqual(progressed.registration, original.registration)
+                    XCTAssertEqual(registration, progressed.registration)
+                    XCTAssertTrue(retainedOverride, "Failed setup cannot release a progressed installation's override")
+                    await runtime.deactivateControlContext(
+                        session: session, expectedContext: progressed, approvalStore: approvals, cleanupRegistration: true
+                    )
+                    let restored = await approvals.autoEditEnabled(for: address)
+                    XCTAssertFalse(restored)
+                    let released = await AgentRunSessionStore.currentRegistration(for: sessionID)
+                    XCTAssertNil(released)
                 } else {
-                    XCTAssertEqual(session.isMCPOriginated, priorOrigin)
-                    XCTAssertEqual(session.permissionProfile, priorProfile)
-                    XCTAssertFalse(session.autoEditEnabled)
+                    XCTAssertNil(session.mcpControlContext, "The original object must not retain its failed provisional receipt")
+                    XCTAssertFalse(session.mcpFollowUpRunPending)
+                    XCTAssertNil(registration, "A copied tab occupant is not a registration holder")
+                    XCTAssertFalse(retainedOverride)
+                    if drift == "copiedSlot" {
+                        XCTAssertEqual(replacement?.mcpControlContext, original)
+                        XCTAssertFalse(try XCTUnwrap(replacement).isMCPOriginated)
+                        XCTAssertEqual(replacement?.permissionProfile, .userConfigured)
+                    }
+                    if drift == "rebound" {
+                        XCTAssertTrue(session.autoEditEnabled, "Rollback does not directly restore predecessor payload settings; approval projection is separate")
+                        XCTAssertEqual(session.waitingPrompt, "Rebound payload")
+                    } else {
+                        XCTAssertEqual(session.isMCPOriginated, priorOrigin)
+                        XCTAssertEqual(session.permissionProfile, priorProfile)
+                        XCTAssertFalse(session.autoEditEnabled)
+                    }
                 }
             }
         }
@@ -2048,13 +2331,19 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let createdLaneTab = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
         let laneTab = try XCTUnwrap(createdLaneTab)
         let lane = try await makeWorkspaceOwnedSession(in: window, sessionID: UUID(), tabID: laneTab.id)
-        let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
-        let laneEndpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: lane.tabID))
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        viewModel.test_afterMCPControlRegistration = { _ in
-            let outcome = await bridge.addMonitorLink(observerEndpoint: endpoint, targetEndpoint: laneEndpoint)
-            guard case .added = outcome else {
-                return XCTFail("late real grant was not admitted: \(outcome)")
+        let (endpoint, laneEndpoint, bridge) = try await AgentSessionActor.run {
+            (
+                try XCTUnwrap(viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID)),
+                try XCTUnwrap(viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: lane.tabID)),
+                AgentSessionLinkRuntimeBridge.shared
+            )
+        }
+        await AgentSessionActor.run {
+            viewModel.test_mcp.test_afterMCPControlRegistration = { _ in
+                let outcome = await bridge.addMonitorLink(observerEndpoint: endpoint, targetEndpoint: laneEndpoint)
+                guard case .added = outcome else {
+                    return XCTFail("late real grant was not admitted: \(outcome)")
+                }
             }
         }
         do {
@@ -2063,8 +2352,10 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         } catch {
             XCTAssertTrue(String(describing: error).contains("MCP activation would revoke its oversight links."))
         }
-        XCTAssertNil(session.mcpControlContext)
-        XCTAssertFalse(session.isMCPOriginated)
+        await AgentSessionActor.run {
+            XCTAssertNil(session.mcpControlContext)
+            XCTAssertFalse(session.isMCPOriginated)
+        }
         let registered = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
         XCTAssertFalse(registered)
         await bridge.test_auditObserverEligibility()
@@ -2077,17 +2368,23 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let sessionID = UUID()
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
-        let hold = viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        let (endpoint, hold) = try await AgentSessionActor.run {
+            let endpoint = try XCTUnwrap(viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+            let hold = viewModel.test_linkExecution.agentSessionLinkWithholdPromptInventory(for: endpoint)
+            return (endpoint, hold)
+        }
         do {
             _ = try await viewModel.mcpActivateControlContext(forTabID: session.tabID, sessionID: sessionID, originatingConnectionID: nil)
             XCTFail("membership hold must refuse")
         } catch { XCTAssertTrue(String(describing: error).contains(AgentModeViewModel.mcpResidentTargetError)) }
-        viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(hold, for: endpoint, publishing: nil)
-        var transitionGeneration: UInt64 = 0
-        viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in
-            transitionGeneration = session.beginPersistentBindingTransition()
-            return false
+        let transitionGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+        await AgentSessionActor.run {
+            viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(hold, for: endpoint, publishing: nil)
+            viewModel.test_linkExecution.test_agentSessionLinkHasActiveOutboundLink = { _ in
+                let gen = await AgentSessionActor.run { session.beginPersistentBindingTransition() }
+                transitionGeneration.withLock { $0 = gen }
+                return false
+            }
         }
         do {
             _ = try await viewModel.mcpActivateControlContext(forTabID: session.tabID, sessionID: sessionID, originatingConnectionID: nil)
@@ -2098,11 +2395,15 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 String(describing: MCPError.invalidParams("Wait for this session to finish loading."))
             )
         }
-        session.finishPersistentBindingTransition(generation: transitionGeneration)
-        establishRestoredFixture(session)
-        viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in false }
+        await AgentSessionActor.run {
+            session.finishPersistentBindingTransition(generation: transitionGeneration.withLock { $0 })
+            self.establishRestoredFixture(session)
+            viewModel.test_linkExecution.test_agentSessionLinkHasActiveOutboundLink = { _ in false }
+        }
         _ = try await viewModel.mcpActivateControlContext(forTabID: session.tabID, sessionID: sessionID, originatingConnectionID: nil)
-        XCTAssertNotNil(session.mcpControlContext)
+        await AgentSessionActor.run {
+            XCTAssertNotNil(session.mcpControlContext)
+        }
         await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
     }
 
@@ -2114,51 +2415,57 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             let sessionID = UUID()
             let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
             try await AsyncTestWait.waitUntil("approval-store subscription initialized") {
-                await MainActor.run { session.applyEditsApprovalSubscriptionID != nil }
+                await AgentSessionActor.run { session.applyEditsApprovalSubscriptionID != nil }
             }
-            await viewModel.applyEditsApprovalStore.setAutoEditEnabled(
-                false, for: viewModel.applyEditsScope(for: session.tabID), updateGlobalDefault: false
-            )
+            let approvalScope = viewModel.applyEditsScope(for: session.tabID)
+            let approvalStore = viewModel.applyEditsApprovalStore
+            await approvalStore.setAutoEditEnabled(false, for: approvalScope, updateGlobalDefault: false)
             try await AsyncTestWait.waitUntil("approval-store auto-edit override applied") {
-                await MainActor.run { !session.autoEditEnabled }
+                await AgentSessionActor.run { !session.autoEditEnabled }
             }
-            let previousPermission = session.permissionProfile
-            let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
-            var hold: UInt64?
-            var setupAwaitCount = 0
-            var installedContext: AgentModeViewModel.AgentMCPControlContext?
-            var successorContext: AgentModeViewModel.AgentMCPControlContext?
-            viewModel.test_afterMCPControlSetupAwait = { current in
-                XCTAssertIdentical(current, session)
-                setupAwaitCount += 1
-                guard let context = current.mcpControlContext else { return XCTFail("Expected installed context") }
-                installedContext = context
-                switch interleaving {
-                case .lateMembership:
-                    guard setupAwaitCount == 2 else { return }
-                    XCTAssertTrue(current.isMCPOriginated)
-                    let autoEdit = await viewModel.applyEditsApprovalStore.autoEditEnabled(
-                        for: viewModel.applyEditsScope(for: current.tabID)
-                    )
-                    XCTAssertTrue(autoEdit, "Activation must override the authoritative approval store")
-                    // The setter yields a snapshot; its return does not acknowledge UI subscription delivery.
-                    do {
-                        try await AsyncTestWait.waitUntil("approval-store activation override projected") {
-                            await MainActor.run { current.autoEditEnabled }
+            let (previousPermission, endpoint) = try await AgentSessionActor.run {
+                (
+                    session.permissionProfile,
+                    try XCTUnwrap(viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+                )
+            }
+            let hold = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
+            let setupAwaitCount = OSAllocatedUnfairLock(initialState: 0)
+            let installedContext = OSAllocatedUnfairLock<AgentModeViewModel.AgentMCPControlContext?>(initialState: nil)
+            let successorContext = OSAllocatedUnfairLock<AgentModeViewModel.AgentMCPControlContext?>(initialState: nil)
+            await AgentSessionActor.run {
+                viewModel.test_mcp.test_afterMCPControlSetupAwait = { current in
+                    XCTAssertIdentical(current, session)
+                    let count = setupAwaitCount.withLock { $0 += 1; return $0 }
+                    guard let context = current.mcpControlContext else { return XCTFail("Expected installed context") }
+                    installedContext.withLock { $0 = context }
+                    switch interleaving {
+                    case .lateMembership:
+                        guard count == 2 else { return }
+                        XCTAssertTrue(current.isMCPOriginated)
+                        let autoEdit = await approvalStore.autoEditEnabled(for: approvalScope)
+                        XCTAssertTrue(autoEdit, "Activation must override the authoritative approval store")
+                        // The setter yields a snapshot; its return does not acknowledge UI subscription delivery.
+                        do {
+                            try await AsyncTestWait.waitUntil("approval-store activation override projected") {
+                                await AgentSessionActor.run { current.autoEditEnabled }
+                            }
+                        } catch {
+                            XCTFail("Activation override was not projected: \(error)")
                         }
-                    } catch {
-                        XCTFail("Activation override was not projected: \(error)")
+                        XCTAssertTrue(current.autoEditEnabled)
+                        let withheld = viewModel.test_linkExecution.agentSessionLinkWithholdPromptInventory(for: endpoint)
+                        hold.withLock { $0 = withheld }
+                    case .successorEpoch:
+                        var successor = context
+                        successor.pendingEpochTransition = .init(token: UUID(), kind: .steering, expectedCurrentEpoch: nil)
+                        let successorSnapshot = successor
+                        current.mcpControlContext = successorSnapshot
+                        successorContext.withLock { $0 = successorSnapshot }
+                    case .reboundBinding:
+                        do { try await self.rebindCancelSession(current, to: UUID(), in: window) }
+                        catch { XCTFail("Could not install successor binding: \(error)") }
                     }
-                    XCTAssertTrue(current.autoEditEnabled)
-                    hold = viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
-                case .successorEpoch:
-                    var successor = context
-                    successor.pendingEpochTransition = .init(token: UUID(), kind: .steering, expectedCurrentEpoch: nil)
-                    current.mcpControlContext = successor
-                    successorContext = successor
-                case .reboundBinding:
-                    do { try self.rebindCancelSession(current, to: UUID(), in: window) }
-                    catch { XCTFail("Could not install successor binding: \(error)") }
                 }
             }
             do {
@@ -2172,28 +2479,38 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                     : "The MCP control activation was superseded during setup."
                 XCTAssertEqual(String(describing: error), String(describing: MCPError.invalidParams(expected)))
             }
-            viewModel.test_afterMCPControlSetupAwait = nil
-            let installed = try XCTUnwrap(installedContext)
+            await AgentSessionActor.run {
+                viewModel.test_mcp.test_afterMCPControlSetupAwait = nil
+            }
+            let installed = try XCTUnwrap(installedContext.withLock { $0 })
             let registration = await AgentRunSessionStore.currentRegistration(for: sessionID)
             if interleaving == .successorEpoch {
-                XCTAssertEqual(session.mcpControlContext, successorContext)
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.mcpControlContext, successorContext.withLock { $0 })
+                }
                 XCTAssertEqual(registration, installed.registration, "The losing activation must not clean its successor's registration")
             } else {
                 XCTAssertNil(registration, "An abandoned activation must release its own registration")
             }
             if interleaving == .lateMembership {
-                XCTAssertEqual(setupAwaitCount, 2, "Exercise rejection after origin, pending state and permission were overridden")
-                XCTAssertNil(session.mcpControlContext)
-                XCTAssertFalse(session.mcpFollowUpRunPending)
-                XCTAssertFalse(session.isMCPOriginated)
-                XCTAssertEqual(session.permissionProfile, previousPermission)
-                let autoEdit = await viewModel.applyEditsApprovalStore.autoEditEnabled(for: viewModel.applyEditsScope(for: session.tabID))
+                XCTAssertEqual(setupAwaitCount.withLock { $0 }, 2, "Exercise rejection after origin, pending state and permission were overridden")
+                await AgentSessionActor.run {
+                    XCTAssertNil(session.mcpControlContext)
+                    XCTAssertFalse(session.mcpFollowUpRunPending)
+                    XCTAssertFalse(session.isMCPOriginated)
+                    XCTAssertEqual(session.permissionProfile, previousPermission)
+                }
+                let autoEdit = await approvalStore.autoEditEnabled(for: approvalScope)
                 XCTAssertFalse(autoEdit)
                 try await AsyncTestWait.waitUntil("approval-store rollback projected") {
-                    await MainActor.run { !session.autoEditEnabled }
+                    await AgentSessionActor.run { !session.autoEditEnabled }
                 }
-                XCTAssertFalse(session.autoEditEnabled)
-                if let hold { viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(hold, for: endpoint, publishing: nil) }
+                await AgentSessionActor.run {
+                    XCTAssertFalse(session.autoEditEnabled)
+                    if let activeHold = hold.withLock({ $0 }) {
+                        viewModel.test_linkExecution.agentSessionLinkReleasePromptInventoryHold(activeHold, for: endpoint, publishing: nil)
+                    }
+                }
             }
             await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
         }
@@ -2206,11 +2523,17 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let vm = window.agentModeViewModel
         let admitted = try await vm.mcpPreflightResidentActivation(sessionID: sessionID)
         let target = try XCTUnwrap(admitted)
-        XCTAssertNoThrow(try vm.mcpRequireResidentActivationFence(target))
+        try await vm.mcpRequireResidentActivationFence(target)
         WindowStatesManager.shared.unregisterWindowState(window)
-        XCTAssertThrowsError(try vm.mcpRequireResidentActivationFence(target))
-        XCTAssertFalse(vm.mcpResidentTargetIsCurrent(target))
-        XCTAssertNil(session.mcpControlContext)
+        do {
+            try await vm.mcpRequireResidentActivationFence(target)
+            XCTFail("Expected activation fence to reject unregistered window")
+        } catch {}
+        let isCurrent = await vm.mcpResidentTargetIsCurrent(target)
+        XCTAssertFalse(isCurrent)
+        await AgentSessionActor.run {
+            XCTAssertNil(session.mcpControlContext)
+        }
     }
 
     func testCancelRejectsUnprovenLiveTargetsBeforeHeartbeat() async throws {
@@ -2226,37 +2549,50 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             )
             switch invalidTarget {
             case .ambiguous:
-                let duplicate = AgentModeViewModel.TabSession(tabID: UUID())
-                duplicate.installPersistentSessionBinding(.init(tabID: duplicate.tabID, sessionID: sessionID))
-                duplicate.hasLoadedPersistedState = true
-                duplicate.parentSessionID = UUID()
-                viewModel.test_installLiveSession(duplicate)
+                let duplicate = await AgentSessionActor.run {
+                    let duplicate = AgentModeViewModel.TabSession(tabID: UUID())
+                    duplicate.installPersistentSessionBinding(.init(tabID: duplicate.tabID, sessionID: sessionID))
+                    duplicate.hasLoadedPersistedState = true
+                    duplicate.parentSessionID = UUID()
+                    return duplicate
+                }
+                await viewModel.test_installLiveSession(duplicate)
             case .controlledObjectMismatch:
-                try rebindCancelSession(session, to: UUID(), in: window)
-                let actual = AgentModeViewModel.TabSession(tabID: UUID())
-                actual.installPersistentSessionBinding(.init(tabID: actual.tabID, sessionID: sessionID))
-                actual.hasLoadedPersistedState = true
-                actual.parentSessionID = callerID
-                viewModel.test_installLiveSession(actual)
+                try await rebindCancelSession(session, to: UUID(), in: window)
+                let actual = await AgentSessionActor.run {
+                    let actual = AgentModeViewModel.TabSession(tabID: UUID())
+                    actual.installPersistentSessionBinding(.init(tabID: actual.tabID, sessionID: sessionID))
+                    actual.hasLoadedPersistedState = true
+                    actual.parentSessionID = callerID
+                    return actual
+                }
+                await viewModel.test_installLiveSession(actual)
             case .unrelatedParent:
-                session.parentSessionID = UUID()
+                await AgentSessionActor.run {
+                    session.parentSessionID = UUID()
+                }
             }
             installCancelIndex(sessionID: sessionID, tabID: session.tabID, parentSessionID: callerID, in: viewModel)
-            let generation = session.stopState.cancellationGeneration
-            let runID = session.runID
+            let cancellationReached = OSAllocatedUnfairLock(initialState: false)
+            let (generation, runID) = await AgentSessionActor.run {
+                viewModel.test_execution?.testBeforeCancellationCommit = { _ in
+                    cancellationReached.withLock { $0 = true }
+                }
+                return (session.stopState.cancellationGeneration, session.runID)
+            }
             var heartbeatEntered = false
-            var cancellationReached = false
-            viewModel.runService.testBeforeCancellationCommit = { _ in cancellationReached = true }
             let service = makeService(
                 window: window, resolveCaller: { _, _ in callerID },
                 beforeHeartbeatOperation: { heartbeatEntered = true }
             )
             try await requireCancelDenied(service, sessionID: sessionID, requiresScopeUnavailableMessage: true)
             XCTAssertFalse(heartbeatEntered, "\(invalidTarget) must fail before the heartbeat boundary")
-            XCTAssertFalse(cancellationReached, "\(invalidTarget)")
-            XCTAssertEqual(session.stopState.cancellationGeneration, generation, "\(invalidTarget)")
-            XCTAssertEqual(session.runID, runID, "\(invalidTarget)")
-            XCTAssertEqual(session.runState, .running, "\(invalidTarget)")
+            XCTAssertFalse(cancellationReached.withLock { $0 }, "\(invalidTarget)")
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.stopState.cancellationGeneration, generation, "\(invalidTarget)")
+                XCTAssertEqual(session.runID, runID, "\(invalidTarget)")
+                XCTAssertEqual(session.runState, .running, "\(invalidTarget)")
+            }
         }
     }
 
@@ -2270,14 +2606,20 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             )
             // A stale index must neither grant nor override the exact loaded object's parent.
             installCancelIndex(sessionID: sessionID, tabID: session.tabID, parentSessionID: UUID(), in: viewModel)
-            let originalContext = try XCTUnwrap(session.mcpControlContext)
-            let originalGeneration = session.stopState.cancellationGeneration
-            let originalExplicitStopGeneration = session.stopState.explicitStopGeneration
-            let originalOwnership = session.activeRunOwnership
-            let originalRunID = session.runID
+            let cancelledObjects = OSAllocatedUnfairLock(initialState: [ObjectIdentifier]())
+            let (originalContext, originalGeneration, originalExplicitStopGeneration, originalOwnership, originalRunID) = try await AgentSessionActor.run {
+                viewModel.test_execution?.testBeforeCancellationCommit = { cancelled in
+                    cancelledObjects.withLock { $0.append(ObjectIdentifier(cancelled)) }
+                }
+                return (
+                    try XCTUnwrap(session.mcpControlContext),
+                    session.stopState.cancellationGeneration,
+                    session.stopState.explicitStopGeneration,
+                    session.activeRunOwnership,
+                    session.runID
+                )
+            }
             var heartbeatEntered = false
-            var cancelledObjects: [ObjectIdentifier] = []
-            viewModel.runService.testBeforeCancellationCommit = { cancelledObjects.append(ObjectIdentifier($0)) }
             let service = makeService(
                 window: window, resolveCaller: { _, _ in callerID },
                 beforeHeartbeatOperation: { heartbeatEntered = true }
@@ -2292,21 +2634,23 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             XCTAssertEqual(cancellation["stopped"], .bool(!pending))
             XCTAssertEqual(cancellation["pending_start_withdrawn"], .bool(pending))
             XCTAssertEqual(cancellation["run_id"], originalRunID.map { .string($0.uuidString) } ?? .null)
-            XCTAssertFalse(session.mcpFollowUpRunPending)
-            XCTAssertNotEqual(session.stopState.cancellationGeneration, originalGeneration)
-            XCTAssertNotEqual(session.stopState.explicitStopGeneration, originalExplicitStopGeneration)
-            XCTAssertEqual(session.mcpControlContext?.activationID, originalContext.activationID)
-            XCTAssertEqual(session.mcpControlContext?.registration, originalContext.registration)
-            if pending {
-                XCTAssertTrue(cancelledObjects.isEmpty, "Withdrawing a producer must not synthesize a cancelled run")
-                XCTAssertNil(session.lastTerminalCommitRevision)
-                XCTAssertEqual(session.activeRunOwnership, originalOwnership)
-                XCTAssertFalse(session.runState.isActive)
-                XCTAssertNotEqual(result.objectValue?["status"], .string("running"))
-            } else {
-                XCTAssertEqual(cancelledObjects, [ObjectIdentifier(session)])
-                XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .cancelled)
-                XCTAssertEqual(session.runState, .cancelled)
+            await AgentSessionActor.run {
+                XCTAssertFalse(session.mcpFollowUpRunPending)
+                XCTAssertNotEqual(session.stopState.cancellationGeneration, originalGeneration)
+                XCTAssertNotEqual(session.stopState.explicitStopGeneration, originalExplicitStopGeneration)
+                XCTAssertEqual(session.mcpControlContext?.activationID, originalContext.activationID)
+                XCTAssertEqual(session.mcpControlContext?.registration, originalContext.registration)
+                if pending {
+                    XCTAssertTrue(cancelledObjects.withLock { $0 }.isEmpty, "Withdrawing a producer must not synthesize a cancelled run")
+                    XCTAssertNil(session.lastTerminalCommitRevision)
+                    XCTAssertEqual(session.activeRunOwnership, originalOwnership)
+                    XCTAssertFalse(session.runState.isActive)
+                    XCTAssertNotEqual(result.objectValue?["status"], .string("running"))
+                } else {
+                    XCTAssertEqual(cancelledObjects.withLock { $0 }, [ObjectIdentifier(session)])
+                    XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .cancelled)
+                    XCTAssertEqual(session.runState, .cancelled)
+                }
             }
         }
     }
@@ -2324,60 +2668,88 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             )
             var currentCallerID = callerID
             var protectedSession = original
-            var protectedGeneration = original.stopState.cancellationGeneration
-            var protectedRunID = original.runID
-            var protectedContext = original.mcpControlContext
+            let cancellationReached = OSAllocatedUnfairLock(initialState: false)
+            var (protectedGeneration, protectedRunID, protectedContext) = await AgentSessionActor.run {
+                viewModel.test_execution?.testBeforeCancellationCommit = { _ in
+                    cancellationReached.withLock { $0 = true }
+                }
+                return (
+                    original.stopState.cancellationGeneration,
+                    original.runID,
+                    original.mcpControlContext
+                )
+            }
             var heartbeatEntered = false
-            var cancellationReached = false
-            viewModel.runService.testBeforeCancellationCommit = { _ in cancellationReached = true }
             let service = makeService(
                 window: window, resolveCaller: { _, _ in currentCallerID },
                 beforeHeartbeatOperation: {
                     heartbeatEntered = true
                     switch drift {
                     case .successorRun:
-                        original.installRunID(UUID())
-                        _ = original.beginRunAttempt(source: "public-cancel-successor")
+                        await AgentSessionActor.run {
+                            original.installRunID(UUID())
+                            _ = original.beginRunAttempt(source: "public-cancel-successor")
+                        }
                     case .replacementObject:
-                        let replacement = AgentModeViewModel.TabSession(tabID: original.tabID)
-                        viewModel.test_installLiveSession(replacement)
-                        try self.rebindCancelSession(replacement, to: UUID(), in: window)
-                        self.establishRestoredFixture(replacement)
-                        replacement.parentSessionID = callerID
-                        replacement.selectedAgent = .claudeCode
+                        let replacement = await AgentSessionActor.run {
+                            AgentModeViewModel.TabSession(tabID: original.tabID)
+                        }
+                        await viewModel.test_installLiveSession(replacement)
+                        try await self.rebindCancelSession(replacement, to: UUID(), in: window)
+                        let replacementSessionID = try await AgentSessionActor.run {
+                            self.establishRestoredFixture(replacement)
+                            replacement.parentSessionID = callerID
+                            replacement.selectedAgent = .claudeCode
+                            return try XCTUnwrap(replacement.activeAgentSessionID)
+                        }
                         _ = try await viewModel.mcpActivateControlContext(
                             forTabID: replacement.tabID,
-                            sessionID: XCTUnwrap(replacement.activeAgentSessionID),
+                            sessionID: replacementSessionID,
                             originatingConnectionID: nil
                         )
-                        replacement.installRunID(UUID())
-                        _ = replacement.beginRunAttempt(source: "public-cancel-replacement")
-                        replacement.runState = .running
+                        await AgentSessionActor.run {
+                            replacement.installRunID(UUID())
+                            _ = replacement.beginRunAttempt(source: "public-cancel-replacement")
+                            replacement.runState = .running
+                        }
                         protectedSession = replacement
                     case .reboundObject:
-                        try self.rebindCancelSession(original, to: UUID(), in: window)
+                        try await self.rebindCancelSession(original, to: UUID(), in: window)
                     case .callerChanged:
                         currentCallerID = UUID()
                     case .controlLost:
-                        original.mcpControlContext = nil
+                        await AgentSessionActor.run {
+                            original.mcpControlContext = nil
+                        }
                     case .controlReplaced:
                         _ = try await viewModel.mcpActivateControlContext(
                             forTabID: original.tabID, sessionID: sessionID, originatingConnectionID: nil
                         )
                     }
-                    protectedGeneration = protectedSession.stopState.cancellationGeneration
-                    protectedRunID = protectedSession.runID
-                    protectedContext = protectedSession.mcpControlContext
+                    let targetSession = protectedSession
+                    (protectedGeneration, protectedRunID, protectedContext) = await AgentSessionActor.run {
+                        (
+                            targetSession.stopState.cancellationGeneration,
+                            targetSession.runID,
+                            targetSession.mcpControlContext
+                        )
+                    }
                 }
             )
             try await requireCancelDenied(service, sessionID: sessionID)
             XCTAssertTrue(heartbeatEntered, "\(drift) must exercise the post-await fence")
-            XCTAssertFalse(cancellationReached, "\(drift)")
-            XCTAssertEqual(protectedSession.stopState.cancellationGeneration, protectedGeneration, "\(drift)")
-            XCTAssertEqual(protectedSession.runID, protectedRunID, "\(drift)")
-            XCTAssertEqual(protectedSession.mcpControlContext, protectedContext, "\(drift)")
-            XCTAssertEqual(protectedSession.runState, .running, "\(drift)")
-            XCTAssertNil(protectedSession.lastTerminalCommitRevision, "\(drift)")
+            XCTAssertFalse(cancellationReached.withLock { $0 }, "\(drift)")
+            let finalProtected = protectedSession
+            let expectedGeneration = protectedGeneration
+            let expectedRunID = protectedRunID
+            let expectedContext = protectedContext
+            await AgentSessionActor.run {
+                XCTAssertEqual(finalProtected.stopState.cancellationGeneration, expectedGeneration, "\(drift)")
+                XCTAssertEqual(finalProtected.runID, expectedRunID, "\(drift)")
+                XCTAssertEqual(finalProtected.mcpControlContext, expectedContext, "\(drift)")
+                XCTAssertEqual(finalProtected.runState, .running, "\(drift)")
+                XCTAssertNil(finalProtected.lastTerminalCommitRevision, "\(drift)")
+            }
         }
     }
 
@@ -2389,90 +2761,141 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             let window = try await makeCancelWindow()
             let viewModel = window.agentModeViewModel
             let callerID = UUID(), sessionID = UUID()
-            var observedPendingActivation = false
-            viewModel.test_afterMCPControlSetupAwait = { current in
-                observedPendingActivation = true
-                XCTAssertTrue(current.mcpFollowUpRunPending, "Pending start must precede observable control setup")
-                guard let snapshot = viewModel.mcpRuntime.mcpSnapshot(for: current), let context = current.mcpControlContext else {
-                    return XCTFail("Control setup must expose its pending snapshot")
+            let observedPendingActivation = OSAllocatedUnfairLock(initialState: false)
+            await AgentSessionActor.run {
+                viewModel.test_mcp.test_afterMCPControlSetupAwait = { current in
+                    observedPendingActivation.withLock { $0 = true }
+                    XCTAssertTrue(current.mcpFollowUpRunPending, "Pending start must precede observable control setup")
+                    guard let snapshot = viewModel.test_mcp.mcpSnapshot(for: current), let context = current.mcpControlContext else {
+                        return XCTFail("Control setup must expose its pending snapshot")
+                    }
+                    XCTAssertEqual(snapshot.status, .running)
+                    // Join the same publication an observer can enqueue during setup, so a terminal
+                    // snapshot cannot escape this regression through favorable task scheduling.
+                    await AgentRunSessionStore.signalSnapshot(
+                        snapshot, cursor: .init(registration: context.registration, epoch: context.currentEpoch)
+                    )
                 }
-                XCTAssertEqual(snapshot.status, .running)
-                // Join the same publication an observer can enqueue during setup, so a terminal
-                // snapshot cannot escape this regression through favorable task scheduling.
-                await AgentRunSessionStore.signalSnapshot(
-                    snapshot, cursor: .init(registration: context.registration, epoch: context.currentEpoch)
-                )
             }
             let session = try await makeControlledCancelSession(
                 in: window, sessionID: sessionID, parentSessionID: callerID, startPending: true
             )
-            viewModel.test_afterMCPControlSetupAwait = nil
-            XCTAssertTrue(observedPendingActivation)
-            let originalTransition = try XCTUnwrap(session.mcpControlContext?.pendingEpochTransition?.token)
             let originalPendingRevision = Date().addingTimeInterval(60)
-            session.mcpFollowUpRunPendingUpdatedAt = originalPendingRevision
-            if drift == .scheduledProducer {
-                session.scheduledACPFollowUp = .init(
-                    id: UUID(), instruction: "original pending task", stopFence: .init(session: session)
+            let cancellationReached = OSAllocatedUnfairLock(initialState: false)
+            let (
+                originalTransition,
+                initialGeneration,
+                initialExplicitStopGeneration,
+                initialContext,
+                initialRunID,
+                initialPendingRevision,
+                initialProducerID
+            ) = try await AgentSessionActor.run {
+                viewModel.test_mcp.test_afterMCPControlSetupAwait = nil
+                let originalTransition = try XCTUnwrap(session.mcpControlContext?.pendingEpochTransition?.token)
+                session.mcpFollowUpRunPendingUpdatedAt = originalPendingRevision
+                if drift == .scheduledProducer {
+                    session.scheduledACPFollowUp = .init(
+                        id: UUID(), instruction: "original pending task", stopFence: .init(session: session)
+                    )
+                }
+                viewModel.test_execution?.testBeforeCancellationCommit = { _ in
+                    cancellationReached.withLock { $0 = true }
+                }
+                return (
+                    originalTransition,
+                    session.stopState.cancellationGeneration,
+                    session.stopState.explicitStopGeneration,
+                    session.mcpControlContext,
+                    session.runID,
+                    session.mcpFollowUpRunPendingUpdatedAt,
+                    session.scheduledACPFollowUp?.id
                 )
             }
-            var protectedGeneration = session.stopState.cancellationGeneration
-            var protectedExplicitStopGeneration = session.stopState.explicitStopGeneration
-            var protectedContext = session.mcpControlContext
-            var protectedRunID = session.runID
-            var protectedPendingRevision = session.mcpFollowUpRunPendingUpdatedAt
-            var protectedProducerID = session.scheduledACPFollowUp?.id
+            XCTAssertTrue(observedPendingActivation.withLock { $0 })
+            var protectedGeneration = initialGeneration
+            var protectedExplicitStopGeneration = initialExplicitStopGeneration
+            var protectedContext = initialContext
+            var protectedRunID = initialRunID
+            var protectedPendingRevision = initialPendingRevision
+            var protectedProducerID = initialProducerID
             var heartbeatEntered = false
-            var cancellationReached = false
-            viewModel.runService.testBeforeCancellationCommit = { _ in cancellationReached = true }
             let service = makeService(
                 window: window, resolveCaller: { _, _ in callerID },
                 beforeHeartbeatOperation: {
                     heartbeatEntered = true
-                    switch drift {
-                    case .startedRun:
-                        viewModel.mcpRuntime.setFollowUpRunPending(sessionID: sessionID, false)
-                        session.installRunID(UUID())
-                        _ = session.beginRunAttempt(source: "public-cancel-pending-started")
-                        session.runState = .running
-                    case .successorEpoch:
-                        let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: sessionID))
-                        let successor = try XCTUnwrap(viewModel.mcpRuntime.stageEpochTransition(command: command, kind: .steering))
-                        XCTAssertNotEqual(successor.token, originalTransition)
-                    case .pendingRevision:
-                        session.mcpFollowUpRunPendingUpdatedAt = originalPendingRevision.addingTimeInterval(1)
-                    case .scheduledProducer:
-                        session.scheduledACPFollowUp = .init(
-                            id: UUID(), instruction: "replacement pending task", stopFence: .init(session: session)
+                    let resolvedCommand: AgentSessionRuntimeStore.Command?
+                    if drift == .successorEpoch {
+                        resolvedCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+                    } else {
+                        resolvedCommand = nil
+                    }
+                    (
+                        protectedGeneration,
+                        protectedExplicitStopGeneration,
+                        protectedContext,
+                        protectedRunID,
+                        protectedPendingRevision,
+                        protectedProducerID
+                    ) = try await AgentSessionActor.run {
+                        switch drift {
+                        case .startedRun:
+                            viewModel.test_mcp.setFollowUpRunPending(sessionID: sessionID, false)
+                            session.installRunID(UUID())
+                            _ = session.beginRunAttempt(source: "public-cancel-pending-started")
+                            session.runState = .running
+                        case .successorEpoch:
+                            let command = try XCTUnwrap(resolvedCommand)
+                            let successor = try XCTUnwrap(viewModel.test_mcp.stageEpochTransition(command: command, kind: .steering))
+                            XCTAssertNotEqual(successor.token, originalTransition)
+                        case .pendingRevision:
+                            session.mcpFollowUpRunPendingUpdatedAt = originalPendingRevision.addingTimeInterval(1)
+                        case .scheduledProducer:
+                            session.scheduledACPFollowUp = .init(
+                                id: UUID(), instruction: "replacement pending task", stopFence: .init(session: session)
+                            )
+                        }
+                        return (
+                            session.stopState.cancellationGeneration,
+                            session.stopState.explicitStopGeneration,
+                            session.mcpControlContext,
+                            session.runID,
+                            session.mcpFollowUpRunPendingUpdatedAt,
+                            session.scheduledACPFollowUp?.id
                         )
                     }
-                    protectedGeneration = session.stopState.cancellationGeneration
-                    protectedExplicitStopGeneration = session.stopState.explicitStopGeneration
-                    protectedContext = session.mcpControlContext
-                    protectedRunID = session.runID
-                    protectedPendingRevision = session.mcpFollowUpRunPendingUpdatedAt
-                    protectedProducerID = session.scheduledACPFollowUp?.id
                 }
             )
             try await requireCancelDenied(service, sessionID: sessionID)
             XCTAssertTrue(heartbeatEntered, "\(drift)")
-            XCTAssertFalse(cancellationReached, "\(drift)")
-            XCTAssertEqual(session.stopState.cancellationGeneration, protectedGeneration, "\(drift)")
-            XCTAssertEqual(session.stopState.explicitStopGeneration, protectedExplicitStopGeneration, "\(drift)")
-            XCTAssertEqual(session.mcpControlContext, protectedContext, "\(drift)")
-            XCTAssertEqual(session.runID, protectedRunID, "\(drift)")
-            XCTAssertEqual(session.mcpFollowUpRunPendingUpdatedAt, protectedPendingRevision, "\(drift)")
-            XCTAssertEqual(session.scheduledACPFollowUp?.id, protectedProducerID, "\(drift)")
-            XCTAssertEqual(session.mcpFollowUpRunPending, drift != .startedRun, "\(drift)")
-            XCTAssertEqual(session.runState, drift == .startedRun ? .running : .idle, "\(drift)")
-            XCTAssertNil(session.lastTerminalCommitRevision, "\(drift)")
+            XCTAssertFalse(cancellationReached.withLock { $0 }, "\(drift)")
+            let expectedGeneration = protectedGeneration
+            let expectedExplicitStopGeneration = protectedExplicitStopGeneration
+            let expectedContext = protectedContext
+            let expectedRunID = protectedRunID
+            let expectedPendingRevision = protectedPendingRevision
+            let expectedProducerID = protectedProducerID
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.stopState.cancellationGeneration, expectedGeneration, "\(drift)")
+                XCTAssertEqual(session.stopState.explicitStopGeneration, expectedExplicitStopGeneration, "\(drift)")
+                XCTAssertEqual(session.mcpControlContext, expectedContext, "\(drift)")
+                XCTAssertEqual(session.runID, expectedRunID, "\(drift)")
+                XCTAssertEqual(session.mcpFollowUpRunPendingUpdatedAt, expectedPendingRevision, "\(drift)")
+                XCTAssertEqual(session.scheduledACPFollowUp?.id, expectedProducerID, "\(drift)")
+                XCTAssertEqual(session.mcpFollowUpRunPending, drift != .startedRun, "\(drift)")
+                XCTAssertEqual(session.runState, drift == .startedRun ? .running : .idle, "\(drift)")
+                XCTAssertNil(session.lastTerminalCommitRevision, "\(drift)")
+            }
         }
     }
 
     private func makeCancelWindow() async throws -> WindowState {
         let window = try await makeWindow()
+        let runService = await window.agentModeViewModel.test_initializeRunService()
         addTeardownBlock { @MainActor in
-            window.agentModeViewModel.runService.testBeforeCancellationCommit = nil
+            await AgentSessionActor.run {
+                runService.testBeforeCancellationCommit = nil
+            }
         }
         return window
     }
@@ -2481,40 +2904,58 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         in window: WindowState, sessionID: UUID, parentSessionID: UUID, startPending: Bool = false
     ) async throws -> AgentModeViewModel.TabSession {
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
-        session.hasLoadedPersistedState = true
-        session.parentSessionID = parentSessionID
-        session.selectedAgent = .claudeCode
-        session.runState = .idle
+        await AgentSessionActor.run {
+            session.hasLoadedPersistedState = true
+            session.parentSessionID = parentSessionID
+            session.selectedAgent = .claudeCode
+            session.runState = .idle
+        }
         _ = try await window.agentModeViewModel.mcpActivateControlContext(
             forTabID: session.tabID, sessionID: sessionID,
             originatingConnectionID: nil, startPending: startPending
         )
+        let viewModel = window.agentModeViewModel
         if startPending {
-            let command = try XCTUnwrap(window.agentModeViewModel.runtimeCommand(sessionID: sessionID))
-            _ = try XCTUnwrap(window.agentModeViewModel.mcpRuntime.stageEpochTransition(command: command, kind: .steering))
+            let resolvedCommand = try await viewModel.runtimeCommand(sessionID: sessionID)
+            let command = try XCTUnwrap(resolvedCommand)
+            try await AgentSessionActor.run {
+                _ = try XCTUnwrap(viewModel.test_mcp.stageEpochTransition(command: command, kind: .steering))
+            }
         } else {
-            await window.agentModeViewModel.mcpRuntime.prepareWaitTrackingForRunStart(
-                session: session, stopFence: .init(session: session)
-            )
-            let preparedEpoch = try XCTUnwrap(session.mcpControlContext?.preparedEpoch)
-            XCTAssertEqual(session.mcpControlContext?.currentEpoch, preparedEpoch)
-            session.installRunID(UUID())
-            let ownership = session.beginRunAttempt(source: "public-cancel-admission")
-            XCTAssertEqual(ownership.turnEpoch, preparedEpoch)
-            XCTAssertNil(session.mcpControlContext?.preparedEpoch)
-            session.runState = .running
+            try await onAgentSessionActor {
+                await viewModel.test_mcp.prepareWaitTrackingForRunStart(
+                    session: session, stopFence: .init(session: session)
+                )
+                let preparedEpoch = try XCTUnwrap(session.mcpControlContext?.preparedEpoch)
+                XCTAssertEqual(session.mcpControlContext?.currentEpoch, preparedEpoch)
+                session.installRunID(UUID())
+                let ownership = session.beginRunAttempt(source: "public-cancel-admission")
+                XCTAssertEqual(ownership.turnEpoch, preparedEpoch)
+                XCTAssertNil(session.mcpControlContext?.preparedEpoch)
+                session.runState = .running
+            }
         }
-        window.agentModeViewModel.publishMCPStateChange(for: session)
+        viewModel.publishMCPStateChange(for: session)
         return session
     }
 
-    private func rebindCancelSession(_ session: AgentModeViewModel.TabSession, to sessionID: UUID, in window: WindowState) throws {
+    private func rebindCancelSession(_ session: AgentModeViewModel.TabSession, to sessionID: UUID, in window: WindowState) async throws {
         var tab = try XCTUnwrap(window.workspaceManager.composeTab(with: session.tabID))
         tab.activeAgentSessionID = sessionID
         window.workspaceManager.updateComposeTab(tab, markDirty: false)
-        try session.installPersistentSessionBinding(.init(
-            tabID: session.tabID, sessionID: sessionID, workspaceID: XCTUnwrap(window.workspaceManager.activeWorkspaceID)
-        ))
+        let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        await AgentSessionActor.run {
+            session.installPersistentSessionBinding(.init(
+                tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID
+            ))
+        }
+    }
+
+    private func storeDraftTextAndWait(_ text: String, for tabID: UUID, on viewModel: AgentModeViewModel) async throws {
+        viewModel.storeDraftText(for: tabID, text)
+        try await AsyncTestWait.waitUntil("draft text stored") {
+            await AgentSessionActor.run { viewModel.test_drafts.text(for: tabID) == text }
+        }
     }
 
     private func installCancelIndex(sessionID: UUID, tabID: UUID, parentSessionID: UUID, in viewModel: AgentModeViewModel) {
@@ -2610,11 +3051,13 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             // before closing the window, rather than racing adoption against window teardown.
             if adoptionQueued { await adoptionCompleted.wait() }
             let viewModel = window.agentModeViewModel
-            viewModel.test_afterMCPControlActivation = nil
-            viewModel.test_afterMCPControlRegistration = nil
-            viewModel.test_afterMCPControlSetupAwait = nil
-            viewModel.test_agentSessionLinkHasActiveOutboundLink = nil
-            viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = nil
+            await AgentSessionActor.run {
+                viewModel.test_mcp.test_afterMCPControlActivation = nil
+                viewModel.test_mcp.test_afterMCPControlRegistration = nil
+                viewModel.test_mcp.test_afterMCPControlSetupAwait = nil
+                viewModel.test_runtimeScope.linkExecution?.test_agentSessionLinkHasActiveOutboundLink = nil
+                viewModel.test_runtimeScope.linkExecution?.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = nil
+            }
             viewModel.test_beforeWorkspaceSwitchAdoption = nil
             viewModel.test_afterWorkspaceSwitchAdoptionQueued = nil
             viewModel.test_afterWorkspaceSwitchAdoptionCompleted = nil
@@ -2661,27 +3104,31 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
         let tabID = try XCTUnwrap(requestedTabID ?? workspace.activeComposeTabID)
         let session = await window.agentModeViewModel.ensureSessionReady(tabID: tabID)
-        let binding = window.agentModeViewModel.test_installPersistentSessionBinding(
+        let binding = await window.agentModeViewModel.test_installPersistentSessionBinding(
             sessionID: sessionID,
             on: session,
             compareAndSetInWorkspaceID: workspace.id
         )
         _ = try XCTUnwrap(binding)
         if restored {
-            establishRestoredFixture(session)
+            await establishRestoredFixture(session)
             // This fixture installs its final binding after the original draft lookup. Renew
             // production interaction composition, then join its seed before callers write.
-            XCTAssertTrue(window.agentModeViewModel.session(for: tabID) === session)
+            let currentSession = await window.agentModeViewModel.session(for: tabID)
+            XCTAssertTrue(currentSession === session)
             try await AsyncTestWait.waitUntil("approval sync renewed for fixture binding") {
-                await MainActor.run { session.applyEditsApprovalSubscriptionID != nil }
+                await AgentSessionActor.run { session.applyEditsApprovalSubscriptionID != nil }
             }
         } else {
-            session.hasLoadedPersistedState = false
+            await AgentSessionActor.run {
+                session.hasLoadedPersistedState = false
+            }
         }
         return session
     }
 
     /// These management fixtures begin after restoration; binding installation alone is not proof.
+    @AgentSessionActor
     private func establishRestoredFixture(_ session: AgentModeViewModel.TabSession) {
         session.hasLoadedPersistedState = true
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
@@ -2722,50 +3169,73 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let viewModel = window.agentModeViewModel
         let session = try await makeWorkspaceOwnedSession(in: window, sessionID: UUID())
         let tabID = session.tabID
-        session.selectedAgent = .cursor
-        session.selectedModelRaw = "grok-4.6"
+        await AgentSessionActor.run {
+            session.selectedAgent = .cursor
+            session.selectedModelRaw = "grok-4.6"
+        }
         func effort(_ value: String) -> ACPModelParameterSelection {
             .init(providerID: .cursor, baseModelRaw: "grok-4.6", kind: .thinking, configID: "effort", valueRaw: value)
         }
         func speed(_ value: String) -> ACPModelParameterSelection {
             .init(providerID: .cursor, baseModelRaw: "grok-4.6", kind: .speed, configID: "fast", valueRaw: value)
         }
-        try viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [effort("low"), speed("false")])
-        let rollback = try XCTUnwrap(viewModel.mcpStageModelParameterSelections(
+        try await viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [effort("low"), speed("false")])
+        let stagedRollback = try await viewModel.mcpStageModelParameterSelections(
             tabID: tabID, agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: "grok-4.6", selections: [effort("high"), speed("true")]
-        ))
-        XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .thinking }?.valueRaw, "high")
-        XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .speed }?.valueRaw, "true")
-        let stagedSpeedRevision = session.acpModelParameterSelectionRevision(for: speed("true").identity)
-        try viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [speed("true")])
-        XCTAssertNotEqual(session.acpModelParameterSelectionRevision(for: speed("true").identity), stagedSpeedRevision)
-        viewModel.mcpRollbackStagedModelParameterSelections(rollback)
-        XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .thinking }?.valueRaw, "low")
-        XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .speed }?.valueRaw, "true")
+        )
+        let rollback = try XCTUnwrap(stagedRollback)
+        let speedIdentity = speed("true").identity
+        let stagedSpeedRevision = await AgentSessionActor.run {
+            XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .thinking }?.valueRaw, "high")
+            XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .speed }?.valueRaw, "true")
+            return session.acpModelParameterSelectionRevision(for: speedIdentity)
+        }
+        try await viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [speed("true")])
+        await AgentSessionActor.run {
+            XCTAssertNotEqual(session.acpModelParameterSelectionRevision(for: speedIdentity), stagedSpeedRevision)
+        }
+        await viewModel.mcpRollbackStagedModelParameterSelections(rollback)
+        let (binding, stopID) = try await AgentSessionActor.run {
+            XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .thinking }?.valueRaw, "low")
+            XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .speed }?.valueRaw, "true")
 
-        let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
-        let stopID = UUID()
-        session.runState = .cancelled
-        XCTAssertTrue(session.stopState.claimManagedStop(id: stopID, binding: binding))
-        XCTAssertFalse(viewModel.retireTimedOutManagedStopIfEligible(session))
-        XCTAssertEqual(session.stopState.activeManagedStopID, stopID)
-        #if DEBUG
-            session.stopState.markCleanupStarted(id: stopID, binding: binding)
-            session.stopState.test_ageManagedStopClaim(by: AgentRunStopState.managedStopDeadlineSeconds + 1)
-        #else
-            session.stopState.markCleanupUnclaimedIfNeverStarted(id: stopID, binding: binding)
-        #endif
-        XCTAssertTrue(viewModel.retireTimedOutManagedStopIfEligible(session))
-        XCTAssertFalse(session.stopState.isStopping(binding: binding))
-        XCTAssertFalse(viewModel.retireTimedOutManagedStopIfEligible(session))
+            let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+            let stopID = UUID()
+            session.runState = .cancelled
+            XCTAssertTrue(session.stopState.claimManagedStop(id: stopID, binding: binding))
+            return (binding, stopID)
+        }
+        let retiredEarly = await viewModel.retireTimedOutManagedStopIfEligible(session)
+        XCTAssertFalse(retiredEarly)
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.stopState.activeManagedStopID, stopID)
+            #if DEBUG
+                session.stopState.markCleanupStarted(id: stopID, binding: binding)
+                session.stopState.test_ageManagedStopClaim(by: AgentRunStopState.managedStopDeadlineSeconds + 1)
+            #else
+                session.stopState.markCleanupUnclaimedIfNeverStarted(id: stopID, binding: binding)
+            #endif
+        }
+        let retiredTimedOut = await viewModel.retireTimedOutManagedStopIfEligible(session)
+        XCTAssertTrue(retiredTimedOut)
+        await AgentSessionActor.run {
+            XCTAssertFalse(session.stopState.isStopping(binding: binding))
+        }
+        let retiredAgain = await viewModel.retireTimedOutManagedStopIfEligible(session)
+        XCTAssertFalse(retiredAgain)
 
-        viewModel.storeDraftText(for: tabID, "Keep my draft")
-        let previousCount = session.items.count
+        try await storeDraftTextAndWait("Keep my draft", for: tabID, on: viewModel)
+        let previousCount = await AgentSessionActor.run { session.items.count }
         viewModel.shareThoughts("Review the staged input.", title: "Plan", tabID: tabID)
-        XCTAssertEqual(session.items.count, previousCount + 1)
-        XCTAssertEqual(session.items.last?.kind, .thinking)
-        XCTAssertEqual(session.items.last?.text, "**Plan**\n\nReview the staged input.")
-        XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), "Keep my draft")
+        try await AsyncTestWait.waitUntil("shared thoughts appended") {
+            await AgentSessionActor.run { session.items.count == previousCount + 1 }
+        }
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.items.count, previousCount + 1)
+            XCTAssertEqual(session.items.last?.kind, .thinking)
+            XCTAssertEqual(session.items.last?.text, "**Plan**\n\nReview the staged input.")
+            XCTAssertEqual(viewModel.test_drafts.text(for: tabID), "Keep my draft")
+        }
     }
 }
 
@@ -2858,11 +3328,17 @@ final class AgentRunStartBudgetTests: XCTestCase {
         let vm = fixture.window.agentModeViewModel
         let gate = Gate()
         let workerDone = expectation(description: "starter cleaned up")
-        var activationReached = false
-        vm.test_afterMCPControlActivation = { _ in activationReached = true
-            await gate.hold()
+        let activationReached = OSAllocatedUnfairLock(initialState: false)
+        await AgentSessionActor.run {
+            vm.test_mcp.test_afterMCPControlActivation = { _ in
+                activationReached.withLock { $0 = true }
+                await gate.hold()
+            }
         }
-        addTeardownBlock { @MainActor in vm.test_afterMCPControlActivation = nil
+        addTeardownBlock { @MainActor in
+            await AgentSessionActor.run {
+                vm.test_mcp.test_afterMCPControlActivation = nil
+            }
             await fixture.cleanup()
         }
         addTeardownBlock { await gate.release() }
@@ -2892,29 +3368,37 @@ final class AgentRunStartBudgetTests: XCTestCase {
         do { try await caller.value
             XCTFail("Expected timeout")
         } catch { XCTAssertTrue(error is AgentRunStartSetupTimeoutError) }
-        XCTAssertTrue(activationReached, "Expiry must occur at the held activation boundary")
+        XCTAssertTrue(activationReached.withLock { $0 }, "Expiry must occur at the held activation boundary")
         await gate.release()
         await fulfillment(of: [workerDone], timeout: 3)
         XCTAssertEqual(dispatches, 0)
-        XCTAssertNil(vm.mcpRuntime.registration(sessionID: fixture.sessionID))
+        await AgentSessionActor.run {
+            XCTAssertNil(vm.test_mcp.registration(sessionID: fixture.sessionID))
+        }
 
         for mutationRace in 0 ..< 3 {
             let cancelled = try await makeFixture()
             let owner = cancelled.window.agentModeViewModel
             let held = Gate()
             let reached = expectation(description: "cancelled start reached mutation boundary")
-            let suspend: @MainActor () async -> Void = {
+            let suspend: @Sendable () async -> Void = {
                 reached.fulfill()
                 await held.hold()
             }
             if mutationRace != 0 {
-                owner.test_beforeMCPSelectionCommit = suspend
+                owner.test_beforeMCPSelectionCommit = { await suspend() }
             } else {
-                owner.test_afterMCPControlActivation = { _ in await suspend() }
+                await AgentSessionActor.run {
+                    owner.test_mcp.test_afterMCPControlActivation = { _ in await suspend() }
+                }
             }
-            let originalAgent = cancelled.session.selectedAgent
-            let originalModel = cancelled.session.selectedModelRaw
-            let originalEffort = cancelled.session.selectedReasoningEffortRaw
+            let (originalAgent, originalModel, originalEffort) = await AgentSessionActor.run {
+                (
+                    cancelled.session.selectedAgent,
+                    cancelled.session.selectedModelRaw,
+                    cancelled.session.selectedReasoningEffortRaw
+                )
+            }
             XCTAssertNotEqual(originalEffort, "high", "Requested effort must expose an unintended configuration write")
             let cancelledTarget = try await owner.mcpResolveOrCreateSessionTarget(
                 tabID: nil, sessionID: cancelled.sessionID, createIfNeeded: false, sessionName: nil
@@ -2935,13 +3419,17 @@ final class AgentRunStartBudgetTests: XCTestCase {
                 start.cancel()
                 await held.release()
                 _ = try? await start.value
-                owner.test_afterMCPControlActivation = nil
+                await AgentSessionActor.run {
+                    owner.test_mcp.test_afterMCPControlActivation = nil
+                }
                 owner.test_beforeMCPSelectionCommit = nil
                 await cancelled.cleanup()
             }
             await fulfillment(of: [reached], timeout: 3)
             if mutationRace == 2 {
-                cancelled.session.runState = .running
+                await AgentSessionActor.run {
+                    cancelled.session.runState = .running
+                }
             } else {
                 start.cancel()
             }
@@ -2956,15 +3444,17 @@ final class AgentRunStartBudgetTests: XCTestCase {
                     XCTAssertTrue(error is CancellationError)
                 }
             }
-            XCTAssertEqual(cancelled.session.selectedAgent, originalAgent)
-            XCTAssertEqual(cancelled.session.selectedModelRaw, originalModel)
-            XCTAssertEqual(cancelled.session.selectedReasoningEffortRaw, originalEffort)
-            XCTAssertEqual(cancelledDispatches, 0)
-            if mutationRace != 2 {
-                XCTAssertNil(owner.mcpRuntime.registration(sessionID: cancelled.sessionID))
+            await AgentSessionActor.run {
+                XCTAssertEqual(cancelled.session.selectedAgent, originalAgent)
+                XCTAssertEqual(cancelled.session.selectedModelRaw, originalModel)
+                XCTAssertEqual(cancelled.session.selectedReasoningEffortRaw, originalEffort)
+                if mutationRace != 2 {
+                    XCTAssertNil(owner.test_mcp.registration(sessionID: cancelled.sessionID))
+                }
+                cancelled.session.runState = .idle
+                owner.test_mcp.test_afterMCPControlActivation = nil
             }
-            cancelled.session.runState = .idle
-            owner.test_afterMCPControlActivation = nil
+            XCTAssertEqual(cancelledDispatches, 0)
             owner.test_beforeMCPSelectionCommit = nil
         }
     }
@@ -2974,28 +3464,31 @@ final class AgentRunStartBudgetTests: XCTestCase {
             let fixture = try await makeFixture()
             let vm = fixture.window.agentModeViewModel
             let session = fixture.session
-            let command = try XCTUnwrap(vm.runtimeCommand(sessionID: fixture.sessionID))
-            let registration = try XCTUnwrap(session.mcpControlContext?.registration)
-            let binding = session.currentRestorationBindingToken
-            vm.mcpRuntime.test_afterEpochBegan = {
-                if change == "stop" {
-                    session.stopState.invalidateScheduledStarts()
-                } else if change == "retire" {
-                    command.writer.scope.beginRetirement()
-                } else {
-                    let sessions = command.writer.scope.sessions
-                    command.writer.scope.replaceSessions([:])
-                    command.writer.scope.replaceSessions(sessions)
+            let resolvedCommand = try await vm.runtimeCommand(sessionID: fixture.sessionID)
+            let command = try XCTUnwrap(resolvedCommand)
+            try await onAgentSessionActor {
+                let registration = try XCTUnwrap(session.mcpControlContext?.registration)
+                let binding = session.currentRestorationBindingToken
+                vm.test_mcp.test_afterEpochBegan = {
+                    if change == "stop" {
+                        session.stopState.invalidateScheduledStarts()
+                    } else if change == "retire" {
+                        command.writer.scope.beginRetirement()
+                    } else {
+                        let sessions = command.writer.scope.sessions
+                        command.writer.scope.replaceSessions([:])
+                        command.writer.scope.replaceSessions(sessions)
+                    }
                 }
+                let permitted = await vm.test_mcp.prepareWaitTrackingForRunStart(session: session, stopFence: .init(session: session))
+                XCTAssertFalse(permitted, change)
+                XCTAssertEqual(session.currentRestorationBindingToken, binding)
+                let durableEpoch = await AgentRunSessionStore.currentEpoch(for: registration)
+                XCTAssertNotNil(durableEpoch, "The durable actor accepted the originating epoch")
+                XCTAssertEqual(session.mcpControlContext?.preparedEpoch, change == "reacquire" ? nil : durableEpoch)
+                XCTAssertNil(session.activeRunOwnership)
+                vm.test_mcp.test_afterEpochBegan = nil
             }
-            let permitted = await vm.mcpRuntime.prepareWaitTrackingForRunStart(session: session, stopFence: .init(session: session))
-            XCTAssertFalse(permitted, change)
-            XCTAssertEqual(session.currentRestorationBindingToken, binding)
-            let durableEpoch = await AgentRunSessionStore.currentEpoch(for: registration)
-            XCTAssertNotNil(durableEpoch, "The durable actor accepted the originating epoch")
-            XCTAssertEqual(session.mcpControlContext?.preparedEpoch, change == "reacquire" ? nil : durableEpoch)
-            XCTAssertNil(session.activeRunOwnership)
-            vm.mcpRuntime.test_afterEpochBegan = nil
             await fixture.cleanup()
         }
     }
@@ -3006,37 +3499,46 @@ final class AgentRunStartBudgetTests: XCTestCase {
             addTeardownBlock { @MainActor in await fixture.cleanup() }
             let vm = fixture.window.agentModeViewModel
             let session = fixture.session
-            let command = try XCTUnwrap(vm.runtimeCommand(sessionID: fixture.sessionID))
-            let prepared = await vm.mcpRuntime.prepareWaitTrackingForRunStart(session: session, stopFence: .init(session: session))
-            XCTAssertTrue(prepared)
-            let context = try XCTUnwrap(session.mcpControlContext)
-            session.runState = .completed
-            session.mcpFollowUpRunPending = true
-            session.mcpFollowUpRunPendingUpdatedAt = Date().addingTimeInterval(-60)
-            let conflictScope = AgentSessionRuntimeStore.shared.makeScope()
-            var generation: UInt64?
-            if conflict {
-                let replica = conflictScope.makeSession(tabID: UUID())
-                XCTAssertEqual(conflictScope.bindingRejection(fixture.sessionID, on: replica), .conflictingWriter)
-                // Legacy corruption only; normal admission above refuses the competing writer.
-                replica.installPersistentSessionBinding(.init(
-                    tabID: replica.tabID, sessionID: fixture.sessionID, workspaceID: command.identity.workspaceID
-                ))
-                replica.mcpControlContext = context
-                conflictScope.replaceSessions([replica.tabID: replica])
-            } else {
-                generation = session.beginPersistentBindingTransition()
+            let resolvedCommand = try await vm.runtimeCommand(sessionID: fixture.sessionID)
+            let command = try XCTUnwrap(resolvedCommand)
+            let (context, conflictScope, generation) = try await onAgentSessionActor {
+                let prepared = await vm.test_mcp.prepareWaitTrackingForRunStart(session: session, stopFence: .init(session: session))
+                XCTAssertTrue(prepared)
+                let context = try XCTUnwrap(session.mcpControlContext)
+                session.runState = .completed
+                session.mcpFollowUpRunPending = true
+                session.mcpFollowUpRunPendingUpdatedAt = Date().addingTimeInterval(-60)
+                let conflictScope = AgentSessionRuntimeStore.shared.makeScope()
+                var generation: UInt64?
+                if conflict {
+                    let replica = conflictScope.makeSession(tabID: UUID())
+                    XCTAssertEqual(conflictScope.bindingRejection(fixture.sessionID, on: replica), .conflictingWriter)
+                    // Legacy corruption only; normal admission above refuses the competing writer.
+                    replica.installPersistentSessionBinding(.init(
+                        tabID: replica.tabID, sessionID: fixture.sessionID, workspaceID: command.identity.workspaceID
+                    ))
+                    replica.mcpControlContext = context
+                    conflictScope.replaceSessions([replica.tabID: replica])
+                } else {
+                    generation = session.beginPersistentBindingTransition()
+                }
+                XCTAssertFalse(command.isCurrent, "Unavailable or conflicting writers still refuse mutations")
+                XCTAssertEqual(vm.test_mcp.registration(sessionID: fixture.sessionID), context.registration)
+                XCTAssertEqual(vm.test_mcp.waitCursor(sessionID: fixture.sessionID)?.registration, context.registration)
+                return (context, conflictScope, generation)
             }
-            defer {
-                if let generation { session.finishPersistentBindingTransition(generation: generation) }
-                conflictScope.replaceSessions([:])
+            addTeardownBlock {
+                await AgentSessionActor.run {
+                    if let generation { session.finishPersistentBindingTransition(generation: generation) }
+                    conflictScope.replaceSessions([:])
+                }
             }
-            XCTAssertFalse(command.isCurrent, "Unavailable or conflicting writers still refuse mutations")
-            XCTAssertEqual(vm.mcpRuntime.registration(sessionID: fixture.sessionID), context.registration)
-            XCTAssertEqual(vm.mcpRuntime.waitCursor(sessionID: fixture.sessionID)?.registration, context.registration)
-            XCTAssertEqual(vm.mcpSnapshot(sessionID: fixture.sessionID)?.status, .running)
-            XCTAssertNil(vm.mcpRuntime.mcpSnapshot(for: session), "Publication still needs the current exclusive writer")
-            XCTAssertNil(vm.mcpRuntime.waitPublication(sessionID: fixture.sessionID), "Waiter wakes must not publish a read-only snapshot")
+            let liveSnapshot = await vm.mcpSnapshot(sessionID: fixture.sessionID)
+            XCTAssertEqual(liveSnapshot?.status, .running)
+            await AgentSessionActor.run {
+                XCTAssertNil(vm.test_mcp.mcpSnapshot(for: session), "Publication still needs the current exclusive writer")
+                XCTAssertNil(vm.test_mcp.waitPublication(sessionID: fixture.sessionID), "Waiter wakes must not publish a read-only snapshot")
+            }
             for op in ["poll", "wait"] {
                 let result = try await fixture.service.execute(args: [
                     "op": .string(op), "session_id": .string(fixture.sessionID.uuidString), "timeout": .double(0.01)
@@ -3044,17 +3546,20 @@ final class AgentRunStartBudgetTests: XCTestCase {
                 XCTAssertEqual(result.objectValue?["status"], .string("running"), op)
                 XCTAssertFalse(result.objectValue?["status_text"]?.stringValue?.contains("expired") == true, op)
             }
-            XCTAssertEqual(session.mcpControlContext, context)
-            XCTAssertTrue(session.mcpFollowUpRunPending, "A read must not clear stale masks without mutation currency")
-            XCTAssertNil(vm.mcpRuntime.stageEpochTransition(command: command, kind: .steering))
-            if let generation {
-                session.finishPersistentBindingTransition(generation: generation)
-                XCTAssertFalse(command.isCurrent, "A preparation generation never revives an old mutation capability")
-                XCTAssertEqual(
-                    vm.mcpRuntime.registration(sessionID: fixture.sessionID),
-                    context.registration,
-                    "Finishing preparation without installing a replacement does not expire the original claim"
-                )
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.mcpControlContext, context)
+                XCTAssertTrue(session.mcpFollowUpRunPending, "A read must not clear stale masks without mutation currency")
+                XCTAssertNil(vm.test_mcp.stageEpochTransition(command: command, kind: .steering))
+                if let generation {
+                    session.finishPersistentBindingTransition(generation: generation)
+                    XCTAssertFalse(command.isCurrent, "A preparation generation never revives an old mutation capability")
+                    XCTAssertEqual(
+                        vm.test_mcp.registration(sessionID: fixture.sessionID),
+                        context.registration,
+                        "Finishing preparation without installing a replacement does not expire the original claim"
+                    )
+                }
+                conflictScope.replaceSessions([:])
             }
         }
     }
@@ -3064,11 +3569,14 @@ final class AgentRunStartBudgetTests: XCTestCase {
         addTeardownBlock { @MainActor in await fixture.cleanup() }
         let vm = fixture.window.agentModeViewModel
         let sessionID = fixture.sessionID
-        XCTAssertEqual(fixture.session.runState, .idle)
-        fixture.session.mcpFollowUpRunPendingUpdatedAt = Date().addingTimeInterval(-60)
-        XCTAssertNil(fixture.session.mcpControlContext?.currentEpoch)
-        let cursor = try XCTUnwrap(vm.mcpRuntime.waitCursor(sessionID: sessionID))
-        XCTAssertNotNil(vm.mcpSnapshot(cursor: cursor))
+        let cursor = try await AgentSessionActor.run {
+            XCTAssertEqual(fixture.session.runState, .idle)
+            fixture.session.mcpFollowUpRunPendingUpdatedAt = Date().addingTimeInterval(-60)
+            XCTAssertNil(fixture.session.mcpControlContext?.currentEpoch)
+            return try XCTUnwrap(vm.test_mcp.waitCursor(sessionID: sessionID))
+        }
+        let cursorSnapshot = await vm.mcpSnapshot(cursor: cursor)
+        XCTAssertNotNil(cursorSnapshot)
         let gate = Gate()
         addTeardownBlock { await gate.release() }
         let done = expectation(description: "accepted worker survives expiry")
@@ -3079,13 +3587,17 @@ final class AgentRunStartBudgetTests: XCTestCase {
             defer { returned = true
                 callerReturned.fulfill()
             }
-            return try await AgentRunStartBudget.run(expiry: expiry) {
+            let raceResult: Value? = try await AgentRunStartBudget.run(expiry: expiry) {
                 try expiry.recordActivation(sessionID: sessionID, tabID: fixture.session.tabID)
                 await gate.hold()
                 XCTAssertFalse(Task.isCancelled)
                 done.fulfill()
                 return Value.null
-            } onExpiry: { AgentRunMCPToolService.startExpiryValue(sessionID: sessionID, agentModeVM: vm) }
+            } onExpiry: { nil }
+            if let raceResult {
+                return raceResult
+            }
+            return await AgentRunMCPToolService.startExpiryValueAsync(sessionID: sessionID, agentModeVM: vm)
         }
         await fulfillment(of: [callerReturned], timeout: 2)
         if !returned { await gate.release() }
@@ -3099,20 +3611,27 @@ final class AgentRunStartBudgetTests: XCTestCase {
             ])
             XCTAssertEqual(result.objectValue?["status"], .string("running"), op)
         }
-        XCTAssertTrue(fixture.session.mcpFollowUpRunPending)
+        await AgentSessionActor.run {
+            XCTAssertTrue(fixture.session.mcpFollowUpRunPending)
+        }
         _ = try await fixture.service.execute(args: ["op": .string("cancel"), "session_id": .string(sessionID.uuidString)])
-        XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
+        await AgentSessionActor.run {
+            XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
+        }
         await gate.release()
         await fulfillment(of: [done], timeout: 2)
         try await vm.mcpActivateControlContext(forTabID: fixture.session.tabID, sessionID: sessionID, originatingConnectionID: nil, startPending: true)
-        let oldContext = fixture.session.mcpControlContext
-        let oldStamp = Date().addingTimeInterval(-60)
-        fixture.session.mcpFollowUpRunPendingUpdatedAt = oldStamp
-        await vm.mcpRuntime.prepareWaitTrackingForRunStart(session: fixture.session, stopFence: AgentRunStartStopFence(session: fixture.session))
-        XCTAssertNotNil(fixture.session.mcpControlContext?.currentEpoch)
-        XCTAssertNotEqual(fixture.session.mcpControlContext, oldContext)
-        XCTAssertGreaterThan(try XCTUnwrap(fixture.session.mcpFollowUpRunPendingUpdatedAt), oldStamp)
-        XCTAssertEqual(vm.mcpSnapshot(sessionID: sessionID)?.status, .running)
+        try await onAgentSessionActor {
+            let oldContext = fixture.session.mcpControlContext
+            let oldStamp = Date().addingTimeInterval(-60)
+            fixture.session.mcpFollowUpRunPendingUpdatedAt = oldStamp
+            await vm.test_mcp.prepareWaitTrackingForRunStart(session: fixture.session, stopFence: AgentRunStartStopFence(session: fixture.session))
+            XCTAssertNotNil(fixture.session.mcpControlContext?.currentEpoch)
+            XCTAssertNotEqual(fixture.session.mcpControlContext, oldContext)
+            XCTAssertGreaterThan(try XCTUnwrap(fixture.session.mcpFollowUpRunPendingUpdatedAt), oldStamp)
+        }
+        let finalSnapshot = await vm.mcpSnapshot(sessionID: sessionID)
+        XCTAssertEqual(finalSnapshot?.status, .running)
     }
 
     func testExpiryPreservesDispatchedRunButMasksPriorRunBeforeDispatch() async throws {
@@ -3123,9 +3642,11 @@ final class AgentRunStartBudgetTests: XCTestCase {
         addTeardownBlock { @MainActor in await fixture.cleanup() }
         addTeardownBlock { await gate.release() }
         let priorRunID = UUID()
-        session.installRunID(priorRunID)
-        session.setRunningStatus("Prior run status", source: .transport)
-        let pending = AgentRunMCPToolService.startExpirySnapshot(sessionID: fixture.sessionID, agentModeVM: vm)
+        await AgentSessionActor.run {
+            session.installRunID(priorRunID)
+            session.setRunningStatus("Prior run status", source: .transport)
+        }
+        let pending = await AgentRunMCPToolService.startExpirySnapshotAsync(sessionID: fixture.sessionID, agentModeVM: vm)
         XCTAssertNil(pending.runID)
         XCTAssertEqual(pending.statusText, AgentRunMCPSnapshot.startupPendingStatusText)
 
@@ -3139,38 +3660,47 @@ final class AgentRunStartBudgetTests: XCTestCase {
         let runID = UUID()
         var expected: Value?
         var callerReturned = false
-        let caller = Task {
+        let caller: Task<Value, Error> = Task {
             defer { callerReturned = true
                 returned.fulfill()
             }
-            return try await AgentRunStartBudget.run(expiry: expiry) {
+            let raceResult: Value? = try await AgentRunStartBudget.run(expiry: expiry) {
                 defer { finished.fulfill() }
                 _ = try await AgentExternalMCPRunStarter.startPreservingCallerBinding(
                     target: target, message: "dispatch then suspend", metadata: .init(connectionID: nil, clientName: nil, windowID: nil),
                     agentModeVM: vm, agentRaw: nil, modelRaw: nil, reasoningEffortRaw: nil,
                     dispatchInstruction: { _, _, _, _, _ in
-                        await vm.mcpRuntime.prepareWaitTrackingForRunStart(session: session, stopFence: AgentRunStartStopFence(session: session))
-                        XCTAssertNotNil(session.mcpControlContext?.preparedEpoch)
-                        XCTAssertNotNil(session.mcpControlContext?.currentEpoch)
-                        let prepared = AgentRunMCPToolService.startExpirySnapshot(sessionID: fixture.sessionID, agentModeVM: vm)
+                        await onAgentSessionActor {
+                            await vm.test_mcp.prepareWaitTrackingForRunStart(session: session, stopFence: AgentRunStartStopFence(session: session))
+                            XCTAssertNotNil(session.mcpControlContext?.preparedEpoch)
+                            XCTAssertNotNil(session.mcpControlContext?.currentEpoch)
+                        }
+                        let prepared = await AgentRunMCPToolService.startExpirySnapshotAsync(sessionID: fixture.sessionID, agentModeVM: vm)
                         XCTAssertNil(prepared.runID, "A prepared epoch must not expose the prior run")
                         XCTAssertEqual(prepared.statusText, AgentRunMCPSnapshot.startupPendingStatusText)
-                        session.installRunID(runID)
-                        _ = session.beginRunAttempt(source: "start-budget-expiry-test")
-                        session.runState = .running
-                        session.setRunningStatus("Thinking…", source: .transport)
+                        await AgentSessionActor.run {
+                            session.installRunID(runID)
+                            _ = session.beginRunAttempt(source: "start-budget-expiry-test")
+                            session.runState = .running
+                            session.setRunningStatus("Thinking…", source: .transport)
+                        }
                         return .startedRun
                     },
                     startExpiry: expiry
                 )
-                var object = try XCTUnwrap(vm.mcpSnapshot(sessionID: fixture.sessionID)).asObject()
+                let liveSnapshot = await vm.mcpSnapshot(sessionID: fixture.sessionID)
+                var object = try XCTUnwrap(liveSnapshot).asObject()
                 object["_meta"] = .object(["wait_result": .string("timed_out")])
                 object.removeValue(forKey: "updated_at")
                 expected = .object(object)
                 dispatched.fulfill()
                 await gate.hold()
                 return Value.null
-            } onExpiry: { AgentRunMCPToolService.startExpiryValue(sessionID: fixture.sessionID, agentModeVM: vm) }
+            } onExpiry: { nil }
+            if let raceResult {
+                return raceResult
+            }
+            return await AgentRunMCPToolService.startExpiryValueAsync(sessionID: fixture.sessionID, agentModeVM: vm)
         }
         await fulfillment(of: [dispatched, returned], timeout: 7)
         if !callerReturned {
@@ -3188,7 +3718,7 @@ final class AgentRunStartBudgetTests: XCTestCase {
     }
 
     private enum Context {
-        @TaskLocal static var marker = ""
+        static let marker = BoxedTaskLocal<String>("")
     }
 
     func testNormalSetupAndErrorSettlementPreserveResultsAndTaskLocals() async throws {
@@ -3199,13 +3729,13 @@ final class AgentRunStartBudgetTests: XCTestCase {
         let result = try await service.execute(args: ["op": .string("start"), "message": .string("hello"), "timeout": .double(0.1)])
         XCTAssertEqual(result.objectValue?["session_id"], .string(fixture.sessionID.uuidString))
         XCTAssertEqual(result.objectValue?["_meta"]?.objectValue?["wait_result"], .string("startup_pending"))
-        let inherited = try await Context.$marker.withValue("captured invocation") {
-            try await AgentRunStartBudget.run(expiry: .init(toolName: "agent_run", budgetSeconds: 10)) { Context.marker } onExpiry: { "" }
+        let inherited = try await Context.marker.withValue("captured invocation") {
+            try await AgentRunStartBudget.run(expiry: .init(toolName: "agent_run", budgetSeconds: 10)) { Context.marker.get() } onExpiry: { "" }
         }
         XCTAssertEqual(inherited, "captured invocation")
         let value = try await AgentRunStartBudget.run(expiry: .init(toolName: "agent_run", budgetSeconds: 10)) { 42 } onExpiry: { -1 }
         XCTAssertEqual(value, 42)
-        let expired = AgentRunMCPToolService.startExpiryValue(sessionID: UUID(), agentModeVM: fixture.window.agentModeViewModel)
+        let expired = await AgentRunMCPToolService.startExpiryValueAsync(sessionID: UUID(), agentModeVM: fixture.window.agentModeViewModel)
         XCTAssertEqual(expired.objectValue?["status"], .string("expired"))
         XCTAssertEqual(expired.objectValue?["_meta"]?.objectValue?["wait_result"], .string("timed_out"))
         let timeoutError = AgentRunStartSetupTimeoutError(toolName: "agent_run", budgetSeconds: 120)
@@ -3293,7 +3823,8 @@ final class AgentRunStartBudgetTests: XCTestCase {
                 }
                 let committed = await vm.commitConfiguredSessionCreation(target: target)
                 XCTAssertTrue(committed)
-                let snapshot = try XCTUnwrap(vm.mcpSnapshot(sessionID: id))
+                let resolvedSnapshot = await vm.mcpSnapshot(sessionID: id)
+                let snapshot = try XCTUnwrap(resolvedSnapshot)
                 if held { resumed.fulfill() }
                 return .init(snapshot: snapshot, delivery: .startedRun)
             }
@@ -4106,16 +4637,17 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let session = try fixture.liveSession()
             let host = try fixture.liveHost()
-            let before = try writer(fixture)
+            let before = try await writerInfo(fixture)
             let waiting = try await waitForInstruction(fixture)
             await close(window)
             let windowIDs = openWindowIDs()
 
             let target = try await resolveReady(fixture)
-            XCTAssertEqual(target.windowID, host.routeID, "Without a window the wire target names the host's route")
+            let expectedRouteID = await AgentSessionActor.run { host.routeID }
+            XCTAssertEqual(target.windowID, expectedRouteID, "Without a window the wire target names the host's route")
             XCTAssertNotEqual(target.windowID, window.windowID)
             XCTAssertEqual(target.workspaceID, fixture.workspace.id)
             XCTAssertEqual(target.tabID, fixture.tabID)
@@ -4152,14 +4684,16 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
             let instruction = try await waiting.value
             XCTAssertTrue(instruction.text?.contains(text) == true)
-            let rows = session.items.filter { $0.kind == .user && $0.text == text }
-            XCTAssertEqual(rows.map(\.id.uuidString), [itemID])
-            XCTAssertEqual(rows.first?.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: id))
+            let after = try await writerInfo(fixture)
+            await AgentSessionActor.run {
+                let rows = session.items.filter { $0.kind == .user && $0.text == text }
+                XCTAssertEqual(rows.map(\.id.uuidString), [itemID])
+                XCTAssertEqual(rows.first?.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: id))
 
-            let after = try writer(fixture)
-            XCTAssertTrue(after.session === session)
-            XCTAssertTrue(after.scope === host.scope)
-            XCTAssertEqual(after.identity, before.identity)
+                XCTAssertTrue(after.session === session)
+                XCTAssertTrue(after.scope === host.scope)
+                XCTAssertEqual(after.identity, before.identity)
+            }
             XCTAssertEqual(openWindowIDs(), windowIDs, "A direct send never opens a window")
         }
 
@@ -4201,7 +4735,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 ).results
             }
             let writer = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: writer)
+            try await installWaitingSession(fixture, in: writer)
             let native = show(writer)
             let bySession = ["session_id": fixture.sessionID.uuidString], byWindow = ["window_id": writer.windowID]
             try await AsyncTestWait.waitUntil("the writer's window presents it") { @MainActor in
@@ -4238,7 +4772,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
             let again = try await send("here", [bySession])
             XCTAssertEqual(again.map(\.state), ["here"])
-            let identity = try self.writer(fixture).identity
+            let identity = try await self.writerInfo(fixture).identity
             await close(writer)
             func detached() -> String? {
                 WindowOperatorPresence.lookup(sessionID: fixture.sessionID)?.state
@@ -4257,7 +4791,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 try manager.publishCanonicalOversightMetadata([XCTUnwrap(snapshot)])
                 XCTAssertNotEqual(detached(), "here")
             }
-            XCTAssertEqual(try self.writer(fixture).identity, identity, "The same writer survived")
+            let currentIdentity = try await self.writerInfo(fixture).identity
+            XCTAssertEqual(currentIdentity, identity, "The same writer survived")
             XCTAssertEqual(detached(), "away")
             UserDefaults.standard.set([fixture.sessionID.uuidString: "off"], forKey: key)
             XCTAssertNil(detached(), "Reading applies a stored choice before its notification arrives")
@@ -4267,7 +4802,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         func testExternalClientReachesLoadedProjectWithoutWindow() async throws {
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let session = try fixture.liveSession()
             let waiting = try await waitForInstruction(fixture)
             await close(window)
@@ -4286,8 +4821,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let instruction = try await waiting.value
             XCTAssertTrue(instruction.text?.contains("from a launcher") == true)
             XCTAssertTrue(instruction.text?.contains("ref note") == true)
-            let row = try XCTUnwrap(session.items.last { $0.kind == .user })
-            XCTAssertEqual(row.externalInputMetadata, .init(origin: .externalClient, clientLabel: "Launcher", context: "ref note"))
+            try await AgentSessionActor.run {
+                let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+                XCTAssertEqual(row.externalInputMetadata, .init(origin: .externalClient, clientLabel: "Launcher", context: "ref note"))
+            }
         }
 
         func testIdleSessionStartsItsProviderWithoutWindow() async throws {
@@ -4305,13 +4842,16 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let request = Wire.Request.submit(id: id, target: target, text: "start without a window")
             let reply = try await submitStartingProvider(request, in: fixture)
             guard case .receipt(id, .sent, true, true, true, let itemID?, target, nil) = reply else {
-                let errors = session.items.filter { $0.kind == .error }.map(\.text)
+                let errors = await AgentSessionActor.run { session.items.filter { $0.kind == .error }.map(\.text) }
                 return XCTFail("Expected an idle start without a window, got \(reply) \(errors)")
             }
-            XCTAssertEqual(session.items.last { $0.kind == .user }?.id.uuidString, itemID)
+            let agentTask = await AgentSessionActor.run {
+                XCTAssertEqual(session.items.last { $0.kind == .user }?.id.uuidString, itemID)
+                return session.agentTask
+            }
             let replay = await fixture.service.handle(request)
             XCTAssertEqual(replay, reply)
-            await session.agentTask?.value
+            await agentTask?.value
             XCTAssertEqual(provider.promptedMessages.count, 1)
             XCTAssertTrue(provider.promptedMessages.first?.userMessage.contains("start without a window") == true)
             XCTAssertEqual(openWindowIDs(), windowIDs)
@@ -4374,15 +4914,19 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                     scheduler.complete(2)
                 }
                 try await AsyncTestWait.waitUntil("follow-up settled after \(change)") {
-                    !session.hasDirectFollowUps && !session.runState.isActive && session.activeRunOwnership == nil
+                    await AgentSessionActor.run {
+                        !session.hasDirectFollowUps && !session.runState.isActive && session.activeRunOwnership == nil
+                    }
                 }
                 XCTAssertEqual(provider.promptedMessages.count, change.delivers ? 2 : 1, "\(change)")
-                XCTAssertEqual(session.items.count(where: { $0.text == text }), change.delivers ? 1 : 0, "\(change)")
-                if change.delivers {
-                    XCTAssertTrue(session.draftText.isEmpty)
-                    XCTAssertNil(AgentSessionPayloadBuilder.queuedDrafts(session))
-                } else {
-                    try await assertAgentsMapRecoveryAfterRestart(text, in: session)
+                try await onAgentSessionActor {
+                    XCTAssertEqual(session.items.count(where: { $0.text == text }), change.delivers ? 1 : 0, "\(change)")
+                    if change.delivers {
+                        XCTAssertTrue(session.draftText.isEmpty)
+                        XCTAssertNil(AgentSessionPayloadBuilder.queuedDrafts(session))
+                    } else {
+                        try await assertAgentsMapRecoveryAfterRestart(text, in: session)
+                    }
                 }
             }
         }
@@ -4400,9 +4944,11 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             window.apiSettingsViewModel.isOpenCodeConnected = true
             let model = window.agentModeViewModel
             let session = await model.ensureSessionReady(tabID: fixture.tabID)
-            XCTAssertEqual(session.activeAgentSessionID, fixture.sessionID)
-            session.selectedAgent = .openCode
-            session.oversight.autoWakeOnUpdates = false
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.activeAgentSessionID, fixture.sessionID)
+                session.selectedAgent = .openCode
+                session.oversight.autoWakeOnUpdates = false
+            }
             fixture.host = model.runtimeHost
             fixture.session = session
             return window
@@ -4422,6 +4968,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             try await loadIndependentSession(fixture, idleAgent: .openCode)
             let independent = try fixture.liveSession()
             let independentHost = try fixture.liveHost()
+            let independentRouteID = await AgentSessionActor.run { independentHost.routeID }
             model.setAgentModeActive(true)
             await window.promptManager.switchComposeTab(fixture.tabID)
             XCTAssertNotNil(model.ui.sharedSession.current)
@@ -4434,17 +4981,19 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 guard case .receipt(id, .sent, true, true, true, _?, target, nil) = reply else {
                     return XCTFail("Expected delivery, got \(reply)", line: line)
                 }
-                try await fixture.liveSession().agentTask?.value
+                let liveSession = try fixture.liveSession()
+                let task = await AgentSessionActor.run { liveSession.agentTask }
+                await task?.value
                 XCTAssertTrue(provider.promptedMessages.last?.userMessage.contains(text) == true, line: line)
             }
-            try await assertDelivered("sent to its own host", route: independentHost.routeID)
+            try await assertDelivered("sent to its own host", route: independentRouteID)
             XCTAssertNil(model.sessions[fixture.tabID])
 
             WindowStatesManager.shared.endPreparedOversightPreparation(fixture.sessionID)
             try await AsyncTestWait.waitUntil("window takes the settled session over", timeout: 15) {
-                model.sessions[fixture.tabID]?.hasLoadedPersistedState == true
+                await AgentSessionActor.run { model.test_sessions[fixture.tabID]?.hasLoadedPersistedState == true }
             }
-            let local = try XCTUnwrap(model.sessions[fixture.tabID])
+            let local = try await AgentSessionActor.run { try XCTUnwrap(model.test_sessions[fixture.tabID]) }
             XCTAssertFalse(local === independent)
             fixture.host = model.runtimeHost
             fixture.session = local
@@ -4457,14 +5006,18 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let fixture = try await makeFixture(inBackgroundTab: true)
             try await loadIndependentSession(fixture, idleAgent: .openCode)
             let host = try fixture.liveHost()
-            let command = try host.scope.admit(session: fixture.liveSession())
+            let liveSession = try fixture.liveSession()
             @MainActor func edit(_ change: (inout WorkspaceModel) -> Void) async throws {
                 var workspace = try await canonicalWorkspace(fixture)
                 change(&workspace)
                 try await replace(workspace, in: fixture)
             }
 
-            let start = try await host.captureStartupResources(for: command)
+            let (command, start) = try await onAgentSessionActor {
+                let command = try host.scope.admit(session: liveSession)
+                let start = try await host.captureStartupResources(for: command)
+                return (command, start)
+            }
             try await edit { $0.activeComposeTabID = fixture.tabID }
             let afterSwitch = await start.validate()
             XCTAssertTrue(afterSwitch, "Showing the chat in a window must not end its start")
@@ -4475,7 +5028,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let afterOwnEdit = await start.validate()
             XCTAssertFalse(afterOwnEdit, "This chat's own input changed")
 
-            let restart = try await host.captureStartupResources(for: command)
+            let restart = try await onAgentSessionActor {
+                try await host.captureStartupResources(for: command)
+            }
             let tab = try await canonicalWorkspace(fixture).composeTabs[1]
             try await edit { $0.composeTabs.remove(at: 1) }
             try await edit { $0.composeTabs.append(tab) }
@@ -4486,14 +5041,16 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         func testWindowOpenedDuringSendKeepsTheAcceptedMessage() async throws {
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let session = try fixture.liveSession()
             let waiting = try await waitForInstruction(fixture)
             await close(window)
             let target = try await resolveReady(fixture)
 
-            let ticket = session.codexDispatchSerialGate.issueTicket()
-            defer { session.codexDispatchSerialGate.finish(ticket) }
+            let ticket = await AgentSessionActor.run { session.codexDispatchSerialGate.issueTicket() }
+            addTeardownBlock {
+                await AgentSessionActor.run { session.codexDispatchSerialGate.finish(ticket) }
+            }
             let text = "accepted before the window opened"
             let submission = Task { @MainActor in
                 await fixture.service.handle(.submit(id: UUID(), target: target, text: text))
@@ -4501,7 +5058,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             try await waitForRow(text, in: session)
             let successor = try await openWindow(fixture)
             XCTAssertTrue(successor.agentModeViewModel.runtimeHost === fixture.host)
-            session.codexDispatchSerialGate.finish(ticket)
+            await AgentSessionActor.run { session.codexDispatchSerialGate.finish(ticket) }
 
             let reply = await submission.value
             guard case .receipt(_, .sent, true, false, true, _?, target, nil) = reply else {
@@ -4509,7 +5066,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             let instruction = try await waiting.value
             XCTAssertTrue(instruction.text?.contains(text) == true)
-            XCTAssertEqual(session.items.count(where: { $0.text == text }), 1)
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.items.count(where: { $0.text == text }), 1)
+            }
         }
 
         // MARK: - Tools setting
@@ -4519,25 +5078,33 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let session = try fixture.liveSession()
-            session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+            await AgentSessionActor.run {
+                session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+            }
             await close(window)
-            XCTAssertTrue(session.isCodexComputerUseArmed)
+            await AgentSessionActor.run {
+                XCTAssertTrue(session.isCodexComputerUseArmed)
+            }
 
             CodexComputerUseWorkflow.setEnabledForTesting(false)
             CodexComputerUseWorkflow.postDidChangeIfNeeded(previousValue: true, currentValue: false)
-            XCTAssertFalse(session.codexComputerUseOwnershipTransitionHolds.isEmpty)
+            try await AsyncTestWait.waitUntil("revocation hold observed on detached chat") {
+                await AgentSessionActor.run { !session.codexComputerUseOwnershipTransitionHolds.isEmpty }
+            }
             CodexComputerUseWorkflow.setEnabledForTesting(true)
             try await AsyncTestWait.waitUntil("detached chat releases its revoked activation") {
-                !session.isCodexComputerUseArmed && session.codexComputerUseOwnershipTransitionHolds.isEmpty
+                await AgentSessionActor.run {
+                    !session.isCodexComputerUseArmed && session.codexComputerUseOwnershipTransitionHolds.isEmpty
+                }
             }
         }
 
         func testClosingWindowNeverTurnsToolsOn() async throws {
             let fixture = try await makeFixture()
             let first = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: first)
+            try await installWaitingSession(fixture, in: first)
             let waiting = try await waitForInstruction(fixture)
             defer { withExtendedLifetime(waiting) {} }
             await close(first)
@@ -4571,7 +5138,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
             // Neither a background tab nor a minimized window hides the project's setting.
             let target = try await resolveReady(fixture)
-            XCTAssertEqual(target.windowID, host.routeID)
+            let hostRouteID = await AgentSessionActor.run { host.routeID }
+            XCTAssertEqual(target.windowID, hostRouteID)
 
             first.mcpServer.updateWindowToolsEnabled(false)
             try await assertResolveRefused(fixture, .windowToolsDisabled)
@@ -4593,7 +5161,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             let instruction = try await waiting.value
             XCTAssertTrue(instruction.text?.contains(text) == true)
-            XCTAssertEqual(session.items.count(where: { $0.text == text }), 1)
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.items.count(where: { $0.text == text }), 1)
+            }
         }
 
         func testIndependentHostAllowsDirectSendWithoutOpenWindowUnlessExplicitlyDisabled() async throws {
@@ -4623,7 +5193,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         func testAnotherWindowNeverTurnsToolsOnForAClosedWindow() async throws {
             let fixture = try await makeFixture()
             let first = try await openWindow(fixture, toolsEnabled: false)
-            try installWaitingSession(fixture, in: first)
+            try await installWaitingSession(fixture, in: first)
             let waiting = try await waitForInstruction(fixture)
             defer { withExtendedLifetime(waiting) {} }
             let second = try await openWindow(fixture)
@@ -4637,7 +5207,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let fixture = try await makeFixture()
             let token = try await fixture.connectToken()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let session = try fixture.liveSession()
 
             let firstWait = try await waitForInstruction(fixture)
@@ -4650,7 +5220,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             let unverifiedText = try await firstWait.value.text ?? ""
             XCTAssertTrue(unverifiedText.hasPrefix("<client_message source=\"local_client\" verified=\"false\">"))
-            XCTAssertEqual(session.items.last(where: { $0.kind == .user })?.externalInputMetadata?.origin, .agentsMap)
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.items.last(where: { $0.kind == .user })?.externalInputMetadata?.origin, .agentsMap)
+            }
 
             let secondWait = try await waitForInstruction(fixture)
             let trustedReply = await fixture.service.handle(
@@ -4662,10 +5234,12 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let trustedText = try await secondWait.value.text ?? ""
             XCTAssertTrue(trustedText.hasPrefix("<client_message source=\"agents_map\">"))
             XCTAssertFalse(trustedText.contains("verified=\"false\""))
-            let trustedRow = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
-            XCTAssertEqual(trustedRow.externalInputMetadata?.origin, .connectedAgentsMap)
-            XCTAssertTrue(trustedRow.hasNonLocalProvenance)
-            XCTAssertNil(trustedRow.userInputOrigin)
+            try await AgentSessionActor.run {
+                let trustedRow = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
+                XCTAssertEqual(trustedRow.externalInputMetadata?.origin, .connectedAgentsMap)
+                XCTAssertTrue(trustedRow.hasNonLocalProvenance)
+                XCTAssertNil(trustedRow.userInputOrigin)
+            }
 
             // 2. Protected prompts (approval, question, edit review, merge review) stay blocked even with a valid token.
             let thirdWait = try await waitForInstruction(fixture)
@@ -4674,7 +5248,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 requestID: .acp("req-1"), method: "exec", kind: .commandExecution,
                 threadID: "t", turnID: "u", itemID: "i", reason: "Run shell command"
             )
-            session.enqueuePendingApproval(approval)
+            await AgentSessionActor.run {
+                session.enqueuePendingApproval(approval)
+            }
             let blockedByApproval = await fixture.service.handle(
                 .request(.submit(id: UUID(), target: windowTarget, text: "bypass?"), bearerToken: token)
             )
@@ -4682,13 +5258,14 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 return XCTFail("Expected needs_approval for approval card, got \(blockedByApproval)")
             }
             XCTAssertEqual(approvalReason.code, .protectedPrompt)
-            XCTAssertEqual(session.pendingApproval?.id, approval.id)
-            session.clearPendingApprovals()
-
             let askInteraction = AgentAskUserInteraction(questions: [
                 AgentAskUserQuestion(id: "q1", question: "Proceed?", options: [AgentAskUserOption(label: "Yes")])
             ])
-            session.pendingAskUser = AgentAskUserPendingState(interaction: askInteraction)
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.pendingApproval?.id, approval.id)
+                session.clearPendingApprovals()
+                session.pendingAskUser = AgentAskUserPendingState(interaction: askInteraction)
+            }
             let blockedByQuestion = await fixture.service.handle(
                 .request(.submit(id: UUID(), target: windowTarget, text: "bypass?"), bearerToken: token)
             )
@@ -4696,13 +5273,14 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 return XCTFail("Expected needs_approval for question card, got \(blockedByQuestion)")
             }
             XCTAssertEqual(questionReason.code, .protectedPrompt)
-            XCTAssertEqual(session.pendingAskUser?.id, askInteraction.id)
-            session.pendingAskUser = nil
-
             let editReview = PendingApplyEditsReview(
                 scope: .init(windowID: window.windowID, tabID: session.tabID), path: "a.swift", unifiedDiff: "@@ -1 +1 @@"
             )
-            session.pendingApplyEditsReview = editReview
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.pendingAskUser?.id, askInteraction.id)
+                session.pendingAskUser = nil
+                session.pendingApplyEditsReview = editReview
+            }
             let blockedByEdit = await fixture.service.handle(
                 .request(.submit(id: UUID(), target: windowTarget, text: "bypass?"), bearerToken: token)
             )
@@ -4710,9 +5288,6 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 return XCTFail("Expected needs_approval for edit review, got \(blockedByEdit)")
             }
             XCTAssertEqual(editReason.code, .protectedPrompt)
-            XCTAssertEqual(session.pendingApplyEditsReview?.id, editReview.id)
-            session.pendingApplyEditsReview = nil
-
             let mergePreview = GitWorktreeMergePreview(
                 operationID: "merge-1",
                 inspection: GitWorktreeMergeInspection(
@@ -4729,7 +5304,11 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let mergeReview = PendingWorktreeMergeReview(
                 scope: .init(windowID: window.windowID, tabID: session.tabID), preview: mergePreview
             )
-            session.pendingWorktreeMergeReview = mergeReview
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.pendingApplyEditsReview?.id, editReview.id)
+                session.pendingApplyEditsReview = nil
+                session.pendingWorktreeMergeReview = mergeReview
+            }
             let blockedByMerge = await fixture.service.handle(
                 .request(.submit(id: UUID(), target: windowTarget, text: "bypass?"), bearerToken: token)
             )
@@ -4737,25 +5316,32 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 return XCTFail("Expected needs_approval for merge review, got \(blockedByMerge)")
             }
             XCTAssertEqual(mergeReason.code, .protectedPrompt)
-            XCTAssertEqual(session.pendingWorktreeMergeReview?.id, mergeReview.id)
-            session.pendingWorktreeMergeReview = nil
-
-            // 3. Approval appearing between admission and dispatch is refused by the existing fence even with a valid token.
-            let ticket = session.codexDispatchSerialGate.issueTicket()
-            defer { session.codexDispatchSerialGate.finish(ticket) }
+            let ticket = await AgentSessionActor.run {
+                XCTAssertEqual(session.pendingWorktreeMergeReview?.id, mergeReview.id)
+                session.pendingWorktreeMergeReview = nil
+                // 3. Approval appearing between admission and dispatch is refused by the existing fence even with a valid token.
+                return session.codexDispatchSerialGate.issueTicket()
+            }
+            addTeardownBlock {
+                await AgentSessionActor.run { session.codexDispatchSerialGate.finish(ticket) }
+            }
             let fencedSend = Task { @MainActor in
                 await fixture.service.handle(.request(.submit(id: UUID(), target: windowTarget, text: "raced approval"), bearerToken: token))
             }
             try await waitForRow("raced approval", in: session)
-            session.enqueuePendingApproval(approval)
-            session.codexDispatchSerialGate.finish(ticket)
+            await AgentSessionActor.run {
+                session.enqueuePendingApproval(approval)
+                session.codexDispatchSerialGate.finish(ticket)
+            }
             let fencedReply = await fencedSend.value
             guard case let .receipt(_, .error, false, false, false, _, _, fencedReason?) = fencedReply else {
                 return XCTFail("Expected fenced refusal when approval appears mid-send, got \(fencedReply)")
             }
             XCTAssertEqual(fencedReason.code, .outcomeUnknown)
-            XCTAssertEqual(session.pendingApproval?.id, approval.id)
-            session.clearPendingApprovals()
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.pendingApproval?.id, approval.id)
+                session.clearPendingApprovals()
+            }
 
             // 4. Loaded project without a window delivers trusted frame.
             await close(window)
@@ -4768,7 +5354,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             let detachedText = try await thirdWait.value.text ?? ""
             XCTAssertTrue(detachedText.hasPrefix("<client_message source=\"agents_map\">"))
-            XCTAssertEqual(session.items.last(where: { $0.kind == .user })?.externalInputMetadata?.origin, .connectedAgentsMap)
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.items.last(where: { $0.kind == .user })?.externalInputMetadata?.origin, .connectedAgentsMap)
+            }
         }
 
         func testQueuedTrustedMessageStillDeliversAfterRevokeAndNextSendIsRefused() async throws {
@@ -4780,13 +5368,15 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let fixture = try await makeFixture()
             let token = try await fixture.connectToken()
             let window = try await openWindow(fixture, claudeController: controller)
-            try installWaitingSession(fixture, in: window, agent: .claudeCode)
+            try await installWaitingSession(fixture, in: window, agent: .claudeCode)
             let session = try fixture.liveSession()
-            let runID = try XCTUnwrap(session.runID)
+            let host = try fixture.liveHost()
+            let (runID, tools) = try await AgentSessionActor.run {
+                (try XCTUnwrap(session.runID), host.route.toolExecutionRuntime)
+            }
             await close(window)
             let target = try await resolveReady(fixture)
 
-            let tools = try fixture.liveHost().route.toolExecutionRuntime
             let toolID = UUID()
             tools.registerToolExecution(executionID: toolID, runID: runID, connectionID: nil, toolName: "read_file", cancel: {})
             defer { tools.unregisterToolExecution(executionID: toolID, countAsEnded: false) }
@@ -4796,8 +5386,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             guard case .receipt(_, .queued, true, false, false, _?, target, nil) = reply else {
                 return XCTFail("Expected queued trusted send, got \(reply)")
             }
-            try await AsyncTestWait.waitUntil("trusted interrupt queued") { session.claudeSteeringFlushTask != nil }
-            let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+            try await AsyncTestWait.waitUntil("trusted interrupt queued") {
+                await AgentSessionActor.run { session.claudeSteeringFlushTask != nil }
+            }
+            let flush = try await AgentSessionActor.run { try XCTUnwrap(session.claudeSteeringFlushTask) }
 
             // Revoke while queued (W6): queued message still delivers with trusted frame, next send refused.
             let revoked = await fixture.service.handle(.revoke(bearerToken: token))
@@ -4838,8 +5430,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             window.apiSettingsViewModel.isOpenCodeConnected = true
             let model = window.agentModeViewModel
             let session = await model.ensureSessionReady(tabID: fixture.tabID)
-            session.selectedAgent = .openCode
-            session.oversight.autoWakeOnUpdates = false
+            await AgentSessionActor.run {
+                session.selectedAgent = .openCode
+                session.oversight.autoWakeOnUpdates = false
+            }
             fixture.host = model.runtimeHost
             fixture.session = session
             await close(window)
@@ -4852,21 +5446,24 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             guard case .receipt(id, .sent, true, true, true, _?, target, nil) = reply else {
                 return XCTFail("Expected trusted idle start, got \(reply)")
             }
-            await session.agentTask?.value
+            let agentTask = await AgentSessionActor.run { session.agentTask }
+            await agentTask?.value
             let prompted = try XCTUnwrap(provider.promptedMessages.first?.userMessage)
             XCTAssertTrue(prompted.contains("<client_message source=\"agents_map\">"))
             XCTAssertTrue(prompted.contains("trusted idle start"))
             XCTAssertFalse(prompted.contains("verified=\"false\""))
-            let row = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
-            XCTAssertEqual(row.externalInputMetadata?.origin, .connectedAgentsMap)
-            XCTAssertTrue(row.hasNonLocalProvenance)
+            try await AgentSessionActor.run {
+                let row = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
+                XCTAssertEqual(row.externalInputMetadata?.origin, .connectedAgentsMap)
+                XCTAssertTrue(row.hasNonLocalProvenance)
+            }
         }
 
         func testPendingAndRespondAnswerProductQuestionsAndKeepApprovalsManualOnly() async throws {
             let fixture = try await makeFixture()
             let token = try await fixture.connectToken()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let session = try fixture.liveSession()
             let target = try await resolveReady(fixture)
             let lookup = try fixture.lookup()
@@ -4878,8 +5475,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
 
             // Active ask_user product question -> pending returns question, respond answers cleanly.
-            let interactions = window.agentModeViewModel.interactionRuntime
-            let command = try window.agentModeViewModel.runtimeHost.scope.admit(session: session)
+            let model = window.agentModeViewModel
             let askInteraction = AgentAskUserInteraction(questions: [
                 AgentAskUserQuestion(
                     id: "q1",
@@ -4892,11 +5488,13 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                     allowsCustom: true
                 )
             ])
-            let askTask = Task { @MainActor in
-                try await interactions.askUser(command: command, interaction: askInteraction)
+            let askTask = Task { @AgentSessionActor in
+                let interactions = try XCTUnwrap(model.test_interactions)
+                let command = try model.test_runtimeScope.admit(session: session)
+                return try await interactions.askUser(command: command, interaction: askInteraction)
             }
             try await AsyncTestWait.waitUntil("ask_user pending installed") {
-                session.pendingAskUser?.interaction.id == askInteraction.id
+                await AgentSessionActor.run { session.pendingAskUser?.interaction.id == askInteraction.id }
             }
 
             let pendingQuestion = await fixture.service.handle(.request(.pending(.target(target)), bearerToken: nil))
@@ -4919,7 +5517,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 return XCTFail("Expected invalid_bearer_token, got \(unauthRespond)")
             }
             XCTAssertEqual(unauthReason.code, .invalidBearerToken)
-            XCTAssertEqual(session.pendingAskUser?.id, askInteraction.id)
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.pendingAskUser?.id, askInteraction.id)
+            }
 
             // Wrong interaction_id fails closed with interaction_changed.
             let changedRespond = await fixture.service.handle(.request(
@@ -4930,7 +5530,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 return XCTFail("Expected interaction_changed, got \(changedRespond)")
             }
             XCTAssertEqual(changedReason.code, .interactionChanged)
-            XCTAssertEqual(session.pendingAskUser?.id, askInteraction.id)
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.pendingAskUser?.id, askInteraction.id)
+            }
 
             // Valid bearer token + answer resolves ask_user cleanly.
             let respondID = UUID()
@@ -4944,7 +5546,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             let askResponse = try await askTask.value
             XCTAssertEqual(askResponse.answersByQuestionID["q1"]?.selectedOptions, ["Rebase"])
-            XCTAssertNil(session.pendingAskUser)
+            await AgentSessionActor.run {
+                XCTAssertNil(session.pendingAskUser)
+            }
 
             // Idempotent replay by request_id returns the original receipt; new request_id returns interaction_gone.
             let replay = await fixture.service.handle(.request(respondReq, bearerToken: token))
@@ -4963,7 +5567,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 requestID: .acp("cmd-1"), method: "exec", kind: .commandExecution,
                 threadID: "t", turnID: "u", itemID: "i", reason: "Run rm -rf"
             )
-            session.enqueuePendingApproval(approval)
+            await AgentSessionActor.run {
+                session.enqueuePendingApproval(approval)
+            }
             let pendingApproval = await fixture.service.handle(.request(.pending(.lookup(lookup)), bearerToken: token))
             guard case let .pending(.waiting, _, approvalInteraction?, nil) = pendingApproval else {
                 return XCTFail("Expected pending approval, got \(pendingApproval)")
@@ -4984,14 +5590,17 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                     return XCTFail("Expected manual_approval_required, got \(manualOnly)")
                 }
                 XCTAssertEqual(manualReason.code, .manualApprovalRequired)
-                XCTAssertEqual(session.pendingApproval?.id, approval.id)
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.pendingApproval?.id, approval.id)
+                }
             }
-            session.clearPendingApprovals()
-
             let editReview = PendingApplyEditsReview(
                 scope: .init(windowID: window.windowID, tabID: session.tabID), path: "secret.swift", unifiedDiff: "@@ -1 +1 @@"
             )
-            session.pendingApplyEditsReview = editReview
+            await AgentSessionActor.run {
+                session.clearPendingApprovals()
+                session.pendingApplyEditsReview = editReview
+            }
             let pendingEdit = await fixture.service.handle(.request(.pending(.lookup(lookup)), bearerToken: token))
             guard case let .pending(.waiting, _, editInteraction?, nil) = pendingEdit else {
                 return XCTFail("Expected pending edit review, got \(pendingEdit)")
@@ -5005,18 +5614,22 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 return XCTFail("Expected manual_approval_required for edit review, got \(editRefused)")
             }
             XCTAssertEqual(editManualReason.code, .manualApprovalRequired)
-            XCTAssertEqual(session.pendingApplyEditsReview?.id, editReview.id)
-            session.pendingApplyEditsReview = nil
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.pendingApplyEditsReview?.id, editReview.id)
+                session.pendingApplyEditsReview = nil
+            }
         }
 
         func testStopMatchesTurnRequestIDAndFailsClosedOnTurnChangedOrNotRunning() async throws {
             let fixture = try await makeFixture()
             let token = try await fixture.connectToken()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let session = try fixture.liveSession()
             let turnItem = AgentChatItem.user("Run long task", sequenceIndex: 0)
-            session.appendItem(turnItem)
+            await AgentSessionActor.run {
+                session.appendItem(turnItem)
+            }
             let target = try await resolveReady(fixture)
 
             // Wrong turn_id fails closed with turn_changed while leaving session running.
@@ -5027,7 +5640,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 return XCTFail("Expected turn_changed, got \(wrongTurn)")
             }
             XCTAssertEqual(wrongTurnReason.code, .turnChanged)
-            XCTAssertTrue(session.runState.isActive)
+            await AgentSessionActor.run {
+                XCTAssertTrue(session.runState.isActive)
+            }
 
             // Matching turn_id with valid token stops the run; replay is idempotent; subsequent new stop returns not_running.
             let stopID = UUID()
@@ -5036,7 +5651,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             guard case .receipt(stopID, .stopped, true, false, true, turnItem.id.uuidString, target, nil) = stopped else {
                 return XCTFail("Expected stopped receipt, got \(stopped)")
             }
-            XCTAssertFalse(session.runState.isActive)
+            await AgentSessionActor.run {
+                XCTAssertFalse(session.runState.isActive)
+            }
             let replay = await fixture.service.handle(.request(stopReq, bearerToken: token))
             XCTAssertEqual(replay, stopped)
 
@@ -5087,11 +5704,17 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertEqual(replayed, created)
             XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.count, tabsBefore + 1)
 
-            let newSession = try XCTUnwrap(window.agentModeViewModel.sessions[newTarget.tabID])
-            await newSession.agentTask?.value
-            let userRow = try XCTUnwrap(newSession.items.first(where: { $0.id.uuidString == itemID }))
-            XCTAssertEqual(userRow.externalInputMetadata?.origin, .connectedAgentsMap)
-            XCTAssertEqual(userRow.externalInputMetadata?.requestId, createID)
+            let model = window.agentModeViewModel
+            let (newSession, agentTask) = try await AgentSessionActor.run {
+                let newSession = try XCTUnwrap(model.test_sessions[newTarget.tabID])
+                return (newSession, newSession.agentTask)
+            }
+            await agentTask?.value
+            try await AgentSessionActor.run {
+                let userRow = try XCTUnwrap(newSession.items.first(where: { $0.id.uuidString == itemID }))
+                XCTAssertEqual(userRow.externalInputMetadata?.origin, .connectedAgentsMap)
+                XCTAssertEqual(userRow.externalInputMetadata?.requestId, createID)
+            }
             XCTAssertTrue(provider.promptedMessages.contains(where: {
                 $0.userMessage.contains("<client_message source=\"agents_map\">")
                     && $0.userMessage.contains("First message from Atlas")
@@ -5106,9 +5729,11 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let token = try await fixture.connectToken()
             let window = try await openWindow(fixture)
             window.apiSettingsViewModel.isOpenCodeConnected = true
-            try installWaitingSession(fixture, in: window, agent: .openCode)
+            try await installWaitingSession(fixture, in: window, agent: .openCode)
             let session = try fixture.liveSession()
-            session.oversight.autoWakeOnUpdates = false
+            await AgentSessionActor.run {
+                session.oversight.autoWakeOnUpdates = false
+            }
             let target = try await resolveReady(fixture)
 
             let afterTurnID = UUID()
@@ -5119,22 +5744,30 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             guard case .receipt(afterTurnID, .queued, true, false, false, nil, target, nil) = reply else {
                 return XCTFail("Expected queued receipt for when=after_turn, got \(reply)")
             }
-            XCTAssertTrue(session.hasDirectFollowUps)
+            await AgentSessionActor.run {
+                XCTAssertTrue(session.hasDirectFollowUps)
+            }
             XCTAssertTrue(provider.promptedMessages.isEmpty, "Must not interrupt the active turn")
 
             // Complete the active turn; the queued after_turn message drains as the next idle turn.
-            session.runState = .completed
-            _ = session.endCurrentRunAttempt(source: "test.afterTurn")
-            try await AsyncTestWait.waitUntil("after_turn follow-up drained and dispatched", timeout: 10) {
-                !session.hasDirectFollowUps && !provider.promptedMessages.isEmpty
+            await AgentSessionActor.run {
+                session.runState = .completed
+                _ = session.endCurrentRunAttempt(source: "test.afterTurn")
             }
-            await session.agentTask?.value
+            try await AsyncTestWait.waitUntil("after_turn follow-up drained and dispatched", timeout: 10) {
+                let hasFollowUps = await AgentSessionActor.run { session.hasDirectFollowUps }
+                return !hasFollowUps && !provider.promptedMessages.isEmpty
+            }
+            let agentTask = await AgentSessionActor.run { session.agentTask }
+            await agentTask?.value
             let prompted = try XCTUnwrap(provider.promptedMessages.first?.userMessage)
             XCTAssertTrue(prompted.contains("<client_message source=\"agents_map\">"))
             XCTAssertTrue(prompted.contains("Queued politely after turn"))
-            let row = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
-            XCTAssertEqual(row.externalInputMetadata?.origin, .connectedAgentsMap)
-            XCTAssertEqual(row.externalInputMetadata?.requestId, afterTurnID)
+            try await AgentSessionActor.run {
+                let row = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
+                XCTAssertEqual(row.externalInputMetadata?.origin, .connectedAgentsMap)
+                XCTAssertEqual(row.externalInputMetadata?.requestId, afterTurnID)
+            }
         }
 
         func testWindowToolsDisabledFixForMinimizedNeverFocusedWindowAndBackgroundTab() async throws {
@@ -5153,7 +5786,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertFalse(window.mcpServer.windowToolsEnabled)
             XCTAssertFalse(window.mcpServer.windowToolsExplicitlyDisabled)
 
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let waiting = try await waitForInstruction(fixture)
             defer { withExtendedLifetime(waiting) {} }
             let target = try await resolveReady(fixture)
@@ -5175,7 +5808,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         func testUnloadedSessionIsRefusedWithoutLoadingIt() async throws {
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let sessionID = UUID()
             var tab = ComposeTabState(name: "Saved")
             tab.activeAgentSessionID = sessionID
@@ -5195,7 +5828,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             )
             await close(window)
             let target = try await resolveReady(fixture)
-            let hosts = AgentSessionRuntimeStore.shared.retainedExecutionHosts.map(\.routeID)
+            let hosts = await AgentSessionActor.run {
+                AgentSessionRuntimeStore.shared.retainedExecutionHosts.map(\.routeID)
+            }
             let windowIDs = openWindowIDs()
 
             let lookup = try fixture.lookup(sessionID: sessionID, workspaceID: unopened.id, tabID: tab.id)
@@ -5208,17 +5843,19 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let guessed = try copy(target, workspaceID: unopened.id, tabID: tab.id, sessionID: sessionID)
             try await assertSubmitRefused(fixture, guessed, .targetUnavailable)
 
-            guard case .unavailable = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) else {
-                return XCTFail("Neither lookup nor submit may load the session")
+            await AgentSessionActor.run {
+                guard case .unavailable = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) else {
+                    return XCTFail("Neither lookup nor submit may load the session")
+                }
+                XCTAssertEqual(AgentSessionRuntimeStore.shared.retainedExecutionHosts.map(\.routeID), hosts)
             }
-            XCTAssertEqual(AgentSessionRuntimeStore.shared.retainedExecutionHosts.map(\.routeID), hosts)
             XCTAssertEqual(openWindowIDs(), windowIDs)
         }
 
         func testStaleTargetsAreRefusedWithoutWindow() async throws {
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let session = try fixture.liveSession()
             let waiting = try await waitForInstruction(fixture)
             defer { withExtendedLifetime(waiting) {} }
@@ -5235,24 +5872,30 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             try await assertSubmitRefused(fixture, copy(target, tabID: UUID()), .targetChanged)
             try await assertSubmitRefused(fixture, copy(target, workspaceID: UUID()), .workspaceNotActive)
 
-            session.isMCPOriginated = true
+            await AgentSessionActor.run { session.isMCPOriginated = true }
             try await assertSubmitRefused(fixture, target, .targetNotResident)
-            session.isMCPOriginated = false
+            await AgentSessionActor.run { session.isMCPOriginated = false }
 
-            let deletion = try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: fixture.sessionID)
+            let deletion = try await AgentSessionActor.run {
+                try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: fixture.sessionID)
+            }
             try await assertSubmitRefused(fixture, target, nil)
-            AgentSessionDeletionRegistry.shared.didFailDurableDeletion(deletion)
-
-            // A second live writer for one session leaves no owner to choose.
-            let rivalScope = AgentSessionRuntimeStore.shared.makeScope()
-            let rival = AgentTabSession(tabID: UUID())
-            rival.installPersistentSessionBinding(.init(
-                tabID: rival.tabID, sessionID: fixture.sessionID, workspaceID: UUID()
-            ))
-            rivalScope.installSession(rival)
+            let rivalScope = await AgentSessionActor.run {
+                AgentSessionDeletionRegistry.shared.didFailDurableDeletion(deletion)
+                // A second live writer for one session leaves no owner to choose.
+                let rivalScope = AgentSessionRuntimeStore.shared.makeScope()
+                let rival = AgentTabSession(tabID: UUID())
+                rival.installPersistentSessionBinding(.init(
+                    tabID: rival.tabID, sessionID: fixture.sessionID, workspaceID: UUID()
+                ))
+                rivalScope.installSession(rival)
+                return rivalScope
+            }
             try await assertResolveRefused(fixture, .ambiguousTarget)
             try await assertSubmitRefused(fixture, target, .ambiguousTarget)
-            rivalScope.removeAllSessions()
+            await AgentSessionActor.run {
+                rivalScope.removeAllSessions()
+            }
 
             let current = try await resolveReady(fixture)
             XCTAssertEqual(current, target, "The refusals left the original target usable")
@@ -5261,7 +5904,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         func testCanonicalTabChangesAreSeenWithNoWindowOpen() async throws {
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let waiting = try await waitForInstruction(fixture)
             defer { withExtendedLifetime(waiting) {} }
             await close(window)
@@ -5297,34 +5940,38 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         func testClaimByAnotherWorkspaceDuringSendWithdrawsTheMessage() async throws {
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let session = try fixture.liveSession()
             let waiting = try await waitForInstruction(fixture)
             defer { withExtendedLifetime(waiting) {} }
-            let waitID = session.instructionWaitID
+            let waitID = await AgentSessionActor.run { session.instructionWaitID }
             await close(window)
             let target = try await resolveReady(fixture)
-            let rows = session.items.map(\.id)
-
-            // Hold the send after its row is published, then change ownership underneath it.
-            let ticket = session.codexDispatchSerialGate.issueTicket()
-            defer { session.codexDispatchSerialGate.finish(ticket) }
+            let (rows, ticket) = await AgentSessionActor.run {
+                // Hold the send after its row is published, then change ownership underneath it.
+                (session.items.map(\.id), session.codexDispatchSerialGate.issueTicket())
+            }
+            addTeardownBlock {
+                await AgentSessionActor.run { session.codexDispatchSerialGate.finish(ticket) }
+            }
             let text = "must not arrive"
             let submission = Task { @MainActor in
                 await fixture.service.handle(.submit(id: UUID(), target: target, text: text))
             }
             try await waitForRow(text, in: session)
             try await create(rivalWorkspace(fixture), in: fixture)
-            session.codexDispatchSerialGate.finish(ticket)
+            await AgentSessionActor.run { session.codexDispatchSerialGate.finish(ticket) }
 
             let reply = await submission.value
             guard case let .receipt(_, .error, false, false, false, _, _, reason?) = reply else {
                 return XCTFail("Expected the send to be withdrawn, got \(reply)")
             }
             XCTAssertEqual(reason.code, .outcomeUnknown)
-            XCTAssertEqual(session.items.map(\.id), rows)
-            XCTAssertEqual(session.instructionWaitID, waitID)
-            XCTAssertNotNil(session.instructionContinuation, "The provider is still waiting for its next instruction")
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.items.map(\.id), rows)
+                XCTAssertEqual(session.instructionWaitID, waitID)
+                XCTAssertNotNil(session.instructionContinuation, "The provider is still waiting for its next instruction")
+            }
         }
 
         /// A queued interrupt waits for running tools, then interrupts Claude, then sends. Losing the
@@ -5340,15 +5987,20 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 await controller.setInterruptSuspension { _ = await interruptGate.wait() }
                 let fixture = try await makeFixture()
                 let window = try await openWindow(fixture, claudeController: controller)
-                try installWaitingSession(fixture, in: window, agent: .claudeCode)
+                try await installWaitingSession(fixture, in: window, agent: .claudeCode)
                 let session = try fixture.liveSession()
-                let runID = try XCTUnwrap(session.runID)
-                let ownership = try XCTUnwrap(session.activeRunOwnership)
+                let host = try fixture.liveHost()
+                let (runID, ownership, tools) = try await AgentSessionActor.run {
+                    (
+                        try XCTUnwrap(session.runID),
+                        try XCTUnwrap(session.activeRunOwnership),
+                        host.route.toolExecutionRuntime
+                    )
+                }
                 if change == nil { await close(window) }
                 let target = try await resolveReady(fixture)
                 if change != nil { XCTAssertEqual(target.windowID, window.windowID) }
 
-                let tools = try fixture.liveHost().route.toolExecutionRuntime
                 let toolID = UUID()
                 tools.registerToolExecution(
                     executionID: toolID, runID: runID, connectionID: nil, toolName: "read_file", cancel: {}
@@ -5361,10 +6013,13 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                     return XCTFail("Expected a queued interrupt for \(claim), got \(reply)")
                 }
                 try await AsyncTestWait.waitUntil("interrupt queued behind the running tool") {
-                    session.claudeSteeringFlushTask != nil
+                    await AgentSessionActor.run { session.claudeSteeringFlushTask != nil }
                 }
-                let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
-                XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 1, "\(claim)")
+                let flush = try await AgentSessionActor.run {
+                    let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+                    XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 1, "\(claim)")
+                    return flush
+                }
                 if let change { try await apply(change, to: window, in: fixture) }
                 let replay = await fixture.service.handle(request)
                 XCTAssertEqual(replay, reply)
@@ -5390,12 +6045,14 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 XCTAssertEqual(calls, expected, "\(claim)")
                 let sent = await controller.sentMessages
                 XCTAssertEqual(sent.count(where: { $0.contains(text) }), delivers ? 1 : 0, text)
-                XCTAssertEqual(session.items.count(where: { $0.text == text }), delivers ? 1 : 0, text)
-                XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "\(claim)")
-                XCTAssertNil(session.claudeSteeringFlushTask, "\(claim)")
-                XCTAssertEqual(session.activeRunOwnership, ownership, "\(claim)")
-                XCTAssertEqual(session.draftText, delivers ? "" : text)
-                if claim == .duringInterrupt { try await assertAgentsMapRecoveryAfterRestart(text, in: session) }
+                try await onAgentSessionActor {
+                    XCTAssertEqual(session.items.count(where: { $0.text == text }), delivers ? 1 : 0, text)
+                    XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "\(claim)")
+                    XCTAssertNil(session.claudeSteeringFlushTask, "\(claim)")
+                    XCTAssertEqual(session.activeRunOwnership, ownership, "\(claim)")
+                    XCTAssertEqual(session.draftText, delivers ? "" : text)
+                    if claim == .duringInterrupt { try await assertAgentsMapRecoveryAfterRestart(text, in: session) }
+                }
             }
         }
 
@@ -5406,12 +6063,16 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             for claim in Claim.allCases {
                 let fixture = try await makeFixture()
                 let window = try await openWindow(fixture)
-                try installWaitingSession(fixture, in: window)
+                try await installWaitingSession(fixture, in: window)
                 let session = try fixture.liveSession()
+                let host = try fixture.liveHost()
                 await close(window)
-                let coordinator = try fixture.liveHost().codexCoordinator
-                let controller = try await installCodexController(in: session, coordinator: coordinator)
-                let ownership = try XCTUnwrap(session.activeRunOwnership)
+                let (coordinator, controller, ownership) = try await onAgentSessionActor {
+                    let coordinator = host.codexCoordinator
+                    let controller = try await self.installCodexController(in: session, coordinator: coordinator)
+                    let ownership = try XCTUnwrap(session.activeRunOwnership)
+                    return (coordinator, controller, ownership)
+                }
                 let target = try await resolveReady(fixture)
 
                 let text = "follow up with claim \(claim)"
@@ -5419,9 +6080,12 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 guard case .receipt(_, .queued, true, false, false, _?, target, nil) = reply else {
                     return XCTFail("Expected a queued follow-up for \(claim), got \(reply)")
                 }
-                let queued = try XCTUnwrap(session.codexFallbackQueue.first)
-                XCTAssertEqual(session.codexFallbackQueue.count, 1, "\(claim)")
-                XCTAssertEqual(queued.fallbackReason, .activeWithoutAuthoritativeIdentity, "\(claim)")
+                let queued = try await AgentSessionActor.run {
+                    let queued = try XCTUnwrap(session.codexFallbackQueue.first)
+                    XCTAssertEqual(session.codexFallbackQueue.count, 1, "\(claim)")
+                    XCTAssertEqual(queued.fallbackReason, .activeWithoutAuthoritativeIdentity, "\(claim)")
+                    return queued
+                }
 
                 let local = "typed in the app"
                 let dispatchGate = TestReleaseFence(name: "Codex dispatch")
@@ -5429,9 +6093,11 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 switch claim {
                 case .never: break
                 case .duringQueueWait:
-                    let outcome = await coordinator.test_sendCodexNativeMessage(
-                        session: session, ownership: ownership, text: local, attachments: []
-                    )
+                    let outcome = await onAgentSessionActor {
+                        await coordinator.test_sendCodexNativeMessage(
+                            session: session, ownership: ownership, text: local, attachments: []
+                        )
+                    }
                     guard case .queuedFallback = outcome else {
                         return XCTFail("Expected the local message to queue behind it, got \(outcome)")
                     }
@@ -5439,8 +6105,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 case .duringDispatch:
                     controller.setTurnPermissionPreparationGate(dispatchGate)
                 }
-                session.codexNeedsReconnect = false
-                let drain = Task { @MainActor in
+                await AgentSessionActor.run {
+                    session.codexNeedsReconnect = false
+                }
+                let drain = Task { @AgentSessionActor in
                     await coordinator.test_dispatchCodexFallbackHead(
                         session: session, expectedQueueID: queued.id, beginsSuccessorAttempt: false
                     )
@@ -5448,7 +6116,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 if claim == .duringDispatch {
                     let entered = await dispatchGate.waitUntilEntered()
                     XCTAssertTrue(entered)
-                    XCTAssertEqual(session.codexFallbackDispatchInFlight?.id, queued.id)
+                    await AgentSessionActor.run {
+                        XCTAssertEqual(session.codexFallbackDispatchInFlight?.id, queued.id)
+                    }
                     try await create(rivalWorkspace(fixture), in: fixture)
                     dispatchGate.release()
                 }
@@ -5461,9 +6131,11 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                     "The user's own message still runs after the lost one is dropped: \(claim)"
                 )
                 XCTAssertTrue(controller.steeredTurns.isEmpty, "\(claim)")
-                XCTAssertTrue(session.codexFallbackQueue.isEmpty, "\(claim)")
-                XCTAssertEqual(session.activeRunOwnership, claim == .duringDispatch ? nil : ownership, "\(claim)")
-                XCTAssertEqual(session.draftText, "", "A refused send never becomes the user's draft")
+                await AgentSessionActor.run {
+                    XCTAssertTrue(session.codexFallbackQueue.isEmpty, "\(claim)")
+                    XCTAssertEqual(session.activeRunOwnership, claim == .duringDispatch ? nil : ownership, "\(claim)")
+                    XCTAssertEqual(session.draftText, "", "A refused send never becomes the user's draft")
+                }
             }
         }
 
@@ -5477,7 +6149,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             )
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
-            try installWaitingSession(fixture, in: window)
+            try await installWaitingSession(fixture, in: window)
             let waiting = try await waitForInstruction(fixture)
             defer { withExtendedLifetime(waiting) {} }
             await close(window)
@@ -5485,7 +6157,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
             let lookup = try fixture.lookup()
             let service = fixture.service
-            let expectedRouteID = try fixture.liveHost().routeID
+            let host = try fixture.liveHost()
+            let expectedRouteID = await AgentSessionActor.run { host.routeID }
             let requestID = UUID()
             let finished = DispatchSemaphore(value: 0)
             let offMain = Task.detached { () -> (Wire.Response, Wire.Response?) in
@@ -5623,19 +6296,27 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             addTeardownBlock { @MainActor in
                 GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
                 _ = await runtime.shutdown()
-                guard fixture.hosts.values.allSatisfy(\.scope.hasReleasedWriterClaims) else {
+                let capturedHosts = Array(fixture.hosts.values)
+                let allReleased = await AgentSessionActor.run {
+                    capturedHosts.allSatisfy(\.scope.hasReleasedWriterClaims)
+                }
+                guard allReleased else {
                     return XCTFail("Writer claims still active. Preserving \(directory.path)")
                 }
                 try FileManager.default.removeItem(at: directory)
             }
             addTeardownBlock { await transport.fullShutdown() }
             addTeardownBlock { @MainActor in
-                if let session = fixture.session {
-                    AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
+                let capturedSession = fixture.session
+                let capturedHosts = Array(fixture.hosts.values)
+                let (drainCount, outcomes) = await onAgentSessionActor {
+                    if let capturedSession {
+                        AgentSessionInteractionRuntime.cancelPendingInstruction(for: capturedSession)
+                    }
+                    let drains = capturedHosts.filter { !$0.scope.hasReleasedWriterClaims }.map { $0.beginFinalShutdown() }
+                    return (drains.count, await AgentSessionHostDrainRuntime.shutdown(drains))
                 }
-                let drains = fixture.hosts.values.filter { !$0.scope.hasReleasedWriterClaims }.map { $0.beginFinalShutdown() }
-                let outcomes = await AgentSessionHostDrainRuntime.shutdown(drains)
-                XCTAssertEqual(outcomes, Array(repeating: .released, count: drains.count))
+                XCTAssertEqual(outcomes, Array(repeating: .released, count: drainCount))
             }
             try await runtime.start()
             try await create(workspace, in: fixture)
@@ -5695,22 +6376,28 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         private func installWaitingSession(
             _ fixture: Fixture, in window: WindowState, agent: AgentProviderKind = .codexExec
-        ) throws {
+        ) async throws {
             let model = window.agentModeViewModel
             let host = model.runtimeHost
-            XCTAssertEqual(host.route.identity.kind, .independent)
-            let session = host.scope.makeSession(tabID: fixture.tabID)
-            session.installPersistentSessionBinding(.init(
-                tabID: fixture.tabID, sessionID: fixture.sessionID, workspaceID: fixture.workspace.id
-            ))
-            session.recordRestorationAuthoritative(.persistedPayloadApplied)
-            session.hasLoadedPersistedState = true
-            session.isMCPOriginated = false
-            session.selectedAgent = agent
-            session.installRunID(UUID())
-            _ = session.beginRunAttempt(source: "windowless-direct-send-fixture")
-            session.runState = .running
-            model.test_installLiveSession(session)
+            let tabID = fixture.tabID
+            let sessionID = fixture.sessionID
+            let workspaceID = fixture.workspace.id
+            let session = await AgentSessionActor.run {
+                XCTAssertEqual(host.route.identity.kind, .independent)
+                let session = host.scope.makeSession(tabID: tabID)
+                session.installPersistentSessionBinding(.init(
+                    tabID: tabID, sessionID: sessionID, workspaceID: workspaceID
+                ))
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.hasLoadedPersistedState = true
+                session.isMCPOriginated = false
+                session.selectedAgent = agent
+                session.installRunID(UUID())
+                _ = session.beginRunAttempt(source: "windowless-direct-send-fixture")
+                session.runState = .running
+                return session
+            }
+            await model.test_installLiveSession(session)
             fixture.host = host
             fixture.session = session
         }
@@ -5729,37 +6416,45 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let windows = WindowStatesManager.shared
             windows.beginPreparedOversightPreparation(fixture.sessionID)
             addTeardownBlock { @MainActor in windows.endPreparedOversightPreparation(fixture.sessionID) }
-            let lookup = try await AppSavedAgentSessionExecution.resolve(
-                fixture.sessionID, domain: fixture.runtime, isStillAuthorized: { true }
-            )
             let keys = KeyManager()
             let settings = APISettingsViewModel(
                 aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
             )
             if idleAgent == .openCode { settings.isOpenCodeConnected = true }
-            let loaded = try await AppSavedAgentSessionExecution.compose(
-                target: lookup.target, catalog: lookup.catalog, domain: fixture.runtime,
-                installRoute: { try await $0.registerHostCatalog(service: fixture.transport) },
-                providerEnvironment: .init(resources: fixture.providers, settings: settings),
-                rootProbeCheckpoint: nil, isStillAuthorized: { true }
-            )
-            let host = try XCTUnwrap(loaded.writer.scope.executableHost)
+            let sessionID = fixture.sessionID
+            let domainRuntime = fixture.runtime
+            let transport = fixture.transport
+            let providers = fixture.providers
+            let (host, session) = try await onAgentSessionActor {
+                let lookup = try await AppSavedAgentSessionExecution.resolve(
+                    sessionID, domain: domainRuntime, isStillAuthorized: { true }
+                )
+                let loaded = try await AppSavedAgentSessionExecution.compose(
+                    target: lookup.target, catalog: lookup.catalog, domain: domainRuntime,
+                    installRoute: { try await $0.registerHostCatalog(service: transport) },
+                    providerEnvironment: .init(resources: providers, settings: settings),
+                    rootProbeCheckpoint: nil, isStillAuthorized: { true }
+                )
+                let host = try XCTUnwrap(loaded.writer.scope.executableHost)
+                XCTAssertEqual(host.workspaceActivation?.retainedCarrierSessionID, sessionID)
+                let session = loaded.writer.session
+                if let idleAgent {
+                    session.selectedAgent = idleAgent
+                    session.oversight.autoWakeOnUpdates = false
+                } else {
+                    session.installRunID(UUID())
+                    _ = session.beginRunAttempt(source: "independent-direct-send-fixture")
+                    session.runState = .running
+                }
+                return (host, session)
+            }
             fixture.hosts[ObjectIdentifier(host)] = host
-            XCTAssertEqual(host.workspaceActivation?.retainedCarrierSessionID, fixture.sessionID)
-            let session = loaded.writer.session
             fixture.host = host
             fixture.session = session
-            if let idleAgent {
-                session.selectedAgent = idleAgent
-                session.oversight.autoWakeOnUpdates = false
-                return
-            }
-            session.installRunID(UUID())
-            _ = session.beginRunAttempt(source: "independent-direct-send-fixture")
-            session.runState = .running
         }
 
         /// A running Codex thread whose turn has not been identified yet, so new input must queue.
+        @AgentSessionActor
         private func installCodexController(
             in session: AgentTabSession, coordinator: CodexAgentModeCoordinator
         ) async throws -> MonitorFakeCodexController {
@@ -5786,20 +6481,25 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         private func waitForInstruction(_ fixture: Fixture) async throws -> Task<UserInstructionResponse, Error> {
             let session = try fixture.liveSession()
-            let executor = try XCTUnwrap(fixture.liveHost().scope.linkExecution)
-            let task: Task<UserInstructionResponse, Error> = Task { @MainActor in
+            let host = try fixture.liveHost()
+            let executor = try await AgentSessionActor.run { try XCTUnwrap(host.scope.linkExecution) }
+            let task: Task<UserInstructionResponse, Error> = Task { @AgentSessionActor in
                 try await withCheckedThrowingContinuation {
                     installInstructionWaitForTest(session: session, runtime: executor, continuation: $0)
                     session.runState = .waitingForUser
                 }
             }
-            try await AsyncTestWait.waitUntil("instruction wait installed") { session.instructionContinuation != nil }
+            try await AsyncTestWait.waitUntil("instruction wait installed") {
+                await AgentSessionActor.run { session.instructionContinuation != nil }
+            }
             return task
         }
 
         private func waitForRow(_ text: String, in session: AgentTabSession) async throws {
             try await AsyncTestWait.waitUntil("send published its row") {
-                session.items.contains { $0.kind == .user && $0.text == text }
+                await AgentSessionActor.run {
+                    session.items.contains { $0.kind == .user && $0.text == text }
+                }
             }
         }
 
@@ -5813,7 +6513,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 return reply
             }
             try await AsyncTestWait.waitUntil("send launches its provider") {
-                settled != nil || (session.runID != nil && session.acpController != nil)
+                if settled != nil { return true }
+                return await AgentSessionActor.run { session.runID != nil && session.acpController != nil }
             }
             if settled == nil { try await routeScriptedProvider(session) }
             return await submission.value
@@ -5821,8 +6522,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         /// The scripted provider never calls back, so acknowledge its routing here.
         private func routeScriptedProvider(_ session: AgentTabSession) async throws {
-            let runID = try XCTUnwrap(session.runID)
-            let controller = try XCTUnwrap(session.acpController)
+            let (runID, controller) = try await AgentSessionActor.run {
+                (try XCTUnwrap(session.runID), try XCTUnwrap(session.acpController))
+            }
             let controllerHost = await controller.hostForRoutingHandoff(expectedRunID: runID)
             let appHost = try XCTUnwrap(controllerHost as? ACPAgentSessionAppHost)
             var captured: MCPRunRoutingCleanupReceipt?
@@ -5834,11 +6536,17 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
         }
 
-        private func writer(_ fixture: Fixture) throws -> AgentSessionRuntimeStore.Writer {
-            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                sessionID: fixture.sessionID, expectedWorkspaceID: fixture.workspace.id
-            ) else { throw CocoaError(.featureUnsupported) }
-            return writer
+        private func writerInfo(
+            _ fixture: Fixture
+        ) async throws -> (session: AgentTabSession, scope: AgentSessionRuntimeStore.Scope, identity: AgentSessionRuntimeStore.WriterIdentity) {
+            let sessionID = fixture.sessionID
+            let workspaceID = fixture.workspace.id
+            return try await AgentSessionActor.run {
+                guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                    sessionID: sessionID, expectedWorkspaceID: workspaceID
+                ) else { throw CocoaError(.featureUnsupported) }
+                return (writer.session, writer.scope, writer.identity)
+            }
         }
 
         private func openWindowIDs() -> [Int] {
@@ -5904,8 +6612,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             _ fixture: Fixture, _ target: Wire.Target, _ code: Wire.Reason.Code?, line: UInt = #line
         ) async throws {
             let session = try fixture.liveSession()
-            let rows = session.items.map(\.id)
-            let waitID = session.instructionWaitID
+            let (rows, waitID) = await AgentSessionActor.run {
+                (session.items.map(\.id), session.instructionWaitID)
+            }
             let windowIDs = openWindowIDs()
             let reply = await fixture.service.handle(.submit(id: UUID(), target: target, text: "must not arrive"))
             guard case let .receipt(_, .closedOrMissing, false, false, false, nil, nil, reason?) = reply else {
@@ -5913,8 +6622,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             if let code { XCTAssertEqual(reason.code, code, line: line) }
             XCTAssertFalse(reason.acceptanceUnknown, line: line)
-            XCTAssertEqual(session.items.map(\.id), rows, line: line)
-            XCTAssertEqual(session.instructionWaitID, waitID, line: line)
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.items.map(\.id), rows, line: line)
+                XCTAssertEqual(session.instructionWaitID, waitID, line: line)
+            }
             XCTAssertEqual(openWindowIDs(), windowIDs, line: line)
         }
 

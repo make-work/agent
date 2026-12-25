@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -177,15 +178,17 @@ final class MCPStateSubscriptionTests: XCTestCase {
         let runtime = try await makeHistoryRouteRuntime()
         let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil, runtime: runtime)
         addTeardownBlock { await route.close() }
-        route.installProviderContextSource { _, _ in
-            XCTFail("An explicit originating source must never fall back to the route default")
-            return nil
+        let admission = await AgentSessionActor.run {
+            route.installProviderContextSource { _, _ in
+                XCTFail("An explicit originating source must never fall back to the route default")
+                return nil
+            }
+            return route.admitProviderContext(runID: UUID(), tabID: nil, originatingContextSource: { _, _ in nil })
         }
-        let admission = route.admitProviderContext(runID: UUID(), tabID: nil, originatingContextSource: { _, _ in nil })
         guard case .refused = admission else { return XCTFail("An unavailable originating context must fail closed") }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testHostDrainReleasesOnlyItsExecutionLease() async throws {
         let runtime = try await makeHistoryRouteRuntime()
         let owner = MCPHostRouteResources.LeaseOwner(
@@ -193,12 +196,13 @@ final class MCPStateSubscriptionTests: XCTestCase {
         )
         let predecessor = try XCTUnwrap(owner.acquire(.execution))
         let successor = try XCTUnwrap(owner.acquire(.execution))
+        let settingsStore = await MainActor.run { GlobalSettingsStore.shared }
         func makeHost(_ lease: MCPHostRouteResources.LeaseOwner.Lease) -> AgentSessionRuntimeHost {
             AgentSessionRuntimeHost(
                 route: owner.route, executionRouteLease: lease,
                 workspacePath: { _ in nil }, runtimeWorkspacePaths: { _ in throw AgentHostWorkspaceResources.Failure.authorityUnavailable },
                 connectionPolicyInstaller: AgentSessionRuntimeHost.defaultConnectionPolicyInstaller,
-                modelRouterSettingsStore: .shared, catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
+                modelRouterSettingsStore: settingsStore, catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
                 perfRecorder: AppAgentModePerfRecorder()
             )
         }
@@ -222,7 +226,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
         }
     }
 
-    @MainActor
+    @AgentSessionActor
     func testPhysicalRouteDisposalWaitsForSuccessorEpochExecutionLease() async throws {
         let runtime = try await makeHistoryRouteRuntime()
         let owner = MCPHostRouteResources.LeaseOwner(
@@ -260,7 +264,6 @@ final class MCPStateSubscriptionTests: XCTestCase {
         let manager = try XCTUnwrap(server.workspaceManager)
         await manager.awaitInitialized()
         let store = AgentSessionRuntimeStore()
-        let scope = store.makeScope()
         let sessionID = UUID()
         var tab = ComposeTabState()
         tab.activeAgentSessionID = sessionID
@@ -274,21 +277,25 @@ final class MCPStateSubscriptionTests: XCTestCase {
         let connectionID = UUID()
         let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
         let routeID = route.identity.routeID
-        let session = AgentTabSession(tabID: tabID)
-        session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
-        session.hasLoadedPersistedState = true
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        scope.replaceSessions([tabID: session])
-        let original = try scope.admit(session: session)
-        let endpoint = DomainAgentSessionLinkEndpointIdentity(
-            windowID: routeID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID,
-            persistentBindingGeneration: original.writer.binding.generation,
-            bindingTransitionGeneration: session.bindingTransitionGeneration
-        )
-        route.installModelEndpointResolver { [weak scope] requestedTabID in
-            guard requestedTabID == tabID, let scope, let session = scope.sessions[tabID],
-                  let command = try? scope.admit(session: session) else { return nil }
-            return .init(endpoint: endpoint, writer: command.identity)
+        let (scope, session, originalIdentity, endpoint) = try await AgentSessionActor.run {
+            let scope = store.makeScope()
+            let session = AgentTabSession(tabID: tabID)
+            session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+            session.hasLoadedPersistedState = true
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            scope.replaceSessions([tabID: session])
+            let original = try scope.admit(session: session)
+            let endpoint = DomainAgentSessionLinkEndpointIdentity(
+                windowID: routeID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID,
+                persistentBindingGeneration: original.writer.binding.generation,
+                bindingTransitionGeneration: session.bindingTransitionGeneration
+            )
+            route.installModelEndpointResolver { [weak scope] requestedTabID in
+                guard requestedTabID == tabID, let scope, let session = scope.sessions[tabID],
+                      let command = try? scope.admit(session: session) else { return nil }
+                return .init(endpoint: endpoint, writer: command.identity)
+            }
+            return (scope, session, original.identity, endpoint)
         }
 
         let receipt = MCPRunRoutingCleanupReceipt(
@@ -304,17 +311,24 @@ final class MCPStateSubscriptionTests: XCTestCase {
             runID: runID, activeAgentSessionID: sessionID, explicitlyBound: false
         )
         context.routeOwnerIdentity = ObjectIdentifier(route)
-        route.runRouteBindings.tabContextByConnectionID[connectionID] = context
-        route.publishBinding(connectionID: connectionID, context: context, cleanupReceipt: receipt)
-        XCTAssertEqual(route.modelObserverEndpoint(
-            registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
-        ), endpoint)
-        XCTAssertNil(route.modelObserverEndpoint(
-            registration: receipt, connectionID: connectionID, workspaceID: UUID(), tabID: tabID
-        ))
+        let publishedContext = context
+        route.runRouteBindings.tabContextByConnectionID[connectionID] = publishedContext
+        let (initialMatched, initialMismatched) = await AgentSessionActor.run {
+            route.publishBinding(connectionID: connectionID, context: publishedContext, cleanupReceipt: receipt)
+            return (
+                route.modelObserverEndpoint(
+                    registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+                ),
+                route.modelObserverEndpoint(
+                    registration: receipt, connectionID: connectionID, workspaceID: UUID(), tabID: tabID
+                )
+            )
+        }
+        XCTAssertEqual(initialMatched, endpoint)
+        XCTAssertNil(initialMismatched)
 
         // A request snapshot can predate writer capture. Read the binding's current proof on writeback.
-        var mutation = context
+        var mutation = publishedContext
         mutation.selection = StoredSelection(selectedPaths: ["/workspace/Selection.swift"])
         let verification = await server.persistResolvedTabContextSnapshot(
             route: route,
@@ -326,19 +340,26 @@ final class MCPStateSubscriptionTests: XCTestCase {
         let refreshed = try XCTUnwrap(route.runRouteBindings.tabContextByConnectionID[connectionID])
         XCTAssertEqual(refreshed.selection, mutation.selection)
         XCTAssertEqual(refreshed.routeOwnerIdentity, ObjectIdentifier(route))
-        XCTAssertEqual(route.modelObserverEndpoint(
-            registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
-        ), endpoint)
+        let afterPersist = await AgentSessionActor.run {
+            route.modelObserverEndpoint(
+                registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+            )
+        }
+        XCTAssertEqual(afterPersist, endpoint)
 
-        scope.replaceSessions([:])
-        scope.replaceSessions([tabID: session])
-        let reacquired = try scope.admit(session: session)
-        XCTAssertNotEqual(reacquired.identity, original.identity)
-        XCTAssertEqual(session.bindingTransitionGeneration, endpoint.bindingTransitionGeneration)
-        route.publishBinding(connectionID: connectionID, context: context, cleanupReceipt: receipt)
-        XCTAssertNil(route.modelObserverEndpoint(
-            registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
-        ))
+        let (reacquiredIdentity, currentTransitionGen, afterReacquire) = try await AgentSessionActor.run {
+            scope.replaceSessions([:])
+            scope.replaceSessions([tabID: session])
+            let reacquired = try scope.admit(session: session)
+            route.publishBinding(connectionID: connectionID, context: publishedContext, cleanupReceipt: receipt)
+            let resolved = route.modelObserverEndpoint(
+                registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+            )
+            return (reacquired.identity, session.bindingTransitionGeneration, resolved)
+        }
+        XCTAssertNotEqual(reacquiredIdentity, originalIdentity)
+        XCTAssertEqual(currentTransitionGen, endpoint.bindingTransitionGeneration)
+        XCTAssertNil(afterReacquire)
     }
 
     private func makeService() -> MCPService {
@@ -611,7 +632,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
         var snapshot = MCPTabContextSnapshot(tabID: tab.id, windowID: route.identity.routeID, workspaceID: workspace.id, promptText: "", selection: .init(), selectedMetaPromptIDs: [], tabName: "Original", runID: nil, activeAgentSessionID: tab.activeAgentSessionID, worktreeBindings: bindings, explicitlyBound: true)
         snapshot.routeOwnerIdentity = ObjectIdentifier(route)
         route.runRouteBindings.tabContextByConnectionID[connectionID] = snapshot
-        route.publishBinding(connectionID: connectionID, context: snapshot)
+        await route.publishBinding(connectionID: connectionID, context: snapshot)
         await route.settleRoutingPublications()
         server?.stopServiceObservation()
         server?.promptVM.cancelInitialModelRefreshForWindowClose()
@@ -700,7 +721,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
             )
             second.routeOwnerIdentity = ObjectIdentifier(route)
             route.runRouteBindings.tabContextByConnectionID[secondConnectionID] = second
-            route.publishBinding(connectionID: secondConnectionID, context: second)
+            await route.publishBinding(connectionID: secondConnectionID, context: second)
             await route.settleRoutingPublications()
             XCTAssertEqual(route.descriptor?.activeContextID, secondTab.id)
 
@@ -748,7 +769,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
                     var successor = try XCTUnwrap(fixture.route.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
                     successor.bindingGeneration += 1
                     fixture.route.runRouteBindings.tabContextByConnectionID[fixture.connectionID] = successor
-                    fixture.route.publishBinding(connectionID: fixture.connectionID, context: successor)
+                    await fixture.route.publishBinding(connectionID: fixture.connectionID, context: successor)
                     await fixture.route.settleRoutingPublications()
                 case "roots": try await fixture.files.replaceRootLifetimeForTesting(rootID: fixture.root.id)
                 case "removed":
@@ -2775,7 +2796,7 @@ private actor IndependentRouteProviderProbe {
 
 /// Accepts one local composer input after the route's synchronous origin snapshot, so a provider
 /// body can prove it received the generation frozen at admission instead of a later one.
-@MainActor
+@AgentSessionActor
 private final class LocalInputAfterAdmission {
     private let endpoint: DomainAgentSessionLinkEndpointIdentity
     private(set) var release: Task<Void, Never>?
@@ -2861,14 +2882,18 @@ final class MCPIndependentRouteToolExecutionTests: XCTestCase {
         try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
             let probe = IndependentRouteProviderProbe(autoRelease: true)
             let origin = makeOrigin()
-            let bridge = AgentSessionLinkRuntimeBridge.shared
             // Establish a non-zero generation before dispatch so the provider proves it received
             // the live bridge snapshot rather than a default zero or a post-await generation.
-            await bridge.acceptLocalInput(for: origin.endpoint).value
-            let admitted = bridge.captureWaitInput(for: origin.endpoint)
+            let initialRelease = await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: origin.endpoint)
+            }
+            await initialRelease.value
+            let admitted = await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: origin.endpoint)
+            }
             XCTAssertGreaterThan(admitted.generation, 0)
 
-            let laterInput = LocalInputAfterAdmission(endpoint: origin.endpoint)
+            let laterInput = await AgentSessionActor.run { LocalInputAfterAdmission(endpoint: origin.endpoint) }
             let route = try await registerRoute(
                 runtime: runtime, probe: probe, origin: origin, validateInvocation: { _, _, _ in
                     await laterInput.acceptOnce()
@@ -2878,8 +2903,11 @@ final class MCPIndependentRouteToolExecutionTests: XCTestCase {
 
             let value = try await invoke(MCPWindowToolName.agentSessionLink, route: route, runtime: runtime, connectionID: UUID())
             XCTAssertEqual(value, .string(MCPWindowToolName.agentSessionLink))
-            XCTAssertNotNil(laterInput.release, "Local input must be accepted after the synchronous snapshot")
-            XCTAssertEqual(bridge.captureWaitInput(for: origin.endpoint).generation, admitted.generation + 1)
+            let (releaseTask, afterGeneration) = await AgentSessionActor.run {
+                (laterInput.release, AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: origin.endpoint).generation)
+            }
+            XCTAssertNotNil(releaseTask, "Local input must be accepted after the synchronous snapshot")
+            XCTAssertEqual(afterGeneration, admitted.generation + 1)
             let linkEntry = await probe.entry(MCPWindowToolName.agentSessionLink)
             let entry = try XCTUnwrap(linkEntry)
             XCTAssertEqual(entry.waitOrigin, admitted, "The provider must observe the generation frozen at admission")
@@ -2888,7 +2916,7 @@ final class MCPIndependentRouteToolExecutionTests: XCTestCase {
             _ = try await invoke(MCPWindowToolName.git, route: route, runtime: runtime, connectionID: UUID())
             let gitEntry = await probe.entry(MCPWindowToolName.git)
             XCTAssertNil(try XCTUnwrap(gitEntry).waitOrigin, "Only agent_session_link carries a wait origin")
-            await laterInput.release?.value
+            await releaseTask?.value
         }
     }
 

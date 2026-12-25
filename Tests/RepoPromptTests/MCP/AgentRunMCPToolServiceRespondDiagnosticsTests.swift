@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -14,8 +15,9 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
     func testApprovalRespondRejectsNoncanonicalResponseArgumentsWithoutMutation() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        fixture.installProviderApproval(kind: .fileChange)
-        let interactionID = try XCTUnwrap(fixture.session.pendingApproval?.id)
+        _ = await fixture.installProviderApproval(kind: .fileChange)
+        let pendingInteractionID = await AgentSessionActor.run { fixture.session.pendingApproval?.id }
+        let interactionID = try XCTUnwrap(pendingInteractionID)
 
         let cases: [(String, [String: Value], String)] = [
             (
@@ -41,7 +43,8 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         ]
 
         for (label, arguments, expectedMessage) in cases {
-            let pendingApproval = try XCTUnwrap(fixture.session.pendingApproval)
+            let pendingApprovalValue = await AgentSessionActor.run { fixture.session.pendingApproval }
+            let pendingApproval = try XCTUnwrap(pendingApprovalValue)
             await assertInvalidParams(
                 service: fixture.service,
                 sessionID: fixture.sessionID,
@@ -50,7 +53,8 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
                 expectedMessage: expectedMessage,
                 label: label
             )
-            XCTAssertEqual(fixture.session.pendingApproval, pendingApproval, label)
+            let afterApproval = await AgentSessionActor.run { fixture.session.pendingApproval }
+            XCTAssertEqual(afterApproval, pendingApproval, label)
         }
     }
 
@@ -58,32 +62,32 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
 
-        let cases: [(String, () -> UUID, String)] = [
+        let cases: [(String, () async -> UUID, String)] = [
             (
                 "worktree merge",
-                { fixture.installWorktreeMergeReview() },
+                { await fixture.installWorktreeMergeReview() },
                 "response must be one of: accept, decline, cancel."
             ),
             (
                 "permissions",
-                { fixture.installPermissionsRequest() },
+                { await fixture.installPermissionsRequest() },
                 "response must be one of: accept, accept_for_session, decline, cancel."
             ),
             (
                 "provider command",
-                { fixture.installProviderApproval(kind: .commandExecution) },
+                { await fixture.installProviderApproval(kind: .commandExecution) },
                 "response must be one of: accept, accept_for_session, accept_with_amendment, decline, cancel."
             ),
             (
                 "provider file change",
-                { fixture.installProviderApproval(kind: .fileChange) },
+                { await fixture.installProviderApproval(kind: .fileChange) },
                 "response must be one of: accept, accept_for_session, decline, cancel."
             )
         ]
 
         for (label, install, expectedMessage) in cases {
-            fixture.clearPendingApprovals()
-            let interactionID = install()
+            await fixture.clearPendingApprovals()
+            let interactionID = await install()
             await assertInvalidParams(
                 service: fixture.service,
                 sessionID: fixture.sessionID,
@@ -92,31 +96,38 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
                 expectedMessage: expectedMessage,
                 label: label
             )
-            XCTAssertEqual(fixture.currentPendingInteractionID, interactionID, label)
+            let currentID = await fixture.currentPendingInteractionID()
+            XCTAssertEqual(currentID, interactionID, label)
         }
     }
 
     func testSafeDefaultsOfferOnlyAvailableOneTimeApprovalChoices() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        fixture.session.permissionProfile = .mcpSafeDefaults
+        await AgentSessionActor.run {
+            fixture.session.permissionProfile = .mcpSafeDefaults
+        }
         let viewModel = fixture.window.agentModeViewModel
-        let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        let rawCommand = try await viewModel.runtimeCommand(sessionID: fixture.sessionID)
+        let command = try XCTUnwrap(rawCommand)
 
         let cases: [(AgentApprovalRequestID, Bool, AgentApprovalSessionScope?, [String])] = [
             (.claudeControl("claude"), true, .toolSession, ["accept", "decline", "cancel"]),
             (.acp("acp"), false, nil, ["decline", "cancel"])
         ]
         for (requestID, plainApprove, scope, labels) in cases {
-            fixture.session.clearPendingApprovals()
             let request = AgentApprovalRequest(
                 requestID: requestID, method: "permission", kind: .commandExecution,
                 threadID: "thread", turnID: "turn", itemID: "item",
                 plainApproveAvailable: plainApprove, sessionApprovalScope: scope
             )
-            fixture.session.enqueuePendingApproval(request)
-            let interaction = try XCTUnwrap(viewModel.mcpRuntime.mcpPendingInteraction(for: fixture.session))
-            XCTAssertEqual(interaction.options.map(\.label), labels)
+            let interactionLabels = await AgentSessionActor.run { () -> [String]? in
+                fixture.session.clearPendingApprovals()
+                fixture.session.enqueuePendingApproval(request)
+                return viewModel.test_mcp.mcpPendingInteraction(for: fixture.session)?.options.map(\.label)
+            }
+            let resolvedLabels = try XCTUnwrap(interactionLabels)
+            XCTAssertEqual(resolvedLabels, labels)
             await assertInvalidParams(
                 service: fixture.service,
                 sessionID: fixture.sessionID,
@@ -125,27 +136,37 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
                 expectedMessage: "response must be one of: \(labels.joined(separator: ", ")). No response was applied.",
                 label: requestID.displayValue
             )
-            XCTAssertFalse(viewModel.interactionRuntime.submitApprovalDecision(
-                command: command, requestID: request.id, decision: .acceptForSession, rememberExplicitSessionApproval: true
-            ))
-            XCTAssertEqual(fixture.session.pendingApproval, request)
+            let (submitted, remainingApproval) = await AgentSessionActor.run { () -> (Bool, AgentApprovalRequest?) in
+                let submitted = viewModel.test_interactions?.submitApprovalDecision(
+                    command: command, requestID: request.id, decision: .acceptForSession, rememberExplicitSessionApproval: true
+                ) ?? false
+                return (submitted, fixture.session.pendingApproval)
+            }
+            XCTAssertFalse(submitted)
+            XCTAssertEqual(remainingApproval, request)
         }
     }
 
     func testClaudeSessionApprovalIsAvailableOnlyToTheExplicitApprovalCard() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        fixture.session.permissionProfile = .userConfigured
         let request = AgentApprovalRequest(
             requestID: .claudeControl("claude"), method: "control/can_use_tool", kind: .commandExecution,
             threadID: "thread", turnID: "turn", itemID: "item", sessionApprovalScope: .toolSession
         )
-        fixture.session.enqueuePendingApproval(request)
-        let interaction = try XCTUnwrap(fixture.window.agentModeViewModel.mcpRuntime.mcpPendingInteraction(for: fixture.session))
-        XCTAssertEqual(interaction.options.map(\.label), ["accept", "decline", "cancel"])
-        XCTAssertTrue(AgentSessionInteractionRuntime.allowsApprovalDecision(
-            .acceptForSession, request: request, session: fixture.session, rememberExplicitSessionApproval: true
-        ))
+        let viewModel = fixture.window.agentModeViewModel
+        let (interactionLabels, allowsSessionApproval) = await AgentSessionActor.run { () -> ([String]?, Bool) in
+            fixture.session.permissionProfile = .userConfigured
+            fixture.session.enqueuePendingApproval(request)
+            let interactionLabels = viewModel.test_mcp.mcpPendingInteraction(for: fixture.session)?.options.map(\.label)
+            let allows = AgentSessionInteractionRuntime.allowsApprovalDecision(
+                .acceptForSession, request: request, session: fixture.session, rememberExplicitSessionApproval: true
+            )
+            return (interactionLabels, allows)
+        }
+        let resolvedLabels = try XCTUnwrap(interactionLabels)
+        XCTAssertEqual(resolvedLabels, ["accept", "decline", "cancel"])
+        XCTAssertTrue(allowsSessionApproval)
         XCTAssertEqual(request.sessionApprovalLabel, "Allow this tool for this session")
         await assertInvalidParams(
             service: fixture.service,
@@ -155,15 +176,17 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
             expectedMessage: "response must be one of: accept, decline, cancel. No response was applied.",
             label: "Claude session approval through MCP"
         )
-        XCTAssertEqual(fixture.session.pendingApproval, request)
+        let remainingApproval = await AgentSessionActor.run { fixture.session.pendingApproval }
+        XCTAssertEqual(remainingApproval, request)
     }
 
     func testApprovalRespondWithStaleInteractionIDReportsCurrentSafeIdentityWithoutMutation() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        let currentInteractionID = fixture.installProviderApproval(kind: .commandExecution, privacySentinels: true)
+        let currentInteractionID = await fixture.installProviderApproval(kind: .commandExecution, privacySentinels: true)
         let staleInteractionID = UUID()
-        let pendingApproval = try XCTUnwrap(fixture.session.pendingApproval)
+        let pendingApprovalValue = await AgentSessionActor.run { fixture.session.pendingApproval }
+        let pendingApproval = try XCTUnwrap(pendingApprovalValue)
         let expectedMessage = "interaction_id \"\(staleInteractionID.uuidString)\" does not match the current pending approval interaction_id \"\(currentInteractionID.uuidString)\". No response was applied. Call agent_run with op=\"poll\" or op=\"wait\" and session_id=\"\(fixture.sessionID.uuidString)\" to fetch the latest snapshot before responding."
 
         let arguments: [(String, [String: Value])] = [
@@ -182,7 +205,8 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
                 expectedMessage: expectedMessage,
                 label: label
             )
-            XCTAssertEqual(fixture.session.pendingApproval, pendingApproval, label)
+            let afterApproval = await AgentSessionActor.run { fixture.session.pendingApproval }
+            XCTAssertEqual(afterApproval, pendingApproval, label)
         }
         for sentinel in ControlledApprovalSessionFixture.privacySentinels {
             XCTAssertFalse(expectedMessage.contains(sentinel), sentinel)
@@ -192,9 +216,10 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
     func testHookApprovalStaleInteractionDiagnosticDoesNotLeakMetadata() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        let currentInteractionID = try fixture.installHookApprovalPrivacySentinels()
+        let currentInteractionID = try await fixture.installHookApprovalPrivacySentinels()
         let staleInteractionID = UUID()
-        let pendingReview = try XCTUnwrap(fixture.session.pendingCodexHookReview)
+        let pendingReviewValue = await AgentSessionActor.run { fixture.session.pendingCodexHookReview }
+        let pendingReview = try XCTUnwrap(pendingReviewValue)
         let expectedMessage = "interaction_id \"\(staleInteractionID.uuidString)\" does not match the current pending hook_approval interaction_id \"\(currentInteractionID.uuidString)\". No response was applied. Call agent_run with op=\"poll\" or op=\"wait\" and session_id=\"\(fixture.sessionID.uuidString)\" to fetch the latest snapshot before responding."
 
         await assertInvalidParams(
@@ -205,7 +230,8 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
             expectedMessage: expectedMessage,
             label: "hook approval stale identity"
         )
-        XCTAssertEqual(fixture.session.pendingCodexHookReview, pendingReview)
+        let afterReview = await AgentSessionActor.run { fixture.session.pendingCodexHookReview }
+        XCTAssertEqual(afterReview, pendingReview)
         for sentinel in [
             "HOOK_KEY_SENTINEL",
             "HOOK_PATH_SENTINEL",
@@ -222,11 +248,13 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
     func testMultiSessionWaitSurfacesEveryConcurrentApproval() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        let first = fixture.installACPApproval(on: fixture.session)
+        let first = await fixture.installACPApproval(on: fixture.session)
         let (secondLane, secondSession) = try await fixture.makeLane()
-        let second = fixture.installACPApproval(on: secondSession)
+        let second = await fixture.installACPApproval(on: secondSession)
         let (runningLane, runningSession) = try await fixture.makeLane()
-        runningSession.runState = .running
+        await AgentSessionActor.run {
+            runningSession.runState = .running
+        }
         let lanes = [fixture.sessionID, secondLane, runningLane]
 
         let value = try await wait(fixture.service, sessionIDs: lanes, timeout: 5)
@@ -250,7 +278,7 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
     func testExpiredLaneDoesNotHideAConcurrentApproval() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        let approval = fixture.installACPApproval(on: fixture.session)
+        let approval = await fixture.installACPApproval(on: fixture.session)
         let (expiredLane, _) = try await fixture.makeLane(controlled: false)
 
         for lanes in [[expiredLane, fixture.sessionID], [fixture.sessionID, expiredLane]] {
@@ -265,15 +293,16 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
     func testQueuedApprovalsCanBeAnsweredOutOfOrder() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        let first = fixture.installACPApproval(on: fixture.session)
-        let second = fixture.installACPApproval(on: fixture.session)
+        let first = await fixture.installACPApproval(on: fixture.session)
+        let second = await fixture.installACPApproval(on: fixture.session)
 
         // The older approval is already actionable, so a requested wait must not park behind it.
         let afterSecond = try await respond(
             fixture.service, sessionID: fixture.sessionID, interactionID: second,
             arguments: ["wait": .bool(true), "timeout_seconds": .int(5)]
         )
-        XCTAssertEqual(fixture.session.pendingApprovals.map(\.id), [first])
+        let remainingAfterSecond = await AgentSessionActor.run { fixture.session.pendingApprovals.map(\.id) }
+        XCTAssertEqual(remainingAfterSecond, [first])
         XCTAssertEqual(afterSecond.objectValue?["status"]?.stringValue, "waiting_for_input")
         XCTAssertEqual(afterSecond.objectValue?["interaction_id"]?.stringValue, first.uuidString)
 
@@ -285,24 +314,29 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
             expectedMessage: "interaction_id \"\(second.uuidString)\" does not match the current pending approval interaction_id \"\(first.uuidString)\". No response was applied. Call agent_run with op=\"poll\" or op=\"wait\" and session_id=\"\(fixture.sessionID.uuidString)\" to fetch the latest snapshot before responding.",
             label: "repeated answer"
         )
-        XCTAssertEqual(fixture.session.pendingApprovals.map(\.id), [first])
+        let remainingAfterRepeat = await AgentSessionActor.run { fixture.session.pendingApprovals.map(\.id) }
+        XCTAssertEqual(remainingAfterRepeat, [first])
 
         let afterFirst = try await respond(fixture.service, sessionID: fixture.sessionID, interactionID: first)
-        XCTAssertTrue(fixture.session.pendingApprovals.isEmpty)
+        let remainingAfterFirstEmpty = await AgentSessionActor.run { fixture.session.pendingApprovals.isEmpty }
+        XCTAssertTrue(remainingAfterFirstEmpty)
         XCTAssertEqual(afterFirst.objectValue?["status"]?.stringValue, "running")
     }
 
     func testConcurrentLaneApprovalsCanBeAnsweredOutOfOrder() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        let first = fixture.installACPApproval(on: fixture.session)
+        let first = await fixture.installACPApproval(on: fixture.session)
         let (secondLane, secondSession) = try await fixture.makeLane()
-        let second = fixture.installACPApproval(on: secondSession)
+        let second = await fixture.installACPApproval(on: secondSession)
         let lanes = [fixture.sessionID, secondLane]
 
         _ = try await respond(fixture.service, sessionID: secondLane, interactionID: second)
-        XCTAssertNil(secondSession.pendingApproval)
-        XCTAssertEqual(fixture.session.pendingApproval?.id, first)
+        let (secondPending, firstPendingID) = await AgentSessionActor.run {
+            (secondSession.pendingApproval, fixture.session.pendingApproval?.id)
+        }
+        XCTAssertNil(secondPending)
+        XCTAssertEqual(firstPendingID, first)
         let afterSecond = try await wait(fixture.service, sessionIDs: lanes, timeout: 0)
         XCTAssertEqual(afterSecond.objectValue?["interaction_id"]?.stringValue, first.uuidString)
         XCTAssertEqual(
@@ -321,7 +355,7 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
     func testSeparateWaitAfterAnswerReturnsTheNextApproval() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        let first = fixture.installACPApproval(on: fixture.session)
+        let first = await fixture.installACPApproval(on: fixture.session)
         await publishAndJoin(fixture)
         _ = try await respond(fixture.service, sessionID: fixture.sessionID, interactionID: first)
 
@@ -333,8 +367,11 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         }
         defer { nextWait.cancel() }
         await fulfillment(of: [parked], timeout: 3)
-        let second = fixture.installACPApproval(on: fixture.session)
-        fixture.window.agentModeViewModel.mcpRuntime.handleObservedMCPStateChange(for: fixture.session)
+        let second = await fixture.installACPApproval(on: fixture.session)
+        let viewModel = fixture.window.agentModeViewModel
+        await AgentSessionActor.run {
+            viewModel.test_mcp.handleObservedMCPStateChange(for: fixture.session)
+        }
 
         let value = try await nextWait.value
         XCTAssertEqual(value.objectValue?["interaction_id"]?.stringValue, second.uuidString)
@@ -343,7 +380,7 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
     func testRespondWithWaitParksUntilTheNextApproval() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        let first = fixture.installACPApproval(on: fixture.session)
+        let first = await fixture.installACPApproval(on: fixture.session)
         await publishAndJoin(fixture)
 
         let (service, parked) = observingWaitEnrollment(fixture.service)
@@ -355,9 +392,13 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         }
         defer { answer.cancel() }
         await fulfillment(of: [parked], timeout: 3)
-        XCTAssertNil(fixture.session.pendingApproval)
-        let second = fixture.installACPApproval(on: fixture.session)
-        fixture.window.agentModeViewModel.mcpRuntime.handleObservedMCPStateChange(for: fixture.session)
+        let pendingDuringWait = await AgentSessionActor.run { fixture.session.pendingApproval }
+        XCTAssertNil(pendingDuringWait)
+        let second = await fixture.installACPApproval(on: fixture.session)
+        let viewModel = fixture.window.agentModeViewModel
+        await AgentSessionActor.run {
+            viewModel.test_mcp.handleObservedMCPStateChange(for: fixture.session)
+        }
 
         let value = try await answer.value
         XCTAssertEqual(value.objectValue?["status"]?.stringValue, "waiting_for_input")
@@ -369,8 +410,8 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         addTeardownBlock { @MainActor in await fixture.cleanup() }
 
         for shouldWait in [true, false] {
-            fixture.clearPendingApprovals()
-            let approval = fixture.installACPApproval(on: fixture.session)
+            await fixture.clearPendingApprovals()
+            let approval = await fixture.installACPApproval(on: fixture.session)
             await assertInvalidParams(
                 service: fixture.service,
                 sessionID: fixture.sessionID,
@@ -379,7 +420,8 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
                 expectedMessage: "timeout must be a non-negative number of seconds.",
                 label: "wait=\(shouldWait)"
             )
-            XCTAssertEqual(fixture.session.pendingApproval?.id, approval, "wait=\(shouldWait)")
+            let currentApprovalID = await AgentSessionActor.run { fixture.session.pendingApproval?.id }
+            XCTAssertEqual(currentApprovalID, approval, "wait=\(shouldWait)")
         }
     }
 
@@ -389,25 +431,32 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         let session = fixture.session
         let viewModel = fixture.window.agentModeViewModel
         fixture.window.apiSettingsViewModel.isClaudeCodeConnected = true
-        let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: fixture.sessionID))
-        session.installRunID(UUID())
-        let attempt = session.beginRunAttempt(source: "respond-wait-test")
+        let rawCommand = try await viewModel.runtimeCommand(sessionID: fixture.sessionID)
+        let command = try XCTUnwrap(rawCommand)
         let instruction = UUID()
-        let resumed = Task { @MainActor in
-            try await viewModel.linkExecutionRuntime.waitForInstruction(
+        let (attempt, predecessor) = await AgentSessionActor.run { () -> (AgentRunOwnership, UInt64) in
+            session.installRunID(UUID())
+            let attempt = session.beginRunAttempt(source: "respond-wait-test")
+            let predecessor = session.codexDispatchSerialGate.issueTicket()
+            return (attempt, predecessor)
+        }
+        let resumed = Task { @AgentSessionActor in
+            try await viewModel.test_linkExecution.waitForInstruction(
                 command: command, waitID: instruction, prompt: "Next?", timeoutSeconds: nil
             )
         }
-        let gate = session.codexDispatchSerialGate
-        let predecessor = gate.issueTicket()
-        defer {
-            gate.finish(predecessor)
-            AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
+        addTeardownBlock {
             resumed.cancel()
-            _ = session.endRunAttempt(ifCurrent: attempt, source: "respond-wait-test")
+            await AgentSessionActor.run {
+                session.codexDispatchSerialGate.finish(predecessor)
+                AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
+                _ = session.endRunAttempt(ifCurrent: attempt, source: "respond-wait-test")
+            }
         }
         try await AsyncTestWait.waitUntil("instruction prompt installed") {
-            session.instructionWaitID == instruction && session.instructionContinuation != nil
+            await AgentSessionActor.run {
+                session.instructionWaitID == instruction && session.instructionContinuation != nil
+            }
         }
 
         let text = "review the remaining files"
@@ -421,18 +470,26 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         }
         defer { answer.cancel() }
         try await AsyncTestWait.waitUntil("answer queued behind its predecessor") {
-            returned || session.items.contains { $0.kind == .user && $0.text == text }
+            if returned { return true }
+            return await AgentSessionActor.run {
+                session.items.contains { $0.kind == .user && $0.text == text }
+            }
         }
         if returned {
             let value = try await answer.value
             return XCTFail("The answer was acknowledged while still queued: \(value)")
         }
-        XCTAssertEqual(session.instructionWaitID, instruction)
-        gate.finish(predecessor)
+        let parkedWaitID = await AgentSessionActor.run { session.instructionWaitID }
+        XCTAssertEqual(parkedWaitID, instruction)
+        await AgentSessionActor.run {
+            session.codexDispatchSerialGate.finish(predecessor)
+        }
         let delivered = try await resumed.value
         XCTAssertEqual(delivered.text, text)
-        let approval = fixture.installACPApproval(on: session)
-        viewModel.mcpRuntime.handleObservedMCPStateChange(for: session)
+        let approval = await fixture.installACPApproval(on: session)
+        await AgentSessionActor.run {
+            viewModel.test_mcp.handleObservedMCPStateChange(for: session)
+        }
 
         let value = try await answer.value
         XCTAssertEqual(
@@ -444,8 +501,9 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
     func testWaitControlsAreSeparateFromHookConsent() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
-        let interactionID = try fixture.installHookApprovalPrivacySentinels()
-        let review = try XCTUnwrap(fixture.session.pendingCodexHookReview)
+        let interactionID = try await fixture.installHookApprovalPrivacySentinels()
+        let reviewValue = await AgentSessionActor.run { fixture.session.pendingCodexHookReview }
+        let review = try XCTUnwrap(reviewValue)
         let answer: [String: Value] = [
             "response": .string("trust_all"), "wait": .bool(true), "timeout_seconds": .int(5)
         ]
@@ -466,7 +524,8 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
                 expectedMessage: expectedMessage,
                 label: label
             )
-            XCTAssertEqual(fixture.session.pendingCodexHookReview, review, label)
+            let afterReview = await AgentSessionActor.run { fixture.session.pendingCodexHookReview }
+            XCTAssertEqual(afterReview, review, label)
         }
     }
 
@@ -502,11 +561,16 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
 
     /// Stores the pending prompt first, so a stale stored snapshot could wake a later wait.
     private func publishAndJoin(_ fixture: ControlledApprovalSessionFixture) async {
-        let runtime = fixture.window.agentModeViewModel.mcpRuntime
-        runtime.handleObservedMCPStateChange(for: fixture.session)
+        let viewModel = fixture.window.agentModeViewModel
+        await AgentSessionActor.run {
+            viewModel.test_mcp.handleObservedMCPStateChange(for: fixture.session)
+        }
         do {
             try await AsyncTestWait.waitUntil("pending approval stored") {
-                guard let registration = runtime.registration(sessionID: fixture.sessionID) else { return false }
+                let registration = await AgentSessionActor.run {
+                    viewModel.test_mcp.registration(sessionID: fixture.sessionID)
+                }
+                guard let registration else { return false }
                 return await AgentRunSessionStore.snapshot(for: registration)?.interaction != nil
             }
         } catch {
@@ -550,17 +614,12 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         ]
 
         private let context: AgentRunMCPControlledSessionContext
+        nonisolated let sessionID: UUID
+        nonisolated let session: AgentModeViewModel.TabSession
+        nonisolated let windowID: Int
 
         var window: WindowState {
             context.window
-        }
-
-        var sessionID: UUID {
-            context.sessionID
-        }
-
-        var session: AgentModeViewModel.TabSession {
-            context.session
         }
 
         var service: AgentRunMCPToolService {
@@ -569,6 +628,9 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
 
         private init(context: AgentRunMCPControlledSessionContext) {
             self.context = context
+            sessionID = context.sessionID
+            session = context.session
+            windowID = context.window.windowID
         }
 
         static func make() async throws -> ControlledApprovalSessionFixture {
@@ -578,60 +640,70 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
                 clientName: "agent-run-respond-diagnostics-tests",
                 unusedStartRunMessage: "startRun should not be used by respond diagnostics tests"
             )
-            context.session.runState = .waitingForApproval
+            await AgentSessionActor.run {
+                context.session.runState = .waitingForApproval
+            }
             return ControlledApprovalSessionFixture(context: context)
         }
 
-        var currentPendingInteractionID: UUID? {
-            session.pendingCodexHookReview?.id
-                ?? session.pendingWorktreeMergeReview?.id
-                ?? session.pendingPermissionsRequest?.id
-                ?? session.pendingApproval?.id
+        func currentPendingInteractionID() async -> UUID? {
+            await AgentSessionActor.run {
+                session.pendingCodexHookReview?.id
+                    ?? session.pendingWorktreeMergeReview?.id
+                    ?? session.pendingPermissionsRequest?.id
+                    ?? session.pendingApproval?.id
+            }
         }
 
-        func clearPendingApprovals() {
-            session.pendingCodexHookReview = nil
-            session.pendingWorktreeMergeReview = nil
-            session.pendingPermissionsRequest = nil
-            session.clearPendingApprovals()
+        func clearPendingApprovals() async {
+            await AgentSessionActor.run {
+                session.pendingCodexHookReview = nil
+                session.pendingWorktreeMergeReview = nil
+                session.pendingPermissionsRequest = nil
+                session.clearPendingApprovals()
+            }
         }
 
         @discardableResult
-        func installProviderApproval(kind: AgentApprovalKind, privacySentinels: Bool = false) -> UUID {
+        func installProviderApproval(kind: AgentApprovalKind, privacySentinels: Bool = false) async -> UUID {
             let id = UUID()
-            session.enqueuePendingApproval(AgentApprovalRequest(
-                id: id,
-                requestID: .codex(.fixture(.int(1))),
-                method: "item/requestApproval",
-                kind: kind,
-                threadID: "thread",
-                turnID: "turn",
-                itemID: "item",
-                reason: privacySentinels ? "REASON_SENTINEL" : nil,
-                command: privacySentinels ? "COMMAND_SENTINEL" : nil,
-                cwd: privacySentinels ? "CWD_SENTINEL" : nil,
-                grantRoot: privacySentinels ? "SCOPE_SENTINEL" : nil,
-                proposedExecpolicyAmendmentJSON: privacySentinels ? "AMENDMENT_SENTINEL" : nil,
-                details: privacySentinels ? [.init(label: "OPTION_SENTINEL", value: "RESPONSE_SENTINEL")] : []
-            ))
+            await AgentSessionActor.run {
+                session.enqueuePendingApproval(AgentApprovalRequest(
+                    id: id,
+                    requestID: .codex(.fixture(.int(1))),
+                    method: "item/requestApproval",
+                    kind: kind,
+                    threadID: "thread",
+                    turnID: "turn",
+                    itemID: "item",
+                    reason: privacySentinels ? "REASON_SENTINEL" : nil,
+                    command: privacySentinels ? "COMMAND_SENTINEL" : nil,
+                    cwd: privacySentinels ? "CWD_SENTINEL" : nil,
+                    grantRoot: privacySentinels ? "SCOPE_SENTINEL" : nil,
+                    proposedExecpolicyAmendmentJSON: privacySentinels ? "AMENDMENT_SENTINEL" : nil,
+                    details: privacySentinels ? [.init(label: "OPTION_SENTINEL", value: "RESPONSE_SENTINEL")] : []
+                ))
+            }
             return id
         }
 
         /// Queues an approval that resolves without a live provider controller.
         @discardableResult
-        func installACPApproval(on session: AgentModeViewModel.TabSession) -> UUID {
+        func installACPApproval(on session: AgentModeViewModel.TabSession) async -> UUID {
             let id = UUID()
-            session.enqueuePendingApproval(AgentApprovalRequest(
-                id: id,
-                requestID: .acp(id.uuidString),
-                method: "session/request_permission",
-                kind: .commandExecution,
-                threadID: "thread",
-                turnID: "turn",
-                itemID: id.uuidString,
-                plainApproveAvailable: true
-            ))
-            session.runState = .waitingForApproval
+            await AgentSessionActor.run {
+                session.enqueuePendingApproval(AgentApprovalRequest(
+                    id: id,
+                    requestID: .acp(id.uuidString),
+                    method: "session/request_permission",
+                    kind: .commandExecution,
+                    threadID: "thread",
+                    turnID: "turn",
+                    itemID: id.uuidString,
+                    plainApproveAvailable: true
+                ))
+                session.runState = .waitingForApproval
+            }
             return id
         }
 
@@ -643,13 +715,15 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
             let tab = try XCTUnwrap(createdTab)
             let session = await viewModel.ensureSessionReady(tabID: tab.id)
             let sessionID = UUID()
-            let binding = viewModel.test_installPersistentSessionBinding(
+            let binding = await viewModel.test_installPersistentSessionBinding(
                 sessionID: sessionID, on: session, compareAndSetInWorkspaceID: workspace.id
             )
             _ = try XCTUnwrap(binding)
-            session.hasLoadedPersistedState = true
-            session.recordRestorationAuthoritative(.persistedPayloadApplied)
-            session.markCurrentBindingHydrated()
+            await AgentSessionActor.run {
+                session.hasLoadedPersistedState = true
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.markCurrentBindingHydrated()
+            }
             if controlled {
                 try await viewModel.mcpActivateControlContext(
                     forTabID: tab.id, sessionID: sessionID, originatingConnectionID: nil, startPending: true
@@ -658,7 +732,7 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
             return (sessionID, session)
         }
 
-        func installHookApprovalPrivacySentinels() throws -> UUID {
+        func installHookApprovalPrivacySentinels() async throws -> UUID {
             let metadata = try CodexHookMetadata(
                 eventName: "PreToolUse",
                 source: "project",
@@ -680,34 +754,42 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
                 errorMessage: "HOOK_ERROR_SENTINEL",
                 gateGeneration: 1
             )
-            session.pendingCodexHookReview = request
+            await AgentSessionActor.run {
+                session.pendingCodexHookReview = request
+            }
             return request.id
         }
 
         @discardableResult
-        func installPermissionsRequest() -> UUID {
+        func installPermissionsRequest() async -> UUID {
             let id = UUID()
-            session.pendingPermissionsRequest = AgentPermissionsRequest(
-                id: id,
-                receipt: .fixture(.int(2)),
-                method: "item/permissions/requestApproval",
-                threadID: "thread",
-                turnID: "turn",
-                itemID: "item",
-                cwd: "/tmp",
-                permissionsJSON: "{}"
-            )
+            await AgentSessionActor.run {
+                session.pendingPermissionsRequest = AgentPermissionsRequest(
+                    id: id,
+                    receipt: .fixture(.int(2)),
+                    method: "item/permissions/requestApproval",
+                    threadID: "thread",
+                    turnID: "turn",
+                    itemID: "item",
+                    cwd: "/tmp",
+                    permissionsJSON: "{}"
+                )
+            }
             return id
         }
 
         @discardableResult
-        func installWorktreeMergeReview() -> UUID {
+        func installWorktreeMergeReview() async -> UUID {
             let id = UUID()
-            session.pendingWorktreeMergeReview = PendingWorktreeMergeReview(
-                id: id,
-                scope: WorktreeMergeReviewScope(windowID: window.windowID, tabID: session.tabID),
-                preview: Self.makePreview()
-            )
+            let windowID = self.windowID
+            let preview = Self.makePreview()
+            await AgentSessionActor.run {
+                session.pendingWorktreeMergeReview = PendingWorktreeMergeReview(
+                    id: id,
+                    scope: WorktreeMergeReviewScope(windowID: windowID, tabID: session.tabID),
+                    preview: preview
+                )
+            }
             return id
         }
 
