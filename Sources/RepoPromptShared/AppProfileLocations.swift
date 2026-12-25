@@ -3,6 +3,18 @@
 import Darwin
 import Foundation
 
+/// Hosted XCTest can load the app, and SwiftPM workers can omit the configuration variable.
+package enum XCTestProcessEnvironment {
+    package static var isUnitTestProcess: Bool {
+        let process = ProcessInfo.processInfo
+        return process.processName == "xctest"
+            || process.arguments.first?.split(separator: "/").contains(where: { $0.hasSuffix(".xctest") }) == true
+            || process.environment["XCTestConfigurationFilePath"] != nil
+            || process.environment["XCInjectBundleInto"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+}
+
 /// Application-state locations, not repository editing authority. Build flavor is
 /// compiled into the product; an environment variable/profile path cannot elevate it.
 public struct AppProfileLocations: Sendable {
@@ -33,6 +45,31 @@ public struct AppProfileLocations: Sendable {
     }
 
     public static let current = AppProfileLocations(identity: .current)
+
+    package static let currentDomainRuntimeStorageDirectory = domainRuntimeStorageDirectory(
+        defaultDirectory: current.applicationSupportRoot
+    )
+
+    package static let currentDomainRuntimeWorkspaceDirectory = currentDomainRuntimeStorageDirectory
+        .appendingPathComponent("Workspaces", isDirectory: true)
+
+    // Normalize the existing temp parent before appending the unique child. Foundation may
+    // retain /var; policy resolves the physical root and rejects symlinks below that root.
+    private static let xctestRuntimeStorageDirectory = FileManager.default.temporaryDirectory
+        .resolvingSymlinksInPath()
+        .appendingPathComponent("RepoPrompt-DomainRuntime-XCTest-\(UUID().uuidString)", isDirectory: true)
+
+    /// Resolve only implicit runtime roots. Explicit profiles and workspace storage selections
+    /// keep their existing paths; the in-process fallback is shared by all default consumers.
+    package static func domainRuntimeStorageDirectory(
+        defaultDirectory: URL,
+        overrideDirectory: URL? = nil,
+        isUnitTestProcess: Bool = XCTestProcessEnvironment.isUnitTestProcess,
+        testDirectory: URL? = nil
+    ) -> URL {
+        if let overrideDirectory { return overrideDirectory }
+        return isUnitTestProcess ? (testDirectory ?? xctestRuntimeStorageDirectory) : defaultDirectory
+    }
 
     public var profileIdentifier: String {
         profileName

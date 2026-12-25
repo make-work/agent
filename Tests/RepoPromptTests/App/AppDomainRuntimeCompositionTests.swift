@@ -3458,6 +3458,31 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
 /// Profile composition must select disjoint mutable stores for both app flavors.
 @MainActor
 final class DebugSessionStorageLocationsTests: XCTestCase {
+    func testDefaultAppDomainRuntimeUsesIsolatedWritableXCTestStorage() throws {
+        let configuration = AppDomainRuntimeComposition.shared.runtime.configuration
+        let root = AppProfileLocations.currentDomainRuntimeStorageDirectory
+        XCTAssertEqual(configuration.storageDirectory, root)
+        XCTAssertEqual(
+            root.deletingLastPathComponent().path,
+            FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+        )
+        let live = AppProfileLocations.current.applicationSupportRoot.resolvingSymlinksInPath()
+        XCTAssertFalse(root.resolvingSymlinksInPath().pathComponents.starts(with: live.pathComponents))
+
+        let probe = root.appendingPathComponent("app-runtime-policy-\(UUID().uuidString).json")
+        if AppProfileLocations.current.identity.isolatesState {
+            let policy = try XCTUnwrap(configuration.metadataPathPolicy)
+            XCTAssertTrue(policy.roots.contains(root))
+            try policy.validate(probe)
+        }
+        defer { try? FileManager.default.removeItem(at: probe) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let bytes = Data("{}".utf8)
+        try bytes.write(to: probe, options: .atomic)
+        try configuration.metadataPathPolicy?.validate(probe)
+        XCTAssertEqual(try Data(contentsOf: probe), bytes)
+    }
+
     func testMutableStoreLocationsUseOneStateIdentityWithoutMovingDiscovery() {
         let locations = AppProfileLocations.current
         XCTAssertEqual(WorkspaceStoragePaths.defaultRoot, locations.workspaceRoot)

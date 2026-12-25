@@ -594,6 +594,10 @@ package struct DomainPersistenceCoordinator {
         runtimeRoot.appendingPathComponent("workspace-catalog.json")
     }
 
+    private var catalogLockURL: URL {
+        lockDirectory.appendingPathComponent("workspace-catalog.lock")
+    }
+
     private var catalogCacheURL: URL {
         runtimeRoot.appendingPathComponent("workspace-catalog-cache.json")
     }
@@ -1296,11 +1300,11 @@ package struct DomainPersistenceCoordinator {
         // The catalog remains deletion authority. When both records exist, prefer the
         // sidecar's operation outcome because cleanup status is recorded there after the
         // authoritative catalog tombstone is committed.
-        let deletionTombstones = Dictionary(
+        var deletionTombstones = Dictionary(
             ((catalog?.deletions ?? []) + sidecarTombstones).map { ($0.workspaceID, $0) },
             uniquingKeysWith: { _, latest in latest }
         ).values.sorted { $0.workspaceID.uuidString < $1.workspaceID.uuidString }
-        let deletedIDs = Set(deletionTombstones.map(\.workspaceID))
+        var deletedIDs = Set(deletionTombstones.map(\.workspaceID))
 
         let entries: [RuntimeWorkspaceCatalog.Entry]
         if let catalog {
@@ -1369,10 +1373,20 @@ package struct DomainPersistenceCoordinator {
             loadedIDs.insert(workspaceID)
         }
 
-        if catalog != nil {
+        var catalogRevision = catalog?.revision ?? 0
+        if let catalog {
+            if globalHealth.acceptsMutations,
+               let pruned = pruneOrphanedTemporaryEntries(catalog: catalog, loaded: loaded, deletedIDs: deletedIDs)
+            {
+                let prunedIDs = Set(pruned.tombstones.map(\.workspaceID))
+                loaded.removeAll { prunedIDs.contains($0.document.workspaceID) }
+                deletedIDs.formUnion(prunedIDs)
+                deletionTombstones.append(contentsOf: pruned.tombstones)
+                catalogRevision = pruned.revision
+            }
             writeCatalogCacheBestEffort(
                 entries: loaded.compactMap(makeCatalogCacheEntry(from:)),
-                catalogRevision: catalog?.revision ?? 0,
+                catalogRevision: catalogRevision,
                 now: Date()
             )
         }
@@ -1383,7 +1397,159 @@ package struct DomainPersistenceCoordinator {
             deletedOperations: deletionTombstones.flatMap(\.recordedOperations),
             deletedWorkspaceIDs: deletedIDs,
             health: globalHealth,
-            catalogRevision: catalog?.revision ?? 0
+            catalogRevision: catalogRevision
+        )
+    }
+
+    /// Maintenance runs only on the full background load: do not turn the fast summary into a
+    /// disk scan. Use already-loaded roots to shortlist candidates, then recheck disk evidence
+    /// while holding the same catalog lock as all workspace commits.
+    private func pruneOrphanedTemporaryEntries(
+        catalog: RuntimeWorkspaceCatalog,
+        loaded: [DomainPersistenceBootstrap.Workspace],
+        deletedIDs: Set<UUID>
+    ) -> (revision: UInt64, tombstones: [DomainDeletionTombstone])? {
+        guard catalog.version == RuntimeWorkspaceCatalog.schemaVersion, catalog.revision < UInt64.max else { return nil }
+        let candidates = Set(loaded.compactMap { workspace -> UUID? in
+            let metadata = workspace.document.metadata
+            guard workspace.health.acceptsMutations, !metadata.isEphemeral, !metadata.isSystemWorkspace,
+                  DomainTemporaryWorkspaceProbe.repositoryRootsAreAbsent(metadata.repoPaths)
+            else { return nil }
+            return metadata.workspaceID
+        })
+        guard !candidates.isEmpty else { return nil }
+        do {
+            return try withLock(at: catalogLockURL) {
+                guard DomainTemporaryWorkspaceProbe.pathKind(at: catalogURL) == .regularFile else { return nil }
+                let now = Date()
+                let current = try loadCurrentCatalog(now: now)
+                guard current.version == catalog.version, current.revision == catalog.revision,
+                      current.entries == catalog.entries else { return nil }
+                let existingTombstones = current.deletions ?? []
+                let excludedIDs = deletedIDs.union(existingTombstones.map(\.workspaceID))
+                let revision = current.revision + 1
+                var tombstones: [DomainDeletionTombstone] = []
+                for entry in current.entries where candidates.contains(entry.workspaceID) && !excludedIDs.contains(entry.workspaceID) {
+                    try cancellation?.check()
+                    if let tombstone = try? orphanedTemporaryEntryTombstone(for: entry, revision: revision, now: now) {
+                        tombstones.append(tombstone)
+                    }
+                }
+                guard !tombstones.isEmpty else { return nil }
+                let prunedIDs = Set(tombstones.map(\.workspaceID))
+                let next = RuntimeWorkspaceCatalog(
+                    version: current.version,
+                    revision: revision,
+                    entries: current.entries.filter { !prunedIDs.contains($0.workspaceID) },
+                    deletions: existingTombstones + tombstones,
+                    updatedAt: now
+                )
+                try cancellation?.check()
+                // A catalog-only tombstone is the crash-safe deletion authority. Without it a
+                // clean journal (including its creation receipt) or legacy index could restore
+                // the entry. Leave all documents, journals and session artifacts untouched.
+                try atomicWrite(encoder.encode(next), to: catalogURL)
+                Self.catalogLogger.notice("Pruned \(tombstones.count, privacy: .public) orphaned temporary workspace catalog entries")
+                return (revision, tombstones)
+            }
+        } catch {
+            // Maintenance is optional. On lock, validation or IO failure, publish the original load.
+            return nil
+        }
+    }
+
+    private static let catalogLogger = Logger(subsystem: "com.repoprompt.domain-runtime", category: "workspace-catalog")
+
+    /// The normal workspace reader tolerates malformed optional fields. For a prune, those
+    /// fields must be well-typed wherever they can change root or session placement.
+    private struct OrphanPrunePlacement: Decodable {
+        let schemaVersion: Int?
+        let customStoragePath: String?
+        let customPath: String?
+        let ephemeralFlag: Bool?
+        let isSystemWorkspace: Bool?
+    }
+
+    private func orphanedTemporaryEntryTombstone(
+        for entry: RuntimeWorkspaceCatalog.Entry,
+        revision: UInt64,
+        now: Date
+    ) throws -> DomainDeletionTombstone? {
+        let documentURL = entry.fileURL
+        let journalFile = journalURL(entry.workspaceID)
+        try validateMetadata(documentURL)
+        try validateMetadata(journalFile)
+        try validateMetadata(deletionURL(entry.workspaceID))
+        guard DomainTemporaryWorkspaceProbe.pathKind(at: deletionURL(entry.workspaceID)) == .absent,
+              documentURL.lastPathComponent == "workspace.json",
+              DomainTemporaryWorkspaceProbe.pathKind(at: documentURL) == .regularFile
+        else { return nil }
+        let bytes = try Data(contentsOf: documentURL)
+        let placement = try decoder.decode(OrphanPrunePlacement.self, from: bytes)
+        guard (placement.schemaVersion ?? 1) >= 1,
+              placement.ephemeralFlag != true, placement.isSystemWorkspace != true,
+              placement.customPath?.isEmpty != false,
+              let document = decodeWorkspaceDocument(bytes, fileURL: documentURL, expectedWorkspaceID: entry.workspaceID),
+              DomainTemporaryWorkspaceProbe.repositoryRootsAreAbsent(document.metadata.repoPaths)
+        else { return nil }
+
+        let journal: DomainWorkingJournal?
+        switch DomainTemporaryWorkspaceProbe.pathKind(at: journalFile) {
+        case .absent:
+            journal = nil
+        case .regularFile:
+            let saved = try decoder.decode(DomainWorkingJournal.self, from: Data(contentsOf: journalFile))
+            guard saved.version == DomainWorkingJournal.schemaVersion, saved.workspaceID == entry.workspaceID,
+                  saved.fileURL.standardizedFileURL == documentURL.standardizedFileURL,
+                  saved.pendingSave == nil, saved.workingDocument == nil, saved.revisions.dirtyRevision == nil,
+                  saved.revisions.workingRevision == saved.revisions.savedRevision,
+                  saved.savedDigest == document.contentDigest else { return nil }
+            journal = saved
+        case .directory, .unknown:
+            return nil
+        }
+
+        // Registered, non-ephemeral sessions are siblings of workspace.json (registered
+        // document wins over custom storage). Also protect an older unregistered placement
+        // when the persisted custom directory differs from the registered document's parent.
+        let workspaceDirectory = documentURL.deletingLastPathComponent()
+        guard DomainTemporaryWorkspaceProbe.hasNoSavedSessions(in: workspaceDirectory) else { return nil }
+        if let raw = placement.customStoragePath {
+            let customDirectory: URL
+            if raw.hasPrefix("/") {
+                guard DomainWorkspaceCapture.isPlainAbsolutePath(raw) else { return nil }
+                customDirectory = URL(fileURLWithPath: raw, isDirectory: true)
+            } else {
+                guard let url = URL(string: raw, encodingInvalidCharacters: false) else { return nil }
+                customDirectory = url
+            }
+            guard let customPath = DomainTemporaryWorkspaceProbe.localFilePath(at: customDirectory),
+                  DomainWorkspaceCapture.isPlainAbsolutePath(customPath) else { return nil }
+            if customDirectory.standardizedFileURL != workspaceDirectory.standardizedFileURL {
+                try validateMetadata(customDirectory)
+                switch DomainTemporaryWorkspaceProbe.pathKind(at: customDirectory) {
+                case .directory:
+                    guard DomainTemporaryWorkspaceProbe.hasNoSavedSessions(in: customDirectory) else { return nil }
+                case .absent:
+                    guard let temporary = DomainTemporaryWorkspaceProbe.temporaryPath(customPath),
+                          DomainTemporaryWorkspaceProbe.pathKind(at: temporary.root) == .directory else { return nil }
+                case .regularFile, .unknown:
+                    return nil
+                }
+            }
+        }
+
+        let operation = DomainRecordedOperation(
+            fingerprint: "maintenance:orphaned_temporary_workspace",
+            recordedAt: now,
+            outcome: DomainCommandOutcome(
+                operationID: UUID(), disposition: .applied, before: journal?.revisions, after: nil,
+                catalogRevision: revision, resultingDigest: nil, diagnostic: "orphaned_temporary_workspace"
+            )
+        )
+        return DomainDeletionTombstone(
+            workspaceID: entry.workspaceID, fileURL: documentURL, retainedOperations: journal?.committedOperations ?? [],
+            operation: operation, deletedAt: now
         )
     }
 
@@ -1796,7 +1962,7 @@ package struct DomainPersistenceCoordinator {
         now: Date
     ) throws -> DomainPersistenceSavedCommit {
         try ensureLazyMigration(now: now)
-        return try withLock(at: lockDirectory.appendingPathComponent("workspace-catalog.lock")) {
+        return try withLock(at: catalogLockURL) {
             let currentCatalog = try loadCurrentCatalog(now: now)
             if let expectedCatalogRevision,
                expectedCatalogRevision != currentCatalog.revision
@@ -2391,7 +2557,7 @@ package struct DomainPersistenceCoordinator {
         now: Date
     ) throws -> DomainPersistenceDeleteCommit {
         try ensureLazyMigration(now: now)
-        return try withLock(at: lockDirectory.appendingPathComponent("workspace-catalog.lock")) {
+        return try withLock(at: catalogLockURL) {
             let currentCatalog = try loadCurrentCatalog(now: now)
             if let expectedCatalogRevision,
                expectedCatalogRevision != currentCatalog.revision
@@ -2746,7 +2912,7 @@ package struct DomainPersistenceCoordinator {
         now: Date,
         _ body: (UInt64) throws -> T
     ) throws -> T {
-        try withLock(at: lockDirectory.appendingPathComponent("workspace-catalog.lock")) {
+        try withLock(at: catalogLockURL) {
             let catalog = try loadCurrentCatalog(now: now)
             let isDeleted = (catalog.deletions ?? []).contains {
                 $0.workspaceID == document.workspaceID

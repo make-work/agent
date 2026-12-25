@@ -160,9 +160,9 @@ package enum RuntimePolicyAdministration {
         }
     }
 
-    private static func makeRuntime() throws -> MCPDomainRuntime {
+    static func makeRuntime() throws -> MCPDomainRuntime {
         let locations = AppProfileLocations.current
-        let root = locations.applicationSupportRoot
+        let root = AppProfileLocations.currentDomainRuntimeStorageDirectory
         let pathPolicy = locations.identity.isolatesState
             ? AppMetadataPathPolicy(locations: locations, roots: [root]) : nil
         try pathPolicy?.acquireProfileAccess()
