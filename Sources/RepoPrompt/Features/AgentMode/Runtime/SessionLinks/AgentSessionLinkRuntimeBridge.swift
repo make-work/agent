@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import os
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -307,6 +308,7 @@ final class AgentSessionLinkRuntimeBridge {
         creatorNames.update(windowID: windowID, sources: sources)
         guard previous != creatorNames.snapshot else { return }
         host?.agentSessionLinkPublishCreatorNames(creatorNames.snapshot)
+        publishLinkPresentation()
         // Every live target menu can include this name among linked/available peers. Repaint from
         // cached membership in the existing coalesced UI-only lane, never the authoritative lane.
         requestMonitorProjectionRefresh(forExactObserverEndpoints: creatorNames.liveEndpoints.intersection(menuCatalog?.endpoints ?? []))
@@ -329,6 +331,7 @@ final class AgentSessionLinkRuntimeBridge {
             !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: $0.sessionID)
         })
         host?.agentSessionLinkPublishCreatorNames(creatorNames.snapshot)
+        publishLinkPresentation()
     }
 
     /// Delegation-scope state (an authority *input* to oversight; it owns none of the four owners'
@@ -398,34 +401,47 @@ final class AgentSessionLinkRuntimeBridge {
     var launchPreparedTargetIDs: Set<UUID> = []
     weak var launchPreparationWindowHost: (any PreparedAgentSessionRuntimeRegistry)?
     #if DEBUG
-        var test_overseeWatchTimeout: ((Int) -> TimeInterval)?
+        var test_overseeWatchTimeout: (@MainActor (Int) -> TimeInterval)?
         var test_activeOverseeWatches = 0
     #endif
     /// The single process-wide durable-oversight level every window renders.
     var persistencePresentation = AgentSessionOversightPersistencePresentation.noDurableLayer
-    /// Termination freeze. Set synchronously, before any async shutdown work, and never cleared:
-    /// after it, no Add/Stop/cleanup is admitted and no teardown callback may delete durable intent.
-    private(set) var isFrozenForTermination = false
+    private nonisolated let terminationFreezeLock = OSAllocatedUnfairLock(initialState: false)
+    private var didCompleteTerminationFreezeCleanup = false
+
+    /// Termination freeze, readable from any thread without crossing an actor boundary.
+    nonisolated var isFrozenForTermination: Bool {
+        terminationFreezeLock.withLock { $0 }
+    }
+
+    @discardableResult
+    nonisolated func latchFreezeForTermination() -> Bool {
+        terminationFreezeLock.withLock { frozen in
+            guard !frozen else { return false }
+            frozen = true
+            return true
+        }
+    }
+
+    /// Any-thread synchronous quit freeze (e.g. `AppDelegate`); schedules actor-side teardown.
+    nonisolated func freezeSendsForTermination() {
+        guard latchFreezeForTermination() else { return }
+        Task { [weak self] in await self?.completeTerminationFreezeCleanup() }
+    }
 
     /// Synchronous freeze. Idempotent, and safe to call from `applicationWillTerminate`.
-    ///
-    /// After this, no Add/Stop/cleanup is admitted, launch reconciliation stops, and every teardown
-    /// callback is barred from deleting durable intent — quitting must preserve the user's saved
-    /// oversight, not tear it down one window-close notification at a time.
     func freezeForTermination() {
-        guard !isFrozenForTermination else { return }
+        _ = latchFreezeForTermination()
+        completeTerminationFreezeCleanup()
+    }
+
+    private func completeTerminationFreezeCleanup() {
+        guard !didCompleteTerminationFreezeCleanup else { return }
+        didCompleteTerminationFreezeCleanup = true
         ServerNetworkManager.catalogAdvertisementDidChange()
-        isFrozenForTermination = true
-        // The deletion registry owns reported per-session removals. Closing its admission and
-        // checking both disk attempts and commit callbacks in this same MainActor turn proves that
-        // no later reported removal can invalidate a clean scope seal. If anything is pending, leave the
-        // scope document open and require fresh approval next launch. Ephemeral fixtures have no
-        // scope document to seal and must not freeze the process-global deletion fixture.
         let mayRestoreScopes = delegationScopes.availability == .ready
             && AgentSessionDeletionRegistry.shared.freezeNewDeletionAdmissionForTermination()
         delegationScopes.freezeForTermination(allowRestoration: mayRestoreScopes)
-        // Presentation-only work is dropped rather than drained: a queued projection repaint has no
-        // durable or agent-visible consequence, so nothing about quitting has to wait for it.
         pendingMonitorTargetEndpoints.removeAll()
         pendingMonitorObserverEndpoints.removeAll()
         monitorSeenByReference.removeAll()
@@ -433,26 +449,14 @@ final class AgentSessionLinkRuntimeBridge {
         sidebarObserverIndex = nil
         projectedEndpoints.removeAll()
         cachedMessagesPeersByEndpoint.removeAll()
-        // Queued sends die with the process by design. They are pre-authorization for a delivery the
-        // user is not present for, and quitting ends the turn that authorized them; nothing about a
-        // queued message is expected back next launch.
         discardPendingSendsForTermination()
-        // Queued notices die with the process by design: they were only ever owed to a *future*
-        // naturally started turn, and quitting means there is none.
         passiveNoticesByObserver.removeAll()
         monitorProjectionRefreshTask?.cancel()
         launchCoordinator?.freeze()
-        // In-flight establishment is marked shutting-down. Cancellation is only the wake-up: none of
-        // the authority or store calls below check it, so the fence that actually holds is the
-        // freeze recheck every phase of `performFreshEstablishment` performs before it reserves,
-        // activates, or reports success.
-        for task in establishmentTasks.values {
-            task.cancel()
-        }
-        for entry in laneCreationTasks.values {
-            entry.task.cancel()
-        }
+        establishmentTasks.values.forEach { $0.cancel() }
+        laneCreationTasks.values.forEach { $0.task.cancel() }
         laneCreationTasks.removeAll()
+        publishLinkPresentation()
     }
 
     /// Bridge-registered pre-freeze transactions. Bounded settlement waits only for these.
@@ -499,7 +503,7 @@ final class AgentSessionLinkRuntimeBridge {
     var bookkeepingByReference = AgentSessionLinkBookkeepingStore()
     var lastPublishedCommunicationSurfaceByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPeerCommunication.SurfaceStamp] = [:]
     #if DEBUG
-        var test_afterListPeersAuthorityRead: (() async -> Void)?
+        var test_afterListPeersAuthorityRead: (@MainActor () async -> Void)?
     #endif
     /// Process-memory, observer-local unread baselines. Never persisted and never agent-visible.
     var monitorSeenByReference: [DomainAgentSessionLinkReference: MonitorSeenRecord] = [:]
@@ -574,13 +578,13 @@ final class AgentSessionLinkRuntimeBridge {
     /// Seen, settings, sidebar-menu eligibility, or observer-role presentation.
     var pendingMonitorObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
     var monitorProjectionRefreshTask: Task<Void, Never>?
-    private var bindingChangeCancellable: AnyCancellable?
+    private var bindingChangeObserver: AgentSessionLinkNotificationObserverToken?
     private var communicationAvailability: AnyCancellable?
     var communicationToolEnabled: @MainActor () -> Bool = {
         ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink)
     }
 
-    private var continuityChangeCancellable: AnyCancellable?
+    private var continuityChangeObserver: AgentSessionLinkNotificationObserverToken?
 
     #if DEBUG
         var test_afterPresentationSnapshot: (@MainActor () async -> Void)?
@@ -715,10 +719,14 @@ final class AgentSessionLinkRuntimeBridge {
         self.now = now
         self.monotonicNow = monotonicNow
         turnBudget.bind(bridge: self)
-        continuityChangeCancellable = NotificationCenter.default.publisher(for: .agentOverseerContinuityDidChange)
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in await self?.refreshContinuityDiagnostics() }
+        publishLinkPresentation()
+        continuityChangeObserver = AgentSessionLinkNotificationObserverToken(
+            token: NotificationCenter.default.addObserver(
+                forName: .agentOverseerContinuityDidChange, object: nil, queue: nil
+            ) { [weak self] _ in
+                Task { [weak self] in await self?.refreshContinuityDiagnostics() }
             }
+        )
     }
 
     /// Continuity notifications also observe a recovered initial read. Only the first ready snapshot
@@ -804,8 +812,9 @@ final class AgentSessionLinkRuntimeBridge {
         // settled. Republishing the current level and marking reconciliation dirty is what keeps a
         // late window from losing all three; attach itself still restores nothing.
         host.agentSessionLinkPublishPersistencePresentation(persistencePresentation)
+        publishLinkPresentation()
         noteTopologyMayHaveChanged()
-        Task { @MainActor [weak self] in
+        Task { [weak self] in
             await self?.requestProjectionRefresh()
         }
     }
@@ -813,11 +822,13 @@ final class AgentSessionLinkRuntimeBridge {
     func observeCommunicationAvailability(_ tools: ToolAvailabilityStore) {
         guard communicationAvailability == nil else { return }
         let name = MCPWindowToolName.agentSessionLink
-        communicationToolEnabled = { tools.isEnabled(name) }
+        let enabledLock = OSAllocatedUnfairLock(initialState: tools.isEnabled(name))
+        communicationToolEnabled = { enabledLock.withLock { $0 } }
         communicationAvailability = tools.$disabledTools.combineLatest(tools.$globallySuppressedTools)
             .map { disabled, suppressed in disabled.contains(name) || suppressed.contains(name) }
             .removeDuplicates().dropFirst()
             .sink { [weak self] disabled in
+                enabledLock.withLock { $0 = !disabled }
                 // @Published sends in willSet. Fence the proposed loss now; only a
                 // post-set audit of the live store and bindings can restore eligibility.
                 if disabled {
@@ -842,21 +853,17 @@ final class AgentSessionLinkRuntimeBridge {
     /// mutation point for that, and it posts `.agentSessionBindingDidChange` for unbind, rebind, and
     /// delete alike. Observing it reads no window state and changes no focus.
     private func observeBindingChangesIfNeeded() {
-        guard bindingChangeCancellable == nil else { return }
-        bindingChangeCancellable = NotificationCenter.default
-            .publisher(for: .agentSessionBindingDidChange)
-            .compactMap { note -> (Int, UUID)? in
+        guard bindingChangeObserver == nil else { return }
+        bindingChangeObserver = AgentSessionLinkNotificationObserverToken(
+            token: NotificationCenter.default.addObserver(
+                forName: .agentSessionBindingDidChange, object: nil, queue: nil
+            ) { [weak self] note in
                 guard let windowID = (note.userInfo?["routeID"] as? Int) ?? (note.userInfo?["windowID"] as? Int),
                       let tabID = note.userInfo?["tabID"] as? UUID
-                else { return nil }
-                return (windowID, tabID)
+                else { return }
+                Task { [weak self] in await self?.invalidateBinding(windowID: windowID, tabID: tabID) }
             }
-            .sink { [weak self] windowID, tabID in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    Task { await self.invalidateBinding(windowID: windowID, tabID: tabID) }
-                }
-            }
+        )
     }
 
     private func startChangeFeedIfNeeded() {

@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
@@ -21,6 +20,7 @@ extension AgentSessionLinkRuntimeBridge {
     func publishPersistencePresentation() {
         persistencePresentation.hasPendingCleanupRetry = launchCoordinator?.hasPendingCleanup ?? false
         host?.agentSessionLinkPublishPersistencePresentation(persistencePresentation)
+        publishLinkPresentation()
     }
 
     /// Records a bounded, identifier-free warning and repaints every window.
@@ -212,8 +212,8 @@ extension AgentSessionLinkRuntimeBridge {
 
     // MARK: - Termination freeze and bounded settlement
 
-    /// Whether the process has entered its synchronous termination freeze.
-    var isFrozenForShutdown: Bool {
+    /// Whether the process has entered its synchronous termination freeze. Readable from any thread.
+    nonisolated var isFrozenForShutdown: Bool {
         isFrozenForTermination
     }
 
