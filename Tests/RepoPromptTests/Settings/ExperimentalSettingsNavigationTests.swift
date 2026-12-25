@@ -21,6 +21,23 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         }
     }
 
+    func testAutomaticWakesIsItsOwnAgentModePage() {
+        XCTAssertEqual(SettingsTab.automaticWakes.title, "Automatic Wakes")
+        XCTAssertEqual(SettingsTab.automaticWakes.section, .agentMode)
+        XCTAssertTrue(SettingsView.tabs(in: .agentMode).contains(.automaticWakes))
+        for term in ["automatic wakes", "wake settings", "auto-wake", "keep-alive", "pause all automatic wakes", "automatic turns per linked pair", "turn limit"] {
+            XCTAssertEqual(SettingsTab.allCases.filter { $0.searchTags.contains(term) }, [.automaticWakes], term)
+        }
+        XCTAssertEqual(AutomaticWakesSettingsView.summary(paused: true, turnLimit: 0), "Paused")
+        XCTAssertEqual(AutomaticWakesSettingsView.summary(paused: false, turnLimit: 0), "Active · Unlimited turns per pair")
+        XCTAssertEqual(AutomaticWakesSettingsView.summary(paused: false, turnLimit: 1), "Active · 1 turn per pair")
+        XCTAssertEqual(AutomaticWakesSettingsView.summary(paused: false, turnLimit: 12), "Active · 12 turns per pair")
+        XCTAssertEqual(
+            AutomaticLinkTurnLimitSettingRow.helpText,
+            "Caps automatic back-and-forth turns between linked agents (0 = unlimited)."
+        )
+    }
+
     func testSidebarListsEveryPageOnceInItsOwnSection() {
         for section in SettingsView.sidebarSectionOrder {
             for tab in SettingsView.tabs(in: section) {

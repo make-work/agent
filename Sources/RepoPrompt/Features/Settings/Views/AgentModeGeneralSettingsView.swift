@@ -60,7 +60,7 @@ enum CodexHookApprovalWorkspaceSetting: CaseIterable, Hashable {
 /// SEARCH-HELPER: Agent Mode Overview, Agent Mode Behavior, Agent Chats,
 /// Show MCP-created chats, Compose tabs without Agent sessions, Safe Managed summary, Oracle Model summary,
 /// Context Builder summary, Agent Role Defaults summary, CLI provider status,
-/// Direct-Agent Permissions deep link, Sub-Agent Permissions deep link, Operator Presence summary
+/// Direct-Agent Permissions deep link, Sub-Agent Permissions deep link, Automatic Wakes summary, Operator Presence summary
 ///
 /// Related:
 /// - Agent Models:      /RepoPrompt/Views/Settings/AgentModelsSettingsView.swift
@@ -108,51 +108,6 @@ struct AgentModeGeneralSettingsView: View {
                 headerSection
 
                 configurationSummarySection
-
-                Divider()
-
-                Picker("Claude context compaction before Auto-wake", selection: Binding(
-                    get: { globalSettings.claudeWakeCompactionThresholdPercent() },
-                    set: { globalSettings.setClaudeWakeCompactionThresholdPercent($0) }
-                )) {
-                    Text("Off").tag(0)
-                    ForEach(Array(70 ... 90), id: \.self) { percent in
-                        Text("\(percent)%").tag(percent)
-                    }
-                }
-                Text("Claude Code only. A measured high context load can trigger one native compaction before an automatic wake. RepoPrompt may start sooner to leave space for the wake and its reply.")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                    .foregroundStyle(.secondary)
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Wake settings").font(fontPreset.swiftUIFont(sizeAtNormal: 15, weight: .semibold))
-                    SettingToggle(
-                        title: "Pause all automatic wakes",
-                        description: "Stops Keep-alive and Auto-wake in every chat until you turn this off. Updates from overseen sessions are kept for later. Wake now and your own messages still work.",
-                        isOn: Binding(
-                            get: { globalSettings.automaticWakesPaused() },
-                            set: { globalSettings.setAutomaticWakesPaused($0) }
-                        )
-                    )
-                    AutomaticLinkTurnLimitSettingRow(
-                        globalSettings: globalSettings,
-                        fontPreset: fontPreset
-                    )
-                    SettingToggle(
-                        title: "Allow agents to change their own wake settings",
-                        description: "Each agent can change only its own chat's Keep-alive; overseers can also change their Auto-wake settings. More frequent wakes can use more model turns and incur provider charges.",
-                        isOn: Binding(
-                            get: { globalSettings.allowsSelfWakeConfiguration() },
-                            set: {
-                                globalSettings.setAllowsSelfWakeConfiguration($0)
-                                ServerNetworkManager.catalogAdvertisementDidChange()
-                                Task { await ServerNetworkManager.shared.broadcastToolListChanged() }
-                            }
-                        )
-                    )
-                }
             }
             .padding(fontPreset.scaledClamped(20, max: 28))
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -239,6 +194,13 @@ struct AgentModeGeneralSettingsView: View {
             )
 
             agentWorkflowsLinkRow
+
+            linkRow(
+                icon: SettingsTab.automaticWakes.iconName,
+                title: SettingsTab.automaticWakes.title,
+                detail: "Pause automatic wakes, cap linked turns, and allow agent self-tuning. Currently: \(AutomaticWakesSettingsView.summary(paused: globalSettings.automaticWakesPaused(), turnLimit: globalSettings.automaticLinkTurnLimit())).",
+                tab: .automaticWakes
+            )
 
             linkRow(
                 icon: SettingsTab.operatorPresence.iconName,
