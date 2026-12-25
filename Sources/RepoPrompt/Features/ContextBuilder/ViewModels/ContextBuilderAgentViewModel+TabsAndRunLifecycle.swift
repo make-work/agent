@@ -24,15 +24,7 @@ extension ContextBuilderAgentViewModel {
         stopOpenCodeModelsSubscription()
         stopCursorModelsSubscription()
 
-        let activeRecords = sessions.keys.compactMap { runRegistry.activeRecord(tabID: $0) }
-        for record in activeRecords where !record.origin.isMCP {
-            cancelRun(
-                record,
-                waiterResolution: record.origin.isMCP ? .cancellationError : .snapshot,
-                saveHistory: false
-            )
-        }
-
+        let tabsWithRuns = Set(sessions.keys.filter { runRegistry.activeRecord(tabID: $0) != nil })
         for session in sessions.values where !session.isMCPControlledRun {
             cancelPendingQuestion(for: session)
             if let oracleVM = oracleViewModel,
@@ -47,8 +39,7 @@ extension ContextBuilderAgentViewModel {
         setSessions(sessions.filter(\.value.isMCPControlledRun))
         lastProcessedTabID = nil
         clearBindings()
-        let retainedMCPRunTabs = Set(activeRecords.filter(\.origin.isMCP).map(\.tabID))
-        intersectActiveContextBuilderRunTabs(retainedMCPRunTabs)
+        intersectActiveContextBuilderRunTabs(tabsWithRuns)
 
         guard workspace != nil else { return }
         applyEffectiveAgentModel()
@@ -123,7 +114,7 @@ extension ContextBuilderAgentViewModel {
                 debugLog("handleComposeTabsWillClose: cancelling run \(record.runID) for tab \(tabID)")
                 cancelRun(
                     record,
-                    waiterResolution: record.origin.isMCP ? .cancellationError : .snapshot,
+                    waiterResolution: .cancellationError,
                     saveHistory: false
                 )
             }
@@ -474,7 +465,7 @@ extension ContextBuilderAgentViewModel {
                     tabID: tabID,
                     session: session,
                     ownership: ownership,
-                    origin: .mcp(controlToken: mcpControlToken),
+                    controlToken: mcpControlToken,
                     agentKind: runAgent,
                     modelRaw: runModelRaw,
                     modelParameterSelections: authority.modelParameterSelections,
@@ -740,9 +731,6 @@ extension ContextBuilderAgentViewModel {
 
         switch outcome {
         case .completed:
-            if !record.origin.isMCP {
-                copyAgentOutputToPromptIfEmpty(session: session)
-            }
             session.appendLogEntry(
                 AgentLogEntry(
                     timestamp: Date(),
@@ -766,10 +754,7 @@ extension ContextBuilderAgentViewModel {
         cancelPendingQuestion(for: session, expectedRunID: record.runID)
         clearRunStartState(for: session)
         record.takeConfigurationRestoration()?()
-        if outcome != .completed,
-           case let .mcp(controlToken) = record.origin,
-           session.mcpControlToken == controlToken
-        {
+        if outcome != .completed, session.mcpControlToken == record.controlToken {
             session.mcpControlToken = nil
             session.mcpWorkspaceID = nil
             session.mcpResponseType = nil
@@ -893,64 +878,6 @@ extension ContextBuilderAgentViewModel {
         }
     }
 
-    /// If the main prompt area is empty but we have agent output,
-    /// copy the agent output to the prompt area so the user can see it.
-    /// Sets `session.usedAgentOutputAsPrompt` and returns the extracted agent output.
-    @discardableResult
-    func copyAgentOutputToPromptIfEmpty(session: TabSession) -> String? {
-        // Preserve the exact accumulated output for MCP/result semantics. The bounded preview
-        // is only a fallback for legacy providers that emitted no content chunks.
-        let exactOutput = session.lastAgentOutput
-        let logPreviewFallback = session.agentLog
-            .first { $0.type == .assistant }?
-            .message
-        let agentOutput = exactOutput ?? logPreviewFallback
-        let promptCandidate = exactOutput?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            ? exactOutput
-            : logPreviewFallback
-
-        debugLog("copyAgentOutputToPromptIfEmpty: logCount=\(session.agentLog.count), agentOutput length=\(agentOutput?.count ?? 0)")
-
-        // Store on session for MCP snapshot
-        session.lastAgentOutput = agentOutput
-
-        // Reset flag at start
-        session.usedAgentOutputAsPrompt = false
-
-        guard let manager = workspaceManager else {
-            debugLog("copyAgentOutputToPromptIfEmpty: workspaceManager is nil")
-            return agentOutput
-        }
-
-        guard var tab = manager.composeTab(with: session.tabID) else {
-            debugLog("copyAgentOutputToPromptIfEmpty: tab not found for \(session.tabID)")
-            return agentOutput
-        }
-
-        let promptEmpty = tab.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        debugLog("copyAgentOutputToPromptIfEmpty: promptText length=\(tab.promptText.count), empty=\(promptEmpty)")
-
-        guard promptEmpty else {
-            debugLog("copyAgentOutputToPromptIfEmpty: prompt not empty, skipping")
-            return agentOutput
-        }
-
-        guard let output = promptCandidate, !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            debugLog("copyAgentOutputToPromptIfEmpty: no agent output to copy")
-            return agentOutput
-        }
-
-        debugLog("copyAgentOutputToPromptIfEmpty: copying agent output to prompt (\(output.count) chars)")
-        tab.promptText = output
-        // Clear any override since we're putting content directly in the prompt
-        tab.contextOverrides.useOverridePrompt = false
-        tab.contextOverrides.overridePromptText = ""
-        manager.updateComposeTab(tab, markDirty: true)
-        session.usedAgentOutputAsPrompt = true
-
-        return agentOutput
-    }
-
     func validateStartupContext(
         _ context: ContextBuilderWorkspaceContext?,
         phase: ContextBuilderWorkspaceReadinessDiagnosticEvent.Phase = .startupRevalidation
@@ -1000,24 +927,20 @@ extension ContextBuilderAgentViewModel {
             }
             guard acceptsEvents(from: record) else { return .cancelled }
 
-            let mcpPreparedMessage: AgentMessage?
-            if record.origin.isMCP {
-                debugLog("Building MCP-initiated agent message before acquiring the one-shot routing policy")
-                do {
-                    mcpPreparedMessage = try await buildAgentMessage(
-                        for: session,
-                        runID: runID,
-                        workspaceContext: record.workspaceContext,
-                        mcpConfiguration: record.mcpConfiguration,
-                        agentKind: record.agentKind
-                    )
-                } catch {
-                    return .failed(error.localizedDescription)
-                }
-                guard acceptsEvents(from: record) else { return .cancelled }
-            } else {
-                mcpPreparedMessage = nil
+            debugLog("Building the agent message before acquiring the one-shot routing policy")
+            let message: AgentMessage
+            do {
+                message = try await buildAgentMessage(
+                    for: session,
+                    runID: runID,
+                    workspaceContext: record.workspaceContext,
+                    mcpConfiguration: record.mcpConfiguration,
+                    agentKind: record.agentKind
+                )
+            } catch {
+                return .failed(error.localizedDescription)
             }
+            guard acceptsEvents(from: record) else { return .cancelled }
 
             debugLog("Acquiring headless run lease (gate + policy)...")
             guard let runBehavior = session.runStartBehavior else {
@@ -1115,23 +1038,6 @@ extension ContextBuilderAgentViewModel {
             }
 
             do {
-                let message: AgentMessage
-                if let mcpPreparedMessage {
-                    message = mcpPreparedMessage
-                } else {
-                    debugLog("Building agent message")
-                    message = try await buildAgentMessage(
-                        for: session,
-                        runID: runID,
-                        workspaceContext: record.workspaceContext,
-                        mcpConfiguration: record.mcpConfiguration,
-                        agentKind: record.agentKind
-                    )
-                    guard acceptsEvents(from: record) else {
-                        return .cancelled
-                    }
-                }
-
                 debugLog("System prompt length: \(message.systemPrompt.count)")
                 debugLog("User message length: \(message.userMessage.count)")
                 await record.reportProgress(.providerProcessStarting)
