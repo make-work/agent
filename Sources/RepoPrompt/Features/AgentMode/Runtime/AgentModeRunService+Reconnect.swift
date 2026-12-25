@@ -3,7 +3,6 @@ import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
-import RepoPromptSettingsCore
 
 extension AgentModeRunService {
     /// An open menu can survive a rebind, process replacement, or even a complete warm turn.
@@ -125,7 +124,7 @@ extension AgentModeRunService {
     @discardableResult
     func retireIdleProvider(of session: AgentTabSession, in scope: AgentSessionRuntimeStore.Scope) async -> Bool {
         func isSwitchedOff() -> Bool {
-            session.selectedAgent.optionalFeature.map { !GlobalSettingsStore.sharedOptionalFeatures().isOn($0) } ?? false
+            session.selectedAgent.switchedOffMessage != nil
         }
         guard isSwitchedOff() else { return false }
         if let ended = session.lastTerminalCommitRevision {
