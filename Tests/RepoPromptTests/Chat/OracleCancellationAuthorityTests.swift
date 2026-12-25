@@ -1091,7 +1091,6 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         exposed: Bool
     ) -> OracleSelectionSnapshot {
         OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: modelPresets,
             modelPresetsExposed: exposed,

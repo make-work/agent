@@ -378,7 +378,6 @@ final class OraclePresetExecutionTests: XCTestCase {
             additionalOracleModelRaws: [AIModel.gpt54.rawValue]
         )
         let snapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: [migratedPreset],
             modelPresetsExposed: true,
@@ -409,7 +408,6 @@ final class OraclePresetExecutionTests: XCTestCase {
             modelStrings: [AIModel.gpt54Mini.rawValue, "missing-model"]
         )
         let invalidSnapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: [invalidPreset],
             modelPresetsExposed: true,
@@ -480,7 +478,6 @@ final class OraclePresetExecutionTests: XCTestCase {
             additionalOracleModelRaws: [AIModel.gpt54.rawValue]
         )
         let continuationSnapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: changedProfile,
             modelPresets: [],
             modelPresetsExposed: false,
@@ -578,7 +575,6 @@ final class OraclePresetExecutionTests: XCTestCase {
         )
         let profile = AgentModelsSettingsProfile(planningModelRaw: AIModel.gpt54.rawValue)
         let legacySnapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: [modelPreset],
             modelPresetsExposed: true,
@@ -645,7 +641,6 @@ final class OraclePresetExecutionTests: XCTestCase {
 
         let changedProfile = AgentModelsSettingsProfile(planningModelRaw: AIModel.gpt54.rawValue)
         let changedSnapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: changedProfile,
             modelPresets: [],
             modelPresetsExposed: false,
@@ -734,7 +729,6 @@ final class OraclePresetExecutionTests: XCTestCase {
             oracleReconciliationGuidance: dispatchGuidance
         )
         let snapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: [preset],
             modelPresetsExposed: true,
@@ -858,7 +852,6 @@ final class OraclePresetExecutionTests: XCTestCase {
         await composition.oracleViewModel.loadSessionsFromWorkspace()
 
         let legacySnapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: changedProfile,
             modelPresets: [],
             modelPresetsExposed: false,
@@ -901,7 +894,6 @@ final class OraclePresetExecutionTests: XCTestCase {
         composition.oracleViewModel.currentSessionID = nil
         await composition.oracleViewModel.loadSessionsFromWorkspace()
         let frozenSnapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: changedProfile,
             modelPresets: [],
             modelPresetsExposed: false,
@@ -980,7 +972,6 @@ final class OraclePresetExecutionTests: XCTestCase {
         )
         let profile = AgentModelsSettingsProfile(planningModelRaw: AIModel.gpt54.rawValue)
         let snapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: [preset],
             modelPresetsExposed: true,
@@ -1382,7 +1373,6 @@ final class OracleSelectedFileContentRequirementTests: XCTestCase {
             additionalOracleModelRaws: []
         )
         let snapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: [],
             modelPresetsExposed: false,

@@ -178,25 +178,6 @@ final class OracleExecutionResolverTests: XCTestCase {
         }
     }
 
-    func testContextBuilderUISelectionIgnoresMCPExposure() throws {
-        let snapshot = OracleSelectionSnapshot(
-            origin: .contextBuilderUI,
-            agentModelsProfile: AgentModelsSettingsProfile(),
-            modelPresets: [],
-            modelPresetsExposed: false,
-            modelPresetsTemporarilyDisabled: true,
-            chatPresets: ChatPreset.BuiltIn.all(),
-            defaultChatPresets: defaults,
-            contextBuilderUIModelStrings: [AIModel.gpt54Mini.rawValue],
-            contextBuilderUIChatPreset: ChatPreset.BuiltIn.plan
-        )
-
-        let execution = try makeResolver().resolve(choice: .automatic, mode: "plan", snapshot: snapshot)
-
-        XCTAssertEqual(execution.models, [.gpt54Mini])
-        XCTAssertEqual(execution.selection, .contextBuilderUI)
-    }
-
     func testPresetMatchingAndAutomaticPriorityAreDeterministic() throws {
         let first = try ModelPreset(name: "Alpha Review", model: .gpt54)
         let second = try ModelPreset(name: "Beta Review", model: .gpt54Mini)
@@ -394,7 +375,6 @@ final class OracleExecutionResolverTests: XCTestCase {
         exposed: Bool = true
     ) -> OracleSelectionSnapshot {
         OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: presets,
             modelPresetsExposed: exposed,
