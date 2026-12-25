@@ -5946,6 +5946,57 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         )
     }
 
+    func testOperatorPresenceUIActionAwayIsSilentAndBackWakesIdleSharingChats() async throws {
+        var sent: [(tabID: UUID, announcement: OperatorPresenceAnnouncement)] = []
+        let chats = try (0 ..< 2).map { _ in
+            try fixture(start: { session, _, recorder in
+                guard recorder?.allowsStartup() == true else { return }
+                recorder?.recordNewAttempt(session.beginRunAttempt(source: "acp"))
+                recorder?.recordAccepted()
+                recorder?.dispatchObservation?.confirmDispatch()
+                if let announcement = recorder?.dispatchObservation?.announcement {
+                    sent.append((session.tabID, announcement))
+                }
+            })
+        }
+        let suite = "OperatorPresenceUIAction-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Dictionary(uniqueKeysWithValues: chats.map { ($0.endpoint.sessionID.uuidString, "on") }), forKey: OperatorPresencePreferences.sessionModesKey)
+        let carriers = try Dictionary(uniqueKeysWithValues: chats.map { chat in
+            try (chat.endpoint.sessionID, OperatorPresenceCoordinator.Carrier(
+                writer: .init(scopeID: UUID(), incarnationID: UUID(), workspaceID: chat.endpoint.workspaceID, restoration: .init(
+                    bindingIdentity: XCTUnwrap(chat.session.persistentSessionBindingIdentity),
+                    bindingTransitionGeneration: chat.session.bindingTransitionGeneration
+                )), endpoint: chat.endpoint, runtime: chat.runtime, openTab: { (true, 1) }, stillCarriesOpenTab: { _ in true }
+            ))
+        })
+        let index = OperatorPresenceCoordinator(defaults: defaults) { carriers[$0].map { .live($0) } ?? .gone }
+        index.presentation = .init(window: { _ in nil }, ordered: { [] }, activate: { _ in }, backgroundProjects: { [] }, reopen: { _, _, _ in })
+        index.start(in: nil)
+        chats.forEach { index.refresh($0.endpoint.sessionID) }
+
+        // I'm Back wakes idle sharing chats and marks them Here.
+        let back = await index.performUIAction(.here).value
+        XCTAssertEqual(Set(back.wakes.keys), Set(chats.map(\.endpoint.sessionID)))
+        XCTAssertTrue(back.wakes.values.allSatisfy { $0 == "requested" })
+        try await AsyncTestWait.waitUntil("I'm Back announcements dispatch") { @MainActor in
+            sent.count == 2 && index.records.values.allSatisfy { $0.pending == nil }
+        }
+        XCTAssertEqual(Set(index.records.values.map(\.state)), ["here"])
+        XCTAssertTrue(sent.allSatisfy { $0.announcement.state == .here && $0.announcement.origin == .global })
+
+        // I'm Away marks all sharing chats Away silently without waking agents or fronting windows.
+        sent.removeAll()
+        let away = await index.performUIAction(.away).value
+        XCTAssertEqual(Set(away.wakes.keys), Set(chats.map(\.endpoint.sessionID)))
+        XCTAssertTrue(away.wakes.values.allSatisfy { $0 == "none" })
+        XCTAssertTrue(away.fronted.isEmpty)
+        XCTAssertEqual(away.summary(.away), "Away")
+        XCTAssertEqual(Set(index.records.values.map(\.state)), ["away"])
+        XCTAssertTrue(sent.isEmpty, "UI I'm Away must not wake idle agents")
+    }
+
     func testOperatorAnnouncementRechecksPresenceAndDraftAtDispatch() async throws {
         var here = true
         var launches = 0
