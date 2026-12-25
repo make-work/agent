@@ -407,11 +407,6 @@ extension APISettingsViewModel {
         // A switch flipped during the load was left for now.
         isLoadingStoredKeys = false
         applyProviderSwitches()
-        let changed = accountsChangedDuringLoad
-        accountsChangedDuringLoad = []
-        for account in changed {
-            reloadStoredKey(in: account)
-        }
     }
 
     /// Methods to save custom models explicitly
@@ -861,17 +856,13 @@ extension APISettingsViewModel {
     func validateAndSaveKey(
         key: String,
         for provider: AIProviderType,
-        validationFunc: @escaping (_ key: String) async throws -> Bool
+        validationFunc: @escaping () async throws -> Bool
     ) async throws -> Bool {
-        let revision = await keyManager.revision(of: provider)
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         turnOn(provider.optionalFeature, connecting: provider)
-        let isValid = try await validationFunc(trimmedKey)
+        let isValid = try await validationFunc()
         if isValid {
-            // The OpenAI check has saved its key together with the address.
-            if provider != .openAI {
-                try await keyManager.saveAPIKey(trimmedKey, for: provider, unchangedSince: revision)
-            }
+            try await keyManager.saveAPIKey(trimmedKey, for: provider)
 
             switch provider {
             case .anthropic:
@@ -879,6 +870,8 @@ extension APISettingsViewModel {
                 isAnthropicKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.claudeSonnet55, reason: "api_settings.validate_key.default_seed.anthropic")
             case .openAI:
+                openAIApiKey = trimmedKey
+                isOpenAIKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.gpt6Luna, reason: "api_settings.validate_key.default_seed.openai")
             case .gemini:
                 geminiApiKey = trimmedKey
@@ -904,22 +897,18 @@ extension APISettingsViewModel {
                 deepSeekApiKey = trimmedKey
                 isDeepSeekKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.deepseekChat, reason: "api_settings.validate_key.default_seed.deepseek")
-                await updateDeepSeekModels()
             case .fireworks:
                 fireworksApiKey = trimmedKey
                 isFireworksKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.fireworksDeepseekV3p1Terminus, reason: "api_settings.validate_key.default_seed.fireworks")
-                await updateFireworksModels()
             case .grok:
                 grokApiKey = trimmedKey
                 isGrokKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.grokCodeFast1, reason: "api_settings.validate_key.default_seed.grok")
-                await updateGrokModels()
             case .groq:
                 groqApiKey = trimmedKey
                 isGroqKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.groqKimi, reason: "api_settings.validate_key.default_seed.groq")
-                await updateGroqModels()
             case .zAI:
                 invalidateCompatibleBackendTestResult(for: .glmZAI)
                 hasStoredZAIKey = true

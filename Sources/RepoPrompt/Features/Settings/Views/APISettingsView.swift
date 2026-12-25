@@ -144,15 +144,11 @@ struct APISettingsView: View {
                             },
                             deleteAction: {
                                 Task {
-                                    isLoadingOpenAIBaseURL = true
-                                    defer { isLoadingOpenAIBaseURL = false }
-                                    do {
-                                        let ok = try await viewModel.resetOpenAIBaseURL()
-                                        alertMessage = ok ? "OpenAI Base URL reset to default." : "OpenAI did not accept this key, so nothing was changed."
-                                    } catch {
-                                        alertMessage = error.asFriendlyString()
+                                    await viewModel.resetOpenAIBaseURL()
+                                    await MainActor.run {
+                                        alertMessage = "OpenAI Base URL reset to default."
+                                        showAlert = true
                                     }
-                                    showAlert = true
                                 }
                             },
                             isURL: true,
@@ -800,7 +796,7 @@ struct APISettingsView: View {
                     let isSaved = try await viewModel.validateAndSaveKey(
                         key: viewModel.ollamaURL,
                         for: .ollama
-                    ) { _ in
+                    ) {
                         true
                     }
                     if isSaved {
@@ -845,38 +841,50 @@ struct APISettingsView: View {
 
     private func validateAndSaveAnthropicKey() {
         isLoadingAnthropic = true
-        validateAndSaveKey(key: viewModel.anthropicApiKey, for: .anthropic, validationFunc: viewModel.validateAnthropicKey)
+        validateAndSaveKey(key: viewModel.anthropicApiKey, for: .anthropic) {
+            try await viewModel.validateAnthropicKey()
+        }
     }
 
     private func validateAndSaveOpenAIKey() {
         isLoadingOpenAI = true
-        validateAndSaveKey(key: viewModel.openAIApiKey, for: .openAI, validationFunc: viewModel.validateOpenAIKey)
+        validateAndSaveKey(key: viewModel.openAIApiKey, for: .openAI) {
+            try await viewModel.validateOpenAIKey()
+        }
     }
 
     private func validateAndSaveGeminiKey() {
         isLoadingGemini = true
-        validateAndSaveKey(key: viewModel.geminiApiKey, for: .gemini, validationFunc: viewModel.validateGeminiKey)
+        validateAndSaveKey(key: viewModel.geminiApiKey, for: .gemini) {
+            try await viewModel.validateGeminiKey()
+        }
     }
 
     private func validateAndSaveDeepSeekKey() {
         isLoadingDeepSeek = true
-        validateAndSaveKey(key: viewModel.deepSeekApiKey, for: .deepseek, validationFunc: viewModel.validateDeepSeekKey)
+        validateAndSaveKey(key: viewModel.deepSeekApiKey, for: .deepseek) {
+            try await viewModel.validateDeepSeekKey()
+        }
     }
 
     private func validateAndSaveFireworksKey() {
         isLoadingFireworks = true
-        validateAndSaveKey(key: viewModel.fireworksApiKey, for: .fireworks, validationFunc: viewModel.validateFireworksKey)
+        validateAndSaveKey(key: viewModel.fireworksApiKey, for: .fireworks) {
+            try await viewModel.validateFireworksKey()
+        }
     }
 
     private func validateAndSaveGrokKey() {
         isLoadingGrok = true
-        validateAndSaveKey(key: viewModel.grokApiKey, for: .grok, validationFunc: viewModel.validateGrokKey)
+        validateAndSaveKey(key: viewModel.grokApiKey, for: .grok) {
+            try await viewModel.validateGrokKey()
+        }
     }
 
     private func validateAndSaveKey(
         key: String,
         for providerType: AIProviderType,
-        validationFunc: @escaping (String) async throws -> Bool
+        validationFunc: @escaping () async throws -> Bool
     ) {
         Task {
             do {
@@ -944,7 +952,9 @@ struct APISettingsView: View {
 
     private func validateAndSaveGroqKey() {
         isLoadingGroq = true
-        validateAndSaveKey(key: viewModel.groqApiKey, for: .groq, validationFunc: viewModel.validateGroqKey)
+        validateAndSaveKey(key: viewModel.groqApiKey, for: .groq) {
+            try await viewModel.validateGroqKey()
+        }
     }
 
     private func deleteGroqKey() {
@@ -953,7 +963,9 @@ struct APISettingsView: View {
 
     private func validateAndSaveZAIKey() {
         isLoadingZAI = true
-        validateAndSaveKey(key: viewModel.zaiApiKey, for: .zAI, validationFunc: viewModel.validateZAIKey)
+        validateAndSaveKey(key: viewModel.zaiApiKey, for: .zAI) {
+            try await viewModel.validateZAIKey()
+        }
     }
 
     private func deleteZAIKey() {

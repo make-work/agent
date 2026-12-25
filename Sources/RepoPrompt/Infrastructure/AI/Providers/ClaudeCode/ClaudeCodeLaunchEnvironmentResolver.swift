@@ -2,7 +2,6 @@ import Foundation
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
-import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 
 /// Core facade for GLM/Z.ai Claude-compatible helpers.
@@ -97,19 +96,20 @@ struct ClaudeCodeLaunchEnvironmentResolver: ClaudeCodeLaunchEnvironmentResolving
     typealias ZAIKeyProvider = @Sendable () async throws -> String?
     typealias BackendSecretProvider = @Sendable (_ backendID: ClaudeCodeCompatibleBackendID) async throws -> String?
 
-    private let zaiKeyProvider: @Sendable (KeychainAccessMode) async throws -> String?
-    private let backendSecretProvider: @Sendable (ClaudeCodeCompatibleBackendID, KeychainAccessMode) async throws -> String?
+    private let zaiKeyProvider: ZAIKeyProvider
+    private let backendSecretProvider: BackendSecretProvider
     private let backendStore: ClaudeCodeCompatibleBackendStore
 
     init(backendStore: ClaudeCodeCompatibleBackendStore = .shared) {
-        zaiKeyProvider = { accessMode in
+        let store = backendStore
+        zaiKeyProvider = {
             // A manager kept here would not see a key saved later in Settings.
-            try await KeyManager().getAPIKey(for: .zAI, accessMode: accessMode)
+            try await KeyManager().getAPIKey(for: .zAI)
         }
-        backendSecretProvider = { id, accessMode in
-            try await backendStore.secret(for: id, accessMode: accessMode)
+        backendSecretProvider = { id in
+            try await store.secret(for: id)
         }
-        self.backendStore = backendStore
+        self.backendStore = store
     }
 
     init(
@@ -117,10 +117,10 @@ struct ClaudeCodeLaunchEnvironmentResolver: ClaudeCodeLaunchEnvironmentResolving
         backendSecretProvider: BackendSecretProvider? = nil,
         backendStore: ClaudeCodeCompatibleBackendStore = .shared
     ) {
-        self.zaiKeyProvider = { _ in try await zaiKeyProvider() }
-        self.backendSecretProvider = { id, accessMode in
-            if let backendSecretProvider { return try await backendSecretProvider(id) }
-            return try await backendStore.secret(for: id, accessMode: accessMode)
+        let store = backendStore
+        self.zaiKeyProvider = zaiKeyProvider
+        self.backendSecretProvider = backendSecretProvider ?? { id in
+            try await store.secret(for: id)
         }
         self.backendStore = store
     }
@@ -129,37 +129,13 @@ struct ClaudeCodeLaunchEnvironmentResolver: ClaudeCodeLaunchEnvironmentResolving
         variant: ClaudeCodeRuntimeVariant,
         requestedModel: String?
     ) async throws -> ClaudeCompatiblePluginLaunchEnvironment {
-        try await resolve(variant: variant, requestedModel: requestedModel, accessMode: .interactive)
-    }
-
-    func resolveWithoutPrompt(
-        variant: ClaudeCodeRuntimeVariant,
-        requestedModel: String?
-    ) async throws -> ClaudeCompatiblePluginLaunchEnvironment {
-        try await resolve(
+        try GlobalSettingsStore.sharedOptionalFeatures().require(variant.agentKind.optionalFeature)
+        return try await ClaudeCompatibleProviderRuntimeBridge.resolveLaunchEnvironment(
             variant: variant,
             requestedModel: requestedModel,
-            accessMode: .nonInteractive(reason: .backgroundAvailabilityCheck)
+            backendConfigProvider: { backendStore.config(for: $0) },
+            zaiKeyProvider: zaiKeyProvider,
+            backendSecretProvider: backendSecretProvider
         )
-    }
-
-    private func resolve(
-        variant: ClaudeCodeRuntimeVariant,
-        requestedModel: String?,
-        accessMode: KeychainAccessMode
-    ) async throws -> ClaudeCompatiblePluginLaunchEnvironment {
-        try GlobalSettingsStore.sharedOptionalFeatures().require(variant.agentKind.optionalFeature)
-        while true {
-            let address = variant.compatibleBackendID.map { backendStore.config(for: $0).baseURL }
-            let environment = try await ClaudeCompatibleProviderRuntimeBridge.resolveLaunchEnvironment(
-                variant: variant,
-                requestedModel: requestedModel,
-                backendConfigProvider: { backendStore.config(for: $0) },
-                zaiKeyProvider: { try await zaiKeyProvider(accessMode) },
-                backendSecretProvider: { try await backendSecretProvider($0, accessMode) }
-            )
-            // A changed address can mean the old key with the new address, so start over.
-            if address == variant.compatibleBackendID.map({ backendStore.config(for: $0).baseURL }) { return environment }
-        }
     }
 }

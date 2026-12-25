@@ -240,7 +240,6 @@ public class APISettingsViewModel: ObservableObject {
     var appliedProviders: Set<OptionalFeature> = []
     /// Switches flipped while stored keys load are applied when the load ends.
     var isLoadingStoredKeys = false
-    var accountsChangedDuringLoad: Set<SecureStorageAccount> = []
     var agentAvailabilityCancellable: AnyCancellable?
 
     /// Current Claude Code-compatible backend configurations (GLM/Z.ai, Kimi, Custom), keyed by backend ID.
@@ -255,7 +254,7 @@ public class APISettingsViewModel: ObservableObject {
     @Published var compatibleBackendSecretPresence: [ClaudeCodeCompatibleBackendID: Bool] = [:]
     @Published private(set) var compatibleBackendLastTestResult: [ClaudeCodeCompatibleBackendID: ClaudeCompatibleBackendTestResult] = [:]
 
-    let compatibleBackendStore: ClaudeCodeCompatibleBackendStore
+    let compatibleBackendStore: ClaudeCodeCompatibleBackendStore = .shared
 
     let defaultZAIModels = ["glm-5.2", "glm-5.1", "glm-5", "glm-5-turbo", "glm-4.7", "glm-4.7-flash", "glm-4.6", "glm-4.5", "glm-4.5-air", "glm-4.5-flash"]
 
@@ -671,13 +670,11 @@ public class APISettingsViewModel: ObservableObject {
         antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
         antigravityCLIInstalledProvider: (@MainActor () -> Bool)? = nil,
         devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
-        featureSettings: GlobalSettingsStore = .shared,
-        compatibleBackendStore: ClaudeCodeCompatibleBackendStore = .shared
+        featureSettings: GlobalSettingsStore = .shared
     ) {
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
         self.featureSettings = featureSettings
-        self.compatibleBackendStore = compatibleBackendStore
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
         self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
@@ -691,7 +688,6 @@ public class APISettingsViewModel: ObservableObject {
         appliedProviders = providersOn
         installCLIConnectionObservers()
         installProviderSwitchObserver()
-        installStoredKeyObserver()
         if antigravityCLIInstalledProvider != nil || antigravityRuntimeInstalledProvider != nil || devinRuntimeInstalledProvider != nil {
             let standalone = antigravityCLIInstalledProvider?() ?? false
             let devin = isOn(.devin) && devinRuntimeInstalledProvider?() ?? false

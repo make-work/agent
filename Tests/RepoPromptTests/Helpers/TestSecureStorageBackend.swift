@@ -19,8 +19,6 @@ final class TestSecureStorageBackend: SecureKeyValueStorageBackend, @unchecked S
     var saveErrors: [SecureStorageAccount: KeychainService.KeychainError] = [:]
     var deleteErrors: [SecureStorageAccount: KeychainService.KeychainError] = [:]
     var savedValueOverride: String?
-    /// Runs just before a value is written.
-    var beforeSave: (() -> Void)?
 
     private var values: [String: String]
     private(set) var calls: [Call] = []
@@ -34,7 +32,6 @@ final class TestSecureStorageBackend: SecureKeyValueStorageBackend, @unchecked S
         try withLock {
             let account = try account(for: key)
             calls.append(Call(operation: .save, account: account, accessMode: accessMode))
-            beforeSave?()
             if let error = saveErrors[account] { throw error }
             values[key] = savedValueOverride ?? value
         }

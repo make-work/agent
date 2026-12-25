@@ -3,7 +3,7 @@ import RepoPromptAIContracts
 import RepoPromptHTTPProviders
 
 struct CustomProviderConfiguration: Codable {
-    var url: String
+    let url: String
     let defaultModel: String
     let headers: [String: String]
     let name: String
@@ -75,31 +75,15 @@ struct CustomProviderConfiguration: Codable {
         UserDefaults.standard.set(data, forKey: "CustomProviderConfig")
     }
 
-    /// If the key can't be written, the endpoint stays too: an old key must not go to a new endpoint.
-    /// Throws if the provider changed since `revision`.
-    static func save(
-        _ config: CustomProviderConfiguration, apiKey: String, keyManager: KeyManager, unchangedSince revision: Int? = nil
-    ) async throws {
+    /// Writes the key first: if that fails, the old key must not be left with a new endpoint.
+    static func save(_ config: CustomProviderConfiguration, apiKey: String, keyManager: KeyManager) async throws {
         try ProviderEndpointConsent.validate(config.url, credentialBearing: ProviderEndpointConsent.hasCredentials(apiKey: apiKey, customHeaders: config.headers), consentEndpoint: config.httpCredentialConsentEndpoint)
-        let data = try JSONEncoder().encode(config)
         if apiKey.isEmpty {
-            try await keyManager.deleteAPIKey(for: .customProvider, unchangedSince: revision) { deleteKey in
-                try deleteKey()
-                UserDefaults.standard.set(data, forKey: "CustomProviderConfig")
-            }
-            return
+            try await keyManager.deleteAPIKey(for: .customProvider)
+        } else {
+            try await keyManager.saveAPIKey(apiKey, for: .customProvider)
         }
-        var interrupted = config
-        interrupted.url = AIProviderFactory.interruptedAddress
-        let meanwhile = try JSONEncoder().encode(interrupted)
-        try await keyManager.saveAPIKey(apiKey, for: .customProvider, unchangedSince: revision) { writeKey in
-            if AIProviderFactory.storedAddress(for: .customProvider) == config.url {
-                try writeKey()
-                UserDefaults.standard.set(data, forKey: "CustomProviderConfig")
-            } else {
-                try AIProviderFactory.replaceAddress(in: "CustomProviderConfig", with: data, meanwhile: meanwhile, writeKey: writeKey)
-            }
-        }
+        try save(config)
     }
 
     static func revokeHTTPConsent(defaults: UserDefaults = .standard) throws {

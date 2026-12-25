@@ -25,38 +25,6 @@ extension AgentProviderKind {
 }
 
 class AIProviderFactory {
-    /// Where the provider's key is sent, for the providers whose address the user can change.
-    static func storedAddress(for providerType: AIProviderType) -> String? {
-        switch providerType {
-        case .openAI: UserDefaults.standard.string(forKey: "customBaseURLOpenAI")
-        case .customProvider: (try? CustomProviderConfiguration.load())?.url
-        default: nil
-        }
-    }
-
-    /// Stands in for an address while its key is replaced. The Keychain and the preferences can't be
-    /// written in one step. If the app stops in between, the key goes to this name, which never exists
-    /// (RFC 6761), until the user saves again. Older versions read it as an ordinary address.
-    static let interruptedAddress = "https://save-interrupted.invalid"
-
-    /// Writes a key while the preference with its address holds `meanwhile`, then stores `new`.
-    static func replaceAddress(
-        in defaultsKey: String, with new: Any, meanwhile: Any, writeKey: () throws -> Void
-    ) throws {
-        let defaults = UserDefaults.standard
-        let saved = defaults.object(forKey: defaultsKey)
-        defaults.set(meanwhile, forKey: defaultsKey)
-        // This must be on its way to disk before the key is.
-        defaults.synchronize()
-        do {
-            try writeKey()
-        } catch {
-            defaults.set(saved, forKey: defaultsKey)
-            throw error
-        }
-        defaults.set(new, forKey: defaultsKey)
-    }
-
     /// Installed once by the app composition root; Infrastructure must not construct
     /// the app-side recorder itself (that would be a wrong-way edge into Features).
     private static let perfRecorderSlot = AgentModePerfRecorderBox()

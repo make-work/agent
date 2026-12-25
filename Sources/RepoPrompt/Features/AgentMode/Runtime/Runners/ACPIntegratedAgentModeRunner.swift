@@ -227,16 +227,7 @@ final class ACPIntegratedAgentModeRunner {
             return nil
         }
         if let existingController = session.acpController {
-            var isCompatible = await existingController.isCompatibleWith(request: runRequest)
-            if isCompatible, runRequest.agentKind == .grokBuild {
-                do {
-                    let key = try await ACPAgentProviderFactory.storedGrokAPIKeyWithoutPrompt()
-                    isCompatible = await existingController.startedWithGrokKey(key)
-                } catch {
-                    // The key may have changed. A new process reads it again and may prompt for it.
-                    isCompatible = false
-                }
-            }
+            let isCompatible = await existingController.isCompatibleWith(request: runRequest)
             guard await admitExistingController(.compatibility, existingController) else { return nil }
             // A dropped, previously admitted transport cannot be adopted by the next lease.
             // Probe before the existing reusability fence, even when no evidence is found.

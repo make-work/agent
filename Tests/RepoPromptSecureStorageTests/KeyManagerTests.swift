@@ -1,5 +1,4 @@
 import Foundation
-import os
 @testable import RepoPromptSecureStorage
 import XCTest
 
@@ -103,73 +102,6 @@ final class KeyManagerTests: XCTestCase {
         let later = try await keys.getAPIKey(for: "openai")
         XCTAssertEqual(first, "new-value")
         XCTAssertEqual(later, "new-value")
-    }
-
-    func testChangesNameOnlyTheAccountAndMoveTheAddressWithTheKey() async throws {
-        let backend = TestSecureStorageBackend()
-        let keys = manager(backend)
-        // An entry is nil if a change carried anything besides its account.
-        let announced = OSAllocatedUnfairLock<[SecureStorageAccount?]>(initialState: [])
-        let observer = NotificationCenter.default.addObserver(forName: .storedKeyDidChange, object: keys, queue: nil) { change in
-            let details = change.userInfo ?? [:]
-            let account = details.count == 1 ? details["account"] as? SecureStorageAccount : nil
-            announced.withLock { $0.append(account) }
-        }
-        defer { NotificationCenter.default.removeObserver(observer) }
-        let addresses = OSAllocatedUnfairLock<[String]>(initialState: [])
-
-        backend.saveErrors[.openAIAPI] = .invalidOwnerEdit
-        backend.deleteErrors[.openAIAPI] = .invalidOwnerEdit
-        try? await keys.saveAPIKey("fixture-value", for: "openai") { writeKey in
-            try writeKey()
-            addresses.withLock { $0.append("refused save") }
-        }
-        try? await keys.deleteAPIKey(for: "openai") { deleteKey in
-            try deleteKey()
-            addresses.withLock { $0.append("refused delete") }
-        }
-        XCTAssertEqual(announced.withLock { $0 }, [], "Nothing changed")
-        XCTAssertEqual(addresses.withLock { $0 }, [])
-
-        backend.saveErrors = [:]
-        backend.deleteErrors = [:]
-        try await keys.saveAPIKey("fixture-value", for: "openai") { writeKey in
-            try writeKey()
-            addresses.withLock { $0.append("save") }
-        }
-        try await keys.deleteAPIKey(for: "openai") { deleteKey in
-            try deleteKey()
-            addresses.withLock { $0.append("delete") }
-        }
-        try await keys.changeAddress(for: "openai") { addresses.withLock { $0.append("address") } }
-        await keys.forgetAll()
-        XCTAssertEqual(announced.withLock { $0 }, Array(repeating: .openAIAPI, count: 4))
-        XCTAssertEqual(addresses.withLock { $0 }, ["save", "delete", "address"])
-    }
-
-    func testAnOvertakenSaveChangesNothing() async throws {
-        let backend = TestSecureStorageBackend(values: [.openAIAPI: "old-value"])
-        let keys = manager(backend)
-        let revision = await keys.revision(of: "openai")
-        try await keys.deleteAPIKey(for: "openai")
-
-        for attempt in ["save", "address"] {
-            do {
-                if attempt == "save" {
-                    try await keys.saveAPIKey("tested-value", for: "openai", unchangedSince: revision)
-                } else {
-                    try await keys.changeAddress(for: "openai", unchangedSince: revision) { XCTFail("Must not run") }
-                }
-                XCTFail("The \(attempt) was overtaken by the deletion")
-            } catch {
-                XCTAssertTrue(error is StoredKeyChangedError, attempt)
-            }
-        }
-        XCTAssertNil(backend.value(for: .openAIAPI))
-
-        let current = await keys.revision(of: "openai")
-        try await keys.saveAPIKey("tested-value", for: "openai", unchangedSince: current)
-        XCTAssertEqual(backend.value(for: .openAIAPI), "tested-value")
     }
 
     func testRepairedKeyIsReadAfterForgetting() async throws {

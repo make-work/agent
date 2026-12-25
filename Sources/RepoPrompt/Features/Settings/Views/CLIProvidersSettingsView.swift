@@ -106,8 +106,6 @@ struct CLIProvidersSettingsView: View {
     // SEARCH-HELPER: Claude-Compatible Backends settings, Kimi API key entry, Custom backend key entry
     @State var kimiSecretInput: String = ""
     @State var customSecretInput: String = ""
-    /// Base URLs typed but not saved yet.
-    @State var backendAddressDrafts: [ClaudeCodeCompatibleBackendID: String] = [:]
     @State var isSavingKimiSecret: Bool = false
     @State var isSavingCustomSecret: Bool = false
     @State var testingCompatibleBackends: Set<ClaudeCodeCompatibleBackendID> = []

@@ -118,8 +118,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         private var configurationTestBeforeShutdownCompletion: (@Sendable () async -> Void)?
     #endif
     private var activeLaunchEnvironmentSignature: LaunchEnvironmentSignature?
-    /// The `configurationLifetime` of the last process that was given input.
-    private var lifetimeWithInput: UUID?
     private var launchAutoCompactWindowTokens: Int?
     private var flagSettingsRequestGeneration: UInt64 = 0
     private var hasCompletedInitialFlagSettings = false
@@ -458,24 +456,12 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             model: model,
             effortLevel: resolvedEffortLevel(model: model, suppliedEffortLevel: effortLevel, fallbackEffortLevel: config.effortLevel)
         )
-        // A compatible backend gets its key and address when its process starts, so before a new turn
-        // they are compared with the saved ones. A running turn finishes with what it has.
-        let comparesLaunchEnvironment = activeLaunchEnvironmentSignature?.backend != nil && !turnInFlight
         if hasActiveSession, isInitialized, !isShuttingDown,
            requestedConfiguration == selection, let proof = appliedConfigurationProof,
            proof.lifetime == configurationLifetime,
            proof.intentGeneration == latestFlagSettingsIntentGeneration,
            proof.requestGeneration == flagSettingsRequestGeneration
         {
-            guard comparesLaunchEnvironment else { return .applied(proof) }
-            let saved = try? await resolveLaunchFlagSettings(
-                model: model, effortLevel: effortLevel, forRunningProcess: true
-            ).launchEnvironment
-            guard !Task.isCancelled, hasActiveSession, !isShuttingDown, appliedConfigurationProof == proof else { return .superseded }
-            // If the check fails, only a process that has just started is known to have the saved key.
-            guard saved.map({ !liveFlagSettingsRequiresProcessRestart(for: $0) }) ?? !hasTakenInput else {
-                throw NativeAgentRuntimeConfigurationFailure(underlyingError: ControllerError.liveModelSwitchRequiresRestart)
-            }
             return .applied(proof)
         }
         // A changed desired configuration invalidates prior proof before resolution suspends.
@@ -486,13 +472,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         var requestGeneration = flagSettingsRequestGeneration
         guard hasActiveSession, !isShuttingDown else { return .notReady }
         do {
-            let resolved: (launchEnvironment: ClaudeCompatiblePluginLaunchEnvironment, request: [String: Any]?)
-            do {
-                resolved = try await resolveLaunchFlagSettings(model: model, effortLevel: effortLevel, forRunningProcess: true)
-            } catch where comparesLaunchEnvironment && hasTakenInput {
-                // The next launch reads the key again and may prompt, or reports what is wrong.
-                throw ControllerError.liveModelSwitchRequiresRestart
-            }
+            let resolved = try await resolveLaunchFlagSettings(model: model, effortLevel: effortLevel)
             guard lifetime == configurationLifetime,
                   intentGeneration == latestFlagSettingsIntentGeneration
             else { return .superseded }
@@ -615,7 +595,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         let compactConversation = text == "/compact" && !correlation.hasOutstanding
             && correlation.providerTurnID == nil && deferredCompletions.isEmpty ? sessionID : nil
         try sendLine(payload)
-        lifetimeWithInput = configurationLifetime
         correlation.register(id)
         if delivery == .cooperativeNext {
             cooperativeInputIDs.insert(id)
@@ -1050,8 +1029,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
 
     private func resolveLaunchFlagSettings(
         model: String?,
-        effortLevel suppliedEffortLevel: ClaudeCodeEffortLevel?,
-        forRunningProcess: Bool = false
+        effortLevel suppliedEffortLevel: ClaudeCodeEffortLevel?
     ) async throws -> (launchEnvironment: ClaudeCompatiblePluginLaunchEnvironment, request: [String: Any]?) {
         let hasModelSpecifier = host.hasModelSpecifier(model)
         let requestedModel = hasModelSpecifier
@@ -1062,9 +1040,10 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             suppliedEffortLevel: suppliedEffortLevel,
             fallbackEffortLevel: config.effortLevel
         )
-        let launchEnvironment = try await forRunningProcess
-            ? environmentResolver.resolveWithoutPrompt(variant: config.runtimeVariant, requestedModel: requestedModel)
-            : environmentResolver.resolve(variant: config.runtimeVariant, requestedModel: requestedModel)
+        let launchEnvironment = try await environmentResolver.resolve(
+            variant: config.runtimeVariant,
+            requestedModel: requestedModel
+        )
         let requestEffortLevel = Self.shouldSuppressEffortSettings(for: launchEnvironment)
             ? nil
             : effectiveEffortLevel
@@ -1085,10 +1064,6 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         suppliedEffortLevel
             ?? host.explicitEffortLevel(for: model)
             ?? fallbackEffortLevel
-    }
-
-    private var hasTakenInput: Bool {
-        lifetimeWithInput == configurationLifetime
     }
 
     private func liveFlagSettingsRequiresProcessRestart(for launchEnvironment: ClaudeCompatiblePluginLaunchEnvironment) -> Bool {

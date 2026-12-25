@@ -101,9 +101,3 @@ extension Error {
         }
     }
 }
-
-extension StoredKeyChangedError: FriendlyErrorRepresentable {
-    package var friendlyErrorString: String {
-        localizedDescription
-    }
-}

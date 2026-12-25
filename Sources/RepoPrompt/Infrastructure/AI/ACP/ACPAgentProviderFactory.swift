@@ -2,7 +2,6 @@ import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
-import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 
 enum ACPAgentProviderFactory {
@@ -12,16 +11,9 @@ enum ACPAgentProviderFactory {
     typealias GrokAPIKeyProvider = @Sendable () async throws -> String?
 
     /// Every Grok Build launch reads its key here, so none can start while Grok Build is switched off.
-    static let storedGrokAPIKey: GrokAPIKeyProvider = { try await readGrokAPIKey(accessMode: .interactive) }
-
-    /// For comparing with a running process. Fails where a Keychain prompt would be needed.
-    static func storedGrokAPIKeyWithoutPrompt() async throws -> String? {
-        try await readGrokAPIKey(accessMode: .nonInteractive(reason: .backgroundAvailabilityCheck))
-    }
-
-    private static func readGrokAPIKey(accessMode: KeychainAccessMode) async throws -> String? {
+    static let storedGrokAPIKey: GrokAPIKeyProvider = {
         try GlobalSettingsStore.sharedOptionalFeatures().require(.grokBuild)
-        return try await KeyManager().getAPIKey(for: .grok, accessMode: accessMode)
+        return try await KeyManager().getAPIKey(for: .grok)
     }
 
     /// - Parameter grokAPIKeyProvider: resolves the optional stored Grok (xAI) API key for

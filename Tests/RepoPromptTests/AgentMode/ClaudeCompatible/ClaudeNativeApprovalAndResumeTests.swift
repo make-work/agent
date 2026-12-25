@@ -400,86 +400,12 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         }
     }
 
-    /// A backend whose saved key can change, or become unreadable, while the process runs.
-    private actor SavedKeyResolver: ClaudeCodeLaunchEnvironmentResolving {
-        private var key: String? = "old-value"
-
-        func save(_ key: String?) {
-            self.key = key
-        }
-
-        func resolve(variant _: ClaudeCodeRuntimeVariant, requestedModel: String?) async throws -> ClaudeCompatiblePluginLaunchEnvironment {
-            guard let key else { throw ResolverError.unsupportedModel }
-            return ClaudeCompatiblePluginLaunchEnvironment(
-                effectiveModel: requestedModel, environmentOverrides: ["ANTHROPIC_AUTH_TOKEN": key], backendID: .kimi
-            )
-        }
-    }
-
-    /// What a process was doing when the next message is prepared.
-    private enum ProcessUse {
-        case justStarted, runningATurn, idle
-    }
-
-    func testProcessIsReusedOnlyIfItHasTheSavedKey() async throws {
-        let cases: [(use: ProcessUse, saved: String?, reused: Bool)] = [
-            (.idle, "old-value", true),
-            (.idle, "new-value", false),
-            (.idle, nil, false),
-            (.runningATurn, "new-value", true),
-            (.runningATurn, nil, true),
-            (.justStarted, "new-value", false),
-            // It read the key itself. Starting another process would only fail the same check again.
-            (.justStarted, nil, true)
-        ]
-        for (use, saved, reused) in cases {
-            let name = "\(use), saved: \(saved ?? "unreadable")"
-            let resolver = SavedKeyResolver()
-            let controller = applicationController(resolver: resolver)
-            await controller.test_installConfigurationTransport(initialized: true, write: { _ in })
-            let launched = try await resolver.resolve(variant: .standard, requestedModel: "A")
-            _ = await controller.test_liveFlagSettingsRequiresProcessRestart(
-                activeLaunchEnvironment: launched, nextLaunchEnvironment: launched
-            )
-            let first = try await controller.applyModelAndEffortWithProof(model: "A", effortLevel: nil)
-            guard case let .applied(proof) = first else { return XCTFail(name) }
-            if use != .justStarted {
-                _ = try await controller.sendUserMessage("message", configuration: proof)
-            }
-            if use == .idle {
-                for frame in [
-                    #"{"type":"system","subtype":"session_state_changed","session_state":"running"}"#,
-                    #"{"type":"result","subtype":"success","result":"answer"}"#,
-                    #"{"type":"system","subtype":"session_state_changed","session_state":"idle"}"#
-                ] {
-                    await controller.test_receiveConfigurationResponseLine(Data(frame.utf8))
-                }
-            }
-            let isBusy = await controller.hasTurnInFlight
-            XCTAssertEqual(isBusy, use == .runningATurn, name)
-
-            await resolver.save(saved)
-            do {
-                let next = try await controller.applyModelAndEffortWithProof(model: "A", effortLevel: nil)
-                XCTAssertTrue(reused, name)
-                XCTAssertEqual(next, first, name)
-            } catch let failure as NativeAgentRuntimeConfigurationFailure {
-                XCTAssertFalse(reused, name)
-                guard case NativeAgentRuntimeControllerError.liveModelSwitchRequiresRestart = failure.underlyingError else {
-                    return XCTFail("\(name): \(failure.underlyingError)")
-                }
-            }
-        }
-    }
-
-    private func applicationController(
-        resolver: any ClaudeCodeLaunchEnvironmentResolving = PassthroughResolver()
-    ) -> ClaudeNativeProcessSessionController {
+    private func applicationController() -> ClaudeNativeProcessSessionController {
         ClaudeNativeProcessSessionController(
             host: ClaudeNativeSessionAppHost(),
             runID: UUID(), tabID: UUID(), windowID: 1, workspacePath: nil,
             config: .discovery(commandName: "/usr/bin/false", runtimeVariant: .standard),
-            environmentResolver: resolver
+            environmentResolver: PassthroughResolver()
         )
     }
 

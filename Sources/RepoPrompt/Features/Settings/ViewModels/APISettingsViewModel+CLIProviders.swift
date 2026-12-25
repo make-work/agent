@@ -31,7 +31,7 @@ extension APISettingsViewModel {
             configs[id] = store.config(for: id)
             if id == .glmZAI {
                 presence[id] = hasStoredZAIKey
-            } else if isOn(.compatibleBackends), store.isConfigured(id) {
+            } else if isOn(.compatibleBackends) {
                 presence[id] = await store.hasSecret(for: id, accessMode: accessMode)
             } else {
                 presence[id] = false
@@ -44,9 +44,12 @@ extension APISettingsViewModel {
         await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
     }
 
-    /// Read from the store, because every edit saves the whole config and another window may have changed it.
+    /// Returns the cached config if loaded, otherwise falls back to the store snapshot. Never nil.
     func compatibleBackendConfig(for id: ClaudeCodeCompatibleBackendID) -> ClaudeCodeCompatibleBackendConfig {
-        compatibleBackendStore.config(for: id)
+        if let config = compatibleBackendConfigs[id] {
+            return config
+        }
+        return compatibleBackendStore.config(for: id)
     }
 
     @discardableResult
@@ -318,46 +321,29 @@ extension APISettingsViewModel {
         }
     }
 
-    /// Saves the address and key typed for a backend. For `.glmZAI` the key is the shared Z.ai key.
-    /// A changed address needs a key, because the saved one was entered for the old address.
+    /// Persists a Claude Code-compatible backend secret. For `.glmZAI` this shares the
+    /// `AIProviderType.zAI` key so Z.ai API Provider and GLM stay in sync.
     @MainActor
-    func saveCompatibleBackend(_ id: ClaudeCodeCompatibleBackendID, address: String, secret: String) async throws {
-        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            guard address != compatibleBackendConfig(for: id).baseURL else { return }
-            let saved = try await id == .glmZAI ? keyManager.getAPIKey(for: .zAI) : compatibleBackendStore.secret(for: id)
-            guard saved?.isEmpty ?? true else {
-                throw AIProviderError.invalidConfiguration(detail: "Enter the API key to use with this Base URL.")
-            }
-            var config = compatibleBackendConfig(for: id)
-            config.baseURL = address
-            saveCompatibleBackendConfig(config)
-            return
-        }
-
+    func saveCompatibleBackendSecret(
+        _ secret: String,
+        for id: ClaudeCodeCompatibleBackendID
+    ) async throws {
         let previousAvailability = isClaudeFamilyModelProviderAvailable
         invalidateCompatibleBackendTestResult(for: id)
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         if id == .glmZAI {
-            try await saveGLMKey(key, address: address)
-            publish(.found(key), for: .zAI)
-            turnOn(.compatibleBackends)
+            // Share the existing Z.ai API Provider key.
+            try await keyManager.saveAPIKey(trimmed, for: .zAI)
+            publish(trimmed.isEmpty ? .absent : .found(trimmed), for: .zAI)
+            if !trimmed.isEmpty { turnOn(.compatibleBackends) }
             await updateAvailableModels()
         } else {
-            try await compatibleBackendStore.saveSecret(key, address: address, for: id)
-            compatibleBackendConfigs[id] = compatibleBackendConfig(for: id)
-            compatibleBackendSecretPresence[id] = true
-            turnOn(.compatibleBackends)
+            try await compatibleBackendStore.saveSecret(trimmed, for: id)
+            compatibleBackendSecretPresence[id] = !trimmed.isEmpty
+            if !trimmed.isEmpty { turnOn(.compatibleBackends) }
             refreshAgentAvailability()
             await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
         }
-    }
-
-    func saveGLMKey(_ key: String, address: String, unchangedSince revision: Int? = nil) async throws {
-        try await keyManager.saveAPIKey(key, for: .zAI, unchangedSince: revision) { [compatibleBackendStore] writeKey in
-            try compatibleBackendStore.changeAddress(to: address, for: .glmZAI, writeKey: writeKey)
-        }
-        compatibleBackendConfigs[.glmZAI] = compatibleBackendConfig(for: .glmZAI)
     }
 
     /// Deletes the stored secret for a Claude Code-compatible backend. For `.glmZAI`
@@ -388,18 +374,12 @@ extension APISettingsViewModel {
     }
 
     /// Resets a Claude Code-compatible backend config to its preset defaults.
-    /// A saved secret is left untouched, and so is the base URL it was entered for.
+    /// Secrets are left untouched; use `deleteCompatibleBackendSecret(for:)` for those.
     @MainActor
     func resetCompatibleBackendPreset(_ id: ClaudeCodeCompatibleBackendID) {
         let previousAvailability = isClaudeFamilyModelProviderAvailable
         invalidateCompatibleBackendTestResult(for: id)
-        if compatibleBackendStore.isConfigured(id) {
-            var preset = id.defaultPreset
-            preset.baseURL = compatibleBackendConfig(for: id).baseURL
-            compatibleBackendStore.saveConfig(preset)
-        } else {
-            compatibleBackendStore.resetConfig(for: id)
-        }
+        compatibleBackendStore.resetConfig(for: id)
         compatibleBackendConfigs[id] = compatibleBackendStore.config(for: id)
         refreshAgentAvailability()
         queueClaudeFamilyModelAvailabilityRefreshIfNeeded(previousAvailability: previousAvailability)

@@ -714,12 +714,6 @@ package actor ACPAgentSessionController {
         }
     }
 
-    /// Whether the process was started with this stored key. No key and a blank key are the same.
-    package func startedWithGrokKey(_ key: String?) -> Bool {
-        let key = key?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return key == launchConfiguration.environment["XAI_API_KEY"] ?? ""
-    }
-
     package func isCompatibleWith(request: ACPRunRequest, forActiveSteering: Bool = false) -> Bool {
         guard let providerID = request.agentKind.acpProviderID,
               provider.providerID == providerID,

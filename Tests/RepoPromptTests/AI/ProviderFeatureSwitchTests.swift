@@ -591,208 +591,10 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertEqual(try CustomProviderConfiguration.load().url, new.url)
     }
 
-    // MARK: - Changed keys
-
-    func testDeletedKeyIsNotUsedForTheNextRequest() async throws {
-        preserveDefaults(Self.openAIAddressKeys)
-        Self.openAIAddressKeys.forEach(UserDefaults.standard.removeObject)
-        let settings = try makeSettings(values: [.openAIAPI: "fixture-value"])
-        let pool = DisposableProviderPool(keyManager: settings.model.keyManager)
-
-        let before = try await pool.createProvider(for: .gpt6Luna)
-        XCTAssertEqual(key(of: before), "fixture-value")
-
-        try await settings.model.keyManager.deleteAPIKey(for: .openAI)
-        let after = try await pool.createProvider(for: .gpt6Luna)
-        XCTAssertEqual(key(of: after), "")
-    }
-
-    func testChangedKeyReachesTheOtherWindows() async throws {
-        let saving = try makeSettings(on: [.openRouter])
-        let keys = saving.model.keyManager
-        let other = try makeSettings(on: [.openRouter], keyManager: keys)
-
-        await expect(other.model.$openRouterApiKey, toBecome: "fixture-value") {
-            Task { try await keys.saveAPIKey("fixture-value", for: .openRouter) }
-        }
-        XCTAssertTrue(other.model.isOpenRouterKeyValid)
-        await expect(other.model.$openRouterApiKey, toBecome: "") {
-            Task { try await saving.model.deleteKey(for: .openRouter) }
-        }
-        XCTAssertFalse(other.model.isOpenRouterKeyValid)
-    }
-
-    func testOpenAIKeyAndAddressAreSavedOnlyTogether() async throws {
-        preserveDefaults(Self.openAIAddressKeys)
-        Self.openAIAddressKeys.forEach(UserDefaults.standard.removeObject)
-        let settings = try makeSettings(values: [.openAIAPI: "old-value"])
-        let keys = settings.model.keyManager
-        func assertSaved(key: String, address: String?, _ message: String, line: UInt = #line) async throws {
-            let savedKey = try await keys.getAPIKey(for: .openAI)
-            XCTAssertEqual(savedKey, key, message, line: line)
-            XCTAssertEqual(AIProviderFactory.storedAddress(for: .openAI), address, message, line: line)
-        }
-
-        settings.model.openAIBaseURL = "https://other.example"
-        do {
-            _ = try await settings.model.validateAndSaveOpenAIBaseURL()
-            XCTFail("A saved key must not go to an address it was not tested with")
-        } catch let AIProviderError.invalidConfiguration(detail) {
-            XCTAssertFalse(detail.contains("old-value"))
-        }
-        try await assertSaved(key: "old-value", address: nil, "no key typed")
-
-        // The Keychain and the preferences can't be written together, so what an interruption between
-        // them would leave behind must not pair a key with an address it was not saved for.
-        var addressDuringWrite: String?
-        settings.storage.beforeSave = { addressDuringWrite = AIProviderFactory.storedAddress(for: .openAI) }
-        func save(_ key: String) async throws {
-            try await settings.model.saveOpenAI(
-                key: key, baseURL: "https://other.example", version: nil, consentEndpoint: nil,
-                unchangedSince: keys.revision(of: .openAI)
-            )
-        }
-
-        settings.storage.saveErrors[.openAIAPI] = .invalidOwnerEdit
-        try? await save("new-value")
-        XCTAssertEqual(addressDuringWrite, AIProviderFactory.interruptedAddress)
-        try await assertSaved(key: "old-value", address: nil, "refused write")
-
-        settings.storage.saveErrors = [:]
-        try await save("new-value")
-        XCTAssertEqual(addressDuringWrite, AIProviderFactory.interruptedAddress)
-        try await assertSaved(key: "new-value", address: "https://other.example", "saved")
-
-        try await save("newer-value")
-        XCTAssertEqual(addressDuringWrite, "https://other.example", "The address does not change")
-
-        settings.model.openAIApiKey = "newer-value"
-        do {
-            _ = try await settings.model.resetOpenAIBaseURL()
-            XCTFail("Resetting must not send the saved key to OpenAI")
-        } catch let AIProviderError.invalidConfiguration(detail) {
-            XCTAssertFalse(detail.contains("newer-value"))
-        }
-        try await assertSaved(key: "newer-value", address: "https://other.example", "reset")
-    }
-
-    func testKeyDeletedDuringItsTestStaysDeleted() async throws {
-        let settings = try makeSettings(values: [.anthropicAPI: "old-value"])
-        let keys = settings.model.keyManager
-        do {
-            _ = try await settings.model.validateAndSaveKey(key: "old-value", for: .anthropic) { _ in
-                try await keys.deleteAPIKey(for: .anthropic)
-                return true
-            }
-            XCTFail("The deletion came later, so it must win")
-        } catch {
-            XCTAssertTrue(error is StoredKeyChangedError)
-        }
-        XCTAssertNil(settings.storage.value(for: .anthropicAPI))
-    }
-
-    func testWithdrawnHTTPConsentHoldsInEveryWindow() async throws {
-        preserveDefaults(Self.openAIAddressKeys)
-        let endpoint = "http://provider.example"
-        let settings = try makeSettings(on: [.customEndpoint])
-        let keys = settings.model.keyManager
-        let other = try makeSettings(on: [.customEndpoint], keyManager: keys)
-        UserDefaults.standard.set(endpoint, forKey: "customBaseURLOpenAI")
-        UserDefaults.standard.set(endpoint, forKey: "openAIHTTPConsentEndpoint")
-        try CustomProviderConfiguration.save(.init(
-            url: endpoint, defaultModel: "test", headers: [:], name: "Custom", httpCredentialConsentEndpoint: endpoint
-        ))
-        for model in [settings.model, other.model] {
-            model.openAIBaseURL = endpoint
-            model.openAIHTTPConsentEndpoint = endpoint
-            model.loadCustomProviderConfiguration()
-            XCTAssertEqual(model.customProviderHTTPConsentEndpoint, endpoint)
-        }
-        let revision = await keys.revision(of: .openAI)
-
-        await expect(other.model.$openAIHTTPConsentEndpoint, toBecome: nil) {
-            settings.model.setOpenAIHTTPConsent(nil)
-        }
-        XCTAssertEqual(other.model.openAIBaseURL, endpoint, "Only the consent is withdrawn")
-        await expect(other.model.$customProviderHTTPConsentEndpoint, toBecome: nil) {
-            try? settings.model.setCustomProviderHTTPConsent(nil)
-        }
-
-        // A test that began before the withdrawal ends now.
-        do {
-            try await other.model.saveOpenAI(
-                key: "fixture-value", baseURL: endpoint, version: nil, consentEndpoint: endpoint, unchangedSince: revision
-            )
-            XCTFail("The save carries the withdrawn consent")
-        } catch {
-            XCTAssertTrue(error is StoredKeyChangedError)
-        }
-        XCTAssertNil(UserDefaults.standard.string(forKey: "openAIHTTPConsentEndpoint"))
-    }
-
-    // MARK: - Compatible backends
-
-    func testBackendAddressIsSavedOnlyWithItsKey() async throws {
-        let backends = try makeBackendStore()
-        let settings = try makeSettings(on: [.compatibleBackends], backendStore: backends.store)
-        let model = settings.model
-        try await model.saveCompatibleBackend(.custom, address: "https://first.example", secret: "first-value")
-
-        do {
-            try await model.saveCompatibleBackend(.custom, address: "https://second.example", secret: " ")
-            XCTFail("The saved key was entered for another address")
-        } catch AIProviderError.invalidConfiguration {}
-        XCTAssertEqual(backends.store.config(for: .custom).baseURL, "https://first.example")
-
-        var addressDuringWrite: String?
-        backends.storage.beforeSave = { addressDuringWrite = backends.store.config(for: .custom).baseURL }
-        backends.storage.saveErrors[.claudeCompatibleCustomAPIKey] = .invalidOwnerEdit
-        try? await model.saveCompatibleBackend(.custom, address: "https://second.example", secret: "second-value")
-        XCTAssertEqual(addressDuringWrite, AIProviderFactory.interruptedAddress)
-        XCTAssertEqual(backends.store.config(for: .custom).baseURL, "https://first.example")
-
-        backends.storage.saveErrors = [:]
-        try await model.saveCompatibleBackend(.custom, address: "https://second.example", secret: "second-value")
-        XCTAssertEqual(backends.store.config(for: .custom).baseURL, "https://second.example")
-        XCTAssertEqual(backends.storage.value(for: .claudeCompatibleCustomAPIKey), "second-value")
-
-        model.resetCompatibleBackendPreset(.custom)
-        XCTAssertEqual(backends.store.config(for: .custom).baseURL, "https://second.example", "The key was entered for it")
-    }
-
-    func testOnlyABackendThatWasSetUpIsReadAtLaunch() async throws {
-        let backends = try makeBackendStore()
-        let settings = try makeSettings(on: [.compatibleBackends], backendStore: backends.store)
-        await settings.model.loadCompatibleBackendState()
-        XCTAssertEqual(backends.storage.calls.count, 0)
-
-        try await backends.store.saveSecret("fixture-value", address: "https://api.example", for: .kimi)
-        await settings.model.loadCompatibleBackendState()
-        XCTAssertEqual(backends.storage.calls.filter { $0.operation == .get }.map(\.account), [.claudeCompatibleKimiAPIKey])
-        XCTAssertTrue(settings.model.compatibleBackendHasSecret(.kimi))
-    }
-
-    private func makeBackendStore() throws -> (store: ClaudeCodeCompatibleBackendStore, storage: TestSecureStorageBackend) {
-        let suiteName = "ProviderFeatureSwitchTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
-        let storage = TestSecureStorageBackend()
-        return (.init(defaults: defaults, secureService: SecureKeysService(secureStorage: storage)), storage)
-    }
-
-    private static let openAIAddressKeys = ["customBaseURLOpenAI", "customOpenAIVersionOverride", "openAIHTTPConsentEndpoint"]
-
-    /// `nil` if the provider no longer keeps its key under this name.
-    private func key(of provider: AIProvider) -> String? {
-        Mirror(reflecting: provider).children.first { $0.label == "cachedApiKey" }?.value as? String
-    }
-
     /// Every provider is switched off unless it is listed.
     private func makeSettings(
         on: Set<OptionalFeature> = [],
         values: [SecureStorageAccount: String] = [:],
-        keyManager: KeyManager? = nil,
-        backendStore: ClaudeCodeCompatibleBackendStore = .shared,
         devinInstalled: @escaping @MainActor () -> Bool = { false }
     ) throws -> Settings {
         // Loading the Z.AI key updates GLM's flag. A saved custom endpoint would be contacted.
@@ -806,7 +608,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         let (store, cleanup) = try makeStore()
         store.setFeatures(everyProvider(false).merging(on.map { ($0, true) }) { $1 })
         let storage = TestSecureStorageBackend(values: values)
-        let keys = keyManager ?? KeyManager(secureService: SecureKeysService(secureStorage: storage))
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
         let model = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keys),
             keyManager: keys,
@@ -814,8 +616,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             antigravityRuntimeInstalledProvider: { false },
             antigravityCLIInstalledProvider: { false },
             devinRuntimeInstalledProvider: devinInstalled,
-            featureSettings: store,
-            compatibleBackendStore: backendStore
+            featureSettings: store
         )
         addTeardownBlock { @MainActor in
             model.prepareForWindowClose()
