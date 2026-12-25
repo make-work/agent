@@ -120,6 +120,24 @@
             XCTAssertFalse(first.binding(for: control, fallback: .constant(true)).wrappedValue)
         }
 
+        func testLongAssistantResponsesStayExpandedByDefaultWhenNotRecent() {
+            let body = (1 ... 24).map { "Line \($0) of the user-facing assistant reply." }.joined(separator: "\n")
+            let items: [AgentChatItem] = [
+                .assistant(body, sequenceIndex: 1, isStreaming: false),
+                .assistantInline(body, sequenceIndex: 2)
+            ]
+            for item in items {
+                let olderBubble = AgentMessageBubble(item: item, windowID: 0, recentAssistantItemIDs: [])
+                let recentBubble = AgentMessageBubble(item: item, windowID: 0, recentAssistantItemIDs: [item.id])
+                XCTAssertFalse(olderBubble.shouldShowCollapsedAssistantView)
+                XCTAssertFalse(recentBubble.shouldShowCollapsedAssistantView)
+
+                let olderHost = NSHostingView(rootView: olderBubble.frame(width: 620))
+                let recentHost = NSHostingView(rootView: recentBubble.frame(width: 620))
+                XCTAssertEqual(olderHost.fittingSize.height, recentHost.fittingSize.height, accuracy: 0.5)
+            }
+        }
+
         func testRemovingSessionClearsOnlyItsDisclosureChoices() {
             let vm = AgentModeViewModel(testWindowID: -995, codexControllerFactory: { _, _, _, _, _, _ in
                 preconditionFailure("This test never starts a provider")

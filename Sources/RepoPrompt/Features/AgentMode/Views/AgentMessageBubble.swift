@@ -345,51 +345,18 @@ struct AgentMessageBubble: View {
 
     @ViewBuilder
     private var assistantContent: some View {
-        if shouldShowCollapsedAssistantView {
-            CollapsibleAssistantTranscriptContent(
-                text: item.text,
-                bareURLLinkificationPolicy: .httpHTTPSOnly
-            )
-        } else {
-            MarkdownTextView(
-                text: item.text,
-                isMarkdown: true,
-                allowInteraction: true,
-                bareURLLinkificationPolicy: .httpHTTPSOnly,
-                suppressBareLinksTouchingEndBoundary: item.isStreaming,
-                renderCadence: item.isStreaming ? .streamingCoalesced : .immediate
-            )
-        }
+        MarkdownTextView(
+            text: item.text,
+            isMarkdown: true,
+            allowInteraction: true,
+            bareURLLinkificationPolicy: .httpHTTPSOnly,
+            suppressBareLinksTouchingEndBoundary: item.isStreaming,
+            renderCadence: item.isStreaming ? .streamingCoalesced : .immediate
+        )
     }
 
-    private var shouldShowCollapsedAssistantView: Bool {
-        guard item.kind == .assistant || item.kind == .assistantInline else { return false }
-        guard !item.isStreaming else { return false }
-        guard !recentAssistantItemIDs.contains(item.id) else { return false }
-        guard item.attachments.isEmpty, item.taggedFileAttachments.isEmpty, item.workflow == nil else { return false }
-        let lineLimit = 10
-        #if DEBUG
-            let diagnosticsStartMS = AgentTextDerivationPerfDiagnostics.start()
-        #endif
-        let boundedLineCount = AgentAssistantLineDerivation.lineCount(upTo: lineLimit, in: item.text)
-        let needsCollapse = !boundedLineCount.isExact || boundedLineCount.count > lineLimit
-        #if DEBUG
-            AgentTextDerivationPerfDiagnostics.record(
-                source: .assistantCollapseCheck,
-                startMS: diagnosticsStartMS,
-                text: item.text,
-                lineCount: boundedLineCount.count,
-                previewLineCount: lineLimit,
-                needsCollapse: needsCollapse,
-                expanded: false,
-                didSplitFullArray: false,
-                fields: [
-                    "isStreaming": String(item.isStreaming),
-                    "lineCountIsExact": String(boundedLineCount.isExact)
-                ]
-            )
-        #endif
-        return needsCollapse
+    var shouldShowCollapsedAssistantView: Bool {
+        false
     }
 
     // MARK: - Ask User Question Views
