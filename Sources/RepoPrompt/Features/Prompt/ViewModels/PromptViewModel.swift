@@ -123,7 +123,6 @@ class PromptViewModel: ObservableObject {
     @Published var instructionsHeight: CGFloat = 300
     @Published private(set) var activeFilesTab: FilesTab = .selected
     var filesTabSelection: FilesTabSelection = .followDefault
-    @Published var selectedFileForPreview: FileViewModel?
 
     // MARK: - Files Tab Selection
 

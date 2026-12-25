@@ -5,34 +5,6 @@ import XCTest
 
 @MainActor
 final class GitViewModelSelectionClearTests: XCTestCase {
-    func testClearSelectedChangedFilesPreservesSelectedFileThatBecameClean() async {
-        let fixture = makeFixture()
-        let gitViewModel = makeGitViewModel(fixture: fixture)
-        fixture.fileManager.selectPath(fixture.targetA.file.fullPath, kind: nil)
-        fixture.fileManager.selectPath(fixture.targetB.file.fullPath, kind: nil)
-        fixture.fileManager.selectPath(fixture.unrelated.file.fullPath, kind: nil)
-
-        await publishStatus(
-            changedFiles: [fixture.targetA],
-            generation: 1,
-            fixture: fixture,
-            gitViewModel: gitViewModel
-        )
-        await publishStatus(
-            changedFiles: [fixture.targetB],
-            generation: 2,
-            fixture: fixture,
-            gitViewModel: gitViewModel
-        )
-
-        await gitViewModel.clearSelectedChangedFilesFromFileManager()
-
-        XCTAssertEqual(
-            selectedPaths(in: fixture.fileManager),
-            [fixture.targetA.file.fullPath, fixture.unrelated.file.fullPath]
-        )
-    }
-
     func testEmptyGitStatusClearsTrackedSelectedChangedPaths() async {
         let fixture = makeFixture()
         let gitViewModel = makeGitViewModel(fixture: fixture)
@@ -133,10 +105,6 @@ final class GitViewModelSelectionClearTests: XCTestCase {
             generation: generation
         )
         await gitViewModel.test_applyStatusSnapshot(snapshot)
-    }
-
-    private func selectedPaths(in fileManager: WorkspaceFilesViewModel) -> Set<String> {
-        Set(fileManager.selectedFiles.map(\.fullPath))
     }
 
     private func makeFixture() -> (

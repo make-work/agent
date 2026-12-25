@@ -8,22 +8,6 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import SwiftUI
 
-enum GitArtifactPublishError: LocalizedError {
-    case noActiveWorkspace
-    case noGitRepository
-    case noDiffModeSelected
-    case noFilesSelected
-
-    var errorDescription: String? {
-        switch self {
-        case .noActiveWorkspace: "No active workspace"
-        case .noGitRepository: "No git repository found"
-        case .noDiffModeSelected: "No diff mode selected"
-        case .noFilesSelected: "No changed files selected"
-        }
-    }
-}
-
 @MainActor
 enum FilesTabSelection: Equatable {
     case followDefault
