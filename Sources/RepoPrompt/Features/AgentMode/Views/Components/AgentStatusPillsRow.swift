@@ -13,9 +13,7 @@ struct AgentStatusPillsRow: View {
     let computerUse: AgentComputerUseComposerProps
     let computerUseTarget: AgentComposerSubmitTarget?
     let toggleComputerUse: (UUID, ObjectIdentifier) async -> Void
-    let openContextDrawerFiles: () -> Void
     let oracleViewModel: OracleViewModel?
-    let promptManager: PromptViewModel?
     let selectionCoordinator: WorkspaceSelectionCoordinator?
     let runtimeVM: AgentRuntimeSidebarViewModel?
     let windowID: Int
@@ -41,13 +39,6 @@ struct AgentStatusPillsRow: View {
                 "agentDecisionsSection": section
             ]
         )
-    }
-
-    private var contextSummary: String {
-        guard !subject.isDraft, let tabID = snapshot.currentTabID, let selectionCoordinator else { return "Context" }
-        let selection = selectionCoordinator.selectionSnapshot(for: tabID, flushPendingUIIfActive: false)
-        guard let selection else { return "Context" }
-        return AgentContextFileCodemapCountSummary.selectionDisplayText(from: AgentContextExportResolver.selectionSummary(for: selection.selection)).compact
     }
 
     var body: some View {
@@ -124,11 +115,7 @@ struct AgentStatusPillsRow: View {
                 AgentInterviewPill(
                     isOn: snapshot.interviewFirst,
                     onToggle: {
-                        if subject.isCurrent {
-                            agentModeVM?.toggleInterviewFirst()
-                        } else {
-                            openContextDrawerFiles()
-                        }
+                        if subject.isCurrent { agentModeVM?.toggleInterviewFirst() }
                     }
                 )
             }
@@ -140,11 +127,7 @@ struct AgentStatusPillsRow: View {
                         viewModel: agentModeVM,
                         canRepromptDraft: subject.isCurrent,
                         setEnabled: { enabled in
-                            if subject.isCurrent {
-                                agentModeVM.setRepromptEnabled(enabled)
-                            } else {
-                                openContextDrawerFiles()
-                            }
+                            if subject.isCurrent { agentModeVM.setRepromptEnabled(enabled) }
                         },
                         openSettings: {
                             NotificationCenter.default.post(name: .showAgentModelsSettingsTab, object: nil, userInfo: ["windowID": windowID])
@@ -214,7 +197,7 @@ struct AgentStatusPillsRow: View {
 
     private var trailingPills: some View {
         HStack(spacing: 6) {
-            if subject.isCurrent, let oracleViewModel, let promptManager, let selectionCoordinator, let runtimeVM, let agentModeVM {
+            if subject.isCurrent, let oracleViewModel, let selectionCoordinator, let runtimeVM, let agentModeVM {
                 AgentOraclePill(
                     oracleViewModel: oracleViewModel,
                     windowID: windowID,
@@ -224,45 +207,15 @@ struct AgentStatusPillsRow: View {
                 )
 
                 AgentContextPill(
-                    promptManager: promptManager,
-                    openContextDrawerFiles: openContextDrawerFiles,
                     selectionCoordinator: selectionCoordinator,
                     runtimeVM: runtimeVM,
                     currentTabID: snapshot.currentTabID,
-                    activeAgentSessionID: snapshot.activeAgentSessionID,
                     codexWindow: snapshot.codexWindow,
                     setCodexWindow: { selection, target in
                         agentModeVM.setCodexContextWindow(selection, for: target)
-                    },
-                    worktreeBindingsProvider: { sessionID, tabID in
-                        agentModeVM.worktreeBindings(forAgentSessionID: sessionID, tabID: tabID)
                     }
                 )
-            } else {
-                AgentWorkspaceContextPill(title: "Oracle", systemImage: "brain", action: openContextDrawerFiles)
-                AgentWorkspaceContextPill(title: contextSummary, systemImage: "square.stack.3d.up", action: openContextDrawerFiles)
             }
         }
-    }
-}
-
-/// The normal context-chip chrome with an explicit workspace-open action when the owning
-/// window's context/Oracle editor cannot be embedded for a non-current subject.
-struct AgentWorkspaceContextPill: View {
-    let title: String
-    let systemImage: String
-    let action: () -> Void
-    @ObservedObject private var fonts = FontScaleManager.shared
-    var body: some View {
-        Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .font(fonts.preset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, AgentPillMetrics.horizontalPadding())
-                .frame(height: AgentPillMetrics.height())
-                .background(.ultraThinMaterial)
-                .clipShape(RoundedRectangle(cornerRadius: AgentPillMetrics.cornerRadius(), style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: AgentPillMetrics.cornerRadius(), style: .continuous).stroke(Color.secondary.opacity(0.15), lineWidth: 0.5))
-        }.buttonStyle(.plain).hoverTooltip("Open this project/session in its workspace to use \(title)", .top)
     }
 }

@@ -196,7 +196,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertFalse(vm.ui.composer.props.areModelControlsDisabled)
                     let makeInput: (Binding<Bool>) -> AgentInputBar = { resetTrigger in AgentInputBar(
                         agentModeVM: vm, composerUI: vm.ui.composer, statusPillsUI: vm.ui.statusPills,
-                        openContextDrawerFiles: {}, oracleViewModel: fixture.window.oracleViewModel,
+                        oracleViewModel: fixture.window.oracleViewModel,
                         promptManager: fixture.window.promptManager, workspaceSearchService: fixture.window.workspaceSearchService,
                         selectionCoordinator: fixture.window.selectionCoordinator, runtimeVM: AgentRuntimeSidebarViewModel(),
                         windowID: fixture.window.windowID, currentTabID: session.tabID,
@@ -360,7 +360,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertNil(vm.sessions[session.tabID])
                 let input = AgentInputBar(
                     agentModeVM: vm, composerUI: vm.ui.composer, statusPillsUI: vm.ui.statusPills,
-                    openContextDrawerFiles: {}, oracleViewModel: fixture.window.oracleViewModel,
+                    oracleViewModel: fixture.window.oracleViewModel,
                     promptManager: fixture.window.promptManager, workspaceSearchService: fixture.window.workspaceSearchService,
                     selectionCoordinator: fixture.window.selectionCoordinator, runtimeVM: AgentRuntimeSidebarViewModel(),
                     windowID: fixture.window.windowID, currentTabID: session.tabID,
@@ -486,12 +486,12 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let hosted: (Binding<Bool>) -> AgentInputBar = { reset in
                     AgentInputBar(
                         agentModeVM: vm, composerUI: ui, statusPillsUI: pills,
-                        openContextDrawerFiles: {}, oracleViewModel: fixture.window.oracleViewModel,
+                        oracleViewModel: fixture.window.oracleViewModel,
                         promptManager: fixture.window.promptManager, workspaceSearchService: fixture.window.workspaceSearchService,
                         selectionCoordinator: fixture.window.selectionCoordinator, runtimeVM: vm.ui.runtimeMetrics.runtimeVM,
                         windowID: fixture.window.windowID, currentTabID: session.tabID, subject: subject,
                         actionsOverride: AgentComposerActions.make(vm: vm, subject: subject, composerUI: ui, windowID: fixture.window.windowID),
-                        projectChip: AnyView(AgentWorkspaceContextPill(title: "Fixture project", systemImage: "folder", action: {})),
+                        projectChip: AnyView(Text("Fixture project")),
                         resetTextFieldTrigger: reset, composerBottomInset: .constant(0), transcriptBottomClearance: .constant(0)
                     )
                 }

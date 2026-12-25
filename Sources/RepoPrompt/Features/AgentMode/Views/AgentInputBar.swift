@@ -241,7 +241,6 @@ struct AgentInputBar: View {
             computerUseTarget: composerUI.props.submitTarget,
             toggleComputerUse: composerActions.toggleComputerUse,
             oracleViewModel: oracleViewModel,
-            promptManager: promptManager,
             selectionCoordinator: selectionCoordinator,
             runtimeVM: runtimeVM,
             windowID: windowID,
