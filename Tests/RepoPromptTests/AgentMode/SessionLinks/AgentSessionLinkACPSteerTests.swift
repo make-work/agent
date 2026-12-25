@@ -1994,6 +1994,34 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         try await assertAgentsMapRecoveryAfterRestart("Withdraw", in: session)
     }
 
+    func testArchivingARunningChatKeepsWaitingMessagesOnlyInItsFile() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session, model = fixture.viewModel
+        model.submitUserTurn(text: "Original", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        var saved: AgentSession?
+        let directory = fixture.directory
+        model.test_setAgentSessionSaver { chat, _, _ in
+            saved = chat
+            return directory.appendingPathComponent("\(chat.id).json")
+        }
+        try await queueDirectSend("From Map", in: fixture)
+        XCTAssertEqual(model.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "From chat"), .queued)
+
+        var workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+        let decision = await model.preflightComposeTabsRemoval([session.tabID], reason: .stash, workspaceID: workspace.id)
+        guard case .proceed = decision else { return XCTFail("The archive save failed: \(decision)") }
+        workspace.composeTabs.removeAll { $0.id == session.tabID }
+        fixture.manager.workspaces = [workspace]
+        fixture.manager.activeWorkspace = workspace
+        _ = await model.handleComposeTabsDidRemove([session.tabID], reason: .stash, workspaceID: workspace.id)
+
+        XCTAssertFalse(session.runState.isActive)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertEqual(saved?.pendingComposerQueueRecovery?.map(\.text), ["From chat", "From Map"])
+        XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "", "Reopening adds the saved queue to this text")
+    }
+
     func testQuitParksDirectSendOnceBeforeCancellingTheRun() async throws {
         let fixture = try await makeRealFixture(providerID: .antigravity)
         let session = fixture.session
