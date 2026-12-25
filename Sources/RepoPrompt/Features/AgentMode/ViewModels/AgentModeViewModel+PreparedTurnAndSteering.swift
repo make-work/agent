@@ -673,7 +673,7 @@ extension AgentModeViewModel {
             {
                 Task { @MainActor [weak self, weak session] in
                     guard let self, let session, let mcpServer else { return }
-                    await mcpServer.wakeAgentRunWaitersOwnedByActiveRun(
+                    await mcpServer.routeResources.toolExecutionRuntime.wakeAgentRunWaitersOwnedByActiveRun(
                         runID: steeringOriginIdentity.runID,
                         source: "manual-active-submit-parent-run",
                         steeringMessage: steeringMessage,

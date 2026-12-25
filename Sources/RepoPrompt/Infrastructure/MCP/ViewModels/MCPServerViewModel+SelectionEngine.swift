@@ -50,7 +50,6 @@ extension MCPServerViewModel {
     /// Selects what an outside app just read, before its reply returns. `tab` is the one the read
     /// started on. Best effort: nothing is selected when that tab, its binding or its checkout
     /// changed since, or when the lines may still move because of an earlier edit.
-    @MainActor
     func selectReadFile(
         route routeResources: MCPHostRouteResources,
         reply: ToolResultDTOs.ReadFileReply,
@@ -94,7 +93,6 @@ extension MCPServerViewModel {
 
     /// Changes the latest selection of the tab a call works on and refreshes the connection's copy.
     /// Returns nil when the call, its tab or its checkout is no longer current.
-    @MainActor
     func commitToolSelection(
         route routeResources: MCPHostRouteResources,
         for context: MCPTabContextSnapshot,
@@ -141,7 +139,6 @@ extension MCPServerViewModel {
         return canonical
     }
 
-    @MainActor
     func mergePrimaryGitDiffArtifactsIntoSelection(
         existing: StoredSelection,
         candidates: [GitDiffPublishedArtifact]

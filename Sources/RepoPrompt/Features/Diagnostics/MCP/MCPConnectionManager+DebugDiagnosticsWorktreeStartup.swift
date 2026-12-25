@@ -331,15 +331,15 @@ import RepoPromptInstrumentation
             guard let boundWindowID = await selectedWindow(for: connectionID),
                   let window = WindowStatesManager.shared.allWindows.first(where: { $0.windowID == boundWindowID }),
                   let workspace = window.workspaceManager.activeWorkspace,
-                  let bindingWindowID = window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID).windowID,
-                  let boundContextID = window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID).tabID,
-                  let boundWorkspaceID = window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID).workspaceID,
-                  bindingWindowID == boundWindowID,
+                  let bound = window.mcpServer.routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
+                  let boundWorkspaceID = bound.workspaceID,
+                  bound.windowID == boundWindowID,
                   boundWorkspaceID == workspace.id,
                   workspace.isSystemWorkspace == false,
                   WorktreeStartupBenchmarkDiagnostics.requiredWorkspaceNamePrefixes.contains { workspace.name.hasPrefix($0) },
-                window.workspaceManager.bindingCandidate(forContextID: boundContextID)?.workspaceID == workspace.id
+                window.workspaceManager.bindingCandidate(forContextID: bound.tabID)?.workspaceID == workspace.id
             else { throw DebugWorktreeStartupBenchmarkError.invalidScope }
+            let boundContextID = bound.tabID
             try DebugWorktreeStartupBenchmarkRoutingProvenance(
                 connectionID: connectionID,
                 boundWindowID: boundWindowID,

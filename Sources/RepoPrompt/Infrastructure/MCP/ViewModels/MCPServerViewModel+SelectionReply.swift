@@ -26,7 +26,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     private func canonicalSelectionReadSnapshot(
         for context: MCPTabContextSnapshot
     ) -> CanonicalSelectionReadSnapshot? {
@@ -52,12 +51,10 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func stabilizedVirtualSelection(for context: MCPTabContextSnapshot) async -> StoredSelection {
         await stabilizedVirtualContext(for: context).selection
     }
 
-    @MainActor
     func stabilizedVirtualContext(for context: MCPTabContextSnapshot) async -> MCPTabContextSnapshot {
         // For any tab-bound virtual context (including runs), prefer latest stored tab selection.
         // This prevents resurrecting stale slices from the run snapshot after the user clears them.
@@ -68,7 +65,6 @@ extension MCPServerViewModel {
         return stabilized
     }
 
-    @MainActor
     func stabilizedSelectionReadSnapshot(
         _ resolved: MCPResolvedTabContextSnapshot
     ) throws -> MCPResolvedTabContextSnapshot {
@@ -85,7 +81,6 @@ extension MCPServerViewModel {
         return stabilized
     }
 
-    @MainActor
     func evaluateVirtualPromptEntries(
         for selection: StoredSelection,
         rootScope: WorkspaceLookupRootScope = .allLoaded
@@ -103,7 +98,6 @@ extension MCPServerViewModel {
         return await TokenCalculationService().evaluatePromptEntries(accounting.promptFileEntrySnapshots)
     }
 
-    @MainActor
     private func virtualSelectionFileTreeText(
         selection: StoredSelection,
         resolvedContext: PromptContextResolved,
@@ -126,7 +120,6 @@ extension MCPServerViewModel {
         return presentation.content
     }
 
-    @MainActor
     private func virtualSelectionGitDiffText(
         for selection: StoredSelection,
         resolvedContext: PromptContextResolved,
@@ -167,7 +160,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     func buildVirtualTokenBreakdown(
         for context: MCPTabContextSnapshot,
         resolvedContext: PromptContextResolved,
@@ -207,7 +199,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func buildSelectionPreviewReply(
         selection: StoredSelection,
         includeBlocks: Bool,
@@ -232,7 +223,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func buildTabSelectionReply(
         from selection: StoredSelection,
         includeBlocks: Bool,
@@ -260,7 +250,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func buildBorrowedTabSelectionReply(
         from selection: StoredSelection,
         includeBlocks: Bool,
@@ -277,7 +266,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     private func buildTabSelectionReplyCore(
         from selection: StoredSelection,
         includeBlocks: Bool,
@@ -485,7 +473,6 @@ extension MCPServerViewModel {
     // MARK: - Unified Selection Reply Builder
 
     /// Unified entry point to build a selection reply from a resolved tab-context snapshot.
-    @MainActor
     func buildCurrentSelectionReply(
         includeBlocks: Bool,
         display: FilePathDisplay,
@@ -508,7 +495,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func buildSelectionMutationReply(
         from selection: StoredSelection,
         includeBlocks: Bool,

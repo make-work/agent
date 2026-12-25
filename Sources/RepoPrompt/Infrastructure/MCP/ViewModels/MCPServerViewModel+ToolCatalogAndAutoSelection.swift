@@ -25,7 +25,6 @@ import RepoPromptRegexCore
 import RepoPromptShared
 import RepoPromptWorkspaceCore
 
-@MainActor
 extension MCPServerViewModel {
     // -----------------------------------------------------------------
 
@@ -40,7 +39,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     var windowMCPToolCatalogService: MCPAppToolCatalogRegistration {
         windowToolCatalogService
     }
@@ -632,7 +630,6 @@ extension MCPServerViewModel {
             let bindingGeneration: UInt64
         }
 
-        @MainActor
         func debugResolveTabTargets(
             targetConnectionID: UUID?,
             agentSessionID: UUID?,
@@ -663,7 +660,6 @@ extension MCPServerViewModel {
             }.sorted { $0.connectionID.uuidString < $1.connectionID.uuidString }
         }
 
-        @MainActor
         func debugApplyEditsRebaseProbeLookupContext(
             for target: DebugTabTarget
         ) async -> WorkspaceLookupContext {

@@ -1047,7 +1047,7 @@ extension AgentModeViewModel {
         if let runID = runIDToWake,
            let mcpServer
         {
-            await mcpServer.wakeAgentRunWaitersOwnedByActiveRun(
+            await mcpServer.routeResources.toolExecutionRuntime.wakeAgentRunWaitersOwnedByActiveRun(
                 runID: runID,
                 source: "mcp-dispatch-parent-run",
                 steeringMessage: steeringMessage,

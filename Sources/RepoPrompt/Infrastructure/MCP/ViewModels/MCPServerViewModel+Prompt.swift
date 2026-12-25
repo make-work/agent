@@ -3,7 +3,6 @@ import MCP
 import RepoPromptWorkspaceContext
 
 extension MCPServerViewModel {
-    @MainActor
     @discardableResult
     func updateCurrentTabPrompt(
         route routeResources: MCPHostRouteResources,
@@ -66,7 +65,6 @@ extension MCPServerViewModel {
         return context.promptText
     }
 
-    @MainActor
     private func renameComposeTabIfDefault(tabID: UUID, newName: String) {
         guard let tab = workspaceManager?.composeTab(with: tabID),
               tab.hasDefaultName,

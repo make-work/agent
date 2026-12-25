@@ -758,30 +758,20 @@ import XCTest
             )
             let recorder = OracleRebindRecorder()
             let sendRecorder = OracleSendArgsRecorder()
-            let service = MCPPhysicalOracleToolService(
-                askOracleToolName: "ask_oracle",
-                oracleSendToolName: "oracle_send",
-                oracleChatLogToolName: "oracle_chat_log",
+            let service = OracleSendBoundaryHarness(
+                window: window,
                 promptVM: promptViewModel ?? window.promptManager,
                 oracleVM: window.oracleViewModel,
                 liveRunPurpose: { requestedConnectionID in
                     requestedConnectionID == connectionID ? livePurpose : .unknown
                 },
-                resolveTabContextSnapshot: { _ in .init(snapshot: snapshot) },
                 requireCurrentTabContext: { _ in
                     if stopAfterRoute { throw OracleBoundaryTestStop.afterRoute }
                     return snapshot
                 },
-                stabilizedVirtualContext: { $0 },
-                resolveDelegatedReviewPackaging: { _, _, _, _ in nil },
                 rebindChatSessionIfNeeded: { _, chatID in recorder.record(chatID) },
-                resolveTabIDForAgentMode: { _, _ in snapshot.tabID },
-                requireTargetWindow: { window },
-                rawExplicitTabID: { _ in nil },
-                sendStageProgress: { _, _, _, _ in },
-                withHeartbeat: { _, _, _, _, operation in try await operation() },
-                sendChat: { args, _, context in
-                    sendRecorder.record(args, images: context?.attachments ?? [])
+                sendChat: { args, context in
+                    sendRecorder.record(args, images: context.attachments)
                     return settledReply ?? [
                         "chat_id": .string("selected-chat"),
                         "response": .string("response")
@@ -958,10 +948,161 @@ import XCTest
     }
 
     @MainActor
+    private struct OracleSendBoundaryHarness {
+        let window: WindowState
+        let promptVM: PromptViewModel
+        let oracleVM: OracleViewModel
+        let liveRunPurpose: (UUID) -> MCPRunPurpose
+        let requireCurrentTabContext: (String) async throws -> MCPTabContextSnapshot
+        let rebindChatSessionIfNeeded: (MCPRequestMetadata, String) -> Void
+        let sendChat: @MainActor @Sendable ([String: Value], OracleSendTabContext) async throws -> [String: Value]
+        let exportOracleResponse: MCPOracleToolService.ExportOracleResponse
+
+        func executeOracleUtils(args: [String: Value]) async throws -> Value {
+            switch try MCPOracleToolService.parseUtility(args) {
+            case .models:
+                try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
+                let workspaceID = window.workspaceManager.activeWorkspace?.id
+                return .string(MCPOracleToolService.modelsText(
+                    planningModelRaw: promptVM.planningModelName,
+                    workspaceID: workspaceID,
+                    isAvailable: { promptVM.mcpOracleIsProviderConfigured(for: $0) }
+                ))
+            case let .sessions(request):
+                return try await .object(oracleVM.tool_chatList(request))
+            }
+        }
+
+        func executeOracleSend(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> Value {
+            let request = try MCPOracleToolService.parseSend(args)
+            let runPurpose = invocationContext.connectionID.map(liveRunPurpose) ?? .unknown
+            if runPurpose != .agentModeRun, let chatID = request.chatID {
+                rebindChatSessionIfNeeded(invocationContext.metadata, chatID)
+            }
+            let context = try await requireCurrentTabContext(MCPWindowToolName.oracleSend)
+            let lookup = context.frozenLookupContext ?? .visibleWorkspace
+            let attachments = try await MCPOracleToolService.loadOracleImages(
+                request.attachments,
+                store: promptVM.workspaceFileContextStore,
+                lookupContext: lookup,
+                sessionAttachmentPaths: []
+            )
+            let tabContext = OracleSendTabContext(
+                tabID: context.tabID,
+                workspaceID: context.workspaceID,
+                origin: .oracleSend,
+                packaging: OracleSendPackagingContext(
+                    sourceTabID: context.tabID,
+                    sourceWorkspaceID: context.workspaceID,
+                    sourceSelectionRevision: context.selectionRevision,
+                    sourceAgentSessionID: nil,
+                    sourceAgentRunID: nil,
+                    promptText: context.promptText,
+                    selection: context.selection,
+                    lookupContext: lookup,
+                    reviewGitContext: nil,
+                    provenance: .direct
+                ),
+                attachments: attachments
+            )
+            let destination: OracleExportDestination? = if request.exportResponse,
+                                                           let workspace = window.workspaceManager.activeWorkspace
+            {
+                try GeneratedOracleExportFileWriter.makeOracleExportDestination(
+                    workspaceID: workspace.id,
+                    repoPaths: workspace.repoPaths,
+                    windowID: window.windowID,
+                    tabID: context.tabID,
+                    lookupContext: lookup
+                )
+            } else {
+                nil
+            }
+            var result = try await sendChat(request.chatArgs, tabContext)
+            if request.exportResponse {
+                result = try await MCPOracleToolService.export(
+                    result,
+                    of: request,
+                    to: destination,
+                    with: exportOracleResponse
+                )
+            }
+            return .object(result)
+        }
+
+        func executeAskOracle(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> Value {
+            let tool = MCPAgentOracleTool<Never>(
+                capture: { request in
+                    let context = try await requireCurrentTabContext(MCPWindowToolName.askOracle)
+                    let lookup = context.frozenLookupContext ?? .visibleWorkspace
+                    let attachments = try await MCPOracleToolService.loadOracleImages(
+                        request.attachments,
+                        store: promptVM.workspaceFileContextStore,
+                        lookupContext: lookup,
+                        sessionAttachmentPaths: []
+                    )
+                    let tabContext = OracleSendTabContext(
+                        tabID: context.tabID,
+                        workspaceID: context.workspaceID,
+                        origin: .askOracle,
+                        packaging: OracleSendPackagingContext(
+                            sourceTabID: context.tabID,
+                            sourceWorkspaceID: context.workspaceID,
+                            sourceSelectionRevision: context.selectionRevision,
+                            sourceAgentSessionID: nil,
+                            sourceAgentRunID: nil,
+                            promptText: context.promptText,
+                            selection: context.selection,
+                            lookupContext: lookup,
+                            reviewGitContext: nil,
+                            provenance: .direct
+                        ),
+                        attachments: attachments
+                    )
+                    let destination: OracleExportDestination? = if request.exportResponse,
+                                                                   let workspace = window.workspaceManager.activeWorkspace
+                    {
+                        try GeneratedOracleExportFileWriter.makeOracleExportDestination(
+                            workspaceID: workspace.id,
+                            repoPaths: workspace.repoPaths,
+                            windowID: window.windowID,
+                            tabID: context.tabID,
+                            lookupContext: lookup
+                        )
+                    } else {
+                        nil
+                    }
+                    return (tabContext, destination)
+                },
+                sendChat: sendChat,
+                unsupportedBackground: { OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: $0) },
+                backgroundCaller: { _, _, _ in nil },
+                admitsStart: { _ in false },
+                backgroundControl: { _, _, _ in OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") },
+                startBackground: { _, _, _, _, _ in OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") },
+                busyContinuation: { _, _ in nil },
+                busyAfterClaim: { _, _ in nil },
+                sendStageProgress: { _, _, _, _ in },
+                withHeartbeat: { _, _, _, _, operation in try await operation() },
+                export: exportOracleResponse
+            )
+            return try await tool.executeAskOracle(args: args, invocationContext: invocationContext)
+        }
+
+        func exportSettledOracleResponse(_ reply: [String: Value], request: OracleExportRequest) async throws -> [String: Value] {
+            try await MCPOracleToolService.exportSettledOracleResponse(
+                reply,
+                export: exportOracleResponse,
+                request: request
+            )
+        }
+    }
+
+    @MainActor
     private struct OracleSendBoundaryFixture {
         let window: WindowState
         let context: MCPTabContextSnapshot
-        let service: MCPPhysicalOracleToolService
+        let service: OracleSendBoundaryHarness
         let invocationContext: ToolInvocationContext
         let rebindRecorder: OracleRebindRecorder
         let sendRecorder: OracleSendArgsRecorder

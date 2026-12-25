@@ -25,7 +25,6 @@ import RepoPromptRegexCore
 import RepoPromptShared
 import RepoPromptWorkspaceCore
 
-@MainActor
 extension MCPServerViewModel {
     // MARK: - - Cancellation support
 
@@ -34,7 +33,6 @@ extension MCPServerViewModel {
         routeResources.toolExecutionRuntime
     }
 
-    @MainActor
     func cancelActiveTool() {
         if let token = activeToolToken,
            toolExecutionRuntime.containsExecution(token)
@@ -48,7 +46,6 @@ extension MCPServerViewModel {
         clearActiveToolSlot()
     }
 
-    @MainActor
     private func clearActiveToolSlot() {
         setActiveToolName(nil)
         cancelCurrentTool = nil
@@ -58,7 +55,6 @@ extension MCPServerViewModel {
 
     /// Cancel all active tool executions for a given runID.
     /// Returns the number of executions cancelled.
-    @MainActor
     @discardableResult
     func cancelActiveToolsForRun(runID: UUID, reason: String? = nil) -> Int {
         toolExecutionRuntime.cancelActiveToolsForRun(runID: runID, reason: reason)
@@ -67,7 +63,6 @@ extension MCPServerViewModel {
     /// Cancel active tool executions owned by a specific connection.
     /// Disconnect cleanup must use this identity-bound API instead of comparing tool names,
     /// because a newer connection can legitimately start the same tool name before stale cleanup runs.
-    @MainActor
     @discardableResult
     func cancelActiveToolsForConnection(connectionID: UUID, reason: String? = nil) -> Int {
         let matchingExecutionIDs = toolExecutionRuntime.executionIDs(connectionID: connectionID)
@@ -104,7 +99,6 @@ extension MCPServerViewModel {
         return cancelledCount
     }
 
-    @MainActor
     private func registerToolExecution(
         executionID: UUID,
         runID: UUID?,
@@ -116,7 +110,6 @@ extension MCPServerViewModel {
         toolExecutionRuntime.registerToolExecution(executionID: executionID, runID: runID, connectionID: connectionID, toolName: toolName, lifecycleCorrelation: lifecycleCorrelation, cancel: cancel)
     }
 
-    @MainActor
     private func unregisterToolExecution(
         executionID: UUID,
         countAsEnded: Bool = true
@@ -126,13 +119,11 @@ extension MCPServerViewModel {
 
     /// Returns the cumulative number of tool executions that have completed for the given runID.
     /// Used by the Claude steering interrupt safety gate.
-    @MainActor
     func toolEndedCount(runID: UUID) -> Int {
         toolExecutionRuntime.toolEndedCount(runID: runID)
     }
 
     /// Returns whether the given run currently has any active RepoPrompt MCP tool executions.
-    @MainActor
     func hasActiveToolExecutions(runID: UUID) -> Bool {
         toolExecutionRuntime.hasActiveToolExecutions(runID: runID)
     }
@@ -140,7 +131,6 @@ extension MCPServerViewModel {
     /// Returns whether the given parent run is currently blocked in an `agent_run` wait.
     /// Agent control-plane tools stay out of active tool tracking to avoid steering deadlocks,
     /// so watchdog/liveness checks must consult this wait-scope state separately.
-    @MainActor
     func hasActiveChildAgentRunWaits(runID: UUID) -> Bool {
         toolExecutionRuntime.hasActiveChildAgentRunWaits(runID: runID)
     }
@@ -151,20 +141,17 @@ extension MCPServerViewModel {
     /// Returns immediately if already idle. Supports cooperative cancellation
     /// via structured concurrency — if the calling Task is cancelled the
     /// continuation is cleaned up and a `CancellationError` is thrown.
-    @MainActor
     func awaitNoActiveToolExecutions(runID: UUID) async throws {
         try await toolExecutionRuntime.awaitNoActiveToolExecutions(runID: runID)
     }
 
     // Resumes all parked idle-waiters for a runID (called when tools drain to zero).
 
-    @MainActor
     @discardableResult
     private func cancelToolExecution(executionID: UUID, reason: String?) -> Bool {
         toolExecutionRuntime.cancelToolExecution(executionID: executionID, reason: reason)
     }
 
-    @MainActor
     private func managerRunIDFallbackIsCompatibleWithThisWindow(
         route routeResources: MCPHostRouteResources,
         connectionID: UUID,
@@ -185,7 +172,6 @@ extension MCPServerViewModel {
         return true
     }
 
-    @MainActor
     func beginAgentRunWaitScope(
         route routeResources: MCPHostRouteResources,
         metadata: RequestMetadata,
@@ -209,35 +195,10 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func endAgentRunWaitScope(_ token: UUID, completion: AgentRunWaitScopeCompletion) {
         toolExecutionRuntime.endAgentRunWaitScope(token, completion: completion)
     }
 
-    @MainActor
-    func wakeAgentRunWaitersOwnedByActiveRun(
-        runID: UUID,
-        source: String,
-        steeringMessage: String? = nil,
-        steeringOriginRunID: () -> UUID? = { nil },
-        publicationForSessionID: (UUID) -> (snapshot: AgentRunMCPSnapshot, cursor: AgentRunSessionStore.WaitCursor)?
-    ) async {
-        await toolExecutionRuntime.wakeAgentRunWaitersOwnedByActiveRun(runID: runID, source: source, steeringMessage: steeringMessage, steeringOriginRunID: steeringOriginRunID, publicationForSessionID: publicationForSessionID)
-    }
-
-    @MainActor
-    func wakeAndDrainAgentRunWaitersOwnedByActiveRun(
-        runID: UUID,
-        source: String,
-        steeringMessage: String? = nil,
-        timeoutSeconds: TimeInterval,
-        steeringOriginRunID: () -> UUID? = { nil },
-        publicationForSessionID: (UUID) -> (snapshot: AgentRunMCPSnapshot, cursor: AgentRunSessionStore.WaitCursor)?
-    ) async -> Bool {
-        await toolExecutionRuntime.wakeAndDrainAgentRunWaitersOwnedByActiveRun(runID: runID, source: source, steeringMessage: steeringMessage, timeoutSeconds: timeoutSeconds, steeringOriginRunID: steeringOriginRunID, publicationForSessionID: publicationForSessionID)
-    }
-
-    @MainActor
     private func resolveRunIDForExecution(
         route routeResources: MCPHostRouteResources,
         metadata: RequestMetadata,
@@ -297,7 +258,6 @@ extension MCPServerViewModel {
     }
 
     #if DEBUG
-        @MainActor
         func test_beginResolvedToolExecution(
             metadata: RequestMetadata,
             resolvedContext: ResolvedTabContextSnapshot?,
@@ -327,12 +287,10 @@ extension MCPServerViewModel {
             return (executionID, indexedRunID)
         }
 
-        @MainActor
         func test_endToolExecution(executionID: UUID) {
             unregisterToolExecution(executionID: executionID)
         }
 
-        @MainActor
         func test_activeToolExecutionCount(connectionID: UUID? = nil) -> Int {
             if let connectionID {
                 return toolExecutionRuntime.executionIDs(connectionID: connectionID).count
@@ -340,7 +298,6 @@ extension MCPServerViewModel {
             return toolExecutionRuntime.activeExecutionCount
         }
 
-        @MainActor
         func test_beginAgentRunWaitScope(
             metadata: RequestMetadata,
             sessionIDs: Set<UUID>,
@@ -354,7 +311,6 @@ extension MCPServerViewModel {
             )
         }
 
-        @MainActor
         func test_endAgentRunWaitScope(
             _ token: UUID,
             completion: AgentRunWaitScopeCompletion
@@ -362,12 +318,10 @@ extension MCPServerViewModel {
             endAgentRunWaitScope(token, completion: completion)
         }
 
-        @MainActor
         func test_agentRunWaitScopeCount(parentRunID: UUID) -> Int {
             toolExecutionRuntime.waitScopeCount(parentRunID: parentRunID)
         }
 
-        @MainActor
         @discardableResult
         func test_setActiveToolSlot(
             toolName: String,
@@ -382,12 +336,10 @@ extension MCPServerViewModel {
             return token
         }
 
-        @MainActor
         func test_activeToolConnectionID() -> UUID? {
             activeToolConnectionID
         }
 
-        @MainActor
         @discardableResult
         func test_clearActiveToolSlot(ifToken token: UUID) -> Bool {
             guard activeToolToken == token else { return false }
@@ -395,25 +347,21 @@ extension MCPServerViewModel {
             return true
         }
 
-        @MainActor
         func test_clearActiveToolSlot() {
             clearActiveToolSlot()
         }
 
-        @MainActor
         func setAfterWindowToolRegistrationBeforeRetentionForTesting(
-            _ handler: (@MainActor @Sendable () async -> Void)?
+            _ handler: MainActorAsyncTestHook?
         ) {
             afterWindowToolRegistrationBeforeRetentionForTesting = handler
         }
 
         /// Makes every following window-catalog registration fail with `error` (nil restores it).
-        @MainActor
         func setWindowToolRegistrationFailureForTesting(_ error: (any Error)?) {
             windowToolRegistrationFailureForTesting = error
         }
 
-        @MainActor
         func windowToolRegistrationIntentGenerationForTesting() -> UInt64 {
             toolRegistrationIntentGeneration
         }
@@ -469,7 +417,6 @@ extension MCPServerViewModel {
         await service.refreshState()
     }
 
-    @MainActor
     @discardableResult
     func setWindowToolsEnabled(
         _ enabled: Bool,
@@ -497,7 +444,7 @@ extension MCPServerViewModel {
         // older enable/disable/refresh cannot mutate registration or membership
         // after a newer request has started.
         let predecessor = windowToolTransitionTail
-        let transition = Task { @MainActor [weak self] in
+        let transition = Task { [weak self] in
             _ = await predecessor?.value
             guard let self else { return false }
             return await performWindowToolsTransition(
@@ -510,7 +457,6 @@ extension MCPServerViewModel {
         return await transition.value
     }
 
-    @MainActor
     private func performWindowToolsTransition(
         enabled: Bool,
         intentGeneration: UInt64,
@@ -526,6 +472,7 @@ extension MCPServerViewModel {
             if let handle = routeResources.catalogHandle {
                 await unregisterWindowToolRegistration(handle)
             }
+            await releaseTabClientLeases?()
             await service.leave(windowID: windowID)
             await service.refreshState()
             return intentGeneration == toolRegistrationIntentGeneration && !windowToolsRequested
@@ -567,7 +514,18 @@ extension MCPServerViewModel {
                     throw windowToolRegistrationFailureForTesting
                 }
             #endif
-            let handle = try await routeResources.registerCatalog(windowToolCatalogService)
+            let handle: MCPDomainToolRegistrationHandle
+            if let tabClientResources {
+                let targetWindowID = windowID
+                handle = try await routeResources.registerHostCapabilities(
+                    service: service,
+                    workspaceID: { MCPRoutingInventory.shared.snapshot.window(withID: targetWindowID)?.workspaceID },
+                    tabClients: tabClientResources,
+                    runRouting: makeRunRouting(route: routeResources)
+                )
+            } else {
+                handle = try await routeResources.registerCatalog(windowToolCatalogService)
+            }
             #if DEBUG
                 await afterWindowToolRegistrationBeforeRetentionForTesting?()
             #endif
@@ -611,7 +569,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     private func recordWindowToolRegistrationFailure(
         phase: String,
         error: Error,
@@ -624,19 +581,16 @@ extension MCPServerViewModel {
         logger.error("MCP window registration failed window=\(windowID) phase=\(phase) error=\(String(reflecting: error))")
     }
 
-    @MainActor
     private func unregisterWindowToolRegistration(
         _ handle: MCPDomainToolRegistrationHandle
     ) async {
         await routeResources.unregisterCatalog(handle)
     }
 
-    @MainActor
     private func handleLicenseStatusChanged() {
         // RepoPrompt CE has no license gating; MCP tools remain available.
     }
 
-    @MainActor
     private func promptForLicenseActivation() {}
     /// Hard kill (Settings > Force Stop)
     func shutdownListener() async {
@@ -657,7 +611,6 @@ extension MCPServerViewModel {
         return !dashboardConsumers.isEmpty
     }
 
-    @MainActor
     func setDashboardUpdatesVisible(_ visible: Bool, consumer: DashboardConsumer) {
         if visible {
             dashboardConsumers.insert(consumer)
@@ -668,18 +621,15 @@ extension MCPServerViewModel {
     }
 
     /// Start listening for dashboard updates for the status view.
-    @MainActor
     func startDashboardUpdates() {
         setDashboardUpdatesVisible(true, consumer: .statusView)
     }
 
     /// Stop listening for dashboard updates for the status view.
-    @MainActor
     func stopDashboardUpdates() {
         setDashboardUpdatesVisible(false, consumer: .statusView)
     }
 
-    @MainActor
     func updateDashboardSubscriptionIfNeeded() {
         if shouldObserveDashboardUpdates {
             startDashboardUpdatesIfNeeded()
@@ -688,7 +638,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     private func startDashboardUpdatesIfNeeded() {
         guard !serviceObservationStopped, shouldObserveDashboardUpdates, dashboardTask == nil else { return }
 
@@ -702,7 +651,7 @@ extension MCPServerViewModel {
                 Task { [service = self.service, subscriptionID] in
                     await service.unsubscribeFromDashboardUpdates(id: subscriptionID)
                 }
-                Task { @MainActor [weak self] in
+                Task { [weak self] in
                     guard let self else { return }
                     if self.dashboardSubscriptionID == subscriptionID {
                         self.dashboardSubscriptionID = nil
@@ -716,35 +665,27 @@ extension MCPServerViewModel {
                 }
             }
 
-            await MainActor.run {
-                guard !Task.isCancelled, self.dashboardTaskID == taskID else { return }
-                self.dashboardSubscriptionID = subscriptionID
-            }
-            guard !Task.isCancelled else { return }
-            guard await MainActor.run(body: { self.dashboardTaskID == taskID && self.shouldObserveDashboardUpdates }) else { return }
+            guard !Task.isCancelled, self.dashboardTaskID == taskID else { return }
+            self.dashboardSubscriptionID = subscriptionID
+            guard self.shouldObserveDashboardUpdates else { return }
 
             let initialSnap = await service.dashboardSnapshot()
-            await MainActor.run {
-                guard !Task.isCancelled, self.dashboardTaskID == taskID,
-                      self.shouldObserveDashboardUpdates else { return }
-                self.setDashboard(initialSnap)
-            }
+            guard !Task.isCancelled, self.dashboardTaskID == taskID,
+                  self.shouldObserveDashboardUpdates else { return }
+            self.setDashboard(initialSnap)
 
             for await _ in stream {
                 guard !Task.isCancelled else { break }
                 mcpServerViewModelDebugLog("Dashboard update notification received, fetching snapshot...")
                 let snap = await service.dashboardSnapshot()
                 mcpServerViewModelDebugLog("Dashboard snapshot fetched with \(snap.connections.count) connection(s)")
-                await MainActor.run {
-                    guard !Task.isCancelled, self.dashboardTaskID == taskID,
-                          self.shouldObserveDashboardUpdates else { return }
-                    self.setDashboard(snap)
-                }
+                guard !Task.isCancelled, self.dashboardTaskID == taskID,
+                      self.shouldObserveDashboardUpdates else { return }
+                self.setDashboard(snap)
             }
         }
     }
 
-    @MainActor
     func stopDashboardUpdatesSubscription(clearSnapshot: Bool) {
         dashboardTask?.cancel()
         dashboardTask = nil
@@ -763,14 +704,12 @@ extension MCPServerViewModel {
     }
 
     /// Forcefully disconnect a specific connection (legacy - calls terminateConnection)
-    @MainActor
     func bootConnection(_ id: UUID) {
         terminateConnection(id, reason: .userBootFromDashboard)
     }
 
     /// Terminates a connection with explicit kill semantics.
     /// CLI will exit without retrying.
-    @MainActor
     func terminateConnection(_ id: UUID, reason: TerminationReason, message: String? = nil) {
         mcpServerViewModelDebugLog("Terminating connection \(id) from dashboard (reason: \(reason.rawValue))")
         Task { [service] in
@@ -779,7 +718,6 @@ extension MCPServerViewModel {
     }
 
     /// Add or remove a client from the persistent allow-list
-    @MainActor
     func setAlwaysAllowed(clientID: String, allowed: Bool) {
         Task { [service] in
             await service.setAlwaysAllowed(clientID: clientID, allowed: allowed)
@@ -793,14 +731,12 @@ extension MCPServerViewModel {
     }
 
     /// Set the global auto-approve flag
-    @MainActor
     func setAutoApproveAllClients(_ enabled: Bool) {
         Task { [service] in
             await service.setAutoApproveAllClients(enabled)
         }
     }
 
-    @MainActor
     private func invalidateToolsCache() {
         windowToolCatalogService.invalidateToolsCache()
     }
@@ -848,7 +784,6 @@ extension MCPServerViewModel {
 
     // ────────────────────────────────────────────────────────────────
 
-    @MainActor
     private func shouldTrackActiveTool(for metadata: RequestMetadata) async -> Bool {
         guard let connectionID = metadata.connectionID else { return true }
         let purpose = await ServerNetworkManager.shared.runPurpose(for: connectionID)

@@ -2,7 +2,6 @@ import Foundation
 import RepoPromptWorkspaceContext
 
 extension MCPServerViewModel {
-    @MainActor
     func buildTabWorkspaceContext(
         context: MCPTabContextSnapshot,
         include: Set<String>,
@@ -154,7 +153,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     private func resolvedContextForExportSelectedFiles(
         route routeResources: MCPHostRouteResources,
         _ resolvedContext: MCPResolvedTabContextSnapshot?
@@ -168,7 +166,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func buildExportSelectedFileInfos(
         route routeResources: MCPHostRouteResources,
         resolvedContext: MCPResolvedTabContextSnapshot? = nil,
@@ -231,7 +228,6 @@ extension MCPServerViewModel {
         return reply.files
     }
 
-    @MainActor
     func buildTabClipboardContent(
         cfg: PromptContextResolved,
         context: MCPTabContextSnapshot,
@@ -305,7 +301,6 @@ extension MCPServerViewModel {
 }
 
 extension MCPServerViewModel {
-    @MainActor
     func latestTokenBreakdown() -> TokenCountingViewModel.TokenBreakdown {
         promptVM.tokenCountingViewModel.latestTokenBreakdown()
     }

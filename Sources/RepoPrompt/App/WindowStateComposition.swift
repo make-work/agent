@@ -329,9 +329,20 @@ enum WindowStateCompositionFactory {
 
         // 11) MCP server (one listener app-wide, this window may be owner)
         let applyEditsApprovalStore = ApplyEditsApprovalStore.shared
+        let resolvedDomainRuntime = domainRuntime ?? AppDomainRuntimeComposition.shared.runtime
         let routeResources = MCPHostRouteResources(
-            identity: .legacyWindow(windowID), coordinator: domainRuntime?.routingCoordinator,
-            runtime: domainRuntime ?? AppDomainRuntimeComposition.shared.runtime
+            identity: MCPHostRouteIdentity(id: UUID(), routeID: windowID, kind: .independent),
+            coordinator: domainRuntime?.routingCoordinator,
+            runtime: resolvedDomainRuntime
+        )
+        let windowTabClient = MCPTabClientResources.window(
+            store: resolvedDomainRuntime.workspaceStore,
+            contexts: resolvedDomainRuntime.contextStore,
+            settings: settingsStore,
+            apiSettings: apiSettingsViewModel,
+            workspaceRuntimeRegistry: workspaceRuntimeRegistry,
+            fallbackFileStore: workspaceFileContextStore,
+            contextBuilderProviderFactory: contextBuilderProviderFactory
         )
         let mcpServer = MCPServerViewModel(
             service: sharedMCPService,
@@ -379,7 +390,9 @@ enum WindowStateCompositionFactory {
             routeResources: routeResources,
             domainWorkspaceAuthorityClient: domainWorkspaceClient,
             domainReadSideEffectCoordinator: domainRuntime?.readSideEffectCoordinator,
-            domainReadRuntimeIdentity: domainRuntime?.identity
+            domainReadRuntimeIdentity: domainRuntime?.identity,
+            tabClientResources: windowTabClient.resources,
+            releaseTabClientLeases: windowTabClient.releaseLeases
         )
         let closeCoordinator = WindowCloseCoordinator()
 

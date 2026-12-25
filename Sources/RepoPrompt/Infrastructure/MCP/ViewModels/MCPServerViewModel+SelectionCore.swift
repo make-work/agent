@@ -8,7 +8,6 @@ import RepoPromptWorkspaceCore
 
 extension MCPServerViewModel {
     /// Returns selection-aware workspace records for the resolved tab context snapshot.
-    @MainActor
     func selectedRecordsForCurrentTabContext(
         route routeResources: MCPHostRouteResources,
         metadataOverride: MCPRequestMetadata? = nil,
@@ -26,7 +25,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     func selectionCollections(
         for context: MCPTabContextSnapshot,
         lookupContextOverride: WorkspaceLookupContext? = nil
@@ -44,7 +42,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func lookupContext(for context: MCPTabContextSnapshot) async -> WorkspaceLookupContext {
         if let authority = context.frozenFileToolAuthority,
            let workspaceManager
@@ -68,7 +65,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func selectionCollectionsForCurrentTabContext(
         route routeResources: MCPHostRouteResources,
         metadataOverride: MCPRequestMetadata? = nil,
@@ -92,7 +88,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func physicalSelectionForCurrentTabContext(
         route routeResources: MCPHostRouteResources,
         metadataOverride: MCPRequestMetadata? = nil,
@@ -155,7 +150,7 @@ extension MCPServerViewModel {
             if let override = displayPathOverrides[file.standardizedFullPath] {
                 return override
             }
-            let store = await MainActor.run { owner.promptVM.workspaceFileContextStore }
+            let store = await owner.selectionFileContextStore
             let roots = await store.rootRefs(scope: rootScope)
             let lookupContext = WorkspaceLookupContext(
                 rootScope: rootScope,
@@ -232,7 +227,7 @@ extension MCPServerViewModel {
             lookupContext: WorkspaceLookupContext? = nil,
             issuePathDisplay: FilePathDisplay = .relative
         ) async -> SelectionCollections {
-            let store = await MainActor.run { owner.promptVM.workspaceFileContextStore }
+            let store = await owner.selectionFileContextStore
             let effectiveLookupContext = lookupContext ?? WorkspaceLookupContext(
                 rootScope: rootScope,
                 bindingProjection: nil
@@ -311,7 +306,7 @@ extension MCPServerViewModel {
                     : override.rootPath
                 return (safeRootPath, override.pathWithinRoot)
             }
-            let store = await MainActor.run { formatter.owner.promptVM.workspaceFileContextStore }
+            let store = await formatter.owner.selectionFileContextStore
             let lookupContext = WorkspaceLookupContext(
                 rootScope: formatter.rootScope,
                 bindingProjection: formatter.projection
@@ -417,12 +412,7 @@ extension MCPServerViewModel {
             // schedule a refresh from reply formatting itself.
             let needsFallbackPublished = tokenStatsOverride == nil || tokenAccountingOverride == nil
             let fallbackPublished: TokenCountingViewModel.PublishedTokenSnapshot? = if needsFallbackPublished {
-                await MainActor.run {
-                    tokens?.owner.promptVM.tokenCountingViewModel.latestPublishedTokenSnapshot(
-                        for: nil,
-                        scheduleRefreshIfNeeded: false
-                    )
-                }
+                await tokens?.owner.latestActiveTabPublishedTokenSnapshot()
             } else {
                 nil
             }

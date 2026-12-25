@@ -21,7 +21,6 @@ extension MCPServerViewModel {
             && toolName != MCPWindowToolName.fileActions
     }
 
-    @MainActor
     func scheduleDomainWindowRegistration(
         activeWorkspaceID: UUID?,
         activeContextID: UUID?,
@@ -75,7 +74,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     func resolveDomainReadContext(
         route routeResources: MCPHostRouteResources,
         toolName: String,
@@ -344,7 +342,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     private func registerFallbackDomainReadContext(
         route routeResources: MCPHostRouteResources,
         toolName: String,
@@ -427,14 +424,12 @@ extension MCPServerViewModel {
         return invocation
     }
 
-    @MainActor
     func domainReadAppExecutionContext(
         for invocation: DomainReadInvocationContext
     ) -> DomainReadAppExecutionContext? {
         domainReadAppExecutionContexts[invocation.invocationID]
     }
 
-    @MainActor
     func releaseDomainReadAppExecutionContext(
         for invocation: DomainReadInvocationContext
     ) {
@@ -454,10 +449,10 @@ extension MCPServerViewModel {
     }
 
     /// Runs before the server is stopped so no presentation binding can outlive its window.
-    @MainActor
     func unregisterDomainRoutingWindow() async {
         routeResources.closeDomainAdmission()
         domainReadAppExecutionContexts.removeAll()
+        await releaseTabClientLeases?()
         await routeResources.closeDomainRoute()
     }
 }

@@ -18,6 +18,7 @@ extension MCPHostRouteResources {
         admitTabClient: @escaping @Sendable (ToolInvocationContext, [String: Value]) async throws -> Bool = { _, _ in false },
         captureIndependentOrigin: IndependentOriginCapture? = nil,
         captureIndependentWaitInput: IndependentWaitInputCapture? = nil,
+        allowsWindowFallback: Bool = false,
         windowExecution: @escaping MCPAppToolBinder.ExecuteTool
     ) -> MCPAppToolBinder {
         MCPAppToolBinder(windowID: identity.routeID) { [self] name, freshness, arguments, implementation in
@@ -26,6 +27,7 @@ extension MCPHostRouteResources {
                 validateInvocation: validateInvocation, independentFileReads: independentFileReads,
                 independentHostTools: independentHostTools, admitTabClient: admitTabClient, captureIndependentOrigin: captureIndependentOrigin,
                 captureIndependentWaitInput: captureIndependentWaitInput,
+                allowsWindowFallback: allowsWindowFallback,
                 windowExecution: windowExecution, implementation: implementation
             )
         }
@@ -38,14 +40,15 @@ extension MCPHostRouteResources {
         admitTabClient: @Sendable (ToolInvocationContext, [String: Value]) async throws -> Bool,
         captureIndependentOrigin: IndependentOriginCapture?,
         captureIndependentWaitInput: IndependentWaitInputCapture?,
+        allowsWindowFallback: Bool,
         windowExecution: @escaping MCPAppToolBinder.ExecuteTool,
         implementation: @escaping MCPAppToolBinder.ProviderImplementation
     ) async throws -> Value {
         // Capture exactly once, before preparation or provider work can suspend.
         let context = try service.captureInvocationContext(toolName: name, expectedWindowID: identity.routeID)
-        if identity.kind == .independent {
-            let requiresBoundFileContext = independentFileReads.contains(name)
-            let isServed = name == MCPWindowToolName.history || requiresBoundFileContext || independentHostTools.contains(name)
+        let requiresBoundFileContext = independentFileReads.contains(name)
+        let isServed = name == MCPWindowToolName.history || requiresBoundFileContext || independentHostTools.contains(name)
+        if !allowsWindowFallback || isServed {
             defer { releaseTab(of: context) }
             let isUnboundTabClient = isServed ? try await admitTabClient(context, arguments) : false
             // An outside app has no run whose facts would need the main actor.

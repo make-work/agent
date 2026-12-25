@@ -25,7 +25,13 @@ struct MCPTabProviders {
 }
 
 extension MCPTabProviders {
-    init(settings: APISettingsViewModel) async throws {
+    init(
+        settings: APISettingsViewModel,
+        makeDiscovery: ((
+            ContextBuilderResolvedRunAuthority, MCPRunRoutingCleanupReceipt,
+            @escaping @MainActor @Sendable () async throws -> MCPRunRoutingCleanupReceipt
+        ) -> HeadlessAgentProvider)? = nil
+    ) async throws {
         try await settings.awaitInitialCLIAvailability()
         self.init(
             isAvailable: { settings.oracleModelIsAvailable($0) },
@@ -34,7 +40,8 @@ extension MCPTabProviders {
                 await settings.validateCachedContextBuilderProvidersIfNeeded()
                 return settings.isContextBuilderProviderValidationComplete ? settings.contextBuilderRestorationAvailabilityContext : nil
             },
-            agents: .init(resources: .live(), settings: settings)
+            agents: .init(resources: .live(), settings: settings),
+            makeDiscovery: makeDiscovery
         )
     }
 }

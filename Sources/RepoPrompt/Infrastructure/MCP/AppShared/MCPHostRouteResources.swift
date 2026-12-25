@@ -412,7 +412,7 @@ final class MCPHostRouteResources {
         routeState = OSAllocatedUnfairLock(uncheckedState: initialState)
         runRouteBindings = MCPRunRouteBindings(ownerLifetime: lifetime)
         let scheduleChange: (@Sendable (@escaping @Sendable () -> Void) -> Void)?
-        if identity.kind == .legacyWindow {
+        if !isLeaseManaged {
             scheduleChange = { notify in
                 if Thread.isMainThread {
                     notify()
@@ -561,6 +561,56 @@ final class MCPHostRouteResources {
     private nonisolated var routingPublicationTail: Task<Void, Never>? {
         get { routeState.withLockUnchecked { $0.routingPublicationTail } }
         set { routeState.withLockUnchecked { $0.routingPublicationTail = newValue } }
+    }
+
+    /// Removes an outside-app (non-run-scoped) tab binding on this route and publishes its release.
+    @discardableResult
+    nonisolated func clearNonRunScopedBinding(forConnection connectionID: UUID) -> Bool {
+        let removed: Bool = runRouteBindings.withStableMappings {
+            guard runRouteBindings.connectionIDToRunID[connectionID] == nil,
+                  let bound = runRouteBindings.tabContextByConnectionID[connectionID],
+                  bound.runID == nil
+            else { return false }
+            runRouteBindings.tabContextByConnectionID.removeValue(forKey: connectionID)
+            runRouteBindings.presentationWindowByConnection.removeValue(forKey: connectionID)
+            return true
+        }
+        if removed {
+            publishRelease(connectionID: connectionID)
+        }
+        return removed
+    }
+
+    /// Drops bound connections and queued pending contexts targeting a closed tab.
+    nonisolated func purgeClosedTabBindings(tabID: UUID) {
+        let released: [UUID] = runRouteBindings.withStableMappings {
+            let boundConnections = runRouteBindings.tabContextByConnectionID.snapshot.compactMap { connectionID, context in
+                context.tabID == tabID ? connectionID : nil
+            }
+            for connectionID in boundConnections {
+                guard let context = runRouteBindings.tabContextByConnectionID.removeValue(forKey: connectionID) else { continue }
+                runRouteBindings.presentationWindowByConnection.removeValue(forKey: connectionID)
+                if let runID = context.runID {
+                    if runRouteBindings.connectionIDByRunID[runID] == connectionID {
+                        runRouteBindings.connectionIDByRunID.removeValue(forKey: runID)
+                    }
+                    if runRouteBindings.connectionIDToRunID[connectionID] == runID {
+                        runRouteBindings.connectionIDToRunID.removeValue(forKey: connectionID)
+                    }
+                } else {
+                    runRouteBindings.connectionIDToRunID.removeValue(forKey: connectionID)
+                }
+            }
+            _ = runRouteBindings.pendingRunScopedTabContexts.purge(tabID: tabID)
+            for (clientName, var byWindow) in runRouteBindings.lastContextByClientAndWindow {
+                byWindow = byWindow.filter { $0.value.tabID != tabID }
+                runRouteBindings.lastContextByClientAndWindow[clientName] = byWindow.isEmpty ? nil : byWindow
+            }
+            return boundConnections
+        }
+        for connectionID in released {
+            publishRelease(connectionID: connectionID)
+        }
     }
 
     nonisolated func publishRelease(connectionID: UUID) {

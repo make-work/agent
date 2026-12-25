@@ -114,7 +114,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
     @MainActor
     func testCanonicalReceiptsKeepTheirOwnContextsOnSharedPhysicalRoute() async throws {
         let runtime = try await makeHistoryRouteRuntime()
-        let route = MCPHostRouteResources(identity: .legacyWindow(42), coordinator: nil, runtime: runtime)
+        let route = MCPHostRouteResources(identity: .independent(42), coordinator: nil, runtime: runtime)
         addTeardownBlock { await route.close() }
 
         let runID = UUID()

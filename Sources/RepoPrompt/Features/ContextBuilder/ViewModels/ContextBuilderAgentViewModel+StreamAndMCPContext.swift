@@ -586,6 +586,7 @@ extension ContextBuilderAgentViewModel {
             )
         }
         debugLog("commitTabContextForAgent: runID=\(runID)")
+        defer { mcpServer.routeResources.contextBuilderRuns.removeValue(forKey: runID) }
 
         let windowID = mcpServer.windowID
         let agentClientName = agent.mcpClientNameHint
@@ -916,6 +917,7 @@ extension ContextBuilderAgentViewModel {
     func discardDiscoveryContext(agent: AgentProviderKind, runID: UUID) {
         guard activeAgentRuns.remove(runID) != nil else { return }
         let route = mcpServer.routeResources
+        route.contextBuilderRuns.removeValue(forKey: runID)
         mcpServer.discardDetachedContextBuilderTabContext(route: route, runID: runID)
         if let client = agent.mcpClientNameHint {
             _ = route.runRouteBindings.pendingRunScopedTabContexts.pop(

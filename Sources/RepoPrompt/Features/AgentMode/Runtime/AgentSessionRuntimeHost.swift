@@ -23,8 +23,6 @@ private struct SharedSessionCodexHookApprovalSettings: CodexHookApprovalSettings
 final class AgentSessionRuntimeHost {
     enum RunRoutingCleanup: ClaudeControllerRoutingCleanupToken {
         case registered([MCPRunRoutingCleanupReceipt])
-        /// Compatibility adapter only; an independent host may never construct this fallback.
-        case legacyWindow(runID: UUID)
     }
 
     typealias RunRoutingCleaner = @MainActor (_ cleanup: RunRoutingCleanup, _ routeID: Int, _ reason: String) async -> Void
@@ -385,13 +383,8 @@ final class AgentSessionRuntimeHost {
         )
         capabilities.sessionRuntime = scope
         capabilities.reusedProcessLostRoute = { await links.reusedProviderProcessLostRoute(for: $0) }
-        capabilities.legacyRunRoutingCleanup = { [route] runID in
-            route.identity.kind == .independent ? nil : .legacyWindow(runID: runID)
-        }
         capabilities.prepareAdoptedRunRoute = { [weak scope, route] session, runID, attemptID, cleanup in
             switch cleanup {
-            case let .legacyWindow(legacyRunID):
-                return route.identity.kind != .independent && legacyRunID == runID ? .unchanged : .refused
             case let .registered(receipts):
                 guard session.runID == runID, !route.isClosing, let scope,
                       let command = try? scope.admit(session: session),
@@ -405,43 +398,38 @@ final class AgentSessionRuntimeHost {
                 ) ? .renewed : .refused
             }
         }
-        capabilities.cleanupProviderRun = { [route, runToolCanceller, runRoutingCleaner] cleanup in
+        capabilities.cleanupProviderRun = { [route, runRoutingCleaner] cleanup in
             await Self.performRunRoutingCleanup(
                 cleanup, route: route, reason: "claudeNative.providerInitiated",
-                cancelLegacyTools: runToolCanceller, cleaner: runRoutingCleaner
+                cleaner: runRoutingCleaner
             )
         }
         return capabilities
     }
 
     nonisolated static func cleanRunRouting(_ cleanup: RunRoutingCleanup, routeID: Int, reason: String) async {
-        _ = reason
+        _ = (routeID, reason)
         switch cleanup {
         case let .registered(receipts):
             for receipt in receipts {
                 await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receipt)
             }
-        case let .legacyWindow(runID):
-            await ServerNetworkManager.shared.cleanupRunRoutingState(for: runID, windowID: routeID, includingObserversAndWaiter: true)
         }
     }
 
     private static func performRunRoutingCleanup(
         _ cleanup: RunRoutingCleanup, route: MCPHostRouteResources, reason: String,
-        cancelLegacyTools: RunToolCanceller, cleaner: RunRoutingCleaner
+        cleaner: RunRoutingCleaner
     ) async {
         switch cleanup {
         case let .registered(receipts):
             precondition(!receipts.isEmpty && receipts.allSatisfy { $0.routeOwner === route }, "Cleanup must retain this exact route's registrations")
-        case let .legacyWindow(runID):
-            precondition(route.identity.kind != .independent, "Independent routing requires originating cleanup receipts")
-            _ = cancelLegacyTools(runID, reason)
         }
         await cleaner(cleanup, route.identity.routeID, reason)
     }
 
     func cleanupRunRouting(_ cleanup: RunRoutingCleanup, reason: String) async {
-        await Self.performRunRoutingCleanup(cleanup, route: route, reason: reason, cancelLegacyTools: runToolCanceller, cleaner: runRoutingCleaner)
+        await Self.performRunRoutingCleanup(cleanup, route: route, reason: reason, cleaner: runRoutingCleaner)
     }
 
     /// Bound/restored startup only. Fresh allocation and cold hydration keep their existing

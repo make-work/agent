@@ -263,6 +263,22 @@ final class MCPRunRouteBindings: @unchecked Sendable {
     func cleanupOwnership(for connectionID: UUID) -> MCPRunRoutingCleanupReceipt.MappingOwnership? {
         cleanupOwnershipByConnectionID[connectionID]
     }
+
+    func hasExactRunScopedBinding(metadata: MCPRequestMetadata) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let connectionID = metadata.connectionID {
+            if let runID = connectionIDToRunID[connectionID],
+               connectionIDByRunID[runID] == connectionID
+            {
+                return true
+            }
+            if let bound = tabContextByConnectionID[connectionID], bound.runID != nil {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 /// Changes to the mappings and pending-policy bookkeeping, all guarded by `lock`.

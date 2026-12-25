@@ -465,32 +465,20 @@ PY
     fail "M3 historical workspace-independent/optional family mapping changed"
   fi
 
-  m3_app_read_routing="Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+DomainRouting.swift"
-  if ! grep -q 'registerForRead' "$m3_app_read_routing"; then
-    fail "M3 awaited transient read authority registration missing"
-  fi
-  if grep -q 'validateDomainReadContext' "$m3_app_read_routing"; then
-    fail "M3 read path reintroduced repeated MainActor authority capture"
-  fi
-  m3_read_resolver="$(sed -n '/func resolveDomainReadContext/,/Runs before the server is stopped/p' "$m3_app_read_routing")"
-  if grep -q -E 'registerWindow|publishDomainRoutingBinding|publishBinding' <<<"$m3_read_resolver"; then
-    fail "M3 read resolution mutates shared presentation routing"
-  fi
   m3_host_routes="Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPHostRouteResources.swift"
-  if ! grep -q 'domainReadAppExecutionContexts\[invocation.invocationID\]' "$m3_app_read_routing" \
-    || ! grep -q 'releaseDomainReadAppExecutionContext' "$m3_app_read_routing" \
-    || ! grep -q 'registerFallbackDomainReadContext' "$m3_app_read_routing" \
-    || ! grep -Fq 'routeResources.retainConnection(registration)' "$m3_app_read_routing" \
+  m3_host_composition="Sources/RepoPrompt/App/AgentHostMCPComposition.swift"
+  if ! grep -Fq 'func registerHostCapabilities(' "$m3_host_composition" \
+    || ! grep -Fq 'admitTabClient(' "$m3_host_composition" \
     || ! grep -Fq 'self.releaseDisconnectedConnection(connectionID)' "$m3_host_routes" \
     || ! grep -Fq 'await self.routingPublicationTail?.value' "$m3_host_routes" \
-    || ! grep -Fq 'routeResources.closeDomainRoute()' "$m3_app_read_routing" \
-      || ! grep -Fq '[UUID: RetainedConnection]' "$m3_host_routes" \
-      || ! grep -Fq 'let registration: DomainConnectionRegistration' "$m3_host_routes" \
-      || ! grep -Fq 'retained.policyID == ownership.policyID' "$m3_host_routes" \
+    || ! grep -Fq 'func closeDomainRoute()' "$m3_host_routes" \
+    || ! grep -Fq '[UUID: RetainedConnection]' "$m3_host_routes" \
+    || ! grep -Fq 'let registration: DomainConnectionRegistration' "$m3_host_routes" \
+    || ! grep -Fq 'retained.policyID == ownership.policyID' "$m3_host_routes" \
     || ! grep -Fq 'connections.removeValue(forKey: connectionID)' "$m3_host_routes" \
     || ! grep -Fq 'coordinator.unregisterConnection(registration' "$m3_host_routes" \
     || ! grep -Fq 'domainRuntime.domainHost.releaseConnection(' "$m3_host_routes"; then
-    fail "M3 invocation snapshot, fallback authority, or connection-lifecycle seam missing"
+    fail "M3 independent host route or connection-lifecycle seam missing"
   fi
   if ! grep -q 'context.handle == nil' "$m3_domain_provider"; then
     fail "M3 required read authority no longer fails closed"

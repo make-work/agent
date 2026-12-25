@@ -1602,7 +1602,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             )
             let testRuntimeHost = AgentSessionRuntimeHost(
-                route: testMCPServer?.routeResources ?? MCPHostRouteResources(identity: .legacyWindow(testWindowID), coordinator: nil),
+                route: testMCPServer?.routeResources ?? MCPHostRouteResources(identity: .independent(testWindowID), coordinator: nil),
                 codexCoordinator: codexCoordinator, claudeCoordinator: claudeCoordinator,
                 providerResources: .init(headless: headlessProviderFactory, acp: acpProviderFactory, controller: acpControllerFactory),
                 runRoutingCleaner: mcpRunRoutingCleaner,

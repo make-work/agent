@@ -1044,7 +1044,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     }
 
     #if DEBUG
-        /// Legacy test-only fallback: resolves the presenting view model for a `.legacyWindow` host.
+        /// Test-only fallback: resolves the presenting view model by window ID.
         private func agentSessionLinkOwningViewModel(
             for endpoint: DomainAgentSessionLinkEndpointIdentity
         ) -> AgentModeViewModel? {

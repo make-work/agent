@@ -17,7 +17,6 @@ import RepoPromptWorkspaceCore
     private func tabContextLog(_ message: @autoclosure () -> String) {}
 #endif
 
-@MainActor
 extension MCPServerViewModel {
     nonisolated static func tabContextRoutingErrorMessage(
         toolName: String,
@@ -69,7 +68,6 @@ extension MCPServerViewModel {
         return true
     }
 
-    @MainActor
     private func resolveRunHandoverIfPossible(
         route routeResources: MCPHostRouteResources,
         connectionID: UUID,
@@ -110,7 +108,6 @@ extension MCPServerViewModel {
         return rebound
     }
 
-    @MainActor
     func resolveTabContext(
         route routeResources: MCPHostRouteResources,
         connectionID: UUID?,
@@ -215,7 +212,6 @@ extension MCPServerViewModel {
         throw MCPError.invalidParams(Self.tabContextRoutingErrorMessage(toolName: toolName, runPurpose: runPurpose))
     }
 
-    @MainActor
     func contextForCurrentRequest(route routeResources: MCPHostRouteResources, toolName: String) async throws -> (UUID, MCPTabContextSnapshot) {
         guard let connectionID = MCPInvocationContextBridge.current?.connectionID else {
             throw MCPError.invalidParams("No active connection for \(toolName)")
@@ -250,13 +246,11 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     func requireCurrentTabContext(route routeResources: MCPHostRouteResources, toolName: String) async throws -> MCPTabContextSnapshot {
         let (_, context) = try await contextForCurrentRequest(route: routeResources, toolName: toolName)
         return context
     }
 
-    @MainActor
     func commitPrimaryGitArtifactsToCurrentTab(
         route routeResources: MCPHostRouteResources,
         toolName: String,
@@ -366,7 +360,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func replaceAdvertisedGitArtifactsForCurrentTab(
         route routeResources: MCPHostRouteResources,
         toolName: String,
@@ -486,7 +479,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     private func gitArtifactAdvertisementContextIsCurrent(
         route routeResources: MCPHostRouteResources,
         connectionID: UUID,
@@ -522,7 +514,6 @@ extension MCPServerViewModel {
             && tab.activeAgentSessionID == expected.activeAgentSessionID
     }
 
-    @MainActor
     func invalidateAdvertisedGitArtifactsForCurrentTab(
         route routeResources: MCPHostRouteResources,
         toolName: String,
@@ -542,7 +533,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func commitManageSelectionArtifactMutation(
         route routeResources: MCPHostRouteResources,
         resolvedContext: MCPResolvedTabContextSnapshot,
@@ -662,7 +652,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func validateManageSelectionArtifactFence(
         _ fence: MCPManageSelectionArtifactAuthorizationFence
     ) async -> Bool {
@@ -681,7 +670,6 @@ extension MCPServerViewModel {
         return gitArtifactAdvertisementRegistry.isCurrent(snapshot)
     }
 
-    @MainActor
     static func test_popPendingContextForBinding(
         from store: inout MCPRunRouteBindings.PendingRunScopedContextStore,
         clientName: String,
@@ -703,7 +691,6 @@ extension MCPServerViewModel {
         resolveFileToolLookupRootScope(purpose: purpose, resolvedContext: resolvedContext)
     }
 
-    @MainActor
     func cleanupRunIDMapping(
         route routeResources: MCPHostRouteResources,
         runID: UUID,
@@ -727,7 +714,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     @discardableResult
     func registerRunIDMapping(
         route routeResources: MCPHostRouteResources,
@@ -767,7 +753,6 @@ extension MCPServerViewModel {
     /// Discovery on a window now owns its registration just like an independent
     /// route. Only a borrowed route must retain the context owner through drain.
     /// The window already owns its own resources and must never retain itself.
-    @MainActor
     func makeRunRouting(route origin: MCPHostRouteResources) -> MCPHostRouteResources.RunRouting {
         .init(
             install: { [weak self, weak origin] routeResources, receipt, connectionID, clientName, tabID in
@@ -838,7 +823,6 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     func registerPendingPolicyRunIDMapping(
         route routeResources: MCPHostRouteResources,
         connectionID: UUID,
@@ -872,7 +856,6 @@ extension MCPServerViewModel {
     /// run's pending context was consumed. Copy (not move) the displaced connection's live
     /// run context so rollback leaves the displaced owner intact and its teardown removes
     /// only its own entry.
-    @MainActor
     private func inheritDisplacedRunContextIfNeeded(
         route routeResources: MCPHostRouteResources,
         for token: PendingPolicyRunIDMappingToken,
@@ -895,12 +878,10 @@ extension MCPServerViewModel {
         tabContextLog("registerPendingPolicyRunIDMapping inherited run context runID=\(token.runID) \(displacedConnectionID) -> \(token.connectionID)")
     }
 
-    @MainActor
     func isCurrentPendingPolicyRunIDMapping(route routeResources: MCPHostRouteResources, _ token: PendingPolicyRunIDMappingToken) -> Bool {
         routeResources.runRouteBindings.isCurrent(token)
     }
 
-    @MainActor
     func rollbackPendingPolicyRunIDMapping(
         route routeResources: MCPHostRouteResources,
         _ token: PendingPolicyRunIDMappingToken,
@@ -977,7 +958,6 @@ extension MCPServerViewModel {
         return .restored
     }
 
-    @MainActor
     @discardableResult
     func detachContextBuilderTabContextForDiscoveryTeardown(
         route routeResources: MCPHostRouteResources,
@@ -1007,7 +987,6 @@ extension MCPServerViewModel {
         return true
     }
 
-    @MainActor
     func contextBuilderFinalContextConnectionID(route routeResources: MCPHostRouteResources, runID: UUID) -> UUID? {
         if let connectionID = routeResources.runRouteBindings.connectionIDByRunID[runID],
            routeResources.runRouteBindings.connectionIDToRunID[connectionID] == runID,
@@ -1018,22 +997,19 @@ extension MCPServerViewModel {
         return routeResources.runRouteBindings.detachedContextBuilderTabContextByRunID[runID]?.connectionID
     }
 
-    @MainActor
     func isDetachedContextBuilderConnection(route routeResources: MCPHostRouteResources, connectionID: UUID, runID: UUID) -> Bool {
         routeResources.runRouteBindings.detachedContextBuilderTabContextByRunID[runID]?.connectionID == connectionID
     }
 
-    @MainActor
     func discardDetachedContextBuilderTabContext(route routeResources: MCPHostRouteResources, runID: UUID) {
         routeResources.runRouteBindings.detachedContextBuilderTabContextByRunID.removeValue(forKey: runID)
     }
 
-    @MainActor
     func commitContextBuilderTabContext(
         route routeResources: MCPHostRouteResources,
         connectionID: UUID,
         expectedRunID: UUID,
-        isStillCurrent: @MainActor () -> Bool,
+        isStillCurrent: MainActorCurrentCheck,
         progressReporter: ContextBuilderMCPProgressReporter? = nil,
         deferRunMappingCleanupUntilCaller: Bool = false,
         promptFallback: String? = nil
@@ -1113,13 +1089,12 @@ extension MCPServerViewModel {
         )
     }
 
-    @MainActor
     @discardableResult
     func commitAndClearTabContext(
         route routeResources: MCPHostRouteResources,
         connectionID: UUID,
         expectedRunID: UUID? = nil,
-        isStillCurrent: @MainActor () -> Bool = { true },
+        isStillCurrent: MainActorCurrentCheck = { true },
         progressReporter: ContextBuilderMCPProgressReporter? = nil,
         deferRunMappingCleanupUntilCaller: Bool = false
     ) async -> Bool {
@@ -1133,12 +1108,11 @@ extension MCPServerViewModel {
         ) != nil
     }
 
-    @MainActor
     private func commitAndClearTabContextSnapshot(
         route routeResources: MCPHostRouteResources,
         connectionID: UUID,
         expectedRunID: UUID? = nil,
-        isStillCurrent: @MainActor () -> Bool = { true },
+        isStillCurrent: MainActorCurrentCheck = { true },
         progressReporter: ContextBuilderMCPProgressReporter? = nil,
         deferRunMappingCleanupUntilCaller: Bool = false
     ) async -> CommittedTabWrite? {
@@ -1198,7 +1172,6 @@ extension MCPServerViewModel {
         return committedTab
     }
 
-    @MainActor
     func removeTabContext(
         route routeResources: MCPHostRouteResources,
         forConnectionID connectionID: UUID?,
@@ -1268,7 +1241,6 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     private func removePendingContext(route routeResources: MCPHostRouteResources, clientName: String, windowID: Int?, runID: UUID) {
         if let windowID {
             let result = routeResources.runRouteBindings.pendingRunScopedTabContexts.pop(clientName: clientName, windowID: windowID, runID: runID)
@@ -1286,10 +1258,9 @@ extension MCPServerViewModel {
         }
     }
 
-    @MainActor
     func commitTabContext(
         _ context: MCPTabContextSnapshot,
-        isStillCurrent: @MainActor () -> Bool = { true }
+        isStillCurrent: MainActorCurrentCheck = { true }
     ) async -> CommittedTabWrite? {
         guard isStillCurrent(), !Task.isCancelled else { return nil }
         guard let manager = workspaceManager else {

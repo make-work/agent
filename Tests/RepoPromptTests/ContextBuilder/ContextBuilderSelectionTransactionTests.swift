@@ -247,7 +247,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
                 if candidate == runID { await gate.enterAndWait() }
             }
             let oldCleanup = Task {
-                await AgentSessionRuntimeHost.cleanRunRouting(.legacyWindow(runID: runID), routeID: route.identity.routeID, reason: "legacy_cleanup_fixture")
+                await manager.cleanupRunRoutingState(for: runID, windowID: route.identity.routeID, includingObserversAndWaiter: true)
             }
             await gate.waitUntilEntered()
             let successorWait = await MCPRoutingWaiter.registerOwned(runID: runID)
