@@ -1843,8 +1843,12 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await assertQuitKeepsWaitingMessages(agent: .codexExec)
     }
 
+    func testQuitKeepsAnACPBatchThatIsStillBeingPrepared() async throws {
+        try await assertQuitKeepsWaitingMessages(agent: .openCode, whilePreparing: true)
+    }
+
     /// The saved chat must have each message once: as text to send again, and not as a row that looks sent.
-    private func assertQuitKeepsWaitingMessages(agent: AgentProviderKind) async throws {
+    private func assertQuitKeepsWaitingMessages(agent: AgentProviderKind, whilePreparing: Bool = false) async throws {
         let (host, f, _, provider, _, _, _) = try await hostStartupFixture(
             codexController: agent == .codexExec ? .init(dispatches: MonitorCodexDispatchRecorder()) : nil
         )
@@ -1866,6 +1870,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             )
             session.appendItem(row)
             rowIDs.append(row.id)
+            // The composer marks its rows once the message has been handed over.
+            let mark = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
+            XCTAssertTrue(session.settleLocalComposerOrigin(mark, disposition: .retained))
             if agent == .codexExec {
                 session.codexFallbackQueue.append(.init(
                     id: UUID(), providerText: draft.text, attachments: draft.attachments, taggedFileAttachments: draft.tags,
@@ -1898,7 +1905,34 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let found = try XCTUnwrap(target)
         let workspace = AgentSessionWorkspaceDescriptor(found)
 
-        let result = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
+        let releasePreparation = AgentSessionLinkStopSignal<Void>()
+        defer { releasePreparation.finish(()) }
+        if whilePreparing {
+            let controller = try ACPAgentSessionController(
+                provider: provider, runRequest: ACPRunRequest(
+                    agentKind: agent, modelString: nil, workspacePath: FileManager.default.temporaryDirectory.path,
+                    resumeSessionID: nil, attachments: [], taskLabelKind: nil
+                ), allowsProviderProcessLaunchForTesting: true
+            )
+            _ = try await controller.bootstrap()
+            session.acpController = controller
+            session.acpSteeringAttemptLedger = .init(ownership: ownership, initiallyReady: true)
+            var isPreparing = false
+            let input = try XCTUnwrap(host.scope.installedProviderInput)
+            input.test_afterProviderInputAugmentation = {
+                isPreparing = true
+                await releasePreparation.value()
+            }
+            let execution = try XCTUnwrap(host.scope.execution)
+            let accepted = await execution.submitQueuedACPSteeringIfSupported(session: session)
+            XCTAssertTrue(accepted)
+            try await AsyncTestWait.waitUntil("the batch is being prepared") { isPreparing }
+            XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
+        }
+
+        let drain = host.beginFinalShutdown()
+        releasePreparation.finish(())
+        let result = await AgentSessionHostDrainRuntime.shutdown([drain])
         XCTAssertEqual(result, [.released])
 
         let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: f.endpoint.sessionID, for: workspace)
