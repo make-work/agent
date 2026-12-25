@@ -165,11 +165,16 @@ package enum AgentSessionOversightWarningID {
 package enum AgentMonitorStopOutcome: Equatable {
     case stopped
     case alreadyStopped
+    /// Access has ended, but the saved link is still there or its removal is not saved yet.
+    case stoppedNotSaved
     case failed(message: String)
 
     package var failureMessage: String? {
-        guard case let .failed(message) = self else { return nil }
-        return message
+        switch self {
+        case .stopped, .alreadyStopped: nil
+        case .stoppedNotSaved: AgentSessionOversightPersistenceCopy.stopWriteFailed
+        case let .failed(message): message
+        }
     }
 }
 

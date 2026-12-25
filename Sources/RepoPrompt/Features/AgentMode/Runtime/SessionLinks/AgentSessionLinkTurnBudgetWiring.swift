@@ -89,6 +89,8 @@ enum AgentSessionLinkTurnBudgetWiring {
                 return .turnBudgetUnavailable
             }
         }
+        // The charge suspended, so a link removed during it is refused here for every caller.
+        guard linkIsHeld(dispatchID: dispatchID) else { return .linkRevoked }
         commitFence?.didCommit()
         return .committed
     }
@@ -114,6 +116,13 @@ enum AgentSessionLinkTurnBudgetWiring {
         paidDirectTransactionIDs.remove(dispatchID)
     }
 
+    /// `false` once the link behind an unfinished direct transaction has been removed. Ask again after
+    /// every suspension, paid or not.
+    static func linkIsHeld(dispatchID: String?) -> Bool {
+        guard let linkProof = dispatchID.flatMap({ linkProofs[$0] }) else { return true }
+        return (try? linkProof.withAuthorization { true }) == true
+    }
+
     /// Synchronous local-release guard bound to one exact reservation / logical dispatch ID.
     /// Prevents an input admitted while the limit was off from slipping through after a limit is
     /// enabled mid-flight, even if another transaction on the same link paid. A debit already
@@ -135,11 +144,7 @@ enum AgentSessionLinkTurnBudgetWiring {
         dispatchID: String?,
         pair: DomainAgentSessionLinkPairKey? = nil
     ) -> AgentSessionLinkSendFailure? {
-        if let linkProof = dispatchID.flatMap({ linkProofs[$0] }),
-           (try? linkProof.withAuthorization { true }) != true
-        {
-            return .linkRevoked
-        }
+        guard linkIsHeld(dispatchID: dispatchID) else { return .linkRevoked }
         guard !permitsDirectLocalRelease(dispatchID: dispatchID) else { return nil }
         let budget = AgentSessionLinkRuntimeBridge.shared.turnBudget
         if budget.isStorageUnavailable {

@@ -255,6 +255,47 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
         }
     }
 
+    /// A removal that lands while the accepted message is being saved keeps the message and starts
+    /// nothing. A steer has no save between its last check and its submission.
+    func testRemovingLinkDuringTheSaveKeepsTheMessageAndStartsNothing() async throws {
+        for operation in [DomainAgentSessionTargetOperation.monitorSend, .monitorCompact] {
+            let pipeline = try makePipeline()
+            let bridge = pipeline.bridge
+            let session = pipeline.targetTwo.session
+            session.providerSessionID = "autonomous-pipeline-stub"
+            let link = try await addDirectGrant(pipeline, to: pipeline.targetTwo)
+            let authorization = try await bridge.authorizeTarget(
+                operation: operation,
+                observerEndpoint: endpoint(pipeline.observer),
+                targetSessionID: pipeline.targetTwo.sessionID
+            )
+            let target = try XCTUnwrap(authorization.success)
+            let rowCount = session.items.count
+            var removed = false
+            pipeline.targetTwo.viewModel.test_setAgentSessionSaver { [weak bridge, weak session] _, _, _ in
+                if !removed, let session, session.items.count > rowCount {
+                    removed = true
+                    await bridge?.revokeLink(linkID: link.linkID, generation: link.generation)
+                }
+                return URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("\(UUID().uuidString).json")
+            }
+
+            let outcome = operation == .monitorCompact
+                ? await bridge.compact(target: target, idempotencyKey: "removed")
+                : await bridge.send(target: target, message: "Start work.", idempotencyKey: "removed", workflowReference: nil)
+
+            XCTAssertTrue(removed, "\(operation) must reach the save")
+            guard case let .receipt(receipt) = outcome else {
+                XCTFail("\(operation) must keep its saved message: \(outcome)")
+                continue
+            }
+            XCTAssertEqual(receipt.deliveryState, .persisted, "\(operation)")
+            XCTAssertEqual(session.items.count, rowCount + 1, "\(operation)")
+            XCTAssertNil(session.activeComposerSubmitAttempt, "\(operation) must free the composer")
+            XCTAssertNil(session.agentTask, "\(operation) must start no run")
+        }
+    }
+
     // MARK: - Pipeline steps
 
     /// Drives one target through a real run/completion cycle and settles the bridge either side.

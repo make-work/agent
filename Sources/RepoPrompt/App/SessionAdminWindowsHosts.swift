@@ -331,6 +331,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         ) {
         case .stopped: return .stopped
         case .alreadyStopped: return .notLinked
+        case .stoppedNotSaved: return .failed(AgentSessionOversightPersistenceCopy.stopWriteFailed)
         case let .failed(message): return .failed(message)
         }
     }
