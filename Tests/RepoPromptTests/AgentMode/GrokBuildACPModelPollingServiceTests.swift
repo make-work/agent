@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
+import RepoPromptShared
 import XCTest
 
 final class GrokBuildACPModelPollingServiceTests: XCTestCase {
@@ -32,7 +33,7 @@ final class GrokBuildACPModelPollingServiceTests: XCTestCase {
             "GROK_MEMORY": "0", "GROK_SUBAGENTS": "0", "GROK_WORKFLOWS": "0", "GROK_AUTO_WAKE": "0"
         ]
         let neutralPath = FileManager.default.temporaryDirectory
-            .appendingPathComponent("RepoPromptGrokBuildACPDiscovery", isDirectory: true)
+            .appendingPathComponent("\(MCPFilesystemIdentity.current.providerScratchDirectoryPrefix)GrokBuildACPDiscovery", isDirectory: true)
             .standardizedFileURL.path
         let fixtureDirectory = try makeTestDirectory()
         let scriptURL = try AgentSessionLinkACPServerScript.write(to: fixtureDirectory)
