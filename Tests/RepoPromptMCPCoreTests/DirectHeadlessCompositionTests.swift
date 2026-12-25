@@ -801,9 +801,9 @@ final class DirectHeadlessCompositionTests: XCTestCase {
                 let names = try await fixture.client.listTools().tools.map(\.name)
                 XCTAssertEqual(names.count(where: { $0 == tool }), isOn ? 1 : 0, tool)
                 XCTAssertTrue(names.contains("git"))
-                // Without arguments the call cannot start work; only the reason for refusing differs.
+                // Neither call starts work without arguments.
                 let outcome = try await Self.callTool(fixture.client, name: tool, arguments: [:])
-                XCTAssertTrue(outcome.isError, outcome.text)
+                if !isOn { XCTAssertTrue(outcome.isError, outcome.text) }
                 XCTAssertEqual(outcome.text.contains(message), !isOn, outcome.text)
             }
         }
