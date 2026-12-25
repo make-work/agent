@@ -17,13 +17,14 @@ load_release_metadata "$ROOT_DIR"
 identity_assignments="$(python3 -B "$CONTROL_PLANE_SCRIPTS_DIR/product_identity.py" release)" || exit
 eval "$identity_assignments"
 configure_release_architectures
-configure_release_dsym_mappings "$APP_NAME"
+configure_release_dsym_mappings "$IDENTITY_EXECUTABLE"
 
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 APP_BUNDLE="$ROOT_DIR/.build/release/$APP_NAME.app"
 DISTRIBUTION_APP_BUNDLE_NAME="$IDENTITY_DISPLAY_NAME.app"
 ARCHIVE_BASENAME="${APP_NAME}-${MARKETING_VERSION}-${BUILD_NUMBER}"
 UPDATE_ZIP="$DIST_DIR/$ARCHIVE_BASENAME.zip"
+DSYMS_ZIP="$DIST_DIR/$ARCHIVE_BASENAME-dSYMs.zip"
 DMG="$DIST_DIR/$ARCHIVE_BASENAME.dmg"
 APPCAST="$DIST_DIR/appcast.xml"
 CHECKSUMS="$DIST_DIR/SHA256SUMS"
@@ -247,7 +248,6 @@ write_final_artifact_manifest() {
 package_release_candidate() {
     configure_release_architectures "${REPOPROMPT_RELEASE_ARCHS:-}"
     local candidate_dsyms=1
-    if [[ "$RELEASE_ARCHS" == arm64 ]]; then candidate_dsyms=0; fi
     resolve_without_lockfile_drift
     run_preflight
     require_command ditto
@@ -262,20 +262,28 @@ package_release_candidate() {
     run_preflight
     validate_packaged_legal "$APP_BUNDLE"
     validate_public_app "$APP_BUNDLE" "$BUILD_ARTIFACT_MANIFEST" "Release candidate"
+    require_release_dsyms "$DEBUG_SYMBOLS_DIR" "${RELEASE_DSYM_MAPPINGS[@]}"
+    verify_release_dsym_uuids_before_signing \
+        "$DEBUG_SYMBOLS_DIR" \
+        "$APP_BUNDLE" \
+        "${RELEASE_DSYM_MAPPINGS[@]}"
     write_final_artifact_manifest
     TMP_DIR="$(mktemp -d)"
     ditto "$APP_BUNDLE" "$TMP_DIR/$DISTRIBUTION_APP_BUNDLE_NAME"
     ditto -c -k --norsrc --keepParent "$TMP_DIR/$DISTRIBUTION_APP_BUNDLE_NAME" "$UPDATE_ZIP"
+    ditto -c -k --norsrc "$DEBUG_SYMBOLS_DIR" "$DSYMS_ZIP"
     validate_distribution_zip "$UPDATE_ZIP" "$FINAL_ARTIFACT_MANIFEST" "Release candidate archive"
     (
         cd "$DIST_DIR"
         shasum -a 256 \
             "$(basename "$UPDATE_ZIP")" \
+            "$(basename "$DSYMS_ZIP")" \
             "$(basename "$FINAL_ARTIFACT_MANIFEST")" \
             > "$(basename "$CHECKSUMS")"
     )
 
     printf 'Created ad-hoc release-candidate artifact: %s\n' "$UPDATE_ZIP"
+    printf 'Created release debug symbols archive: %s\n' "$DSYMS_ZIP"
     printf 'This artifact is for packaging validation only. It is not notarized or distributable.\n'
 }
 

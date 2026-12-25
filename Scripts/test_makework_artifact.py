@@ -785,9 +785,14 @@ esac''',
         sign, rest = rest.split('\n  sign_updates:\n')
         updates, rest = rest.split('\n  qualify:\n')
         qualify, publish = rest.split('\n  publish:\n')
-        self.assertEqual(workflow.count('actions/upload-artifact@'), 5)
+        self.assertEqual(workflow.count('actions/upload-artifact@'), 6)
         self.assertIn('path: ${{ runner.temp }}/xml/appcast.xml\n          if-no-files-found: error\n          retention-days: 7', updates)
         self.assertIn('path: ${{ runner.temp }}/stage.zip', build)
+        self.assertIn(f'name: MakeWork-dSYMs-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}\n'
+                      f'          path: ${{{{ runner.temp }}}}/{mw.DSYMS}\n'
+                      '          if-no-files-found: error\n'
+                      '          compression-level: 0\n'
+                      '          retention-days: 90', build)
         self.assertEqual(mw.ZIP, 'MakeWork-signed.zip')
         self.assertEqual(mw.MANIFEST, 'RepoPrompt-artifact-manifest.json')
         for job, label, days in [(sign, 'UNVERIFIED', 1), (qualify, 'QA', 7)]:
@@ -801,6 +806,24 @@ esac''',
                     '${{ runner.temp }}/return/' + name for name in (mw.ZIP, mw.DMG, mw.MANIFEST, 'SHA256SUMS', 'receipt.json')
                 ])
         self.assertNotIn('MakeWork-QA-', sign)
+
+    def test_archive_dsyms_verifies_uuids_and_writes_archive(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / mw.DSYMS
+            def fake_run(*args, **kwargs):
+                calls.append(args)
+                if args[0] == 'ditto':
+                    args[-1].write_bytes(b'synthetic-dsym-zip')
+            with patch.object(mw, 'reviewed'), patch.object(mw, 'run', fake_run):
+                mw.archive_dsyms(destination, 'a' * 40)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][0], 'bash')
+            self.assertIn('verify_release_dsym_uuids_before_signing', calls[0][2])
+            self.assertEqual(calls[0][5], mw.EXECUTABLE)
+            self.assertEqual(calls[1], ('ditto', '-c', '-k', '--norsrc', mw.ROOT / mw.DEBUG_SYMBOLS, destination))
+            with patch.object(mw, 'reviewed'), self.assertRaisesRegex(SystemExit, 'existing debug symbols archive'):
+                mw.archive_dsyms(destination, 'a' * 40)
 
 
 class UpdateTests(unittest.TestCase):
