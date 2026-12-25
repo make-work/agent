@@ -13,6 +13,7 @@ package final class AgentSessionDraftRuntime {
 
     package var unsentTextStore = AgentUnsentTextStore.shared
     private var workspaceID: UUID?
+    private var isReturning = false
     private var workflow: (String) -> AgentWorkflowDefinition? = { _ in nil }
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
@@ -59,7 +60,9 @@ package final class AgentSessionDraftRuntime {
         guard let workspaceID, let scope, !scope.isRetiring, scope.sessions[session.tabID] === session else { return }
         let draft = session.composerState.unsentDraft
         guard draft.map({ chatKeeps($0, of: session) }) != true else { return }
-        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self) { !Self.isInChat($0, session) }
+        // Files return before their text, so only a cleared composer ends a returned message's copy.
+        let isCleared = draft == nil && !isReturning
+        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self) { isCleared && !Self.isInChat($0, session) }
     }
 
     /// Shows a tab's saved text once its chat has loaded, except what another window still shows.
@@ -188,6 +191,13 @@ package final class AgentSessionDraftRuntime {
         return true
     }
 
+    /// The composer can still be empty here. That is not the user clearing it.
+    private func expectReturnedText(in session: AgentTabSession) {
+        isReturning = true
+        defer { isReturning = false }
+        Self.preserveQueuedEditor(session)
+    }
+
     /// Save the merged editor only when it contains input returned from the queue.
     package static func preserveQueuedEditor(_ session: AgentTabSession) {
         session.composerState.recoveredQueue = [
@@ -266,7 +276,7 @@ package final class AgentSessionDraftRuntime {
         }
         if keptClosedWindowText {
             // The caller's restore updates this saved editor.
-            Self.preserveQueuedEditor(session)
+            expectReturnedText(in: session)
             scope?.persistence.scheduleSave(for: session)
         }
         return local.reversed()
@@ -450,7 +460,7 @@ package final class AgentSessionDraftRuntime {
            !restoredText.isEmpty || receivingSession.composerState.hasDraft
         {
             // Before the text changes, or the entry would briefly hold the returned message as well.
-            Self.preserveQueuedEditor(receivingSession)
+            expectReturnedText(in: receivingSession)
             scope.persistence.scheduleSave(for: receivingSession)
         }
         write(tabID: tabID, text: restoredText)

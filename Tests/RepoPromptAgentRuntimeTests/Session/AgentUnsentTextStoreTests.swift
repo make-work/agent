@@ -131,7 +131,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         await open(second)?.value
         XCTAssertEqual([shown.draftText, other.draftText], ["Draft", ""], "Only one window shows it")
 
-        first.drafts.store(tabID: tabID, text: "")
+        first.clearShownText(in: tabID)
         second.drafts.store(tabID: tabID, text: "Second")
         first.drafts.store(tabID: tabID, text: "First")
         await second.save()
@@ -195,8 +195,10 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         session.pendingInstructions = []
         window.returnMessage("yes", to: session)
         await window.save()
-        XCTAssertEqual(try saved()[session.tabID], ["yes"], "The composer's own entry replaces the copy")
-        window.drafts.store(tabID: session.tabID, text: "")
+        XCTAssertEqual(try saved()[session.tabID], ["yes"], "The chat is not saved yet, so the copy stays")
+        window.clearShownText(in: session.tabID)
+        await window.save()
+        XCTAssertEqual(try saved(), [:], "The user cleared it")
 
         session.pendingInstructions = [queued]
         window.drafts.keepQueued(queued, for: session)
@@ -264,7 +266,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertEqual(try saved(), [:])
 
         // Once that is sent or cleared, ordinary text is saved here again.
-        window.drafts.store(tabID: session.tabID, text: "")
+        window.clearShownText(in: session.tabID)
         window.drafts.store(tabID: session.tabID, text: "Next")
         await window.save()
         XCTAssertEqual(try saved()[session.tabID], ["Next"])
@@ -435,6 +437,12 @@ final class AgentUnsentTextStoreTests: XCTestCase {
 
         func returnMessage(_ text: String, to session: AgentTabSession) {
             drafts.restore(tabID: session.tabID, text: text, message: "", strategy: .prependAlways)
+        }
+
+        /// The composer says which restored text it has shown. Without that, the text returns above new input.
+        func clearShownText(in tabID: UUID) {
+            let shown = drafts.loadSnapshot(tabID: tabID)
+            drafts.store(tabID: tabID, text: "", acknowledgingThrough: shown.restorationSequence)
         }
 
         /// What the delayed write does, without the wait.

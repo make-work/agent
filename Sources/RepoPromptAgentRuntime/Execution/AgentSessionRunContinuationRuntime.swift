@@ -231,8 +231,10 @@ package final class AgentSessionRunContinuationRuntime {
                           owner.sessions[session.tabID] === session, !owner.isRetiring, !owner.hasReleasedWriterClaims
                     {
                         let next = session.pendingInstructions.removeFirst()
-                        if next.queuedTurn != nil {
+                        if let turn = next.queuedTurn {
+                            session.composerState.dispatching.append(next)
                             await performFollowUp(session: session, instruction: next, launch: launch)
+                            session.composerState.endDispatch(turn.id)
                             break
                         }
                         scheduleTypedACPFollowUp(session: session, instruction: next, launch: launch)
