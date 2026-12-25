@@ -171,23 +171,4 @@ enum LegacyWorkspaceSessionMigration {
         }
         return true
     }
-
-    /// A background writer in another scope is invisible to the selected tab's local session map.
-    @MainActor
-    static func permitsRestore(
-        tabID: UUID, sessionID: UUID, workspaceID: UUID, in scope: AgentSessionRuntimeStore.Scope
-    ) -> Bool {
-        guard !scope.isRetiring, !scope.isAwaitingWorkspaceAdoption else { return false }
-        switch scope.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspaceID) {
-        case .unavailable(.absent):
-            return scope.sessions[tabID] == nil
-        case let .unique(writer):
-            let live = writer.session
-            return writer.scope === scope && scope.sessions[tabID] === live && scope.permitsBinding(sessionID, on: live)
-                && !live.isDirty && !live.runState.isActive
-                && !live.qualifiedRestorationReadiness.isCreating && !live.qualifiedRestorationReadiness.isAuthoritative
-        case .conflicting, .unavailable:
-            return false
-        }
-    }
 }

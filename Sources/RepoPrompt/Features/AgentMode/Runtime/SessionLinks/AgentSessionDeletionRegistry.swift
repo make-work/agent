@@ -353,17 +353,29 @@ enum AgentSessionDurableDeletionReporter {
         sessionID: UUID, origin: AgentSessionDeletionOrigin = .current,
         admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)? = nil
     ) async throws -> AgentSessionDeletionRegistry.AttemptToken {
-        try await MainActor.run {
-            guard try admissionIsCurrent?() != false else { throw AgentSessionDestructiveCommitRefused() }
-            return try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: sessionID, origin: origin)
-        }
+        try await beginOnRegistryActor(sessionID: sessionID, origin: origin, admissionIsCurrent: admissionIsCurrent)
     }
 
     static func didFailDurableDeletion(_ token: AgentSessionDeletionRegistry.AttemptToken) async {
-        await MainActor.run { AgentSessionDeletionRegistry.shared.didFailDurableDeletion(token) }
+        await failOnRegistryActor(token)
     }
 
     static func didCommitDurableDeletion(_ token: AgentSessionDeletionRegistry.AttemptToken, fileRemoved: Bool? = nil) async {
         await AgentSessionDeletionRegistry.shared.didCommitDurableDeletion(token, fileRemoved: fileRemoved)
+    }
+
+    @MainActor
+    private static func beginOnRegistryActor(
+        sessionID: UUID,
+        origin: AgentSessionDeletionOrigin,
+        admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)?
+    ) throws -> AgentSessionDeletionRegistry.AttemptToken {
+        guard try admissionIsCurrent?() != false else { throw AgentSessionDestructiveCommitRefused() }
+        return try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: sessionID, origin: origin)
+    }
+
+    @MainActor
+    private static func failOnRegistryActor(_ token: AgentSessionDeletionRegistry.AttemptToken) {
+        AgentSessionDeletionRegistry.shared.didFailDurableDeletion(token)
     }
 }

@@ -478,9 +478,8 @@ extension AgentSessionLinkExecutionRuntime {
     /// rechecked. Scope-only administration discovery remains independent of oversight.
     func agentSessionLinkCatalogRepairIsEnabled(for session: TabSession) -> Bool {
         guard commands.isAvailable() else { return false }
-        let availability = ToolAvailabilityStore.shared
-        if availability.isEnabled(MCPWindowToolName.agentSessionLink) { return true }
-        guard availability.isEnabled(MCPWindowToolName.sessionAdmin),
+        if W25WorkflowAvailability.isToolEnabledSync(MCPWindowToolName.agentSessionLink) { return true }
+        guard W25WorkflowAvailability.isToolEnabledSync(MCPWindowToolName.sessionAdmin),
               let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
               let projection = agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
               projection.runID == session.runID else { return false }
@@ -1351,7 +1350,7 @@ extension AgentSessionLinkExecutionRuntime {
               let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
               let title = scope?.executableHost?.workspaceActivation?.executionSessionTitle(for: endpoint),
               ComposeTabState.isDefaultName(title),
-              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.setStatus),
+              W25WorkflowAvailability.isToolEnabledSync(MCPWindowToolName.setStatus),
               let projection = agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
               let route = projection.routeToken, route.runID == session.runID, route.observerEndpoint == endpoint,
               projection.hasUnchangedOffer, projection.returnedCatalog?[MCPWindowToolName.setStatus]?.count == 1,

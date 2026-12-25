@@ -592,9 +592,13 @@ extension AgentSessionLinkExecutionRuntime {
             linkID: request.linkID, linkGeneration: request.linkGeneration,
             message: request.message, framing: request.framing
         )
+        let housekeeping = await W25WorkflowAvailability.housekeeping(
+            routeToolSupport: owner.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted,
+            enabled: GlobalSettingsStore.sharedSessionSettings().showBuiltInWorkflowCleanupGuidance
+        )
         let providerMessage = AgentSessionLinkMessageEnvelope.providerPayload(
             envelope: envelope, workflow: request.workflow,
-            housekeeping: (owner.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted).workflowHousekeeping(enabled: GlobalSettingsStore.sharedSessionSettings().showBuiltInWorkflowCleanupGuidance)
+            housekeeping: housekeeping
         )
         let computerUseArmedAtAdmission = session.isCodexComputerUseArmed
         let dispatchedMessage = computerUseArmedAtAdmission
@@ -714,7 +718,7 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func admitsWorkflow(_ workflow: AgentWorkflowDefinition?, for session: TabSession) -> Bool {
-        AgentWorkflowAvailability.current(workflow, routeToolSupport: scope?.executableHost?.effectiveWorkflowRouteToolSupport ?? .none, sessionPolicy: session.workflowSessionPolicy) == .available
+        W25WorkflowAvailability.currentSync(workflow, routeToolSupport: scope?.executableHost?.effectiveWorkflowRouteToolSupport ?? .none, sessionPolicy: session.workflowSessionPolicy) == .available
     }
 
     func persistAndStartNoncomposerTurn(

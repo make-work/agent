@@ -132,7 +132,7 @@ extension AgentSessionLinkRuntimeBridge {
         // in full before installing it.
         var workflow: AgentWorkflowDefinition?
         if let workflowReference {
-            guard let resolved = workflowReference.resolved() else {
+            guard let resolved = await MainActor.run(body: { workflowReference.resolved() }) else {
                 return .send(.workflowUnavailable(reference: workflowReference.reference))
             }
             workflow = resolved

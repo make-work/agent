@@ -63,7 +63,7 @@ extension AgentSessionInteractionRuntime {
         if let codexHookApprovalStrictModeReader {
             return codexHookApprovalStrictModeReader(workspaceID)
         }
-        return codexHookApprovalSettings?.codexHookApprovalStrictModeEnabled(workspaceID: workspaceID) ?? true
+        return codexHookApprovalSettings?.sessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID) ?? true
     }
 
     func isCodexHookApprovalStrictModeEnabled(for session: AgentTabSession) -> Bool {

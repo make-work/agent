@@ -51,10 +51,10 @@ struct DelegationProvenanceSnapshot {
 /// Runtime reduction is for accounting only; it cannot make an ambiguous identity actionable.
 @MainActor
 struct OpenWindowsDelegationProvenanceSource: DelegationProvenanceSource {
-    private let windows: @MainActor () -> [WindowState]
+    private let customWindows: (@MainActor () -> [WindowState])?
 
-    init(windows: @escaping @MainActor () -> [WindowState] = { WindowStatesManager.shared.allWindows }) {
-        self.windows = windows
+    init(windows: (@MainActor () -> [WindowState])? = nil) {
+        customWindows = windows
     }
 
     func placement(for sessionID: UUID) -> DelegationSessionPlacement? {
@@ -87,7 +87,16 @@ struct OpenWindowsDelegationProvenanceSource: DelegationProvenanceSource {
     }
 
     private func capture(sessionIDs: Set<UUID>?, includeRuntime: Bool) -> DelegationProvenanceSnapshot {
-        let windows = windows().filter { !$0.isClosing }
+        let rawWindows: [WindowState] = if let customWindows {
+            customWindows()
+        } else if Thread.isMainThread {
+            MainActor.assumeIsolated { WindowStatesManager.shared.allWindows }
+        } else {
+            []
+        }
+        let windows: [WindowState] = Thread.isMainThread
+            ? MainActor.assumeIsolated { rawWindows.filter { !$0.isClosing } }
+            : rawWindows
         let carriers = AgentSessionCarrierResolver.capture(
             windows: windows, sessionIDs: sessionIDs, includeRuntimeOwners: includeRuntime
         )
@@ -98,9 +107,17 @@ struct OpenWindowsDelegationProvenanceSource: DelegationProvenanceSource {
         )
         // The carrier capture already took each window's binding census for runtime owners; reuse its
         // states so one read builds one census per window.
-        let runtime = includeRuntime ? windows.map {
-            carriers.runtimeStatesByWindow[ObjectIdentifier($0)] ?? $0.agentModeViewModel.authoritativeLiveSessionStates(for: ids)
-        } : []
+        let runtime: [[UUID: AgentModeViewModel.AuthoritativeLiveSessionState]] = if includeRuntime {
+            windows.map { window in
+                if let existing = carriers.runtimeStatesByWindow[ObjectIdentifier(window)] {
+                    return existing
+                }
+                guard Thread.isMainThread else { return [:] }
+                return MainActor.assumeIsolated { window.agentModeViewModel.authoritativeLiveSessionStates(for: ids) }
+            }
+        } else {
+            []
+        }
         var result = DelegationProvenanceSnapshot(records: [:], states: [:])
         for id in ids {
             let metadata = carriers.metadata[id] ?? []

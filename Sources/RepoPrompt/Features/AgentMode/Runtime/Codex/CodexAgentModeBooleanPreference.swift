@@ -37,7 +37,6 @@ enum CodexAgentModeBooleanPreference {
         }
     }
 
-    @MainActor
     func setEnabled(_ enabled: Bool, defaults: UserDefaults) {
         if defaults === UserDefaults.standard {
             setEnabledInGlobalSettingsStore(enabled)
@@ -85,25 +84,51 @@ enum CodexAgentModeBooleanPreference {
         }
     }
 
-    @MainActor
     private func setEnabledInGlobalSettingsStore(_ enabled: Bool) {
-        switch self {
-        case .goalSupport:
-            GlobalSettingsStore.shared.setCodexGoalSupportEnabled(enabled)
-        case .computerUse:
-            GlobalSettingsStore.shared.setCodexComputerUseEnabled(enabled)
-        case .reasoningSummaries:
-            GlobalSettingsStore.shared.setCodexReasoningSummariesEnabled(enabled)
-        case .memories:
-            GlobalSettingsStore.shared.setCodexMemoriesEnabled(enabled)
-        case .apps:
-            GlobalSettingsStore.shared.setCodexAppsEnabled(enabled)
-        case .plugins:
-            GlobalSettingsStore.shared.setCodexPluginsEnabled(enabled)
-        case .mcpElicitation:
-            GlobalSettingsStore.shared.setCodexMCPElicitationEnabled(enabled)
-        case .toolSuggestions:
-            GlobalSettingsStore.shared.setCodexToolSuggestionsEnabled(enabled)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                switch self {
+                case .goalSupport:
+                    GlobalSettingsStore.shared.setCodexGoalSupportEnabled(enabled)
+                case .computerUse:
+                    GlobalSettingsStore.shared.setCodexComputerUseEnabled(enabled)
+                case .reasoningSummaries:
+                    GlobalSettingsStore.shared.setCodexReasoningSummariesEnabled(enabled)
+                case .memories:
+                    GlobalSettingsStore.shared.setCodexMemoriesEnabled(enabled)
+                case .apps:
+                    GlobalSettingsStore.shared.setCodexAppsEnabled(enabled)
+                case .plugins:
+                    GlobalSettingsStore.shared.setCodexPluginsEnabled(enabled)
+                case .mcpElicitation:
+                    GlobalSettingsStore.shared.setCodexMCPElicitationEnabled(enabled)
+                case .toolSuggestions:
+                    GlobalSettingsStore.shared.setCodexToolSuggestionsEnabled(enabled)
+                }
+            }
+        } else {
+            Task {
+                await MainActor.run {
+                    switch self {
+                    case .goalSupport:
+                        GlobalSettingsStore.shared.setCodexGoalSupportEnabled(enabled)
+                    case .computerUse:
+                        GlobalSettingsStore.shared.setCodexComputerUseEnabled(enabled)
+                    case .reasoningSummaries:
+                        GlobalSettingsStore.shared.setCodexReasoningSummariesEnabled(enabled)
+                    case .memories:
+                        GlobalSettingsStore.shared.setCodexMemoriesEnabled(enabled)
+                    case .apps:
+                        GlobalSettingsStore.shared.setCodexAppsEnabled(enabled)
+                    case .plugins:
+                        GlobalSettingsStore.shared.setCodexPluginsEnabled(enabled)
+                    case .mcpElicitation:
+                        GlobalSettingsStore.shared.setCodexMCPElicitationEnabled(enabled)
+                    case .toolSuggestions:
+                        GlobalSettingsStore.shared.setCodexToolSuggestionsEnabled(enabled)
+                    }
+                }
+            }
         }
     }
 }

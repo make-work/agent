@@ -118,6 +118,15 @@ struct AgentSessionResidentInput {
         return .steer(.acpQueued)
     }
 
+    private static func agentsMapProviderRefusal(
+        _ provider: AgentProviderKind?
+    ) -> (AgentsMapDirectSend.Status, AgentsMapDirectSend.Reason.Code)? {
+        guard let provider,
+              provider == .codexExec || provider.usesClaudeNativeRuntime || provider.acpProviderID != nil
+        else { return (.busy, .notSendable) }
+        return nil
+    }
+
     /// Why a direct send would be refused right now. Reads live state only.
     func refusal(
         for session: AgentTabSession
@@ -131,7 +140,7 @@ struct AgentSessionResidentInput {
         if session.subscriptionAccountBinding.blocksProviderOperations {
             return (.busy, .notSendable)
         }
-        if let refusal = AgentModeViewModel.agentsMapProviderRefusal(session.selectedAgent) { return refusal }
+        if let refusal = Self.agentsMapProviderRefusal(session.selectedAgent) { return refusal }
         switch residentAdmission(session, direct: true) {
         case .blocked(.providerSwitchUnconfirmed), .blocked(.providerHandoverNeedsReview):
             return (.needsApproval, .providerReview)
@@ -299,7 +308,7 @@ struct AgentSessionResidentInput {
         guard !protectedPrompt else {
             return .refused(.needsApproval, .protectedPrompt, legacy: AgentModeViewModel.mcpResidentProtectedError)
         }
-        if originatingCommand != nil, let (status, code) = AgentModeViewModel.agentsMapProviderRefusal(session.selectedAgent) {
+        if originatingCommand != nil, let (status, code) = Self.agentsMapProviderRefusal(session.selectedAgent) {
             return .refused(status, code, legacy: AgentModeViewModel.mcpResidentBusyError)
         }
         let drainingDirectSend = queuedMessageID != nil
@@ -418,10 +427,13 @@ struct AgentSessionResidentInput {
         case .idleTurn:
             guard let claim = context.claimIdleTurn() else { return busy }
             let stopFence = AgentRunStartStopFence(session: session)
+            let housekeeping = await W25WorkflowAvailability.housekeeping(
+                routeToolSupport: runtime.scope?.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted,
+                enabled: environment.settings.sessionSettings().showBuiltInWorkflowCleanupGuidance
+            )
             let payload = AgentSessionLinkMessageEnvelope.providerPayload(
                 envelope: frame, workflow: workflow,
-                housekeeping: (runtime.scope?.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted)
-                    .workflowHousekeeping(enabled: environment.settings.showBuiltInWorkflowCleanupGuidance())
+                housekeeping: housekeeping
             )
             var itemID: UUID?
             let outcome = await runtime.persistAndStartNoncomposerTurn(

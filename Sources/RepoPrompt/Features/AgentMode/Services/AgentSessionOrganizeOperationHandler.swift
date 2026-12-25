@@ -177,7 +177,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             // A complete request for unknown names is discovery too: organize authority over
             // carriers does not grant observe over their current names or the wider scope chain.
             guard holdsObserve(batch.scope) else {
-                return try SessionAdminMCPToolService.deniedValue(.capabilityMissing(.observe), sessionID: nil)
+                return try W25SessionAdminValues.deniedValue(.capabilityMissing(.observe), sessionID: nil)
             }
             return recovery(request, workspaceID: workspaceID, order: current, expected: current, code: "groups_not_found")
         }

@@ -113,10 +113,14 @@ extension AgentSessionLinkExecutionRuntime {
         if AgentModelCatalog.TaskLabelKind(rawValue: modelID.lowercased()) != nil {
             do {
                 // Resolve a role once, before the final lease hop, just like agent_run.
-                let resolved = try AgentMCPSelectionResolver.resolve(
-                    modelID: modelID, availability: admittedAvailability, workspaceID: command.identity.workspaceID,
-                    roleSelectionProvider: roleSelectionProvider
-                )
+                let workspaceID = command.identity.workspaceID
+                let resolved = try await MainActor.run { () throws -> (agentRaw: String?, modelRaw: String?) in
+                    let selection = try AgentMCPSelectionResolver.resolve(
+                        modelID: modelID, availability: admittedAvailability, workspaceID: workspaceID,
+                        roleSelectionProvider: roleSelectionProvider
+                    )
+                    return (selection.agentRaw, selection.modelRaw)
+                }
                 guard let agent = resolved.agentRaw, let raw = resolved.modelRaw else {
                     return invalid("No available model for the requested role.", code: "model_role_unavailable")
                 }

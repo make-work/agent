@@ -112,9 +112,15 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
     static func liveExplicitBinding(
         forTab tabID: UUID, in windows: [WindowState]? = nil
     ) -> UUID? {
-        DelegationScopeRuntime.loadedPresentation(
-            forTab: tabID, in: windows ?? WindowStatesManager.shared.allWindows
-        )?.sessionID
+        if let windows {
+            return DelegationScopeRuntime.loadedPresentation(forTab: tabID, in: windows)?.sessionID
+        }
+        guard Thread.isMainThread else { return nil }
+        return MainActor.assumeIsolated {
+            DelegationScopeRuntime.loadedPresentation(
+                forTab: tabID, in: WindowStatesManager.shared.allWindows
+            )?.sessionID
+        }
     }
 
     static func production(
@@ -580,7 +586,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
             case let .completed(value):
                 result = value
             case let .denied(denial, sessionID):
-                result = (try? SessionAdminMCPToolService.deniedValue(denial, sessionID: sessionID))
+                result = (try? W25SessionAdminValues.deniedValue(denial, sessionID: sessionID))
                     ?? .object(["result": .string("denied")])
             default:
                 result = .object(["result": .string("not_applied")])

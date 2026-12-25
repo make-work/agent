@@ -99,7 +99,7 @@ enum AgentHeadlessHumanTurnRunner {
         guard session.hasLoadedPersistedState, !session.terminalCommitInProgress else {
             return .blocked(message: "Session is still loading. Try again in a moment.")
         }
-        if let refusal = refusal(for: session, text: trimmedText, host: host) {
+        if let refusal = await refusal(for: session, text: trimmedText, host: host) {
             return .blocked(message: refusal)
         }
         let turn = AgentSharedTurnTarget(session)
@@ -145,7 +145,7 @@ enum AgentHeadlessHumanTurnRunner {
         else {
             return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
         }
-        if let refusal = refusal(for: session, text: trimmedText, host: host) {
+        if let refusal = await refusal(for: session, text: trimmedText, host: host) {
             return .blocked(message: refusal)
         }
 
@@ -188,7 +188,7 @@ enum AgentHeadlessHumanTurnRunner {
         }
     }
 
-    private static func refusal(for session: AgentTabSession, text: String, host: AgentSessionRuntimeHost) -> String? {
+    private static func refusal(for session: AgentTabSession, text: String, host: AgentSessionRuntimeHost) async -> String? {
         if let message = session.operationAdmissionFailureMessage { return message }
         if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
             return AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message
@@ -208,7 +208,7 @@ enum AgentHeadlessHumanTurnRunner {
         if session.stopState.isStopping(binding: session.persistentSessionBindingIdentity) {
             return "Stopping this run…"
         }
-        if session.selectedAgent == .codexExec, CodexManagedSessionFence.shared.isFenced {
+        if session.selectedAgent == .codexExec, await MainActor.run(body: { CodexManagedSessionFence.shared.isFenced }) {
             return CodexManagedSessionFence.blockedMessage
         }
         return nil

@@ -1,9 +1,11 @@
 import Combine
 import Foundation
 import MCP
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
+import RepoPromptShared
 
 /// One `request_scope` awaiting (or past) the user's decision on its grant card.
 struct DelegationScopeRequest: Identifiable, Equatable {
@@ -159,15 +161,38 @@ final class DelegationScopeRuntime {
         didSet { publishScopePresentation() }
     }
 
+    /// Lock-backed snapshot of currently active scope IDs so `@MainActor` callers can check live
+    /// scope status synchronously without crossing onto the session actor.
+    private nonisolated let activeScopeIDsLock = OSAllocatedUnfairLock<Set<UUID>>(initialState: [])
+
+    nonisolated func isScopeActiveSnapshot(_ scopeID: UUID) -> Bool {
+        activeScopeIDsLock.withLock { $0.contains(scopeID) }
+    }
+
     /// Global user setting (Settings › Agent Permissions), on by default only in Minibrain Agent.
     /// When on, delegation requests are approved without a card. An agent cannot enable it via `app_settings`.
     static let autoApproveAllRequestsKey = OverseerGlobalAutoApprove.defaultsKey
     static var autoApproveAllRequestsDefault: Bool {
-        OverseerGlobalAutoApprove.userChoice
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { OverseerGlobalAutoApprove.userChoice }
+        }
+        if Bundle.main.bundleURL.pathExtension == "xctest" || NSClassFromString("XCTestCase") != nil {
+            return false
+        }
+        #if DEBUG
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return false }
+        #endif
+        let identity = MCPFilesystemIdentity.current
+        return identity.authorityChoice("agentMode.delegation.autoApproveAllRequests", in: .standard, default: identity.grantsOverseerFullAccessByDefault)
     }
 
     /// Raw setting input, injectable per runtime for tests. Only `authorization` (the engine) reads it.
-    var isGlobalAutoApproveEnabled: @MainActor () -> Bool = { OverseerGlobalAutoApprove.isEnabled() }
+    var isGlobalAutoApproveEnabled: @MainActor () -> Bool = {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { OverseerGlobalAutoApprove.isEnabled() }
+        }
+        return DelegationScopeRuntime.autoApproveAllRequestsDefault
+    }
 
     /// This runtime's single authorization engine: full access versus restricted delegation.
     private(set) lazy var authorization = OverseerAuthorizationEngine(scopes: self)
@@ -383,7 +408,7 @@ final class DelegationScopeRuntime {
         sleepForExpiry: @escaping @MainActor (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
         makeUUID: @escaping @MainActor () -> UUID = UUID.init,
         confirmations: BatchConfirmationCoordinator? = nil,
-        windows: @escaping @MainActor () -> [WindowState] = { WindowStatesManager.shared.allWindows },
+        windows: (@MainActor () -> [WindowState])? = nil,
         notifyCatalogChanged: @escaping @MainActor (UUID) -> Void = { sessionID in
             // Forced: a scope change alters `session_admin` eligibility without changing any link
             // fact, so the link-only change detection would otherwise skip the relist.
@@ -392,7 +417,10 @@ final class DelegationScopeRuntime {
     ) {
         self.persistenceMode = persistenceMode
         availability = persistenceMode == .ephemeral ? .ephemeral : .awaitingStore
-        self.windows = windows
+        self.windows = windows ?? {
+            guard Thread.isMainThread else { return [] }
+            return MainActor.assumeIsolated { WindowStatesManager.shared.allWindows }
+        }
         self.now = now
         self.sleepForExpiry = sleepForExpiry
         self.makeUUID = makeUUID
@@ -419,12 +447,14 @@ final class DelegationScopeRuntime {
                 endingGrantees[origin] = originGrantee
             }
         }
-        presentation.update(scopeSnapshot: AgentSessionLinkPresentation.ScopeSnapshot(
+        let liveScopes = allLiveScopes()
+        activeScopeIDsLock.withLock { $0 = Set(liveScopes.map(\.id)) }
+        presentation.apply(scopeSnapshot: AgentSessionLinkPresentation.ScopeSnapshot(
             availability: availability,
             authorityUnavailableReason: authorityUnavailableReason,
             requests: requests,
             requestOrder: requestOrder,
-            liveScopes: allLiveScopes(),
+            liveScopes: liveScopes,
             recentScopeEndings: endings,
             endingGranteeByScopeID: endingGrantees,
             sessionWideApprovals: sessionWideApprovals,
@@ -438,7 +468,7 @@ final class DelegationScopeRuntime {
     }
 
     func publishConfirmationPresentation() {
-        presentation.update(confirmationSnapshot: AgentSessionLinkPresentation.ConfirmationSnapshot(
+        presentation.apply(confirmationSnapshot: AgentSessionLinkPresentation.ConfirmationSnapshot(
             confirmations: confirmations.confirmations,
             order: confirmations.confirmationOrder
         ))
@@ -1178,9 +1208,31 @@ final class DelegationScopeRuntime {
     /// The physical, loaded presentation shared by scope and batch approval. Catalog copies in
     /// inactive workspaces are knowledge, not presenters. Actual loaded duplicates fail closed.
     static func loadedPresentation(forTab tabID: UUID, in windows: [WindowState]) -> (window: WindowState, sessionID: UUID)? {
-        let bound = windows.compactMap { window -> (window: WindowState, sessionID: UUID)? in
-            guard let sessionID = window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID else { return nil }
+        guard Thread.isMainThread else { return nil }
+        let pairs: [(WindowState, AgentTabSession)] = MainActor.assumeIsolated {
+            windows.compactMap { window in
+                window.agentModeViewModel.sessions[tabID].map { (window, $0) }
+            }
+        }
+        let bound = pairs.compactMap { window, session -> (window: WindowState, sessionID: UUID)? in
+            guard let sessionID = session.activeAgentSessionID else { return nil }
             return (window, sessionID)
+        }
+        return bound.count == 1 ? bound[0] : nil
+    }
+
+    private static func loadedPresentationAsync(
+        forTab tabID: UUID,
+        in windows: [WindowState]
+    ) async -> (window: WindowState, session: AgentTabSession, sessionID: UUID, isClosing: Bool)? {
+        let pairs = await MainActor.run { () -> [(window: WindowState, session: AgentTabSession, isClosing: Bool)] in
+            windows.compactMap { window in
+                window.agentModeViewModel.sessions[tabID].map { (window, $0, window.isClosing) }
+            }
+        }
+        let bound = pairs.compactMap { entry -> (window: WindowState, session: AgentTabSession, sessionID: UUID, isClosing: Bool)? in
+            guard let sessionID = entry.session.activeAgentSessionID else { return nil }
+            return (entry.window, entry.session, sessionID, entry.isClosing)
         }
         return bound.count == 1 ? bound[0] : nil
     }
@@ -1460,14 +1512,53 @@ final class DelegationScopeRuntime {
             test_scopeDecision?(sessionID, text)
             if test_suppressDecisionDelivery { return }
         #endif
-        let candidates = windows().filter { !$0.isClosing }.flatMap { window in
-            window.agentModeViewModel.sessions.values.filter { $0.activeAgentSessionID == sessionID }.map(\.tabID)
+        if !Thread.isMainThread {
+            Task { [weak self] in
+                await self?.enqueueDecisionOffMain(
+                    sessionID: sessionID, tabID: tabID, text: text,
+                    outcome: outcome ?? result, targetSessionID: targetSessionID
+                )
+            }
+            return
         }
+        let currentWindows = windows()
+        let openSessions: [AgentTabSession] = MainActor.assumeIsolated {
+            currentWindows.filter { !$0.isClosing }.flatMap { Array($0.agentModeViewModel.sessions.values) }
+        }
+        let candidates = openSessions.filter { $0.activeAgentSessionID == sessionID }.map(\.tabID)
         guard let tabID = tabID ?? (candidates.count == 1 ? candidates[0] : nil),
-              let presentation = Self.loadedPresentation(forTab: tabID, in: windows()),
+              let presentation = Self.loadedPresentation(forTab: tabID, in: currentWindows),
               presentation.sessionID == sessionID,
-              let session = presentation.window.agentModeViewModel.sessions[tabID]
+              let session = MainActor.assumeIsolated({ presentation.window.agentModeViewModel.sessions[tabID] })
         else { return }
+        installAndAppendDecision(
+            sessionID: sessionID, tabID: tabID, session: session,
+            outcome: outcome ?? result, targetSessionID: targetSessionID, text: text
+        )
+    }
+
+    private func enqueueDecisionOffMain(
+        sessionID: UUID, tabID: UUID?, text: String, outcome: String, targetSessionID: UUID?
+    ) async {
+        let currentWindows = await MainActor.run { WindowStatesManager.shared.allWindows }
+        let openSessions = await MainActor.run {
+            currentWindows.filter { !$0.isClosing }.flatMap { Array($0.agentModeViewModel.sessions.values) }
+        }
+        let candidates = openSessions.filter { $0.activeAgentSessionID == sessionID }.map(\.tabID)
+        guard let resolvedTabID = tabID ?? (candidates.count == 1 ? candidates[0] : nil),
+              let presentation = await Self.loadedPresentationAsync(forTab: resolvedTabID, in: currentWindows),
+              presentation.sessionID == sessionID
+        else { return }
+        installAndAppendDecision(
+            sessionID: sessionID, tabID: resolvedTabID, session: presentation.session,
+            outcome: outcome, targetSessionID: targetSessionID, text: text
+        )
+    }
+
+    private func installAndAppendDecision(
+        sessionID: UUID, tabID: UUID, session: AgentTabSession,
+        outcome: String, targetSessionID: UUID?, text: String
+    ) {
         if let pending = decisions[sessionID], !pending.stopFence.permitsQueuedDelivery(to: session) {
             decisions.removeValue(forKey: sessionID)
         }
@@ -1489,7 +1580,7 @@ final class DelegationScopeRuntime {
                 }
             decisions[sessionID] = DecisionDelivery(tabID: tabID, stopFence: AgentRunStartStopFence(session: session), messages: [], observation: observation)
         }
-        decisions[sessionID]?.messages.append(.init(outcome: outcome ?? result, targetSessionID: targetSessionID, text: text))
+        decisions[sessionID]?.messages.append(.init(outcome: outcome, targetSessionID: targetSessionID, text: text))
         // Approval must finish its authority mutation before a provider can observe the result.
         Task { [weak self] in self?.drainDecisions(sessionID: sessionID) }
     }
@@ -1501,21 +1592,59 @@ final class DelegationScopeRuntime {
         }
         // Publications during the save/start await must not drop the in-flight batch or start it twice.
         if decisions[sessionID]?.isDelivering == true || decisions[sessionID]?.retryScheduled == true { return }
-        guard let pending = decisions[sessionID], !pending.messages.isEmpty || pending.pendingStart != nil,
-              let presentation = Self.loadedPresentation(forTab: pending.tabID, in: windows()),
-              !presentation.window.isClosing,
+        guard let pending = decisions[sessionID], !pending.messages.isEmpty || pending.pendingStart != nil else {
+            decisions.removeValue(forKey: sessionID)
+            return
+        }
+        if !Thread.isMainThread {
+            Task { [weak self] in
+                await self?.drainDecisionsAsync(sessionID: sessionID)
+            }
+            return
+        }
+        guard let presentation = Self.loadedPresentation(forTab: pending.tabID, in: windows()),
+              let (isClosing, session) = MainActor.assumeIsolated({
+                  (presentation.window.isClosing, presentation.window.agentModeViewModel.sessions[pending.tabID])
+              }),
+              !isClosing,
               presentation.sessionID == sessionID,
-              let session = presentation.window.agentModeViewModel.sessions[pending.tabID],
+              let session,
               pending.stopFence.permitsQueuedDelivery(to: session)
         else {
             decisions.removeValue(forKey: sessionID)
             return
         }
+        beginDecisionDelivery(sessionID: sessionID, pending: pending, window: presentation.window)
+    }
+
+    private func drainDecisionsAsync(sessionID: UUID) async {
+        guard canUseAuthority else {
+            decisions.removeValue(forKey: sessionID)
+            return
+        }
+        if decisions[sessionID]?.isDelivering == true || decisions[sessionID]?.retryScheduled == true { return }
+        guard let pending = decisions[sessionID], !pending.messages.isEmpty || pending.pendingStart != nil else {
+            decisions.removeValue(forKey: sessionID)
+            return
+        }
+        let currentWindows = await MainActor.run { WindowStatesManager.shared.allWindows }
+        guard let presentation = await Self.loadedPresentationAsync(forTab: pending.tabID, in: currentWindows),
+              !presentation.isClosing,
+              presentation.sessionID == sessionID,
+              pending.stopFence.permitsQueuedDelivery(to: presentation.session)
+        else {
+            decisions.removeValue(forKey: sessionID)
+            return
+        }
+        beginDecisionDelivery(sessionID: sessionID, pending: pending, window: presentation.window)
+    }
+
+    private func beginDecisionDelivery(sessionID: UUID, pending: DecisionDelivery, window: WindowState) {
         if pending.pendingStart == nil { decisions[sessionID]?.messages = [] }
         decisions[sessionID]?.isDelivering = true
         let batch = pending.pendingStart?.batch ?? AgentDelegationDecisionBatch(decisions: pending.messages)
         Task { [weak self] in
-            let outcome = await presentation.window.agentModeViewModel.submitDelegationDecision(
+            let outcome = await window.agentModeViewModel.submitDelegationDecision(
                 batch, tabID: pending.tabID, expectedSessionID: sessionID,
                 stopFence: pending.stopFence, resuming: pending.pendingStart?.delivery
             )
@@ -1545,7 +1674,7 @@ final class DelegationScopeRuntime {
                         current.startRetryAttempts = 0
                         if current.messages.isEmpty { decisions.removeValue(forKey: sessionID) }
                         else { decisions[sessionID] = current }
-                        if let session = presentation.window.agentModeViewModel.sessions[pending.tabID],
+                        if let session = await MainActor.run(body: { window.agentModeViewModel.sessions[pending.tabID] }),
                            session.activeAgentSessionID == sessionID, pending.stopFence.permitsStart(of: session)
                         {
                             session.appendItem(.error("The saved approval notice could not resume this session after five retries. Automatic retries stopped; the saved notice was not duplicated. Check the provider and resume this session to inspect it.", sequenceIndex: session.nextSequenceIndex))

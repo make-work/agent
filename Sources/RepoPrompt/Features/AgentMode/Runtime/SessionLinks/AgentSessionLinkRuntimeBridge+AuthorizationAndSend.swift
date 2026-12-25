@@ -1063,7 +1063,7 @@ extension AgentSessionLinkRuntimeBridge {
             workflow = value
         case let .unresolved(workflowReference):
             if let workflowReference {
-                guard let resolved = workflowReference.resolved() else {
+                guard let resolved = await MainActor.run(body: { workflowReference.resolved() }) else {
                     // Nothing is staged yet, so releasing the reservation is the whole rollback: no
                     // row, no transcript mutation, and the same key may be retried with a valid
                     // reference.

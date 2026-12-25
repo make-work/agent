@@ -40,10 +40,10 @@ extension OracleViewModel {
         // If removing the last AI message, skip partial parse,
         // because the user wants to discard it entirely:
         guard let sessionID = sessionIDByMessageId[messageId] ?? currentSessionID,
-              OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
+              await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
         if let last = messageStore[sessionID]?.last, last.id == messageId, !last.isUser {
             await cancelAIResponse(in: sessionID, skipPartialParseAndSave: true)
-            guard OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
+            guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
         }
         withSessionMessages(sessionID) { msgs in
             msgs.removeAll { $0.id == messageId }
@@ -63,7 +63,7 @@ extension OracleViewModel {
     func editAndResendMessage(messageId: UUID, newContent: String) async {
         guard !newContent.isEmpty else { return }
         guard let session = currentSession,
-              OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: session.id) == nil else { return }
+              await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: session.id) == nil else { return }
         let liveMessages = messageStore[session.id] ?? messages
 
         // Find the message to edit
@@ -148,7 +148,7 @@ extension OracleViewModel {
     }
 
     func beginPhysicalOracleTurn(sessionID: UUID, workspaceID: UUID?) throws -> OracleHistoryAdmission.Turn {
-        guard OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else {
+        guard !W25OracleSingleReservationMirror.isReserved(sessionID) else {
             throw ChatToolError.invalidParams("Oracle work is busy. Collect its result before continuing.")
         }
         return try OracleHistoryAdmission.shared.beginTurn(
@@ -210,7 +210,7 @@ extension OracleViewModel {
             targetSessionID = currentSessionID
         }
 
-        if backgroundJob == nil, OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: targetSessionID) != nil { return nil }
+        if backgroundJob == nil, await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: targetSessionID) != nil { return nil }
         let admission = OracleHistoryAdmission.shared
         if let incumbent = admission.activeTurn(for: targetSessionID), incumbent.queryID != reservedTurn?.queryID {
             guard incumbent.origin == .physical(ObjectIdentifier(self)), physicalOracleWork[incumbent.queryID] != nil else { return nil }
@@ -366,6 +366,30 @@ extension OracleViewModel {
         publishedQuery = true
         onQueryCreated?(aiResponseId)
         let backgroundQuery = backgroundJob.map { _ in backgroundOracleQueryIdentity(sessionID: targetSessionID, queryID: aiResponseId) }
+        if let backgroundJob, let backgroundQuery {
+            do {
+                try await backgroundJob.registerQuery(
+                    laneIndex: backgroundLaneIndex,
+                    identity: backgroundQuery,
+                    isCurrent: { [weak self] identity in
+                        guard Thread.isMainThread else { return true }
+                        return MainActor.assumeIsolated {
+                            self?.backgroundOracleQueryIsCurrent(identity) == true
+                        }
+                    },
+                    cancel: { [weak self] identity in
+                        await self?.cancelAIResponse(
+                            in: identity.sessionID,
+                            skipPartialParseAndSave: true,
+                            cleanupOwnerIsCurrent: { self?.backgroundOracleQueryIsCurrent(identity) == true },
+                            preserveGlobalRetryTask: true
+                        )
+                    }
+                )
+            } catch {
+                await backgroundJob.cancelExecution()
+            }
+        }
 
         if currentSessionID == targetSessionID {
             updateLatestTokenCounts()
@@ -379,10 +403,11 @@ extension OracleViewModel {
                         self.activeQueryId(for: targetSessionID) == aiResponseId &&
                         self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery)
                 }
-                let shouldContinueStreaming = {
-                    !Task.isCancelled && canPublish() && backgroundJob?.isCancellationRequested != true
+                func shouldContinueStreaming() async -> Bool {
+                    guard !Task.isCancelled, canPublish() else { return false }
+                    return await backgroundJob?.isCancellationRequested != true
                 }
-                guard shouldContinueStreaming() else {
+                guard await shouldContinueStreaming() else {
                     throw CancellationError()
                 }
 
@@ -426,7 +451,7 @@ extension OracleViewModel {
                 if !oracleAttachments.isEmpty {
                     aiMessage.attachments = oracleAttachments
                 }
-                guard shouldContinueStreaming() else {
+                guard await shouldContinueStreaming() else {
                     throw CancellationError()
                 }
                 #if DEBUG
@@ -446,7 +471,7 @@ extension OracleViewModel {
                 #endif
 
                 self.physicalOracleWork[aiResponseId]?.streamID = streamID
-                guard shouldContinueStreaming(), contextBuilderScope?.bindStream(streamID) != false else {
+                guard await shouldContinueStreaming(), contextBuilderScope?.bindStream(streamID) != false else {
                     await aiQueriesService.cancelStream(id: streamID)
                     await aiQueriesService.waitForProducer(id: streamID)
                     throw CancellationError()
@@ -466,7 +491,7 @@ extension OracleViewModel {
                 var didFinalize = false
 
                 for try await output in stream {
-                    guard shouldContinueStreaming() else { throw CancellationError() }
+                    guard await shouldContinueStreaming() else { throw CancellationError() }
                     if let diagnostics = output.streamEndDiagnostics {
                         // Count-only end-of-stream facts: not activity, content, or an outcome.
                         streamEndDiagnostics = diagnostics
@@ -569,7 +594,7 @@ extension OracleViewModel {
                             }
                         }
                         contextBuilderScope?.retain(finalizer)
-                        backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: finalizer)
+                        await backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: finalizer)
                         if contextBuilderScope != nil {
                             self.scheduleUnownedProviderCleanup(cleanupHandle, model: model, after: finalizer)
                         }
@@ -617,7 +642,7 @@ extension OracleViewModel {
                         }
                     }
                     contextBuilderScope?.retain(finalizer)
-                    backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: finalizer)
+                    await backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: finalizer)
                     if contextBuilderScope != nil {
                         self.scheduleUnownedProviderCleanup(cleanupHandle, model: model, after: finalizer)
                     }
@@ -635,7 +660,7 @@ extension OracleViewModel {
                     }
                 }
                 contextBuilderScope?.retain(errorWork)
-                backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: errorWork)
+                await backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: errorWork)
                 if contextBuilderScope != nil {
                     self.scheduleUnownedProviderCleanup(cleanupHandle, model: model, after: errorWork)
                 }
@@ -643,7 +668,7 @@ extension OracleViewModel {
         }
         physicalOracleWork[aiResponseId] = PhysicalOracleWork(producer: producerTask, streamID: nil)
         contextBuilderScope?.retain(producerTask)
-        backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: producerTask, cancelOnStop: true)
+        await backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: producerTask, cancelOnStop: true)
         return aiResponseId
     }
 
@@ -1023,25 +1048,28 @@ extension OracleViewModel {
     @MainActor
     func resendLastMessage() {
         guard let sessionID = currentSessionID, !isSessionStreaming(sessionID),
-              OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
-        guard let lastUserMessageIndex = messages.lastIndex(where: { $0.isUser }) else { return }
-
-        let lastUserContent = messages[lastUserMessageIndex].content
-        let removedIds = messages[lastUserMessageIndex ..< messages.endIndex].map(\.id)
-        withSessionMessages(sessionID) { msgs in
-            msgs.removeSubrange(lastUserMessageIndex ..< msgs.endIndex)
-        }
-        for id in removedIds {
-            sessionIDByMessageId.removeValue(forKey: id)
-        }
+              !W25OracleSingleReservationMirror.isReserved(sessionID) else { return }
         Task { [weak self] in
-            await self?.sendMessage(lastUserContent)
+            guard let self, currentSessionID == sessionID, !isSessionStreaming(sessionID),
+                  await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil
+            else { return }
+            guard let lastUserMessageIndex = messages.lastIndex(where: { $0.isUser }) else { return }
+
+            let lastUserContent = messages[lastUserMessageIndex].content
+            let removedIds = messages[lastUserMessageIndex ..< messages.endIndex].map(\.id)
+            withSessionMessages(sessionID) { msgs in
+                msgs.removeSubrange(lastUserMessageIndex ..< msgs.endIndex)
+            }
+            for id in removedIds {
+                sessionIDByMessageId.removeValue(forKey: id)
+            }
+            await sendMessage(lastUserContent)
         }
     }
 
     @MainActor
     func clearChat() async {
-        if let id = currentSessionID, OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) != nil { return }
+        if let id = currentSessionID, await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) != nil { return }
         if messages.isEmpty { return }
         if let session = currentSession, session.oracleGroupID != nil {
             await deleteSession(session)
@@ -1062,8 +1090,8 @@ extension OracleViewModel {
 
     func cancelReponseForUI() {
         guard let sessionID = currentSessionID else { return }
-        if OracleBackgroundInvocationRegistry.shared.cancelSingle(chatID: sessionID) { return }
         Task { [weak self] in
+            if await OracleBackgroundInvocationRegistry.shared.cancelSingle(chatID: sessionID) { return }
             await self?.cancelAIResponse(in: sessionID, skipPartialParseAndSave: false)
         }
     }
@@ -1344,7 +1372,7 @@ extension OracleViewModel {
 
     @MainActor
     func renameSession(id: UUID, newName: String) {
-        guard OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) == nil else { return }
+        guard !W25OracleSingleReservationMirror.isReserved(id) else { return }
         guard !newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             print("Cannot rename session to an empty name.")
             return

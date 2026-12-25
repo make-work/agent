@@ -263,16 +263,20 @@ enum DelegationSpawnAdmission {
               scopes.isCurrent(lease)
         else { return false }
         if let creationHandle {
-            return (try? viewModel.stageCreationDelegationPlacementIfUnplaced(
-                creationHandle: creationHandle,
-                sessionID: newSessionID,
-                creatorSessionID: admission.creatorSessionID,
-                delegationScopeID: scopeID
-            )) ?? false
+            return await MainActor.run {
+                (try? viewModel.stageCreationDelegationPlacementIfUnplaced(
+                    creationHandle: creationHandle,
+                    sessionID: newSessionID,
+                    creatorSessionID: admission.creatorSessionID,
+                    delegationScopeID: scopeID
+                )) ?? false
+            }
         }
-        guard let commit = try? viewModel.stampDelegationPlacementIfUnplaced(
-            sessionID: newSessionID, creatorSessionID: admission.creatorSessionID, delegationScopeID: scopeID
-        )
+        guard let commit = await MainActor.run(body: {
+            try? viewModel.stampDelegationPlacementIfUnplaced(
+                sessionID: newSessionID, creatorSessionID: admission.creatorSessionID, delegationScopeID: scopeID
+            )
+        })
         else { return false }
         do {
             try await commit.persisted()

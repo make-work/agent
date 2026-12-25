@@ -864,7 +864,7 @@ actor ChatDataService {
             }
             switch key {
             case let .single(id):
-                for url in urls where await Self.pruneInactiveSingle(at: url, id: id, location: location) {
+                for url in urls where await Self.pruneInactiveSingleAsync(at: url, id: id, location: location) {
                     deletedURLs.insert(url)
                 }
             case let .group(rawGroupID):
@@ -906,9 +906,17 @@ actor ChatDataService {
     }
 
     @MainActor
+    static func pruneInactiveSingleAsync(at url: URL, id: UUID, location: WorkspaceSessionLocation) async -> Bool {
+        guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) == nil else {
+            return false
+        }
+        return pruneInactiveSingle(at: url, id: id, location: location)
+    }
+
+    @MainActor
     static func pruneInactiveSingle(at url: URL, id: UUID, location: WorkspaceSessionLocation) -> Bool {
         guard OracleHistoryAdmission.shared.activeTurn(for: id) == nil,
-              OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) == nil
+              !W25OracleSingleReservationMirror.isReserved(id)
         else { return false }
         do {
             return try fileSaveQueue.sync {

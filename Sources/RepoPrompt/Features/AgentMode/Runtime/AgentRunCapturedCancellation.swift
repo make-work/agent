@@ -70,7 +70,7 @@ struct AgentRunCapturedCancellation {
               ),
               !session.terminalCommitInProgress,
               pendingStart ? (!session.runState.isActive && session.mcpFollowUpRunPending) : session.runState.isActive
-        else { throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID) }
+        else { throw W25SessionAdminValues.denialError(sessionID: sessionID) }
     }
 
     func cancel() async throws -> Value {
@@ -96,7 +96,7 @@ struct AgentRunCapturedCancellation {
             if admitted { outcomeSnapshot = runtime.mcpSnapshot(for: session) }
         } else {
             guard let ownership else {
-                throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
+                throw W25SessionAdminValues.denialError(sessionID: sessionID)
             }
             let recorder = AgentRunCancellationOutcomeRecorder(
                 expectedOwnership: ownership, expectedRunID: runID, expectedBinding: binding,
@@ -118,7 +118,7 @@ struct AgentRunCapturedCancellation {
                 completion: .terminalPublished
             )
         }
-        guard admitted else { throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID) }
+        guard admitted else { throw W25SessionAdminValues.denialError(sessionID: sessionID) }
         // The effect is settled. Read no UUID-routed store or successor snapshot after this point.
         // Natural completion can win the terminal race; only the matching original revision may
         // describe that outcome. The receipt still distinguishes initiation from a stopped run.

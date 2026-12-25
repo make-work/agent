@@ -583,7 +583,7 @@ final class AgentSessionLinkRuntimeBridge {
     private var bindingChangeObserver: AgentSessionLinkNotificationObserverToken?
     private var communicationAvailability: AnyCancellable?
     var communicationToolEnabled: @MainActor () -> Bool = {
-        ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink)
+        W25WorkflowAvailability.isToolEnabledSync(MCPWindowToolName.agentSessionLink)
     }
 
     private var continuityChangeObserver: AgentSessionLinkNotificationObserverToken?
@@ -826,24 +826,63 @@ final class AgentSessionLinkRuntimeBridge {
     func observeCommunicationAvailability(_ tools: ToolAvailabilityStore) {
         guard communicationAvailability == nil else { return }
         let name = MCPWindowToolName.agentSessionLink
-        let enabledLock = OSAllocatedUnfairLock(initialState: tools.isEnabled(name))
+        let initialEnabled = Thread.isMainThread
+            ? MainActor.assumeIsolated { tools.isEnabled(name) }
+            : W25WorkflowAvailability.isToolEnabledSync(name)
+        let enabledLock = OSAllocatedUnfairLock(initialState: initialEnabled)
         communicationToolEnabled = { enabledLock.withLock { $0 } }
         let readiness = authority.communicationReadiness
-        communicationAvailability = tools.$disabledTools.combineLatest(tools.$globallySuppressedTools)
-            .map { disabled, suppressed in disabled.contains(name) || suppressed.contains(name) }
-            .removeDuplicates().dropFirst()
-            .sink { [weak self] disabled in
-                enabledLock.withLock { $0 = !disabled }
-                // @Published sends in willSet. Fence all live inventories synchronously behind
-                // the lock-backed readiness table, then reconcile authority asynchronously.
-                let preSampled = disabled ? readiness.sampleAllWithdrawn() : nil
-                Task { @MainActor [weak self] in
-                    self?.noteCandidateReadinessChanged(
-                        toolDisabled: disabled,
-                        preSampledWithdrawal: preSampled
-                    )
+        let installOnMain: () -> Void = { [weak self] in
+            Task { [weak self] in
+                let tokenID = await MainActor.run { () -> UUID in
+                    enabledLock.withLock { $0 = tools.isEnabled(name) }
+                    let sub = tools.$disabledTools.combineLatest(tools.$globallySuppressedTools)
+                        .map { disabled, suppressed in disabled.contains(name) || suppressed.contains(name) }
+                        .removeDuplicates().dropFirst()
+                        .sink { [weak self] disabled in
+                            enabledLock.withLock { $0 = !disabled }
+                            // @Published sends in willSet. Fence all live inventories synchronously behind
+                            // the lock-backed readiness table, then reconcile authority asynchronously.
+                            let preSampled = disabled ? readiness.sampleAllWithdrawn() : nil
+                            Task { @MainActor [weak self] in
+                                self?.noteCandidateReadinessChanged(
+                                    toolDisabled: disabled,
+                                    preSampledWithdrawal: preSampled
+                                )
+                            }
+                        }
+                    return W25MainActorCancellables.retain(sub)
+                }
+                guard let self, self.communicationAvailability == nil else {
+                    W25MainActorCancellables.cancel(tokenID)
+                    return
+                }
+                self.communicationAvailability = AnyCancellable {
+                    W25MainActorCancellables.cancel(tokenID)
                 }
             }
+        }
+        if Thread.isMainThread {
+            communicationAvailability = MainActor.assumeIsolated {
+                tools.$disabledTools.combineLatest(tools.$globallySuppressedTools)
+                    .map { disabled, suppressed in disabled.contains(name) || suppressed.contains(name) }
+                    .removeDuplicates().dropFirst()
+                    .sink { [weak self] disabled in
+                        enabledLock.withLock { $0 = !disabled }
+                        // @Published sends in willSet. Fence all live inventories synchronously behind
+                        // the lock-backed readiness table, then reconcile authority asynchronously.
+                        let preSampled = disabled ? readiness.sampleAllWithdrawn() : nil
+                        Task { @MainActor [weak self] in
+                            self?.noteCandidateReadinessChanged(
+                                toolDisabled: disabled,
+                                preSampledWithdrawal: preSampled
+                            )
+                        }
+                    }
+            }
+        } else {
+            installOnMain()
+        }
     }
 
     /// Qualifies passive row preparation without inventing an endpoint or accepting duplicate claims.

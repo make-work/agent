@@ -595,7 +595,18 @@ enum AgentSessionHydrationRuntime {
                 session.isDirty = true
             }
             let workflow: AgentWorkflowDefinition? = if entries.count == 1, session.selectedWorkflow == nil, let id = entries.first?.workflowID {
-                (availableWorkflows ?? AgentWorkflowStore.shared.allWorkflows).first { $0.id == id }
+                {
+                    let candidates: [AgentWorkflowDefinition]
+                    if let availableWorkflows {
+                        candidates = availableWorkflows
+                    } else if Thread.isMainThread {
+                        candidates = MainActor.assumeIsolated { AgentWorkflowStore.shared.allWorkflows }
+                    } else {
+                        let hidden = Set(UserDefaults.standard.stringArray(forKey: "AgentWorkflowStore.hiddenBuiltInIDs") ?? [AgentWorkflow.build.rawValue])
+                        candidates = AgentWorkflow.builtInSections(hiddenBuiltInIDs: hidden).visibleBuiltIns
+                    }
+                    return candidates.first { $0.id == id }
+                }()
             } else {
                 nil
             }

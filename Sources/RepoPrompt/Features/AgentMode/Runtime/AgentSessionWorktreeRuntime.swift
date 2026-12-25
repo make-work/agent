@@ -5,6 +5,7 @@ import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptInstrumentation
+import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -699,20 +700,42 @@ final class AgentSessionWorktreeRuntime {
         )
     }
 
+    private static func resolvedWorktreeIndicator(
+        for summary: AgentSessionWorktreeBindingSummary,
+        sessionSettings: GlobalSettingsStore.SessionSettings = GlobalSettingsStore.sharedSessionSettings()
+    ) -> AgentWorktreeIndicator {
+        let resolvedIdentity = sessionSettings.resolvedWorktreeVisualIdentity(
+            repositoryID: summary.repositoryID,
+            worktreeID: summary.worktreeID,
+            fallbackLabel: summary.visualLabel
+        )
+        let trimmed = summary.worktreeRootPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var isDirectory: ObjCBool = false
+        let isAvailable = !trimmed.isEmpty
+            && FileManager.default.fileExists(atPath: trimmed, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+        return AgentWorktreeIndicator.make(
+            summary: summary,
+            resolvedIdentity: resolvedIdentity,
+            isAvailable: isAvailable
+        )
+    }
+
     func primaryExecutionWorktreeIndicator(
         forTabID tabID: UUID,
         fallbackWorkspacePath: String?,
         fallbackSummaries: [AgentSessionWorktreeBindingSummary]
     ) -> AgentWorktreeIndicator? {
+        let sessionSettings = GlobalSettingsStore.sharedSessionSettings()
         if let session = scope?.sessions[tabID],
            let binding = AgentWorktreeRuntimeWorkspaceResolver.primaryExecutionBinding(
                in: session.worktreeBindings,
                fallbackWorkspacePath: fallbackWorkspacePath
            )
         {
-            return AgentWorktreeIndicatorResolver.indicator(for: binding.summary)
+            return Self.resolvedWorktreeIndicator(for: binding.summary, sessionSettings: sessionSettings)
         }
-        let indicators = AgentWorktreeIndicatorResolver.indicators(for: fallbackSummaries)
+        let indicators = fallbackSummaries.map { Self.resolvedWorktreeIndicator(for: $0, sessionSettings: sessionSettings) }
         let primaryWorkspacePath = AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(fallbackWorkspacePath)
         return primaryWorkspacePath.flatMap { primaryPath in
             indicators.first { AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath($0.logicalRootPath) == primaryPath }

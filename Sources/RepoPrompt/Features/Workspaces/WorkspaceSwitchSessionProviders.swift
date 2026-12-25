@@ -32,9 +32,9 @@ final class ChatWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvider {
         if let deletionToken, let expectedWorkspaceID {
             guard deletionToken.workspaceID == expectedWorkspaceID else { return }
             let registry = OracleBackgroundInvocationRegistry.shared
-            let drain = registry.closeAll(workspaceID: expectedWorkspaceID)
+            let drain = await registry.closeAll(workspaceID: expectedWorkspaceID)
             // The deletion coordinator owns the deadline and cancels this token on timeout.
-            if !registry.isShuttingDown { await drain.value }
+            if await !registry.isShuttingDown { await drain.value }
             guard deletionToken.isActive, workspaceManager.activeWorkspaceID == expectedWorkspaceID else { return }
         }
         guard activeChatCount() > 0 else { return }
@@ -118,10 +118,9 @@ final class AgentModeWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvi
     func cancelSwitchSessions(for deletionToken: WorkspaceDeletionCancellationToken?) async {
         guard deletionToken?.isActive ?? true, let agentModeViewModel else { return }
         // Independent window close is presentation-only; explicit deletion carries its own token.
-        if deletionToken == nil, agentModeViewModel.workspaceManager?.isPreparingForWindowClose == true,
-           agentModeViewModel.runtimeHost.workspaceActivation != nil
-        {
-            return
+        if deletionToken == nil, agentModeViewModel.workspaceManager?.isPreparingForWindowClose == true {
+            let hasActivation = await agentModeViewModel.runtimeHost.workspaceActivation != nil
+            if hasActivation { return }
         }
         let expectedWorkspaceID = agentModeViewModel.workspaceManager?.activeWorkspaceID
         if let deletionToken, deletionToken.workspaceID != expectedWorkspaceID { return }
