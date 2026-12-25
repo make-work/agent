@@ -112,8 +112,16 @@ final class MCPHostRouteResources {
             var test_afterProcessConnectionTransfer: TestProcessConnectionTransferHook?
             var test_existingProcessForBootstrap: TestBootstrapProcessHook?
             var test_afterExpectedPIDPolicyArmed: TestExpectedPIDPolicyHook?
+            var test_windowRunContextBuilderHandler: (@Sendable ([String: Value], ToolInvocationContext) async throws -> Value)?
         #endif
     }
+
+    #if DEBUG
+        nonisolated var test_windowRunContextBuilderHandler: (@Sendable ([String: Value], ToolInvocationContext) async throws -> Value)? {
+            get { routeState.withLockUnchecked { $0.test_windowRunContextBuilderHandler } }
+            set { routeState.withLockUnchecked { $0.test_windowRunContextBuilderHandler = newValue } }
+        }
+    #endif
 
     nonisolated let identity: MCPHostRouteIdentity
     nonisolated let coordinator: DomainRoutingCoordinator?
@@ -801,6 +809,8 @@ final class MCPHostRouteResources {
             guard isCurrent(), await providerBindingIsPublished(receipt, connectionID: token.connectionID),
                   await validate()
             else { return false }
+        } else if contextBuilderRuns[receipt.runID] != nil {
+            await settleRoutingPublications()
         }
         if let deferredTransport {
             let expectedEndpoint = deferredTransport.route.observerEndpoint
@@ -1063,7 +1073,9 @@ final class MCPHostRouteResources {
     /// Retain the observed registration even if close has just begun: teardown must retract an
     /// in-flight producer's exact effect. This receipt is cleanup ownership, not fresh admission.
     nonisolated func retainConnection(_ registration: DomainConnectionRegistration) {
-        replaceConnection(registration.connectionID, with: RetainedConnection(registration: registration, policyID: nil))
+        let policyID = connections[registration.connectionID]?.policyID
+            ?? runRouteBindings.cleanupOwnership(for: registration.connectionID)?.policyID
+        replaceConnection(registration.connectionID, with: RetainedConnection(registration: registration, policyID: policyID))
     }
 
     /// Transport disconnect may arrive through a different legacy server than the provider that

@@ -428,7 +428,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         }
         // Same commit seam as `agent_session_link set_model`, routed directly through the runtime
         // store's admitted link execution runtime; the scope lease is the final fence.
-        let endpointHostReady: Bool = if let host = command.writer.scope.executableHost, host.route.identity.kind == .independent {
+        let endpointHostReady: Bool = if let host = command.writer.scope.executableHost, host.isCanonicalIndependentHost {
             host.routeID == endpoint.windowID && host.workspaceActivation?.isCurrent == true
         } else {
             #if DEBUG

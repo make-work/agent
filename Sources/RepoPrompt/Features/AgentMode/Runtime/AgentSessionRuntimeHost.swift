@@ -38,6 +38,17 @@ final class AgentSessionRuntimeHost {
         route.identity.routeID
     }
 
+    /// Whether this host owns a canonical independent workspace route (leased in production, or
+    /// bound to a canonical workspace activation in isolated host tests) rather than a DEBUG
+    /// bootstrap window route.
+    var isCanonicalIndependentHost: Bool {
+        #if DEBUG
+            route.isLeaseManaged || workspaceActivation != nil
+        #else
+            true
+        #endif
+    }
+
     let runRoutingCleaner: RunRoutingCleaner
     let runToolCanceller: RunToolCanceller
     let scope = AgentSessionRuntimeStore.shared.makeScope()
@@ -694,7 +705,7 @@ extension AgentSessionRuntimeHost {
     }
 
     var effectiveWorkflowRouteToolSupport: MCPRouteToolSupport {
-        if route.identity.kind != .independent, workspaceActivation == nil {
+        if !isCanonicalIndependentHost, workspaceActivation == nil {
             #if DEBUG
                 return .unrestricted
             #else

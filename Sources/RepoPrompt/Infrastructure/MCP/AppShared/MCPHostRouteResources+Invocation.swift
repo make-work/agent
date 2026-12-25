@@ -117,7 +117,12 @@ extension MCPHostRouteResources {
         }
         var origin = invocationOrigin(context, requiresBoundFileContext: requiresBoundFileContext)
         origin.call = captureOrigin?(context)
-        if discovery == nil, captureOrigin != nil, name != MCPWindowToolName.history, origin.call == nil,
+        #if DEBUG
+            let allowsDebugWindowContextBuilder = name == MCPWindowToolName.contextBuilder && test_windowRunContextBuilderHandler != nil
+        #else
+            let allowsDebugWindowContextBuilder = false
+        #endif
+        if discovery == nil, !allowsDebugWindowContextBuilder, captureOrigin != nil, name != MCPWindowToolName.history, origin.call == nil,
            tabClientConnection(context.metadata) == nil
         {
             throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal

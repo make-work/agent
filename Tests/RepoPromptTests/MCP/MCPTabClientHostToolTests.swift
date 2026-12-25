@@ -431,9 +431,26 @@ final class MCPTabClientHostToolTests: XCTestCase {
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id) else { throw NotATabClient() }
         let files = try await fixture.resources.lease(fixture.context).resources.files
+        let workspace = try await fixture.savedWorkspace()
+        writer.scope.persistence.composition = .init(
+            workspace: { workspace },
+            workspaceWithID: { $0 == workspace.id ? workspace : nil },
+            displayName: { _ in "Chat" },
+            isSuppressed: { false },
+            bypassesSuppression: { false },
+            isPreparedSavedHost: { true },
+            creationIsCurrent: { _ in true },
+            admitBinding: { session in session.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) } }
+        )
         writer.scope.worktrees.captureResources = { _ in
             .init(store: files, fallbackWorkspacePath: root, declaredRepoPaths: [root], awaitRootReadiness: {}, isCurrent: { true })
         }
+        writer.scope.worktrees.effects = .init(
+            drainOracle: { _ in true },
+            cancelRun: { _ in },
+            stageRecovery: { _ in .unchanged },
+            retireProvider: { _ in }
+        )
         return (owner, session)
     }
 
@@ -1010,6 +1027,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
                 let waiting = Task { try await fixture.run(waiter, ["op": .string("wait"), "session_id": reference, "timeout": .int(20)]) }
                 let refused = try await fixture.delete([id], as: fixture.client())
                 XCTAssertEqual(refused.kept, [id: "skipped_active"], "A running chat stays")
+                try await AsyncTestWait.waitUntil("the agent controller started") { !controllers.isEmpty }
                 let controller = try XCTUnwrap(controllers.first)
                 try await AsyncTestWait.waitUntil("the agent got the message") { await controller.sentMessages.count == 1 }
                 await fixture.bind(connectionID: connectionID, tabID: fixture.otherTabID)
@@ -1609,11 +1627,11 @@ final class MCPTabClientHostToolTests: XCTestCase {
                 let wtCreated = try await call("manage_worktree", ["op": .string("create"), "branch": .string("unbound-topic"), "bind": .bool(false)])
                 let wtID = try XCTUnwrap(wtCreated.objectValue?["created_worktree"]?.objectValue?["worktree_id"]?.stringValue)
                 let wtBound = try await call("manage_worktree", [
-                    "op": .string("bind"), "worktree": .string(wtID), "session_id": .string(userChat.uuidString)
+                    "op": .string("bind"), "worktree_id": .string(wtID), "session_id": .string(userChat.uuidString)
                 ])
                 XCTAssertEqual(wtBound.objectValue?["binding"]?.objectValue?["worktree_id"], .string(wtID), "\(wtBound)")
                 let wtSelected = try await call("manage_worktree", [
-                    "op": .string("select"), "worktree": .string(wtID), "session_id": .string(userChat.uuidString)
+                    "op": .string("select"), "worktree_id": .string(wtID), "session_id": .string(userChat.uuidString)
                 ])
                 XCTAssertEqual(wtSelected.objectValue?["binding"]?.objectValue?["worktree_id"], .string(wtID), "\(wtSelected)")
                 _ = try await call("manage_worktree", ["op": .string("unbind"), "all": .bool(true), "session_id": .string(userChat.uuidString)])
@@ -1686,10 +1704,32 @@ final class MCPTabClientHostToolTests: XCTestCase {
             let routeID = fixture.route.identity.routeID
             let resolved = await fixture.runtime.toolRegistry.resolve(toolName: name, scope: .window(id: routeID))
             let tool = try XCTUnwrap(resolved)
-            return try await MCPInvocationContextBridge.withInvocation(.trustedLocal(toolName: name, metadata: .init(
-                connectionID: connectionID, clientName: nil, windowID: routeID,
-                tabContextHint: tab.map { MCPTabContextHint(tabID: $0, workspaceID: nil, windowID: nil) }, invocationID: UUID()
-            ))) { try await tool.binding(args) }
+            let invocationID = UUID()
+            let securityContext = DomainToolInvocationSecurityContext(
+                principal: DomainClientPrincipal(
+                    principalID: connectionID,
+                    stableKey: "tab-client-test",
+                    displayName: "tab-client-test",
+                    kind: .appProxy,
+                    assurance: .verifiedProcess,
+                    processID: getpid(),
+                    runID: nil,
+                    provider: nil
+                ),
+                connectionID: connectionID,
+                connectionGeneration: 1,
+                invocationID: invocationID,
+                runtimeID: fixture.runtime.identity.runtimeID,
+                runtimeGeneration: fixture.runtime.identity.lifecycleGeneration,
+                workspaceID: fixture.context.workspaceID,
+                ephemeralGrantedToolNames: []
+            )
+            return try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(securityContext) {
+                try await MCPInvocationContextBridge.withInvocation(.trustedLocal(toolName: name, metadata: .init(
+                    connectionID: connectionID, clientName: nil, windowID: routeID,
+                    tabContextHint: tab.map { MCPTabContextHint(tabID: $0, workspaceID: nil, windowID: nil) }, invocationID: invocationID
+                ))) { try await tool.binding(args) }
+            }
         }
 
         /// The catalog also starts, tracks and ends each call.
@@ -1731,11 +1771,34 @@ final class MCPTabClientHostToolTests: XCTestCase {
             let files = try await fixture.resources.lease(fixture.context).resources.files
             let roots = await files.rootRefs(scope: .allLoaded)
             let rootID = try XCTUnwrap(roots.first).id
-            func holdReads() async throws -> DispatchSemaphore {
-                let gate = DispatchSemaphore(value: 0)
-                try await files.setContentPhysicalReadHandlerForTesting(rootID: rootID) {
-                    gate.wait()
-                    gate.signal()
+            final class AsyncGate: @unchecked Sendable {
+                private let state = OSAllocatedUnfairLock<(open: Bool, waiters: [CheckedContinuation<Void, Never>])>(initialState: (false, []))
+
+                func wait() async {
+                    await withCheckedContinuation { continuation in
+                        let shouldResumeNow = state.withLock { state -> Bool in
+                            if state.open { return true }
+                            state.waiters.append(continuation)
+                            return false
+                        }
+                        if shouldResumeNow { continuation.resume() }
+                    }
+                }
+
+                func signal() {
+                    let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+                        state.open = true
+                        let pending = state.waiters
+                        state.waiters.removeAll()
+                        return pending
+                    }
+                    waiters.forEach { $0.resume() }
+                }
+            }
+            func holdReads() async throws -> AsyncGate {
+                let gate = AsyncGate()
+                try await files.setSearchContentReadChunkHandlerForTesting(rootID: rootID) { _ in
+                    await gate.wait()
                 }
                 addTeardownBlock { gate.signal() }
                 return gate
@@ -2026,13 +2089,20 @@ final class MCPTabClientHostToolTests: XCTestCase {
                     let id = try XCTUnwrap(session.activeAgentSessionID)
                     var clients = fixture
                     if !isOwnTab {
-                        let created = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
-                        clients = try Fixture(
+                        let createdTab = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
+                        let created = try XCTUnwrap(createdTab)
+                        try await fixture.changeRecord { workspace in
+                            if !workspace.composeTabs.contains(where: { $0.id == created.id }) {
+                                workspace.composeTabs.append(created)
+                            }
+                        }
+                        clients = Fixture(
                             runtime: fixture.runtime, route: fixture.route,
-                            context: .init(workspaceID: workspaceID, contextID: XCTUnwrap(created).id),
+                            context: .init(workspaceID: workspaceID, contextID: created.id),
                             otherTabID: tabID, root: nil, lease: nil
                         )
                     }
+                    window.workspaceManager.setActiveChatSessionID(nil, forTabID: tabID)
                     window.promptManager.promptText = text
                     let refused = try await clients.delete([id], as: clients.client())
                     XCTAssertEqual(refused.kept, [id: "not_mcp_originated"])
@@ -2042,7 +2112,10 @@ final class MCPTabClientHostToolTests: XCTestCase {
                     XCTAssertFalse(window.agentModeViewModel.sessions[tabID] === session)
                     let shown = try XCTUnwrap(window.workspaceManager.workspace(withID: workspaceID))
                     let tab = shown.composeTabs.first { $0.id == tabID }
-                    XCTAssertEqual(tab != nil, isOwnTab || !text.isEmpty)
+                    XCTAssertEqual(
+                        tab != nil, isOwnTab || !text.isEmpty,
+                        "isOwnTab=\(isOwnTab) text=\(text.debugDescription) tab=\(String(describing: tab)) tabs=\(shown.composeTabs.map(\.id)) active=\(String(describing: shown.activeComposeTabID))"
+                    )
                     XCTAssertNil(tab?.activeAgentSessionID)
                     let saved = try await AgentSessionDataService.shared.metadataRecordForSessionID(id, for: shown)
                     XCTAssertNil(saved)
@@ -2171,7 +2244,9 @@ final class MCPTabClientHostToolTests: XCTestCase {
                 workspace.composeTabs = [tab]
                 workspace.activeComposeTabID = tab.id
                 let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: first.windowID)
-                let fileURL = first.workspaceManager.workspaceFileURL(for: workspace)
+                let fileURL = first.workspaceManager.workspaceFileURL(
+                    for: workspace, baseRoot: runtime.configuration.workspaceStorageDirectory
+                )
                 let route = MCPHostRouteResources(
                     identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
                 )
@@ -2309,6 +2384,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
                 selection: .init(), selectedMetaPromptIDs: [], tabName: "Tab", runID: runID, activeAgentSessionID: nil,
                 worktreeBindings: [], explicitlyBound: explicit
             )
+            snapshot.bindingGeneration = route.runRouteBindings.takeBindingGeneration()
             snapshot.routeOwnerIdentity = ObjectIdentifier(route)
             route.runRouteBindings.tabContextByConnectionID[connectionID] = snapshot
             route.publishBinding(connectionID: connectionID, context: snapshot)
@@ -2477,6 +2553,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
         }
         let other = ComposeTabState()
         var workspace = WorkspaceModel(name: "Tab client", repoPaths: root.map { [$0.path] } ?? [])
+        workspace.customStoragePath = runtime.configuration.workspaceStorageDirectory.appendingPathComponent("tab-client-\(workspace.id)")
         if missingFolder { workspace.repoPaths.append(directory.appendingPathComponent("missing").path) }
         workspace.composeTabs = [tab, other]
         workspace.activeComposeTabID = tab.id
@@ -2484,7 +2561,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
             identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
         )
         _ = try await DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: route.identity.routeID).create(
-            workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("tab-client-\(workspace.id).json")
+            workspace, fileURL: try CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         let context = DomainContextIdentity(workspaceID: workspace.id, contextID: tab.id)
         var lease: AgentHostWorkspaceResources.Lease?
@@ -2541,7 +2618,7 @@ final class MCPTabClientHostToolTests: XCTestCase {
             try await operation()
             XCTFail("The call must be refused", file: file, line: line)
         } catch {
-            XCTAssertEqual(error as? MCPFileToolAuthorityFailure, .superseded, file: file, line: line)
+            XCTAssertEqual(error as? MCPFileToolAuthorityFailure, .superseded, "Unexpected error (\(type(of: error))): \(error)", file: file, line: line)
         }
     }
 

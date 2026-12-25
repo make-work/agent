@@ -243,9 +243,9 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
                   let host = writer.scope.executableHost, !host.route.isClosing, writer.scope.linkExecution != nil
             else { return .failure(.changed) }
             #if DEBUG
-                guard host.route.identity.kind != .independent || host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
+                guard !host.isCanonicalIndependentHost || host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
             #else
-                guard host.route.identity.kind == .independent, host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
+                guard host.isCanonicalIndependentHost, host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
             #endif
             guard allowsParent(writer.session.parentSessionID) else { return .failure(.missing) }
             if (try? writer.admitCommand().get()) != nil { return .success(writer) }
@@ -435,7 +435,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkExecutionRuntime? {
         guard let runtime = agentSessionLinkCommandRuntime(for: endpoint),
-              runtime.scope?.executableHost?.route.identity.kind == .independent else { return nil }
+              runtime.scope?.executableHost?.isCanonicalIndependentHost == true else { return nil }
         return runtime
     }
 
@@ -484,7 +484,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
 
     private func independentLinkCandidates(includeLocation: Bool) -> [AgentSessionLinkEndpointCandidate] {
         agentRuntimeStore.retainedExecutionHosts.flatMap { host -> [AgentSessionLinkEndpointCandidate] in
-            guard host.route.identity.kind == .independent, let runtime = host.scope.linkExecution else { return [] }
+            guard host.isCanonicalIndependentHost, let runtime = host.scope.linkExecution else { return [] }
             return host.scope.sessions.values.compactMap { session in
                 guard let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID),
                       independentLinkRuntime(for: endpoint) === runtime else { return nil }
@@ -580,7 +580,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         /// session UUID: genuinely distinct writer claims must still fail closed as ambiguous.
         private func isCanonicalPresentationAlias(_ candidate: AgentSessionLinkEndpointCandidate, in window: WindowState) -> Bool {
             let host = window.agentModeViewModel.runtimeHost
-            guard host.route.identity.kind == .independent,
+            guard host.isCanonicalIndependentHost,
                   let session = host.scope.sessions[candidate.tabID],
                   session.activeAgentSessionID == candidate.sessionID,
                   session.persistentSessionBindingIdentity?.workspaceID == candidate.workspaceID else { return false }
@@ -1170,12 +1170,12 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             logFailure(.writerConflicting)
             return nil
         }
-        let isIndependentHost = writer.scope.executableHost?.route.identity.kind == .independent
+        let isIndependentHost = writer.scope.executableHost?.isCanonicalIndependentHost == true
         guard let runtime = writer.scope.linkExecution else {
             logFailure(.missingLinkExecution, isIndependentHost: isIndependentHost)
             return nil
         }
-        if let host = writer.scope.executableHost, host.route.identity.kind == .independent {
+        if let host = writer.scope.executableHost, host.isCanonicalIndependentHost {
             guard host.routeID == endpoint.windowID else {
                 logFailure(.independentRouteIDMismatch, isIndependentHost: true)
                 return nil
@@ -1249,7 +1249,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         #if DEBUG
             if AgentSessionLinkCatalogReadProbe.enabled { AgentSessionLinkCatalogReadProbe.record(2) }
         #endif
-        let independent = agentRuntimeStore.retainedExecutionHosts.filter { $0.routeID == windowID && $0.route.identity.kind == .independent }
+        let independent = agentRuntimeStore.retainedExecutionHosts.filter { $0.routeID == windowID && $0.isCanonicalIndependentHost }
         if independent.count == 1, let host = independent.first {
             return host.workspaceActivation?.modelAvailability ?? .none
         }

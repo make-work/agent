@@ -47,7 +47,7 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         ]
     }
 
-    private func executeManageSelection(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> ToolResultDTOs.SelectionReply {
+    func executeManageSelection(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> ToolResultDTOs.SelectionReply {
         #if DEBUG
             let metadata = invocationContext.metadata
             let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)

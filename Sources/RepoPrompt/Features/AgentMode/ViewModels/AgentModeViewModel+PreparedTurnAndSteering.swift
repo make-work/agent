@@ -25,13 +25,13 @@ extension AgentModeViewModel {
 
     var runtimeInputEnvironmentSource: @MainActor () -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment {
         let hadWorkspaceOwner = workspaceManager != nil
-        return { [weak manager = workspaceManager, settings = modelRouterSettingsStore, tools = runtimeHost.route.toolExecutionRuntime] in
-            let workspaceID = manager?.activeWorkspaceID
+        return { [weak manager = workspaceManager, weak store = runtimeSessionStore, settings = modelRouterSettingsStore, tools = runtimeHost.route.toolExecutionRuntime] in
+            let workspaceID = manager?.activeWorkspaceID ?? (hadWorkspaceOwner ? nil : store?.persistence.composition?.workspace()?.id)
             return .init(
                 workspaceID: workspaceID,
-                resourcesAreCurrent: { [weak manager] in
+                resourcesAreCurrent: { [weak manager, weak store] in
                     if let manager { return manager.activeWorkspaceID == workspaceID }
-                    return !hadWorkspaceOwner && workspaceID == nil
+                    return !hadWorkspaceOwner && (store?.persistence.composition?.workspace()?.id == workspaceID)
                 }, settings: settings, tools: tools
             )
         }

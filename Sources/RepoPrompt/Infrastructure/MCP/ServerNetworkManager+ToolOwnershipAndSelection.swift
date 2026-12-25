@@ -686,16 +686,18 @@ extension ServerNetworkManager {
             guard windowIsCurrent else { return false }
             if expectedWindowID > 0 {
                 let inventory = MCPRoutingInventory.shared.snapshot
-                guard let window = inventory.window(withID: expectedWindowID), !window.isClosing else {
-                    return false
-                }
-                if let workspaceID = windowIdentity.workspaceID, window.workspaceID != workspaceID {
-                    return false
-                }
-                let isRunOrModelRoute = windowIdentity.modelRouteToken != nil
-                    || authorization.runRoutingRegistrationID != nil
-                    || runIDByConnectionID[authorization.connectionID] != nil
-                if !isRunOrModelRoute, !window.toolsEnabled {
+                if let window = inventory.window(withID: expectedWindowID) {
+                    guard !window.isClosing else { return false }
+                    if let workspaceID = windowIdentity.workspaceID, window.workspaceID != workspaceID {
+                        return false
+                    }
+                    let isRunOrModelRoute = windowIdentity.modelRouteToken != nil
+                        || authorization.runRoutingRegistrationID != nil
+                        || runIDByConnectionID[authorization.connectionID] != nil
+                    if !isRunOrModelRoute, !window.toolsEnabled {
+                        return false
+                    }
+                } else if windowIdentity.windowStateIdentity != windowIdentity.serverViewModelIdentity {
                     return false
                 }
             }

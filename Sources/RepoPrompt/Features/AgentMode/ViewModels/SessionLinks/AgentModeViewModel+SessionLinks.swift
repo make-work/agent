@@ -430,7 +430,7 @@ extension AgentModeViewModel {
 
     func rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: Bool = false) {
         // Independent production hosts share the workspace partition installed by WindowStatesManager.
-        guard runtimeHost.route.identity.kind != .independent else { return }
+        guard !runtimeHost.isCanonicalIndependentHost else { return }
         guard let workspaceManager, let workspace = workspaceManager.activeWorkspace, !workspace.composeTabsDecodeWasLossy else {
             agentSessionLinkCensusWorkspaceID = nil
             agentSessionLinkChildRunSubscriptions.removeAll()

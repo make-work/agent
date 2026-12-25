@@ -290,6 +290,15 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let plannedPath = plan.path.standardizedFileURL.path
         let appManagedContainer = plan.appManagedContainer.standardizedFileURL.path
         let lexicalAppManaged = plannedPath == appManagedContainer || plannedPath.hasPrefix(appManagedContainer + "/")
+        if lexicalAppManaged {
+            // Validate the source repository before ensuring the app-managed worktree container exists
+            // on disk, matching SessionAdminWindowsHosts so first-time creation does not fail ENOENT.
+            try await MCPDomainMutationCommitContext.admitPhysicalTargets(
+                [context.repo.rootURL.standardizedFileURL.path],
+                rootMappings: mutationRootMappings
+            )
+            try FileManager.default.createDirectory(at: plan.appManagedContainer, withIntermediateDirectories: true)
+        }
         let resolvedContainer = DomainMutationPathFence.canonicalPath(appManagedContainer)
         let resolvedDestination = DomainMutationPathFence.canonicalPath(plannedPath)
         let resolvedAppManaged: Bool = if let resolvedContainer, let resolvedDestination {

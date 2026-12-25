@@ -2052,8 +2052,9 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let laneEndpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: lane.tabID))
         let bridge = AgentSessionLinkRuntimeBridge.shared
         viewModel.test_afterMCPControlRegistration = { _ in
-            guard case .added = await bridge.addMonitorLink(observerEndpoint: endpoint, targetEndpoint: laneEndpoint) else {
-                return XCTFail("late real grant was not admitted")
+            let outcome = await bridge.addMonitorLink(observerEndpoint: endpoint, targetEndpoint: laneEndpoint)
+            guard case .added = outcome else {
+                return XCTFail("late real grant was not admitted: \(outcome)")
             }
         }
         do {
@@ -2597,6 +2598,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         afterAdoption: (@MainActor () -> Void)? = nil,
         waitsForAdoption: Bool = true
     ) async throws -> WindowState {
+        GlobalSettingsStore.installApplicationModelIdentityPolicy()
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
         let adoptionCompleted = ResidentSteerGate()

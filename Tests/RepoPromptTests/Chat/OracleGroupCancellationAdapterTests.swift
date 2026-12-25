@@ -3946,7 +3946,7 @@ private struct HostOracleAdapterTestDriver {
                 promptText: context.promptText,
                 selection: context.selection,
                 lookupContext: context.frozenLookupContext ?? .visibleWorkspace,
-                reviewGitContext: nil,
+                reviewGitContext: .automaticOnly(),
                 provenance: .direct
             ),
             attachments: []
@@ -3989,7 +3989,7 @@ private struct HostOracleAdapterTestDriver {
                         promptText: context.promptText,
                         selection: context.selection,
                         lookupContext: context.frozenLookupContext ?? .visibleWorkspace,
-                        reviewGitContext: nil,
+                        reviewGitContext: .automaticOnly(),
                         provenance: .direct
                     ),
                     attachments: []

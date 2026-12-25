@@ -1000,7 +1000,7 @@ import XCTest
                     promptText: context.promptText,
                     selection: context.selection,
                     lookupContext: lookup,
-                    reviewGitContext: nil,
+                    reviewGitContext: .automaticOnly(),
                     provenance: .direct
                 ),
                 attachments: attachments
@@ -1054,7 +1054,7 @@ import XCTest
                             promptText: context.promptText,
                             selection: context.selection,
                             lookupContext: lookup,
-                            reviewGitContext: nil,
+                            reviewGitContext: .automaticOnly(),
                             provenance: .direct
                         ),
                         attachments: attachments

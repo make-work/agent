@@ -99,6 +99,11 @@ extension MCPHostRouteResources {
                 if case let .discoveryRun(discovery) = origin {
                     return try await discovery.execute(name: name, args: args, invocation: invocation)
                 }
+                #if DEBUG
+                    if name == MCPWindowToolName.contextBuilder, let handler = test_windowRunContextBuilderHandler {
+                        return try await handler(args, invocation)
+                    }
+                #endif
                 if name == MCPWindowToolName.history { return try await historyProvider.execute(args: args) }
                 if case let .boundTab(tab) = origin {
                     guard let tabClients else { throw MCPFileToolAuthorityFailure.unavailable }

@@ -1173,12 +1173,33 @@ private final class WindowContextBuilderDiscoveryRegistration: MCPDiscoveryRegis
                 args: args,
                 defaultTimeout: DomainInteractionPresentationContext.deadline?.originalTimeoutSeconds ?? questionTimeoutSeconds
             )
+            let tabID = tabID
+            let runID = runID
             let result = try await MCPAskUserToolProvider.withAgentQuestionPresentation(
                 requestID: DomainInteractionPresentationContext.requestID
             ) {
                 try await viewModel.askUserInteraction(tabID: tabID, interaction: parsed.interaction, runID: runID)
             }
             return MCPAskUserToolProvider.askUserResponseValue(result, includeLegacyResponse: parsed.includeLegacyResponse)
+        }
+        if name == MCPWindowToolName.manageSelection {
+            let server = viewModel.mcpServer
+            let provider = MCPSelectionToolProvider(
+                runtime: server.makeWindowToolRuntime(route: route),
+                context: server.makeWindowToolContextCapabilities(route: route),
+                selection: server.makeWindowToolSelectionCapabilities(route: route),
+                files: server.makeWindowToolFileCapabilities(route: route)
+            )
+            return try await Value(provider.executeManageSelection(args: args, invocationContext: invocation))
+        }
+        if name == MCPWindowToolName.prompt {
+            let op = (args["op"]?.stringValue ?? "get").lowercased()
+            if op != "get" {
+                return try await viewModel.mcpServer.promptContextToolProvider.executePrompt(args: args)
+            }
+        }
+        if let binding = viewModel.mcpServer.domainReadToolBinding(named: name, route: route) {
+            return try await binding(args)
         }
         let connection = try route.fileReadConnection(metadata: invocation.metadata)
         let handle = try await route.fileReadHandle(for: connection)

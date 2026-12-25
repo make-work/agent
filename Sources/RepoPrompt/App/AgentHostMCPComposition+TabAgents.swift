@@ -226,8 +226,25 @@ extension MCPBoundTab {
             guard let chat = try await chatToDelete(id, in: workspace) else { throw Refusal(subreason: "already_absent") }
             name = chat.name
             guard chat.isMCPOriginated else { throw Refusal(subreason: "not_mcp_originated") }
+            guard !chat.isBusy else { throw Refusal(subreason: "skipped_active") }
+            if let control = chat.control {
+                // An idle chat created on a retained saved host still holds its control registration,
+                // which would block host drain unless released before retiring the host.
+                let idleRetainedControl: AgentRunSessionStore.Registration? = try await MainActor.run {
+                    guard let writer = try AgentReplies.cleanupWriter(id, workspaceID: workspace.id),
+                          writer.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == id
+                    else { return nil }
+                    guard !Self.isBusy(writer) else { throw Refusal(subreason: "skipped_active") }
+                    guard writer.session.mcpControlContext?.registration == control else { return nil }
+                    writer.session.mcpControlContext = nil
+                    return control
+                }
+                if let idleRetainedControl {
+                    await AgentRunSessionStore.cleanup(registration: idleRetainedControl)
+                }
+            }
             // A chat that is open without a window is saved and closed first, unless it is busy.
-            guard !chat.isBusy, await WindowStatesManager.shared.releasePreparedOversightOwnerForVisit(sessionID: id) else {
+            guard await WindowStatesManager.shared.releasePreparedOversightOwnerForVisit(sessionID: id) else {
                 throw Refusal(subreason: "skipped_active")
             }
             let saved = try await AgentSessionDataService.shared.loadAgentSession(id: id, for: workspace)

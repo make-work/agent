@@ -602,18 +602,22 @@ extension MCPServerViewModel {
         )
     }
 
+    private func executeOracleUtilsModels() async throws -> Value {
+        try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
+        let workspaceID = try requireTargetWindow().workspaceManager.activeWorkspace?.id
+        return .string(MCPOracleToolService.modelsText(
+            planningModelRaw: promptVM.planningModelName, workspaceID: workspaceID,
+            isAvailable: { self.promptVM.mcpOracleIsProviderConfigured(for: $0) }
+        ))
+    }
+
     func makeWindowToolExecutionCapabilities(route routeResources: MCPHostRouteResources) -> MCPAppPhysicalCapabilityAdapters.Execution {
         MCPAppPhysicalCapabilityAdapters.Execution(
             executeOracleUtils: { [weak self] args in
                 guard let self else { throw MCPError.internalError("Window deallocated while executing oracle_utils") }
                 switch try MCPOracleToolService.parseUtility(args) {
                 case .models:
-                    try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
-                    let workspaceID = try requireTargetWindow().workspaceManager.activeWorkspace?.id
-                    return .string(MCPOracleToolService.modelsText(
-                        planningModelRaw: promptVM.planningModelName, workspaceID: workspaceID,
-                        isAvailable: { promptVM.mcpOracleIsProviderConfigured(for: $0) }
-                    ))
+                    return try await executeOracleUtilsModels()
                 case let .sessions(request):
                     return try await .object(oracleVM.tool_chatList(request))
                 }
@@ -1285,6 +1289,10 @@ extension MCPServerViewModel {
         )
     }
 
+    func domainReadToolBinding(named toolName: String, route routeResources: MCPHostRouteResources) -> MCPDomainToolBinding? {
+        makeDomainReadToolProvider(route: routeResources).bindings.first { $0.definition.name == toolName }
+    }
+
     /// The physical route and executable hosts use the same complete catalog factory.
     /// Capabilities capture the supplied route; the physical window only supplies their operations.
     func makeToolCatalog(route routeResources: MCPHostRouteResources, fileReads: MCPFileReadResources? = nil) -> MCPAppToolCatalogRegistration {
@@ -1299,9 +1307,9 @@ extension MCPServerViewModel {
         }
         return MCPAppToolCatalogRegistration(
             windowID: routeResources.identity.routeID,
-            routeToolSupport: fileReads.map {
-                .restricted(supportedToolNames: $0.boundToolNames.union([MCPWindowToolName.history]))
-            } ?? .unrestricted,
+            routeToolSupport: fileReads != nil || routeResources !== self.routeResources
+                ? .restricted(supportedToolNames: (fileReads?.boundToolNames ?? []).union([MCPWindowToolName.history]))
+                : .unrestricted,
             runtime: runtime,
             context: context,
             selection: selection,

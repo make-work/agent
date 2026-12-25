@@ -494,7 +494,7 @@ import XCTest
                                     promptText: "",
                                     selection: selection,
                                     lookupContext: lookup,
-                                    reviewGitContext: nil,
+                                    reviewGitContext: .automaticOnly(),
                                     provenance: .direct
                                 ),
                                 attachments: []
