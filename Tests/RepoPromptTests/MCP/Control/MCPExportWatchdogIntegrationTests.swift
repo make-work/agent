@@ -6671,6 +6671,12 @@ import XCTest
                 workspace,
                 syncPromptText: true
             )
+            // Finding the workspace's chats makes a tool list that is being built out of date.
+            let agent = context.window.agentModeViewModel
+            try await AsyncTestWait.waitUntil("the window has found the workspace's chats", timeout: 10) {
+                let discovery = agent.agentSessionLinkDiscoveryState
+                return discovery.isComplete && discovery.epoch.workspaceID == context.workspaceID
+            }
         }
 
         private static func waitUntil(
