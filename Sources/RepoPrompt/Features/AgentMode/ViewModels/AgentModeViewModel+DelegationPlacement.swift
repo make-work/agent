@@ -9,32 +9,90 @@ extension AgentModeViewModel {
         organizationalParentID: UUID?,
         delegationScopeID: UUID?
     ) throws -> DelegationPlacementCommit? {
-        guard let command = try runtimeCommand(sessionID: sessionID) else { return nil }
-        return try command.commitDelegationPlacement(
-            organizationalParentID: organizationalParentID, delegationScopeID: delegationScopeID
-        ) { writer in
-            WindowStatesManager.shared.projectDelegationPlacement(writer)
-            // An isolated composition may not be registered as a window yet.
-            if var entry = ownerValidatedSessionIndex[sessionID] {
-                entry.organizationalParentID = organizationalParentID
-                entry.delegationScopeID = delegationScopeID
-                sessionIndexStore.applyLocalUpsert(entry)
+        try runtimeHost.w25CommitDelegationPlacementSync(
+            sessionID: sessionID,
+            organizationalParentID: organizationalParentID,
+            delegationScopeID: delegationScopeID,
+            projectWriter: { [self] writer in
+                projectLocalDelegationPlacement(
+                    writer: writer,
+                    sessionID: sessionID,
+                    organizationalParentID: organizationalParentID,
+                    delegationScopeID: delegationScopeID
+                )
             }
+        )
+    }
+
+    func commitDelegationPlacementAsync(
+        sessionID: UUID,
+        organizationalParentID: UUID?,
+        delegationScopeID: UUID?
+    ) async throws -> DelegationPlacementCommit? {
+        try await runtimeHost.w25CommitDelegationPlacement(
+            sessionID: sessionID,
+            organizationalParentID: organizationalParentID,
+            delegationScopeID: delegationScopeID,
+            projectWriter: { [self] writer in
+                projectLocalDelegationPlacement(
+                    writer: writer,
+                    sessionID: sessionID,
+                    organizationalParentID: organizationalParentID,
+                    delegationScopeID: delegationScopeID
+                )
+            }
+        )
+    }
+
+    private func projectLocalDelegationPlacement(
+        writer: AgentSessionRuntimeStore.Writer,
+        sessionID: UUID,
+        organizationalParentID: UUID?,
+        delegationScopeID: UUID?
+    ) {
+        WindowStatesManager.shared.projectDelegationPlacement(writer)
+        // An isolated composition may not be registered as a window yet.
+        if var entry = ownerValidatedSessionIndex[sessionID] {
+            entry.organizationalParentID = organizationalParentID
+            entry.delegationScopeID = delegationScopeID
+            sessionIndexStore.applyLocalUpsert(entry)
         }
+    }
+
+    private func delegationSpawnTargetFallback(for sessionID: UUID) -> DelegationSpawnTargetPlacement? {
+        ownerValidatedSessionIndex[sessionID].map { entry in
+            DelegationSpawnTargetPlacement(
+                organizationalParentID: entry.organizationalParentID,
+                parentSessionID: entry.parentSessionID,
+                createdByOverseerSessionID: entry.createdByOverseerSessionID,
+                delegationScopeID: entry.delegationScopeID
+            )
+        }
+    }
+
+    private func resolvedUniqueLiveTabID(for sessionID: UUID) -> UUID? {
+        let snapshot = makePersistentBindingResolutionSnapshot(for: [sessionID])
+        if case let .unique(tabID) = persistentBindingResolution(for: sessionID, using: snapshot) {
+            return tabID
+        }
+        return nil
     }
 
     /// Placement facts of a session this window owns: the live tab when there is one, else the
     /// owner-validated index entry; `nil` when neither is known.
     func delegationSpawnTargetPlacement(sessionID: UUID) -> DelegationSpawnTargetPlacement? {
-        let live = try? authoritativeLiveSession(for: sessionID)
-        let entry = ownerValidatedSessionIndex[sessionID]
-        guard live != nil || entry != nil else { return nil }
-        // Either source holding a fact is enough: a placement is never inferred away.
-        return DelegationSpawnTargetPlacement(
-            organizationalParentID: live?.organizationalParentID ?? entry?.organizationalParentID,
-            parentSessionID: live?.parentSessionID ?? entry?.parentSessionID,
-            createdByOverseerSessionID: live?.createdByOverseerSessionID ?? entry?.createdByOverseerSessionID,
-            delegationScopeID: live?.delegationScopeID ?? entry?.delegationScopeID
+        runtimeHost.w25DelegationSpawnTargetPlacementSync(
+            liveTabID: resolvedUniqueLiveTabID(for: sessionID),
+            expectedSessionID: sessionID,
+            indexFallback: delegationSpawnTargetFallback(for: sessionID)
+        )
+    }
+
+    func delegationSpawnTargetPlacementAsync(sessionID: UUID) async -> DelegationSpawnTargetPlacement? {
+        await runtimeHost.w25DelegationSpawnTargetPlacement(
+            liveTabID: resolvedUniqueLiveTabID(for: sessionID),
+            expectedSessionID: sessionID,
+            indexFallback: delegationSpawnTargetFallback(for: sessionID)
         )
     }
 
@@ -60,14 +118,16 @@ extension AgentModeViewModel {
         creatorSessionID: UUID,
         delegationScopeID: UUID
     ) throws -> Bool {
-        let session = creationHandle.session
-        try requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
-        guard session.activeAgentSessionID == sessionID else {
-            throw DelegationPlacementPersistenceError.ownerChanged
-        }
-        guard DelegationSpawnAdmission.applyCreationStamp(
-            to: session, creatorSessionID: creatorSessionID, delegationScopeID: delegationScopeID
-        ) else { return false }
+        let stamped = try runtimeHost.w25StageCreationDelegationPlacementIfUnplacedSync(
+            creationHandle: creationHandle,
+            sessionID: sessionID,
+            creatorSessionID: creatorSessionID,
+            delegationScopeID: delegationScopeID,
+            requireAdmission: { [self] session, handle in
+                try requireSessionConfigurationAdmission(session, creationHandle: handle)
+            }
+        )
+        guard stamped else { return false }
         if var entry = ownerValidatedSessionIndex[sessionID] {
             entry.organizationalParentID = creatorSessionID
             entry.delegationScopeID = delegationScopeID

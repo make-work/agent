@@ -6,6 +6,13 @@ extension AgentModeViewModel {
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
         includeRecords: Bool
     ) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot? {
-        linkExecutionRuntime.agentSessionLinkLocalInputSnapshot(for: endpoint, includeRecords: includeRecords)
+        runtimeHost.w25LocalInputSnapshotSync(for: endpoint, includeRecords: includeRecords)
+    }
+
+    func agentSessionLinkLocalInputSnapshotAsync(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        includeRecords: Bool
+    ) async -> AgentSessionLinkRetainedLocalInputIndex.Snapshot? {
+        await runtimeHost.w25LocalInputSnapshot(for: endpoint, includeRecords: includeRecords)
     }
 }

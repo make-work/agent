@@ -15,46 +15,14 @@ struct AgentSessionLanePublishedFailure: Error {
 extension AgentModeViewModel {
     func agentSessionLinkWasCreatedBy(sessionID: UUID, creatorSessionID: UUID) -> Bool {
         ownerValidatedSessionIndex[sessionID]?.createdByOverseerSessionID == creatorSessionID
-            || sessions.values.contains {
+            || sidebarLiveSessionSnapshots().values.contains {
                 $0.activeAgentSessionID == sessionID
                     && $0.createdByOverseerSessionID == creatorSessionID
             }
     }
 
     func agentSessionLinkChildRetirementRecords() -> [AgentSessionLaneChildRetirementRecord] {
-        let loadedSessionIDs = Set(sessions.values.filter(\.hasLoadedPersistedState).compactMap(\.activeAgentSessionID))
-        var records = ownerValidatedSessionIndex.values.filter { !loadedSessionIDs.contains($0.id) }.map { entry in
-            AgentSessionLaneChildRetirementRecord(
-                sessionID: entry.id, parentSessionID: entry.parentSessionID,
-                blocksRetirement: entry.lastRunStateRaw.flatMap(AgentSessionRunState.init(rawValue:))?.isActive ?? true,
-                source: .sessionIndex
-            )
-        }
-        for session in sessions.values {
-            guard let sessionID = session.activeAgentSessionID else { continue }
-            let indexed = ownerValidatedSessionIndex[sessionID]
-            records.append(.init(
-                sessionID: sessionID,
-                parentSessionID: session.hasLoadedPersistedState
-                    ? session.parentSessionID : session.parentSessionID ?? indexed?.parentSessionID,
-                blocksRetirement: !agentSessionLinkLaneSessionIsQuiescent(session),
-                source: session.hasLoadedPersistedState ? .hydratedSession : .unhydratedSession
-            ))
-        }
-        return records
-    }
-
-    private func agentSessionLinkLaneSessionIsQuiescent(_ session: TabSession) -> Bool {
-        !session.runState.isActive
-            && session.waitingPrompt == nil
-            && Self.pendingInteractionKind(for: session) == nil
-            && !session.isComposerSubmissionInFlight
-            && !session.mcpFollowUpRunPending
-            && !session.terminalCommitInProgress
-            && session.pendingInstructions.isEmpty
-            && session.pendingACPSteeringInstructions.isEmpty
-            && session.pendingClaudeSteeringInstructions.isEmpty
-            && session.oversight.pendingAutoWake == nil
+        runtimeHost.w25ChildRetirementRecordsSync(indexEntries: ownerValidatedSessionIndex)
     }
 
     enum MCPOversightLaneCreationOutcome: Equatable {
@@ -77,18 +45,21 @@ extension AgentModeViewModel {
             throw AgentSessionLaneDestinationFailure.destinationChanged
         }
         // Scope-only: guardrails of every scope the creator belongs to, and auto-join stamping.
-        let spawnAdmission: DelegationSpawnAdmission.Admission?
+        let host = runtimeHost
+        let spawnAdmission = try await host.w25AdmitOversightLaneSpawn(creatorSessionID: creatorSessionID)
         do {
-            spawnAdmission = try DelegationSpawnAdmission.admitOrThrow(creatorSessionID: creatorSessionID)
-        } catch let MCPError.invalidParams(detail) {
-            throw AgentSessionLaneSpawnAdmissionFailure(detail: detail ?? "Scoped spawn admission was refused. Call session_admin scope_status to inspect authority and placement.")
+            let outcome = try await createTopLevelSessionWithoutActivation(
+                creatorSessionID: creatorSessionID, sessionName: sessionName, selection: selection,
+                expectedWorkspaceID: expectedWorkspaceID,
+                creationKind: .oversightLane(creatorSessionID: creatorSessionID, workflow: workflow),
+                spawnAdmission: spawnAdmission
+            )
+            await host.w25FinishOversightLaneSpawn(spawnAdmission)
+            return outcome
+        } catch {
+            await host.w25FinishOversightLaneSpawn(spawnAdmission)
+            throw error
         }
-        defer { DelegationSpawnAdmission.finish(spawnAdmission) }
-        return try await createTopLevelSessionWithoutActivation(
-            creatorSessionID: creatorSessionID, sessionName: sessionName, selection: selection,
-            expectedWorkspaceID: expectedWorkspaceID, creationKind: .oversightLane(creatorSessionID: creatorSessionID, workflow: workflow),
-            spawnAdmission: spawnAdmission
-        )
     }
 
     /// Human creation shares durable admission and first-save fencing, but receives no MCP control,
@@ -165,40 +136,41 @@ extension AgentModeViewModel {
             sessionID: sessionID,
             tabID: target.tabID
         )
-        guard let session = session(for: target.tabID, createIfNeeded: false),
-              session.activeAgentSessionID == sessionID,
-              session.createdByOverseerSessionID == creatorSessionID,
-              session.parentSessionID == nil,
-              !session.isMCPOriginated,
-              session.mcpControlContext == nil
-        else {
+        let host = runtimeHost
+        guard await host.w25ValidateNewLaneProvenance(
+            tabID: target.tabID,
+            sessionID: sessionID,
+            creatorSessionID: creatorSessionID
+        ) else {
             failSessionCreation(target.creationHandle, message: "This lane changed before its initial configuration completed.")
             return incomplete
         }
 
         do {
             try requireCurrentMCPWorkspaceTarget(settledTarget, expectedWorkspaceID: expectedWorkspaceID)
-            try requireSessionConfigurationAdmission(session, creationHandle: target.creationHandle)
+            try await host.w25RequireSessionConfigurationAdmission(
+                tabID: target.tabID,
+                creationHandle: target.creationHandle,
+                requireCurrentCreation: { [self] in try requireCurrentCreationPreparation($0) },
+                admitCommand: { [self] sessionID, requirement in
+                    try runtimeCommand(sessionID: sessionID, requirement: requirement)
+                }
+            )
         } catch {
             failSessionCreation(target.creationHandle, message: "This lane changed before its initial configuration completed.")
             return incomplete
         }
-        if let creatorSessionID, let scopeID = spawnAdmission?.stampScopeID, let lease = spawnAdmission?.stampLease,
-           await AgentSessionLinkRuntimeBridge.shared.delegationScopes.isCurrent(lease),
-           DelegationSpawnTargetPlacement(
-               organizationalParentID: session.organizationalParentID,
-               parentSessionID: session.parentSessionID,
-               createdByOverseerSessionID: session.createdByOverseerSessionID,
-               delegationScopeID: session.delegationScopeID
-           ).admitsStamp(by: creatorSessionID)
-        {
-            // Auto-join before the first save so the lane's placement is durable with it. Like every
-            // stamp, it never overwrites an existing placement or scope.
-            session.organizationalParentID = creatorSessionID
-            session.delegationScopeID = scopeID
-        }
+        // Auto-join before the first save so the lane's placement is durable with it.
         // Provenance was installed by the fresh-session seam before this first dirty marking.
-        session.isDirty = true
+        guard await host.w25StampNewLaneAutoJoinAndMarkDirty(
+            tabID: target.tabID,
+            creatorSessionID: creatorSessionID,
+            stampScopeID: spawnAdmission?.stampScopeID,
+            stampLease: spawnAdmission?.stampLease
+        ) else {
+            failSessionCreation(target.creationHandle, message: "This lane changed before its initial configuration completed.")
+            return incomplete
+        }
         #if DEBUG
             await test_afterOversightLaneProvision?(target.tabID)
         #endif
@@ -223,8 +195,7 @@ extension AgentModeViewModel {
                 selections: selection.modelParameterSelections,
                 creationHandle: target.creationHandle
             )
-            guard AgentSessionLanePolicy.matches(selection, session: session)
-            else {
+            guard await host.w25LaneSelectionMatches(tabID: target.tabID, selection: selection) else {
                 failSessionCreation(target.creationHandle, message: "This lane's initial model selection could not be configured.")
                 return incomplete
             }
@@ -234,26 +205,26 @@ extension AgentModeViewModel {
             return incomplete
         }
 
-        guard await mcpCommitOversightLaneFirstSave(
-            session: session,
-            sessionID: sessionID,
-            workspaceID: expectedWorkspaceID,
-            creationHandle: target.creationHandle
-        ) else {
+        guard let creationHandle = target.creationHandle,
+              await host.w25CreationHandleMatchesTab(
+                  tabID: target.tabID,
+                  sessionID: sessionID,
+                  workspaceID: expectedWorkspaceID,
+                  creationHandle: creationHandle
+              ),
+              await commitConfiguredSessionCreation(handle: creationHandle)
+        else {
             // A configured write failure retains the same owner's ready-to-persist snapshot.
             // Only a still-preparing creation can be failed here; ordinary autosave stays blocked.
             failSessionCreation(target.creationHandle, message: "This lane did not finish its initial configuration. Create a new lane.")
             return incomplete
         }
         guard !Task.isCancelled else { return incomplete }
-        guard session.activeAgentSessionID == sessionID,
-              session.createdByOverseerSessionID == creatorSessionID,
-              session.parentSessionID == nil,
-              session.mcpControlContext == nil,
-              !session.isMCPOriginated
-        else { return incomplete }
-        guard case let .authoritative(bindingToken, .freshBindingDurablyCreated) = session.restorationReadiness
-        else { return incomplete }
+        guard let bindingToken = await host.w25FinalizeCreatedLaneToken(
+            tabID: target.tabID,
+            sessionID: sessionID,
+            creatorSessionID: creatorSessionID
+        ) else { return incomplete }
         return .created(sessionID: sessionID, tabID: target.tabID, bindingToken: bindingToken)
     }
 
@@ -262,14 +233,7 @@ extension AgentModeViewModel {
     func agentSessionLinkLaneProvenance(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> UUID? {
-        guard linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
-              let session = session(for: endpoint.tabID, createIfNeeded: false),
-              session.activeAgentSessionID == endpoint.sessionID
-        else { return nil }
-        if session.hasLoadedPersistedState {
-            return session.createdByOverseerSessionID
-        }
-        return ownerValidatedSessionIndex[endpoint.sessionID]?.createdByOverseerSessionID
+        runtimeHost.w25LaneProvenanceSync(for: endpoint, indexEntries: ownerValidatedSessionIndex)
     }
 
     func agentSessionLinkLaneCreatorLabel(
@@ -282,7 +246,7 @@ extension AgentModeViewModel {
     /// Known row identity: never search unrelated live sessions. A matching hydrated nil is
     /// authoritative; an unhydrated freshly provisioned creator still wins before index publication.
     func agentSessionLinkLaneCreatorSessionID(tabID: UUID, expectedSessionID: UUID) -> UUID? {
-        if let live = sessions[tabID], live.activeAgentSessionID == expectedSessionID {
+        if let live = sidebarLiveSessionSnapshot(for: tabID), live.activeAgentSessionID == expectedSessionID {
             return live.createdByOverseerSessionID
                 ?? (live.hasLoadedPersistedState ? nil : ownerValidatedSessionIndex[expectedSessionID]?.createdByOverseerSessionID)
         }
@@ -295,7 +259,7 @@ extension AgentModeViewModel {
         names: [UUID: String]? = nil,
         archived: Bool = false
     ) -> (sessionID: UUID, label: String)? {
-        if !archived, let live = sessions[tabID], live.activeAgentSessionID != expectedSessionID {
+        if !archived, let live = sidebarLiveSessionSnapshot(for: tabID), live.activeAgentSessionID != expectedSessionID {
             return nil
         }
         guard let creatorID = agentSessionLinkLaneCreatorSessionID(tabID: tabID, expectedSessionID: expectedSessionID) else { return nil }
@@ -325,12 +289,9 @@ extension AgentModeViewModel {
         let canRetire: @MainActor () -> Bool = { [weak self] in
             guard let self,
                   isStillRetirable(),
-                  linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
-                  let session = session(for: endpoint.tabID, createIfNeeded: false),
-                  session.activeAgentSessionID == endpoint.sessionID,
-                  agentSessionLinkLaneSessionIsQuiescent(session),
-                  !AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(
-                      of: endpoint.sessionID, in: agentSessionLinkChildRetirementRecords()
+                  runtimeHost.w25LaneIsQuiescentAndRetirableSync(
+                      endpoint: endpoint,
+                      indexEntries: ownerValidatedSessionIndex
                   )
             else { return false }
             return true
@@ -372,14 +333,11 @@ extension AgentModeViewModel {
     /// The synchronous slice of the retire CAS run immediately before unlinking: endpoint
     /// currentness, target quiescence, live subtree settlement, and the save-admission probe.
     func agentSessionLinkRetirementReadiness(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        guard linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
-              let session = session(for: endpoint.tabID, createIfNeeded: false),
-              session.activeAgentSessionID == endpoint.sessionID,
-              agentSessionLinkLaneSessionIsQuiescent(session),
-              !AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(
-                  of: endpoint.sessionID, in: agentSessionLinkChildRetirementRecords()
-              ),
-              let workspaceManager
+        guard runtimeHost.w25LaneIsQuiescentAndRetirableSync(
+            endpoint: endpoint,
+            indexEntries: ownerValidatedSessionIndex
+        ),
+            let workspaceManager
         else { return false }
         return workspaceManager.canAdmitLifecycleWorkspaceSave(workspaceID: endpoint.workspaceID)
     }

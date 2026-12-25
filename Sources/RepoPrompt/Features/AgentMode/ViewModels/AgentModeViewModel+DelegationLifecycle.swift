@@ -1,37 +1,52 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 extension AgentModeViewModel {
+    private func w25IsActiveWorkspace(_ workspaceID: UUID) -> Bool {
+        workspaceManager?.activeWorkspaceID == workspaceID
+    }
+
+    private func w25PrepareForkDestinationOnMain(
+        _ snapshot: AgentSessionRuntimeHost.W25ForkSourceSnapshot,
+        isAuthorized: @escaping AgentTabSession.Predicate
+    ) async throws -> AgentSessionRuntimeStore.WriterIdentity {
+        var receipt: AgentSessionAdministrationRuntime.ForkReceipt?
+        _ = try await prepareHandoffToNewTab(
+            upToItemID: snapshot.cutoff,
+            destinationAgent: snapshot.selectedAgent,
+            destinationModelRaw: snapshot.selectedModelRaw,
+            destinationReasoningEffortRaw: snapshot.persistedReasoningEffortRaw,
+            sourceTabID: snapshot.tabID,
+            activateDestination: false,
+            inheritOversightLinks: false,
+            missingImagePolicy: .strict,
+            isStillAuthorized: { [weak self] in
+                guard let self else { return false }
+                return isAuthorized()
+                    && workspaceManager?.activeWorkspaceID == snapshot.workspaceID
+            },
+            onConfiguredDestination: { receipt = .init(identity: $0) }
+        )
+        guard let receipt else {
+            throw SessionAdminHostError.invalid("The fork did not acknowledge its configured durable destination. Inspect the created tab before retrying.")
+        }
+        return receipt.identity
+    }
+
     /// Transitional destination-creation adapter. The existing handoff owner acknowledges the
     /// configured durable first save; administration owns exact source command admission.
-    func installAdministrationComposition(_ runtime: AgentSessionAdministrationRuntime) {
-        runtime.prepareForkDestination = { [weak self] request in
-            guard let self,
-                  workspaceManager?.activeWorkspaceID == request.workspaceID,
-                  sessions[request.source.tabID] === request.source,
-                  request.isStillAuthorized()
-            else { throw SessionAdminHostError.sessionUnavailable }
-            let source = request.source
-            var receipt: AgentSessionAdministrationRuntime.ForkReceipt?
-            _ = try await prepareHandoffToNewTab(
-                upToItemID: request.cutoff,
-                destinationAgent: source.selectedAgent,
-                destinationModelRaw: source.selectedModelRaw,
-                destinationReasoningEffortRaw: source.persistedReasoningEffortRaw,
-                sourceTabID: source.tabID,
-                activateDestination: false,
-                inheritOversightLinks: false,
-                missingImagePolicy: .strict,
-                isStillAuthorized: { [weak self] in
-                    guard let self else { return false }
-                    return request.isStillAuthorized()
-                        && workspaceManager?.activeWorkspaceID == request.workspaceID
+    func installAdministrationComposition(_: AgentSessionAdministrationRuntime) {
+        let host = runtimeHost
+        Task { [weak self] in
+            await host.w25InstallForkDestination(
+                isActiveWorkspace: { [weak self] workspaceID in
+                    await self?.w25IsActiveWorkspace(workspaceID) ?? false
                 },
-                onConfiguredDestination: { receipt = .init(identity: $0) }
+                prepareOnMain: { [weak self] snapshot, isAuthorized in
+                    guard let self else { throw SessionAdminHostError.sessionUnavailable }
+                    return try await w25PrepareForkDestinationOnMain(snapshot, isAuthorized: isAuthorized)
+                }
             )
-            guard let receipt else {
-                throw SessionAdminHostError.invalid("The fork did not acknowledge its configured durable destination. Inspect the created tab before retrying.")
-            }
-            return receipt
         }
     }
 }

@@ -5,8 +5,6 @@ import Foundation
 /// extensions cannot add stored properties.
 @MainActor
 final class AgentModeNotificationAttentionTracker {
-    fileprivate var observers: [UUID: AnyCancellable] = [:]
-    fileprivate var observedSessionIdentities: [UUID: ObjectIdentifier] = [:]
     fileprivate var activeTabObserver: AnyCancellable?
     fileprivate var publishScheduled = false
     /// Emits a tab ID when a notification click asks the transcript to reveal its pending card.
@@ -14,7 +12,7 @@ final class AgentModeNotificationAttentionTracker {
 }
 
 /// Immutable value snapshot of live session attention metadata; ready for `AgentSessionDirectory`.
-struct AgentAttentionSessionSnapshot: Equatable {
+struct AgentAttentionSessionSnapshot: Equatable, Sendable {
     let tabID: UUID
     let activeAgentSessionID: UUID?
     let interaction: AgentPendingInteractionDescriptor?
@@ -23,25 +21,17 @@ struct AgentAttentionSessionSnapshot: Equatable {
 
 @MainActor
 extension AgentModeViewModel {
-    /// Keeps one observer per live session. Called from the `sessions` `didSet`, which is the single
-    /// hook for session insertion, replacement, and removal.
+    /// Keeps one observer per live session inside `AgentSessionRuntimeHost`. Called from the
+    /// `sessions` mutation hook for insertion, replacement, and removal.
     func syncAttentionNotificationObservers() {
         let tracker = notificationAttention
-        for (tabID, identity) in tracker.observedSessionIdentities
-            where sessions[tabID].map({ ObjectIdentifier($0) }) != identity
-        {
-            tracker.observers.removeValue(forKey: tabID)?.cancel()
-            tracker.observedSessionIdentities.removeValue(forKey: tabID)
-        }
-        for (tabID, session) in sessions where tracker.observers[tabID] == nil {
-            tracker.observers[tabID] = Self.attentionChangePublisher(for: session)
-                // `@Published` fires in `willSet`; read settled state on a later main-actor turn.
-                .sink { [weak self] _ in
-                    Task { [weak self] in
-                        self?.scheduleAttentionNotificationPublish()
-                    }
+        let host = runtimeHost
+        Task { [weak self] in
+            await host.w25SyncAttentionNotificationObservers { [weak self] in
+                Task { [weak self] in
+                    await self?.scheduleAttentionNotificationPublish()
                 }
-            tracker.observedSessionIdentities[tabID] = ObjectIdentifier(session)
+            }
         }
         if tracker.activeTabObserver == nil, let promptManager {
             tracker.activeTabObserver = promptManager.$activeComposeTabID
@@ -67,19 +57,16 @@ extension AgentModeViewModel {
         for session: TabSession,
         includeInteraction: Bool
     ) -> AgentAttentionSessionSnapshot {
-        AgentAttentionSessionSnapshot(
-            tabID: session.tabID,
-            activeAgentSessionID: session.activeAgentSessionID,
-            interaction: includeInteraction ? AgentPendingInteractionDescriptor.make(from: session) : nil,
-            turnMarker: includeInteraction ? nil : AgentNotificationTurnMarker.make(from: session)
-        )
+        AgentSessionRuntimeHost.w25AttentionSessionSnapshot(for: session, includeInteraction: includeInteraction)
     }
 
     func publishAttentionNotificationStates() {
-        let snapshots = sessions.keys.sorted { $0.uuidString < $1.uuidString }.compactMap { tabID in
-            sessions[tabID].map { attentionSessionSnapshot(for: $0, includeInteraction: true) }
+        let host = runtimeHost
+        Task { [weak self] in
+            guard let self else { return }
+            let snapshots = await host.w25AttentionSessionSnapshots(includeInteraction: true)
+            publishAttentionNotificationStates(from: snapshots)
         }
-        publishAttentionNotificationStates(from: snapshots)
     }
 
     func publishAttentionNotificationStates(from snapshots: [AgentAttentionSessionSnapshot]) {
@@ -91,6 +78,14 @@ extension AgentModeViewModel {
     /// Attention snapshot for a live session in this window's active workspace.
     func attentionNotificationState(for session: TabSession, includeInteraction: Bool) -> AgentAttentionState? {
         attentionNotificationState(for: attentionSessionSnapshot(for: session, includeInteraction: includeInteraction))
+    }
+
+    func attentionNotificationState(tabID: UUID, includeInteraction: Bool) async -> AgentAttentionState? {
+        guard let snapshot = await runtimeHost.w25AttentionSessionSnapshot(
+            tabID: tabID,
+            includeInteraction: includeInteraction
+        ) else { return nil }
+        return attentionNotificationState(for: snapshot)
     }
 
     func attentionNotificationState(for snapshot: AgentAttentionSessionSnapshot) -> AgentAttentionState? {
@@ -120,14 +115,5 @@ extension AgentModeViewModel {
         guard let projection = ui.sharedSession.current else { return false }
         return projection.tabID == tabID && projection.sessionID == sessionID
             && projection.transcript.snapshot != nil && projection.isCurrent()
-    }
-
-    private static func attentionChangePublisher(for session: TabSession) -> AnyPublisher<Void, Never> {
-        Publishers.MergeMany([
-            session.runStateDidChangeSignal.map { _ in () }.eraseToAnyPublisher(),
-            session.interactionStateDidChangeSignal.eraseToAnyPublisher(),
-            session.hookGateStateDidChangeSignal.eraseToAnyPublisher()
-        ])
-        .eraseToAnyPublisher()
     }
 }
