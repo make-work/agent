@@ -83,7 +83,6 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
         _ timeout: TimeInterval,
         _ timeoutCleanupPolicy: ProcessTermination.TimeoutCleanupPolicy
     ) async throws -> CLIProcessRunner.Result
-    package typealias FailureRecorder = @Sendable (_ source: ShellEnvironmentSource?, _ candidateCount: Int) -> Void
     package typealias NowProvider = @Sendable () -> TimeInterval
     package typealias DeadlineWaiter = @Sendable (_ deadline: TimeInterval) async -> Void
 
@@ -334,7 +333,6 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
     private let environmentProvider: EnvironmentProvider
     private let supplementalPathProvider: SupplementalPathProvider
     private let probeRunner: ProbeRunner
-    private let failureRecorder: FailureRecorder
     private let nowProvider: NowProvider
     private let deadlineWaiter: DeadlineWaiter
     private let aggregateProbeTimeout: TimeInterval
@@ -349,7 +347,6 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
         launchEnvironmentProvider: @escaping EnvironmentProvider,
         supplementalPathProvider: @escaping SupplementalPathProvider,
         probeRunner: @escaping ProbeRunner,
-        failureRecorder: @escaping FailureRecorder,
         nowProvider: @escaping NowProvider,
         deadlineWaiter: @escaping DeadlineWaiter,
         aggregateProbeTimeout: TimeInterval,
@@ -358,7 +355,6 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
         environmentProvider = launchEnvironmentProvider
         self.supplementalPathProvider = supplementalPathProvider
         self.probeRunner = probeRunner
-        self.failureRecorder = failureRecorder
         self.nowProvider = nowProvider
         self.deadlineWaiter = deadlineWaiter
         self.aggregateProbeTimeout = aggregateProbeTimeout
@@ -370,7 +366,6 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
         launchEnvironmentProvider: @escaping EnvironmentProvider,
         supplementalPathProvider: @escaping SupplementalPathProvider,
         probeRunner: @escaping ProbeRunner,
-        failureRecorder: @escaping FailureRecorder,
         nowProvider: @escaping NowProvider,
         deadlineWaiter: @escaping DeadlineWaiter,
         aggregateProbeTimeout: TimeInterval,
@@ -380,7 +375,6 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
             launchEnvironmentProvider: launchEnvironmentProvider,
             supplementalPathProvider: supplementalPathProvider,
             probeRunner: probeRunner,
-            failureRecorder: failureRecorder,
             nowProvider: nowProvider,
             deadlineWaiter: deadlineWaiter,
             aggregateProbeTimeout: aggregateProbeTimeout,
@@ -393,7 +387,6 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
             launchEnvironmentProvider: @escaping EnvironmentProvider,
             supplementalPathProvider: @escaping SupplementalPathProvider,
             probeRunner: @escaping ProbeRunner,
-            failureRecorder: @escaping FailureRecorder,
             nowProvider: @escaping NowProvider,
             deadlineWaiter: @escaping DeadlineWaiter,
             aggregateProbeTimeout: TimeInterval,
@@ -403,7 +396,6 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
                 launchEnvironmentProvider: launchEnvironmentProvider,
                 supplementalPathProvider: supplementalPathProvider,
                 probeRunner: probeRunner,
-                failureRecorder: failureRecorder,
                 nowProvider: nowProvider,
                 deadlineWaiter: deadlineWaiter,
                 aggregateProbeTimeout: aggregateProbeTimeout,
@@ -645,8 +637,7 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
         if configuredCommand.contains("/") {
             return try [resolveExplicitLaunch(
                 for: config,
-                environment: environment,
-                shellEnvironmentSource: launchEnvironment.shellEnvironmentSource
+                environment: environment
             )]
         }
 
@@ -666,29 +657,21 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
 
     private func resolveExplicitLaunch(
         for config: CursorAgentConfig,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        shellEnvironmentSource: ShellEnvironmentSource? = nil
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> CursorACPResolvedLaunch {
         let configuredCommand = try validatedConfiguredCommand(config)
         guard configuredCommand.contains("/") else {
             throw CursorACPLaunchResolutionError.environmentDiscoveryRequired(configuredCommand)
         }
         let effectiveHints = supplementalPathProvider(config.additionalPathHints)
-        do {
-            return try validatedLaunch(
-                entryPath: CommandPathResolver.expandPath(configuredCommand, environment: environment),
-                configuredCommand: configuredCommand,
-                additionalPathHints: effectiveHints,
-                environment: environment
-            )
-        } catch {
-            // Explicit-path failures intentionally keep their specific errors
-            // (exactPathNotFound / unsafeApplicationPath / unsafeCanonicalBasename) and omit the
-            // fallback-PATH hint: an exact configured path does not depend on PATH discovery.
-            // Still record the same resolution-failure telemetry OpenCode emits for explicit paths.
-            failureRecorder(shellEnvironmentSource, 1)
-            throw error
-        }
+        // Explicit-path failures keep their specific errors and omit the fallback-PATH hint:
+        // an exact configured path does not depend on PATH discovery.
+        return try validatedLaunch(
+            entryPath: CommandPathResolver.expandPath(configuredCommand, environment: environment),
+            configuredCommand: configuredCommand,
+            additionalPathHints: effectiveHints,
+            environment: environment
+        )
     }
 
     private func validatedConfiguredCommand(_ config: CursorAgentConfig) throws -> String {
@@ -856,7 +839,6 @@ package final class CursorACPLaunchResolver: @unchecked Sendable {
         if failures.isEmpty {
             throw CursorACPLaunchResolutionError.exactPathNotFound(configuredCommand)
         }
-        failureRecorder(shellEnvironmentSource, candidates.count)
         throw CursorACPLaunchResolutionError.noValidLaunchCandidate(configuredCommand, failures, shellEnvironmentSource)
     }
 

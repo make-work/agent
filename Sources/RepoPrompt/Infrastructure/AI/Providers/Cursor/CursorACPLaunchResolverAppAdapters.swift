@@ -31,7 +31,6 @@ extension CursorACPLaunchResolver {
                     environmentFilter: ProviderEnvironmentFiltering.cliFilter(for: .cursor)
                 )
             },
-            failureRecorder: { _, _ in },
             nowProvider: { ProcessInfo.processInfo.systemUptime },
             deadlineWaiter: CursorACPLaunchResolver.defaultDeadlineWaiter,
             aggregateProbeTimeout: 10,
@@ -46,7 +45,6 @@ extension CursorACPLaunchResolver {
         },
         probeRunner: ProbeRunner? = nil,
         environmentFilter: @escaping CLIProcessConfiguration.EnvironmentFilter = ProviderEnvironmentFiltering.cliFilter(for: .cursor),
-        failureRecorder: @escaping FailureRecorder = { _, _ in },
         nowProvider: @escaping NowProvider = { ProcessInfo.processInfo.systemUptime },
         deadlineWaiter: @escaping DeadlineWaiter = CursorACPLaunchResolver.defaultDeadlineWaiter,
         aggregateProbeTimeout: TimeInterval = 10
@@ -62,7 +60,6 @@ extension CursorACPLaunchResolver {
                     timeoutCleanupPolicy: cleanup, environmentFilter: environmentFilter
                 )
             },
-            failureRecorder: failureRecorder,
             nowProvider: nowProvider,
             deadlineWaiter: deadlineWaiter,
             aggregateProbeTimeout: aggregateProbeTimeout,
@@ -77,7 +74,6 @@ extension CursorACPLaunchResolver {
         },
         probeRunner: ProbeRunner? = nil,
         environmentFilter: @escaping CLIProcessConfiguration.EnvironmentFilter = ProviderEnvironmentFiltering.cliFilter(for: .cursor),
-        failureRecorder: @escaping FailureRecorder = { _, _ in },
         nowProvider: @escaping NowProvider = { ProcessInfo.processInfo.systemUptime },
         deadlineWaiter: @escaping DeadlineWaiter = CursorACPLaunchResolver.defaultDeadlineWaiter,
         aggregateProbeTimeout: TimeInterval = 10
@@ -91,7 +87,6 @@ extension CursorACPLaunchResolver {
                     timeoutCleanupPolicy: cleanup, environmentFilter: environmentFilter
                 )
             },
-            failureRecorder: failureRecorder,
             nowProvider: nowProvider,
             deadlineWaiter: deadlineWaiter,
             aggregateProbeTimeout: aggregateProbeTimeout,
@@ -104,7 +99,6 @@ extension CursorACPLaunchResolver {
             environmentProvider: @escaping @Sendable (_ enableDebugLogging: Bool) async -> [String: String],
             supplementalPathProvider: @escaping SupplementalPathProvider,
             probeRunner: @escaping ProbeRunner,
-            failureRecorder: @escaping FailureRecorder = { _, _ in },
             nowProvider: @escaping NowProvider,
             deadlineWaiter: @escaping DeadlineWaiter,
             aggregateProbeTimeout: TimeInterval = 10,
@@ -116,7 +110,6 @@ extension CursorACPLaunchResolver {
                 },
                 supplementalPathProvider: supplementalPathProvider,
                 probeRunner: probeRunner,
-                failureRecorder: failureRecorder,
                 nowProvider: nowProvider,
                 deadlineWaiter: deadlineWaiter,
                 aggregateProbeTimeout: aggregateProbeTimeout,

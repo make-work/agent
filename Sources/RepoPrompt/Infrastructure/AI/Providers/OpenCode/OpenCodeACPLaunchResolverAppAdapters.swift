@@ -43,8 +43,7 @@ extension OpenCodeACPLaunchResolver {
                     timeout: 10,
                     cancelChildOnTaskCancellation: true
                 )
-            },
-            recordFailure: { _, _ in }
+            }
         )
     }
 }

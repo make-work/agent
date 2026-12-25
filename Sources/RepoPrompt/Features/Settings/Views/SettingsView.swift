@@ -253,7 +253,7 @@ struct SettingsView: View {
         case .workspaces:
             [.manageWorkspaces, .managePresets]
         case .general:
-            [.appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .experimental, .telemetry, .remote]
+            [.appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .experimental, .remote]
         case .copyChat:
             // `.copyPresets` and `.chatPresets` are intentionally omitted from the
             // sidebar – they now resolve to the unified Workflow Presets surface.
@@ -325,9 +325,6 @@ struct SettingsView: View {
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .experimental:
             ExperimentalSettingsView()
-        case .telemetry:
-            TelemetrySettingsView()
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .remote:
             if let runtimeHost = SettingsProviderRuntimeAccess.current {
                 RemoteSettingsView(
@@ -599,7 +596,6 @@ enum SettingsTab: String, CaseIterable {
     case keyboardShortcuts
     case advanced
     case experimental
-    case telemetry
     case remote
     case notifications
     case apiGeneral
@@ -632,7 +628,6 @@ enum SettingsTab: String, CaseIterable {
         case .keyboardShortcuts: "Keyboard Shortcuts"
         case .advanced: "Advanced"
         case .experimental: "Experimental"
-        case .telemetry: "Telemetry"
         case .remote: "Remote"
         case .notifications: "Notifications"
         case .apiGeneral: "API Providers"
@@ -667,7 +662,6 @@ enum SettingsTab: String, CaseIterable {
         case .keyboardShortcuts: "keyboard"
         case .advanced: "gearshape.2"
         case .experimental: "flask"
-        case .telemetry: "lock.shield"
         case .remote: "antenna.radiowaves.left.and.right"
         case .notifications: "bell.badge"
         case .apiGeneral: "key"
@@ -718,7 +712,7 @@ enum SettingsTab: String, CaseIterable {
             .workspaces
 
         // General
-        case .appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .experimental, .telemetry, .remote:
+        case .appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .experimental, .remote:
             .general
 
         // Copy & Chat workflows
@@ -826,8 +820,6 @@ enum SettingsTab: String, CaseIterable {
                 "toolbar buttons", "interview", "re-prompt", "reprompt", "model router", "auto effort", "code maps", "computer use",
                 "@-mention", "mention menu"
             ]
-        case .telemetry:
-            ["telemetry", "privacy", "crash", "diagnostics", "sentry"]
         case .remote:
             [
                 "remote",

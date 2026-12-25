@@ -134,8 +134,7 @@ final class GrokBuildReasoningEffortAdvertisementOwnerTests: XCTestCase {
             launchResolver: GrokBuildACPLaunchResolver(
                 launchEnvironmentProvider: { _ in ACPLaunchEnvironment(environment: [:]) },
                 supplementalPathProvider: { $0 },
-                environmentFilter: { environment, _ in environment },
-                failureRecorder: { _, _ in }
+                environmentFilter: { environment, _ in environment }
             ),
             toolNames: ACPToolNameResolution(
                 isRepoPromptServerIdentifier: { _ in false },

@@ -412,8 +412,7 @@ extension GrokBuildDevinProviderTests {
                     return .init(environment: [:])
                 },
                 supplementalPathProvider: { $0 },
-                environmentFilter: { environment, _ in environment },
-                failureRecorder: { _, _ in events.append("unexpected-resolution-failure") }
+                environmentFilter: { environment, _ in environment }
             ),
             apiKeyProvider: { events.append("unexpected-key")
                 return "unused"
@@ -1257,8 +1256,7 @@ private func makeGrokResolver(environment: [String: String]) -> GrokBuildACPLaun
     GrokBuildACPLaunchResolver(
         launchEnvironmentProvider: { _ in .init(environment: environment) },
         supplementalPathProvider: { $0 },
-        environmentFilter: { environment, overrides in environment.merging(overrides) { _, runtime in runtime } },
-        failureRecorder: { _, _ in XCTFail("Synthetic Grok resolution should succeed") }
+        environmentFilter: { environment, overrides in environment.merging(overrides) { _, runtime in runtime } }
     )
 }
 
@@ -1266,8 +1264,7 @@ private func makeDevinResolver(environment: [String: String]) -> DevinACPLaunchR
     DevinACPLaunchResolver(
         launchEnvironmentProvider: { _ in .init(environment: environment) },
         supplementalPathProvider: { $0 },
-        environmentFilter: { environment, overrides in environment.merging(overrides) { _, runtime in runtime } },
-        failureRecorder: { _, _ in XCTFail("Synthetic Devin resolution should succeed") }
+        environmentFilter: { environment, overrides in environment.merging(overrides) { _, runtime in runtime } }
     )
 }
 

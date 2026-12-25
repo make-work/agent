@@ -59,12 +59,10 @@ package enum DevinACPLaunchResolutionError: Error, Equatable, LocalizedError {
 package final class DevinACPLaunchResolver: @unchecked Sendable {
     package typealias EnvironmentProvider = @Sendable (_ enableDebugLogging: Bool) async -> ACPLaunchEnvironment
     package typealias SupplementalPathProvider = @Sendable (_ configuredPaths: [String]) -> [String]
-    package typealias FailureRecorder = @Sendable (_ source: ShellEnvironmentSource?, _ candidateCount: Int) -> Void
 
     private let environmentProvider: EnvironmentProvider
     private let supplementalPathProvider: SupplementalPathProvider
     private let environmentFilter: CLIProcessConfiguration.EnvironmentFilter
-    private let recordFailure: FailureRecorder
     private let probeMutex = AsyncMutex()
     private let lock = NSLock()
     private var cachedLaunchByKey: [String: DevinACPResolvedLaunch] = [:]
@@ -72,13 +70,11 @@ package final class DevinACPLaunchResolver: @unchecked Sendable {
     package init(
         launchEnvironmentProvider: @escaping EnvironmentProvider,
         supplementalPathProvider: @escaping SupplementalPathProvider,
-        environmentFilter: @escaping CLIProcessConfiguration.EnvironmentFilter,
-        failureRecorder: @escaping FailureRecorder
+        environmentFilter: @escaping CLIProcessConfiguration.EnvironmentFilter
     ) {
         environmentProvider = launchEnvironmentProvider
         self.supplementalPathProvider = supplementalPathProvider
         self.environmentFilter = environmentFilter
-        recordFailure = failureRecorder
     }
 
     package func resolvedLaunch(for config: DevinAgentConfig) throws -> DevinACPResolvedLaunch {
@@ -159,8 +155,7 @@ package final class DevinACPLaunchResolver: @unchecked Sendable {
         if configuredCommand.contains("/") {
             return try resolveExplicitLaunch(
                 for: config,
-                environment: environment,
-                shellEnvironmentSource: launchEnvironment.shellEnvironmentSource
+                environment: environment
             )
         }
 
@@ -179,29 +174,21 @@ package final class DevinACPLaunchResolver: @unchecked Sendable {
 
     private func resolveExplicitLaunch(
         for config: DevinAgentConfig,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        shellEnvironmentSource: ShellEnvironmentSource? = nil
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> DevinACPResolvedLaunch {
         let configuredCommand = try validatedConfiguredCommand(config)
         guard configuredCommand.contains("/") else {
             throw DevinACPLaunchResolutionError.environmentDiscoveryRequired(configuredCommand)
         }
         let effectiveHints = supplementalPathProvider(config.additionalPathHints)
-        do {
-            return try validatedLaunch(
-                entryPath: CommandPathResolver.expandPath(configuredCommand, environment: environment),
-                configuredCommand: configuredCommand,
-                additionalPathHints: effectiveHints,
-                environment: environment
-            )
-        } catch {
-            // Explicit-path failures intentionally keep their specific errors
-            // (exactPathNotFound / unsafeApplicationPath) and omit the
-            // fallback-PATH hint: an exact configured path does not depend on PATH discovery.
-            // Record the same resolution-failure telemetry as other ACP launchers.
-            recordFailure(shellEnvironmentSource, 1)
-            throw error
-        }
+        // Explicit-path failures keep their specific errors and omit the fallback-PATH hint:
+        // an exact configured path does not depend on PATH discovery.
+        return try validatedLaunch(
+            entryPath: CommandPathResolver.expandPath(configuredCommand, environment: environment),
+            configuredCommand: configuredCommand,
+            additionalPathHints: effectiveHints,
+            environment: environment
+        )
     }
 
     private func validatedConfiguredCommand(_ config: DevinAgentConfig) throws -> String {
@@ -311,7 +298,6 @@ package final class DevinACPLaunchResolver: @unchecked Sendable {
         if failures.isEmpty {
             throw DevinACPLaunchResolutionError.exactPathNotFound(configuredCommand)
         }
-        recordFailure(shellEnvironmentSource, candidates.count)
         throw DevinACPLaunchResolutionError.noValidLaunchCandidate(configuredCommand, failures, shellEnvironmentSource)
     }
 
