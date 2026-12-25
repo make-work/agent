@@ -30,18 +30,23 @@ extension APISettingsViewModel {
             throw ProviderEndpointConsent.ValidationError.invalidEndpoint
         }
         let (base, version) = normalizedOpenAIBaseURLAndVersion(openAIBaseURL)
-        let saved = normalizedOpenAIBaseURLAndVersion(UserDefaults.standard.string(forKey: "customBaseURLOpenAI"))
-        let savedVersion = UserDefaults.standard.string(forKey: "customOpenAIVersionOverride") ?? saved.1
-        // Only the key is saved here, and chats send it to the saved address. The field shows no saved version.
-        guard base == saved.0, version == nil || version == savedVersion else {
-            throw AIProviderError.invalidConfiguration(detail: "Save the new Base URL first, then the key.")
+        /// Only the key is saved here, and chats send it to the saved address. The field shows no saved version.
+        func requireSavedAddress() throws {
+            let saved = normalizedOpenAIBaseURLAndVersion(UserDefaults.standard.string(forKey: "customBaseURLOpenAI"))
+            let savedVersion = UserDefaults.standard.string(forKey: "customOpenAIVersionOverride") ?? saved.1 ?? "v1"
+            guard base == saved.0, version == nil || version == savedVersion else {
+                throw AIProviderError.invalidConfiguration(detail: "Save the new Base URL first, then the key.")
+            }
         }
+        try requireSavedAddress()
         let ok = try await aiQueriesService.testOpenAIAPI(
             with: trimmed,
             baseURL: base.isEmpty ? nil : base,
             httpCredentialConsentEndpoint: openAIHTTPConsentEndpoint
         )
         if ok {
+            // Another window can save a different address during the test.
+            try requireSavedAddress()
             try await keyManager.saveAPIKey(trimmed, for: .openAI)
             openAIApiKey = trimmed
             isOpenAIKeyValid = true

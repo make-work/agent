@@ -29,6 +29,17 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
     }
 
+    /// Answers the OpenAI key test without a request.
+    private final class StubbedQueries: AIQueriesService {
+        var testResult: () -> Bool = { false }
+
+        override func testOpenAIAPI(
+            with _: String? = nil, baseURL _: String? = nil, httpCredentialConsentEndpoint _: String? = nil
+        ) async throws -> Bool {
+            testResult()
+        }
+    }
+
     override func tearDown() async throws {
         GlobalSettingsStore.shared.setFeatures(everyProvider(true))
         try await super.tearDown()
@@ -613,7 +624,12 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         preserveDefaults(["customBaseURLOpenAI", "customOpenAIVersionOverride"])
         UserDefaults.standard.set("https://saved.invalid", forKey: "customBaseURLOpenAI")
         UserDefaults.standard.set("v1", forKey: "customOpenAIVersionOverride")
-        let settings = try makeSettings(values: [.openAIAPI: "old-value"])
+        var queries: StubbedQueries?
+        let settings = try makeSettings(values: [.openAIAPI: "old-value"], queries: {
+            let stub = StubbedQueries(keyManager: $0)
+            queries = stub
+            return stub
+        })
         settings.model.openAIApiKey = "new-value"
 
         for typed in ["https://typed.invalid", "https://saved.invalid/v2", ""] {
@@ -623,6 +639,21 @@ final class ProviderFeatureSwitchTests: XCTestCase {
                 XCTFail("\(typed) is not the saved address")
             } catch AIProviderError.invalidConfiguration {}
         }
+
+        // Without a saved version, chats use v1.
+        UserDefaults.standard.removeObject(forKey: "customOpenAIVersionOverride")
+        settings.model.openAIBaseURL = "https://saved.invalid/v1"
+        let isValid = try await settings.model.validateOpenAIKey()
+        XCTAssertFalse(isValid, "The address is accepted and the stub's test fails")
+
+        try XCTUnwrap(queries).testResult = {
+            UserDefaults.standard.set("https://other-window.invalid", forKey: "customBaseURLOpenAI")
+            return true
+        }
+        do {
+            _ = try await settings.model.validateOpenAIKey()
+            XCTFail("The saved address changed during the test")
+        } catch AIProviderError.invalidConfiguration {}
         XCTAssertEqual(settings.storage.value(for: .openAIAPI), "old-value")
     }
 
@@ -680,6 +711,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         on: Set<OptionalFeature> = [],
         values: [SecureStorageAccount: String] = [:],
         keyManager: KeyManager? = nil,
+        queries: (KeyManager) -> AIQueriesService = { AIQueriesService(keyManager: $0) },
         devinInstalled: @escaping @MainActor () -> Bool = { false }
     ) throws -> Settings {
         // Loading the Z.AI key updates GLM's flag. A saved custom endpoint would be contacted.
@@ -695,7 +727,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         let storage = TestSecureStorageBackend(values: values)
         let keys = keyManager ?? KeyManager(secureService: SecureKeysService(secureStorage: storage))
         let model = APISettingsViewModel(
-            aiQueriesService: AIQueriesService(keyManager: keys),
+            aiQueriesService: queries(keys),
             keyManager: keys,
             loadStoredDataOnInit: false,
             antigravityRuntimeInstalledProvider: { false },
