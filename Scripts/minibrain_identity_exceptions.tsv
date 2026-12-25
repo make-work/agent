@@ -153,7 +153,7 @@ scratch	Sources/RepoPromptWorkspaceContext/Git/GitTargetEvidenceManifestStore.sw
 scratch	Sources/RepoPromptWorkspaceContext/Models/WorkspaceRootReusableInventoryManifest.swift	1	SpillBackedSortedArtifactStore(defaultDirectoryStem:	repoprompt-root-reusable-inventory
 scratch	Sources/RepoPromptWorkspaceContext/Models/WorkspaceRootTargetSeedPlanManifest.swift	1	SpillBackedSortedArtifactStore(defaultDirectoryStem:	repoprompt-target-seed-plans
 template	Sources/RepoPromptShared/Workflows/RepoPromptWorkflowPrompts.swift	1	.replacingOccurrences(of:	rpce-cli
-template	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	17	case .cli:	rpce-cli
+template	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	16	case .cli:	rpce-cli
 tooling	Scripts/adopt_tip_preparer.sh	1	APP=	RepoPrompt CE.app
 tooling	Scripts/adopt_tip_preparer.sh	1	ditto	RepoPrompt CE.app
 tooling	Scripts/audit_subscription_rollback.py	1	if	repoprompt-ce.global-settings
@@ -210,6 +210,9 @@ tooling	Scripts/publish_public_update_test.sh	1	SPARKLE_KEY_ACCOUNT=	repoprompt-
 tooling	Scripts/smoke_macos_compatibility.py	1	app=	RepoPrompt CE.app
 tooling	Scripts/smoke_packaged_mcp_roundtrip.sh	1	PRODUCT=	repoprompt-ce
 tooling	Scripts/smoke_packaged_mcp_roundtrip.sh	1	if	minibrain-agent
+tooling	Scripts/upgrade_and_back.py	1	PREFERENCES_DOMAIN=	dev.minibrain.agent.upgrade-test
+tooling	Scripts/upgrade_and_back.py	1	PROTECTED=	Minibrain Agent
+tooling	Scripts/upgrade_and_back.py	1	PROTECTED=	RepoPrompt CE
 tooling	Scripts/validate_packaged_legal.sh	1	[[	RepoPrompt.app
 tooling	Scripts/worktree_startup_live_benchmark.py	1	raise	rpce-cli-debug
 tooling	Scripts/worktree_startup_live_benchmark.py	1	rpce-cli-debug.	rpce-cli-debug
@@ -255,18 +258,16 @@ trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let account =	RepoPromptIdentityMigrationStateV2
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let bridgeManifestAccount =	RepoPromptIdentityMigrationBridgeManifestV2
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	.union(	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	:	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	codeMapsDisabled ?	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let canonical = toolName ==	RepoPrompt__*
+wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let codeQuestionWorkflow =	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let prompt =	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let toolPriority = ) ?	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	2	?	RepoPrompt__*
+wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	2	let toolPriority = ) ?	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	2	case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	1	:	RepoPrompt__*
+wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	1	let codeQuestionWorkflow =	RepoPrompt__*
+wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	1	let codexStructurePriority =	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	1	let prompt =	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	1	let toolPriorityGuidance = ) ?	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	2	case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	3	?	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/MCP/MCPClientIdentity.swift	1	matchesFamily(tokens:	repoprompt
 wire	Sources/RepoPrompt/Infrastructure/MCP/MCPClientIdentity.swift	1	return	repoprompt-cli
 wire	Sources/RepoPrompt/Infrastructure/MCP/ServerNetworkManager+HandlerRegistration.swift	1	Resource(uri:	repoprompt://instructions
