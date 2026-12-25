@@ -507,6 +507,35 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         }
     }
 
+    func testRefusedTextFromAnotherWindowReturnsOnce() async throws {
+        for isOpen in [true, false] {
+            let window = Window(AgentUnsentTextStore())
+            let session = window.addSession(UUID(), isBound: true)
+            await open(window)?.value
+            let pane = Pane("Typed elsewhere", isOpen: isOpen)
+            let claim = try send(pane.text, in: session, of: window, from: pane)
+            window.drafts.store(tabID: session.tabID, text: "Mine")
+            await window.save()
+            XCTAssertEqual(try saved()[session.tabID], ["Typed elsewhere", "Mine"])
+
+            claim.cancellation.restoreOwedDraftIfNeeded()
+            window.scope.submissions.release(claim)
+            await window.save()
+            if isOpen {
+                XCTAssertEqual(session.draftText, "Mine")
+                XCTAssertEqual(try saved()[session.tabID], ["Mine"], "Its own window shows it")
+                continue
+            }
+            XCTAssertEqual(session.draftText, "Typed elsewhere\nMine")
+            XCTAssertEqual(try saved()[session.tabID], ["Typed elsewhere", "Mine"], "The chat is not saved yet")
+            let chat = payload(of: session)
+            window.drafts.chatSaved(chat, for: session)
+            await window.save()
+            XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.text), ["Typed elsewhere\nMine"])
+            XCTAssertNil(try saved()[session.tabID])
+        }
+    }
+
     func testDeletingTheChatEndsTheCopyOfAMessageBeingSent() async throws {
         let window = Window(AgentUnsentTextStore())
         let session = window.addSession(UUID(), isBound: true)
@@ -575,6 +604,29 @@ final class AgentUnsentTextStoreTests: XCTestCase {
     }
 
     // MARK: - Fixture
+
+    /// Another window's composer for the same chat.
+    @MainActor
+    private final class Pane: AgentPeerComposerInput {
+        let id = UUID()
+        let text: String
+        private let isOpen: Bool
+
+        init(_ text: String, isOpen: Bool) {
+            self.text = text
+            self.isOpen = isOpen
+        }
+
+        func isCurrent(for _: AgentTabSession) -> Bool {
+            isOpen
+        }
+
+        func accepted() {}
+
+        func restore() -> Bool {
+            isOpen
+        }
+    }
 
     /// One window. A new store and window on the same folder stand for a restarted app.
     @MainActor
@@ -650,10 +702,12 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         return chat
     }
 
-    /// Types `text` and presses Return.
-    private func send(_ text: String, in session: AgentTabSession, of window: Window) throws -> AgentSessionComposerSubmitClaim {
+    /// Types `text` and presses Return, here or in another window's pane.
+    private func send(
+        _ text: String, in session: AgentTabSession, of window: Window, from pane: Pane? = nil
+    ) throws -> AgentSessionComposerSubmitClaim {
         let submissions = window.scope.submissions
-        window.drafts.store(tabID: session.tabID, text: text)
+        if pane == nil { window.drafts.store(tabID: session.tabID, text: text) }
         var command: AgentSessionRuntimeStore.Command?
         if let id = session.activeAgentSessionID, case let .unique(writer) = window.scope.resolveWriter(sessionID: id) {
             command = try writer.admitCommand().get()
@@ -665,11 +719,19 @@ final class AgentUnsentTextStoreTests: XCTestCase {
             expectedRunState: .idle, expectedRunID: nil, expectedRunAttemptID: nil,
             expectedSubmissionToken: session.composerSubmissionToken, expectedInitialStartLocation: .local
         )
-        let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: text)
+        let attempt = AgentComposerSubmitAttempt(
+            id: pane?.id ?? UUID(), target: target, inputRevision: 0, noticeRevision: 0,
+            rawDraftSnapshot: text, draftOrigin: pane == nil ? .session : .peerWindow
+        )
         guard case let .claimed(claim) = submissions.claim(attempt, command: command) else {
             throw NSError(domain: "AgentUnsentTextStoreTests", code: 1)
         }
-        submissions.captureSubmittedDraft(claim)
+        if let pane {
+            claim.cancellation.peerInput = pane
+            submissions.keepCopy(claim)
+        } else {
+            submissions.captureSubmittedDraft(claim)
+        }
         XCTAssertEqual(session.draftText, "")
         return claim
     }

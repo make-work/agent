@@ -3289,6 +3289,40 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(session.draftText, "")
     }
 
+    /// Quitting can start just before a failed turn returns its messages, or before the next message starts.
+    func testMessagesReturnedOnceQuittingHasBegunAreSavedWithTheChat() async throws {
+        for agent in [AgentProviderKind.openCode, .claudeCode] {
+            let fixture = try await makeFixture()
+            let session = fixture.session
+            session.selectedAgent = agent
+            let scope = fixture.viewModel.runtimeSessionStore
+            let steers = ["first", "second"].map { localSteeringInstruction(fixture, draft: $0) }
+            let next = AgentChatItem.user("third", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(next)
+            var followUp = AgentRunPendingInstruction(
+                providerText: "third", localDraftText: "third", stopFence: AgentRunStartStopFence(session: session)
+            )
+            followUp.rowID = next.id
+            // A Claude turn that just ended would otherwise queue it a second time.
+            if agent == .claudeCode { session.claudeTerminalAnchor = try (XCTUnwrap(session.activeRunOwnership), .none) }
+            scope.beginRetirement()
+
+            await scope.continuation.startFollowUp(session: session, instruction: followUp, launch: .init { _, _, _ in
+                XCTFail("Nothing may start while quitting")
+            })
+            fixture.viewModel.runService.restoreLocalACPSteeringDrafts(
+                steers, tabID: session.tabID, session: session, removeUnsentRows: true
+            )
+            var chat = AgentSession(name: "Chat")
+            AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: chat.name, payload: &chat)
+            XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.text), ["first", "second", "third"], "\(agent)")
+            XCTAssertEqual(chat.pendingComposerQueueRecovery?.map(\.queuedID), steers.map(\.optimisticUserItemID) + [next.id])
+            XCTAssertTrue(session.pendingInstructions.isEmpty)
+            XCTAssertFalse(session.items.contains { $0.kind == .user })
+            XCTAssertEqual(session.draftText, "")
+        }
+    }
+
     #if DEBUG
         func testQuestionThatEndsDuringPreparationNeverInterrupts() async throws {
             let fixture = try await makeRealFixture(providerID: .openCode)
@@ -3870,7 +3904,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 launch: .init { _, current, outcome in
                     launches += 1
                     XCTAssertEqual(current.providerText, healthy.providerText)
-                    XCTAssertEqual(session.scheduledACPFollowUp?.instruction.restorableDrafts.map { $0.draft.text }, ["still live"])
+                    XCTAssertEqual(session.scheduledACPFollowUp?.instruction.restorableDrafts.map(\.draft.text), ["still live"])
                     outcome.recordStartFailure(message: "refused")
                 }
             )
