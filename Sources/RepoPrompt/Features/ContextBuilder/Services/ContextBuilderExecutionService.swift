@@ -64,11 +64,10 @@ enum ContextBuilderExecutionService {
         let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: workspaceID)
         let agentRaw = profile.contextBuilderAgentRaw
         let modelRaw = agentRaw.flatMap { profile.contextBuilderModelsByAgent?[$0] }
-        return AutoRecommendationEngine.resolveContextBuilderSelection(
+        return ContextBuilderSelectionResolver.resolve(
             persistedAgentRaw: agentRaw,
             persistedModelRaw: modelRaw,
-            availability: availability,
-            enabledRecommendationProviders: settingsManager.globalRecommendationProviderFilter()
+            availability: availability
         )
     }
 

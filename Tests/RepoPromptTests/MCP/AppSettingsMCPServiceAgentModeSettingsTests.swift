@@ -535,7 +535,7 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
     func testContextBuilderModelOnlyWritePersistsFallbackAgentOnFreshProfile() async throws {
         try await withContextBuilderSettings { store, service, _, _ in
             XCTAssertNil(store.globalAgentModelsProfile().contextBuilderAgentRaw)
-            XCTAssertFalse(store.hasUserSetGlobalContextBuilderAgentDefaults)
+            XCTAssertNotEqual(store.globalDefaults.didUserSetDiscoverAgentDefaults, true)
 
             let set = try await service.handleForTesting([
                 "op": .string("set"),
@@ -547,7 +547,7 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
             let profile = store.globalAgentModelsProfile()
             XCTAssertEqual(profile.contextBuilderAgentRaw, AgentProviderKind.claudeCode.rawValue)
             XCTAssertEqual(profile.contextBuilderModelsByAgent?[AgentProviderKind.claudeCode.rawValue], "sonnet")
-            XCTAssertTrue(store.hasUserSetGlobalContextBuilderAgentDefaults)
+            XCTAssertEqual(store.globalDefaults.didUserSetDiscoverAgentDefaults, true)
         }
     }
 

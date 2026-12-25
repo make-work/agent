@@ -69,7 +69,6 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
 
     @Published private(set) var steps: [AgentOnboardingStep] = []
     @Published var currentStepIndex: Int = 0
-    @Published private(set) var providerStatus: ProviderStatusSnapshot?
     /// Optional agent CLIs installed on this Mac. The provider step offers only these.
     @Published private(set) var installedProviders: Set<OptionalFeature> = []
 
@@ -88,7 +87,6 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
 
     // MARK: - Dependencies
 
-    private let engine: AutoRecommendationEngine
     private weak var apiSettingsViewModel: APISettingsViewModel?
     private var cancellables = Set<AnyCancellable>()
 
@@ -120,13 +118,10 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     // MARK: - Initialization
 
     init(
-        engine: AutoRecommendationEngine,
         apiSettingsViewModel: APISettingsViewModel?
     ) {
-        self.engine = engine
         self.apiSettingsViewModel = apiSettingsViewModel
 
-        refreshProviderStatus()
         rebuildSteps()
         setupSubscriptions()
     }
@@ -158,8 +153,9 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
 
     // MARK: - Refresh
 
-    func refreshProviderStatus() {
-        providerStatus = engine.computeProviderStatus()
+    /// The connection states below are read from the API settings, so changes there redraw the wizard here.
+    private func refreshProviderStatus() {
+        objectWillChange.send()
     }
 
     /// CE flow: welcome → agent mode → context builder → providers → mcp setup (optional) → completion
@@ -185,9 +181,8 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
 
     // MARK: - Navigation
 
-    /// Reset wizard to the first step, refreshing provider state.
+    /// Reset wizard to the first step.
     func resetToStart() {
-        refreshProviderStatus()
         rebuildSteps()
         currentStepIndex = 0
     }

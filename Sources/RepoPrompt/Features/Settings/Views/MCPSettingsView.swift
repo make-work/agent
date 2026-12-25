@@ -355,7 +355,7 @@ struct MCPSettingsView: View {
                                 Image(systemName: "info.circle.fill")
                                     .foregroundColor(.orange)
                                     .font(.system(size: 12))
-                                Text("Presets hidden by an applied recommendation.")
+                                Text("Model presets are hidden.")
                                     .font(fontPreset.captionFont)
                                     .foregroundColor(.secondary)
                                 Button("Show presets") {

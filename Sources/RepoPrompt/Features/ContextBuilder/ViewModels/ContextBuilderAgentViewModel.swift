@@ -705,7 +705,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             persistCurrentSession()
         }
 
-        // Reload agent/model when recommendations are applied
+        // Reload agent/model when settings are changed from outside this window
         NotificationCenter.default.publisher(for: .recommendationsDidApply)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] notification in

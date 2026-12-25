@@ -216,14 +216,6 @@ class ContentViewModel: ObservableObject {
     /// Lazily creates the onboarding view model if needed.
     func ensureOnboardingViewModel() {
         guard onboardingViewModel == nil else { return }
-        let engine = AutoRecommendationEngine(
-            settingsStore: GlobalSettingsStore.shared,
-            profileSettingsManager: GlobalSettingsStore.shared,
-            apiSettingsViewModel: apiSettingsViewModel
-        )
-        onboardingViewModel = AgentOnboardingWizardViewModel(
-            engine: engine,
-            apiSettingsViewModel: apiSettingsViewModel
-        )
+        onboardingViewModel = AgentOnboardingWizardViewModel(apiSettingsViewModel: apiSettingsViewModel)
     }
 }

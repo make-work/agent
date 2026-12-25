@@ -86,7 +86,7 @@ final class AgentModelsProfileRoleDefaultsStore: MCPAgentRoleDefaultsStoring {
 // MARK: - MCP Agent Role Defaults Service
 
 /// Centralized resolution and persistence for MCP agent role defaults.
-/// Used by the recommendation engine, settings UI, and MCP runtime.
+/// Used by the settings UI and MCP runtime.
 @MainActor
 enum MCPAgentRoleDefaultsService {
     // MARK: - Resolution Result
@@ -139,7 +139,7 @@ enum MCPAgentRoleDefaultsService {
         let roleLabel: String
         let roleDescription: String
 
-        /// What the recommendation engine says is best for this role.
+        /// The automatic default for this role with the providers that are available.
         let recommended: AgentModelCatalog.NormalizedAgentSelection
         let recommendedDisplayName: String
 
@@ -198,7 +198,6 @@ enum MCPAgentRoleDefaultsService {
     /// Returns resolutions for all task label roles in canonical order.
     static func resolutions(
         availability: AgentModelCatalog.AvailabilityContext = .current,
-        recommendedAvailability: AgentModelCatalog.AvailabilityContext? = nil,
         codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil,
         workspaceID: UUID? = nil,
         settingsStore: (any MCPAgentRoleDefaultsStoring)? = nil
@@ -206,14 +205,12 @@ enum MCPAgentRoleDefaultsService {
         let settingsStore = settingsStore ?? GlobalSettingsStore.shared
         let overrides = settingsStore.mcpAgentRoleOverrides(workspaceID: workspaceID)
         let roleModelParameters = settingsStore.mcpAgentRoleModelParameters(workspaceID: workspaceID)
-        let recommendationAvailability = recommendedAvailability ?? defaultRecommendedAvailability(from: availability, settingsStore: settingsStore)
         return AgentModelCatalog.TaskLabelKind.allCases.compactMap { kind in
             resolve(
                 kind: kind,
                 overrides: overrides,
                 roleModelParameters: roleModelParameters,
                 availability: availability,
-                recommendedAvailability: recommendationAvailability,
                 codexDynamicModels: codexDynamicModels
             )
         }
@@ -223,7 +220,6 @@ enum MCPAgentRoleDefaultsService {
     static func effectiveSelection(
         for role: AgentModelCatalog.TaskLabelKind,
         availability: AgentModelCatalog.AvailabilityContext = .current,
-        recommendedAvailability: AgentModelCatalog.AvailabilityContext? = nil,
         codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil,
         workspaceID: UUID? = nil,
         settingsStore: (any MCPAgentRoleDefaultsStoring)? = nil
@@ -235,7 +231,6 @@ enum MCPAgentRoleDefaultsService {
             overrides: overrides,
             roleModelParameters: settingsStore.mcpAgentRoleModelParameters(workspaceID: workspaceID),
             availability: availability,
-            recommendedAvailability: recommendedAvailability ?? defaultRecommendedAvailability(from: availability, settingsStore: settingsStore),
             codexDynamicModels: codexDynamicModels
         )
     }
@@ -321,30 +316,15 @@ enum MCPAgentRoleDefaultsService {
 
     // MARK: - Private
 
-    private static func defaultRecommendedAvailability(
-        from availability: AgentModelCatalog.AvailabilityContext,
-        settingsStore: any MCPAgentRoleDefaultsStoring
-    ) -> AgentModelCatalog.AvailabilityContext {
-        guard let globalStore = settingsStore as? GlobalSettingsStore else {
-            return availability
-        }
-        return availability.filteredForRecommendationProviders(globalStore.globalRecommendationProviderFilter())
-    }
-
     private static func resolve(
         kind: AgentModelCatalog.TaskLabelKind,
         overrides: [String: String]?,
         roleModelParameters: [String: [ACPModelParameterSelection]]?,
         availability: AgentModelCatalog.AvailabilityContext,
-        recommendedAvailability: AgentModelCatalog.AvailabilityContext,
         codexDynamicModels: [CodexAppServerClient.RemoteModel]?
     ) -> RoleDefaultResolution? {
         guard let taskLabel = AgentModelCatalog.taskLabel(for: kind) else { return nil }
-        guard let recommended = resolvedRecommendedSelection(
-            for: kind,
-            recommendedAvailability: recommendedAvailability,
-            fallbackAvailability: availability
-        ) else {
+        guard let recommended = resolvedRecommendedSelection(for: kind, availability: availability) else {
             return nil
         }
 
@@ -393,18 +373,13 @@ enum MCPAgentRoleDefaultsService {
 
     private static func resolvedRecommendedSelection(
         for role: AgentModelCatalog.TaskLabelKind,
-        recommendedAvailability: AgentModelCatalog.AvailabilityContext,
-        fallbackAvailability: AgentModelCatalog.AvailabilityContext
+        availability: AgentModelCatalog.AvailabilityContext
     ) -> AgentModelCatalog.NormalizedAgentSelection? {
-        // Recommendation filters pick the preferred default when possible, but they should not hide
-        // role rows when the app still has selectable agents outside the filtered recommendation set.
-        if let recommendation = AgentModelCatalog.resolveTaskLabelKind(role, availability: recommendedAvailability)
-            ?? AgentModelCatalog.resolveTaskLabelKind(role, availability: fallbackAvailability)
-        {
+        if let recommendation = AgentModelCatalog.resolveTaskLabelKind(role, availability: availability) {
             return recommendation
         }
-        let model = AgentModelCatalog.defaultModelRaw(for: .antigravity, availability: fallbackAvailability)
-        guard fallbackAvailability.antigravityAvailable, !model.isEmpty else { return nil }
+        let model = AgentModelCatalog.defaultModelRaw(for: .antigravity, availability: availability)
+        guard availability.antigravityAvailable, !model.isEmpty else { return nil }
         return .init(agent: .antigravity, modelRaw: model)
     }
 }

@@ -280,38 +280,9 @@ package enum AgentModelsEditingScope: Hashable {
     }
 }
 
-/// Stable identity for one Agent Models operation. The source workspace drives
-/// workspace-local wizard bookkeeping while `scope` is the exact durable profile
-/// the operation may read or mutate.
-package struct AgentModelsOperationIdentity: Hashable {
-    package let sourceWorkspaceID: UUID
-    package let scope: AgentModelsEditingScope
-
-    package init(sourceWorkspaceID: UUID, scope: AgentModelsEditingScope) {
-        self.sourceWorkspaceID = sourceWorkspaceID
-        self.scope = scope
-    }
-
-    package init(sourceWorkspaceID: UUID, inheritanceMode: AgentModelsInheritanceMode) {
-        self.sourceWorkspaceID = sourceWorkspaceID
-        scope = AgentModelsEditingScope.resolve(
-            workspaceID: sourceWorkspaceID,
-            inheritanceMode: inheritanceMode
-        )
-    }
-
-    package func matches(sourceWorkspaceID: UUID, inheritanceMode: AgentModelsInheritanceMode) -> Bool {
-        self == AgentModelsOperationIdentity(
-            sourceWorkspaceID: sourceWorkspaceID,
-            inheritanceMode: inheritanceMode
-        )
-    }
-}
-
 package enum ContextBuilderSettingsWriteIntent {
     case preserveExistingOwnership
     case userInitiated
-    case automaticSeed
 }
 
 package struct AgentModelsSettingsProfile: Codable, Equatable {

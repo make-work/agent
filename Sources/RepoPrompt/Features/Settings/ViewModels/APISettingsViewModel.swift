@@ -450,27 +450,6 @@ public class APISettingsViewModel: ObservableObject {
         ).masked(by: featureSettings.optionalFeatures())
     }
 
-    var recommendationProviderStatusSnapshot: ProviderStatusSnapshot {
-        ProviderStatusSnapshot(
-            claudeCodeCLI: recommendationAvailability(isConnected: isClaudeCodeConnected, provider: .claudeCode),
-            codexCLI: recommendationAvailability(isConnected: isCodexConnected, provider: .codexExec),
-            cursorCLI: recommendationAvailability(isConnected: isCursorConnected, provider: .cursor),
-            grokBuildCLI: recommendationAvailability(isConnected: isGrokBuildConnected, provider: .grokBuild),
-            openAI: isOpenAIKeyValid ? .ready : (!openAIApiKey.isEmpty ? .configured : .notConfigured),
-            antigravityCLI: isAntigravityConnected && isAntigravityCLIInstalled
-                ? .ready : (isAntigravityRuntimeInstalled ? .configured : .notConfigured)
-        )
-    }
-
-    func recommendationAvailability(
-        isConnected: Bool,
-        provider: AgentProviderKind
-    ) -> ProviderStatusSnapshot.Availability {
-        guard isConnected, isOn(provider.optionalFeature) else { return .notConfigured }
-        if isVerifiedContextBuilderProvider(provider) { return .ready }
-        return isContextBuilderProviderValidationComplete ? .notConfigured : .configured
-    }
-
     func isVerifiedContextBuilderProvider(_ provider: AgentProviderKind) -> Bool {
         contextBuilderVerifiedCLIProviders.contains(provider)
     }
@@ -925,30 +904,6 @@ public class APISettingsViewModel: ObservableObject {
         for id: ClaudeCodeCompatibleBackendID
     ) {
         compatibleBackendLastTestResult[id] = result
-    }
-}
-
-// MARK: - Provider Flags Extension
-
-extension APISettingsViewModel {
-    /// Helper struct to expose provider status for the recommendation engine.
-    struct ProviderFlags {
-        let hasOpenAIKey: Bool
-        let openAIValid: Bool
-        let claudeCodeConnected: Bool
-        let codexConnected: Bool
-        let cursorConnected: Bool
-    }
-
-    /// Get a snapshot of all provider flags for use by other services.
-    var providerFlags: ProviderFlags {
-        ProviderFlags(
-            hasOpenAIKey: !openAIApiKey.isEmpty,
-            openAIValid: isOpenAIKeyValid,
-            claudeCodeConnected: isClaudeCodeConnected,
-            codexConnected: isCodexConnected,
-            cursorConnected: contextBuilderProviderIsConnected(.cursor)
-        )
     }
 }
 

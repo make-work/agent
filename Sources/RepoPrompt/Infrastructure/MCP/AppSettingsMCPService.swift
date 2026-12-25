@@ -804,13 +804,13 @@ private enum AppSettingsMCPRegistry {
         ),
 
         // General MCP preferences (not MCP tool ACLs or server lifecycle
-        // controls). The internal recommendation-dismissal flag
+        // controls). The internal flag
         // `mcpTemporarilyDisablePresets` is intentionally omitted because it
         // is not a durable user preference.
         boolSetting(
             key: "mcp.show_model_presets",
             group: "mcp",
-            description: "Whether MCP model preset recommendations are shown.",
+            description: "Whether MCP model presets are shown.",
             read: { .bool($0.mcpShowModelPresets()) },
             write: { try $0.setMCPShowModelPresets(requiredBool(from: $1)) },
             afterWrite: postRecommendationsDidApply

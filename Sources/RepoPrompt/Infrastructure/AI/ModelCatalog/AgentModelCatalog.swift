@@ -35,22 +35,6 @@ enum AgentModelCatalog {
             customClaudeCompatibleConfigured: false
         )
 
-        func filteredForRecommendationProviders(_ providers: Set<RecommendationProviderKind>) -> AvailabilityContext {
-            AvailabilityContext(
-                claudeCodeAvailable: claudeCodeAvailable && providers.contains(.claudeCode),
-                codexAvailable: codexAvailable && providers.contains(.codex),
-                openCodeAvailable: false,
-                cursorAvailable: cursorAvailable && providers.contains(.cursor),
-                grokBuildAvailable: grokBuildAvailable && providers.contains(.grokBuild),
-                antigravityAvailable: antigravityAvailable && providers.contains(.antigravity),
-                antigravityCLIAvailable: antigravityCLIAvailable && providers.contains(.antigravity),
-                devinAvailable: false,
-                zaiConfigured: zaiConfigured && providers.contains(.claudeCode),
-                kimiConfigured: kimiConfigured && providers.contains(.claudeCode),
-                customClaudeCompatibleConfigured: customClaudeCompatibleConfigured && providers.contains(.claudeCode)
-            )
-        }
-
         /// Reports every provider that is switched off as unavailable.
         func masked(by features: OptionalFeatureSnapshot) -> AvailabilityContext {
             let compatibleBackends = features.isOn(.compatibleBackends)

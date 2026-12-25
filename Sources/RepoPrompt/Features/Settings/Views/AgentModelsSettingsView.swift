@@ -12,11 +12,10 @@ import RepoPromptSettingsCore
 //
 //  SEARCH-HELPER: Agent Models, Oracle Model, Built-in Chat Model,
 //  Context Builder Agent, Sub-Agent Role Defaults, Agent Role Defaults,
-//  Apply Recommended Setup, Planning Model, MCP Model Presets
+//  Planning Model, MCP Model Presets
 //
 //  Related:
 //  - VM:            /RepoPrompt/ViewModels/AgentModeUI/AgentModelsSettingsViewModel.swift
-//  - Engine:        /RepoPrompt/Services/Recommendations/AutoRecommendationEngine.swift
 //  - Role defaults: /RepoPrompt/Services/MCP/Agent/MCPAgentRoleDefaultsService.swift
 //  - Oracle picker: /RepoPrompt/Views/Settings/AIModelDropDown.swift
 //
@@ -25,8 +24,7 @@ import SwiftUI
 
 /// Single source of truth for agent-mode model configuration: Oracle model,
 /// Context Builder agent, MCP role defaults, and the Built-in Chat model
-/// override. Recommendations from `AutoRecommendationEngine` are shown
-/// inline with row-level and bulk Apply controls.
+/// override.
 struct AgentModelsSettingsView: View {
     @ObservedObject var promptVM: PromptViewModel
     @ObservedObject var apiSettingsVM: APISettingsViewModel
@@ -69,9 +67,6 @@ struct AgentModelsSettingsView: View {
             VStack(alignment: .leading, spacing: 18) {
                 header
                 scopeRoutingSection
-                if viewModel.showsRecommendationActions {
-                    recommendationBanner
-                }
                 oracleSection
                 contextBuilderSection
                 roleDefaultsSection
@@ -84,7 +79,6 @@ struct AgentModelsSettingsView: View {
         }
         .onAppear {
             viewModel.updateWorkspaceContext(workspaceID: workspaceID, workspaceName: workspaceName)
-            viewModel.refresh()
         }
         .onChange(of: workspaceID) { _, newWorkspaceID in
             viewModel.updateWorkspaceContext(workspaceID: newWorkspaceID, workspaceName: workspaceName)
@@ -117,7 +111,7 @@ struct AgentModelsSettingsView: View {
                 Text("Agent Models")
                     .font(.title2).bold()
             }
-            Text("Pick the models and CLI agents used by Oracle, Context Builder, and MCP-launched agent roles. Recommendations follow the providers you have connected.")
+            Text("Pick the models and CLI agents used by Oracle, Context Builder, and MCP-launched agent roles.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -249,107 +243,6 @@ struct AgentModelsSettingsView: View {
         viewModel.isEditingWorkspaceSettings ? "Copy to Global" : "Copy to Workspace"
     }
 
-    // MARK: - Recommendation Banner
-
-    @ViewBuilder
-    private var recommendationBanner: some View {
-        if viewModel.hasUnsatisfiedRecommendations {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "lightbulb.fill")
-                        .foregroundColor(.yellow)
-                    Text("Recommended setup available")
-                        .font(.headline)
-                    Spacer(minLength: 8)
-                    Button {
-                        viewModel.applyAllRecommendations()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "checkmark.circle")
-                            Text("Apply Recommended Setup")
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(viewModel.isApplyingAll)
-                }
-
-                previewLines
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.yellow.opacity(0.08))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.yellow.opacity(0.25), lineWidth: 1)
-            )
-        } else {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundColor(.green)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Agent models are up to date")
-                        .font(.callout).bold()
-                    Text("Oracle, Context Builder, and role defaults match the current recommendations.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                Spacer()
-            }
-            .padding(10)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.green.opacity(0.08))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.green.opacity(0.25), lineWidth: 1)
-            )
-        }
-    }
-
-    private var previewLines: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let oracle = viewModel.recommendedOracleModelName,
-               !viewModel.isOracleRecommendationSatisfied
-            {
-                previewLine(icon: "sparkle.magnifyingglass", text: "Oracle: \(oracle)")
-            }
-            if let cb = viewModel.recommendedContextBuilderDescription,
-               !viewModel.isContextBuilderRecommendationSatisfied
-            {
-                previewLine(icon: "doc.text.magnifyingglass", text: "Context Builder: \(cb)")
-            }
-            if let agentDefaults = viewModel.recommendations.mcpAgentDefaults,
-               !agentDefaults.alreadySatisfied
-            {
-                let differingCount = roleDefaultDiffCount(for: agentDefaults)
-                previewLine(icon: "person.3", text: "Role defaults: \(differingCount) of \(agentDefaults.recommendedRoleDefaults.count) differ")
-            }
-        }
-    }
-
-    private func previewLine(icon: String, text: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Image(systemName: icon)
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .frame(width: 18, alignment: .center)
-            Text(text)
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func roleDefaultDiffCount(for rec: MCPAgentDefaultsRecommendation) -> Int {
-        zip(rec.currentRoleDefaults, rec.recommendedRoleDefaults).reduce(0) { acc, pair in
-            pair.0.selectionIDRaw != pair.1.selectionIDRaw ? acc + 1 : acc
-        }
-    }
-
     // MARK: - Oracle Row
 
     private var oracleSection: some View {
@@ -453,21 +346,7 @@ struct AgentModelsSettingsView: View {
 
                 Spacer(minLength: 0)
 
-                if index == 0,
-                   viewModel.showsRecommendationActions,
-                   let recommendedName = viewModel.recommendedOracleModelName,
-                   !viewModel.isOracleRecommendationSatisfied
-                {
-                    Text("Recommended: \(recommendedName)")
-                        .font(.caption)
-                        .foregroundColor(.orange)
-
-                    Button("Apply") {
-                        viewModel.applyOracleRecommendation()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                } else if index > 0 {
+                if index > 0 {
                     Button(role: .destructive) {
                         viewModel.removeOracle(at: index - 1)
                     } label: {
@@ -589,21 +468,6 @@ struct AgentModelsSettingsView: View {
                     }
 
                     Spacer(minLength: 0)
-
-                    if viewModel.showsRecommendationActions,
-                       let recommendedCB = viewModel.recommendedContextBuilderDescription,
-                       !viewModel.isContextBuilderRecommendationSatisfied
-                    {
-                        Text("Recommended: \(recommendedCB)")
-                            .font(.caption)
-                            .foregroundColor(.orange)
-
-                        Button("Apply") {
-                            viewModel.applyContextBuilderRecommendation()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
                 }
             }
         }

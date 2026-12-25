@@ -2,7 +2,7 @@ import Foundation
 @testable import RepoPromptSettingsCore
 import XCTest
 
-/// Model routing, automatic effort and workflow, usage limits and message rewriting are gone.
+/// Model routing, automatic effort and workflow, usage limits, message rewriting and setup recommendations are gone.
 /// What people saved for them must outlive every later edit.
 @MainActor
 final class RemovedFeatureSettingsTests: XCTestCase {
@@ -18,7 +18,7 @@ final class RemovedFeatureSettingsTests: XCTestCase {
         }
         let before = try removedValues(in: file, workspaceID: workspaceID)
         XCTAssertEqual(before["schemaVersion"] as? Int, GlobalSettingsDocument.workspaceRepromptActivationSchemaVersion)
-        XCTAssertEqual(before.count, 26, "Every removed value must be on disk before the first edit: \(before.keys)")
+        XCTAssertEqual(before.count, 30, "Every removed value must be on disk before the first edit: \(before.keys)")
 
         let router = try XCTUnwrap(before["scalars.modelRouter"] as? [String: Any])
         XCTAssertEqual((router["futurePolicy"] as? [String: Any])?["mode"] as? String, "strict")
@@ -29,6 +29,11 @@ final class RemovedFeatureSettingsTests: XCTestCase {
                 var profile = store.workspaceAgentModelsProfile(for: workspaceID) ?? .init()
                 profile.planningModelRaw = "edited-workspace-oracle"
                 store.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
+            }),
+            ("chat preference", { store in
+                var chat = store.chatSettings(for: workspaceID)
+                chat.proFileEdits = true
+                store.updateChatSettings(chat)
             }),
             ("agent mode preference", { $0.setAutomaticWakesPaused(true) }),
             ("toolbar preference", { $0.setOptionalToolbarButton(.interview, shown: false) })
@@ -115,7 +120,12 @@ final class RemovedFeatureSettingsTests: XCTestCase {
         ui.showModelRouterButton = false
         ui.showAutoEffortButton = true
 
+        var chat = ChatGlobalSettings(workspaceID: workspaceID)
+        chat.mutedRecommendationIDs = ["chatModel"]
+        chat.lastRecommendationWizardCompletedAt = Date(timeIntervalSince1970: 1_790_000_000)
+
         return GlobalSettingsDocument(
+            chatSettings: [workspaceID: chat],
             agentModelsSettings: [workspaceID: .init(
                 inheritanceMode: .useWorkspaceOverrides,
                 profile: .init(
@@ -127,6 +137,7 @@ final class RemovedFeatureSettingsTests: XCTestCase {
                 ),
                 agentRepromptEnabled: true
             )],
+            globalDefaults: .init(recommendationSchemaVersion: 1, recommendationProviderFilterRaw: ["claudeCode", "future-provider"]),
             scalarPreferences: .init(
                 ui: ui,
                 modelSelection: .init(
@@ -168,6 +179,9 @@ final class RemovedFeatureSettingsTests: XCTestCase {
         collect("modelSelection", scalars["modelSelection"], reprompt)
         collect("workspace", workspace, ["agentRepromptEnabled", "inheritanceMode"])
         collect("workspaceProfile", workspace["profile"], reprompt)
+        collect("globalDefaults", root["globalDefaults"], ["recommendationProviderFilterRaw", "recommendationSchemaVersion"])
+        let chats = root["chatSettingsByWorkspaceID"] as? [String: Any]
+        collect("chat", chats?[workspaceID.uuidString], ["mutedRecommendationIDs", "lastRecommendationWizardCompletedAt"])
         return result
     }
 

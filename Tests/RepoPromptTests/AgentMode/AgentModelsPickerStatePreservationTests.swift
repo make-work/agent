@@ -53,7 +53,7 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
         owner.performActionForItem(at: owner.index(of: item))
         await finishNotificationDelivery()
 
-        XCTAssertEqual(broadEvents, 0, "A picker action is not a recommendation application.")
+        XCTAssertEqual(broadEvents, 0, "A picker action must not make windows reload everything.")
         XCTAssertGreaterThan(scopedEvents, 0)
         XCTAssertEqual(settings.selectedContextBuilderModelRaw, option.rawValue)
         try assertOverlays(window, workspaceID: workspaceID, equal: dirty)
@@ -99,7 +99,7 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
         }
     }
 
-    func testRecommendationApplyStillRefreshesMatchingWorkspaceOnly() async throws {
+    func testSettingsChangedOutsideTheWindowRefreshMatchingWorkspaceOnly() async throws {
         let store = try makeStore()
         let workspaceID = UUID()
         let unrelatedID = UUID()
@@ -118,10 +118,10 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
         chat.fileTreeOption = .none
         chat.proFileEdits = false
         store.updateChatSettings(chat)
-        RecommendationApplyNotification.post(
-            sourceWorkspaceID: workspaceID,
-            agentModelsScope: .workspace(workspaceID),
-            includesPresetExposure: false
+        NotificationCenter.default.post(
+            name: .recommendationsDidApply,
+            object: nil,
+            userInfo: AgentModelsSettingsNotification.userInfo(scope: .workspace(workspaceID), sourceWorkspaceID: workspaceID)
         )
         await finishNotificationDelivery()
 

@@ -40,7 +40,6 @@ package enum SettingsAgentKind: String, CaseIterable, Hashable {
 package enum GlobalSettingsEvent: Equatable {
     case notificationPreferencesChanged
     case agentModelsSettingsChanged(scope: AgentModelsEditingScope)
-    case settingsInstalled
     case worktreeLocationLabelsChanged
 }
 
