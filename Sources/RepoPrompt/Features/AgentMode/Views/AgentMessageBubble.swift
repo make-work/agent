@@ -5,6 +5,7 @@ import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
+import RepoPromptShared
 import SwiftUI
 
 @MainActor
@@ -909,7 +910,7 @@ struct AgentMessageBubble: View {
                 let authenticated = try await codexManagedLoginAction.deviceCode { code, shouldOpenVerificationURL in
                     guard codexManagedLoginOperationID == operationID else { return }
                     codexManagedDeviceCode = code
-                    codexManagedLoginFeedback = "Enter the code above; RepoPrompt CE will keep checking this separate Codex sign-in."
+                    codexManagedLoginFeedback = "Enter the code above; \(MCPFilesystemIdentity.current.productDisplayName) will keep checking this separate Codex sign-in."
                     if shouldOpenVerificationURL {
                         NSWorkspace.shared.open(code.verificationURL)
                     }

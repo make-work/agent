@@ -197,7 +197,7 @@ package struct GlobalSettingsPersistenceBlockBanner: View {
     private func message(for reason: GlobalSettingsPersistenceBlockReason) -> String {
         switch reason {
         case let .unsupportedFutureSchema(onDiskVersion, supportedVersion):
-            "Global settings can't be saved: this settings file was written by a newer RepoPrompt CE build (schema v\(onDiskVersion); this build supports v\(supportedVersion)). The file is preserved and won't be modified. Use that newer build, or explicitly reset if you want this build to take over the settings file."
+            "Global settings can't be saved: this settings file was written by a newer \(GlobalSettingsStore.productName) build (schema v\(onDiskVersion); this build supports v\(supportedVersion)). The file is preserved and won't be modified. Use that newer build, or explicitly reset if you want this build to take over the settings file."
         case .incompatibleSchema:
             "Global settings can't be saved: this settings file was written by a different or unrecognized RepoPrompt settings schema. The file is preserved and won't be modified. Changes won't persist until you import or recover."
         case .corruptUnrecoverable:
@@ -209,7 +209,7 @@ package struct GlobalSettingsPersistenceBlockBanner: View {
                 "Global settings can't be saved: RepoPrompt couldn't write globalSettings.json. Check file permissions or available disk space, then try again."
             }
         case .writerBusy:
-            "Another RepoPrompt CE process is updating global settings. Your changes are still in memory. Try saving again after that update finishes."
+            "Another \(GlobalSettingsStore.productName) process is updating global settings. Your changes are still in memory. Try saving again after that update finishes."
         case .changedOnDisk:
             "Global settings changed in another process. Reload the current settings before making further changes. Reloading replaces unsaved in-memory changes."
         case .missingOnDisk:

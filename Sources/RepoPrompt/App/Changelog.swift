@@ -5,6 +5,7 @@ import MarkdownUI
 import OSLog
 import RepoPromptDesignSystem
 import RepoPromptFoundation
+import RepoPromptShared
 import SwiftUI
 
 typealias Version = ChangelogVersion
@@ -298,7 +299,7 @@ struct WelcomeView: View {
                             .font(fontPreset.headlineFont)
                             .fontWeight(.bold)
 
-                        Text("RepoPrompt CE makes the core feature set available without paid license gates:")
+                        Text("\(MCPFilesystemIdentity.current.productDisplayName) makes the core feature set available without paid license gates:")
                             .lineSpacing(4)
 
                         VStack(alignment: .leading, spacing: 12) {

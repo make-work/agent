@@ -321,7 +321,7 @@ extension RemoteWorkspaceVoiceService {
             } else if reason.contains("invalid sdp") || reason.contains("invalid offer") {
                 "Codex rejected the iPhone’s audio connection. Try starting voice again."
             } else if reason.contains("chatgpt"), reason.contains("sign in") || reason.contains("login") || reason.contains("auth") {
-                "Sign in to Codex with ChatGPT in RepoPrompt CE on your Mac to use Workspace Voice."
+                "Sign in to Codex with ChatGPT in \(MCPFilesystemIdentity.current.productDisplayName) on your Mac to use Workspace Voice."
             } else if reason.contains("session.model") || reason.contains("require conversational realtime")
                 || reason.contains("model_not_found")
             {

@@ -321,7 +321,7 @@ final class AppSettingsMCPService: Service {
         case .saveFailed:
             "Setting was applied in memory, but RepoPrompt could not write globalSettings.json; it will not persist until saving succeeds."
         case .writerBusy:
-            "Setting was applied in memory, but another RepoPrompt CE process is updating settings. Retry saving after that update finishes."
+            "Setting was applied in memory, but another \(MCPFilesystemIdentity.current.productDisplayName) process is updating settings. Retry saving after that update finishes."
         case .changedOnDisk:
             "Setting was applied in memory, but settings changed on disk. Reload settings in Settings before making further changes; reloading replaces unsaved in-memory changes."
         case .missingOnDisk:

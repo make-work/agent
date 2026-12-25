@@ -249,7 +249,7 @@ private struct WelcomeStepView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
-            Text("Welcome! RepoPrompt CE includes Agent Mode, Context Builder workflows, token-efficient MCP tools, and full context features.")
+            Text("Welcome! \(MCPFilesystemIdentity.current.productDisplayName) includes Agent Mode, Context Builder workflows, token-efficient MCP tools, and full context features.")
                 .font(.title3)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -398,7 +398,7 @@ private struct FreeFeaturesStepView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
-            Text("RepoPrompt CE gives you powerful context management for AI coding. Here's what you can do right now:")
+            Text("\(MCPFilesystemIdentity.current.productDisplayName) gives you powerful context management for AI coding. Here's what you can do right now:")
                 .font(.title3)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -506,7 +506,7 @@ private struct FeatureShowcaseStepView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
-            Text("RepoPrompt CE can be the backend for your AI coding agents. Here's what is available:")
+            Text("\(MCPFilesystemIdentity.current.productDisplayName) can be the backend for your AI coding agents. Here's what is available:")
                 .font(.title3)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

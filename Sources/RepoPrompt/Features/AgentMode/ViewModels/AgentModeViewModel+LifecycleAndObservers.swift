@@ -367,7 +367,7 @@ extension AgentModeViewModel {
               window.attachedSheet == nil else { return false }
         let alert = NSAlert()
         alert.messageText = "Turn on Computer Use?"
-        alert.informativeText = "Codex can control apps on your Mac in this chat when you ask. macOS may ask you to allow RepoPrompt CE to use Apple Events."
+        alert.informativeText = "Codex can control apps on your Mac in this chat when you ask. macOS may ask you to allow \(MCPFilesystemIdentity.current.productDisplayName) to use Apple Events."
         alert.addButton(withTitle: "Turn On")
         alert.addButton(withTitle: "Cancel")
         return await withCheckedContinuation { continuation in
