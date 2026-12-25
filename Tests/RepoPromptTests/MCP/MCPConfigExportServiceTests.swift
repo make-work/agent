@@ -1991,10 +1991,7 @@ final class MinibrainImportTransactionTests: XCTestCase {
         let recorder = AgentSessionLinkActivityRecorder(databaseURL: activity, interval: .milliseconds(1))
         let lastWatch = Date(timeIntervalSince1970: 1_700_000_000)
         await recorder.record(.watch, links: [.init(id: UUID(), observer: session, target: other)], at: lastWatch).value
-        let deadline = ContinuousClock.now + .seconds(20)
-        while (try? AgentSessionLinkActivityRecorder.lastActivityInPrivateCopy(activity))?.isEmpty != false, ContinuousClock.now < deadline {
-            await Task.yield()
-        }
+        await recorder.waitUntilIdle()
         var report: MinibrainImportReport?
         try fixture.leavingSourceUntouched { report = try fixture.publish() }
         let link = try XCTUnwrap(report?.links.first)

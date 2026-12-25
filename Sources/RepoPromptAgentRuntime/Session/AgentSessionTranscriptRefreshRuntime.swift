@@ -559,9 +559,19 @@ package enum AgentSessionTranscriptRefreshRuntime {
         else { return false }
         guard let newerOutput else { return true }
         let firstChanged = newerOutput.earliestChangedIndex
-        // A message whose start was refused is back in the composer. An old result would show it as sent.
-        let messageIDs = Set(session.items.dropFirst(firstChanged).lazy.filter { $0.kind == .user }.map(\.id))
-        guard input.items.dropFirst(firstChanged).allSatisfy({ $0.kind != .user || messageIDs.contains($0.id) })
+        // A message whose start was refused is back in the composer, and a retained local message
+        // must not be overwritten with its pre-settle origin.
+        let userOrigins = Dictionary(
+            session.items.dropFirst(firstChanged).compactMap { item -> (UUID, AgentUserInputOrigin?)? in
+                item.kind == .user ? (item.id, item.userInputOrigin) : nil
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        guard input.items.dropFirst(firstChanged).allSatisfy({ item in
+            guard item.kind == .user else { return true }
+            guard let liveOrigin = userOrigins[item.id] else { return false }
+            return liveOrigin == item.userInputOrigin
+        })
         else { return false }
         // Turn caches do not record quiet certificates, so an old result could keep hiding a row
         // that has since lost its certificate.

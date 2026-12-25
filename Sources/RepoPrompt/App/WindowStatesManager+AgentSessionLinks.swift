@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
@@ -922,16 +923,25 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         census: AnyPublisher<Void, Never>? = nil,
         onChange: @escaping @MainActor () -> Void
     ) -> AgentSessionLinkObservationToken {
+        let invalidated = OSAllocatedUnfairLock(initialState: false)
         let publishers = [
             session.runStateDidChangeSignal.map { _ in () }.eraseToAnyPublisher(),
             session.itemsDidChangeSignal
                 .throttle(for: .seconds(1), scheduler: DispatchQueue.global(), latest: true).eraseToAnyPublisher(),
             session.monitorObservationSignal.eraseToAnyPublisher()
         ] + session.interactionStatePublishers(includeHookGate: false) + (census.map { [$0] } ?? [])
-        let cancellable = Publishers.MergeMany(publishers).sink { _ in
-            Task { @MainActor in onChange() }
+        let cancellable = Publishers.MergeMany(publishers)
+            .prepend(())
+            .sink { _ in
+                Task { @MainActor in
+                    guard !invalidated.withLock({ $0 }) else { return }
+                    onChange()
+                }
+            }
+        return AgentSessionLinkObservationToken {
+            invalidated.withLock { $0 = true }
+            cancellable.cancel()
         }
-        return AgentSessionLinkObservationToken { cancellable.cancel() }
     }
 
     private func resolvedLinkRuntime(

@@ -77,11 +77,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         previousEffectiveLimit = initialLimit
         cachedEffectiveLimitLock = OSAllocatedUnfairLock(initialState: initialLimit)
         settingsCancellable = resolvedSettings.automaticLinkTurnLimitChanges.sink { [weak self] newLimit in
-            guard let self else { return }
-            cachedEffectiveLimitLock.withLock { $0 = newLimit }
-            Task { @MainActor [weak self] in
-                self?.handlePolicyChanged(newLimit: newLimit)
-            }
+            self?.handlePolicyChanged(newLimit: newLimit)
         }
     }
 

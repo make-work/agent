@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -697,6 +698,7 @@ extension AgentModeViewModel {
             return nil
         }
 
+        let invalidated = OSAllocatedUnfairLock(initialState: false)
         let publishers: [AnyPublisher<Void, Never>] = [
             session.runStateDidChangeSignal.map { _ in () }.eraseToAnyPublisher(),
             session.itemsDidChangeSignal.eraseToAnyPublisher()
@@ -709,10 +711,17 @@ extension AgentModeViewModel {
         ]
 
         let cancellable = Publishers.MergeMany(publishers)
+            .prepend(())
             .sink { _ in
-                Task { @MainActor in onChange() }
+                Task { @MainActor in
+                    guard !invalidated.withLock({ $0 }) else { return }
+                    onChange()
+                }
             }
-        return AgentSessionLinkObservationToken { cancellable.cancel() }
+        return AgentSessionLinkObservationToken {
+            invalidated.withLock { $0 = true }
+            cancellable.cancel()
+        }
     }
 
     /// Stores an Oversee projection for one **exact incarnation** and republishes the status-pill
