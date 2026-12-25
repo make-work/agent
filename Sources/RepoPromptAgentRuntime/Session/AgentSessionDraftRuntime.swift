@@ -151,6 +151,8 @@ package final class AgentSessionDraftRuntime {
         }
         // A closed chat's last save must not remove what its tab holds by now. Quitting parks other messages
         // beside the composer's own text, and one can have the same words.
+        // Returned messages are merged into the composer's one entry, which cannot name them all. A crash
+        // before this drop reaches the disk therefore shows them twice. Nothing is lost or sent twice.
         guard (scope?.sessions[session.tabID] ?? session) === session, pendingTabDrafts[session.tabID] == nil,
               let draft = session.composerState.unsentDraft, savesReturnedInput(session),
               [session.composerState.recoveredQueue, chat.pendingComposerQueueRecovery ?? []].allSatisfy({ queue in
