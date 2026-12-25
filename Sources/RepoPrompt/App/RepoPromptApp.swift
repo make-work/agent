@@ -184,7 +184,7 @@ struct RepoPromptSwiftUIApp: App {
 
             // macOS standard "Settings…" (⌘,) menu item
             AppSettingsCommands()
-            OperatorPresenceCommands()
+            OperatorPresenceCommands(presence: windowStatesManager.operatorPresenceIndex)
 
             // ➜ New File-menu commands (Save Workspace / Exit Workspace)
             WorkspaceCommands(windowStatesManager: windowStatesManager)
@@ -212,16 +212,16 @@ private struct AppSettingsCommands: Commands {
 }
 
 private struct OperatorPresenceCommands: Commands {
-    @AppStorage(SettingKeys.agentModeOperatorPresenceEnabled) private var isEnabled = false
+    @ObservedObject var presence: OperatorPresenceCoordinator
     /// Redraws the hints when an assignment changes.
     @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     var body: some Commands {
         CommandGroup(after: .appSettings) {
-            if isEnabled {
+            if presence.isActive {
                 Menu("Operator Presence") {
-                    Button(OperatorPresenceShortcut.title("I'm Back", .here)) { WindowStatesManager.shared.operatorPresenceIndex.perform(.here) }
-                    Button(OperatorPresenceShortcut.title("I'm Away", .away)) { WindowStatesManager.shared.operatorPresenceIndex.perform(.away) }
+                    Button(OperatorPresenceShortcut.title("I'm Back", .here)) { presence.perform(.here) }
+                    Button(OperatorPresenceShortcut.title("I'm Away", .away)) { presence.perform(.away) }
                 }
             }
         }

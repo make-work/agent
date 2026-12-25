@@ -1,7 +1,9 @@
 import AppKit
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
+import RepoPromptSettingsCore
 import SwiftUI
 import XCTest
 
@@ -91,38 +93,40 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: Preferences.sessionModesKey), "damaged")
     }
 
-    func testOperatorPresenceDefaultsOffAndReadsExistingPreferences() {
+    func testSwitchingOperatorPresenceOffKeepsItsOtherPreferences() {
         let defaults = UserDefaults.standard
-        let enabledKey = "agentModeOperatorPresenceEnabled"
-        let focusKey = "agentModeOperatorPresenceAutoHereOnFocus"
-        let scopeKey = "agentModeOperatorPresenceScope"
-        let inactivityKey = "agentModeOperatorPresenceInactivityMinutes"
-        let announceKey = "agentModeOperatorPresenceAnnounceAutomaticAway"
-        let previous = [enabledKey, focusKey, scopeKey, inactivityKey, announceKey].map { ($0, defaults.object(forKey: $0)) }
-        defer { previous.forEach { defaults.set($1, forKey: $0) } }
+        let settings = GlobalSettingsStore.shared
+        let keys = [
+            "agentModeOperatorPresenceEnabled", "agentModeOperatorPresenceAutoHereOnFocus", "agentModeOperatorPresenceScope",
+            "agentModeOperatorPresenceInactivityMinutes", "agentModeOperatorPresenceAnnounceAutomaticAway"
+        ]
+        let previous = keys.map { ($0, defaults.object(forKey: $0)) }
+        let wasOn = settings.optionalFeatures().isOn(.operatorPresence)
+        defer {
+            settings.setFeatures([.operatorPresence: wasOn])
+            previous.forEach { defaults.set($1, forKey: $0) }
+        }
 
-        previous.forEach { defaults.removeObject(forKey: $0.0) }
+        keys.forEach { defaults.removeObject(forKey: $0) }
         let fresh = OperatorPresenceSettingsView()
-        XCTAssertFalse(fresh.enabled)
         XCTAssertFalse(fresh.autoHereOnFocus)
         XCTAssertEqual(fresh.scope, .overseersAndOptedIn)
         XCTAssertEqual(fresh.storedMinutes, 25)
         XCTAssertFalse(fresh.announcesAway)
-        XCTAssertFalse(WindowOperatorPresence.enabled)
 
-        defaults.set(true, forKey: focusKey)
-        defaults.set("optedInOnly", forKey: scopeKey)
-        defaults.set(10, forKey: inactivityKey)
-        defaults.set(true, forKey: announceKey)
-        let disabled = OperatorPresenceSettingsView()
-        XCTAssertTrue(disabled.autoHereOnFocus, "Disabling presence must retain the other preferences")
-        XCTAssertEqual(disabled.scope, .optedInOnly)
-        XCTAssertEqual(disabled.storedMinutes, 10)
-        XCTAssertTrue(disabled.announcesAway)
-        XCTAssertFalse(disabled.enabled)
-        defaults.set(true, forKey: enabledKey)
-        XCTAssertTrue(OperatorPresenceSettingsView().enabled)
-        XCTAssertTrue(WindowOperatorPresence.enabled)
+        defaults.set(true, forKey: keys[1])
+        defaults.set("optedInOnly", forKey: keys[2])
+        defaults.set(10, forKey: keys[3])
+        defaults.set(true, forKey: keys[4])
+        for isOn in [false, true] {
+            settings.setFeatures([.operatorPresence: isOn])
+            let view = OperatorPresenceSettingsView()
+            XCTAssertEqual(view.enabled, isOn)
+            XCTAssertTrue(view.autoHereOnFocus)
+            XCTAssertEqual(view.scope, .optedInOnly)
+            XCTAssertEqual(view.storedMinutes, 10)
+            XCTAssertTrue(view.announcesAway)
+        }
     }
 }
 

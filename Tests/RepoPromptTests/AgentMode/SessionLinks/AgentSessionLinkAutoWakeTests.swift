@@ -58,7 +58,7 @@ private actor AutoWakeCatalogAuthorityGate {
 @MainActor
 func displayOperatorPresence(
     _ session: AgentTabSession, _ endpoint: DomainAgentSessionLinkEndpointIdentity, _ runtime: AgentSessionLinkExecutionRuntime,
-    in test: XCTestCase, suite: String = "OperatorPresence-\(UUID().uuidString)", mode: String? = "on", announcesAway: Bool = false,
+    in test: XCTestCase, owner: WindowStatesManager? = nil, suite: String = "OperatorPresence-\(UUID().uuidString)", mode: String? = "on", announcesAway: Bool = false,
     now: @escaping () -> ContinuousClock.Instant = { .now },
     sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) },
     grantCommit: @escaping @MainActor (DomainAgentSessionLinkEndpointIdentity) async -> DomainAgentSessionLinkOutboundCommit = { _ in
@@ -66,7 +66,6 @@ func displayOperatorPresence(
     }
 ) throws -> (index: OperatorPresenceCoordinator, presence: WindowOperatorPresence) {
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-    defaults.set(true, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
     defaults.set(announcesAway, forKey: OperatorPresencePreferences.announcesAwayKey)
     defaults.set(mode.map { [endpoint.sessionID.uuidString: $0] }, forKey: OperatorPresencePreferences.sessionModesKey)
     let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
@@ -79,6 +78,7 @@ func displayOperatorPresence(
     let index = OperatorPresenceCoordinator(defaults: defaults, now: now, sleep: sleep, grantCommit: grantCommit) {
         $0 == endpoint.sessionID ? .live(carrier) : .gone
     }
+    index.start(in: owner)
     let presence = WindowOperatorPresence(index: index)
     presence.install(windowID: endpoint.windowID, pane: .init(
         owner: .owner(owner), tabID: endpoint.tabID, sessionActivationGeneration: 1, scope: .init(
@@ -3431,10 +3431,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let index = WindowStatesManager.shared.operatorPresenceIndex
         let sessionID = try XCTUnwrap(session.activeAgentSessionID)
-        let keys = [SettingKeys.agentModeOperatorPresenceEnabled, OperatorPresencePreferences.sessionModesKey]
-        let saved = keys.map { UserDefaults.standard.object(forKey: $0) }, draft = session.draftText
-        UserDefaults.standard.set(true, forKey: keys[0])
-        UserDefaults.standard.set([sessionID.uuidString: "on"], forKey: keys[1])
+        let key = OperatorPresencePreferences.sessionModesKey
+        let saved = UserDefaults.standard.object(forKey: key), draft = session.draftText
+        UserDefaults.standard.set([sessionID.uuidString: "on"], forKey: key)
+        index.start(in: .shared)
         var opened: [WindowState] = [], activations = 0
         enum Moment: CaseIterable { case opened, publishing, switched }
         var superseded: Moment?
@@ -3482,8 +3482,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             AppWindowOpener.shared.resetForTesting()
             index.presentation = live
             session.draftText = draft
-            zip(keys, saved).forEach { UserDefaults.standard.set($1, forKey: $0) }
-            index.preferencesChanged()
+            UserDefaults.standard.set(saved, forKey: key)
+            index.stop()
         }
         func send(_ request: String) async throws -> OperatorPresence.Item {
             let document = #"{"version":1,"request_id":"\#(UUID())",\#(request)}"#
@@ -3612,7 +3612,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(stale.isEmpty)
         XCTAssertEqual(window.promptManager.activeComposeTabID, sibling)
         XCTAssertEqual(opened.count, count)
-        UserDefaults.standard.set([:], forKey: keys[1])
+        UserDefaults.standard.set([:], forKey: key)
         let none = try await send(back)
         XCTAssertEqual(none.error, "unavailable", "No chat shares presence")
         return window
@@ -5590,15 +5590,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 XCTAssertEqual(recorder?.allowsStartup(), false, "\(label): a reserved launch must stop at once")
             })
             let isSwitch = change is Bool
-            let key = isSwitch ? SettingKeys.agentModeOperatorPresenceEnabled : OperatorPresencePreferences.sessionModesKey
-            let stored = isSwitch ? change : [f.endpoint.sessionID.uuidString: change]
-            write = { other.set(stored, forKey: key) }
-            let (index, presence) = try displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self, suite: suite)
-            index.start(in: owner)
-            defer {
-                other.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
-                index.preferencesChanged()
-            }
+            let key = OperatorPresencePreferences.sessionModesKey
+            let (index, presence) = try displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self, owner: owner, suite: suite)
+            defer { index.stop() }
+            let stored = isSwitch ? other.object(forKey: key) : [f.endpoint.sessionID.uuidString: change]
+            write = { isSwitch ? index.stop() : other.set(stored, forKey: key) }
             presence.setHere(true)
             let proof = await f.runtime.agentSessionLinkProveProviderInput(for: f.session, claim: nil)
             func sample() -> String {
@@ -5611,10 +5607,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 XCTAssertNotEqual(result, "started", label)
             } else {
                 // Nothing here may yield: the change notification has not been handled yet.
+                let record = index.records[f.endpoint.sessionID]
                 write()
                 XCTAssertEqual(sample(), "sample", label)
-                let refused = index.records[f.endpoint.sessionID].map { index.beginAnnouncement(.here, origin: .window, $0) }
-                XCTAssertNil(index.records[f.endpoint.sessionID]?.pending, "\(label): nothing is reserved")
+                let refused = record.map { index.beginAnnouncement(.here, origin: .window, $0) }
+                XCTAssertNil(record?.pending, "\(label): nothing is reserved")
                 let result = await refused?()
                 XCTAssertEqual(result, "unavailable", label)
             }
@@ -5802,7 +5799,6 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let suite = "OperatorPresence-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set(true, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
         defaults.set(Dictionary(uniqueKeysWithValues: chats.map { ($0.endpoint.sessionID.uuidString, "on") }), forKey: OperatorPresencePreferences.sessionModesKey)
         let carriers = try Dictionary(uniqueKeysWithValues: chats.map { chat in
             try (chat.endpoint.sessionID, OperatorPresenceCoordinator.Carrier(
@@ -5813,6 +5809,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             ))
         })
         let index = OperatorPresenceCoordinator(defaults: defaults) { carriers[$0].map { .live($0) } ?? .gone }
+        index.start(in: nil)
         chats.forEach { index.refresh($0.endpoint.sessionID) }
 
         // Nothing has proven these hidden tabs open yet. The first chat is busy only at the click.

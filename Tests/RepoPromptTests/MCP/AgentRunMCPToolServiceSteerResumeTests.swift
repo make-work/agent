@@ -3611,7 +3611,14 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         // MARK: - Delivery
 
+        /// The Agents Map is not optional: it still sends with the remote and Operator Presence off.
         func testLoadedProjectWithoutWindowAcceptsOneSendPerKey() async throws {
+            let features = GlobalSettingsStore.shared.optionalFeatures()
+            let optional: [OptionalFeature] = [.mobileRemote, .operatorPresence]
+            GlobalSettingsStore.shared.setFeatures(Dictionary(uniqueKeysWithValues: optional.map { ($0, false) }))
+            defer {
+                GlobalSettingsStore.shared.setFeatures(Dictionary(uniqueKeysWithValues: optional.map { ($0, features.isOn($0)) }))
+            }
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
             try installWaitingSession(fixture, in: window)
@@ -3681,16 +3688,15 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         func testOperatorPresenceFollowsTheRealWriterAcrossWindowsAndItsClosedWindow() async throws {
             let manager = WindowStatesManager.shared, index = manager.operatorPresenceIndex
-            let keys = [SettingKeys.agentModeOperatorPresenceEnabled, OperatorPresencePreferences.sessionModesKey]
-            let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+            let key = OperatorPresencePreferences.sessionModesKey
+            let saved = UserDefaults.standard.object(forKey: key)
             let fixture = try await makeFixture()
             defer {
-                zip(keys, saved).forEach { UserDefaults.standard.set($1, forKey: $0) }
-                index.preferencesChanged()
+                UserDefaults.standard.set(saved, forKey: key)
+                index.stop()
             }
-            UserDefaults.standard.set(true, forKey: keys[0])
-            UserDefaults.standard.set([fixture.sessionID.uuidString: "on"], forKey: keys[1])
-            index.preferencesChanged()
+            UserDefaults.standard.set([fixture.sessionID.uuidString: "on"], forKey: key)
+            index.start(in: manager)
 
             func show(_ window: WindowState) -> PresenceWindow {
                 let native = PresenceWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
@@ -3768,7 +3774,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             XCTAssertEqual(try self.writer(fixture).identity, identity, "The same writer survived")
             XCTAssertEqual(detached(), "away")
-            UserDefaults.standard.set([fixture.sessionID.uuidString: "off"], forKey: keys[1])
+            UserDefaults.standard.set([fixture.sessionID.uuidString: "off"], forKey: key)
             XCTAssertNil(detached(), "Reading applies a stored choice before its notification arrives")
             withExtendedLifetime(native) {}
         }
