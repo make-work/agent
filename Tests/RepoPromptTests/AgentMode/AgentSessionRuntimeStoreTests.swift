@@ -15,7 +15,7 @@ enum AgentSessionHostDrainTestEffects {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionRuntimeStoreTests: XCTestCase {
     func testDrainRetainsHostThroughNonterminalEffectAndAcknowledgesDeallocation() async throws {
         let store = AgentSessionRuntimeStore()
@@ -171,7 +171,7 @@ final class AgentSessionRuntimeStoreTests: XCTestCase {
 
     /// M9.4 phase 0 pins today's cancelling policy; later detach phases must flip this deliberately.
     func testLegacyWindowCloseCancelsOwnedRunBeforeDetachingPresentation() async {
-        let (vm, session, ownership) = makeLegacyRunningFixture()
+        let (vm, session, ownership) = await makeLegacyRunningFixture()
         let local = AgentQueuedComposerTurn(displayText: "later", tags: [], workflow: nil, workflowGeneration: 0)
         session.pendingInstructions = [
             .providerOnly("private"),
@@ -183,73 +183,109 @@ final class AgentSessionRuntimeStoreTests: XCTestCase {
         XCTAssertEqual(session.runState, .cancelled)
         XCTAssertNil(session.activeRunOwnership)
         XCTAssertEqual(session.lastTerminalCommitRevision?.ownership, ownership)
-        XCTAssertTrue(vm.tabsWithActiveAgentRun.isEmpty)
+        let activeTabsEmpty = await MainActor.run { vm.tabsWithActiveAgentRun.isEmpty }
+        XCTAssertTrue(activeTabsEmpty)
         await vm.test_retireAndCancelFixture()
     }
 
     func testLegacyWorkspaceSwitchCancelsOwnedRunWithoutRetiringWriter() async throws {
-        let (vm, session, ownership) = makeLegacyRunningFixture()
+        let (vm, session, ownership) = await makeLegacyRunningFixture()
         let identity = try controlWriterIdentity(for: session)
-        let provider = AgentModeWorkspaceSwitchSessionProvider(agentModeViewModel: vm)
-        XCTAssertEqual(provider.switchSessionItems().first?.count, 1)
+        let provider = await MainActor.run {
+            AgentModeWorkspaceSwitchSessionProvider(agentModeViewModel: vm)
+        }
+        let initialCount = await MainActor.run { provider.switchSessionItems().first?.count }
+        XCTAssertEqual(initialCount, 1)
         await provider.cancelSwitchSessions()
         XCTAssertEqual(session.runState, .cancelled)
         XCTAssertNil(session.activeRunOwnership)
         XCTAssertEqual(session.lastTerminalCommitRevision?.ownership, ownership)
-        XCTAssertTrue(provider.switchSessionItems().isEmpty)
+        let itemsEmpty = await MainActor.run { provider.switchSessionItems().isEmpty }
+        XCTAssertTrue(itemsEmpty)
         XCTAssertEqual(try controlWriterIdentity(for: session), identity, "A workspace switch cancels but does not elect a writer")
         await vm.test_retireAndCancelFixture()
     }
 
-    private func makeLegacyRunningFixture() -> (AgentModeViewModel, AgentTabSession, AgentRunOwnership) {
-        let vm = AgentModeViewModel(
-            testWindowID: -1406,
-            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Characterisation must not launch a provider") }
-        )
+    private func makeLegacyRunningFixture() async -> (AgentModeViewModel, AgentTabSession, AgentRunOwnership) {
+        let vm = await MainActor.run {
+            AgentModeViewModel(
+                testWindowID: -1406,
+                codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Characterisation must not launch a provider") }
+            )
+        }
+        await vm.test_ensureRuntimeBootstrapped()
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .openCode
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
-        vm.test_installLiveSession(session)
+        await vm.test_installLiveSession(session)
         let ownership = session.beginRunAttempt(source: "m9.4.legacy-presentation-policy")
         session.runState = .running
-        vm.runtimeSessionStore.presentation.makeRunHooks().setAgentRunActive(session, true)
+        vm.test_runtimeScope.presentation.makeRunHooks().setAgentRunActive(session, true)
         return (vm, session, ownership)
     }
 
-    func testViewModelPublishesBeforeStorageChangesAndUsesRuntimeIndex() {
-        let vm = AgentModeViewModel(
-            testWindowID: -1406,
-            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Store publication must not launch a provider") }
-        )
-        XCTAssertTrue(vm.runtimeSessionStore === vm.runtimeHost.scope)
-        XCTAssertTrue(vm.runtimeSessionStore.executableHost === vm.runtimeHost, "An existing writer scope must resolve its original executable composition")
-        XCTAssertTrue(vm.codexCoordinator === vm.runtimeHost.codexCoordinator)
-        XCTAssertTrue(vm.claudeCoordinator === vm.runtimeHost.claudeCoordinator)
-        XCTAssertNotNil(vm.runtimeHost.scope.execution, "Compose execution before creating a visible session")
-        XCTAssertNotNil(vm.runtimeHost.scope.linkExecution)
-        XCTAssertTrue(vm.runtimeHost.scope.sessions.isEmpty)
-        let session = vm.runtimeHost.scope.makeSession(tabID: UUID())
+    func testViewModelPublishesBeforeStorageChangesAndUsesRuntimeIndex() async {
+        let vm = await MainActor.run {
+            AgentModeViewModel(
+                testWindowID: -1406,
+                codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Store publication must not launch a provider") }
+            )
+        }
+        await vm.test_ensureRuntimeBootstrapped()
+        XCTAssertTrue(vm.test_runtimeScope === vm.test_runtimeHost.scope)
+        XCTAssertTrue(vm.test_runtimeScope.executableHost === vm.test_runtimeHost, "An existing writer scope must resolve its original executable composition")
+        let codexCoordinator = vm.test_runtimeHost.codexCoordinator
+        let claudeCoordinator = vm.test_runtimeHost.claudeCoordinator
+        let coordinatorsMatch = await MainActor.run {
+            vm.codexCoordinator === codexCoordinator && vm.claudeCoordinator === claudeCoordinator
+        }
+        XCTAssertTrue(coordinatorsMatch)
+        XCTAssertNotNil(vm.test_runtimeHost.scope.execution, "Compose execution before creating a visible session")
+        XCTAssertNotNil(vm.test_runtimeHost.scope.linkExecution)
+        XCTAssertTrue(vm.test_runtimeHost.scope.sessions.isEmpty)
+        let session = vm.test_runtimeHost.scope.makeSession(tabID: UUID())
         let sessionID = UUID()
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID))
-        var observedPresence: [Bool] = []
-        let subscription = vm.objectWillChange.sink {
-            observedPresence.append(vm.sessions[session.tabID] != nil)
+        let tabID = session.tabID
+        let willChangeBox = await MainActor.run { () -> (observed: Box<[Bool]>, subscription: AnyCancellable) in
+            let observed = Box<[Bool]>([])
+            let subscription = vm.objectWillChange.sink {
+                observed.value.append(vm.sessions[tabID] != nil)
+            }
+            return (observed, subscription)
         }
-        defer { subscription.cancel() }
-        vm.test_installLiveSession(session)
-        XCTAssertEqual(observedPresence.first, false, "Preserve @Published will-change ordering.")
-        XCTAssertTrue(vm.sessions[session.tabID] === session)
-        XCTAssertEqual(vm.runtimeSessionStore.liveSessionTabIDs(for: sessionID), [session.tabID])
-        observedPresence.removeAll()
-        vm.test_removeSession(tabID: session.tabID)
-        XCTAssertEqual(observedPresence.first, true)
-        XCTAssertNil(vm.sessions[session.tabID])
-        XCTAssertTrue(vm.runtimeSessionStore.liveSessionTabIDs(for: sessionID).isEmpty)
+        defer {
+            let subscription = willChangeBox.subscription
+            Task { @MainActor in subscription.cancel() }
+        }
+        await vm.test_installLiveSession(session)
+        let firstInstallObserved = await MainActor.run { willChangeBox.observed.value.first }
+        XCTAssertEqual(firstInstallObserved, false, "Preserve @Published will-change ordering.")
+        let installedOnVM = await MainActor.run { vm.sessions[tabID] === session }
+        XCTAssertTrue(installedOnVM)
+        XCTAssertEqual(vm.test_runtimeScope.liveSessionTabIDs(for: sessionID), [tabID])
+        await MainActor.run { willChangeBox.observed.value.removeAll() }
+        await MainActor.run { vm.test_removeSession(tabID: tabID) }
+        let firstRemoveObserved = await MainActor.run { willChangeBox.observed.value.first }
+        XCTAssertEqual(firstRemoveObserved, true)
+        let removedOnVM = await MainActor.run { vm.sessions[tabID] == nil }
+        XCTAssertTrue(removedOnVM)
+        try? await AsyncTestWait.waitUntil("runtime index clears removed session") {
+            await AgentSessionActor.run {
+                vm.test_runtimeScope.liveSessionTabIDs(for: sessionID).isEmpty && session.persistentSessionBindingDidChange == nil
+            }
+        }
+        XCTAssertTrue(vm.test_runtimeScope.liveSessionTabIDs(for: sessionID).isEmpty)
         XCTAssertNil(session.persistentSessionBindingDidChange)
+    }
+
+    private final class Box<T> {
+        var value: T
+        init(_ value: T) { self.value = value }
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionAdministrationRuntimeTests: XCTestCase {
     func testForkRejectsReacquiredSourceBeforeDestinationPreparation() async throws {
         let fixture = try Fixture()
@@ -342,7 +378,7 @@ final class AgentSessionAdministrationRuntimeTests: XCTestCase {
         let source: AgentTabSession
         let command: AgentSessionRuntimeStore.Command
 
-        @MainActor
+        @AgentSessionActor
         init() throws {
             store = AgentSessionRuntimeStore()
             scope = store.makeScope()
@@ -359,7 +395,7 @@ final class AgentSessionAdministrationRuntimeTests: XCTestCase {
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionRuntimePermissionPreferencesTests: XCTestCase {
     func testSecurePreferenceDowngradeRetiresRetainedAntigravityController() async throws {
         try await assertRetainedAntigravityControllerRetires { secureStore, _ in
@@ -379,26 +415,28 @@ final class AgentSessionRuntimePermissionPreferencesTests: XCTestCase {
         let secureStore = AgentPermissionSecureStore(secureStrings: SecureKeysService(secureStorage: EphemeralSecureKeyValueStore()))
         XCTAssertTrue(secureStore.setAntigravityPermissionLevel(.yolo))
         let binding = AgentModeProviderBindingService(preferences: AgentProviderPreferenceSnapshotStore(securePermissions: secureStore))
-        let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
-        let codex = CodexAgentModeCoordinator(
-            windowID: route.identity.routeID, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
-            codexControllerFactory: { _, _, _, _, _, _, _, _, _ in preconditionFailure("Permission updates must not start Codex") },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            shouldManageCodexTooling: false, codexHookApprovalSettings: GlobalSettingsStore.shared
-        )
-        let host = AgentSessionRuntimeHost(
-            route: route, codexCoordinator: codex,
-            claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in nil }),
-            providerResources: .live(), runRoutingCleaner: { _, _, _ in }, runToolCanceller: { _, _ in 0 },
-            providerBindingService: binding
-        )
+        let host = await MainActor.run {
+            let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+            let codex = CodexAgentModeCoordinator(
+                windowID: route.identity.routeID, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+                codexControllerFactory: { _, _, _, _, _, _, _, _, _ in preconditionFailure("Permission updates must not start Codex") },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                shouldManageCodexTooling: false, codexHookApprovalSettings: GlobalSettingsStore.shared
+            )
+            return AgentSessionRuntimeHost(
+                route: route, codexCoordinator: codex,
+                claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in nil }),
+                providerResources: .live(), runRoutingCleaner: { _, _, _ in }, runToolCanceller: { _, _ in 0 },
+                providerBindingService: binding
+            )
+        }
         let session = host.scope.makeSession(tabID: UUID())
         session.selectedAgent = .antigravity
         let controller = try makeAntigravityController()
         session.acpController = controller
         host.scope.replaceSessions([session.tabID: session])
         host.scope.retainExecutableHost()
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             await controller.shutdown()
             host.scope.replaceSessions([:])
             let drain = host.beginRetirement(adapters: .init(
@@ -422,20 +460,30 @@ final class AgentSessionRuntimePermissionPreferencesTests: XCTestCase {
     }
 
     func testViewModelReplacementDetachesOldObjectAndCloseDrainsBeforeDetach() async throws {
-        var vm: AgentModeViewModel? = AgentModeViewModel(
-            testWindowID: -1406,
-            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Presentation attachment cannot launch providers") }
-        )
+        var vm: AgentModeViewModel? = await MainActor.run {
+            AgentModeViewModel(
+                testWindowID: -1406,
+                codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Presentation attachment cannot launch providers") }
+            )
+        }
+        await vm?.test_ensureRuntimeBootstrapped()
         let first = AgentTabSession(tabID: UUID())
-        vm?.test_installLiveSession(first)
-        let hooks = try XCTUnwrap(vm?.runtimeSessionStore.presentation.makeRunHooks())
+        await vm?.test_installLiveSession(first)
+        let hooks = try XCTUnwrap(vm?.test_runtimeScope.presentation.makeRunHooks())
         hooks.setAgentRunActive(first, true)
-        XCTAssertEqual(vm?.tabsWithActiveAgentRun, [first.tabID])
+        try await AsyncTestWait.waitUntil("first active tab reflected on VM") { [vm] in
+            await MainActor.run { vm?.tabsWithActiveAgentRun == [first.tabID] }
+        }
         let replacement = AgentTabSession(tabID: first.tabID)
-        vm?.test_installLiveSession(replacement)
+        await vm?.test_installLiveSession(replacement)
         hooks.setAgentRunActive(replacement, true)
         hooks.setAgentRunActive(first, false)
-        XCTAssertEqual(vm?.tabsWithActiveAgentRun, [replacement.tabID], "Late predecessor settlement cannot clear a successor's activity")
+        try await AsyncTestWait.waitUntil("replacement active tab reflected on VM") { [vm] in
+            await MainActor.run { vm?.tabsWithActiveAgentRun == [replacement.tabID] }
+        }
+        let currentVM = vm
+        let activeTabs = await MainActor.run { currentVM?.tabsWithActiveAgentRun }
+        XCTAssertEqual(activeTabs, [replacement.tabID], "Late predecessor settlement cannot clear a successor's activity")
         XCTAssertNotNil(replacement.activeAgentRunStartedAt)
         await vm?.prepareForWindowClose()
         vm = nil
@@ -443,6 +491,7 @@ final class AgentSessionRuntimePermissionPreferencesTests: XCTestCase {
         XCTAssertNil(replacement.activeAgentRunStartedAt)
     }
 
+    @MainActor
     func testCodexBooleanPreferencesAndReasoningSummariesReadFromAnyThreadSnapshot() async {
         let originalSummaries = GlobalSettingsStore.shared.codexReasoningSummariesEnabled()
         let originalApps = GlobalSettingsStore.shared.codexAppsEnabled()
