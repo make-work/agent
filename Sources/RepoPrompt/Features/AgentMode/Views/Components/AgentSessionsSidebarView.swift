@@ -45,7 +45,8 @@ struct AgentModeSessionsSidebarView: View {
     let rootsStore: AgentWorkspaceRootsSidebarStore
     let agentModeVM: AgentModeViewModel
     @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
-    @ObservedObject var promptManager: PromptViewModel
+    /// Only passed on; the list and the titlebar follow the values they show.
+    let promptManager: PromptViewModel
     let currentTabID: UUID?
     let onManageWorkspaces: () -> Void
     let onNewSession: () -> Void
@@ -152,7 +153,7 @@ struct AgentModeSessionsSidebarView: View {
 
     #if DEBUG
         private func recordBodyMetric() {
-            perfRecorder.increment("ui.body.agentSessionsSidebar")
+            perfRecorder.increment("ui.body.agentSessionsSidebar", tabID: currentTabID)
         }
     #endif
 }
@@ -1312,7 +1313,7 @@ struct ArchivedSessionsList: View {
     let creatorDisplayNames: [UUID: String]
     /// Day anchor for Today/Yesterday buckets; owned by the list and refreshed at midnight.
     let dateSectionNow: Date
-    @ObservedObject var promptManager: PromptViewModel
+    let promptManager: PromptViewModel
     @ObservedObject private var fontScale = FontScaleManager.shared
 
     private var fontPreset: FontScalePreset {

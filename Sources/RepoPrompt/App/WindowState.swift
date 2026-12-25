@@ -69,7 +69,8 @@ class WindowState: ObservableObject {
 
     // MARK: - Focus Tracking
 
-    @Published var isCurrentlyFocused: Bool = false
+    /// Not published: that would redraw the whole window and its toolbar. Views read SwiftUI's own window state.
+    var isCurrentlyFocused: Bool = false
 
     /// Ignore older queued tab hints after this window was presented ahead of the queue.
     var lastFastWorkspaceReveal: (workspaceID: UUID, receipt: DispatchTime)?

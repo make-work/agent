@@ -13,10 +13,10 @@ extension EnvironmentValues {
 /// Agent Mode view - a chat-style interface for long-running agent interactions
 /// with per-tab session management, markdown message rendering, and tool call display
 struct AgentModeView: View {
-    @ObservedObject var windowState: WindowState
+    /// Not observed, like the two models below: every publish would re-run this view, its sidebar and its chat.
+    let windowState: WindowState
     let agentModeVM: AgentModeViewModel
-    @ObservedObject var promptManager: PromptViewModel
-    /// Not observed: every workspace publish would re-run this view, its sidebar and its toolbar.
+    let promptManager: PromptViewModel
     /// `rootsSidebarStore` publishes the active workspace's changes.
     private let workspaceManager: WorkspaceManagerViewModel
 
@@ -26,9 +26,8 @@ struct AgentModeView: View {
     @StateObject private var rootsSidebarStore: AgentWorkspaceRootsSidebarStore
     @ObservedObject private var fontScale = FontScaleManager.shared
 
-    private var currentTabID: UUID? {
-        promptManager.activeComposeTabID
-    }
+    /// The only prompt value this view shows.
+    @State private var currentTabID: UUID?
 
     private var hasNoActiveWorkspace: Bool {
         workspaceManager.activeWorkspace == nil
@@ -44,6 +43,7 @@ struct AgentModeView: View {
         self.promptManager = promptManager
         workspaceManager = windowState.workspaceManager
 
+        _currentTabID = State(initialValue: promptManager.activeComposeTabID)
         _sharedSession = ObservedObject(wrappedValue: agentModeVM.ui.sharedSession)
         _navigationController = StateObject(wrappedValue: AgentModeNavigationController())
         _rootsSidebarStore = StateObject(wrappedValue: AgentWorkspaceRootsSidebarStore(
@@ -70,6 +70,7 @@ struct AgentModeView: View {
     var body: some View {
         content
             .environment(\.agentSessionLinkPresentationVM, agentModeVM)
+            .onReceive(promptManager.$activeComposeTabID.removeDuplicates()) { currentTabID = $0 }
     }
 
     private var content: some View {
@@ -136,7 +137,6 @@ struct AgentModeView: View {
                             codexManagedLoginAction: codexManagedLoginAction
                         )
                         .tracingAgentColumn(.detail, in: windowState)
-                        .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     #else
                         AgentModeDetailWithSidebarView(
@@ -153,7 +153,6 @@ struct AgentModeView: View {
                             codexManagedLoginAction: codexManagedLoginAction
                         )
                         .tracingAgentColumn(.detail, in: windowState)
-                        .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     #endif
                 }
@@ -330,7 +329,6 @@ struct AgentModeChatDetailView: View {
     let windowID: Int
     let currentTabID: UUID?
     let codexManagedLoginAction: CodexManagedLoginAction
-    @Environment(\.agentWindowIsFocused) var agentWindowIsFocused
     @ObservedObject var workflowToolSettings = ToolAvailabilityStore.shared
     @ObservedObject var workflowStore: AgentWorkflowStore = .shared
     @ObservedObject var fontScale = FontScaleManager.shared
@@ -846,6 +844,9 @@ struct AgentModeChatDetailView: View {
     }
 
     var body: some View {
+        #if DEBUG
+            let _ = agentModeVM.perfRecorder.increment("ui.body.agentChatDetail", tabID: currentTabID)
+        #endif
         VStack(spacing: 0) {
             if case .unavailable(_, .some) = transcriptSnapshot.panePresentation {
                 // The empty pane owns recovery actions when it has a qualified retry.
@@ -897,7 +898,9 @@ struct AgentModeChatDetailView: View {
             }
             .onDrop(of: AgentAttachmentPaneDropDelegate.acceptedTypes, delegate: attachmentPaneDropDelegate)
             .environment(\.agentAttachmentDropController, attachmentDropController)
-            .environment(\.agentAttachmentDropHandler, attachmentPaneDropDelegate.performDrop(pasteboard:))
+            .environment(\.agentAttachmentDropHandler, .init(
+                tabID: currentTabID, perform: attachmentPaneDropDelegate.performDrop(pasteboard:)
+            ))
         }
         .alert(
             unavailableRemovalTarget?.target.archiving == true ? "Archive this tab?" : "Remove this tab from the workspace?",

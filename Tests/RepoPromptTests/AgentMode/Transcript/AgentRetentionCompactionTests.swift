@@ -844,7 +844,7 @@ import RepoPromptAgentRuntime
                     currentTabID: promptManager.activeComposeTabID,
                     codexManagedLoginAction: login
                 )
-                .environment(\.agentWindowIsFocused, false)
+                .environment(\.controlActiveState, .inactive)
                 .environment(\.windowIsPresentationVisible, true)
             }
         }

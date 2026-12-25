@@ -178,7 +178,17 @@ struct AgentAttachmentDropOverlay: View {
     }
 }
 
+/// Compared by tab, so a chat redraw that makes a new closure doesn't redraw the composer.
+struct AgentAttachmentDropHandler: Equatable {
+    let tabID: UUID?
+    let perform: (NSPasteboard) -> Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.tabID == rhs.tabID
+    }
+}
+
 extension EnvironmentValues {
     @Entry var agentAttachmentDropController: AgentAttachmentDropController? = nil
-    @Entry var agentAttachmentDropHandler: ((NSPasteboard) -> Bool)? = nil
+    @Entry var agentAttachmentDropHandler: AgentAttachmentDropHandler? = nil
 }

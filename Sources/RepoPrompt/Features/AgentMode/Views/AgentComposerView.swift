@@ -698,7 +698,7 @@ struct AgentComposerView: View, Equatable {
                 onReturn: sendMessage,
                 resetTrigger: $resetTextFieldTrigger,
                 onAttachmentPaste: handleAttachmentPaste(pasteboard:),
-                onAttachmentDrop: attachmentDropHandler,
+                onAttachmentDrop: attachmentDropHandler?.perform,
                 onAttachmentDragHoverChange: { [weak attachmentDropController] isActive, pasteboard in
                     if isActive, let pasteboard {
                         attachmentDropController?.textViewDragEntered(pasteboard: pasteboard, currentTabID: currentTabID)

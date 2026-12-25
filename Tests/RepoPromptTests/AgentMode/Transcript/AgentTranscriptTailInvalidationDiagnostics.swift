@@ -1207,7 +1207,7 @@
             }
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: viewportHeight), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let host = CountingHost(rootView: AnyView(parent.environment(\.agentWindowIsFocused, false)))
+            let host = CountingHost(rootView: AnyView(parent.environment(\.controlActiveState, .inactive)))
             host.sizingOptions = []
             host.frame = window.contentLayoutRect
             host.autoresizingMask = [.width, .height]
