@@ -17,30 +17,6 @@ import SwiftUI
 extension WorkspaceFilesViewModel {
     // MARK: - Expansion Management
 
-    /// Current set of expanded folders is kept in `expandedFolderPaths`
-    /// Return snapshot of all expanded folders from the cached set
-    func snapshotExpandedFolderFullPaths() -> [String] {
-        Array(expandedFolderPaths)
-    }
-
-    /// Legacy name kept for call sites
-    func gatherExpandedFolderPaths() -> [String] {
-        snapshotExpandedFolderFullPaths()
-    }
-
-    /// Return cached expanded folder paths relative to their roots
-    func gatherExpandedFolderPathsRelative() -> [String] {
-        var results: [String] = []
-        for path in expandedFolderPaths {
-            if let root = rootFolders.first(where: { path.hasPrefix($0.standardizedFullPath) }) {
-                var rel = String(path.dropFirst(root.standardizedFullPath.count))
-                if rel.hasPrefix("/") { rel.removeFirst() }
-                results.append(rel)
-            }
-        }
-        return results
-    }
-
     /// Recursively register expansion tracking for the given folder and its subtree.
     func registerExpansionTracking(for folder: FolderViewModel) {
         var visitedFolderIDs = Set<UUID>()

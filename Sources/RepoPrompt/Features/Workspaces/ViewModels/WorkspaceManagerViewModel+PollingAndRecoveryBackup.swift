@@ -16,10 +16,10 @@ import SwiftUI
 extension WorkspaceManagerViewModel {
     // MARK: - STATE POLLING
 
-    func collectWorkspaceState() -> (expandedFolders: [String], selection: StoredSelection, promptText: String, promptIDs: [UUID]) {
+    func collectWorkspaceState() -> (selection: StoredSelection, promptText: String, promptIDs: [UUID]) {
         let (name, base) = activeComposeTabContext()
         let snapshot = collectComposeTabSnapshot(name: name, base: base)
-        return (snapshot.expandedFolders, snapshot.selection, snapshot.promptText, snapshot.selectedMetaPromptIDs)
+        return (snapshot.selection, snapshot.promptText, snapshot.selectedMetaPromptIDs)
     }
 
     static func selectionForSaveSnapshot(
