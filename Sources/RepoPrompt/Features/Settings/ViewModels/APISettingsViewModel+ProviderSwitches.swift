@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptHTTPProviders
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 

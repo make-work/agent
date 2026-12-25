@@ -315,7 +315,6 @@ final class GlobalKeyboardShortcutsCoordinator {
         }
         register(.agentNewChat) { [weak self] in self?.startNewAgentSessionFromShortcut() }
         register(.toggleNavigationSidebar) { [weak self] in self?.toggleNavigationSidebarFromShortcut() }
-        register(.toggleContextComposer) { [weak self] in self?.toggleContextComposerFromShortcut() }
         register(.previousParentAgentSession) { [weak self] in self?.focusAdjacentParentAgentSession(forward: false) }
         register(.nextParentAgentSession) { [weak self] in self?.focusAdjacentParentAgentSession(forward: true) }
     }
@@ -332,15 +331,6 @@ final class GlobalKeyboardShortcutsCoordinator {
             object: nil,
             userInfo: ["windowID": win.windowID]
         )
-    }
-
-    private func toggleContextComposerFromShortcut() {
-        guard let win = guardedFocusedWindowState() else { return }
-        toggleContextComposer(in: win)
-    }
-
-    private func toggleContextComposer(in win: WindowState) {
-        win.agentModeViewModel.toggleContextComposerIfActive()
     }
 
     private func focusAdjacentParentAgentSession(forward: Bool) {

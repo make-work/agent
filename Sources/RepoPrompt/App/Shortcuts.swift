@@ -95,9 +95,6 @@ extension KeyboardShortcuts.Name {
     static let agentNewChat = Self("agentNewChat", default: .init(.n, modifiers: [.command, .option]))
     /// Toggle the Agent session sidebar.
     static let toggleNavigationSidebar = Self("toggleNavigationSidebar", default: .init(.b, modifiers: [.command, .option]))
-    /// Toggle Context Composer.
-    /// The raw key remains stable so existing custom bindings continue to resolve.
-    static let toggleContextComposer = Self("toggleComposeInspector", default: .init(.p, modifiers: [.command]))
     /// Cycle to the previous root Agent session row.
     static let previousParentAgentSession = Self("previousParentAgentSession", default: .init(.leftBracket, modifiers: [.command, .option]))
     /// Cycle to the next root Agent session row.
