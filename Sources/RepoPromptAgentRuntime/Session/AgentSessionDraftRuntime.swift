@@ -142,10 +142,13 @@ package final class AgentSessionDraftRuntime {
             guard let id = entry.draft.queuedID else { return false }
             return chat.pendingComposerQueueRecovery?.contains { $0.queuedID == id } == true || chat.transcript?.hasRequest(id) == true
         }
-        // A closed chat's last save must not remove what its tab holds by now.
+        // A closed chat's last save must not remove what its tab holds by now. Quitting parks other messages
+        // beside the composer's own text, and one can have the same words.
         guard (scope?.sessions[session.tabID] ?? session) === session, pendingTabDrafts[session.tabID] == nil,
-              let draft = session.composerState.unsentDraft, chatKeeps(draft, of: session),
-              chat.pendingComposerQueueRecovery?.contains(draft) == true else { return }
+              let draft = session.composerState.unsentDraft, savesReturnedInput(session),
+              [session.composerState.recoveredQueue, chat.pendingComposerQueueRecovery ?? []].allSatisfy({ queue in
+                  queue.contains { $0.queuedID == nil && $0 == draft }
+              }) else { return }
         unsentTextStore.record(nil, for: session.tabID, in: workspaceID, by: self) { !Self.isInChat($0, session) }
     }
 
@@ -247,7 +250,7 @@ package final class AgentSessionDraftRuntime {
             Self.preserveQueuedEditor(session)
             scope.persistence.scheduleSave(for: session)
         } else {
-            session.composerState.recoveredQueue.insert(.init(text: peer.text, tags: [], workflow: nil), at: 0)
+            session.composerState.recoveredQueue.insert(.init(text: peer.text, tags: [], workflow: nil, queuedID: UUID()), at: 0)
             session.isDirty = true
         }
     }
