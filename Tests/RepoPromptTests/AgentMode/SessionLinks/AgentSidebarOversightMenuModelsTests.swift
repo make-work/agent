@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
@@ -2324,6 +2325,47 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         }
     }
 
+    @MainActor private final class TimerActionTarget: NSObject {
+        private let action: @MainActor (Timer) -> Void
+
+        init(_ action: @escaping @MainActor (Timer) -> Void) {
+            self.action = action
+        }
+
+        @objc func tick(_ timer: Timer) {
+            action(timer)
+        }
+    }
+
+    @MainActor private final class NotificationActionObserver: NSObject {
+        private let action: @MainActor (Notification) -> Void
+
+        init(_ action: @escaping @MainActor (Notification) -> Void) {
+            self.action = action
+        }
+
+        @objc func handle(_ notification: Notification) {
+            action(notification)
+        }
+    }
+
+    private func setMenuCatalogUnavailable(_ unavailable: Bool) async {
+        await AgentSessionActor.run {
+            AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = unavailable
+        }
+        setMenuCatalogUnavailableOnPresentation(unavailable)
+    }
+
+    private func setMenuCatalogUnavailableOnPresentation(_ unavailable: Bool) {
+        var snapshot = AgentSessionLinkRuntimeBridge.sharedPresentation.sidebarOversightSnapshot
+        snapshot.isMenuCatalogUnavailable = unavailable
+        AgentSessionLinkRuntimeBridge.sharedPresentation.update(sidebarOversightSnapshot: snapshot)
+    }
+
+    private func drainMainRunLoop(seconds: TimeInterval) {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds))
+    }
+
     func testColdRightClickShowsEightOutboundAndInbound() async throws {
         let fixture = try await makeFixture()
         for index in 1 ... 8 {
@@ -2360,8 +2402,8 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
     func testColdRightClickShowsUnavailableSubmenusBeforeProjectionReady() async throws {
         let fixture = try await makeFixture(peerCount: 2)
         let endpoint = try menuProps(in: fixture).targetEndpoint
-        AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = true
-        defer { AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = false }
+        await setMenuCatalogUnavailable(true)
+        addTeardownBlock { await self.setMenuCatalogUnavailable(false) }
         XCTAssertNil(fixture.vm.agentSidebarOversightMenuProps(
             tabID: fixture.tabs[0].id, expectedSessionID: endpoint.sessionID
         ))
@@ -2378,13 +2420,17 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         let fixture = try await makeFixture(peerCount: 1)
         let tabID = fixture.tabs[0].id
         let sessionID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
-        let persisted = fixture.vm.session(for: tabID)
-        persisted.selectedAgent = .devin
-        persisted.selectedModelRaw = AgentModelCatalog.defaultModelRaw(for: .devin)
-        persisted.providerSessionID = "hosted-persisted-acp-session"
-        await fixture.vm.persistenceRuntime.flushSave(for: tabID)
+        let vm = fixture.vm
+        let persisted = await vm.session(for: tabID)
+        await Task { @AgentSessionActor in
+            persisted.selectedAgent = .devin
+            persisted.selectedModelRaw = AgentModelCatalog.defaultModelRaw(for: .devin)
+            persisted.providerSessionID = "hosted-persisted-acp-session"
+            await vm.test_persistence.flushSave(for: tabID)
+        }.value
         fixture.vm.test_setCurrentTabIDOverride(fixture.tabs[1].id)
         fixture.vm.test_removeSession(tabID: tabID)
+        await fixture.vm.runtimeHost.w25_removeSession(tabID: tabID)
         await settleHostedPublication(in: fixture)
         XCTAssertNil(fixture.vm.sessions[tabID], "Unopened in this window: no live bound session")
         XCTAssertNil(fixture.vm.agentSidebarOversightTargetEndpoint(tabID: tabID, expectedSessionID: sessionID))
@@ -2434,7 +2480,9 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
             XCTAssertEqual(submenu.items.map(\.title), [AgentOversightUICopy.oversightAvailableAfterFirstMessage])
             XCTAssertFalse(submenu.items[0].isEnabled)
         }
-        XCTAssertNil(fixture.vm.session(for: fixture.tabs[0].id).activeAgentSessionID)
+        let idlessSession = await fixture.vm.session(for: fixture.tabs[0].id)
+        let activeSessionID = await AgentSessionActor.run { idlessSession.activeAgentSessionID }
+        XCTAssertNil(activeSessionID)
     }
 
     func testIDlessMountedRowReadsInstalledBindingOnFreshNativeOpening() async throws {
@@ -2445,17 +2493,23 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         let cold = try await open(in: fixture)
         XCTAssertFalse(try XCTUnwrap(cold.items.first { $0.title == "Copy Session ID" }).isEnabled)
 
-        let session = fixture.vm.session(for: fixture.tabs[0].id)
+        let session = await fixture.vm.session(for: fixture.tabs[0].id)
         let workspaceID = try XCTUnwrap(fixture.state.workspaceManager.activeWorkspaceID)
         let firstID = UUID()
-        XCTAssertNotNil(fixture.vm.test_installPersistentSessionBinding(
+        let firstBinding = await fixture.vm.test_installPersistentSessionBinding(
             sessionID: firstID, on: session, compareAndSetInWorkspaceID: workspaceID
-        ))
-        XCTAssertNotNil(session.operationAdmissionFailureMessage)
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        _ = try XCTUnwrap(session.permitsBoundOperationAndSave ? session : nil)
-        session.items = [AgentChatItem(kind: .user, text: "First bound fixture message")]
-        AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
+        )
+        XCTAssertNotNil(firstBinding)
+        try await AgentSessionActor.run {
+            XCTAssertNotNil(session.operationAdmissionFailureMessage)
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            _ = try XCTUnwrap(session.permitsBoundOperationAndSave ? session : nil)
+            session.items = [AgentChatItem(kind: .user, text: "First bound fixture message")]
+        }
+        if let snapshot = await fixture.vm.runtimeHost.w25_tabSessionSnapshot(forTabID: fixture.tabs[0].id) {
+            fixture.vm.w25_applyTabSessionSnapshot(snapshot)
+        }
+        await AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
         await AgentSessionLinkRuntimeBridge.shared.test_settleMonitorProjectionRefresh()
         await settleHostedPublication(in: fixture)
 
@@ -2487,13 +2541,19 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
             tabID: fixture.tabs[0].id, sessionID: firstID, tabName: fixture.tabs[0].name
         ))
         let replacementID = UUID()
-        XCTAssertNotNil(fixture.vm.test_installPersistentSessionBinding(
+        let replacementBinding = await fixture.vm.test_installPersistentSessionBinding(
             sessionID: replacementID, on: session, compareAndSetInWorkspaceID: workspaceID
-        ))
-        XCTAssertNotNil(session.operationAdmissionFailureMessage)
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        _ = try XCTUnwrap(session.permitsBoundOperationAndSave ? session : nil)
-        AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
+        )
+        XCTAssertNotNil(replacementBinding)
+        try await AgentSessionActor.run {
+            XCTAssertNotNil(session.operationAdmissionFailureMessage)
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            _ = try XCTUnwrap(session.permitsBoundOperationAndSave ? session : nil)
+        }
+        if let snapshot = await fixture.vm.runtimeHost.w25_tabSessionSnapshot(forTabID: fixture.tabs[0].id) {
+            fixture.vm.w25_applyTabSessionSnapshot(snapshot)
+        }
+        await AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
         await AgentSessionLinkRuntimeBridge.shared.test_settleMonitorProjectionRefresh()
         await settleHostedPublication(in: fixture)
         var copiedIDs: [String] = []
@@ -2526,12 +2586,11 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         // a sidebar refresh; either would conceal the stale capture under investigation.
         let settled = expectation(description: "Hosted binding publication reached the main run loop")
         RunLoop.main.perform {
-            MainActor.assumeIsolated {
-                fixture.host.layoutSubtreeIfNeeded()
-                settled.fulfill()
-            }
+            settled.fulfill()
         }
         await fulfillment(of: [settled], timeout: 3)
+        fixture.host.layoutSubtreeIfNeeded()
+        await Task.yield()
         fixture.host.layoutSubtreeIfNeeded()
     }
 
@@ -2573,14 +2632,18 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         let sessionID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
         let workspaceID = try XCTUnwrap(fixture.state.workspaceManager.activeWorkspaceID)
         let provider = try mountedRegion(in: fixture).itemsProvider
-        let persisted = fixture.vm.session(for: tabID)
-        persisted.selectedAgent = .devin
-        persisted.selectedModelRaw = AgentModelCatalog.defaultModelRaw(for: .devin)
-        persisted.providerSessionID = "hosted-existing-acp-session"
-        await fixture.vm.persistenceRuntime.flushSave(for: tabID)
+        let vm = fixture.vm
+        let persisted = await vm.session(for: tabID)
+        await Task { @AgentSessionActor in
+            persisted.selectedAgent = .devin
+            persisted.selectedModelRaw = AgentModelCatalog.defaultModelRaw(for: .devin)
+            persisted.providerSessionID = "hosted-existing-acp-session"
+            await vm.test_persistence.flushSave(for: tabID)
+        }.value
         // Keep ordinary active-chat ownership away from this cold menu target.
         fixture.vm.test_setCurrentTabIDOverride(fixture.tabs[1].id)
         fixture.vm.test_removeSession(tabID: tabID)
+        await fixture.vm.runtimeHost.w25_removeSession(tabID: tabID)
         let hydrationBefore = fixture.hydrationAttempts.events
         fixture.vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
         _ = provider()
@@ -2595,24 +2658,35 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         let fixture = try await makeFixture(peerCount: 1)
         let tabID = fixture.tabs[0].id
         let sessionID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
-        let session = fixture.vm.session(for: tabID)
+        let vm = fixture.vm
+        let session = await vm.session(for: tabID)
         let region = try mountedRegion(in: fixture)
         let provider = region.itemsProvider
-        session.selectedAgent = .devin
-        session.selectedModelRaw = AgentModelCatalog.defaultModelRaw(for: .devin)
-        session.providerSessionID = "hosted-existing-acp-session"
-        XCTAssertFalse(fixture.vm.test_isCursorModelPollingActive)
-        await fixture.vm.persistenceRuntime.flushSave(for: tabID)
+        await AgentSessionActor.run {
+            session.selectedAgent = .devin
+            session.selectedModelRaw = AgentModelCatalog.defaultModelRaw(for: .devin)
+            session.providerSessionID = "hosted-existing-acp-session"
+        }
+        XCTAssertFalse(vm.test_isCursorModelPollingActive)
+        await Task { @AgentSessionActor in
+            await vm.test_persistence.flushSave(for: tabID)
+        }.value
         let retired = try menuProps(in: fixture).targetEndpoint
-        let items = session.items
-        let revision = session.sourceItemsRevision
+        let (items, revision) = await AgentSessionActor.run {
+            (session.items, session.sourceItemsRevision)
+        }
         await fixture.vm.test_drainScheduledDerivedTranscriptRefresh(tabID: tabID)
         fixture.vm.test_publishTranscriptPresentation(tabID: tabID)
         let presentation = fixture.vm.activeTranscriptPresentation
         let hydrationBefore = fixture.hydrationAttempts.events
         XCTAssertFalse(presentation.visibleRows.isEmpty, "Exercise an already-displayed active transcript")
         await recoverByOpening(provider, in: fixture, sessionID: sessionID) {
-            session.testInstallPersistentSessionBinding(sessionID: nil)
+            await AgentSessionActor.run {
+                session.testInstallPersistentSessionBinding(sessionID: nil)
+            }
+            if let snapshot = await fixture.vm.runtimeHost.w25_tabSessionSnapshot(forTabID: tabID) {
+                fixture.vm.w25_applyTabSessionSnapshot(snapshot)
+            }
             XCTAssertNil(fixture.vm.agentSidebarOversightMenuProps(tabID: tabID, expectedSessionID: sessionID))
         }
         XCTAssertFalse(fixture.vm.test_isCursorModelPollingActive, "Menu recovery must not acquire discovery interest")
@@ -2627,13 +2701,15 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         XCTAssertEqual(fixture.vm.activeTranscriptPresentation.visibleRows, presentation.visibleRows)
         XCTAssertEqual(fixture.vm.activeTranscriptPresentation.visibleBlocks, presentation.visibleBlocks)
         XCTAssertFalse(fixture.vm.activeTranscriptPresentation.bindingsHydrated, "Presentation must not inherit retired hydration authority")
-        XCTAssertEqual(session.sourceItemsRevision, revision, "Identity repair must not replace loaded content")
-        XCTAssertEqual(session.items.map(\.text), items.map(\.text))
-        XCTAssertNil(session.persistedLoadTask)
-        XCTAssertTrue(session.hasLoadedPersistedState)
-        XCTAssertFalse(session.qualifiedRestorationReadiness.isAuthoritative, "A repaired identity cannot earn hydration proof")
-        XCTAssertEqual(session.selectedAgent, .devin)
-        XCTAssertEqual(session.providerSessionID, "hosted-existing-acp-session")
+        await AgentSessionActor.run {
+            XCTAssertEqual(session.sourceItemsRevision, revision, "Identity repair must not replace loaded content")
+            XCTAssertEqual(session.items.map(\.text), items.map(\.text))
+            XCTAssertNil(session.persistedLoadTask)
+            XCTAssertTrue(session.hasLoadedPersistedState)
+            XCTAssertFalse(session.qualifiedRestorationReadiness.isAuthoritative, "A repaired identity cannot earn hydration proof")
+            XCTAssertEqual(session.selectedAgent, .devin)
+            XCTAssertEqual(session.providerSessionID, "hosted-existing-acp-session")
+        }
         XCTAssertEqual(fixture.hydrationAttempts.events, hydrationBefore, "No-launch boundary: identity repair must not enter hydration")
         XCTAssertTrue(fixture.providerAttempts.events.isEmpty, "Nil-binding repair must not resume a provider")
     }
@@ -2645,46 +2721,69 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         let tabID = fixture.tabs[0].id
         let workspaceID = try XCTUnwrap(fixture.state.workspaceManager.activeWorkspaceID)
         let sessionID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
-        let session = vm.session(for: tabID)
-        XCTAssertTrue(AgentSessionLinkRuntimeBridge.shared.canPrepareSidebarSession(.init(
-            windowID: fixture.state.windowID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID
-        )), "This registered fixture must exercise the binding guards, not fail host qualification")
-        session.testInstallPersistentSessionBinding(sessionID: nil)
+        let session = await vm.session(for: tabID)
+        let windowID = fixture.state.windowID
+        let canPrepare = await AgentSessionActor.run {
+            AgentSessionLinkRuntimeBridge.shared.canPrepareSidebarSession(.init(
+                windowID: windowID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID
+            ))
+        }
+        XCTAssertTrue(canPrepare, "This registered fixture must exercise the binding guards, not fail host qualification")
+        await AgentSessionActor.run {
+            session.testInstallPersistentSessionBinding(sessionID: nil)
+        }
         vm.prepareSidebarOversightSession(tabID: tabID, sessionID: UUID(), workspaceID: workspaceID)
         vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: UUID())
-        XCTAssertNil(session.activeAgentSessionID)
-        session.items.append(AgentChatItem(kind: .user, text: "Unsaved retained change"))
-        session.isDirty = true
+        await Task.yield()
+        await AgentSessionActor.run {
+            XCTAssertNil(session.activeAgentSessionID)
+            session.items.append(AgentChatItem(kind: .user, text: "Unsaved retained change"))
+            session.isDirty = true
+        }
         vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
-        XCTAssertNil(session.activeAgentSessionID)
-        XCTAssertEqual(session.items.last?.text, "Unsaved retained change")
-        XCTAssertNil(session.persistedLoadTask, "Dirty retained state must not be overwritten by disk hydration")
-        session.isDirty = false
-        session.hasLoadedPersistedState = false
+        await Task.yield()
+        await AgentSessionActor.run {
+            XCTAssertNil(session.activeAgentSessionID)
+            XCTAssertEqual(session.items.last?.text, "Unsaved retained change")
+            XCTAssertNil(session.persistedLoadTask, "Dirty retained state must not be overwritten by disk hydration")
+            session.isDirty = false
+            session.hasLoadedPersistedState = false
+        }
         vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
-        XCTAssertNil(session.activeAgentSessionID, "Cold retained state must not be rebound or hydrated")
-        XCTAssertNil(session.persistedLoadTask)
-        session.hasLoadedPersistedState = true
-        let ownership = session.beginRunAttempt(source: "hosted-fixture")
+        await Task.yield()
+        let ownership = await AgentSessionActor.run {
+            XCTAssertNil(session.activeAgentSessionID, "Cold retained state must not be rebound or hydrated")
+            XCTAssertNil(session.persistedLoadTask)
+            session.hasLoadedPersistedState = true
+            return session.beginRunAttempt(source: "hosted-fixture")
+        }
         vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
-        XCTAssertNil(session.activeAgentSessionID, "Idle run ownership still blocks repair")
-        XCTAssertEqual(session.activeRunOwnership, ownership)
-        _ = session.endRunAttempt(ifCurrent: ownership, source: "hosted-fixture")
-        let transition = session.beginPersistentBindingTransition()
+        await Task.yield()
+        let transition = await AgentSessionActor.run {
+            XCTAssertNil(session.activeAgentSessionID, "Idle run ownership still blocks repair")
+            XCTAssertEqual(session.activeRunOwnership, ownership)
+            _ = session.endRunAttempt(ifCurrent: ownership, source: "hosted-fixture")
+            return session.beginPersistentBindingTransition()
+        }
         vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
-        XCTAssertNil(session.activeAgentSessionID, "Never replace an in-progress transition")
-        session.finishPersistentBindingTransition(generation: transition)
+        await Task.yield()
         let replacementID = UUID()
-        session.testInstallPersistentSessionBinding(sessionID: replacementID)
+        await AgentSessionActor.run {
+            XCTAssertNil(session.activeAgentSessionID, "Never replace an in-progress transition")
+            session.finishPersistentBindingTransition(generation: transition)
+            session.testInstallPersistentSessionBinding(sessionID: replacementID)
+        }
         vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
-        XCTAssertEqual(session.activeAgentSessionID, replacementID, "Never steal a conflicting live binding")
+        await Task.yield()
+        let finalSessionID = await AgentSessionActor.run { session.activeAgentSessionID }
+        XCTAssertEqual(finalSessionID, replacementID, "Never steal a conflicting live binding")
         XCTAssertEqual(fixture.hydrationAttempts.events, hydrationBefore, "No-launch boundary: refused repair must not enter hydration")
         XCTAssertTrue(fixture.providerAttempts.events.isEmpty, "Refused repair must not request a provider")
     }
 
     private func recoverByOpening(
         _ provider: () -> [StableMenuItem], in fixture: Fixture, sessionID: UUID,
-        invalidate: () -> Void
+        invalidate: () async -> Void
     ) async {
         let installed = expectation(description: "Normal binding installer publishes recovery")
         let token = NotificationCenter.default.publisher(for: .agentSessionBindingDidChange)
@@ -2695,7 +2794,7 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
             }
             .prefix(1).sink { _ in installed.fulfill() }
         defer { token.cancel() }
-        invalidate() // Observe before synchronous sidebar publication can remount the entry.
+        await invalidate() // Observe before synchronous sidebar publication can remount the entry.
         _ = provider() // Retained native opening must schedule the preparation itself.
         await fulfillment(of: [installed], timeout: 3)
         await AgentSessionLinkRuntimeBridge.shared.test_settleProjections()
@@ -2706,7 +2805,7 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         let fixture = try await makeFixture(peerCount: 1)
         let otherWindow = try await makeFixture(peerCount: 1)
         try await add(from: 0, to: 1, in: otherWindow)
-        AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
+        await AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
         await AgentSessionLinkRuntimeBridge.shared.test_settleProjections()
         let props = try menuProps(in: fixture)
         let observerEndpoint = try menuProps(in: otherWindow).targetEndpoint
@@ -2714,14 +2813,14 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         let region = try mountedRegion(in: fixture)
         let originalProvider = region.itemsProvider
 
-        AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = true
-        defer { AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = false }
+        await setMenuCatalogUnavailable(true)
+        addTeardownBlock { await self.setMenuCatalogUnavailable(false) }
         let cold = NSMenu.stableMenu(from: originalProvider())
         let coldSubmenu = try XCTUnwrap(cold.items.first { $0.title == AgentOversightUICopy.overseeByTitle }?.submenu)
         XCTAssertEqual(coldSubmenu.items.map(\.title), [AgentOversightUICopy.oversightMenuUnavailableMessage])
 
-        AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = false
-        AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
+        await setMenuCatalogUnavailable(false)
+        await AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
         await AgentSessionLinkRuntimeBridge.shared.test_settleProjections()
         XCTAssertEqual(try menuProps(in: fixture).targetEndpoint, props.targetEndpoint)
         let reopened = NSMenu.stableMenu(from: originalProvider())
@@ -2735,14 +2834,14 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         let fixture = try await makeFixture(peerCount: 1)
         let otherWindow = try await makeFixture(peerCount: 1)
         try await add(from: 0, to: 1, in: otherWindow)
-        AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
+        await AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
         await AgentSessionLinkRuntimeBridge.shared.test_settleMonitorProjectionRefresh()
         let props = try menuProps(in: fixture)
         let peerEndpoint = try menuProps(in: otherWindow).targetEndpoint
         let observer = try XCTUnwrap(props.availableObservers.first { $0.peerEndpoint == peerEndpoint })
         let target = try XCTUnwrap(props.availableTargets.first { $0.peerEndpoint == peerEndpoint })
-        AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = true
-        defer { AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = false }
+        await setMenuCatalogUnavailable(true)
+        addTeardownBlock { await self.setMenuCatalogUnavailable(false) }
 
         var observed = false
         _ = try await open(in: fixture, whileTracking: { root in
@@ -2751,7 +2850,7 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
                 (AgentOversightUICopy.overseeNewTitle, target.menuLabel),
                 (AgentOversightUICopy.overseeByTitle, observer.menuLabel)
             ]
-            AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = false
+            self.setMenuCatalogUnavailableOnPresentation(false)
             for (title, peerLabel) in directions {
                 guard let submenu = root.items.first(where: { $0.title == title })?.submenu else {
                     XCTFail("Missing \(title) submenu")
@@ -2767,12 +2866,12 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
                 let parent = root.items.first { $0.submenu === submenu }
                 XCTAssertNotEqual(parent?.accessibilityValue() as? String, AgentOversightUICopy.oversightMenuUnavailableMessage)
 
-                AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = true
+                self.setMenuCatalogUnavailableOnPresentation(true)
                 updater?.menuNeedsUpdate?(submenu)
                 XCTAssertEqual(submenu.items.map(\.title), [AgentOversightUICopy.oversightMenuUnavailableMessage])
                 XCTAssertFalse(submenu.items[0].isEnabled)
                 XCTAssertEqual(parent?.accessibilityValue() as? String, AgentOversightUICopy.oversightMenuUnavailableMessage)
-                AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = false
+                self.setMenuCatalogUnavailableOnPresentation(false)
                 updater?.menuNeedsUpdate?(submenu)
                 XCTAssertEqual(submenu.items.count { $0.title == peerLabel && $0.isEnabled }, 1)
             }
@@ -2835,8 +2934,8 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
     ) async throws {
         let props = try menuProps(in: fixture)
         let target = try XCTUnwrap(props.availableTargets.first)
-        AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = true
-        defer { AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = false }
+        await setMenuCatalogUnavailable(true)
+        addTeardownBlock { await self.setMenuCatalogUnavailable(false) }
         var observer: SubmenuOpeningObserver?
         var openings = 0
 
@@ -2861,12 +2960,16 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         var attempts = 0
         while openings == 0, attempts < 4 {
             attempts += 1
-            AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = true
+            await setMenuCatalogUnavailable(true)
             await AgentSessionLinkRuntimeBridge.shared.test_settleMonitorProjectionRefresh()
             var driver: Timer?
+            var driverTarget: TimerActionTarget?
             var identityViolation = false
             var retainedObjectsAreValid: (@MainActor () -> Bool)?
-            defer { driver?.invalidate() }
+            defer {
+                driver?.invalidate()
+                withExtendedLifetime(driverTarget) {}
+            }
             _ = try await open(in: fixture, cancelAfterOpening: false, timeout: 5, whileTracking: { root in
                 guard let submenu = root.items.first(where: { $0.title == AgentOversightUICopy.overseeNewTitle })?.submenu else {
                     XCTFail("Missing candidate submenu")
@@ -2891,7 +2994,10 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
                     }
                     return valid
                 }
-                AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = false
+                self.setMenuCatalogUnavailableOnPresentation(false)
+                Task { @AgentSessionActor in
+                    AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = false
+                }
                 let forwarding = SubmenuOpeningObserver(delegate: submenu.delegate)
                 observer = forwarding
                 submenu.delegate = forwarding
@@ -2917,57 +3023,63 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
                 var stallTicks = 0
                 var lastIndex = -2
                 var mayStep = true
-                let timer = Timer(timeInterval: 0.1, repeats: true) { driverTimer in
-                    MainActor.assumeIsolated {
-                        ticks += 1
-                        let stillTracking = fixture.window.stableMenuPresenter.openMenu === root
-                        // Validate object identity even when tracking has just ended or the
-                        // readiness budget expired; those exits must not mask corruption.
-                        guard retainedObjectsAreValid?() == true else {
-                            identityViolation = true
-                            driverTimer.invalidate()
+                let targetObj = TimerActionTarget { driverTimer in
+                    ticks += 1
+                    let stillTracking = fixture.window.stableMenuPresenter.openMenu === root
+                    // Validate object identity even when tracking has just ended or the
+                    // readiness budget expired; those exits must not mask corruption.
+                    guard retainedObjectsAreValid?() == true else {
+                        identityViolation = true
+                        driverTimer.invalidate()
+                        root.cancelTracking()
+                        return
+                    }
+                    guard openings == 0, stillTracking, attempt == attempts, ticks <= 40 else {
+                        driverTimer.invalidate()
+                        if openings == 0, stillTracking {
                             root.cancelTracking()
-                            return
                         }
-                        guard openings == 0, stillTracking, attempt == attempts, ticks <= 40 else {
-                            driverTimer.invalidate()
-                            if openings == 0, stillTracking {
-                                root.cancelTracking()
-                            }
-                            return
-                        }
-                        // Missing/replaced objects are invariant violations, not AppKit input
-                        // readiness. Record them irreversibly before ending this tracking loop.
-                        guard retainedIdentityIsValid(),
-                              let targetIndex = root.items.firstIndex(where: { $0.submenu === submenuBox.submenu })
-                        else {
-                            identityViolation = true
-                            driverTimer.invalidate()
-                            root.cancelTracking()
-                            return
-                        }
-                        let highlightedIndex = root.highlightedItem.flatMap { item in root.items.firstIndex { $0 === item } } ?? -1
-                        if highlightedIndex != lastIndex {
-                            lastIndex = highlightedIndex
-                            stallTicks = 0
+                        return
+                    }
+                    // Missing/replaced objects are invariant violations, not AppKit input
+                    // readiness. Record them irreversibly before ending this tracking loop.
+                    guard retainedIdentityIsValid(),
+                          let targetIndex = root.items.firstIndex(where: { $0.submenu === submenuBox.submenu })
+                    else {
+                        identityViolation = true
+                        driverTimer.invalidate()
+                        root.cancelTracking()
+                        return
+                    }
+                    let highlightedIndex = root.highlightedItem.flatMap { item in root.items.firstIndex { $0 === item } } ?? -1
+                    if highlightedIndex != lastIndex {
+                        lastIndex = highlightedIndex
+                        stallTicks = 0
+                        mayStep = true
+                    } else {
+                        stallTicks += 1
+                        if stallTicks >= 4 {
                             mayStep = true
-                        } else {
-                            stallTicks += 1
-                            if stallTicks >= 4 {
-                                mayStep = true
-                            }
-                        }
-                        if highlightedIndex == targetIndex {
-                            postKey(124, character: "\u{F703}")
-                        } else if stallTicks >= 6 {
-                            postKey(123, character: "\u{F702}")
-                            stallTicks = 0
-                        } else if mayStep {
-                            postKey(125, character: "\u{F701}")
-                            mayStep = false
                         }
                     }
+                    if highlightedIndex == targetIndex {
+                        postKey(124, character: "\u{F703}")
+                    } else if stallTicks >= 6 {
+                        postKey(123, character: "\u{F702}")
+                        stallTicks = 0
+                    } else if mayStep {
+                        postKey(125, character: "\u{F701}")
+                        mayStep = false
+                    }
                 }
+                driverTarget = targetObj
+                let timer = Timer(
+                    timeInterval: 0.1,
+                    target: targetObj,
+                    selector: #selector(TimerActionTarget.tick(_:)),
+                    userInfo: nil,
+                    repeats: true
+                )
                 driver = timer
                 RunLoop.main.add(timer, forMode: .common)
                 if let afterDriverStarted {
@@ -2991,7 +3103,7 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
                 // main run loop does not dequeue NSApplication's event queue, so drain and
                 // discard pending key events before letting the run loop settle.
                 while NSApp.nextEvent(matching: .keyDown, until: .distantPast, inMode: .default, dequeue: true) != nil {}
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+                drainMainRunLoop(seconds: 0.4)
             }
             if identityViolation {
                 throw NativeSubmenuTrackingError.identityChanged
@@ -3010,8 +3122,8 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
             let originalTitles = menu.items.map(\.title)
             // Exercise the real presentation publication boundary synchronously inside tracking.
             // No fake row/builder input: the initial menu came from the real bridge grant above.
-            AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = true
-            defer { AgentSessionLinkRuntimeBridge.shared.test_menuCatalogUnavailable = false }
+            self.setMenuCatalogUnavailableOnPresentation(true)
+            defer { self.setMenuCatalogUnavailableOnPresentation(false) }
             fixture.host.rootView = self.sidebar(for: fixture.state, tabID: fixture.tabs[0].id)
             fixture.host.layoutSubtreeIfNeeded()
             XCTAssertNil(fixture.vm.agentSidebarOversightMenuProps(
@@ -3108,23 +3220,29 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         XCTAssertEqual(switched, .switched)
         state.promptManager.loadComposeTabsFromWorkspace(workspace)
         let vm = state.agentModeViewModel
+        await vm.test_ensureRuntimeBootstrapped()
         await vm.handleWorkspaceSwitch(workspace)
         vm.test_setCurrentTabIDOverride(tabs[0].id)
         _ = await vm.ensureSessionReady(tabID: tabs[0].id)
         XCTAssertEqual(vm.sidebarRuntimeWorkspaceID, workspace.id)
         for tab in tabs {
-            let session = vm.session(for: tab.id)
-            _ = vm.test_installPersistentSessionBinding(sessionID: tab.activeAgentSessionID, on: session, updateWorkspaceMetadata: true)
-            session.hasLoadedPersistedState = true
-            if tab.activeAgentSessionID != nil {
-                XCTAssertNotNil(session.operationAdmissionFailureMessage)
-                // Hosted menu fixtures begin with an existing restored conversation.
-                session.recordRestorationAuthoritative(.persistedPayloadApplied)
-                _ = try XCTUnwrap(
-                    session.permitsBoundOperationAndSave ? session : nil,
-                    "Hosted menu participants must be restored before installing grants"
-                )
-                session.items = [AgentChatItem(kind: .user, text: "Hosted fixture message")]
+            let session = await vm.session(for: tab.id)
+            _ = await vm.test_installPersistentSessionBinding(sessionID: tab.activeAgentSessionID, on: session, updateWorkspaceMetadata: true)
+            try await AgentSessionActor.run {
+                session.hasLoadedPersistedState = true
+                if tab.activeAgentSessionID != nil {
+                    XCTAssertNotNil(session.operationAdmissionFailureMessage)
+                    // Hosted menu fixtures begin with an existing restored conversation.
+                    session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    _ = try XCTUnwrap(
+                        session.permitsBoundOperationAndSave ? session : nil,
+                        "Hosted menu participants must be restored before installing grants"
+                    )
+                    session.items = [AgentChatItem(kind: .user, text: "Hosted fixture message")]
+                }
+            }
+            if let snapshot = await vm.runtimeHost.w25_tabSessionSnapshot(forTabID: tab.id) {
+                vm.w25_applyTabSessionSnapshot(snapshot)
             }
         }
         WindowStatesManager.shared.registerWindowState(state)
@@ -3202,32 +3320,50 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         let region = try mountedRegion(in: fixture)
         let finished = expectation(description: "Native tracking observed and intentionally ended")
         var tracked: NSMenu?
-        let ended = NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { note in
-            MainActor.assumeIsolated {
-                guard let menu = note.object as? NSMenu, menu === tracked else { return }
-                finished.fulfill()
-            }
+        var callbackTimerTarget: TimerActionTarget?
+        let endedObserver = NotificationActionObserver { note in
+            guard let menu = note.object as? NSMenu, menu === tracked else { return }
+            finished.fulfill()
         }
-        defer { NotificationCenter.default.removeObserver(ended) }
-        let token = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
-            MainActor.assumeIsolated {
-                guard let menu = note.object as? NSMenu, menu === fixture.window.stableMenuPresenter.openMenu else { return }
-                tracked = menu
-                let timer = Timer(timeInterval: 0.05, repeats: false) { _ in
-                    MainActor.assumeIsolated {
-                        whileTracking?(menu)
-                        if cancelAfterOpening {
-                            // Cancellation requests the end of tracking; it does not complete it.
-                            // The run-loop presenter keeps MainActor work live, so resuming here
-                            // can race menu teardown or a second opening. Wait for didEndTracking.
-                            menu.cancelTracking()
-                        }
-                    }
+        NotificationCenter.default.addObserver(
+            endedObserver,
+            selector: #selector(NotificationActionObserver.handle(_:)),
+            name: NSMenu.didEndTrackingNotification,
+            object: nil
+        )
+        defer { NotificationCenter.default.removeObserver(endedObserver) }
+        let beginObserver = NotificationActionObserver { note in
+            guard let menu = note.object as? NSMenu, menu === fixture.window.stableMenuPresenter.openMenu else { return }
+            tracked = menu
+            let targetObj = TimerActionTarget { _ in
+                whileTracking?(menu)
+                if cancelAfterOpening {
+                    // Cancellation requests the end of tracking; it does not complete it.
+                    // The run-loop presenter keeps MainActor work live, so resuming here
+                    // can race menu teardown or a second opening. Wait for didEndTracking.
+                    menu.cancelTracking()
                 }
-                RunLoop.main.add(timer, forMode: .common)
             }
+            callbackTimerTarget = targetObj
+            let timer = Timer(
+                timeInterval: 0.05,
+                target: targetObj,
+                selector: #selector(TimerActionTarget.tick(_:)),
+                userInfo: nil,
+                repeats: false
+            )
+            RunLoop.main.add(timer, forMode: .common)
         }
-        defer { NotificationCenter.default.removeObserver(token) }
+        NotificationCenter.default.addObserver(
+            beginObserver,
+            selector: #selector(NotificationActionObserver.handle(_:)),
+            name: NSMenu.didBeginTrackingNotification,
+            object: nil
+        )
+        defer {
+            NotificationCenter.default.removeObserver(beginObserver)
+            withExtendedLifetime(callbackTimerTarget) {}
+        }
         if opening == .accessibility {
             XCTAssertTrue(region.accessibilityPerformShowMenu())
         } else {
@@ -3278,9 +3414,14 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
 /// as the menu is open (Sentry REPOPROMPT-16N).
 @MainActor
 final class StableMenuDeferredPresentationTests: XCTestCase {
-    @MainActor
-    private final class Flag {
-        var isSet = false
+    private final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+
+        var isSet: Bool {
+            get { lock.withLock { value } }
+            set { lock.withLock { value = newValue } }
+        }
     }
 
     /// Posts a main-queue block that sets the returned flag — the same path MainActor
@@ -3288,7 +3429,7 @@ final class StableMenuDeferredPresentationTests: XCTestCase {
     private func postMainQueueSentinel() -> Flag {
         let flag = Flag()
         DispatchQueue.main.async {
-            MainActor.assumeIsolated { flag.isSet = true }
+            flag.isSet = true
         }
         return flag
     }

@@ -1,9 +1,10 @@
 #if DEBUG
     import Foundation
+    import RepoPromptAgentProviderContracts
     import XCTest
     @_spi(TestSupport) @testable import RepoPromptApp
 
-    @MainActor
+    @AgentSessionActor
     final class AgentToolCorrelationIndexTests: XCTestCase {
         func testIncrementalMutationAndFullReplacementKeepCorrelationIndexesAligned() throws {
             let session = AgentModeViewModel.TabSession(tabID: UUID())

@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkStopTransactionTests: XCTestCase {
     private struct Fixture {
         let viewModel: AgentModeViewModel
@@ -16,60 +17,82 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
 
     private var retainedFixtures: [(AgentModeViewModel, WorkspaceManagerViewModel)] = []
 
-    override func tearDown() {
+    override func tearDown() async throws {
         retainedFixtures.removeAll()
-        super.tearDown()
+        try await super.tearDown()
     }
 
-    private func makeFixture() throws -> Fixture {
-        let tabID = UUID()
-        let files = WorkspaceFilesViewModel()
-        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
-        let api = APISettingsViewModel(
-            aiQueriesService: AIQueriesService(keyManager: keys),
-            keyManager: keys, loadStoredDataOnInit: false
-        )
-        let prompt = PromptViewModel(
-            fileManager: files, apiSettingsViewModel: api, windowID: -1,
-            settingsManager: WindowSettingsManager(windowID: -1)
-        )
-        let manager = WorkspaceManagerViewModel(
-            fileManager: files, promptViewModel: prompt,
-            performInitialWorkspaceActivation: false
-        )
-        let workspace = WorkspaceModel(
-            name: "Stop target", repoPaths: [], ephemeralFlag: true,
-            composeTabs: [ComposeTabState(id: tabID)], activeComposeTabID: tabID
-        )
-        manager.workspaces = [workspace]
-        manager.activeWorkspace = workspace
-        let viewModel = AgentModeViewModel(
-            testWindowID: 1,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                LifecycleNoopCodexController(recorder: LifecycleRecorder())
-            },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
-        )
-        retainedFixtures.append((viewModel, manager))
-        viewModel.workspaceManager = manager
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        viewModel.test_setAgentSessionSaver { _, _, _ in
-            URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("\(UUID().uuidString).json")
+    private func syncSnapshots(_ viewModel: AgentModeViewModel) async {
+        let snapshots = viewModel.test_runtimeHost.w25_refreshAllSnapshotCaches()
+        await MainActor.run {
+            viewModel.w25_applyAllTabSessionSnapshots(snapshots)
         }
-        let session = viewModel.session(for: tabID)
+    }
+
+    private func storeDraft(_ viewModel: AgentModeViewModel, tabID: UUID, _ text: String) {
+        viewModel.test_runtimeHost.w25StoreDraftText(
+            tabID: tabID, text: text, acknowledgingThrough: 0, publish: { _, _ in }
+        )
+    }
+
+    private func makeFixture() async throws -> Fixture {
+        let tabID = UUID()
+        let (viewModel, manager): (AgentModeViewModel, WorkspaceManagerViewModel) = await MainActor.run {
+            let files = WorkspaceFilesViewModel()
+            let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            let api = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys),
+                keyManager: keys, loadStoredDataOnInit: false
+            )
+            let prompt = PromptViewModel(
+                fileManager: files, apiSettingsViewModel: api, windowID: -1,
+                settingsManager: WindowSettingsManager(windowID: -1)
+            )
+            let manager = WorkspaceManagerViewModel(
+                fileManager: files, promptViewModel: prompt,
+                performInitialWorkspaceActivation: false
+            )
+            let workspace = WorkspaceModel(
+                name: "Stop target", repoPaths: [], ephemeralFlag: true,
+                composeTabs: [ComposeTabState(id: tabID)], activeComposeTabID: tabID
+            )
+            manager.workspaces = [workspace]
+            manager.activeWorkspace = workspace
+            let viewModel = AgentModeViewModel(
+                testWindowID: 1,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true }
+            )
+            viewModel.workspaceManager = manager
+            viewModel.test_setCurrentTabIDOverride(tabID)
+            viewModel.test_setAgentSessionSaver { _, _, _ in
+                URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("\(UUID().uuidString).json")
+            }
+            return (viewModel, manager)
+        }
+        retainedFixtures.append((viewModel, manager))
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let session = await viewModel.session(for: tabID)
         session.selectedAgent = .claudeCode
         session.hasLoadedPersistedState = true
         // Stop owns cancellation, not creation. Start this fixture at an explicitly restored binding.
         let sessionID = UUID()
-        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+        let installedBinding = await viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, updateWorkspaceMetadata: true
-        ))
+        )
+        _ = try XCTUnwrap(installedBinding)
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        let candidate = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
-            tabID: tabID, sessionID: sessionID, tabName: "Stop target", isWindowClosing: false
-        ))
+        await syncSnapshots(viewModel)
+        let maybeCandidate = await MainActor.run {
+            viewModel.agentSessionLinkCandidate(
+                tabID: tabID, sessionID: sessionID, tabName: "Stop target", isWindowClosing: false
+            )
+        }
+        let candidate = try XCTUnwrap(maybeCandidate)
         return Fixture(viewModel: viewModel, tabID: tabID, session: session, candidate: candidate)
     }
 
@@ -77,15 +100,15 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         _ fixture: Fixture,
         teardownDeadlineSeconds: TimeInterval = 1,
         auditDeadlineSeconds: TimeInterval = 1,
-        deadlineSleep: (@MainActor (TimeInterval) async -> Void)? = nil,
-        beforeCleanupTask: @escaping @MainActor () -> Void = {},
-        commitAuthorization: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome = { .committed }
+        deadlineSleep: (@AgentSessionActor (TimeInterval) async -> Void)? = nil,
+        beforeCleanupTask: @escaping @AgentSessionActor () -> Void = {},
+        commitAuthorization: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome = { .committed }
     ) async -> AgentSessionLinkStopTransactionOutcome {
         let observer = DomainAgentSessionLinkEndpointIdentity(
             windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
             persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
         )
-        return await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformStop(
+        return await fixture.viewModel.test_linkExecution.agentSessionLinkPerformStop(
             to: fixture.candidate,
             request: AgentSessionLinkStopRequest(
                 requestID: UUID(), linkID: UUID(), linkGeneration: 1,
@@ -113,7 +136,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         weak var scope: AgentSessionRuntimeStore.Scope?
         weak var execution: AgentModeRunService?
         func prepareRetainedScope() async throws {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: fixture.candidate.sessionID) else {
                 throw AgentSessionRuntimeStore.CommandRejection.staleWriter
             }
@@ -140,11 +163,12 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testClaimedStopKeepsExactExecutionAndWriterThroughRetirement() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: fixture.candidate.sessionID) else {
             return XCTFail("Expected the exact runtime writer")
         }
-        XCTAssertTrue(writer.scope.execution === fixture.viewModel.test_initializeRunService())
+        let initializedExecution = await fixture.viewModel.test_initializeRunService()
+        XCTAssertTrue(writer.scope.execution === initializedExecution)
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "retiring-stop-writer")
@@ -158,14 +182,14 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertEqual(receipt.result, .stopped)
         XCTAssertEqual(receipt.auditStatus, .persisted)
         XCTAssertEqual(fixture.session.runState, .cancelled)
-        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.pendingStopEffects.isEmpty)
+        XCTAssertTrue(fixture.viewModel.test_linkExecution.pendingStopEffects.isEmpty)
         XCTAssertTrue(writer.isCurrent)
         XCTAssertTrue(writer.scope.releaseWriterClaimsAfterDrain())
         XCTAssertFalse(writer.isCurrent)
     }
 
     func testIdleTargetRetainsNoopWithoutRowOrMutation() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let before = fixture.session.items.count
         let outcome = await stop(fixture)
         guard case let .settled(receipt) = outcome else { return XCTFail("expected receipt") }
@@ -178,7 +202,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
 
     func testSelfCompactHoldRejectsStopBeforeAndAfterAuthorizationWithoutMutation() async throws {
         for holdAtCommit in [false, true] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             let hold = AgentSelfCompactState(active: AgentSelfCompactAttempt(
                 idempotencyKey: "stop-hold", note: "Continue the current task.", phase: .acpSettling
             ))
@@ -201,7 +225,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testParkedSelfCompactNoteDoesNotBlockIdleStopOrSpendTheNote() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let parked = AgentSelfCompactState(active: AgentSelfCompactAttempt(
             idempotencyKey: "stop-parked", note: "Continue the current task.", phase: .parked
         ))
@@ -212,7 +236,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testManagedStopEndsTheOriginatingTurnThatScheduledSelfCompaction() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         let runID = UUID()
         fixture.session.installRunID(runID)
@@ -241,7 +265,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testManagedStopEndsAContinuationTurnWhoseNoteSendStarted() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "self-compact-note-stop-test")
@@ -261,7 +285,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testHeldWakeCannotDispatchAfterIdleStop() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let heldFence = AgentRunStartStopFence(session: fixture.session)
         let wakeID = UUID()
         fixture.session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
@@ -276,21 +300,21 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertEqual(receipt.result, .notRunning)
         XCTAssertFalse(heldFence.permitsStart(of: fixture.session))
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.phase, .cancelledBeforeDispatch)
-        XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(
+        XCTAssertFalse(fixture.viewModel.test_linkExecution.agentSessionLinkAcquirePhysicalDispatch(
             for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)
         ), "the held wake must never reach a provider call")
     }
 
     func testIdleStopInvalidatesUnmodeledDeferredStartFence() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let deferredFence = AgentRunStartStopFence(session: fixture.session)
         guard case let .settled(receipt) = await stop(fixture) else { return XCTFail("expected receipt") }
         XCTAssertEqual(receipt.result, .notRunning)
         XCTAssertFalse(deferredFence.permitsStart(of: fixture.session))
     }
 
-    func testManagedStopGateSuppressesPublishedSendReadiness() throws {
-        let fixture = try makeFixture()
+    func testManagedStopGateSuppressesPublishedSendReadiness() async throws {
+        let fixture = try await makeFixture()
         func snapshot() -> DomainAgentSessionObservationSnapshot {
             AgentModeViewModel.observationSnapshot(
                 for: fixture.session, candidate: fixture.candidate, subagentCounts: (running: 0, finished: 0)
@@ -309,52 +333,68 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testCancellingPresentedSteerPreservesExistingRunAndRestoresOnlyOnce() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let vm = fixture.viewModel
         fixture.session.installRunID(UUID())
         let ownership = fixture.session.beginRunAttempt(source: "existing-steer-target")
         fixture.session.runState = .running
-        vm.storeDraftText(for: fixture.tabID, "unsent steer")
-        let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session))
+        storeDraft(vm, tabID: fixture.tabID, "unsent steer")
+        await syncSnapshots(vm)
+        let maybeTarget = await MainActor.run { vm.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session) }
+        let target = try XCTUnwrap(maybeTarget)
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "unsent steer")
-        guard case let .claimed(claim) = vm.claimComposerSubmitForImmediatePresentation(attempt) else { return XCTFail("Expected presented steer") }
+        let claimResult = await vm.claimComposerSubmitForImmediatePresentation(attempt)
+        guard case let .claimed(claim) = claimResult else { return XCTFail("Expected presented steer") }
         let stopGeneration = fixture.session.stopState.cancellationGeneration
-        vm.storeDraftText(for: fixture.tabID, "new typing")
-        vm.cancelPresentedComposerSubmission(id: attempt.id)
+        storeDraft(vm, tabID: fixture.tabID, "new typing")
+        await MainActor.run { vm.cancelPresentedComposerSubmission(id: attempt.id) }
+        try await AsyncTestWait.waitUntil("presented steer withdrawn") {
+            claim.cancellation.isWithdrawn
+        }
         XCTAssertTrue(claim.cancellation.isWithdrawn)
         XCTAssertEqual(fixture.session.stopState.cancellationGeneration, stopGeneration)
         XCTAssertEqual(fixture.session.activeRunOwnership, ownership)
         XCTAssertEqual(fixture.session.runState, .running)
         XCTAssertEqual(fixture.session.draftText, "unsent steer\nnew typing")
-        guard case .blocked = await vm.executePresentedComposerSubmitAttempt(text: "unsent steer", claim: claim) else { return XCTFail("Cancelled steer dispatched") }
+        let executionResult = await vm.executePresentedComposerSubmitAttempt(text: "unsent steer", claim: claim)
+        guard case .blocked = executionResult else { return XCTFail("Cancelled steer dispatched") }
         XCTAssertEqual(fixture.session.draftText, "unsent steer\nnew typing")
         XCTAssertTrue(fixture.session.items.isEmpty)
         fixture.session.runState = .cancelled
     }
 
     func testManagedStopWithdrawsPresentedComposerButWaitsForItsProducer() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let vm = fixture.viewModel
-        vm.storeDraftText(for: fixture.tabID, "unsent draft")
-        let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session))
+        storeDraft(vm, tabID: fixture.tabID, "unsent draft")
+        await syncSnapshots(vm)
+        let maybeTarget = await MainActor.run { vm.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session) }
+        let target = try XCTUnwrap(maybeTarget)
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "unsent draft")
-        guard case let .claimed(claim) = vm.claimComposerSubmitForImmediatePresentation(attempt) else { return XCTFail("Expected presented claim") }
+        let claimResult = await vm.claimComposerSubmitForImmediatePresentation(attempt)
+        guard case let .claimed(claim) = claimResult else { return XCTFail("Expected presented claim") }
         XCTAssertTrue(claim.cancellation.beginExecution())
-        XCTAssertEqual(vm.composerRunCancelTarget(tabID: fixture.tabID)?.expectedPendingComposerAttemptID, attempt.id)
-        vm.storeDraftText(for: fixture.tabID, "new typing")
+        await syncSnapshots(vm)
+        let expectedAttemptID = await MainActor.run { vm.composerRunCancelTarget(tabID: fixture.tabID)?.expectedPendingComposerAttemptID }
+        XCTAssertEqual(expectedAttemptID, attempt.id)
+        storeDraft(vm, tabID: fixture.tabID, "new typing")
         let producerGate = AgentSessionLinkStopSignal<Void>()
         let producer = Task {
             await producerGate.value()
-            vm.releaseComposerSubmitClaim(claim)
+            _ = await vm.releaseComposerSubmitClaim(claim)
         }
         let stopping = Task { await stop(fixture, teardownDeadlineSeconds: 60) }
-        try await AsyncTestWait.waitUntil("composer withdrawn by managed Stop") { claim.cancellation.isWithdrawn }
+        try await AsyncTestWait.waitUntil("composer withdrawn by managed Stop") {
+            guard claim.cancellation.isWithdrawn else { return false }
+            return await MainActor.run { vm.ui.composer.pendingSubmissions[attempt.id] == nil }
+        }
         XCTAssertEqual(fixture.session.draftText, "unsent draft\nnew typing")
-        XCTAssertNil(vm.ui.composer.pendingSubmissions[attempt.id])
+        let pendingSubmission = await MainActor.run { vm.ui.composer.pendingSubmissions[attempt.id] }
+        XCTAssertNil(pendingSubmission)
         XCTAssertNil(fixture.session.activeRunOwnership)
         XCTAssertNil(fixture.session.lastTerminalCommitRevision)
         XCTAssertFalse(claim.cancellation.isFinalized)
-        XCTAssertFalse(vm.linkExecutionRuntime.pendingStopEffects.isEmpty)
+        XCTAssertFalse(vm.test_linkExecution.pendingStopEffects.isEmpty)
         producerGate.finish(())
         await producer.value
         guard case let .settled(receipt) = await stopping.value else { return XCTFail("Expected Stop receipt") }
@@ -362,15 +402,17 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertEqual(receipt.teardownCompleted, true)
         XCTAssertEqual(receipt.resultingRunState, "pending_start_withdrawn")
         XCTAssertEqual(fixture.session.draftText, "unsent draft\nnew typing")
-        XCTAssertTrue(vm.linkExecutionRuntime.pendingStopEffects.isEmpty)
+        XCTAssertTrue(vm.test_linkExecution.pendingStopEffects.isEmpty)
     }
 
     func testPendingComposerStopTimeoutDoesNotAcknowledgeProducerDrain() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let vm = fixture.viewModel
-        let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session))
+        let maybeTarget = await MainActor.run { vm.makeComposerSubmitTarget(tabID: fixture.tabID, session: fixture.session) }
+        let target = try XCTUnwrap(maybeTarget)
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "")
-        guard case let .claimed(claim) = vm.claimComposerSubmitAttempt(attempt) else { return XCTFail("Expected claim") }
+        let claimResult = await vm.claimComposerSubmitAttempt(attempt)
+        guard case let .claimed(claim) = claimResult else { return XCTFail("Expected claim") }
         let deadline = AgentSessionLinkStopSignal<Void>()
         let stopping = Task { await stop(fixture, deadlineSleep: { _ in await deadline.value() }) }
         try await AsyncTestWait.waitUntil("composer withdrawn before deadline") { claim.cancellation.isWithdrawn }
@@ -379,8 +421,8 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertEqual(receipt.result, .stopFailed)
         XCTAssertEqual(receipt.teardownCompleted, false)
         XCTAssertFalse(claim.cancellation.isFinalized)
-        XCTAssertFalse(vm.linkExecutionRuntime.pendingStopEffects.isEmpty)
-        let runtime = vm.linkExecutionRuntime
+        XCTAssertFalse(vm.test_linkExecution.pendingStopEffects.isEmpty)
+        let runtime = vm.test_linkExecution
         let sibling = AgentTabSession(tabID: UUID())
         let siblingGate = TestReleaseFence(name: "sibling Stop effect")
         let siblingEffectID = UUID()
@@ -390,9 +432,9 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
             withExtendedLifetime(sibling) {}
         }
         runtime.pendingStopEffects[siblingEffectID] = .init(sessionIdentity: ObjectIdentifier(sibling), task: siblingEffect)
-        addTeardownBlock { @MainActor in
+        addTeardownBlock { @AgentSessionActor in
             siblingGate.release()
-            vm.releaseComposerSubmitClaim(claim)
+            _ = await vm.releaseComposerSubmitClaim(claim)
             await runtime.drainPendingStopEffects()
         }
         guard await siblingGate.waitUntilEntered() else { return }
@@ -408,7 +450,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         await fulfillment(of: [replacementJoined], timeout: 3)
         guard replacementFinished else {
             siblingGate.release()
-            vm.releaseComposerSubmitClaim(claim)
+            _ = await vm.releaseComposerSubmitClaim(claim)
             await replacementWaiter.value
             return
         }
@@ -425,7 +467,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         waiter.cancel()
         await fulfillment(of: [entered], timeout: 3)
         XCTAssertFalse(drained, "Cancellation of the waiter cannot acknowledge producer drain")
-        vm.releaseComposerSubmitClaim(claim)
+        _ = await vm.releaseComposerSubmitClaim(claim)
         await fulfillment(of: [completed], timeout: 3)
         if !drained { siblingGate.release() }
         await waiter.value
@@ -438,7 +480,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testPendingStartWithdrawsWithoutSyntheticTerminalRun() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .completed
         fixture.session.mcpFollowUpRunPending = true
         fixture.session.pendingInstructions = ["the user's queued instruction"]
@@ -462,8 +504,8 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testManagedPendingContentIsDroppedNotRestoredAsUserDraft() async throws {
-        let fixture = try makeFixture()
-        fixture.viewModel.storeDraftText(for: fixture.tabID, "the user's own draft")
+        let fixture = try await makeFixture()
+        storeDraft(fixture.viewModel, tabID: fixture.tabID, "the user's own draft")
         fixture.session.mcpFollowUpRunPending = true
         fixture.session.pendingInstructions = [.providerOnly(AgentSessionLinkMessageEnvelope.render(
             sourceSessionID: UUID(), sourceName: "Overseer", linkID: UUID(),
@@ -479,13 +521,13 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         let outcome = await stop(fixture)
         guard case let .settled(receipt) = outcome else { return XCTFail("expected receipt") }
         XCTAssertEqual(receipt.result, .stopped)
-        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.tabID), "the user's own draft")
-        XCTAssertFalse(fixture.viewModel.draftRuntime.text(for: fixture.tabID).contains("overseer-only"))
+        XCTAssertEqual(fixture.viewModel.test_drafts.text(for: fixture.tabID), "the user's own draft")
+        XCTAssertFalse(fixture.viewModel.test_drafts.text(for: fixture.tabID).contains("overseer-only"))
         XCTAssertTrue(fixture.session.pendingClaudeSteeringInstructions.isEmpty)
     }
 
     func testActiveRunUsesCancellationSpineAndAttributedFactRow() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "overseer-stop-test")
@@ -498,7 +540,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testTimedOutOldBindingGateDoesNotWedgeStopAfterInPlaceRebind() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         let oldBinding = try XCTUnwrap(fixture.session.persistentSessionBindingIdentity)
         let oldStopID = UUID()
         XCTAssertTrue(fixture.session.stopState.claimManagedStop(id: oldStopID, binding: oldBinding))
@@ -513,10 +555,14 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertFalse(fixture.session.permitsBoundOperationAndSave, "The old binding's hydration must not transfer to its successor")
         fixture.session.recordRestorationAuthoritative(.persistedPayloadApplied)
         XCTAssertTrue(fixture.session.permitsBoundOperationAndSave, "Stop targets the explicitly restored successor")
-        let reboundCandidate = try XCTUnwrap(fixture.viewModel.agentSessionLinkCandidate(
-            tabID: fixture.tabID, sessionID: fixture.candidate.sessionID,
-            tabName: "Stop target", isWindowClosing: false
-        ))
+        await syncSnapshots(fixture.viewModel)
+        let maybeReboundCandidate = await MainActor.run {
+            fixture.viewModel.agentSessionLinkCandidate(
+                tabID: fixture.tabID, sessionID: fixture.candidate.sessionID,
+                tabName: "Stop target", isWindowClosing: false
+            )
+        }
+        let reboundCandidate = try XCTUnwrap(maybeReboundCandidate)
         let rebound = Fixture(
             viewModel: fixture.viewModel, tabID: fixture.tabID,
             session: fixture.session, candidate: reboundCandidate
@@ -531,11 +577,11 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testSuccessfulStopRetainsResultWhenAuditSaveFails() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "stop-save-failure")
-        fixture.viewModel.test_setAgentSessionSaver { _, _, _ in
+        fixture.viewModel.test_persistence.saver = { _, _, _ in
             throw NSError(domain: "StopAuditFailure", code: 1)
         }
         let outcome = await stop(fixture)
@@ -551,7 +597,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testTeardownReleasedBeforeDeadlineReturnsStoppedWithCompletedCleanup() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         let ownership = fixture.session.beginRunAttempt(source: "stop-teardown-before-deadline")
@@ -564,7 +610,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
                 await release.value()
             }
         }
-        addTeardownBlock {
+        addTeardownBlock { @AgentSessionActor in
             release.finish(())
             deadline.finish(())
         }
@@ -589,7 +635,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testTeardownDeadlineReportsStoppedAndKeepsExecutingCleanupClaimed() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         let ownership = fixture.session.beginRunAttempt(source: "stop-teardown-after-deadline")
@@ -602,7 +648,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
                 await release.value()
             }
         }
-        addTeardownBlock {
+        addTeardownBlock { @AgentSessionActor in
             release.finish(())
             deadline.finish(())
         }
@@ -662,7 +708,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testSecondUserStopRetiresStartedTimedOutTeardownGate() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         let ownership = fixture.session.beginRunAttempt(source: "started-wedged-stop")
@@ -675,7 +721,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
                 await release.value()
             }
         }
-        addTeardownBlock {
+        addTeardownBlock { @AgentSessionActor in
             release.finish(())
             deadline.finish(())
         }
@@ -702,7 +748,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     /// settled; it must still recover a wedged managed-Stop gate after the deadline, and never
     /// before it while cleanup is executing.
     func testComposerStopTargetRetiresTimedOutTeardownGateOnlyAfterDeadline() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         let ownership = fixture.session.beginRunAttempt(source: "composer-stop-wedged")
@@ -722,7 +768,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
                 await release.value()
             }
         }
-        addTeardownBlock {
+        addTeardownBlock { @AgentSessionActor in
             release.finish(())
             deadline.finish(())
         }
@@ -757,7 +803,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testParkedInputCancelRefusesReusedRequestIDFromReplacementTransport() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .waitingForUser
         fixture.session.installRunID(UUID())
         let ownership = fixture.session.beginRunAttempt(source: "parked-input-reconnect")
@@ -779,15 +825,16 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testAuditRebindDuringSaveCannotClaimOriginalRowPersisted() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "stop-audit-rebind")
-        fixture.viewModel.test_setAgentSessionSaver { agentSession, _, _ in
+        fixture.viewModel.test_persistence.saver = { agentSession, _, _ in
             if agentSession.toLiveItems().contains(where: { $0.text == AgentChatItem.overseerRunStoppedText }) {
-                XCTAssertNotNil(fixture.viewModel.test_installPersistentSessionBinding(
+                let rebound = await fixture.viewModel.test_installPersistentSessionBinding(
                     sessionID: UUID(), on: fixture.session, updateWorkspaceMetadata: true
-                ))
+                )
+                XCTAssertNotNil(rebound)
             }
             return URL(fileURLWithPath: NSTemporaryDirectory())
                 .appendingPathComponent("\(UUID().uuidString).json")
@@ -799,20 +846,20 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testAuditDeadlineRetainsUnknownWithoutRepeatingCancellation() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "stop-save-timeout")
         let saveEntered = AgentSessionLinkStopSignal<Void>()
         let saveRelease = AgentSessionLinkStopSignal<Void>()
         let deadline = AgentSessionLinkStopSignal<Void>()
-        fixture.viewModel.test_setAgentSessionSaver { _, _, _ in
+        fixture.viewModel.test_persistence.saver = { _, _, _ in
             saveEntered.finish(())
             await saveRelease.value()
             return URL(fileURLWithPath: NSTemporaryDirectory())
                 .appendingPathComponent("\(UUID().uuidString).json")
         }
-        addTeardownBlock {
+        addTeardownBlock { @AgentSessionActor in
             saveRelease.finish(())
             deadline.finish(())
         }
@@ -840,7 +887,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testSecondUserStopForceRetiresUnclaimedTerminalGate() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "wedged-stop-gate")
@@ -870,8 +917,8 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
     }
 
-    func testCleanupDeadlineNeverUnclaimsAnExecutingTeardown() throws {
-        let fixture = try makeFixture()
+    func testCleanupDeadlineNeverUnclaimsAnExecutingTeardown() async throws {
+        let fixture = try await makeFixture()
         let binding = try XCTUnwrap(fixture.session.persistentSessionBindingIdentity)
         let stopID = UUID()
         XCTAssertTrue(fixture.session.stopState.claimManagedStop(id: stopID, binding: binding))
@@ -883,11 +930,12 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testLocalStopWithdrawsQueuesAfterRealCompletedTerminalRevision() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "completed-before-local-stop")
-        await fixture.viewModel.runService.test_publishNaturalCompletion(fixture.session)
+        let runService = try XCTUnwrap(fixture.viewModel.test_execution)
+        await runService.test_publishNaturalCompletion(fixture.session)
         let revision = try XCTUnwrap(fixture.session.lastTerminalCommitRevision)
         XCTAssertEqual(revision.terminalState, .completed)
         fixture.session.pendingInstructions = ["queued local follow-up"]
@@ -908,14 +956,15 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testNaturalCompletionAfterCancellationAdmissionSettlesNotRunning() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "natural-completion-after-admission")
-        fixture.viewModel.runService.testBeforeCancellationCommit = { session in
-            await fixture.viewModel.runService.test_publishNaturalCompletion(session)
+        let runService = try XCTUnwrap(fixture.viewModel.test_execution)
+        runService.testBeforeCancellationCommit = { session in
+            await runService.test_publishNaturalCompletion(session)
         }
-        defer { fixture.viewModel.runService.testBeforeCancellationCommit = nil }
+        defer { runService.testBeforeCancellationCommit = nil }
         guard case let .settled(receipt) = await stop(fixture) else { return XCTFail("expected receipt") }
         XCTAssertEqual(receipt.result, .notRunning)
         XCTAssertEqual(receipt.stopRequested, true)
@@ -925,7 +974,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
 
     func testClaimLostBeforeCancellationReportsTargetChanged() async throws {
         for heldOracleDrain in [false, true] {
-            let fixture = try makeFixture()
+            let fixture = try await makeFixture()
             fixture.session.runState = .running
             fixture.session.installRunID(UUID())
             _ = fixture.session.beginRunAttempt(source: "target-changed-before-task-entry")
@@ -959,7 +1008,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testTerminalReplacementBeforeCleanupCannotMasqueradeAsNaturalCompletion() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "captured-before-terminal-rebind")
@@ -990,7 +1039,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testNaturalCompletionBeforeTaskEntryIsNoopWithoutAttribution() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .running
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "natural-completion-race")
@@ -1011,58 +1060,71 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     }
 
     func testClaudeAttachmentRestartRejectsInPlaceRebindDuringSuspension() async throws {
-        let fixture = try makeFixture()
+        let fixture = try await makeFixture()
         fixture.session.runState = .waitingForUser
         fixture.session.installRunID(UUID())
         _ = fixture.session.beginRunAttempt(source: "claude-attachment-restart")
         let reachedRestart = AgentSessionLinkStopSignal<Void>()
         let releaseRestart = AgentSessionLinkStopSignal<Void>()
         let finishedRestart = AgentSessionLinkStopSignal<Void>()
-        addTeardownBlock { releaseRestart.finish(()) }
-        fixture.viewModel.test_afterClaudeAttachmentSelfCancel = {
-            reachedRestart.finish(())
-            await releaseRestart.value()
+        addTeardownBlock { @AgentSessionActor in
+            releaseRestart.finish(())
+            await MainActor.run {
+                fixture.viewModel.test_afterClaudeAttachmentSelfCancel = nil
+                fixture.viewModel.test_claudeAttachmentRestartFinished = nil
+            }
         }
-        fixture.viewModel.test_claudeAttachmentRestartFinished = { finishedRestart.finish(()) }
-        defer {
-            fixture.viewModel.test_afterClaudeAttachmentSelfCancel = nil
-            fixture.viewModel.test_claudeAttachmentRestartFinished = nil
+        await MainActor.run {
+            fixture.viewModel.test_afterClaudeAttachmentSelfCancel = {
+                await AgentSessionActor.run { reachedRestart.finish(()) }
+                await releaseRestart.value()
+            }
+            fixture.viewModel.test_claudeAttachmentRestartFinished = {
+                Task { @AgentSessionActor in finishedRestart.finish(()) }
+            }
         }
+        await syncSnapshots(fixture.viewModel)
         let attachment = AgentFileAttachment(source: .url("https://example.test/old-image.png"))
-        guard case .submitted = fixture.viewModel.test_submitWaitingClaudeAttachment(
+        let submission = await fixture.viewModel.test_submitWaitingClaudeAttachment(
             session: fixture.session, text: "old binding text", attachment: attachment
-        ) else { return XCTFail("expected scheduled attachment restart") }
+        )
+        guard case .submitted = submission else { return XCTFail("expected scheduled attachment restart") }
         await reachedRestart.value()
         let replacementBinding = AgentPersistentSessionBindingIdentity(
             tabID: fixture.tabID, sessionID: fixture.candidate.sessionID
         )
         fixture.session.installPersistentSessionBinding(replacementBinding)
-        fixture.viewModel.storeDraftText(for: fixture.tabID, "replacement draft")
+        storeDraft(fixture.viewModel, tabID: fixture.tabID, "replacement draft")
         let replacement = AgentFileAttachment(source: .url("https://example.invalid/new-draft.png"))
         fixture.session.pendingFileAttachments = [replacement]
         releaseRestart.finish(())
         await finishedRestart.value()
-        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.tabID), "replacement draft")
+        await MainActor.run {
+            fixture.viewModel.test_afterClaudeAttachmentSelfCancel = nil
+            fixture.viewModel.test_claudeAttachmentRestartFinished = nil
+        }
+        XCTAssertEqual(fixture.viewModel.test_drafts.text(for: fixture.tabID), "replacement draft")
         XCTAssertEqual(fixture.session.pendingFileAttachments, [replacement])
         XCTAssertNotEqual(fixture.session.runState, .running)
     }
 
     func testHydrationDeferredSubmissionNeverRestoresIntoReplacementSession() async throws {
-        let fixture = try makeFixture()
-        let originalWriter = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.candidate.sessionID)).writer
+        let fixture = try await makeFixture()
+        let command = try await fixture.viewModel.runtimeCommand(sessionID: fixture.candidate.sessionID)
+        let originalWriter = try XCTUnwrap(command).writer
         let heldFence = AgentRunStartStopFence(session: fixture.session)
         let replacement = AgentTabSession(tabID: fixture.tabID)
         replacement.hasLoadedPersistedState = true
         replacement.testInstallPersistentSessionBinding(sessionID: UUID())
-        fixture.viewModel.test_replaceSessionForDeferredHydration(tabID: fixture.tabID, with: replacement)
-        fixture.viewModel.storeDraftText(for: fixture.tabID, "replacement draft")
+        await fixture.viewModel.test_replaceSessionForDeferredHydration(tabID: fixture.tabID, with: replacement)
+        storeDraft(fixture.viewModel, tabID: fixture.tabID, "replacement draft")
 
         await fixture.viewModel.submitUserTurnAfterHydration(
             tabID: fixture.tabID, originalWriter: originalWriter, trimmedText: "old session draft",
             attachmentsToSend: [], taggedFilesToSend: [], activeWorkflow: nil,
             stopFence: heldFence
         )
-        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.tabID), "replacement draft")
+        XCTAssertEqual(fixture.viewModel.test_drafts.text(for: fixture.tabID), "replacement draft")
         XCTAssertTrue(replacement.pendingFileAttachments.isEmpty)
         XCTAssertTrue(replacement.pendingTaggedFileAttachments.isEmpty)
     }
