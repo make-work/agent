@@ -24,6 +24,7 @@ actor WindowSessionDiskWriter {
     private let readBytes: @Sendable (URL) throws -> Data
     private var pendingTask: Task<Void, Never>?
     private var writeGeneration: UInt64 = 0
+    private var lastImmediateSequence: UInt64 = 0
     private let sealed = OSAllocatedUnfairLock(initialState: false)
     private var finalized = false
 
@@ -65,8 +66,12 @@ actor WindowSessionDiskWriter {
         }
     }
 
-    func writeImmediately(_ snapshot: WindowSessionSnapshot) {
+    func writeImmediately(_ snapshot: WindowSessionSnapshot, orderingSequence: UInt64? = nil) {
         guard !sealed.withLock({ $0 }) else { return }
+        if let orderingSequence {
+            guard orderingSequence >= lastImmediateSequence else { return }
+            lastImmediateSequence = orderingSequence
+        }
         pendingTask?.cancel()
         pendingTask = nil
         writeGeneration += 1

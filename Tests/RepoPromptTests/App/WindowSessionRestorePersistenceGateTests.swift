@@ -4019,5 +4019,113 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             let actual = manager.allWindows.compactMap { manager.recordWorkspaceSwitch(forWindowID: $0.windowID, to: workspace) }
             XCTAssertEqual(actual, expected)
         }
+
+        func testClosingWindowDuringActiveRestoreFlushesDiskWhilePreservingUnopenedSlots() async throws {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("WindowCloseFlushDuringRestore-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let sessionURL = directory.appendingPathComponent("windowSessions.json")
+
+            let closingWorkspaceID = UUID()
+            let unopenedWorkspaceID = UUID()
+            let initialEntries = [
+                WindowSessionEntry(
+                    windowKind: .standard,
+                    workspaceID: closingWorkspaceID,
+                    workspaceName: "Closing",
+                    isSystemWorkspace: false,
+                    isEphemeral: false,
+                    primaryRepoPath: nil,
+                    lastFocused: true,
+                    workspaceInstanceNumber: 1
+                ),
+                WindowSessionEntry(
+                    windowKind: .standard,
+                    workspaceID: unopenedWorkspaceID,
+                    workspaceName: "StillUnopened",
+                    isSystemWorkspace: false,
+                    isEphemeral: false,
+                    primaryRepoPath: nil,
+                    lastFocused: false,
+                    workspaceInstanceNumber: 1
+                )
+            ]
+            try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: initialEntries)).write(to: sessionURL)
+
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: sessionURL,
+                startupRestorePolicy: .allSavedWindows,
+                restoreConfiguration: .init(
+                    slotOpenTimeout: .seconds(30),
+                    launchWindowGrace: .zero,
+                    settleDeadline: .seconds(60)
+                ),
+                openMainWindow: { _ in
+                    // Keep the second slot opening/unclaimed so startup restore stays in `.opening`.
+                }
+            )
+            addTeardownBlock { @MainActor in
+                manager.setTerminatingForTesting(true)
+                for window in manager.allWindows {
+                    window.beginClose()
+                    await window.tearDown()
+                    manager.unregisterWindowState(window)
+                }
+                try? FileManager.default.removeItem(at: directory)
+            }
+
+            let launch = WindowState(openIntentOverride: .some(nil), windowStatesManager: manager)
+            manager.registerWindowState(launch)
+            manager.loadWindowRestoreSessionIfNeeded()
+
+            try await AsyncTestWait.waitUntil("first slot claimed while second remains pending") {
+                manager.restoreCoordinatorPhaseForTesting == .opening
+                    && launch.protectedRestoreEntryForTesting?.workspaceID == closingWorkspaceID
+                    && manager.restoreCoordinator.persistenceGate.isRestoreInProgress
+            }
+
+            // Close the first window while restore is still active for the second slot.
+            manager.markWindowAsExplicitlyClosing(windowID: launch.windowID)
+            manager.unregisterWindowState(launch)
+            await launch.tearDown()
+
+            try await AsyncTestWait.waitUntil("windowSessions.json flushed on close during active restore") {
+                guard let data = try? Data(contentsOf: sessionURL),
+                      let decoded = try? JSONDecoder().decode(WindowSessionSnapshot.self, from: data)
+                else { return false }
+                return decoded.windows.map(\.workspaceID) == [unopenedWorkspaceID]
+            }
+
+            let persisted = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
+            XCTAssertEqual(persisted.windows.map(\.workspaceID), [unopenedWorkspaceID])
+        }
+
+        func testDiskWriterOrderingSequenceIgnoresStaleOutOfOrderImmediateWrites() async throws {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("WindowSessionOrdering-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+            let sessionURL = directory.appendingPathComponent("windowSessions.json")
+
+            let writer = WindowSessionDiskWriter(fileURL: sessionURL)
+            let newer = WindowSessionSnapshot(version: 6, windows: [])
+            let older = WindowSessionSnapshot(version: 6, windows: [
+                WindowSessionEntry(
+                    windowKind: .standard,
+                    workspaceID: UUID(),
+                    workspaceName: "StaleClosedWindow",
+                    isSystemWorkspace: false,
+                    isEphemeral: false,
+                    primaryRepoPath: nil,
+                    lastFocused: true
+                )
+            ])
+
+            await writer.writeImmediately(newer, orderingSequence: 2)
+            await writer.writeImmediately(older, orderingSequence: 1)
+
+            let persisted = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
+            XCTAssertTrue(persisted.windows.isEmpty)
+        }
     }
 #endif
