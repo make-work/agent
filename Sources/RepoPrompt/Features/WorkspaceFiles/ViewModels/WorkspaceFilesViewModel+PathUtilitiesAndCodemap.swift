@@ -627,12 +627,6 @@ extension WorkspaceFilesViewModel {
         autoCodemapFileIDs = Set(files.map(\.id))
     }
 
-    @MainActor
-    func resetManualCodemapFiles(_ files: [FileViewModel]) {
-        setManualCodemapFiles(files)
-        manualCodemapFileIDs = Set(files.map(\.id))
-    }
-
     #if DEBUG
         @MainActor
         func setAutoCodemapFilesForTesting(_ files: [FileViewModel]) {
@@ -720,15 +714,6 @@ extension WorkspaceFilesViewModel {
     #endif
 
     @MainActor
-    func clearAutoCodemapFiles(disableAuto: Bool = true) {
-        if disableAuto {
-            enterManualCodemapMode()
-        }
-        guard !autoCodemapFiles.isEmpty else { return }
-        resetAutoCodemapFiles([])
-    }
-
-    @MainActor
     func flushAutoCodemapSyncNowIfNeeded() async {
         autoCodemapSyncTask?.cancel()
         autoCodemapSyncTask = nil
@@ -755,11 +740,6 @@ extension WorkspaceFilesViewModel {
     @MainActor
     func isAutoCodemapFile(_ file: FileViewModel) -> Bool {
         autoCodemapFileIDs.contains(file.id)
-    }
-
-    @MainActor
-    func isManualCodemapFile(_ file: FileViewModel) -> Bool {
-        manualCodemapFileIDs.contains(file.id)
     }
 
     @MainActor
@@ -1089,7 +1069,7 @@ extension WorkspaceFilesViewModel {
         }
         return StoredSelection(
             selectedPaths: selectedPaths,
-            manualCodemapPaths: manualCodemapFiles.map(\.standardizedFullPath),
+            manualCodemapPaths: savedCodemapPaths,
             slices: slicesByPath,
             codemapAutoEnabled: codemapAutoEnabled
         )
@@ -1190,25 +1170,7 @@ extension WorkspaceFilesViewModel {
         #endif
 
         resetAutoCodemapFiles([])
-        let manualFilesByPath = await findFiles(
-            atPaths: stored.manualCodemapPaths,
-            profile: .mcpSelection
-        )
-        let selectedIDs = Set(selectedFiles.map(\.id))
-        var manualFilesByFullPath: [String: FileViewModel] = [:]
-        for file in manualFilesByPath.values {
-            manualFilesByFullPath[file.standardizedFullPath] = file
-        }
-        var seenManualIDs = Set<UUID>()
-        let orderedManualFiles = stored.manualCodemapPaths.compactMap { path -> FileViewModel? in
-            let standardized = standardizedStoredSelectionPath(path)
-            guard let file = manualFilesByFullPath[standardized],
-                  !selectedIDs.contains(file.id),
-                  seenManualIDs.insert(file.id).inserted
-            else { return nil }
-            return file
-        }
-        resetManualCodemapFiles(orderedManualFiles)
+        savedCodemapPaths = stored.manualCodemapPaths
 
         let storedSlicePaths = Array(standardizedStoredSelectionSlices(stored.slices).keys)
         if !storedSlicePaths.isEmpty {
@@ -1255,36 +1217,11 @@ extension WorkspaceFilesViewModel {
         }
 
         removeSelectionSlices(forFileID: file.id)
-        removeCodemapFile(file)
         requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
     }
 
     @MainActor
-    func setFileAsCodemap(_ file: FileViewModel) {
-        enterManualCodemapMode()
-        performSelectionBatch {
-            if file.isChecked {
-                file.setIsChecked(false)
-            }
-        }
-        removeSelectionSlices(forFileID: file.id)
-        guard manualCodemapFileIDs.insert(file.id).inserted else { return }
-        appendManualCodemapFile(file)
-    }
-
-    @MainActor
-    func removeCodemapFile(_ file: FileViewModel) {
-        if isAutoCodemapFile(file) {
-            enterManualCodemapMode()
-        }
-        guard manualCodemapFileIDs.remove(file.id) != nil else { return }
-        removeManualCodemapFiles { $0.id == file.id }
-    }
-
-    @MainActor
     func removeFileFromAllSelections(_ file: FileViewModel) {
-        removeCodemapFile(file)
-
         performSelectionBatch {
             // Remove from selected files if present
             if file.isChecked {

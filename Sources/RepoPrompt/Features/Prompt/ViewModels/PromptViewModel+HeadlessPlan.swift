@@ -76,7 +76,7 @@ extension PromptViewModel {
             includeMetaPrompts: false,
             includeFileTree: true,
             fileTreeMode: .auto,
-            codeMapUsage: .auto,
+            codeMapUsage: .none,
             gitInclusion: effectiveGitScope,
             storedPromptIds: []
         )

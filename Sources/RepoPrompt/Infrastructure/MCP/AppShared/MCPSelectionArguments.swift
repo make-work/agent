@@ -5,7 +5,13 @@ import RepoPromptWorkspaceContext
 
 /// Shared wire arguments for selection on both app route kinds.
 enum MCPSelectionArguments {
-    static let codeMapsGloballyDisabledMCPMessage = "Code Maps are globally disabled in Advanced Settings; codemap-only selection modes and get_code_structure are unavailable."
+    static let codeMapsRemovedMCPMessage = "Code maps were removed. Use mode 'full' or 'slices'; the promote and demote operations no longer exist."
+
+    /// Saved selections may still hold code-map paths. They are kept on disk and otherwise unused.
+    static func ignoredCodeMapNotice(for selection: StoredSelection) -> [String] {
+        let count = selection.manualCodemapPaths.count
+        return count == 0 ? [] : ["\(count) saved code-map \(count == 1 ? "entry" : "entries") ignored; code maps were removed"]
+    }
 
     struct Inputs {
         let paths: [String]
@@ -187,6 +193,12 @@ enum MCPSelectionArguments {
 }
 
 extension MCPSelectionArguments {
+    static func rejectRemovedCodeMapRequest(op: String, mode: String) throws {
+        guard mode != "codemap_only", op != "promote", op != "demote" else {
+            throw MCPError.invalidParams(codeMapsRemovedMCPMessage)
+        }
+    }
+
     /// Calculates the next physical selection. Callers own persistence and artifact fence checks.
     static func applying(
         op: String, mode: String, strict: Bool, to base: StoredSelection,
@@ -199,24 +211,22 @@ extension MCPSelectionArguments {
         let slices = lookup.translateSliceInputs(artifacts?.ordinarySliceInputs ?? inputs.sliceInputs)
         let artifactPaths = artifacts?.absolutePaths ?? []
         var invalid = inputs.sliceErrors + (artifacts?.invalidDiagnostics ?? [])
-        var unavailable: [String] = []
         var resolved = !artifactPaths.isEmpty
         var next = base
         let scope = lookup.rootScope
-        guard ["full", "slices", "codemap_only"].contains(mode) else { throw MCPError.invalidParams("Unknown selection mode") }
-        if mode == "codemap_only", !slices.isEmpty { throw MCPError.invalidParams("mode 'codemap_only' cannot be used with slices") }
+        try rejectRemovedCodeMapRequest(op: op, mode: mode)
+        guard ["full", "slices"].contains(mode) else { throw MCPError.invalidParams("Unknown selection mode") }
         if strict, inputs.hadExplicitSliceSpec, inputs.sliceInputs.isEmpty, inputs.paths.isEmpty {
             throw MCPError.invalidParams(inputs.sliceErrors.first ?? "No valid slices parsed from provided specification")
         }
         switch op {
         case "get": return (base, invalid)
         case "clear":
-            return (mode == "codemap_only" ? StoredSelection(selectedPaths: base.selectedPaths, slices: base.slices, codemapAutoEnabled: false) : StoredSelection(), invalid)
+            return (StoredSelection(), invalid)
         case "preview", "set":
             let result = await service.buildManageSelectionSet(paths: paths, slices: slices, mode: mode, existing: base, hasFullFileArtifactInputs: !artifactPaths.isEmpty, rootScope: scope)
             next = result.selection
             invalid += result.invalidPaths
-            unavailable = result.codemapUnavailable
             if op == "set", !invalid.isEmpty { throw MCPError.invalidParams("Invalid selection inputs: \(invalid.joined(separator: ", "))") }
             resolved = resolved || !next.isEmptyForSelectedFileTree
         case "add", "remove":
@@ -228,7 +238,6 @@ extension MCPSelectionArguments {
                     let added = await service.addPaths(existing: next, paths: fullPaths, rawPaths: ordinary, mode: mode, rootScope: scope)
                     next = added.selection
                     invalid += added.invalidPaths
-                    unavailable = added.codemapUnavailable
                     resolved = resolved || !added.resolvedMap.isEmpty || added.mutated
                 } else {
                     let removed = await service.removePaths(existing: next, paths: fullPaths, rawPaths: ordinary, mode: mode, rootScope: scope)
@@ -243,36 +252,16 @@ extension MCPSelectionArguments {
                 invalid += sliced.invalidPaths
                 resolved = resolved || !sliced.resolvedMap.isEmpty || sliced.mutated
             }
-        case "promote", "demote":
-            guard !paths.isEmpty, slices.isEmpty else { throw MCPError.invalidParams("\(op) requires paths and does not support slices") }
-            guard !ordinary.contains(where: { $0 == "_git_data" || $0.hasPrefix("_git_data/") }) else {
-                throw MCPError.invalidParams("Git artifact aliases support add, remove, set, and preview in mode 'full' only.")
-            }
-            if op == "promote" {
-                let result = await service.promotePaths(existing: base, paths: paths, rawPaths: ordinary, rootScope: scope)
-                next = result.selection
-                invalid += result.invalidPaths
-                resolved = result.validCandidateCount > 0
-            } else {
-                let result = await service.demotePaths(existing: base, paths: paths, rawPaths: ordinary, rootScope: scope)
-                next = result.selection
-                invalid += result.invalidPaths
-                unavailable = result.codemapUnavailable
-                resolved = result.validCandidateCount > 0
-            }
         default: throw MCPError.invalidParams("Unsupported op '\(op)' for manage_selection when tab context is active")
         }
         try Task.checkCancellation()
-        if !resolved, (strict && op != "set") || op == "promote" || op == "demote" {
-            let reason = (invalid + unavailable).joined(separator: "; ")
+        if !resolved, strict, op != "set" {
+            let reason = invalid.joined(separator: "; ")
             let message = reason.isEmpty ? await hint(ordinary + slices.map(\.path), op) : reason
             throw MCPError.invalidParams(message)
         }
         if !artifactPaths.isEmpty {
             next = service.mutatePreResolvedFullFilePaths(base: next, absolutePaths: artifactPaths, mode: op == "remove" ? .remove : .add)
-        }
-        for issue in unavailable where !invalid.contains(issue) {
-            invalid.append(issue)
         }
         return (next, invalid)
     }

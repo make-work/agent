@@ -299,40 +299,6 @@ final class MCPServerViewModel: ObservableObject {
 
     // -----------------------------------------------------------------
 
-    #if DEBUG
-        struct CodeStructureAdmissionWorkCounts: Equatable {
-            let uniqueSeedCandidatesVisited: Int
-            let logicalPathComputations: Int
-            let coordinatorInvocations: Int
-        }
-
-        var codeStructureUniqueSeedCandidatesVisitedForTesting = 0
-        private var codeStructureLogicalPathComputationsForTesting = 0
-        var codeStructureCoordinatorInvocationsForTesting = 0
-        var lastCodeStructureRequestForTesting: WorkspaceCodemapStructureRequest?
-        func resetCodeStructureAdmissionWorkCountsForTesting() {
-            codeStructureUniqueSeedCandidatesVisitedForTesting = 0
-            codeStructureLogicalPathComputationsForTesting = 0
-            codeStructureCoordinatorInvocationsForTesting = 0
-        }
-
-        func codeStructureAdmissionWorkCountsForTesting() -> CodeStructureAdmissionWorkCounts {
-            CodeStructureAdmissionWorkCounts(
-                uniqueSeedCandidatesVisited: codeStructureUniqueSeedCandidatesVisitedForTesting,
-                logicalPathComputations: codeStructureLogicalPathComputationsForTesting,
-                coordinatorInvocations: codeStructureCoordinatorInvocationsForTesting
-            )
-        }
-
-        func resetLastCodeStructureRequestForTesting() {
-            lastCodeStructureRequestForTesting = nil
-        }
-
-        func capturedCodeStructureRequestForTesting() -> WorkspaceCodemapStructureRequest? {
-            lastCodeStructureRequestForTesting
-        }
-    #endif
-
     // ---------------------------------------------------------------------
 
     // MARK: External dependencies (weak/unowned to avoid retain cycles)

@@ -45,14 +45,11 @@ extension AgentSessionRuntimeHost {
     ) async throws -> Value {
         let op = (args["op"]?.stringValue ?? "get").lowercased()
         let mode = (args["mode"]?.stringValue ?? "full").lowercased()
-        guard ["get", "clear", "set", "preview", "add", "remove", "promote", "demote"].contains(op) else {
+        try MCPSelectionArguments.rejectRemovedCodeMapRequest(op: op, mode: mode)
+        guard ["get", "clear", "set", "preview", "add", "remove"].contains(op) else {
             throw MCPError.invalidParams("Unsupported op '\(op)' for manage_selection when tab context is active")
         }
-        guard ["full", "slices", "codemap_only"].contains(mode) else { throw MCPError.invalidParams("Unknown selection mode") }
-        let codeMapsDisabled = modelRouterSettingsStore.globalCodeMapsDisabled()
-        if codeMapsDisabled, mode == "codemap_only" || op == "demote" {
-            throw MCPError.invalidParams(MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage)
-        }
+        guard ["full", "slices"].contains(mode) else { throw MCPError.invalidParams("Unknown selection mode") }
         guard let activation = workspaceActivation else { throw MCPFileToolAuthorityFailure.unavailable }
         let origin = try await captureHostFileInvocation(invocation)
         let advertisements = origin.discovery?.gitArtifactAdvertisements ?? activation.gitArtifactAdvertisements
@@ -80,7 +77,7 @@ extension AgentSessionRuntimeHost {
         } else { artifacts = nil }
         let selection = try await MCPSelectionArguments.applying(
             op: op, mode: mode, strict: args["strict"]?.boolValue == true, to: physical, inputs: input,
-            artifacts: artifacts, lookup: lookup, service: .init(store: store, codemapsGloballyDisabled: codeMapsDisabled)
+            artifacts: artifacts, lookup: lookup, service: .init(store: store, codemapsGloballyDisabled: true)
         ) { paths, _ in "No selection inputs resolved: " + paths.joined(separator: ", ") }
         let validatesOrigin: @MainActor @Sendable () async -> Bool = {
             if let fence = artifacts?.fence {
@@ -99,7 +96,6 @@ extension AgentSessionRuntimeHost {
         let view = args["view"]?.stringValue?.lowercased() ?? "summary"
         var include: Set = ["selection", "tokens"]
         if view == "content" { include.insert("files") }
-        if view == "codemaps" { include.insert("code") }
         let display: FilePathDisplay = args["path_display"]?.stringValue == "full" ? .full : .relative
         let rendered: ToolResultDTOs.PromptContextDTO
         if let discovery = origin.discovery {
@@ -126,7 +122,7 @@ extension AgentSessionRuntimeHost {
                 next, origin: origin, in: current, validatesOrigin: validatesOrigin
             )
         }
-        return try Value(rendered.selectionReply(status: op == "preview" ? "preview" : "ok", invalid: selection.invalid, autoEnabled: next.codemapAutoEnabled).filtered(view: view))
+        return try Value(rendered.selectionReply(status: op == "preview" ? "preview" : "ok", invalid: selection.invalid + MCPSelectionArguments.ignoredCodeMapNotice(for: next)))
     }
 
     func commitToolSelection(

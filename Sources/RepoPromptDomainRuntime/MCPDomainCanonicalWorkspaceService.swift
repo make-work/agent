@@ -1,8 +1,6 @@
-import CryptoKit
 import Foundation
 import MCP
 import RepoPromptC
-import RepoPromptCodeMapCore
 
 package extension DomainPhysicalToolRequest {
     func mcpArguments() throws -> [String: Value] {
@@ -77,7 +75,7 @@ package struct DomainCanonicalWorkspaceAdapter {
 
 /// Canonical transport-neutral implementation of the standalone workspace capability family.
 /// The executable supplies only authoritative snapshot/mutation/path adapters; argument parsing,
-/// selection semantics, file reads, search, tree rendering, codemaps, prompt/context projection,
+/// selection semantics, file reads, search, tree rendering, prompt/context projection,
 /// mutation admission, and response shapes are owned here.
 package struct MCPDomainCanonicalWorkspaceService {
     private let adapter: DomainCanonicalWorkspaceAdapter
@@ -92,6 +90,9 @@ package struct MCPDomainCanonicalWorkspaceService {
         let args = try request.mcpArguments()
         let snapshot = try await adapter.toolSnapshot(request)
         let op = args["op"]?.stringValue ?? "get"
+        guard args["mode"]?.stringValue?.lowercased() != "codemap_only" else {
+            throw MCPError.invalidParams("mode 'codemap_only' was removed together with code maps; use 'full' or 'slices'")
+        }
         var paths = snapshot.selection
         let requested = args["paths"]?.arrayValue?.compactMap(\.stringValue) ?? []
         switch op {
@@ -108,8 +109,6 @@ package struct MCPDomainCanonicalWorkspaceService {
         case "remove":
             let removed = Set(requested)
             paths.removeAll { removed.contains($0) }
-        case "promote", "demote":
-            break
         default:
             throw MCPError.invalidParams("unknown manage_selection op: \(op)")
         }
@@ -120,37 +119,6 @@ package struct MCPDomainCanonicalWorkspaceService {
             "selection": .array(paths.map(Value.string)),
             "count": .int(paths.count),
             "operation": .string(op)
-        ])
-    }
-
-    package func inspectCodeStructure(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
-        let args = try request.request.mcpArguments()
-        let snapshot = try await adapter.readSnapshot(request)
-        let requested = args["paths"]?.arrayValue?.compactMap(\.stringValue) ?? snapshot.selection
-        let candidates: [URL] = if requested.isEmpty {
-            Self.files(under: snapshot.roots).filter {
-                CodeMapSyntaxEngine.supportsCodeMap(fileExtension: $0.pathExtension)
-            }
-        } else {
-            try requested.prefix(256).flatMap { raw -> [URL] in
-                let resolved = try adapter.resolvePath(raw, snapshot.roots, false)
-                var isDirectory: ObjCBool = false
-                if FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDirectory), isDirectory.boolValue {
-                    return Self.files(under: [resolved])
-                }
-                return [resolved]
-            }
-        }
-        let limited = Array(candidates.filter {
-            CodeMapSyntaxEngine.supportsCodeMap(fileExtension: $0.pathExtension)
-        }.prefix(256))
-        let files = try await Self.runBlocking {
-            try limited.map(Self.codeMapResult)
-        }
-        return try .object([
-            "files": .array(files),
-            "updates_pending": .bool(false),
-            "backend": .string("headless")
         ])
     }
 
@@ -476,59 +444,6 @@ package struct MCPDomainCanonicalWorkspaceService {
         )
         try await MCPDomainMutationCommitContext.willCommit()
         return capability
-    }
-
-    private static func codeMapResult(_ url: URL) throws -> Value {
-        let data = try Data(contentsOf: url)
-        guard let content = String(data: data, encoding: .utf8) else {
-            return .object(["path": .string(url.path), "diagnostic": .string("undecodable_source")])
-        }
-        guard let language = CodeMapSyntaxEngine.shared.language(forFileExtension: url.pathExtension) else {
-            return .object(["path": .string(url.path), "diagnostic": .string("unsupported_language")])
-        }
-        let snapshot = CodeMapCoreSourceSnapshot(
-            rawByteCount: data.count,
-            rawSHA256: CodeMapRawSourceDigest(bytes: Data(SHA256.hash(data: data))),
-            decoderPolicy: .workspaceAutomaticV1,
-            decodeResult: .decoded(
-                CodeMapDecodedSource(text: content, detectedEncodingRawValue: String.Encoding.utf8.rawValue)
-            )
-        )
-        let outcome = try CodeMapSyntaxArtifactBuilder.build(source: snapshot, language: language)
-        switch outcome {
-        case let .ready(artifact):
-            return .object([
-                "path": .string(url.path),
-                "language": .string(language.rawValue),
-                "signatures": .string(artifact.apiDescription)
-            ])
-        case .readyNoSymbols:
-            return .object([
-                "path": .string(url.path),
-                "language": .string(language.rawValue),
-                "signatures": .string(""),
-                "diagnostic": .string("no_symbols")
-            ])
-        case .oversize:
-            return .object(["path": .string(url.path), "diagnostic": .string("source_oversize")])
-        case .parseFailed:
-            return .object(["path": .string(url.path), "diagnostic": .string("parse_failed")])
-        case .decodeFailed:
-            return .object(["path": .string(url.path), "diagnostic": .string("decode_failed")])
-        }
-    }
-
-    private static func runBlocking<T: Sendable>(
-        _ operation: @escaping @Sendable () throws -> T
-    ) async throws -> T {
-        try Task.checkCancellation()
-        let value = try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                continuation.resume(with: Result { try operation() })
-            }
-        }
-        try Task.checkCancellation()
-        return value
     }
 
     private static func files(under roots: [URL]) -> [URL] {

@@ -13,7 +13,6 @@ extension MCPServerViewModel {
         let includeSelection = include.contains("selection")
         let requireSelectionData = includeSelection
             || include.contains("files")
-            || include.contains("code")
             || include.contains("tree")
             || include.contains("tokens")
 
@@ -24,7 +23,6 @@ extension MCPServerViewModel {
         let effectiveSelection = lookupContext.physicalizeSelection(context.selection)
         let emitsFilesystemIdentity = includeSelection
             || include.contains("files")
-            || include.contains("code")
             || include.contains("tree")
         let worktreeScope = emitsFilesystemIdentity
             ? ToolResultDTOs.WorktreeScopeDTO.sessionBound(from: lookupContext.bindingProjection)
@@ -38,12 +36,6 @@ extension MCPServerViewModel {
             resolvedCfg.codeMapUsage = .none
         }
         let projectionConfig = projectionConfig(from: resolvedCfg)
-
-        // Get effective copy usage from resolved config
-        let copyUsage = effectiveMCPCodeMapUsage(resolvedCfg.codeMapUsage)
-
-        // Include user preset state when copy mode differs from auto or a global override is active
-        let userPresetState = (copyUsage != .auto || promptVM.codeMapsGloballyDisabled) ? buildUserPresetState() : nil
 
         if requireSelectionData {
             // Always use .auto mode for normalized view
@@ -77,8 +69,6 @@ extension MCPServerViewModel {
                 collections: gathered,
                 formatter: formatter,
                 tokens: tokens,
-                userPresetState: userPresetState,
-                copyUsage: copyUsage != .auto ? copyUsage : nil,
                 projection: projectionConfig,
                 entryResultsByFileID: preparedAccounting.entryResultsByFileID
             )
@@ -100,12 +90,6 @@ extension MCPServerViewModel {
             } else {
                 fileBlocks = []
             }
-        }
-
-        var codeStructDTO: ToolResultDTOs.SelectedCodeStructureDTO? = nil
-        if include.contains("code"), !promptVM.codeMapsGloballyDisabled, let coll = collections {
-            let builder = CodeStructureBuilder(owner: self, lookupContext: lookupContext)
-            codeStructDTO = await builder.build(for: coll)
         }
 
         var fileTreeDTO: ToolResultDTOs.FileTreeDTO? = nil
@@ -147,8 +131,6 @@ extension MCPServerViewModel {
         }
 
         var tokenStatsDTO: ToolResultDTOs.TokenStats? = nil
-        var userTokenStatsDTO: ToolResultDTOs.TokenStats? = nil
-        var tokenStatsNote: String? = nil
         if include.contains("tokens") {
             let fileTokens = selectionReply?.totalTokens ?? 0
             let filesContentTokens = (selectionReply?.summary?.fullTokens ?? 0) + (selectionReply?.summary?.sliceTokens ?? 0)
@@ -161,19 +143,6 @@ extension MCPServerViewModel {
                     codemapsTokens: codemapsTokens > 0 ? codemapsTokens : nil,
                     breakdown: prepared.breakdown
                 )
-
-                if let userFileTokens = selectionReply?.userCopyTokens, userFileTokens != fileTokens {
-                    let userContentTokens = selectionReply?.userCopyContentTokens ?? 0
-                    let userCodemapTokens = selectionReply?.userCopyCodemapTokens ?? 0
-                    userTokenStatsDTO = Self.makeTokenStats(
-                        filesTokens: userFileTokens,
-                        filesContentTokens: userContentTokens > 0 ? userContentTokens : nil,
-                        codemapsTokens: userCodemapTokens > 0 ? userCodemapTokens : nil,
-                        breakdown: prepared.breakdown
-                    )
-                    let codemapDelta = fileTokens - userFileTokens
-                    tokenStatsNote = "Difference: \(codemapDelta) codemap tokens (API signatures). Your preset excludes these, so exports use \(userFileTokens) file tokens, not \(fileTokens)."
-                }
             }
         }
 
@@ -186,11 +155,11 @@ extension MCPServerViewModel {
             prompt: prompt,
             selection: selectionDTO,
             fileBlocks: fileBlocks,
-            codeStructure: codeStructDTO,
+            codeStructure: nil,
             fileTree: fileTreeDTO,
             tokenStats: tokenStatsDTO,
-            userTokenStats: userTokenStatsDTO,
-            tokenStatsNote: tokenStatsNote,
+            userTokenStats: nil,
+            tokenStatsNote: nil,
             tokenAccounting: preparedTokenAccounting?.tokenAccounting,
             copyPreset: copyPresetContextDTO,
             copyPresets: nil,

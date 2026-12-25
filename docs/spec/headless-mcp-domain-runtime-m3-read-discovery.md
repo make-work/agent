@@ -6,7 +6,7 @@ Milestone 3 moved the nine read/discovery tool registrations to one Swift 6, App
 
 | Family | Shared registration | App physical backend | Context / read-derived side effect |
 |---|---|---|---|
-| `get_code_structure`, `get_file_tree`, `read_file`, `file_search` | `MCPDomainReadToolProvider` / `MCPDomainReadToolDefinitions` | `MCPFileToolProvider` | file/codemap/search require workspace authority; tree retains graceful no-workspace behavior; read/search enqueue selection before replying |
+| `get_file_tree`, `read_file`, `file_search` | `MCPDomainReadToolProvider` / `MCPDomainReadToolDefinitions` | `MCPFileToolProvider` | file/search require workspace authority; tree retains graceful no-workspace behavior; read/search enqueue selection before replying |
 | `workspace_context`, `prompt` | same | `MCPPromptContextToolProvider` | workspace authority required; selected-context consumers drain; prompt mutations remain compatibility passthroughs and gain no M4 policy |
 | `oracle_chat_log`, `history` | same | `MCPOracleToolProvider`, `MCPHistoryToolProvider` | workspace-independent; no MainActor authority capture |
 | Git `status`, `diff`, `log`, `show`, `blame` | same | `MCPGitToolProvider` | workspace/connection remain optional where historically accepted; requested artifact selection and advertisement commit before success |
@@ -15,7 +15,7 @@ The app catalog projects `MCPDomainToolDefinition` into the existing `Tool` valu
 
 ## Authority and concurrency contract
 
-Top-level shared validation runs before routing, so invalid `read_file`, `file_search`, and `get_code_structure` parameters cannot be replaced by unrelated connection/workspace failures. The provider classifies each family as workspace-independent, optional, or required. Only scoped reads capture app authority, and they capture it once.
+Top-level shared validation runs before routing, so invalid `read_file` and `file_search` parameters cannot be replaced by unrelated connection/workspace failures. The provider classifies each family as workspace-independent, optional, or required. Only scoped reads capture app authority, and they capture it once.
 
 For a resolved live app workspace, `DomainWorkspaceAuthorityClient.registerForRead` synchronously registers a transient authority snapshot before binding. This closes the debounced/unawaited publication race and supports ephemeral and test workspaces without adding them to the durable workspace catalog. Direct/test composition receives a registered fallback domain handle tied to the same runtime identity as its effect coordinator rather than executing a required read unfenced. A failed canonical command does not discard the overlay; any later applied/deduplicated canonical create/replace supersedes it, including different canonical bytes.
 
@@ -41,7 +41,7 @@ Historical visibility is preserved at the app seam:
 
 - Current shared owner/context coverage: four retained `MCPDomainReadToolProviderTests` methods cover per-family requirements, required-authority fail-closed/release behavior, validation-before-routing, and commit-before-response.
 - Earlier catalog, authority, contention, cancellation, and broad parity runs are historical milestone evidence; their dedicated timing and orchestration suites were removed during the test cleanup.
-- Source/MainActor guards: the M0 contract manifest and `source_layout_guardrails.sh` enforce all nine shared definitions, the family requirement mapping, awaited read registration, absence of repeated `validateDomainReadContext`, absence of presentation registration in read resolution, independent effect classes, and non-poisoning effect chaining.
+- Source/MainActor guards: the M0 contract manifest and `source_layout_guardrails.sh` enforce all eight shared definitions, the family requirement mapping, awaited read registration, absence of repeated `validateDomainReadContext`, absence of presentation registration in read resolution, independent effect classes, and non-poisoning effect chaining.
 
 ## Explicit exclusions
 

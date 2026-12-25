@@ -587,7 +587,7 @@ final class WindowRoutingService: Service {
         let sampleK = 3
         var allPaths = Set<String>()
         allPaths.reserveCapacity(
-            sel.selectedPaths.count + sel.manualCodemapPaths.count + sel.slices.count
+            sel.selectedPaths.count + sel.slices.count
         )
 
         var samplePaths: [String] = []
@@ -607,9 +607,6 @@ final class WindowRoutingService: Service {
         }
 
         for path in sel.selectedPaths where allPaths.insert(path).inserted {
-            considerForSample(path)
-        }
-        for path in sel.manualCodemapPaths where allPaths.insert(path).inserted {
             considerForSample(path)
         }
         for path in sel.slices.keys where allPaths.insert(path).inserted {

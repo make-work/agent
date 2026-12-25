@@ -13,7 +13,6 @@ package enum MCPGlobalToolName {
 package enum MCPWindowToolName {
     package static let manageSelection = "manage_selection"
     package static let fileActions = "file_actions"
-    package static let getCodeStructure = "get_code_structure"
     package static let getFileTree = "get_file_tree"
     package static let readFile = "read_file"
     package static let search = "file_search"
@@ -253,7 +252,7 @@ package enum MCPDomainToolCatalog {
             normalization: .lowercased
         )),
         .init(name: MCPWindowToolName.manageSelection, scope: .window, capability: .selectionMutate, admissionClass: .exclusive, operationPolicy: .init(
-            operations: ["get", "add", "remove", "set", "clear", "preview", "promote", "demote"],
+            operations: ["get", "add", "remove", "set", "clear", "preview"],
             defaultOperation: "get",
             normalization: .lowercased
         )),
@@ -263,7 +262,6 @@ package enum MCPDomainToolCatalog {
             aliases: ["rename": "move"],
             normalization: .lowercased
         )),
-        .init(name: MCPWindowToolName.getCodeStructure, scope: .window, capability: .structuralExplore, admissionClass: .smallRead),
         .init(name: MCPWindowToolName.getFileTree, scope: .window, capability: .structuralExplore, admissionClass: .smallRead),
         .init(name: MCPWindowToolName.readFile, scope: .window, capability: .fileRead, admissionClass: .fileRead),
         .init(name: MCPWindowToolName.search, scope: .window, capability: .fileSearch, admissionClass: .fileSearch),

@@ -1172,52 +1172,6 @@ package enum ToolResultDTOs {
     }
 }
 
-package extension ToolResultDTOs.SelectionReply {
-    /// Post-filter a SelectionReply for "codemaps" view.
-    func filtered(view: String) -> ToolResultDTOs.SelectionReply {
-        guard view == "codemaps", let files else { return self }
-
-        let filteredFiles = files.filter { $0.renderMode == "codemap" }
-        let filteredPaths = Set(filteredFiles.map(\.path))
-        let filteredSlices = fileSlices?.filter { filteredPaths.contains($0.path) }
-        let totalTokens = filteredFiles.reduce(0) { $0 + $1.tokens }
-
-        // Recompute a minimal summary for the filtered view to avoid confusing totals
-        let summary = ToolResultDTOs.SelectionSummary(
-            fullCount: 0,
-            sliceCount: 0,
-            codemapCount: filteredFiles.count,
-            fullTokens: 0,
-            sliceTokens: 0,
-            codemapTokens: totalTokens
-        )
-
-        return ToolResultDTOs.SelectionReply(
-            files: filteredFiles,
-            totalTokens: totalTokens,
-            status: status,
-            invalidPaths: invalidPaths,
-            // No content blocks for codemaps view
-            blocks: nil,
-            codeStructure: codeStructure,
-            fileSlices: filteredSlices,
-            codemapAutoEnabled: codemapAutoEnabled,
-            summary: summary,
-            codeMapUsage: codeMapUsage,
-            // Preserve user preset state indicators
-            userCopyCodeMapUsage: userCopyCodeMapUsage,
-            userChatCodeMapUsage: userChatCodeMapUsage,
-            userCopyTokens: userCopyTokens,
-            userChatTokens: userChatTokens,
-            normalizedCodeMapUsage: normalizedCodeMapUsage,
-            // Preserve workspace token stats (total breakdown stays the same even for filtered view)
-            tokenStats: tokenStats,
-            tokenAccounting: tokenAccounting,
-            copyPresetProjection: copyPresetProjection
-        )
-    }
-}
-
 package extension ToolResultDTOs.SelectedFileInfo.CopyPresetProjection {
     static func copyProjection(renderMode: String, usage: CodeMapUsage, codemapTokens: Int) -> Self? {
         if renderMode == "codemap" {
@@ -1249,7 +1203,7 @@ package extension ToolResultDTOs.SelectedFilesReply {
             }
         }
         let summary = ToolResultDTOs.SelectionSummary(fullCount: full.count, sliceCount: sliced.count, codemapCount: maps.count, fullTokens: full.tokens, sliceTokens: sliced.tokens, codemapTokens: maps.tokens)
-        var reply = Self(files: files, totalTokens: full.tokens + sliced.tokens + maps.tokens, fileSlices: slices.isEmpty ? nil : slices, summary: summary, codeMapUsage: usage.rawValue)
+        var reply = Self(files: files, totalTokens: full.tokens + sliced.tokens + maps.tokens, fileSlices: slices.isEmpty ? nil : slices, summary: summary)
         if let copyUsage {
             reply.userCopyCodeMapUsage = copyUsage.rawValue
             reply.userCopyTokens = copyContent + copyMaps

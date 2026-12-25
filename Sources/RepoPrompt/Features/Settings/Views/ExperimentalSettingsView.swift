@@ -18,11 +18,6 @@ struct ExperimentalSettingsView: View {
                     toolbarToggle("Re-prompt", button: .reprompt)
                     toolbarToggle("Model Router", button: .modelRouter)
                     toolbarToggle("Auto Effort", button: .autoEffort)
-                    SettingToggle(
-                        title: "Code Maps",
-                        description: "Show Code Map entry points without changing scanning, prompt inclusion, or tools.",
-                        isOn: visibilityBinding(.codeMaps)
-                    )
                     toolbarToggle("Codex Computer Use", button: .computerUse)
                 }
             }

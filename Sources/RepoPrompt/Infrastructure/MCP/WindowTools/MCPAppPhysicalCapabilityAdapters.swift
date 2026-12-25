@@ -176,11 +176,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ metadata: MCPRequestMetadata,
         _ lookupContextOverride: WorkspaceLookupContext?
     ) async throws -> StoredSelection
-    typealias ResolveSelectedFilesForCodeStructure = @MainActor @Sendable (
-        _ metadata: MCPRequestMetadata,
-        _ lookupContext: WorkspaceLookupContext,
-        _ maximumSeedCount: Int
-    ) async throws -> [WorkspaceFileRecord]
     typealias BoundTabID = @MainActor @Sendable (_ connectionID: UUID?) -> UUID?
     typealias MapFileManagerErrorToMCP = @MainActor @Sendable (_ error: FileManagerError, _ action: String, _ path: String?) async -> MCPError
     typealias EnsureGitDataRootLoaded = @MainActor @Sendable (
@@ -275,8 +270,6 @@ enum MCPAppPhysicalCapabilityAdapters {
     ) async -> String?
     typealias MakeSelectionHintError = @MainActor @Sendable (_ paths: [String], _ operation: String, _ lookupContext: WorkspaceLookupContext) async -> String
     typealias PerformFileAction = @MainActor @Sendable (_ action: String, _ path: String, _ content: String?, _ newPath: String?, _ ifExists: String?, _ operationID: String) async throws -> MCPFileActionMutationAcknowledgement
-    typealias BuildCodeStructureDTO = @MainActor @Sendable (_ files: [WorkspaceFileRecord], _ request: WorkspaceCodemapStructureRequest, _ includePathNotFoundIssue: Bool, _ requestedPaths: [String], _ lookupContext: WorkspaceLookupContext) async throws -> ToolResultDTOs.CodeStructureReplyDTO
-    typealias ResolveFilesForCodeStructure = @MainActor @Sendable (_ paths: [String], _ lookupRootScope: WorkspaceLookupRootScope, _ maximumSeedCount: Int) async throws -> [WorkspaceFileRecord]
     typealias BuildStoreBackedFileTreeResult = @MainActor @Sendable (_ mode: String, _ maxDepth: Int?, _ startPath: String?, _ lookupContext: WorkspaceLookupContext) async throws -> (result: FileTreeResult, rootCount: Int, emptyReason: MCPStoreBackedFileTreeEmptyReason?)
     typealias ReadFile = @MainActor @Sendable (
         _ input: WorkspaceExactFileInput,
@@ -392,7 +385,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         let updateCurrentTabPrompt: UpdateCurrentTabPrompt
         let selectedRecordsForCurrentTabContext: SelectedRecordsForCurrentTabContext
         let physicalSelectionForCurrentTabContext: PhysicalSelectionForCurrentTabContext
-        let resolveSelectedFilesForCodeStructure: ResolveSelectedFilesForCodeStructure
         let boundTabID: BoundTabID
         let mapFileManagerErrorToMCP: MapFileManagerErrorToMCP
         let ensureGitDataRootLoaded: EnsureGitDataRootLoaded
@@ -431,8 +423,6 @@ enum MCPAppPhysicalCapabilityAdapters {
 
     struct Files {
         let performFileAction: PerformFileAction
-        let buildCodeStructureDTO: BuildCodeStructureDTO
-        let resolveFilesForCodeStructure: ResolveFilesForCodeStructure
         let buildStoreBackedFileTreeResult: BuildStoreBackedFileTreeResult
         let readSelectedAuthorizedGitArtifact: ReadSelectedAuthorizedGitArtifact
         let readFile: ReadFile

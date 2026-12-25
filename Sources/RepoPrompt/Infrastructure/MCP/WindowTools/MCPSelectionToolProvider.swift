@@ -87,9 +87,7 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         let rawPaths = args["paths"]?.arrayValue?.compactMap(\.stringValue) ?? []
         let parsedInputs = dependencies.selection.parseManageSelectionInputs(rawPaths, args["slices"])
         let mode = args["mode"]?.stringValue?.lowercased() ?? "full"
-        if try await (dependencies.context.requirePromptVM()).codeMapsGloballyDisabled, mode == "codemap_only" || op == "demote" {
-            throw MCPError.invalidParams(MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage)
-        }
+        try MCPSelectionArguments.rejectRemovedCodeMapRequest(op: op, mode: mode)
         try Task.checkCancellation()
         let view = (args["view"]?.stringValue ?? "summary").lowercased()
         let strict = args["strict"]?.boolValue ?? false
@@ -144,15 +142,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
             )
         } else {
             frozenReviewContext = nil
-            let artifactInputs = parsedInputs.paths.filter {
-                let path = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                return path == "_git_data" || path.hasPrefix("_git_data/")
-            }
-            if !artifactInputs.isEmpty, op == "promote" || op == "demote" {
-                throw MCPError.invalidParams(
-                    "Git artifact aliases support add, remove, set, and preview in mode 'full' only."
-                )
-            }
             artifactResolution = MCPManageSelectionArtifactResolution(
                 ordinaryPaths: parsedInputs.paths,
                 ordinarySliceInputs: parsedInputs.sliceInputs,
@@ -165,11 +154,7 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         let vm = try dependencies.context.requirePromptVM()
         let computed = try await MCPSelectionArguments.applying(
             op: op, mode: mode, strict: strict, to: context.selection, inputs: parsedInputs, artifacts: artifactResolution,
-            lookup: lookupContext, service: .init(
-                store: vm.workspaceFileContextStore,
-                codemapsGloballyDisabled: vm.codeMapsGloballyDisabled,
-                codemapsGloballyDisabledMessage: MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage
-            )
+            lookup: lookupContext, service: .init(store: vm.workspaceFileContextStore, codemapsGloballyDisabled: true)
         ) { paths, operation in await dependencies.selection.makeSelectionHintError(paths, operation, lookupContext) }
         let extraInvalid = computed.invalid
         switch op {
@@ -222,7 +207,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
                 display: display,
                 extraInvalid: extraInvalid,
                 view: view,
-                mutated: !["promote", "demote"].contains(op) || computed.selection != context.selection,
                 artifactFence: artifactResolution.fence,
                 reviewGitContext: frozenReviewContext
             )

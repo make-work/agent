@@ -56,7 +56,6 @@ public struct ToolGroupCatalog: Sendable {
         ],
         .explore: [
             "get_file_tree",
-            "get_code_structure",
             "read_file",
             "file_search",
             "git"
@@ -92,7 +91,7 @@ public struct ToolGroupCatalog: Sendable {
     public static let groupDescriptions: [ToolGroup: String] = [
         .binding: "Binding and routing (bind_context, manage_workspaces)",
         .context: "Selection and context management (manage_selection, prompt, workspace_context)",
-        .explore: "File exploration and search (get_file_tree, get_code_structure, read_file, file_search, git)",
+        .explore: "File exploration and search (get_file_tree, read_file, file_search, git)",
         .git: "Git and worktree management (git, manage_worktree)",
         .edit: "File editing and actions (apply_edits, file_actions)",
         .conversation: "Oracle conversation, discovery helpers, and agent control (ask_oracle, oracle_utils, context_builder, agent_run, agent_manage)",

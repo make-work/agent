@@ -22,7 +22,7 @@ package struct StoredSelection: Codable, Equatable, Hashable {
     }
 
     package var isEmptyForSelectedFileTree: Bool {
-        selectedPaths.isEmpty && manualCodemapPaths.isEmpty && slices.isEmpty
+        selectedPaths.isEmpty && slices.isEmpty
     }
 
     package init(from decoder: Decoder) throws {
@@ -414,7 +414,7 @@ package struct WorkspaceSelectionMutationService {
 
         return StoredSelection(
             selectedPaths: selected,
-            manualCodemapPaths: base.manualCodemapPaths.filter { !selectedSet.contains($0) },
+            manualCodemapPaths: base.manualCodemapPaths,
             slices: slices,
             codemapAutoEnabled: base.codemapAutoEnabled
         )
@@ -441,7 +441,6 @@ package struct WorkspaceSelectionMutationService {
             for identity in identities where selectedSet.insert(identity).inserted {
                 selectedPaths.append(identity)
             }
-            manualCodemapPaths.removeAll { identitySet.contains($0) }
             slices = slices.filter { !identitySet.contains($0.key) }
         case .codemapOnly:
             selectedPaths.removeAll { identitySet.contains($0) }
@@ -452,7 +451,6 @@ package struct WorkspaceSelectionMutationService {
             }
         case .unselected:
             selectedPaths.removeAll { identitySet.contains($0) }
-            manualCodemapPaths.removeAll { identitySet.contains($0) }
             slices = slices.filter { !identitySet.contains($0.key) }
         }
 
@@ -558,7 +556,7 @@ package struct WorkspaceSelectionMutationService {
         }
         let nextSelection = StoredSelection(
             selectedPaths: selectedPaths,
-            manualCodemapPaths: base.manualCodemapPaths.filter { !selectedSet.contains($0) },
+            manualCodemapPaths: base.manualCodemapPaths,
             slices: slices,
             codemapAutoEnabled: base.codemapAutoEnabled
         )
@@ -636,7 +634,7 @@ package struct WorkspaceSelectionMutationService {
         }
         let selection = StoredSelection(
             selectedPaths: selectedPaths,
-            manualCodemapPaths: existing.manualCodemapPaths.filter { !selectedSet.contains($0) },
+            manualCodemapPaths: existing.manualCodemapPaths,
             slices: slices,
             codemapAutoEnabled: existing.codemapAutoEnabled
         )

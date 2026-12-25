@@ -12,7 +12,7 @@ import RepoPromptWorkspaceCore
 /// its own connection proof and borrows this activation's root retention.
 @MainActor
 struct MCPFileReadResources {
-    nonisolated static let toolNames: Set<String> = [MCPWindowToolName.getFileTree, MCPWindowToolName.getCodeStructure]
+    nonisolated static let toolNames: Set<String> = [MCPWindowToolName.getFileTree]
     nonisolated static let contentToolNames: Set<String> = [MCPWindowToolName.readFile, MCPWindowToolName.search]
 
     struct ReadResourceCheck {
@@ -61,15 +61,9 @@ struct MCPFileReadResources {
     }
 
     private func invoke(tool: String, route: MCPHostRouteResources, args: [String: Value]) async throws -> Value {
-        let readsSelection: Bool
-        if tool == MCPWindowToolName.getCodeStructure {
-            _ = try MCPFileToolProvider.codeStructureRequest(args)
-            readsSelection = args["paths"] == nil
-        } else {
-            readsSelection = (args["type"]?.stringValue ?? "files") == "files"
-                && args["mode"]?.stringValue?.lowercased() == "selected"
-                && (args["max_depth"] == nil || args["max_depth"]?.intValue != nil)
-        }
+        let readsSelection = (args["type"]?.stringValue ?? "files") == "files"
+            && args["mode"]?.stringValue?.lowercased() == "selected"
+            && (args["max_depth"] == nil || args["max_depth"]?.intValue != nil)
         // Defer reporting routing errors until the shared provider has checked parameters.
         let admission = Result {
             let request = try MCPInvocationContextBridge.require(toolName: tool, expectedWindowID: route.identity.routeID)
@@ -198,29 +192,7 @@ struct MCPFileReadResources {
                 }
             }
             let value: Value
-            if tool == MCPWindowToolName.getCodeStructure {
-                let codeMapsDisabled = settings.globalCodeMapsDisabled()
-                value = try await MCPFileToolProvider.executeGetCodeStructure(args: args, authority: .init(
-                    store: store, lookupContext: lookup, validate: validate,
-                    resolveExplicit: { paths, rootScope, limit in
-                        try await MCPCodeStructureRead.resolveFiles(
-                            paths: paths, store: store, lookupRootScope: rootScope, maximumSeedCount: limit
-                        )
-                    },
-                    resolveSelected: { lookup, limit in
-                        try await MCPCodeStructureRead.resolveSelectedFiles(
-                            selection: selection, store: store, lookupContext: lookup, maximumSeedCount: limit
-                        )
-                    },
-                    buildReply: { files, request, includeMissing, requestedPaths, lookup in
-                        try await MCPCodeStructureRead.buildReply(
-                            fromRecords: files, request: request, includePathNotFoundIssue: includeMissing,
-                            requestedPaths: requestedPaths, lookupContext: lookup,
-                            store: store, codeMapsDisabled: codeMapsDisabled
-                        )
-                    }
-                ))
-            } else if tool == MCPWindowToolName.getFileTree {
+            if tool == MCPWindowToolName.getFileTree {
                 value = try await executeTree(
                     args: args, store: store, lookup: lookup, selection: selection,
                     isRootless: lease.snapshot.document.metadata.canonicalLoadableRepoPaths.isEmpty, validate: validate
@@ -319,7 +291,7 @@ struct MCPFileReadResources {
                 startPath: startPath.map { lookupContext.translateInputPath($0) }, maxDepth: maxDepth
             ), lookupContext: lookupContext, profile: .mcpRead
         )
-        let selectedProjectionIsEmpty = presentationMode == .selected && selection.manualCodemapPaths.isEmpty
+        let selectedProjectionIsEmpty = presentationMode == .selected
             && fileTree.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if fileTree.rootCount == 0 || selectedProjectionIsEmpty {
             let hasStartPath = startPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false

@@ -287,25 +287,18 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
     }
 
-    @Published private(set) var manualCodemapFiles: [FileViewModel] = [] {
-        didSet {
-            guard manualCodemapFiles.map(\.id) != oldValue.map(\.id) else { return }
-            selectionStateRevision &+= 1
-        }
-    }
+    /// Code-map paths from an older saved selection. Only carried so saving keeps them.
+    var savedCodemapPaths: [String] = []
 
     var autoCodemapFileIDs: Set<UUID> = []
-    var manualCodemapFileIDs: Set<UUID> = []
     @Published var codemapAutoEnabled: Bool = true {
         didSet {
             guard codemapAutoEnabled != oldValue else { return }
             selectionStateRevision &+= 1
             invalidateAutomaticCodemapSelection()
             // Crossing either direction invalidates the transient inferred projection.
-            // Explicit manual files are added only after auto mode is disabled.
             resetAutoCodemapFiles([])
             if codemapAutoEnabled {
-                resetManualCodemapFiles([])
                 scheduleAutoCodemapSync()
             }
         }
@@ -1195,18 +1188,6 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     func removeAutoCodemapFiles(where shouldBeRemoved: (FileViewModel) -> Bool) {
         autoCodemapFiles.removeAll(where: shouldBeRemoved)
-    }
-
-    func setManualCodemapFiles(_ files: [FileViewModel]) {
-        manualCodemapFiles = files
-    }
-
-    func appendManualCodemapFile(_ file: FileViewModel) {
-        manualCodemapFiles.append(file)
-    }
-
-    func removeManualCodemapFiles(where shouldBeRemoved: (FileViewModel) -> Bool) {
-        manualCodemapFiles.removeAll(where: shouldBeRemoved)
     }
 
     func setIsLoading(_ loading: Bool) {

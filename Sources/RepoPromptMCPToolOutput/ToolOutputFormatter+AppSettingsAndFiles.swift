@@ -1628,27 +1628,6 @@ package extension ToolOutputFormatter {
                 out.append("### Selection")
                 out.append("\(sel.files.count) files \u{2022} \(formatTokenCount(sel.totalTokens)) tokens (Auto view)")
 
-                // Copy preset effect (only if it differs from auto)
-                if let copyMode = sel.userCopyCodeMapUsage, copyMode != "auto" {
-                    out.append("")
-                    // Count files that would be included in copy preset (not hidden)
-                    let copyFileCount = sel.files.count(where: { file in
-                        if let cp = file.copyPreset, cp.renderMode == "hidden" {
-                            return false
-                        }
-                        return true
-                    })
-
-                    if let copyTokens = sel.userCopyTokens {
-                        let delta = copyTokens - sel.totalTokens
-                        let deltaText = delta < 0 ? "down ~\(formatTokenCount(-delta))" : "up ~\(formatTokenCount(delta))"
-                        out.append("Copy preset: \(copyMode) \u{2022} \(copyFileCount) files \u{2022} ~\(formatTokenCount(copyTokens)) tokens (\(deltaText))")
-                    } else {
-                        out.append("Copy preset: \(copyMode) \u{2022} \(copyFileCount) files")
-                    }
-                    out.append(copyPresetExplanation(mode: copyMode))
-                }
-
                 out.append("")
                 out.append(contentsOf: selectionFolderGroupedLines(files: sel.files))
             } else if let slices = ctx.selection?.fileSlices, !slices.isEmpty {
@@ -1662,28 +1641,6 @@ package extension ToolOutputFormatter {
                 out.append("")
                 out.append("### Selected File Tree")
                 out.append(tree.tree)
-            }
-
-            // Selected code structure (codemaps, default)
-            if let cs = ctx.codeStructure {
-                out.append("")
-                out.append("### Code Maps")
-                out.append("- **Files with codemap**: \(cs.fileCount)")
-                out.append(contentsOf: selectedCodeStructureDiagnosticLines(
-                    cs,
-                    summaryPrefix: "- **",
-                    summarySuffix: "**",
-                    bulletIndent: "  "
-                ))
-                // Keep output efficient: only emit full codemap content for small selections
-                let showContent = cs.fileCount <= 10 && !cs.content.isEmpty
-                if showContent {
-                    out.append("")
-                    out.append("```text\n\(cs.content)\n```")
-                } else if cs.fileCount > 10 {
-                    out.append("")
-                    out.append("_Codemap details omitted for large selections. Use `get_code_structure` for a full listing._")
-                }
             }
 
             // Optional raw file content blocks

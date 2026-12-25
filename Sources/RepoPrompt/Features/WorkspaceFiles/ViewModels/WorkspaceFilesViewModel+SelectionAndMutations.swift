@@ -189,7 +189,7 @@ extension WorkspaceFilesViewModel {
         selectionClearedPublisher.send()
         autoCodemapSyncTask?.cancel()
         resetAutoCodemapFiles([])
-        resetManualCodemapFiles([])
+        savedCodemapPaths = []
         codemapAutoEnabled = true
 
         guard persistWorkspace else { return }

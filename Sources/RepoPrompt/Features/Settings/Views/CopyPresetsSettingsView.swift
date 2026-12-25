@@ -180,7 +180,7 @@ struct CopyPresetsSettingsView: View {
                 .font(.title2)
                 .fontWeight(.semibold)
 
-            Text("Reusable prompt templates for the copy-to-paste workflow. Each preset bundles project-structure mode, code-map mode, git-diff inclusion, and stored prompts. These don't affect Agent Mode.")
+            Text("Reusable prompt templates for the copy-to-paste workflow. Each preset bundles project-structure mode, git-diff inclusion, and stored prompts. These don't affect Agent Mode.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -457,10 +457,6 @@ private struct CopyPresetSummaryChips: View {
             if let mode = preset.fileTreeMode, let text = readableTree(mode) {
                 ReadableChip(text: text, tint: .teal, fontPreset: fontPreset)
             }
-            // Code map (shown when not .none)
-            if let cm = preset.codeMapUsage, let text = readableMap(cm) {
-                ReadableChip(text: text, tint: .purple, fontPreset: fontPreset)
-            }
             // Git (shown when not .none)
             if let gi = preset.gitInclusion, gi != .none {
                 ReadableChip(text: "Git", tint: .orange, fontPreset: fontPreset)
@@ -473,15 +469,6 @@ private struct CopyPresetSummaryChips: View {
         case .files: "Structure: All"
         case .selected: "Structure: Selected"
         case .auto: nil // default, not shown
-        case .none: nil // not shown
-        }
-    }
-
-    private func readableMap(_ use: CodeMapUsage) -> String? {
-        switch use {
-        case .auto: "Map Auto"
-        case .complete: "Map Complete"
-        case .selected: "Map Selected"
         case .none: nil // not shown
         }
     }
@@ -541,6 +528,7 @@ private struct CopyPresetEditView: View {
     @State private var includeUserPrompt = true
 
     @State private var fileTreeMode: FileTreeOption = .auto
+    /// Retired. Not shown or used, but saved presets keep the value they hold.
     @State private var codeMapUsage: CodeMapUsage = .none
     @State private var gitInclusion: GitInclusion = .none
     @State private var selectedStoredPromptIDs: Set<UUID> = []
@@ -728,22 +716,6 @@ private struct CopyPresetEditView: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
-                    }
-
-                    // Code Maps
-                    section(title: "Code Maps") {
-                        Picker("", selection: $codeMapUsage) {
-                            ForEach(CodeMapUsage.allCases, id: \.self) { usage in
-                                Text(usage.rawValue.capitalized).tag(usage)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .disabled(isReadOnly)
-
-                        Text(codeMapUsage.caption)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
                     }
 
                     // Git

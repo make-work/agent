@@ -1306,21 +1306,6 @@ class PromptViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        fileManager.$manualCodemapFiles
-            // Root/selection reconciliation can republish an unchanged list while a save is
-            // being prepared; only a real change may invalidate it. Dedupe before dropFirst
-            // so the initial value is the comparison baseline.
-            .map { $0.map(\.fullPath) }
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.workspaceManager?.markWorkspaceDirty()
-                self?.updateActiveTabDirtyState()
-                self?.bumpChatPromptEntriesAutoCodemapVersion()
-            }
-            .store(in: &cancellables)
-
         GlobalSettingsStore.shared.$codeMapsGloballyDisabled
             .dropFirst()
             .removeDuplicates()

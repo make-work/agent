@@ -1174,7 +1174,7 @@ extension WorkspaceFilesViewModel {
         autoCodemapSyncTask?.cancel()
         autoCodemapSyncTask = nil
         resetAutoCodemapFiles([])
-        resetManualCodemapFiles([])
+        savedCodemapPaths = []
         rootShellLoadedPaths.removeAll()
         rootHierarchyGenerations.removeAll()
         hierarchyGenerationSignature &+= 1

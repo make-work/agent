@@ -76,7 +76,7 @@ struct CapturedSelectionContext {
                 )
             }
             let fileSlices = infos.compactMap { info in info.ranges.map { ToolResultDTOs.FileSliceDTO(path: info.path, ranges: $0) } }
-            var selected = ToolResultDTOs.SelectedFilesReply.accounted(files: infos, slices: fileSlices, usage: codeMapsGloballyDisabled ? .none : .auto, copyUsage: config.codeMapUsage == .auto ? nil : config.codeMapUsage)
+            var selected = ToolResultDTOs.SelectedFilesReply.accounted(files: infos, slices: fileSlices, usage: .none, copyUsage: nil)
             selected.projectCopyPreset(includeFiles: config.includeFiles, usage: config.codeMapUsage)
             let selectedTokens = selected.totalTokens
             let userFileTokens = selected.userCopyTokens.flatMap { $0 != selectedTokens ? $0 : nil }
@@ -125,7 +125,7 @@ struct CapturedSelectionContext {
 }
 
 extension ToolResultDTOs.PromptContextDTO {
-    func selectionReply(status: String, invalid: [String], autoEnabled: Bool) -> ToolResultDTOs.SelectionReply {
+    func selectionReply(status: String, invalid: [String]) -> ToolResultDTOs.SelectionReply {
         let diagnostics = invalid + [tokenStatsNote].compactMap(\.self)
         return .init(
             files: selection?.files,
@@ -135,7 +135,6 @@ extension ToolResultDTOs.PromptContextDTO {
             blocks: fileBlocks,
             codeStructure: codeStructure,
             fileSlices: selection?.fileSlices,
-            codemapAutoEnabled: autoEnabled,
             summary: selection?.summary,
             codeMapUsage: selection?.codeMapUsage,
             userCopyCodeMapUsage: selection?.userCopyCodeMapUsage,

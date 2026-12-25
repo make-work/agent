@@ -257,7 +257,7 @@ private struct WelcomeStepView: View {
                 ModeCard(
                     icon: "doc.text.magnifyingglass",
                     title: "Context Builder",
-                    description: "Generate focused file selections, codemaps, and implementation prompts so reasoning models get the right codebase context.",
+                    description: "Generate focused file selections and implementation prompts so reasoning models get the right codebase context.",
                     accentColor: .blue,
                     badge: nil,
                     delay: 0.1
@@ -404,7 +404,7 @@ private struct FreeFeaturesStepView: View {
 
             VStack(spacing: 12) {
                 HStack(spacing: 12) {
-                    FreeFeatureCard(icon: "doc.on.doc", title: "Smart File Selection", description: "Multi-root workspaces, regex filtering, and full/slice/codemap modes.")
+                    FreeFeatureCard(icon: "doc.on.doc", title: "Smart File Selection", description: "Multi-root workspaces, regex filtering, and full/slice modes.")
                     FreeFeatureCard(icon: "bubble.left.and.bubble.right", title: "AI Chat", description: "Chat with AI models using your own API keys with full file context.")
                 }
                 HStack(spacing: 12) {
@@ -533,12 +533,6 @@ private struct FeatureShowcaseStepView: View {
                         description: "Token-efficient tools for any MCP client. ~80% fewer tokens than built-in CLI tools.",
                         color: .green
                     )
-                    FeatureShowcaseRow(
-                        icon: "cube.transparent",
-                        title: "CodeMaps",
-                        description: "Tree-sitter API signatures. Maximum context, minimum tokens.",
-                        color: .orange
-                    )
                 }
             }
             .opacity(showItems ? 1 : 0)
@@ -622,7 +616,7 @@ private struct AgentModeIntroStepView: View {
                 AnimatedFeatureRow(
                     icon: "bolt.fill",
                     title: "Token-Efficient Tools",
-                    description: "Agents use RepoPrompt's MCP tools for file search, code structure, and editing — ~80% fewer tokens than built-in CLI equivalents.",
+                    description: "Agents use RepoPrompt's MCP tools for file search, reading, and editing — ~80% fewer tokens than built-in CLI equivalents.",
                     delay: 0.55,
                     appeared: $showRows[3]
                 )
@@ -986,7 +980,7 @@ private struct MCPSetupStepView: View {
                 MCPAdvantageRow(
                     icon: "bolt.fill",
                     title: "~80% Fewer Tokens",
-                    description: "Smart file search, code structure, and editing tools use a fraction of the tokens compared to built-in equivalents.",
+                    description: "Smart file search, reading, and editing tools use a fraction of the tokens compared to built-in equivalents.",
                     color: .yellow
                 )
 

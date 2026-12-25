@@ -70,44 +70,12 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    private let codeMapSettingsLock = OSAllocatedUnfairLock(
-        initialState: CodeMapSettingsSnapshot(
-            nonGitCodeMapsEnabled: false,
-            codeMapsGloballyDisabled: false,
-            globalSettingRevision: 1
-        )
-    )
-
+    /// Code maps are retired. Saved values of the old settings stay in the file and have no effect.
     package nonisolated func codeMapSettingsSnapshot() -> CodeMapSettingsSnapshot {
-        codeMapSettingsLock.withLock { $0 }
+        CodeMapSettingsSnapshot(nonGitCodeMapsEnabled: false, codeMapsGloballyDisabled: true, globalSettingRevision: 1)
     }
 
-    private func setCodeMapsGloballyDisabledValue(_ disabled: Bool) {
-        let changed = codeMapsGloballyDisabled != disabled
-        codeMapSettingsLock.withLock { state in
-            state = CodeMapSettingsSnapshot(
-                nonGitCodeMapsEnabled: state.nonGitCodeMapsEnabled,
-                codeMapsGloballyDisabled: disabled,
-                globalSettingRevision: changed ? state.globalSettingRevision &+ 1 : state.globalSettingRevision,
-                nonGitSettingRevision: state.nonGitSettingRevision
-            )
-        }
-        codeMapsGloballyDisabled = disabled
-    }
-
-    private func setNonGitCodeMapsEnabledValue(_ enabled: Bool) {
-        codeMapSettingsLock.withLock { state in
-            state = CodeMapSettingsSnapshot(
-                nonGitCodeMapsEnabled: enabled,
-                codeMapsGloballyDisabled: state.codeMapsGloballyDisabled,
-                globalSettingRevision: state.globalSettingRevision,
-                nonGitSettingRevision: state.nonGitCodeMapsEnabled == enabled ? state.nonGitSettingRevision : state.nonGitSettingRevision &+ 1
-            )
-        }
-        nonGitCodeMapsEnabled = enabled
-    }
-
-    @Published package private(set) var codeMapsGloballyDisabled: Bool = false
+    @Published package private(set) var codeMapsGloballyDisabled: Bool = true
     @Published package private(set) var nonGitCodeMapsEnabled: Bool = false
     @Published package private(set) var modelRouterSettingsRevision: UInt64 = 0
     @Published package private(set) var autoEffortSettingsRevision: UInt64 = 0
@@ -1916,7 +1884,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         mutation(&scalarPreferences)
         // Notify SwiftUI observers (e.g. settings views that bind directly to the
         // typed scalar accessors) whenever a scalar preference changes. The
-        // @Published `codeMapsGloballyDisabled` / copy/chat collections already
+        // @Published copy/chat collections already
         // cover other edit paths; scalar preferences are private so we fire
         // objectWillChange manually to keep views in sync during the migration
         // window.
@@ -2151,32 +2119,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         return palette[Int(hash % UInt64(palette.count))]
     }
 
-    // MARK: - Global Code Maps Override
-
     package func globalCodeMapsDisabled() -> Bool {
         codeMapsGloballyDisabled
-    }
-
-    package func setCodeMapsGloballyDisabled(_ disabled: Bool, commit: Bool = true) {
-        guard codeMapsGloballyDisabled != disabled || (globalDefaults.codeMapsGloballyDisabled ?? false) != disabled else {
-            return
-        }
-        globalDefaults.codeMapsGloballyDisabled = disabled
-        setCodeMapsGloballyDisabledValue(disabled)
-        if commit {
-            save()
-        }
-    }
-
-    package func setNonGitCodeMapsEnabled(_ enabled: Bool, commit: Bool = true) {
-        guard nonGitCodeMapsEnabled != enabled || (globalDefaults.nonGitCodeMapsEnabled ?? false) != enabled else {
-            return
-        }
-        globalDefaults.nonGitCodeMapsEnabled = enabled
-        setNonGitCodeMapsEnabledValue(enabled)
-        if commit {
-            save()
-        }
     }
 
     /// Publishes `objectWillChange` when `globalDefaults` changed and persists if `commit`.
@@ -2478,8 +2422,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         if shouldSyncTelemetryMirror {
             syncTelemetryMirrorFromLoadedSettings(scalarPreferences)
         }
-        setCodeMapsGloballyDisabledValue(globalDefaults.codeMapsGloballyDisabled ?? false)
-        setNonGitCodeMapsEnabledValue(globalDefaults.nonGitCodeMapsEnabled ?? false)
         persistenceBlockReason = blockReason
         if persistenceBlockReason == nil,
            migratedContextBuilderState.didChange
@@ -2608,8 +2550,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
             let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
             syncTelemetryMirrorFromLoadedSettings(scalarPreferences)
-            setCodeMapsGloballyDisabledValue(globalDefaults.codeMapsGloballyDisabled ?? false)
-            setNonGitCodeMapsEnabledValue(globalDefaults.nonGitCodeMapsEnabled ?? false)
             persistenceBlockReason = blockReason
             if persistenceBlockReason == nil,
                migratedContextBuilderState.didChange

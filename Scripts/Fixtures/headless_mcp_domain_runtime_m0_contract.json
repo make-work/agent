@@ -9,13 +9,13 @@
   },
   "catalog": {
     "global_tools": ["app_settings", "bind_context", "manage_workspaces"],
-    "window_tools": ["manage_selection", "file_actions", "get_code_structure", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "oracle_utils", "ask_oracle", "oracle_send", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "agent_run", "agent_manage", "agent_session_link", "share_thoughts", "set_status", "wait_for_next_user_instruction", "history"],
+    "window_tools": ["manage_selection", "file_actions", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "oracle_utils", "ask_oracle", "oracle_send", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "agent_run", "agent_manage", "agent_session_link", "share_thoughts", "set_status", "wait_for_next_user_instruction", "history"],
     "normalized_schema_golden": "Tests/RepoPromptTests/MCP/ToolCatalogSnapshotTests.swift",
     "actions": {
       "app_settings": ["list", "get", "set", "options"],
       "bind_context": ["list", "status", "bind"],
       "manage_workspaces": ["list", "switch", "create", "hide", "unhide", "delete", "add_folder", "remove_folder", "list_tabs", "select_tab", "create_tab", "close_tab"],
-      "manage_selection": ["get", "add", "remove", "set", "clear", "preview", "promote", "demote"],
+      "manage_selection": ["get", "add", "remove", "set", "clear", "preview"],
       "file_actions": ["create", "delete", "move"],
       "workspace_context": ["snapshot", "export", "list_presets", "select_preset"],
       "prompt": ["get", "set", "append", "clear", "export", "list_presets", "select_preset"],
@@ -29,12 +29,9 @@
       "agent_session_link": ["list", "poll", "wait", "read", "send", "cancel_pending_send", "set_waiting_on", "snooze_auto_wake", "request_attention", "get_interaction", "respond", "steer"],
       "history": ["list_sessions", "search", "time", "get_session"]
     },
-    "canonical_discriminated_action_count": 98,
-    "actionless_tool_count": 12,
+    "canonical_discriminated_action_count": 96,
+    "actionless_tool_count": 11,
     "actionless_tools": {
-      "get_code_structure": {
-        "required_properties": []
-      },
       "get_file_tree": {
         "required_properties": []
       },
@@ -252,7 +249,7 @@
     "admission": {
       "exclusive": ["app_settings", "bind_context", "manage_workspaces", "manage_selection", "file_actions", "workspace_context", "prompt", "apply_edits", "manage_worktree"],
       "control": ["oracle_utils", "ask_oracle", "oracle_send", "context_builder", "ask_user", "agent_explore", "agent_run", "agent_manage", "agent_session_link", "share_thoughts", "set_status", "wait_for_next_user_instruction", "history"],
-      "small_read": ["get_code_structure", "get_file_tree", "oracle_chat_log"],
+      "small_read": ["get_file_tree", "oracle_chat_log"],
       "file_read": ["read_file"],
       "git_read": ["git"],
       "file_search": ["file_search"]
@@ -262,7 +259,7 @@
       "lifecycle_managed": ["agent_explore", "agent_run", "agent_session_link"],
       "interactive": ["apply_edits", "ask_user", "wait_for_next_user_instruction"],
       "workspace_lifecycle": ["bind_context", "manage_workspaces", "git", "manage_worktree"],
-      "bounded": ["app_settings", "manage_selection", "file_actions", "get_code_structure", "get_file_tree", "read_file", "workspace_context", "prompt", "agent_manage", "share_thoughts", "set_status", "history"]
+      "bounded": ["app_settings", "manage_selection", "file_actions", "get_file_tree", "read_file", "workspace_context", "prompt", "agent_manage", "share_thoughts", "set_status", "history"]
     },
     "advertisement_profiles": {
       "discover_restricted_capabilities": ["conversation_send", "agent_conversation_send", "conversation_helper", "file_content_edit", "file_management", "workspace_mutate", "discovery", "app_settings", "worktree_manage", "agent_external_control", "agent_explore_control", "agent_session_link_control", "agent_reasoning_control", "agent_session_control"],
@@ -281,7 +278,6 @@
       "manage_workspaces": ["workspace_mutate"],
       "manage_selection": ["selection_mutate"],
       "file_actions": ["file_management"],
-      "get_code_structure": ["structural_explore"],
       "get_file_tree": ["structural_explore"],
       "read_file": ["file_read"],
       "file_search": ["file_search"],
@@ -319,16 +315,16 @@
     },
     "resolved_tool_policy_projection_classification": "production_policy_projection_not_runtime_registry_evidence",
     "resolved_tool_policy_projection": {
-      "direct": ["app_settings", "bind_context", "manage_workspaces", "manage_selection", "file_actions", "get_code_structure", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "oracle_utils", "oracle_send", "git", "manage_worktree", "context_builder", "agent_run", "agent_manage", "history"],
-      "discovery": ["manage_selection", "get_code_structure", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "git", "ask_user", "history"],
-      "agent_mode_generic_explore": ["app_settings", "get_code_structure", "get_file_tree", "read_file", "file_search", "git", "ask_user", "share_thoughts", "set_status", "wait_for_next_user_instruction", "history"],
-      "agent_mode_generic_engineer": ["app_settings", "manage_selection", "file_actions", "get_code_structure", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "share_thoughts", "set_status", "wait_for_next_user_instruction", "history"],
-      "agent_mode_generic_engineer_orchestrator": ["app_settings", "manage_selection", "file_actions", "get_code_structure", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "agent_run", "agent_manage", "share_thoughts", "set_status", "wait_for_next_user_instruction", "history"],
-      "agent_mode_claude_engineer": ["app_settings", "manage_selection", "file_actions", "get_code_structure", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "set_status", "history"],
-      "agent_mode_codex_engineer": ["app_settings", "manage_selection", "file_actions", "get_code_structure", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "set_status", "history"],
-      "agent_mode_open_code_engineer": ["app_settings", "manage_selection", "file_actions", "get_code_structure", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "set_status", "history"],
-      "agent_mode_cursor_engineer": ["app_settings", "manage_selection", "file_actions", "get_code_structure", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "set_status", "history"],
-      "agent_mode_grok_build_engineer": ["app_settings", "manage_selection", "file_actions", "get_code_structure", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "set_status", "history"]
+      "direct": ["app_settings", "bind_context", "manage_workspaces", "manage_selection", "file_actions", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "oracle_utils", "oracle_send", "git", "manage_worktree", "context_builder", "agent_run", "agent_manage", "history"],
+      "discovery": ["manage_selection", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "git", "ask_user", "history"],
+      "agent_mode_generic_explore": ["app_settings", "get_file_tree", "read_file", "file_search", "git", "ask_user", "share_thoughts", "set_status", "wait_for_next_user_instruction", "history"],
+      "agent_mode_generic_engineer": ["app_settings", "manage_selection", "file_actions", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "share_thoughts", "set_status", "wait_for_next_user_instruction", "history"],
+      "agent_mode_generic_engineer_orchestrator": ["app_settings", "manage_selection", "file_actions", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "agent_run", "agent_manage", "share_thoughts", "set_status", "wait_for_next_user_instruction", "history"],
+      "agent_mode_claude_engineer": ["app_settings", "manage_selection", "file_actions", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "set_status", "history"],
+      "agent_mode_codex_engineer": ["app_settings", "manage_selection", "file_actions", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "set_status", "history"],
+      "agent_mode_open_code_engineer": ["app_settings", "manage_selection", "file_actions", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "set_status", "history"],
+      "agent_mode_cursor_engineer": ["app_settings", "manage_selection", "file_actions", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "set_status", "history"],
+      "agent_mode_grok_build_engineer": ["app_settings", "manage_selection", "file_actions", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "apply_edits", "ask_oracle", "oracle_chat_log", "git", "manage_worktree", "context_builder", "ask_user", "agent_explore", "set_status", "history"]
     }
   },
   "dependencies": {
@@ -623,11 +619,11 @@
     "m3_non_main_actor_hops": ["MCPDomainReadToolProvider", "DomainReadSideEffectCoordinator"],
     "m4_non_main_actor_authorities": ["DomainMutationPolicyStore", "DomainMutationApprovalBroker", "DomainMutationJournal", "DomainMutationPathFence", "MCPDomainProtectedMutationToolProvider"],
     "m4_main_actor_presenter": "WorkspaceApprovalManager",
-    "m3_shared_read_tools": ["get_code_structure", "get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "oracle_chat_log", "git", "history"],
+    "m3_shared_read_tools": ["get_file_tree", "read_file", "file_search", "workspace_context", "prompt", "oracle_chat_log", "git", "history"],
     "m3_context_requirements": {
       "workspace_independent": ["history", "oracle_chat_log"],
       "workspace_optional": ["get_file_tree", "git"],
-      "workspace_required": ["get_code_structure", "read_file", "file_search", "workspace_context", "prompt"]
+      "workspace_required": ["read_file", "file_search", "workspace_context", "prompt"]
     },
     "m3_main_actor_capture_contract": {
       "scoped_authority_captures_per_invocation": 1,
@@ -646,7 +642,6 @@
       "manage_workspaces": ["WindowRoutingService"],
       "manage_selection": ["MCPServerViewModel", "MCPAppToolBinder", "MCPSelectionToolProvider"],
       "file_actions": ["MCPServerViewModel", "MCPAppToolBinder", "MCPFileToolProvider"],
-      "get_code_structure": ["MCPServerViewModel", "MCPAppToolBinder", "MCPDomainReadToolProvider", "MCPFileToolProvider"],
       "get_file_tree": ["MCPServerViewModel", "MCPAppToolBinder", "MCPDomainReadToolProvider", "MCPFileToolProvider"],
       "read_file": ["MCPServerViewModel", "MCPAppToolBinder", "MCPDomainReadToolProvider", "DomainReadSideEffectCoordinator", "MCPFileToolProvider"],
       "file_search": ["MCPServerViewModel", "MCPAppToolBinder", "MCPDomainReadToolProvider", "DomainReadSideEffectCoordinator", "MCPFileToolProvider"],

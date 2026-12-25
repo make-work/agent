@@ -47,7 +47,7 @@ struct AgentStatusPillsRow: View {
         guard !subject.isDraft, let tabID = snapshot.currentTabID, let selectionCoordinator else { return "Context" }
         let selection = selectionCoordinator.selectionSnapshot(for: tabID, flushPendingUIIfActive: false)
         guard let selection else { return "Context" }
-        return AgentContextFileCodemapCountSummary.selectionDisplayText(from: AgentContextExportResolver.selectionSummary(for: selection.selection)).compact
+        return AgentContextExportResolver.selectionSummary(for: selection.selection).compactText
     }
 
     var body: some View {
