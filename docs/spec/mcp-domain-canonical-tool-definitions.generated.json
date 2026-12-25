@@ -13,7 +13,7 @@
         "openWorldHint" : false,
         "readOnlyHint" : false
       },
-      "description" : "Read/update allowlisted RepoPrompt app-wide preferences. Settings outside the allowlist are not exposed.\n\n**Operations**: `list` (catalog), `get` (read), `set` (write one key), `options` (candidate values for keys with `options_available: true`).\n\n**Selectors**: `get` accepts exactly one of `key`, `keys`, or `group`. `set` and `options` take one `key`. `models.additional_oracle_models` is an ordered string array with at most four entries.\n\n**Groups**: `ui` · `prompt_packaging` · `models` · `context_builder` · `mcp` · `code_maps` · `file_system` · `agent_mode` · `notifications`\n\n**Examples**:\n- `{\"op\":\"list\",\"group\":\"ui\"}`\n- `{\"op\":\"get\",\"keys\":[\"ui.appearance_mode\",\"ui.show_tooltips\"]}`\n- `{\"op\":\"get\",\"group\":\"file_system\"}`\n- `{\"op\":\"set\",\"key\":\"models.planning_model\",\"value\":null}`\n- `{\"op\":\"set\",\"key\":\"models.additional_oracle_models\",\"value\":[\"openai/gpt-5.2\",\"anthropic/claude-opus-4-6\"]}`\n- `{\"op\":\"set\",\"key\":\"file_system.global_ignore_defaults\",\"value\":\"**/node_modules/\\n\"}`\n- `{\"op\":\"options\",\"key\":\"models.planning_model\",\"agent\":\"codexExec\"}`\n\nInvalid or out-of-range values are rejected with no partial apply. Model-raw settings accept custom identifiers beyond what `options` returns.",
+      "description" : "Read/update allowlisted RepoPrompt app-wide preferences. Settings outside the allowlist are not exposed.\n\n**Operations**: `list` (catalog), `get` (read), `set` (write one key), `options` (candidate values for keys with `options_available: true`).\n\n**Selectors**: `get` accepts exactly one of `key`, `keys`, or `group`. `set` and `options` take one `key`. `models.additional_oracle_models` is an ordered string array with at most four entries.\n\n**Groups**: `ui` · `prompt_packaging` · `models` · `context_builder` · `mcp` · `file_system` · `agent_mode` · `notifications`\n\n**Examples**:\n- `{\"op\":\"list\",\"group\":\"ui\"}`\n- `{\"op\":\"get\",\"keys\":[\"ui.appearance_mode\",\"ui.show_tooltips\"]}`\n- `{\"op\":\"get\",\"group\":\"file_system\"}`\n- `{\"op\":\"set\",\"key\":\"models.planning_model\",\"value\":null}`\n- `{\"op\":\"set\",\"key\":\"models.additional_oracle_models\",\"value\":[\"openai/gpt-5.2\",\"anthropic/claude-opus-4-6\"]}`\n- `{\"op\":\"set\",\"key\":\"file_system.global_ignore_defaults\",\"value\":\"**/node_modules/\\n\"}`\n- `{\"op\":\"options\",\"key\":\"models.planning_model\",\"agent\":\"codexExec\"}`\n\nInvalid or out-of-range values are rejected with no partial apply. Model-raw settings accept custom identifiers beyond what `options` returns.",
       "inputSchema" : {
         "properties" : {
           "agent" : {
@@ -32,7 +32,6 @@
               "models",
               "context_builder",
               "mcp",
-              "code_maps",
               "file_system",
               "agent_mode",
               "notifications"
@@ -257,15 +256,14 @@
         "openWorldHint" : false,
         "readOnlyHint" : false
       },
-      "description" : "Manage the file selection used by all tools.\n\n**Operations**: get | add | remove | set | clear | preview | promote | demote\n\n**Modes** (how files appear in context):\n- `full` (default): Complete file content\n- `slices`: Specific line ranges only\n- `codemap_only`: API signatures only (function/type definitions)\n\n**Key behaviors**:\n- Incremental context changes use `op=add` / `op=remove`\n- `op=set` with `mode=full`: Complete selection replacement\n- `op=set` with `mode=codemap_only`: Complete codemap-only replacement\n- `op=set` with `mode=slices`: File-scoped slice replacement (requires `#L` ranges or `slices` entries; preserves unrelated full files and slices)\n- Mixed full-file + slice additions use `op=add` with both `paths` and `slices`\n- Auto-codemap: When adding files with `mode=full/slices`, related files get auto-added as codemaps\n- Manual mode: Using `mode=codemap_only`, `promote`, or `demote` disables auto-management\n\n**Path handling**:\n- Accepts files or directories (directories expand recursively)\n- Relative or absolute paths accepted\n- Multi-root: prefix with root name (e.g., \"ProjectA/src/main.swift\")\n- Single-root: prefix optional\n- Fuzzy matching enabled by default\n- Exact `_git_data/...` aliases advertised by the Git tool may be added, removed, set, or previewed as full files\n- Git artifact aliases do not support fuzzy matching, folder expansion, codemaps, or slices\n\n**Options**:\n- `view`: \"summary\" | \"files\" | \"content\" | \"codemaps\" (default: \"summary\")\n- `path_display`: \"relative\" | \"full\" (default: \"relative\")\n- `strict`: When true, errors if no paths resolve (default: false)\n\n**Examples**:\n- Get selection: `{\"op\":\"get\",\"view\":\"files\"}`\n- Add files: `{\"op\":\"add\",\"paths\":[\"src/main.swift\"]}`\n- Add slices: `{\"op\":\"add\",\"slices\":[{\"path\":\"file.swift\",\"ranges\":[{\"start_line\":45,\"end_line\":120}]}]}`\n- Set codemap-only: `{\"op\":\"set\",\"paths\":[\"utils/\"],\"mode\":\"codemap_only\"}`\n- Promote codemap→full: `{\"op\":\"promote\",\"paths\":[\"helper.swift\"]}`\n\nRelated: get_file_tree, file_search, workspace_context, prompt, apply_edits",
+      "description" : "Manage the file selection used by all tools.\n\n**Operations**: get | add | remove | set | clear | preview\n\n**Modes** (how files appear in context):\n- `full` (default): Complete file content\n- `slices`: Specific line ranges only\n\n**Key behaviors**:\n- Incremental context changes use `op=add` / `op=remove`\n- `op=set` with `mode=full`: Complete selection replacement\n- `op=set` with `mode=slices`: File-scoped slice replacement (requires `#L` ranges or `slices` entries; preserves unrelated full files and slices)\n- Mixed full-file + slice additions use `op=add` with both `paths` and `slices`\n\n**Path handling**:\n- Accepts files or directories (directories expand recursively)\n- Relative or absolute paths accepted\n- Multi-root: prefix with root name (e.g., \"ProjectA/src/main.swift\")\n- Single-root: prefix optional\n- Fuzzy matching enabled by default\n- Exact `_git_data/...` aliases advertised by the Git tool may be added, removed, set, or previewed as full files\n- Git artifact aliases do not support fuzzy matching, folder expansion, or slices\n\n**Options**:\n- `view`: \"summary\" | \"files\" | \"content\" (default: \"summary\")\n- `path_display`: \"relative\" | \"full\" (default: \"relative\")\n- `strict`: When true, errors if no paths resolve (default: false)\n\n**Examples**:\n- Get selection: `{\"op\":\"get\",\"view\":\"files\"}`\n- Add files: `{\"op\":\"add\",\"paths\":[\"src/main.swift\"]}`\n- Add slices: `{\"op\":\"add\",\"slices\":[{\"path\":\"file.swift\",\"ranges\":[{\"start_line\":45,\"end_line\":120}]}]}`\n\nRelated: get_file_tree, file_search, workspace_context, prompt, apply_edits",
       "inputSchema" : {
         "properties" : {
           "mode" : {
-            "description" : "How to represent files in selection: 'full' (complete content), 'slices' (line ranges), or 'codemap_only' (signatures only). With op=set, mode changes semantics (see 'op=set semantics' above).",
+            "description" : "How to represent files in selection: 'full' (complete content) or 'slices' (line ranges). With op=set, mode changes semantics (see 'op=set semantics' above).",
             "enum" : [
               "full",
-              "slices",
-              "codemap_only"
+              "slices"
             ],
             "type" : "string"
           },
@@ -277,9 +275,7 @@
               "remove",
               "set",
               "clear",
-              "preview",
-              "promote",
-              "demote"
+              "preview"
             ],
             "type" : "string"
           },
@@ -352,8 +348,7 @@
             "enum" : [
               "summary",
               "files",
-              "content",
-              "codemaps"
+              "content"
             ],
             "type" : "string"
           }
@@ -422,58 +417,7 @@
         "openWorldHint" : false,
         "readOnlyHint" : true
       },
-      "description" : "Return root-local committed code structure for explicit paths or the current selection.\n\n- `paths`: Optional file/directory seeds; omit to use the authoritative current selection.\n- `expand`: Optional `uses`, `used_by`, or `both`; omit for seeds only.\n- `depth`: Relationship depth 1...4 (default 1; meaningful only with `expand`).\n- `signatures`: Include codemap signature text (default true). False performs no artifact demands.\n- `size`: Output size `small`, `medium` (default), or `large`.\n\nInspect per-root results in mixed workspaces. `updates_pending` graph data is usable.\nWhen `truncated` is present, rerun the same call with the next larger `size`.\nSeeds render before related files, so small outputs preserve the graph and degrade signature text gracefully.\n\nExamples:\n- Signatures for a folder: {\"paths\":[\"Sources/Auth/\"]}\n- Who uses a file with large output: {\"paths\":[\"Sources/Auth/SessionStore.swift\"],\"expand\":\"used_by\",\"size\":\"large\"}\n- Cheap graph-only sweep: {\"expand\":\"both\",\"depth\":2,\"signatures\":false,\"size\":\"small\"}",
-      "inputSchema" : {
-        "additionalProperties" : false,
-        "properties" : {
-          "depth" : {
-            "description" : "Relationship depth 1...4 (default 1)",
-            "type" : "integer"
-          },
-          "expand" : {
-            "description" : "Relationships from each seed's perspective",
-            "enum" : [
-              "uses",
-              "used_by",
-              "both"
-            ],
-            "type" : "string"
-          },
-          "paths" : {
-            "description" : "Optional one to 256 file or directory paths; omit for current selection",
-            "items" : {
-              "description" : "File or directory path",
-              "type" : "string"
-            },
-            "type" : "array"
-          },
-          "signatures" : {
-            "description" : "Include codemap signature text (default true)",
-            "type" : "boolean"
-          },
-          "size" : {
-            "description" : "Output size (default medium)",
-            "enum" : [
-              "small",
-              "medium",
-              "large"
-            ],
-            "type" : "string"
-          }
-        },
-        "type" : "object"
-      },
-      "isEnabledByDefault" : true,
-      "name" : "get_code_structure"
-    },
-    {
-      "annotations" : {
-        "destructiveHint" : false,
-        "idempotentHint" : true,
-        "openWorldHint" : false,
-        "readOnlyHint" : true
-      },
-      "description" : "Generate ASCII directory tree of the project.\n\n**Types**:\n- `files` (default): Directory tree with files\n- `roots`: List loaded root folders only\n\n**Modes** (for type=\"files\"):\n- `auto` (default): Full tree, auto-trims depth if too large (~10k token target)\n- `full`: Complete tree (can be very large)\n- `folders`: Directories only, no files\n- `selected`: Only selected files and their parent directories\n\n**Options**:\n- `path`: Start from specific folder (modes/max_depth apply from there)\n- `max_depth`: Limit depth (root=0, immediate children=1, etc.)\n\n**Markers**: `*` = selected file, `+` = has codemap\n\n**Worktree scope**: When an agent session is bound to a Git worktree, displayed paths may remain logical/canonical while filesystem reads use the bound worktree. Responses include `worktree_scope` when this remapping is active.\n\n**Examples**:\n- Auto tree: `{}`\n- Folders only: `{\"mode\":\"folders\"}`\n- Subtree: `{\"path\":\"src/components\",\"max_depth\":2}`\n- Selected files: `{\"mode\":\"selected\"}`",
+      "description" : "Generate ASCII directory tree of the project.\n\n**Types**:\n- `files` (default): Directory tree with files\n- `roots`: List loaded root folders only\n\n**Modes** (for type=\"files\"):\n- `auto` (default): Full tree, auto-trims depth if too large (~10k token target)\n- `full`: Complete tree (can be very large)\n- `folders`: Directories only, no files\n- `selected`: Only selected files and their parent directories\n\n**Options**:\n- `path`: Start from specific folder (modes/max_depth apply from there)\n- `max_depth`: Limit depth (root=0, immediate children=1, etc.)\n\n**Markers**: `*` = selected file\n\n**Worktree scope**: When an agent session is bound to a Git worktree, displayed paths may remain logical/canonical while filesystem reads use the bound worktree. Responses include `worktree_scope` when this remapping is active.\n\n**Examples**:\n- Auto tree: `{}`\n- Folders only: `{\"mode\":\"folders\"}`\n- Subtree: `{\"path\":\"src/components\",\"max_depth\":2}`\n- Selected files: `{\"mode\":\"selected\"}`",
       "inputSchema" : {
         "properties" : {
           "max_depth" : {
@@ -633,7 +577,7 @@
         "openWorldHint" : false,
         "readOnlyHint" : true
       },
-      "description" : "Canonical workspace context render/export tool.\n\nDefault behavior returns a snapshot of prompt, selection, code structure, and tokens.\nUse `op` for render/export helpers, or omit it for the default snapshot.\n\n**Default includes**: `[\"prompt\",\"selection\",\"code\",\"tokens\"]`\n\n**Available includes**:\n- `prompt`: Current prompt text\n- `selection`: Selected files summary\n- `code`: Code structure (codemaps) for selection\n- `files`: Full file contents\n- `tree`: File tree of selected files\n- `tokens`: Token breakdown by component\n\n**Operations**:\n- `snapshot` (default) — build/render the current workspace context snapshot\n- `export` — write the rendered export to disk\n- `list_presets` — list copy presets\n- `select_preset` — select the active copy preset for the bound tab\n\n**Options**:\n- `include`: Array of sections to include for snapshot rendering\n- `path_display`: \"relative\" | \"full\"\n- `copy_preset`: Override copy preset for token calculation / export rendering\n\n**Worktree scope**: When an agent session is bound to a Git worktree, displayed paths may remain logical/canonical while filesystem reads/searches use the bound worktree. Responses include `worktree_scope` when this remapping is active.\n\n**Examples**:\n- Default snapshot: `{}`\n- With file contents: `{\"include\":[\"prompt\",\"selection\",\"files\"]}`\n- Export: `{\"op\":\"export\",\"path\":\"context.txt\"}`\n- Preset override: `{\"copy_preset\":\"Plan\"}`\n\nRelated: manage_selection, get_file_tree, ask_oracle",
+      "description" : "Canonical workspace context render/export tool.\n\nDefault behavior returns a snapshot of prompt, selection, and tokens.\nUse `op` for render/export helpers, or omit it for the default snapshot.\n\n**Default includes**: `[\"prompt\",\"selection\",\"tokens\"]`\n\n**Available includes**:\n- `prompt`: Current prompt text\n- `selection`: Selected files summary\n- `files`: Full file contents\n- `tree`: File tree of selected files\n- `tokens`: Token breakdown by component\n\n**Operations**:\n- `snapshot` (default) — build/render the current workspace context snapshot\n- `export` — write the rendered export to disk\n- `list_presets` — list copy presets\n- `select_preset` — select the active copy preset for the bound tab\n\n**Options**:\n- `include`: Array of sections to include for snapshot rendering\n- `path_display`: \"relative\" | \"full\"\n- `copy_preset`: Override copy preset for token calculation / export rendering\n\n**Worktree scope**: When an agent session is bound to a Git worktree, displayed paths may remain logical/canonical while filesystem reads/searches use the bound worktree. Responses include `worktree_scope` when this remapping is active.\n\n**Examples**:\n- Default snapshot: `{}`\n- With file contents: `{\"include\":[\"prompt\",\"selection\",\"files\"]}`\n- Export: `{\"op\":\"export\",\"path\":\"context.txt\"}`\n- Preset override: `{\"copy_preset\":\"Plan\"}`\n\nRelated: manage_selection, get_file_tree, ask_oracle",
       "inputSchema" : {
         "properties" : {
           "copy_preset" : {
@@ -641,12 +585,11 @@
             "type" : "string"
           },
           "include" : {
-            "description" : "What to include (defaults to prompt, selection, code, tokens)",
+            "description" : "What to include (defaults to prompt, selection, tokens)",
             "items" : {
               "enum" : [
                 "prompt",
                 "selection",
-                "code",
                 "files",
                 "tree",
                 "tokens"
