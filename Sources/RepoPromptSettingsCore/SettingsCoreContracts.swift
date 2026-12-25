@@ -90,9 +90,7 @@ package extension GlobalSettingsStore {
 package enum SettingsProcessEnvironment {
     package static var isUnitTestProcess: Bool {
         #if DEBUG
-            Bundle.main.bundleURL.pathExtension == "xctest"
-                || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-                || NSClassFromString("XCTestCase") != nil
+            Bundle.main.bundleURL.pathExtension == "xctest" || XCTestProcessEnvironment.isUnitTestProcess
         #else
             false
         #endif

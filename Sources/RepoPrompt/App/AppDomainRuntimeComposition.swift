@@ -229,7 +229,7 @@ final class AppDomainRuntimeComposition: Sendable {
 
     private init() {
         let locations = AppProfileLocations.current
-        let root = locations.applicationSupportRoot
+        let root = AppProfileLocations.currentDomainRuntimeStorageDirectory
         let defaults = UserDefaults.standard
         let customStoragePath = WorkspaceStoragePreference.customStoragePath(
             key: locations.identity.customStoragePreferenceKey, defaults: defaults
@@ -246,7 +246,7 @@ final class AppDomainRuntimeComposition: Sendable {
         }
         let workspaceStorageDirectory = customStoragePath.map {
             locations.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: $0, isDirectory: true))
-        } ?? root.appendingPathComponent("Workspaces", isDirectory: true)
+        } ?? AppProfileLocations.currentDomainRuntimeWorkspaceDirectory
         let runtime = MCPDomainRuntime(
             configuration: DomainRuntimeConfiguration(
                 mode: .app,
