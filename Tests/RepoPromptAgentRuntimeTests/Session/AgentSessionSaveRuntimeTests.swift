@@ -1,10 +1,11 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentSessionSaveRuntimeTests: XCTestCase {
     func testConfiguredFirstSaveAcknowledgesExactPayloadWithoutPresentation() async throws {
         let f = try Fixture()
@@ -68,7 +69,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
             var currentName = f.payload.name
             var savedURL: URL?
             let service = AgentSessionDataService()
-            let work = Task { @MainActor in
+            let work = Task { @AgentSessionActor in
                 try await f.commit(prepared, name: { currentName }) { payload, workspace, count in
                     savedURL = try await service.saveAgentSession(payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
                     await withCheckedContinuation { release = $0
@@ -201,7 +202,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertTrue(queue.begin(sessionID: other), "Different session IDs do not serialize unrelated effects")
         let waiting = expectation(description: "Waiter started")
         var completed = false
-        let waiter = Task { @MainActor in
+        let waiter = Task { @AgentSessionActor in
             waiting.fulfill()
             await queue.waitForInFlightSave(sessionID: id)
             completed = true
@@ -278,13 +279,53 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
 
     /// Holds the main thread while persistence saves and reloads a session with queued recovery.
     /// Skipped until W4 flips session types from `@MainActor` to `@AgentSessionActor`.
-    func testPersistenceSaveCompletesWhileMainThreadIsBlocked() throws {
+    @MainActor
+    func testPersistenceSaveCompletesWhileMainThreadIsBlocked() async throws {
         guard ProcessInfo.processInfo.environment["REPOPROMPT_RUN_OFF_MAIN_SESSION_TESTS"] == "1" else {
             throw XCTSkip("Skipped until W4 switches session persistence from @MainActor to @AgentSessionActor.")
         }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M3W1DBlockedMain-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = AgentSessionWorkspaceDescriptor(id: UUID(), name: "Off-main save", customStoragePath: root)
+        let service = AgentSessionDataService()
+        let setup = await Self.prepareBlockedMainSaveFixture(workspace: workspace, service: service)
+
+        final class OutcomeBox: @unchecked Sendable {
+            var saveResult: Result<Void, AgentSessionPersistenceFailure>?
+            var loadedName: String?
+            var loadedQueueTexts: [String]?
+        }
+        let box = OutcomeBox()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            box.saveResult = await setup.persistence.flushSaveRequired(for: setup.tabID, workspaceID: workspace.id)
+            if let loaded = try? await service.loadAgentSession(id: setup.sessionID, for: workspace) {
+                box.loadedName = loaded.name
+                box.loadedQueueTexts = loaded.pendingComposerQueueRecovery?.map(\.text)
+            }
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        withExtendedLifetime((setup.store, setup.scope)) {}
+        if case let .failure(error) = box.saveResult {
+            XCTFail("Off-main save failed: \(error.message)")
+        } else {
+            XCTAssertNotNil(box.saveResult)
+        }
+        XCTAssertEqual(box.loadedName, "Off-main save")
+        XCTAssertEqual(box.loadedQueueTexts, ["Keep queued text off main"])
+    }
+
+    private static func prepareBlockedMainSaveFixture(
+        workspace: AgentSessionWorkspaceDescriptor,
+        service: AgentSessionDataService
+    ) -> (
+        store: AgentSessionRuntimeStore,
+        scope: AgentSessionRuntimeStore.Scope,
+        persistence: AgentSessionPersistenceRuntime,
+        tabID: UUID,
+        sessionID: UUID
+    ) {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
@@ -304,7 +345,6 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         session.isDirty = true
         scope.replaceSessions([tabID: session])
 
-        let service = AgentSessionDataService()
         let persistence = scope.persistence
         persistence.saver = { payload, target, count in
             try await service.saveAgentSession(
@@ -325,33 +365,10 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
             },
             canonicalDisplayName: { _, _ in "Off-main save" }
         )
-
-        final class OutcomeBox: @unchecked Sendable {
-            var saveResult: Result<Void, AgentSessionPersistenceFailure>?
-            var loadedName: String?
-            var loadedQueueTexts: [String]?
-        }
-        let box = OutcomeBox()
-        let done = DispatchSemaphore(value: 0)
-        Task.detached {
-            box.saveResult = await persistence.flushSaveRequired(for: tabID, workspaceID: workspace.id)
-            if let loaded = try? await service.loadAgentSession(id: sessionID, for: workspace) {
-                box.loadedName = loaded.name
-                box.loadedQueueTexts = loaded.pendingComposerQueueRecovery?.map(\.text)
-            }
-            done.signal()
-        }
-        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
-        if case let .failure(error) = box.saveResult {
-            XCTFail("Off-main save failed: \(error.message)")
-        } else {
-            XCTAssertNotNil(box.saveResult)
-        }
-        XCTAssertEqual(box.loadedName, "Off-main save")
-        XCTAssertEqual(box.loadedQueueTexts, ["Keep queued text off main"])
+        return (store, scope, persistence, tabID, sessionID)
     }
 
-    @MainActor
+    @AgentSessionActor
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9SaveRuntime-\(UUID())")
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })

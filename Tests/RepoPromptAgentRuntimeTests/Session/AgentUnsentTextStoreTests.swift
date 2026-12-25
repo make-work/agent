@@ -1,9 +1,10 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
-@MainActor
+@AgentSessionActor
 final class AgentUnsentTextStoreTests: XCTestCase {
     private var folder: URL!
     private let workspaceID = UUID()
@@ -363,7 +364,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         try write([tabID: AgentQueuedDraft(text: "Unsent", attachments: files, tags: [], workflow: nil)])
         let window = Window(AgentUnsentTextStore())
         let session = window.addSession(tabID, isBound: true, isLoaded: false)
-        window.drafts.unsentTextStore.open(workspaceID) { @MainActor [weak self] in self?.location }
+        window.drafts.unsentTextStore.open(workspaceID) { @AgentSessionActor [weak self] in self?.location }
         await window.drafts.unsentTextStore.synchronize(workspaceID)
 
         let load = open(window)
@@ -742,7 +743,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
     // MARK: - Fixture
 
     /// Another window's composer for the same chat.
-    @MainActor
+    @AgentSessionActor
     private final class Pane: AgentPeerComposerInput {
         let id = UUID()
         let text: String
@@ -765,7 +766,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
     }
 
     /// One window. A new store and window on the same folder stand for a restarted app.
-    @MainActor
+    @AgentSessionActor
     private final class Window {
         let sessionStore = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope: AgentSessionRuntimeStore.Scope
@@ -813,7 +814,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
     }
 
     private func open(_ window: Window) -> Task<Void, Never>? {
-        window.drafts.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: { @MainActor [weak self] in self?.location })
+        window.drafts.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: { @AgentSessionActor [weak self] in self?.location })
     }
 
     @discardableResult

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
@@ -20,7 +21,7 @@ final class OracleBackgroundRuntimeTests: XCTestCase {
         XCTAssertFalse(handoff.isCommitted)
     }
 
-    @MainActor
+    @AgentSessionActor
     func testDeletionFenceBlocksBackgroundInvocationStart() async {
         let sessionID = UUID()
         let registry = OracleBackgroundInvocationRegistry(

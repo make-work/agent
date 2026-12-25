@@ -1,5 +1,6 @@
 #if DEBUG
     import Foundation
+    import RepoPromptAgentProviderContracts
     @testable import RepoPromptAgentRuntime
     import RepoPromptAIContracts
     import RepoPromptDomainRuntime
@@ -8,7 +9,7 @@
 
     /// Scheduled rebuilds run off the main thread. Every case compares the chat with a twin that
     /// received the same items and was rebuilt directly.
-    @MainActor
+    @AgentSessionActor
     final class AgentTranscriptBackgroundRebuildTests: XCTestCase {
         func testRebuildFinishesWhileMainThreadIsBlocked() async {
             let f = makeFixture()
@@ -18,7 +19,8 @@
             await fulfillment(of: [started], timeout: 10)
 
             XCTAssertTrue(f.session.transcript.turns.isEmpty, "Nothing is applied while the build runs")
-            XCTAssertTrue(f.gate.releaseAndBlockUntilBuildFinishes())
+            let finishedWhileMainBlocked = await MainActor.run { f.gate.releaseAndBlockUntilBuildFinishes() }
+            XCTAssertTrue(finishedWhileMainBlocked)
             XCTAssertEqual(f.gate.mainThreadBuilds, 0)
 
             await settle(f.session)
@@ -294,7 +296,7 @@
             XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.isDerivedTranscriptCurrent(for: f.session))
         }
 
-        func testWithdrawingAnAlreadyProjectedRequestRemovesItFromTheNextSave() {
+        func testWithdrawingAnAlreadyProjectedRequestRemovesItFromTheNextSave() async {
             let fixture = makeFixture()
             let chat = fixture.twin
             let question = AgentChatItem.user("Earlier")
@@ -313,7 +315,7 @@
             XCTAssertEqual(chat.transcript.turns.compactMap { $0.request?.id }, [question.id])
         }
 
-        func testOutputBelowAWithdrawnRequestMovesToTheEarlierTurnOnce() {
+        func testOutputBelowAWithdrawnRequestMovesToTheEarlierTurnOnce() async {
             let waiting = AgentChatItem.user("Never delivered")
             assertWithdrawing(
                 waiting, from: [.user("Earlier"), .assistant("First"), waiting, .assistant("Second")],
@@ -321,7 +323,7 @@
             )
         }
 
-        func testOutputBelowAWithdrawnFirstRequestStaysAboveTheNextMessage() {
+        func testOutputBelowAWithdrawnFirstRequestStaysAboveTheNextMessage() async {
             let waiting = AgentChatItem.user("Never delivered")
             assertWithdrawing(
                 waiting, from: [waiting, .assistant("Output"), .user("Later")],
@@ -329,7 +331,7 @@
             )
         }
 
-        func testOutputBelowAWithdrawnRequestIsShownOnceAfterAFinishedTurn() {
+        func testOutputBelowAWithdrawnRequestIsShownOnceAfterAFinishedTurn() async {
             let waiting = AgentChatItem.user("Never delivered")
             assertWithdrawing(
                 waiting, from: [
@@ -340,7 +342,7 @@
             )
         }
 
-        func testWithdrawnRequestLeavesTheScreenOfACompactedChat() {
+        func testWithdrawnRequestLeavesTheScreenOfACompactedChat() async {
             let chat = makeFixture().twin
             let waiting = AgentChatItem.user("Never delivered")
             append(finishedTurns(60) + [waiting], to: chat)
@@ -361,7 +363,7 @@
             XCTAssertEqual(Set(shownMessages().map(\.id)).count, shownMessages().count, "Nothing is shown twice")
         }
 
-        func testWithdrawingAnOlderRequestPreservesItsCompactedAnswerInTheNextSave() throws {
+        func testWithdrawingAnOlderRequestPreservesItsCompactedAnswerInTheNextSave() async throws {
             let chat = makeFixture().twin
             let waiting = AgentChatItem.user("Second waiting", sequenceIndex: 240)
             append(finishedTurns(60) + [waiting], to: chat)
@@ -383,7 +385,7 @@
             XCTAssertEqual(saved.transcript.turns.first { $0.id == older.id }, older)
         }
 
-        func testWithdrawingTwoRequestsSurvivesARebuildThatTrimsOlderRows() {
+        func testWithdrawingTwoRequestsSurvivesARebuildThatTrimsOlderRows() async {
             let chat = makeFixture().twin
             let waiting = [AgentChatItem.user("First waiting"), .user("Second waiting")]
             append(finishedTurns(60) + waiting, to: chat)
@@ -848,15 +850,15 @@
 
             func buildStarted(tabID: UUID) {
                 guard tabID == self.tabID else { return }
-                let isMainThread = Thread.isMainThread
+                let isDirectBuild = Thread.isMainThread || AgentSessionActor.shared.isCurrentExecutionContextOnActor()
                 let hold: XCTestExpectation? = lock.withLock {
-                    if isMainThread { mainThreadCount += 1 } else { backgroundCount += 1 }
+                    if isDirectBuild { mainThreadCount += 1 } else { backgroundCount += 1 }
                     defer { pendingHold = nil }
                     return pendingHold
                 }
                 guard let hold else { return }
                 hold.fulfill()
-                if !isMainThread { _ = released.wait(timeout: .now() + 30) }
+                if !isDirectBuild { _ = released.wait(timeout: .now() + 30) }
             }
 
             func buildFinished() {
