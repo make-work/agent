@@ -28,7 +28,7 @@ final class OptionalFeatureReconciler {
         settings: GlobalSettingsStore, manager: WindowStatesManager, workers: [OptionalFeature: Worker],
         retireProvider: @escaping RetireProvider = { session, scope in
             // It waits for a finished turn to be cleaned up, so nothing here may wait for it.
-            Task { await scope.execution?.retireIdleProvider(of: session, in: scope) }
+            Task { await scope.w25RetireIdleProvider(of: session) }
         }
     ) {
         self.settings = settings
@@ -43,9 +43,16 @@ final class OptionalFeatureReconciler {
             .sink { [weak self] _ in self?.switchesChanged() }
             .store(in: &observations)
         // A turn that was running at the switch keeps its process until the turn ends.
-        manager?.agentRuntimeStore.writerRunStateChanges
-            .sink { [weak self] ids in self?.runStatesChanged(ids) }
-            .store(in: &observations)
+        if let store = manager?.agentRuntimeStore {
+            let task = Task { [weak self, store] in
+                let stream = await store.w25ObserveWriterRunStateChanges()
+                for await ids in stream {
+                    guard let self, !isFrozen else { break }
+                    runStatesChanged(ids)
+                }
+            }
+            AnyCancellable { task.cancel() }.store(in: &observations)
+        }
         reconcileWorkers()
     }
 
@@ -57,11 +64,20 @@ final class OptionalFeatureReconciler {
 
     private func switchesChanged() {
         reconcileWorkers()
-        guard let manager else { return }
-        var seen: Set<ObjectIdentifier> = []
-        let hosts = manager.allWindows.map(\.agentModeViewModel.runtimeHost) + manager.agentRuntimeStore.retainedExecutionHosts
-        for host in hosts where seen.insert(ObjectIdentifier(host.scope)).inserted {
-            host.scope.sessions.values.forEach { retireIfOff($0, in: host.scope) }
+        guard !isFrozen, let manager else { return }
+        let disabledFeatures = Set(OptionalFeature.allCases.filter { !settings.optionalFeatures().isOn($0) })
+        guard !disabledFeatures.isEmpty else { return }
+        let store = manager.agentRuntimeStore
+        let windowScopes = manager.allWindows.map(\.agentModeViewModel.runtimeSessionStore)
+        Task { [weak self, store] in
+            let targets = await store.w25SessionsUsingDisabledFeatures(
+                disabledFeatures,
+                windowScopes: windowScopes
+            )
+            guard let self, !isFrozen else { return }
+            for target in targets {
+                retireProvider(target.session, target.scope)
+            }
         }
     }
 
@@ -76,15 +92,19 @@ final class OptionalFeatureReconciler {
     }
 
     private func runStatesChanged(_ sessionIDs: Set<UUID>) {
-        for id in sessionIDs {
-            guard case let .unique(writer)? = manager?.agentRuntimeStore.resolveWriter(sessionID: id) else { continue }
-            retireIfOff(writer.session, in: writer.scope)
+        guard !isFrozen, let manager, !sessionIDs.isEmpty else { return }
+        let disabledFeatures = Set(OptionalFeature.allCases.filter { !settings.optionalFeatures().isOn($0) })
+        guard !disabledFeatures.isEmpty else { return }
+        let store = manager.agentRuntimeStore
+        Task { [weak self, store] in
+            let targets = await store.w25WriterSessionsUsingDisabledFeatures(
+                sessionIDs: sessionIDs,
+                disabledFeatures: disabledFeatures
+            )
+            guard let self, !isFrozen else { return }
+            for target in targets {
+                retireProvider(target.session, target.scope)
+            }
         }
-    }
-
-    private func retireIfOff(_ session: AgentTabSession, in scope: AgentSessionRuntimeStore.Scope) {
-        guard !isFrozen, let feature = session.selectedAgent.optionalFeature,
-              !settings.optionalFeatures().isOn(feature) else { return }
-        retireProvider(session, scope)
     }
 }

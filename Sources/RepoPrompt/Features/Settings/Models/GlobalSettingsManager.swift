@@ -419,7 +419,7 @@ extension GlobalSettingsStore {
                     userInfo: AgentModelsSettingsNotification.userInfo(scope: scope)
                 )
             case .worktreeLocationLabelsChanged:
-                AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: nil)
+                Task { await AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: nil) }
             }
         }
     }

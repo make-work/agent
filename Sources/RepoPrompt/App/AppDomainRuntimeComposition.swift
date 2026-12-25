@@ -67,7 +67,14 @@ final class AppDomainRuntimeComposition: Sendable {
     @MainActor private(set) lazy var sessionLinkPlacementIndex = SessionLinkPlacementIndex()
 
     /// Skill lists shared by every window and background chat. Entries live only while one uses them.
-    @MainActor private(set) lazy var skillCatalogEntries = AgentSkillCatalog.Entries()
+    /// Owned by `AgentSessionRuntimeHost.w25SharedSkillCatalogEntries` so W4 flips storage with `Runtime/`.
+    @MainActor var skillCatalogEntries: AgentSkillCatalog.Entries {
+        AgentSessionRuntimeHost.w25SharedSkillCatalogEntries
+    }
+
+    func loadSkillCatalogEntries() async -> AgentSkillCatalog.Entries {
+        await AgentSessionRuntimeHost.w25SharedSkillCatalogEntries
+    }
 
     @MainActor
     func workspaceCatalogStore(for targetRuntime: MCPDomainRuntime? = nil) -> WorkspaceCatalogStore {

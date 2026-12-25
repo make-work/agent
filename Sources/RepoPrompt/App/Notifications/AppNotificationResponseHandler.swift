@@ -66,7 +66,7 @@ protocol AgentNotificationActionDispatching: AnyObject {
         _ request: AgentNotificationActionRequest,
         route: AgentSessionDeepLinkRoute,
         preferences: NotificationPreferences
-    ) -> AgentNotificationActionOutcome
+    ) async -> AgentNotificationActionOutcome
 }
 
 @MainActor
@@ -131,7 +131,7 @@ final class AppNotificationResponseHandler {
             userText: response.userText,
             turnMarker: payload.turnMarker
         )
-        let outcome = dispatcher.dispatch(
+        let outcome = await dispatcher.dispatch(
             request,
             route: actionRoute,
             preferences: preferences.currentNotificationPreferences
@@ -198,7 +198,7 @@ final class LiveAgentNotificationActionDispatcher: AgentNotificationActionDispat
         _ request: AgentNotificationActionRequest,
         route: AgentSessionDeepLinkRoute,
         preferences: NotificationPreferences
-    ) -> AgentNotificationActionOutcome {
+    ) async -> AgentNotificationActionOutcome {
         let candidates = WindowStatesManager.shared.allWindows.filter { window in
             !window.isClosing
                 && window.workspaceManager.activeWorkspace?.id == route.workspaceID
@@ -208,25 +208,39 @@ final class LiveAgentNotificationActionDispatcher: AgentNotificationActionDispat
         // A reply is refused when a newer turn exists, so compare against the current transcript.
         if let window {
             let model = window.agentModeViewModel
-            if let session = model.sessions[route.tabID] {
-                model.runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
-            }
-            return AgentNotificationActionResolver.resolve(request, target: model, preferences: preferences)
+            return await model.runtimeHost.w25DispatchPresentedNotificationAction(
+                request,
+                preferences: preferences,
+                target: model
+            )
         }
         guard let sessionID = route.sessionID,
-              case let .found(resolved) = RemoteDetachedCanonicalHostResolver.resolveWriter(
-                  sessionID: sessionID, expectedWorkspaceID: route.workspaceID
-              ),
-              let target = DetachedAgentNotificationTarget(resolved, replyWasNotConfirmed: { [postFeedback] in
-                  postFeedback(
-                      "RepoPrompt", DetachedAgentNotificationTarget.unconfirmedReplyMessage, route.withInteractionID(nil)
-                  )
-              })
+              case let .found(resolved) = await RemoteDetachedCanonicalHostResolver.resolveWriter(
+                  sessionID: sessionID,
+                  expectedWorkspaceID: route.workspaceID
+              )
         else { return .windowUnavailable }
-        resolved.writer.scope.observation.catchUpDerivedTranscriptIfNeeded(for: resolved.session, reason: .liveMutation)
-        let outcome = AgentNotificationActionResolver.resolve(request, target: target, preferences: preferences)
-        if outcome == .applied { resolved.writer.scope.mcp.handleObservedMCPStateChange(for: resolved.session) }
-        return outcome
+        return await resolved.host.w25DispatchDetachedNotificationAction(
+            request,
+            resolved: resolved,
+            preferences: preferences,
+            isTerminating: { await Self.isAppTerminating() },
+            replyWasNotConfirmed: { [weak self] in
+                await self?.postUnconfirmedReplyFeedback(route: route)
+            }
+        )
+    }
+
+    private static func isAppTerminating() -> Bool {
+        WindowStatesManager.shared.isTerminating
+    }
+
+    private func postUnconfirmedReplyFeedback(route: AgentSessionDeepLinkRoute) {
+        postFeedback(
+            "RepoPrompt",
+            DetachedAgentNotificationTarget.unconfirmedReplyMessage,
+            route.withInteractionID(nil)
+        )
     }
 }
 

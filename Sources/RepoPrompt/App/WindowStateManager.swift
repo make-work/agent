@@ -361,13 +361,22 @@ class WindowStatesManager: ObservableObject {
     }
 
     /// Catalog visibility only. The tool revalidates the caller and route at mutation time.
-    static func canListSelfConfigureWake(for endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) -> Bool {
+    static func canListSelfConfigureWake(for endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) async -> Bool {
         guard !AgentSessionLinkRuntimeBridge.shared.isFrozenForShutdown,
-              GlobalSettingsStore.shared.allowsSelfWakeConfiguration(),
-              let session = shared.agentSessionLinkCatalogSession(for: endpoint),
-              session.runID == runID, session.activeAgentSessionID == endpoint.sessionID,
-              session.bindingTransitionGeneration == endpoint.bindingTransitionGeneration else { return false }
-        return session.parentSessionID == nil
+              GlobalSettingsStore.shared.allowsSelfWakeConfiguration()
+        else { return false }
+        let fallbackScope: AgentSessionRuntimeStore.Scope?
+        #if DEBUG
+            fallbackScope = shared.modelRoutingWindow(withID: endpoint.windowID)
+                .flatMap { $0.isClosing ? nil : $0.agentModeViewModel.runtimeSessionStore }
+        #else
+            fallbackScope = nil
+        #endif
+        return await shared.agentRuntimeStore.w25CanListSelfConfigureWake(
+            endpoint: endpoint,
+            runID: runID,
+            fallbackScope: fallbackScope
+        )
     }
 
     func indexedRegisteredWindow(withID id: Int) -> WindowState? {
@@ -1560,7 +1569,8 @@ class WindowStatesManager: ObservableObject {
                 host.terminate()
             }
             self.resumeWorkspaceLinkRestoreWaitersIfReady()
-            _ = (oracleInvocations ?? .shared).beginShutdown()
+            let registry = oracleInvocations ?? .shared
+            Task { _ = await registry.beginShutdown() }
             self.preparedOversightCleanupTask?.cancel()
             // Cancel any pending focus/workspace change notifications that might trigger updates
             self.cancellablesDuringTermination()
@@ -1715,7 +1725,7 @@ class WindowStatesManager: ObservableObject {
     func stopCodexSessionsAndSignOut() async -> CodexManagedAuthLogoutResult {
         let participants = Self.managedCodexLogoutParticipants(
             presenters: allWindows.map(\.agentModeViewModel),
-            retainedHosts: AgentSessionRuntimeStore.shared.retainedExecutionHosts
+            retainedHosts: await AgentSessionRuntimeStore.shared.w25RetainedExecutionHosts()
         )
         return await CodexManagedLogoutCoordinator.shared.stopSessionsAndSignOut(
             participants: participants,
@@ -1737,17 +1747,10 @@ class WindowStatesManager: ObservableObject {
         // hosts include detached epochs that no longer occur in the presentation census.
         canonicalDeferredVisitTickets.removeAll()
         let store = agentRuntimeStore
-        var seenHosts: Set<ObjectIdentifier> = []
-        let retainedHosts = (store.retainedExecutionHosts + store.retainedDrains.compactMap(\.scope.executableHost)).filter {
-            seenHosts.insert(ObjectIdentifier($0)).inserted
-        }
-        let retainedHostIDs = Set(retainedHosts.map(ObjectIdentifier.init))
-        var seenDrains: Set<ObjectIdentifier> = []
-        let hostDrains = (retainedHosts.map { $0.beginFinalShutdown() } + store.retainedDrains).filter {
-            seenDrains.insert(ObjectIdentifier($0)).inserted
-        }
-        let hostShutdown = Task { await AgentSessionHostDrainRuntime.shutdown(hostDrains) }
-        let oracleDrain = (oracleInvocations ?? .shared).beginShutdown()
+        let shutdownPlan = await store.w25BeginFinalShutdownOfRetainedHosts()
+        let retainedHostIDs = shutdownPlan.retainedHostIDs
+        let hostShutdown = shutdownPlan.hostShutdown
+        let oracleDrain = await (oracleInvocations ?? .shared).beginShutdown()
         _ = await OracleBackgroundInvocationRegistry.awaitDrain(oracleDrain, timeout: 2)
         closingWindowReferences.removeAll { $0.value == nil }
         let windows = deduplicatedWindows(
@@ -1756,8 +1759,11 @@ class WindowStatesManager: ObservableObject {
         defer {
             terminationWindowSnapshot.removeAll()
             preparedOversightConsentPairs.removeAll()
-            preparedOversightRunObservations.values.forEach { $0.invalidate() }
+            let observations = Array(preparedOversightRunObservations.values)
             preparedOversightRunObservations.removeAll()
+            if !observations.isEmpty {
+                Task { for observation in observations { await observation.invalidate() } }
+            }
             preparedOversightPendingVisits.removeAll()
             preparedOversightPreparationInFlight.removeAll()
             preparedOversightUIVisits.removeAll()
@@ -1781,10 +1787,7 @@ class WindowStatesManager: ObservableObject {
         // Timed-out producers and their original hosts remain retained by the canonical store.
         _ = await hostShutdown.value
         // Providers get no longer than that. Unfinished saves do, up to the quit deadline.
-        let saves = store.retainedDrains.map { drain in Task { await drain.scope.persistence.finishSavesForQuit() } }
-        for save in saves {
-            await save.value
-        }
+        await store.w25FinishRetainedDrainSavesForQuit()
         closingWindowReferences.removeAll { reference in
             guard let window = reference.value else { return true }
             return participatingWindowIdentities.contains(ObjectIdentifier(window))

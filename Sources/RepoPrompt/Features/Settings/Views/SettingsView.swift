@@ -469,9 +469,11 @@ struct SettingsView: View {
                 agentModeVM.providerPreferenceDidChange(providerID, bumpProviderBindingRevision: false)
             },
             claudeEffortLevelProvider: { [weak agentModeVM] in
-                guard let agentModeVM, let session = agentModeVM.activeSession,
-                      session.selectedAgent.usesClaudeTooling else { return nil }
-                return agentModeVM.claudeCoordinator.displayedClaudeEffortLevel(for: session)
+                guard let agentModeVM,
+                      let tabID = agentModeVM.currentTabID,
+                      let snapshot = agentModeVM.composerSessionSnapshot(for: tabID),
+                      snapshot.selectedAgent.usesClaudeTooling else { return nil }
+                return snapshot.claudeEffortLevel
             },
             // Settings and the composer edit the same active conversation's effort.
             onClaudeEffortLevelChanged: { [weak agentModeVM] level in

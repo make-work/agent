@@ -265,7 +265,7 @@ extension PromptViewModel {
             guard let owner = manager.composeTabCarrierWorkspace(workspaceID: workspace.id) else { return nil }
             if detachProjectionOnly != nil {
                 let expectedStashes = stashedTabs.filter { tabsBeingClosed.contains($0.tab.id) }
-                guard AgentSavedSessionTargetLoader.sameStorage(workspace, owner.workspace),
+                guard AgentSessionRuntimeHost.w25SameWorkspaceStorage(workspace, owner.workspace),
                       let removalDocument, removalDocument == manager.qualifiedUnavailableTabDocument(for: owner.workspace),
                       !owner.workspace.composeTabs.contains(where: { tabsBeingClosed.contains($0.id) }),
                       owner.workspace.stashedTabs.filter({ tabsBeingClosed.contains($0.tab.id) }) == expectedStashes
