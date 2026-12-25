@@ -852,6 +852,136 @@ extension AgentModeViewModel {
             && canBuildOrPublishActiveTranscriptBindings(for: session)
     }
 
+    /// Fetches an immutable value snapshot for the currently visible tab across the session boundary.
+    func fetchVisibleTabPresentationSnapshot(for tabID: UUID) async -> AgentVisibleTabPresentationSnapshot? {
+        let expectedGeneration = sessionActivationGeneration
+        #if DEBUG
+            test_visibleTabSnapshotFetchCount &+= 1
+            test_visibleTabSnapshotInFlightCount += 1
+            test_visibleTabSnapshotMaxInFlightCount = max(
+                test_visibleTabSnapshotMaxInFlightCount,
+                test_visibleTabSnapshotInFlightCount
+            )
+            defer { test_visibleTabSnapshotInFlightCount -= 1 }
+            if let hook = test_beforeVisibleTabSnapshotFetchCommit {
+                await hook()
+            }
+        #endif
+        guard !Task.isCancelled,
+              !hasPreparedForWindowClose,
+              !hasDetachedClosingPresentation,
+              currentTabID == tabID,
+              sessionActivationGeneration == expectedGeneration,
+              let session = sessions[tabID],
+              canBuildOrPublishActiveTranscriptBindings(for: session)
+        else { return nil }
+        catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
+        let baseRevision = activeTranscriptPresentation.revision
+        let candidate = transcriptPresentationSnapshot(from: session, revision: baseRevision)
+        let nextRevision = candidate.contentEqualsExcludingPerformance(activeTranscriptPresentation)
+            ? baseRevision
+            : baseRevision &+ 1
+        let presentation = AgentTranscriptPresentationSnapshot(
+            tabID: candidate.tabID,
+            revision: nextRevision,
+            visibleBlocks: candidate.visibleBlocks,
+            workingBlocks: candidate.workingBlocks,
+            visibleRows: candidate.visibleRows,
+            workingRows: candidate.workingRows,
+            rowAnchorIndex: candidate.rowAnchorIndex,
+            anchorBlockIndex: candidate.anchorBlockIndex,
+            archivedHistoryState: candidate.archivedHistoryState,
+            isCompressedHistoryRevealed: candidate.isCompressedHistoryRevealed,
+            isTranscriptWindowExpanded: candidate.isTranscriptWindowExpanded,
+            isWindowCappedWhileActive: candidate.isWindowCappedWhileActive,
+            bindingsHydrated: candidate.bindingsHydrated,
+            hydratedPersistentBinding: candidate.hydratedPersistentBinding,
+            hydratedBindingTransitionGeneration: candidate.hydratedBindingTransitionGeneration,
+            performanceSnapshot: session.transcriptPerformanceSnapshot,
+            metadata: candidate.metadata,
+            rawToolResultPayloadRenderRevisionByItemID: candidate.rawToolResultPayloadRenderRevisionByItemID
+        )
+        return AgentVisibleTabPresentationSnapshot(
+            tabID: session.tabID,
+            sessionActivationGeneration: expectedGeneration,
+            presentationScope: transcriptPresentationScope(for: session),
+            presentation: presentation,
+            followBindingState: makeActiveTranscriptFollowBindingState(from: session),
+            activeBashLiveExecutionByItemID: session.bashLiveExecutionByTranscriptItemID,
+            runtimeFooterByItemID: session.agentMessageRuntimeFootersByItemID,
+            archivedBlocks: session.archivedTranscriptSnapshot.blocks,
+            displayMaskRevision: session.quietLedger.displayMaskRevision,
+            restorationRecoveryNotice: session.restorationRecoveryNotice,
+            runState: session.runState,
+            runningStatusText: session.runningStatusText,
+            activeAgentRunStartedAt: session.activeAgentRunStartedAt
+        )
+    }
+
+    func applyVisibleTabPresentationSnapshot(_ snapshot: AgentVisibleTabPresentationSnapshot) {
+        guard currentTabID == snapshot.tabID,
+              sessionActivationGeneration == snapshot.sessionActivationGeneration,
+              !hasPreparedForWindowClose,
+              !hasDetachedClosingPresentation
+        else { return }
+        runtimeSessionStore.presentation.withActiveUISyncSuppressed {
+            if activeTranscriptPresentation != snapshot.presentation
+                || activeTranscriptPresentationScope != snapshot.presentationScope
+            {
+                activeTranscriptPresentationScope = snapshot.presentationScope
+                activeTranscriptPresentation = snapshot.presentation
+            }
+            if activeTranscriptFollowBindingState != snapshot.followBindingState {
+                activeTranscriptFollowBindingState = snapshot.followBindingState
+            }
+            if activeBashLiveExecutionByItemID != snapshot.activeBashLiveExecutionByItemID {
+                activeBashLiveExecutionByItemID = snapshot.activeBashLiveExecutionByItemID
+            }
+            if runState != snapshot.runState {
+                runState = snapshot.runState
+            }
+            if runningStatusText != snapshot.runningStatusText {
+                runningStatusText = snapshot.runningStatusText
+            }
+            if activeAgentRunStartedAt != snapshot.activeAgentRunStartedAt {
+                activeAgentRunStartedAt = snapshot.activeAgentRunStartedAt
+            }
+        }
+        ui.transcript.updateRestorationRecoveryNotice(snapshot.restorationRecoveryNotice, for: snapshot.tabID)
+        syncTranscriptUIState()
+        syncRunInteractionUIState()
+    }
+
+    /// Schedules at most one in-flight visible-tab snapshot fetch for this window on display refresh.
+    /// Hidden windows skip fetching until shown; bursts coalesce into one trailing refresh.
+    func requestVisibleTabSnapshotOnDisplayRefresh() {
+        guard !ui.screenUpdates.isWindowHidden,
+              !hasPreparedForWindowClose,
+              !hasDetachedClosingPresentation
+        else { return }
+        if visibleTabSnapshotFetchTask != nil {
+            visibleTabSnapshotFetchNeedsRerun = true
+            return
+        }
+        visibleTabSnapshotFetchNeedsRerun = false
+        visibleTabSnapshotFetchTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                visibleTabSnapshotFetchTask = nil
+                visibleTabSnapshotFetchNeedsRerun = false
+            }
+            while !Task.isCancelled, !hasPreparedForWindowClose, !hasDetachedClosingPresentation, !ui.screenUpdates.isWindowHidden {
+                visibleTabSnapshotFetchNeedsRerun = false
+                if let tabID = currentTabID,
+                   let snapshot = await fetchVisibleTabPresentationSnapshot(for: tabID)
+                {
+                    applyVisibleTabPresentationSnapshot(snapshot)
+                }
+                guard visibleTabSnapshotFetchNeedsRerun else { break }
+            }
+        }
+    }
+
     func flushPendingUIRefresh() {
         #if DEBUG
             let diagnosticsStartMS = perfRecorder.timestampMSIfEnabled()

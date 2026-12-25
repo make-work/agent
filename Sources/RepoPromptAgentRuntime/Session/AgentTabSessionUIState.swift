@@ -2,6 +2,13 @@ import Foundation
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
+/// Value projection of a session's restoration or initial-save recovery banner state.
+package enum AgentSessionRestorationRecoveryNotice: Equatable, Sendable {
+    case restoration(message: String, offersClose: Bool)
+    case initialSaveFailed
+    case configurationFailed(message: String)
+}
+
 /// Owned presentation, viewport, transcript-projection cache, and streaming-display buffer state
 /// for an `AgentTabSession`. Explicitly separated from authoritative runtime, persistence, and
 /// oversight state.
@@ -453,5 +460,39 @@ package extension AgentTabSession {
 
     var uiPendingWorktreeMergeReview: PendingWorktreeMergeReview? {
         shouldSurfaceInteractionsInUI ? pendingWorktreeMergeReview : nil
+    }
+
+    var restorationRecoveryNotice: AgentSessionRestorationRecoveryNotice? {
+        let readiness = qualifiedRestorationReadiness
+        switch readiness.terminalFailure {
+        case .missingPayload?:
+            return .restoration(
+                message: "This session's saved conversation is unavailable. Its identity has been preserved.",
+                offersClose: true
+            )
+        case .some:
+            return .restoration(
+                message: "This session could not be restored. Its saved data has not been replaced.",
+                offersClose: false
+            )
+        case nil:
+            break
+        }
+        if readiness.isInterrupted {
+            return .restoration(
+                message: "This session's restoration was interrupted. Its saved data has not been replaced.",
+                offersClose: false
+            )
+        }
+        guard let creation = creationState, !isSavingInitialConfiguration,
+              composerStartCancellation == nil else { return nil }
+        switch creation.phase {
+        case .preparing:
+            return nil
+        case .readyToPersist:
+            return .initialSaveFailed
+        case let .failedBeforeConfiguration(message):
+            return .configurationFailed(message: message)
+        }
     }
 }

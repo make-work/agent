@@ -26,6 +26,13 @@ package extension AgentQuietMarkerProducerLifetime {
 /// Presentation observes this state through the existing session observation callbacks.
 @MainActor
 package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
+    package typealias SessionCallback = @MainActor (AgentTabSession) -> Void
+    package typealias VoidCallback = @MainActor () -> Void
+    package typealias BoolCallback = @MainActor (Bool) -> Void
+    package typealias SourceItemsChangeCallback = @MainActor (AgentTabSession, AgentSourceItemsMutation) -> Void
+    package typealias OverseerActivationCallback = @MainActor (AgentTabSession, AgentSessionOverseerActivation) -> Void
+    package typealias Predicate = @MainActor () -> Bool
+
     package let tabID: UUID
     package var quietLedger = AgentRunQuietLedger() {
         didSet {
@@ -256,9 +263,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    package var onLinkedWakeComposerChange: ((AgentTabSession) -> Void)?
+    package var onLinkedWakeComposerChange: SessionCallback?
     /// Input was typed, restored, sent or cleared. An empty composer that stays empty says nothing.
-    package var onComposerInputChanged: ((AgentTabSession) -> Void)?
+    package var onComposerInputChanged: SessionCallback?
 
     /// Owned composer draft, workflow, and pending-attachment state (non-`@Published` so keystrokes
     /// never emit `objectWillChange`; attachment setters publish explicitly).
@@ -304,24 +311,28 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         set { ephemeralToolResultPayloads.nextRevision = newValue }
     }
 
-    package var onQuietDisplayMaskChanged: ((AgentTabSession) -> Void)?
+    package var onQuietDisplayMaskChanged: SessionCallback?
     package var liveItemIDs: Set<UUID> = []
     package var toolCorrelationIndexes = ToolCorrelationIndexes()
     /// What a command search needs from each item it has read. An entry lasts until its item changes
     /// or goes. It keeps no output, which can be megabytes long.
     package var commandFactsByItemID: [UUID: AgentCommandItemFacts] = [:]
-    package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
-    var writerRunStateDidChange: (() -> Void)?
-    var checkoutDidChange: (() -> Void)?
-    var withdrawStartupCatalog: (() -> Void)?
-    package var onRunStateChanged: ((AgentTabSession) -> Void)?
-    package var onTerminalCommitSettled: ((AgentTabSession) -> Void)?
+    package var onSourceItemsChanged: SourceItemsChangeCallback?
+    var writerRunStateDidChange: VoidCallback?
+    var checkoutDidChange: VoidCallback?
+    var withdrawStartupCatalog: VoidCallback?
+    package var onRunStateChanged: SessionCallback?
+    package var onTerminalCommitSettled: SessionCallback?
     /// Activation went set → cleared/replaced. Fired synchronously from `oversight.didSet`; never
     /// for nil → nil or nil → set.
-    package var onOverseerActivationRetired: ((AgentTabSession, AgentSessionOverseerActivation) -> Void)?
+    package var onOverseerActivationRetired: OverseerActivationCallback?
     /// `bindingTransitionInProgress` went true → false (success, failure, or abandoned-then-finished).
     /// Presentation only.
-    package var onBindingTransitionSettled: ((AgentTabSession) -> Void)?
+    package var onBindingTransitionSettled: SessionCallback?
+    /// Fired when `restorationRecoveryNotice` changes so value-backed recovery UI stays synchronized
+    /// without subscribing to `ObservableObject.objectWillChange`.
+    package var onRestorationRecoveryNoticeChanged: SessionCallback?
+    private var lastObservedRestorationRecoveryNotice: AgentSessionRestorationRecoveryNotice?
     #if DEBUG
         package var test_incrementalRetentionCompactionCount = 0
         package var test_fullRetentionPayloadMapScannedItemCount = 0
@@ -516,6 +527,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             if activeComposerSubmitAttempt == nil, oldValue != nil, composerStartCancellation == nil {
                 noteDraftOccupancyChanged()
             }
+            notifyRestorationRecoveryNoticeIfChanged()
         }
     }
 
@@ -780,8 +792,20 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package func noteMonitorObservationInputsChanged() {
         invalidatePeriodicIdleSpanIfLocallyBlocked()
         monitorObservationSignal.send(())
+        notifyRestorationRecoveryNoticeIfChanged()
         if !directFollowUps.isEmpty { scheduleDirectFollowUps() }
         scheduleReadyMessageCheck()
+    }
+
+    package func notifyRestorationRecoveryNoticeIfChanged() {
+        let next = restorationRecoveryNotice
+        guard next != lastObservedRestorationRecoveryNotice else { return }
+        lastObservedRestorationRecoveryNotice = next
+        onRestorationRecoveryNoticeChanged?(self)
+    }
+
+    package func syncRestorationRecoveryNoticeBaseline() {
+        lastObservedRestorationRecoveryNotice = restorationRecoveryNotice
     }
 
     package func invalidatePeriodicIdleSpanIfLocallyBlocked() {
@@ -827,7 +851,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// The domain registration can change before MCP control or its next epoch becomes visible.
     /// Keep that preparation busy for cleanup only while this exact binding owns it.
-    package func holdMCPControlPreparation(for binding: AgentSessionRestorationBindingToken) -> @MainActor () -> Void {
+    package func holdMCPControlPreparation(for binding: AgentSessionRestorationBindingToken) -> VoidCallback {
         let token = UUID()
         mcpControlPreparationHolds[token] = binding
         return { [weak self] in self?.mcpControlPreparationHolds.removeValue(forKey: token) }
@@ -835,7 +859,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// A scoped eligibility fence, not link authority. Independent ownership transitions cannot
     /// release each other's hold, and a rebound endpoint still releases its captured session.
-    package func holdCodexComputerUseAdmission() -> @MainActor () -> Void {
+    package func holdCodexComputerUseAdmission() -> VoidCallback {
         let token = UUID()
         codexComputerUseOwnershipTransitionHolds.insert(token)
         return { [weak self] in self?.codexComputerUseOwnershipTransitionHolds.remove(token) }
@@ -890,7 +914,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    package var permissionProfileDidChange: (() -> Void)?
+    package var permissionProfileDidChange: VoidCallback?
     package var antigravityPermissionUpdateID: UUID?
 
     package typealias PendingInstruction = AgentRunPendingInstruction
@@ -986,7 +1010,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     /// Asks the presenter to send waiting composer messages. It decides whether the moment is safe.
-    package var onSteerWhenReady: ((AgentTabSession) -> Void)?
+    package var onSteerWhenReady: SessionCallback?
     private var readyMessageCheckScheduled = false
 
     private var hasMessageToSteer: Bool {
@@ -1546,7 +1570,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     /// Recompute an existing window immediately when its model or provider changes.
-    private let reconcileContextWindowForIdentity: @MainActor (AgentTabSession) -> Void
+    private let reconcileContextWindowForIdentity: SessionCallback
 
     package var selectedReasoningEffortRaw: String?
     /// Session-owned Claude effort; shared preferences only seed a missing selection.
@@ -2069,7 +2093,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Notes need the same ownership proof, but not the expired compact-start deadline.
     package var selfCompactNoteOwnerIsCurrent: AgentDispatchCondition?
 
-    @MainActor
     package func selfCompactNoteDispatchIsCurrent(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
         guard (selfCompactNoteOwnerIsCurrent ?? selfCompactDispatchIsCurrent)?() != false else {
             selfCompactNativeCompletion?.cancelUnattemptedNoteIfOwnerLost(dispatchID)
@@ -2095,7 +2118,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// Persistence
     /// Synchronous derived-index maintenance for the runtime store owning this live object.
-    package var persistentSessionBindingDidChange: ((_ discardedRecovery: Bool) -> Void)?
+    package var persistentSessionBindingDidChange: BoolCallback?
     /// Process-local Oracle lifetime is independent of run attempts and parent provider teardown.
     package var oracleBackgroundOwner: OracleBackgroundInvocationRegistry.Owner?
     package var oracleBackgroundDrain: Task<Void, Never>?
@@ -2189,7 +2212,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package init(
         tabID: UUID,
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
-        reconcileContextWindow: @escaping @MainActor (AgentTabSession) -> Void
+        reconcileContextWindow: @escaping SessionCallback
     ) {
         self.tabID = tabID
         self.perfRecorder = perfRecorder
@@ -2357,11 +2380,17 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// A negative lifecycle fact read from the holding runtime scopes, not another writer or a
     /// replacement for the earned restoration proof. Installation/removal follows scope membership.
-    package var workspaceAdoptionPending: @MainActor () -> Bool = { false }
+    package var workspaceAdoptionPending: Predicate = { false }
 
     package var unboundConversationOrigin: LocalConversationOrigin?
 
-    @Published package var activeCreationSaveOwnerID: UUID?
+    @Published package var activeCreationSaveOwnerID: UUID? {
+        didSet {
+            if oldValue != activeCreationSaveOwnerID {
+                notifyRestorationRecoveryNoticeIfChanged()
+            }
+        }
+    }
 
     /// The fresh writer owns an unbound tab until the first acknowledged transcript.
     /// Only this creation owner may publish its ID, including on a configured retry.
@@ -2380,8 +2409,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var unpublishedCarrier: PendingCarrier?
 
     #if DEBUG
-        package var test_beforeQuietMetadataSeal: (() -> Void)?
-        package var test_observeQuietSealEligibility: ((Bool) -> Void)?
+        package var test_beforeQuietMetadataSeal: VoidCallback?
+        package var test_observeQuietSealEligibility: BoolCallback?
         /// Actual member validation/write visits; excludes source-boundary lookup and array CoW.
         package var test_quietMetadataVisitedItems = 0
     #endif

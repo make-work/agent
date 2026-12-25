@@ -40,7 +40,7 @@ package extension AgentSessionRuntimeStore {
         let schedule = writerChanges.pending.isEmpty
         writerChanges.pending.insert(sessionID)
         guard schedule else { return }
-        Task { @MainActor [weak self] in
+        Task { [weak self] in
             guard let self else { return }
             let changed = writerChanges.pending
             writerChanges.pending = []
@@ -57,74 +57,90 @@ package final class AgentSessionPresentationRuntime {
     package init() {}
 
     package struct Sink {
-        package let activityChanged: @MainActor (AgentTabSession, Bool) -> Void
-        package let refresh: @MainActor (AgentTabSession, Bool, AgentSessionPresentationRefreshScope) -> Void
-        package let turnComplete: @MainActor (AgentTabSession) -> Void
-        package let turnFailed: @MainActor (AgentTabSession, String?) -> Void
-        package var assistantDelta: (@MainActor (AgentTabSession, Int, UInt64) -> Void)?
-        package var derivedTranscript: (@MainActor (AgentTabSession) -> Void)?
-        package var prepareTerminal: (@MainActor (AgentTabSession) -> Void)?
-        package var composerClaim: (@MainActor (AgentTabSession) -> Void)?
-        package var composerStartWithdrawal: (@MainActor (AgentTabSession, UUID) -> Void)?
-        package var steerReady: (@MainActor (AgentTabSession) -> Void)?
-        package var binding: (@MainActor (AgentTabSession) -> Void)?
-        package var interaction: (@MainActor (AgentTabSession) -> Void)?
-        package var elapsedTime: (@MainActor (AgentTabSession) -> Void)?
-        package var runState: (@MainActor (AgentTabSession) -> Void)?
-        package var oversightBinding: (@MainActor (AgentTabSession) -> Void)?
-        package var oversightProjection: (@MainActor (AgentTabSession) -> Void)?
-        package var oversightPolicy: (@MainActor (AgentTabSession) -> Void)?
-        package var permissions: (@MainActor (AgentTabSession) -> Void)?
-        package var providerSwitchSummary: (@MainActor (UUID) -> Void)?
-        package var worktreeOperations: (@MainActor (AgentTabSession) -> Void)?
-        package var draftChanged: (@MainActor (AgentTabSession, String) -> Void)?
-        package var draftRestored: (@MainActor (AgentTabSession, AgentComposerDraftRestorationEvent) -> Void)?
-        package var modelConfiguration: (@MainActor (AgentTabSession, AgentModelCatalogSelection) -> Void)?
-        package var reasoningEffort: (@MainActor (AgentTabSession) -> Void)?
-        package var mcpControl: (@MainActor (AgentTabSession, Bool) -> Void)?
-        package var hydration: (@MainActor (AgentTabSession, AgentSessionHydrationProjection) -> Void)?
-        package var saveCommitted: (@MainActor (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void)?
-        package var isAvailable: (@MainActor () -> Bool)?
-        package var admitsNewWork: (@MainActor () -> Bool)?
-        package var isActivelyPresenting: (@MainActor (AgentTabSession) -> Bool)?
-        package var canPublishActiveTranscriptBindings: (@MainActor (AgentTabSession) -> Bool)?
-        package var codexSelection: (@MainActor (AgentTabSession) -> Void)?
-        package var sessionDisplayName: (@MainActor (AgentTabSession) -> String?)?
+        package typealias SessionAction = @MainActor (AgentTabSession) -> Void
+        package typealias SessionBoolAction = @MainActor (AgentTabSession, Bool) -> Void
+        package typealias SessionRefreshAction = @MainActor (AgentTabSession, Bool, AgentSessionPresentationRefreshScope) -> Void
+        package typealias SessionOptionalStringAction = @MainActor (AgentTabSession, String?) -> Void
+        package typealias SessionAssistantDeltaAction = @MainActor (AgentTabSession, Int, UInt64) -> Void
+        package typealias SessionUUIDAction = @MainActor (AgentTabSession, UUID) -> Void
+        package typealias UUIDAction = @MainActor (UUID) -> Void
+        package typealias SessionStringAction = @MainActor (AgentTabSession, String) -> Void
+        package typealias SessionDraftRestoredAction = @MainActor (AgentTabSession, AgentComposerDraftRestorationEvent) -> Void
+        package typealias SessionModelConfigAction = @MainActor (AgentTabSession, AgentModelCatalogSelection) -> Void
+        package typealias SessionHydrationAction = @MainActor (AgentTabSession, AgentSessionHydrationProjection) -> Void
+        package typealias SessionSaveCommittedAction = @MainActor (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void
+        package typealias Predicate = @MainActor () -> Bool
+        package typealias SessionPredicate = @MainActor (AgentTabSession) -> Bool
+        package typealias SessionDisplayNameProvider = @MainActor (AgentTabSession) -> String?
+
+        package let activityChanged: SessionBoolAction
+        package let refresh: SessionRefreshAction
+        package let turnComplete: SessionAction
+        package let turnFailed: SessionOptionalStringAction
+        package var assistantDelta: SessionAssistantDeltaAction?
+        package var derivedTranscript: SessionAction?
+        package var prepareTerminal: SessionAction?
+        package var composerClaim: SessionAction?
+        package var composerStartWithdrawal: SessionUUIDAction?
+        package var steerReady: SessionAction?
+        package var binding: SessionAction?
+        package var interaction: SessionAction?
+        package var elapsedTime: SessionAction?
+        package var runState: SessionAction?
+        package var oversightBinding: SessionAction?
+        package var oversightProjection: SessionAction?
+        package var oversightPolicy: SessionAction?
+        package var permissions: SessionAction?
+        package var providerSwitchSummary: UUIDAction?
+        package var worktreeOperations: SessionAction?
+        package var draftChanged: SessionStringAction?
+        package var draftRestored: SessionDraftRestoredAction?
+        package var modelConfiguration: SessionModelConfigAction?
+        package var reasoningEffort: SessionAction?
+        package var mcpControl: SessionBoolAction?
+        package var hydration: SessionHydrationAction?
+        package var saveCommitted: SessionSaveCommittedAction?
+        package var isAvailable: Predicate?
+        package var admitsNewWork: Predicate?
+        package var isActivelyPresenting: SessionPredicate?
+        package var canPublishActiveTranscriptBindings: SessionPredicate?
+        package var codexSelection: SessionAction?
+        package var sessionDisplayName: SessionDisplayNameProvider?
 
         package init(
-            activityChanged: @escaping @MainActor (AgentTabSession, Bool) -> Void,
-            refresh: @escaping @MainActor (AgentTabSession, Bool, AgentSessionPresentationRefreshScope) -> Void,
-            turnComplete: @escaping @MainActor (AgentTabSession) -> Void,
-            turnFailed: @escaping @MainActor (AgentTabSession, String?) -> Void,
-            assistantDelta: (@MainActor (AgentTabSession, Int, UInt64) -> Void)? = nil,
-            derivedTranscript: (@MainActor (AgentTabSession) -> Void)? = nil,
-            prepareTerminal: (@MainActor (AgentTabSession) -> Void)? = nil,
-            composerClaim: (@MainActor (AgentTabSession) -> Void)? = nil,
-            composerStartWithdrawal: (@MainActor (AgentTabSession, UUID) -> Void)? = nil,
-            steerReady: (@MainActor (AgentTabSession) -> Void)? = nil,
-            binding: (@MainActor (AgentTabSession) -> Void)? = nil,
-            interaction: (@MainActor (AgentTabSession) -> Void)? = nil,
-            elapsedTime: (@MainActor (AgentTabSession) -> Void)? = nil,
-            runState: (@MainActor (AgentTabSession) -> Void)? = nil,
-            oversightBinding: (@MainActor (AgentTabSession) -> Void)? = nil,
-            oversightProjection: (@MainActor (AgentTabSession) -> Void)? = nil,
-            oversightPolicy: (@MainActor (AgentTabSession) -> Void)? = nil,
-            permissions: (@MainActor (AgentTabSession) -> Void)? = nil,
-            providerSwitchSummary: (@MainActor (UUID) -> Void)? = nil,
-            worktreeOperations: (@MainActor (AgentTabSession) -> Void)? = nil,
-            draftChanged: (@MainActor (AgentTabSession, String) -> Void)? = nil,
-            draftRestored: (@MainActor (AgentTabSession, AgentComposerDraftRestorationEvent) -> Void)? = nil,
-            modelConfiguration: (@MainActor (AgentTabSession, AgentModelCatalogSelection) -> Void)? = nil,
-            reasoningEffort: (@MainActor (AgentTabSession) -> Void)? = nil,
-            mcpControl: (@MainActor (AgentTabSession, Bool) -> Void)? = nil,
-            hydration: (@MainActor (AgentTabSession, AgentSessionHydrationProjection) -> Void)? = nil,
-            saveCommitted: (@MainActor (AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void)? = nil,
-            isAvailable: (@MainActor () -> Bool)? = nil,
-            admitsNewWork: (@MainActor () -> Bool)? = nil,
-            isActivelyPresenting: (@MainActor (AgentTabSession) -> Bool)? = nil,
-            canPublishActiveTranscriptBindings: (@MainActor (AgentTabSession) -> Bool)? = nil,
-            codexSelection: (@MainActor (AgentTabSession) -> Void)? = nil,
-            sessionDisplayName: (@MainActor (AgentTabSession) -> String?)? = nil
+            activityChanged: @escaping SessionBoolAction,
+            refresh: @escaping SessionRefreshAction,
+            turnComplete: @escaping SessionAction,
+            turnFailed: @escaping SessionOptionalStringAction,
+            assistantDelta: SessionAssistantDeltaAction? = nil,
+            derivedTranscript: SessionAction? = nil,
+            prepareTerminal: SessionAction? = nil,
+            composerClaim: SessionAction? = nil,
+            composerStartWithdrawal: SessionUUIDAction? = nil,
+            steerReady: SessionAction? = nil,
+            binding: SessionAction? = nil,
+            interaction: SessionAction? = nil,
+            elapsedTime: SessionAction? = nil,
+            runState: SessionAction? = nil,
+            oversightBinding: SessionAction? = nil,
+            oversightProjection: SessionAction? = nil,
+            oversightPolicy: SessionAction? = nil,
+            permissions: SessionAction? = nil,
+            providerSwitchSummary: UUIDAction? = nil,
+            worktreeOperations: SessionAction? = nil,
+            draftChanged: SessionStringAction? = nil,
+            draftRestored: SessionDraftRestoredAction? = nil,
+            modelConfiguration: SessionModelConfigAction? = nil,
+            reasoningEffort: SessionAction? = nil,
+            mcpControl: SessionBoolAction? = nil,
+            hydration: SessionHydrationAction? = nil,
+            saveCommitted: SessionSaveCommittedAction? = nil,
+            isAvailable: Predicate? = nil,
+            admitsNewWork: Predicate? = nil,
+            isActivelyPresenting: SessionPredicate? = nil,
+            canPublishActiveTranscriptBindings: SessionPredicate? = nil,
+            codexSelection: SessionAction? = nil,
+            sessionDisplayName: SessionDisplayNameProvider? = nil
         ) {
             self.activityChanged = activityChanged
             self.refresh = refresh
@@ -164,14 +180,16 @@ package final class AgentSessionPresentationRuntime {
 
     /// App-only projection. This sink cannot mutate a view model or supply runtime commands.
     package struct DetachedSink {
-        package let turnComplete: @MainActor (AgentTabSession) -> Void
-        package let turnFailed: @MainActor (AgentTabSession, String?) -> Void
-        package let stateChanged: @MainActor () -> Void
+        package typealias VoidAction = @MainActor () -> Void
+
+        package let turnComplete: Sink.SessionAction
+        package let turnFailed: Sink.SessionOptionalStringAction
+        package let stateChanged: VoidAction
 
         package init(
-            turnComplete: @escaping @MainActor (AgentTabSession) -> Void,
-            turnFailed: @escaping @MainActor (AgentTabSession, String?) -> Void,
-            stateChanged: @escaping @MainActor () -> Void
+            turnComplete: @escaping Sink.SessionAction,
+            turnFailed: @escaping Sink.SessionOptionalStringAction,
+            stateChanged: @escaping VoidAction
         ) {
             self.turnComplete = turnComplete
             self.turnFailed = turnFailed
@@ -180,7 +198,7 @@ package final class AgentSessionPresentationRuntime {
     }
 
     package var detachedSink: DetachedSink?
-    package var onTranscriptObserverAttached: (@MainActor (AgentTabSession) -> Void)?
+    package var onTranscriptObserverAttached: Sink.SessionAction?
     private let transcriptChanges = PassthroughSubject<ObjectIdentifier?, Never>()
     private let transcriptObserverCounts = OSAllocatedUnfairLock<[ObjectIdentifier: Int]>(initialState: [:])
 
@@ -335,8 +353,8 @@ package final class AgentSessionPresentationRuntime {
     package func attachCurrent(
         _ session: AgentTabSession,
         sink: Sink,
-        isDestinationCurrent: @escaping @MainActor () -> Bool,
-        seed: @MainActor (AgentTabSession) -> Void
+        isDestinationCurrent: @escaping Sink.Predicate,
+        seed: Sink.SessionAction
     ) -> Attachment? {
         guard isDestinationCurrent(), sink.isAvailable?() != false else { return nil }
         var qualifiedSink = sink

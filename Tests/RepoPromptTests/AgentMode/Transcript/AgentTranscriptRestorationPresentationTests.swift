@@ -4888,3 +4888,313 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         XCTAssertEqual(first.projection, warm.projection)
     }
 }
+
+// MARK: - W3-D Value Recovery Notice, Display-Refresh Coalescing & Recovered-Queue Handoff
+
+extension AgentTranscriptPaneSnapshotPublicationTests {
+    /// Recovery banner state travels through immutable transcript UI snapshots and
+    /// `AgentTranscriptUIStore.recoveryNoticeChanges` without observing `AgentTabSession.objectWillChange`.
+    func testRestorationRecoveryNoticePublishesThroughSnapshotAndDeduplicates() async throws {
+        try await withSavedSelectedTab { fixture in
+            var saved = AgentSession(id: fixture.sessionID, name: "Saved", savedAt: Date())
+            saved.items = [AgentChatItemPersist(
+                from: AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "Saved message")
+            )]
+            _ = try await AgentSessionDataService.shared.saveAgentSession(
+                saved,
+                for: XCTUnwrap(fixture.manager.activeWorkspace)
+            )
+            fixture.viewModel.setAgentModeActive(true)
+            let activationGeneration = fixture.viewModel.test_sessionActivationGeneration
+            await fixture.gate.waitUntilEntered()
+            let session = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabID])
+            let loadTask = try XCTUnwrap(session.persistedLoadTask)
+            await fixture.gate.open()
+            await loadTask.value
+            await fixture.completions.wait(tabID: fixture.tabID, generation: activationGeneration)
+            XCTAssertNil(fixture.viewModel.ui.transcript.snapshot.restorationRecoveryNotice)
+
+            var receivedNotices: [AgentSessionRestorationRecoveryNotice?] = []
+            let noticeSub = fixture.viewModel.ui.transcript.recoveryNoticeChanges
+                .filter { $0.tabID == fixture.tabID }
+                .sink { receivedNotices.append($0.notice) }
+            defer { noticeSub.cancel() }
+
+            session.recordRestorationTerminal(.missingPayload)
+            let expectedMissing = AgentSessionRestorationRecoveryNotice.restoration(
+                message: "This session's saved conversation is unavailable. Its identity has been preserved.",
+                offersClose: true
+            )
+            XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.restorationRecoveryNotice, expectedMissing)
+            XCTAssertEqual(fixture.viewModel.ui.transcript.restorationRecoveryNotice(for: fixture.tabID), expectedMissing)
+            XCTAssertEqual(receivedNotices, [expectedMissing])
+
+            var snapshotPublishes = 0
+            let snapshotSub = fixture.viewModel.ui.transcript.$snapshot.dropFirst().sink { _ in snapshotPublishes += 1 }
+            defer { snapshotSub.cancel() }
+            fixture.viewModel.syncTranscriptUIState()
+            fixture.viewModel.syncTranscriptUIState()
+            XCTAssertEqual(snapshotPublishes, 0, "identical recovery notice deduplicates")
+
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            XCTAssertNil(fixture.viewModel.ui.transcript.snapshot.restorationRecoveryNotice)
+            XCTAssertNil(fixture.viewModel.ui.transcript.restorationRecoveryNotice(for: fixture.tabID))
+            XCTAssertEqual(receivedNotices, [expectedMissing, nil])
+        }
+    }
+
+    /// At most one visible-tab snapshot fetch runs at a time per window; bursts coalesce into one
+    /// trailing fetch, and stale snapshots from a superseded activation generation are discarded.
+    func testDisplayRefreshVisibleTabSnapshotCoalescesToSingleInFlightRequest() async throws {
+        try await withSavedSelectedTab { fixture in
+            var saved = AgentSession(id: fixture.sessionID, name: "Saved", savedAt: Date())
+            saved.items = [AgentChatItemPersist(
+                from: AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "Initial")
+            )]
+            _ = try await AgentSessionDataService.shared.saveAgentSession(
+                saved,
+                for: XCTUnwrap(fixture.manager.activeWorkspace)
+            )
+            fixture.viewModel.setAgentModeActive(true)
+            let activationGeneration = fixture.viewModel.test_sessionActivationGeneration
+            await fixture.gate.waitUntilEntered()
+            let session = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabID])
+            let loadTask = try XCTUnwrap(session.persistedLoadTask)
+            await fixture.gate.open()
+            await loadTask.value
+            await fixture.completions.wait(tabID: fixture.tabID, generation: activationGeneration)
+
+            let fetchGate = PrepareGate()
+            await fetchGate.holdOnlyFirst()
+            fixture.viewModel.test_beforeVisibleTabSnapshotFetchCommit = {
+                try? await fetchGate.hold()
+            }
+            defer {
+                fixture.viewModel.test_beforeVisibleTabSnapshotFetchCommit = nil
+            }
+
+            fixture.viewModel.requestVisibleTabSnapshotOnDisplayRefresh()
+            await fetchGate.waitUntilEntered(count: 1)
+            XCTAssertEqual(fixture.viewModel.test_visibleTabSnapshotMaxInFlightCount, 1)
+            XCTAssertEqual(fixture.viewModel.test_visibleTabSnapshotFetchCount, 1)
+
+            session.appendItem(.user("Coalesced latest row", sequenceIndex: session.nextSequenceIndex))
+            for _ in 0 ..< 4 {
+                fixture.viewModel.requestVisibleTabSnapshotOnDisplayRefresh()
+            }
+            XCTAssertEqual(fixture.viewModel.test_visibleTabSnapshotMaxInFlightCount, 1)
+            XCTAssertEqual(fixture.viewModel.test_visibleTabSnapshotFetchCount, 1)
+
+            await fetchGate.open()
+            await fixture.viewModel.visibleTabSnapshotFetchTask?.value
+
+            XCTAssertEqual(fixture.viewModel.test_visibleTabSnapshotMaxInFlightCount, 1)
+            XCTAssertEqual(fixture.viewModel.test_visibleTabSnapshotFetchCount, 2)
+            XCTAssertTrue(
+                fixture.viewModel.ui.transcript.snapshot.presentation.visibleRows.map(\.text)
+                    .contains("Coalesced latest row")
+            )
+
+            // A snapshot captured before an activation generation change must not overwrite newer state.
+            fixture.viewModel.test_beforeVisibleTabSnapshotFetchCommit = nil
+            let stale = try XCTUnwrap(
+                await fixture.viewModel.fetchVisibleTabPresentationSnapshot(for: fixture.tabID)
+            )
+            _ = fixture.viewModel.advanceSessionActivationGeneration()
+            session.appendItem(.user("After generation advance", sequenceIndex: session.nextSequenceIndex))
+            fixture.viewModel.refreshDerivedTranscriptState(for: session, reason: .manualRefresh)
+            fixture.viewModel.applyVisibleTabPresentationSnapshot(stale)
+            XCTAssertTrue(
+                fixture.viewModel.ui.transcript.snapshot.presentation.visibleRows.map(\.text)
+                    .contains("After generation advance")
+            )
+        }
+    }
+}
+
+@MainActor
+extension AgentTranscriptRestorationLifecycleTests {
+    /// Opening a chat with persisted `pendingComposerQueueRecovery` moves the recovered text into
+    /// `UnsentText.json` once, clears the chat file copy after confirming the write, and restores
+    /// once even if a crash left matching copies in both files.
+    func testRecoveredQueueHandoffMovesToUnsentTextStoreAndDeduplicatesCrashBetweenSteps() async throws {
+        try await withSavedSelectedTab { fixture in
+            defer { AgentSessionHydrationRuntime.test_activeRecoveredQueueHandoffTask = nil }
+            let viewModel = fixture.viewModel
+            let folder = try WorkspaceTestProcessSandbox.validate()
+                .appendingPathComponent("recovered-handoff-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+
+            var workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+            workspace.ephemeralFlag = false
+            workspace.customStoragePath = folder
+            try JSONEncoder().encode(["id": workspace.id.uuidString])
+                .write(to: folder.appendingPathComponent("workspace.json"))
+            fixture.manager.workspaces = [workspace]
+            fixture.manager.activeWorkspace = workspace
+
+            let queuedID = UUID()
+            let recoveredEntry = AgentQueuedDraft(
+                text: "Queued before restart",
+                tags: [],
+                workflow: nil,
+                queuedID: queuedID
+            )
+            var saved = AgentSession(id: fixture.sessionID, name: "Recovered Chat", savedAt: Date())
+            saved.workspaceID = workspace.id
+            saved.composeTabID = fixture.tabID
+            saved.items = [AgentChatItemPersist(
+                from: AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "Previous turn")
+            )]
+            saved.pendingComposerQueueRecovery = [recoveredEntry]
+            _ = try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
+
+            let unsentStore = AgentUnsentTextStore(writeDelay: .zero)
+            viewModel.draftRuntime.unsentTextStore = unsentStore
+            let owner = try XCTUnwrap(viewModel.sessionIndexOwner)
+            await viewModel.openUnsentText(for: owner)?.value
+
+            AgentSessionHydrationRuntime.test_activeRecoveredQueueHandoffTask = nil
+            viewModel.setAgentModeActive(true)
+            let activationGeneration = viewModel.test_sessionActivationGeneration
+            await fixture.gate.waitUntilEntered()
+            let session = try XCTUnwrap(viewModel.sessions[fixture.tabID])
+            let loadTask = try XCTUnwrap(session.persistedLoadTask)
+            await fixture.gate.open()
+            await loadTask.value
+            await fixture.completions.wait(tabID: fixture.tabID, generation: activationGeneration)
+
+            let handoffTask = try XCTUnwrap(AgentSessionHydrationRuntime.test_activeRecoveredQueueHandoffTask)
+            let handedOff = await handoffTask.value
+            XCTAssertTrue(handedOff)
+            XCTAssertEqual(session.draftText, "Queued before restart")
+            XCTAssertTrue(session.composerState.recoveredQueue.isEmpty)
+
+            let unsentURL = folder.appendingPathComponent(AgentUnsentTextStore.filename)
+            let unsentData = try Data(contentsOf: unsentURL)
+            let savedUnsent = try JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: unsentData)
+            XCTAssertEqual(savedUnsent[fixture.tabID.uuidString]?.map(\.text), ["Queued before restart"])
+
+            let persistedChat = try await AgentSessionDataService.shared.loadAgentSession(
+                id: fixture.sessionID,
+                for: workspace
+            )
+            XCTAssertNil(persistedChat?.pendingComposerQueueRecovery)
+
+            // Crash-between-steps scenario: both chat file and UnsentText.json hold the queued draft.
+            let crashID = UUID()
+            let crashTabID = UUID()
+            let crashSessionID = UUID()
+            let crashDraft = AgentQueuedDraft(
+                text: "Crash window message",
+                tags: [],
+                workflow: nil,
+                queuedID: crashID
+            )
+            let crashStore = AgentUnsentTextStore(writeDelay: .zero)
+            let crashRuntimeStore = AgentSessionRuntimeStore(
+                deletionStatus: { _ in .live },
+                reconcileContextWindow: { _ in }
+            )
+            let crashScope = crashRuntimeStore.makeScope()
+            crashScope.drafts.unsentTextStore = crashStore
+            try JSONEncoder().encode([crashTabID.uuidString: [crashDraft]]).write(to: unsentURL)
+            let location = WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
+            await crashScope.drafts.openUnsentText(
+                in: workspace.id,
+                workflow: { _ in nil },
+                locate: { location }
+            )?.value
+
+            let reopened = crashScope.makeSession(tabID: crashTabID)
+            reopened.installPersistentSessionBinding(
+                .init(tabID: crashTabID, sessionID: crashSessionID, workspaceID: workspace.id)
+            )
+            crashScope.installSession(reopened)
+            var crashChat = AgentSession(id: crashSessionID, name: "Crash Chat", savedAt: Date())
+            crashChat.workspaceID = workspace.id
+            crashChat.composeTabID = crashTabID
+            crashChat.pendingComposerQueueRecovery = [crashDraft]
+            _ = try await AgentSessionDataService.shared.saveAgentSession(crashChat, for: workspace)
+
+            let request = AgentSessionHydrationRequest(
+                workspace: workspace,
+                tabID: crashTabID,
+                sessionID: crashSessionID,
+                resolvedDisplayName: "Crash Chat",
+                hasPendingQuestionUI: false,
+                isCompressedHistoryRevealed: false,
+                initialPerformanceSnapshot: .empty
+            )
+            let payload = try XCTUnwrap(
+                await AgentSessionDataService.shared.preparePersistedHydration(request)
+            )
+            let attempt = try XCTUnwrap(
+                AgentSessionHydrationRuntime.Attempt.capture(
+                    reopened,
+                    in: crashScope,
+                    transition: reopened.persistentBindingTransitionToken()
+                )
+            )
+            let applied = try XCTUnwrap(
+                AgentSessionHydrationRuntime.apply(
+                    payload,
+                    attempt: attempt,
+                    selection: AgentSessionHydrationRuntime.selection(
+                        for: payload,
+                        availability: .none,
+                        codexDynamicModels: nil
+                    ),
+                    codexPolicy: AgentCodexSelectionPolicy(options: [], defaultEffort: nil, lastUsed: nil),
+                    indexedPlacement: nil,
+                    usage: crashScope.usage,
+                    availableWorkflows: []
+                )
+            )
+            XCTAssertTrue(applied.commitReadiness())
+            XCTAssertEqual(reopened.draftText, "Crash window message")
+            _ = await AgentSessionHydrationRuntime.test_activeRecoveredQueueHandoffTask?.value
+        }
+    }
+
+    /// Ephemeral workspaces cannot persist `UnsentText.json`, so recovered queue entries remain on
+    /// the session rather than being cleared without a durable handoff.
+    func testRecoveredQueueHandoffPreservesChatCopyWhenWorkspaceIsEphemeral() async throws {
+        try await withSavedSelectedTab { fixture in
+            defer { AgentSessionHydrationRuntime.test_activeRecoveredQueueHandoffTask = nil }
+            let viewModel = fixture.viewModel
+            let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+            XCTAssertTrue(workspace.isEphemeral, "precondition: ephemeral fixture workspace")
+
+            var saved = AgentSession(id: fixture.sessionID, name: "Ephemeral Recovered", savedAt: Date())
+            saved.workspaceID = workspace.id
+            saved.composeTabID = fixture.tabID
+            saved.pendingComposerQueueRecovery = [
+                AgentQueuedDraft(text: "Keep in chat", tags: [], workflow: nil, queuedID: UUID())
+            ]
+            _ = try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
+
+            viewModel.draftRuntime.unsentTextStore = AgentUnsentTextStore(writeDelay: .zero)
+            let owner = try XCTUnwrap(viewModel.sessionIndexOwner)
+            await viewModel.openUnsentText(for: owner)?.value
+
+            AgentSessionHydrationRuntime.test_activeRecoveredQueueHandoffTask = nil
+            viewModel.setAgentModeActive(true)
+            let activationGeneration = viewModel.test_sessionActivationGeneration
+            await fixture.gate.waitUntilEntered()
+            let session = try XCTUnwrap(viewModel.sessions[fixture.tabID])
+            let loadTask = try XCTUnwrap(session.persistedLoadTask)
+            await fixture.gate.open()
+            await loadTask.value
+            await fixture.completions.wait(tabID: fixture.tabID, generation: activationGeneration)
+
+            if let handoffTask = AgentSessionHydrationRuntime.test_activeRecoveredQueueHandoffTask {
+                let handedOff = await handoffTask.value
+                XCTAssertFalse(handedOff)
+            }
+            XCTAssertEqual(session.draftText, "Keep in chat")
+            XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["Keep in chat"])
+        }
+    }
+}

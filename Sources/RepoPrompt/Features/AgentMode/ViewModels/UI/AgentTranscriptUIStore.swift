@@ -22,6 +22,7 @@ struct AgentTranscriptUISnapshot: Equatable {
     var archivedBlocks: [AgentTranscriptRenderBlock]
     var panePresentation: AgentTranscriptPanePresentation
     var paneTarget: AgentTranscriptPaneTarget
+    var restorationRecoveryNotice: AgentSessionRestorationRecoveryNotice? = nil
 
     static let empty = AgentTranscriptUISnapshot(
         currentTabID: nil,
@@ -35,7 +36,8 @@ struct AgentTranscriptUISnapshot: Equatable {
         fallbackFollowArmingState: .armed,
         archivedBlocks: [],
         panePresentation: .resolving,
-        paneTarget: .unresolved
+        paneTarget: .unresolved,
+        restorationRecoveryNotice: nil
     )
 
     /// Custom equality uses `presentationRevision` as a cheap fingerprint for
@@ -75,6 +77,7 @@ struct AgentTranscriptUISnapshot: Equatable {
             && renderBlocksEqual(lhs.archivedBlocks, rhs.archivedBlocks)
             && lhs.panePresentation == rhs.panePresentation
             && lhs.paneTarget == rhs.paneTarget
+            && lhs.restorationRecoveryNotice == rhs.restorationRecoveryNotice
     }
 }
 
@@ -152,6 +155,24 @@ final class AgentTranscriptUIStore: ObservableObject {
     /// Declared here so that `@Published` doesn't redraw by itself; its own publishers stay immediate.
     nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
     @Published private(set) var snapshot: AgentTranscriptUISnapshot = .empty
+    private var recoveryNoticeByTabID: [UUID: AgentSessionRestorationRecoveryNotice] = [:]
+    let recoveryNoticeChanges = PassthroughSubject<(tabID: UUID, notice: AgentSessionRestorationRecoveryNotice?), Never>()
+
+    func restorationRecoveryNotice(for tabID: UUID) -> AgentSessionRestorationRecoveryNotice? {
+        if snapshot.currentTabID == tabID {
+            return snapshot.restorationRecoveryNotice ?? recoveryNoticeByTabID[tabID]
+        }
+        return recoveryNoticeByTabID[tabID]
+    }
+
+    func updateRestorationRecoveryNotice(
+        _ notice: AgentSessionRestorationRecoveryNotice?,
+        for tabID: UUID
+    ) {
+        guard recoveryNoticeByTabID[tabID] != notice else { return }
+        recoveryNoticeByTabID[tabID] = notice
+        recoveryNoticeChanges.send((tabID: tabID, notice: notice))
+    }
 
     struct DisclosureKey: Hashable {
         let workspaceID: UUID?

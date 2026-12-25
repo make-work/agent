@@ -267,6 +267,112 @@ final class WindowSessionRestorePersistenceGateTests: XCTestCase {
         XCTAssertEqual(gate.takeFlushableDeferredReason(), "focusChanged:true")
         XCTAssertTrue(gate.shouldPersistNow(reason: "workspaceSwitch"))
     }
+
+    private struct OffMainTabSessionOutcome: Sendable, Equatable {
+        let notices: [AgentSessionRestorationRecoveryNotice?]
+        let runStateCallbacks: Int
+        let sourceItemCallbacks: Int
+        let presentationRefreshes: Int
+        let presentationRunStateEvents: Int
+    }
+
+    /// Blocked-main readiness check for W3-D. Skipped until W4 switches session runtimes
+    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
+    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    func testTabSessionCallbacksPresentationAndRecoveryNoticeCompleteWithMainBlocked() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
+        )
+
+        let releaseMain = DispatchSemaphore(value: 0)
+        defer { releaseMain.signal() }
+
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                entered.resume()
+                _ = releaseMain.wait(timeout: .now() + 5)
+            }
+        }
+
+        let outcome = await Task.detached {
+            await Self.runOffMainTabSessionScenario()
+        }.value
+
+        XCTAssertEqual(
+            outcome.notices,
+            [
+                .restoration(
+                    message: "This session's saved conversation is unavailable. Its identity has been preserved.",
+                    offersClose: true
+                ),
+                nil
+            ]
+        )
+        XCTAssertEqual(outcome.runStateCallbacks, 1)
+        XCTAssertEqual(outcome.sourceItemCallbacks, 1)
+        XCTAssertEqual(outcome.presentationRefreshes, 1)
+        XCTAssertEqual(outcome.presentationRunStateEvents, 1)
+    }
+
+    @MainActor
+    private static func runOffMainTabSessionScenario() async -> OffMainTabSessionOutcome {
+        let store = AgentSessionRuntimeStore(
+            deletionStatus: { _ in .live },
+            reconcileContextWindow: { _ in }
+        )
+        let scope = store.makeScope()
+        let workspaceID = UUID()
+        let sessionID = UUID()
+        let session = scope.makeSession(tabID: UUID())
+        session.installPersistentSessionBinding(
+            .init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID)
+        )
+        scope.installSession(session)
+
+        var notices: [AgentSessionRestorationRecoveryNotice?] = []
+        var runStateCallbacks = 0
+        var sourceItemCallbacks = 0
+        var presentationRefreshes = 0
+        var presentationRunStateEvents = 0
+
+        let attachment = scope.presentation.attach(
+            session,
+            sink: .init(
+                activityChanged: { _, _ in },
+                refresh: { _, _, _ in presentationRefreshes += 1 },
+                turnComplete: { _ in },
+                turnFailed: { _, _ in },
+                runState: { _ in presentationRunStateEvents += 1 }
+            )
+        )
+        defer { scope.presentation.detach(attachment) }
+
+        session.onRestorationRecoveryNoticeChanged = { updated in
+            notices.append(updated.restorationRecoveryNotice)
+        }
+        session.onRunStateChanged = { _ in
+            runStateCallbacks += 1
+            scope.presentation.runStateChanged(session)
+        }
+        session.onSourceItemsChanged = { _, _ in
+            sourceItemCallbacks += 1
+            scope.presentation.requestUIRefresh(for: session, urgent: true)
+        }
+
+        session.recordRestorationTerminal(.missingPayload)
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.runState = .running
+        session.appendItem(.user("Off-main turn", sequenceIndex: session.nextSequenceIndex))
+
+        return OffMainTabSessionOutcome(
+            notices: notices,
+            runStateCallbacks: runStateCallbacks,
+            sourceItemCallbacks: sourceItemCallbacks,
+            presentationRefreshes: presentationRefreshes,
+            presentationRunStateEvents: presentationRunStateEvents
+        )
+    }
 }
 
 @MainActor

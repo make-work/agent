@@ -515,6 +515,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeHost.scope
     }
 
+    /// Read-only main-actor directory of live session metadata; never used for command admission.
+    var sessionDirectory: AgentSessionDirectory {
+        runtimeSessionStore.store.directory
+    }
+
     func presentsRuntimeScope(_ scope: AgentSessionRuntimeStore.Scope) -> Bool {
         runtimeSessionStore === scope
     }
@@ -536,6 +541,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             for tabID in previous.keys where shouldClearDisclosure(tabID) {
                 ui.transcript.clearDisclosureChoices(for: tabID)
             }
+        }
+        for (tabID, oldSession) in previous where sessions[tabID] !== oldSession {
+            clearRestorationRecoveryObserver(on: oldSession)
+            if sessions[tabID] == nil {
+                ui.transcript.updateRestorationRecoveryNotice(nil, for: tabID)
+            }
+        }
+        for (tabID, newSession) in sessions where previous[tabID] !== newSession {
+            installRestorationRecoveryObserver(on: newSession)
         }
         synchronizeRunPresentationAttachments(previous: previous)
         rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
@@ -989,6 +1003,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var pendingUIRefreshScopesByTabID: [UUID: Set<UIRefreshScope>] = [:]
     var pendingAssistantPresentationByTabID: [UUID: AssistantPresentationRequest] = [:]
     var uiRefreshTask: Task<Void, Never>?
+    var visibleTabSnapshotFetchTask: Task<Void, Never>?
+    var visibleTabSnapshotFetchNeedsRerun = false
+    #if DEBUG
+        var test_visibleTabSnapshotFetchCount = 0
+        var test_visibleTabSnapshotInFlightCount = 0
+        var test_visibleTabSnapshotMaxInFlightCount = 0
+        var test_beforeVisibleTabSnapshotFetchCommit: (@Sendable () async -> Void)?
+    #endif
     var codexModelsSubscriptionTask: Task<Void, Never>?
     var openCodeModelsSubscriptionTask: Task<Void, Never>?
     /// Latest demand-scoped OpenCode model-parameter observation for the composer's current
@@ -1636,6 +1658,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // `WindowState` (deinit skips MainActor work).
         cancellables.removeAll()
         uiRefreshTask?.cancel()
+        visibleTabSnapshotFetchTask?.cancel()
         codexModelsSubscriptionTask?.cancel()
         openCodeModelsSubscriptionTask?.cancel()
         cursorModelsSubscriptionTask?.cancel()

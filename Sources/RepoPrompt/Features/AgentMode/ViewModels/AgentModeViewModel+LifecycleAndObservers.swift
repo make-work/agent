@@ -943,15 +943,11 @@ extension AgentModeViewModel {
     func installPromptManagerCascadeResolvers(_ promptManager: PromptViewModel) {
         promptManager.composeTabCascadeResolver = { [weak self] tabIDs, reason in
             guard let self else { return .init() }
-            return await MainActor.run {
-                self.sessionTreeCascadePlan(composeTabIDs: tabIDs, includingStashed: reason == .close)
-            }
+            return await self.sessionTreeCascadePlan(composeTabIDs: tabIDs, includingStashed: reason == .close)
         }
         promptManager.stashedTabCascadeResolver = { [weak self] stashedTabIDs in
             guard let self else { return .init() }
-            return await MainActor.run {
-                self.sessionTreeCascadePlan(stashedTabIDs: stashedTabIDs)
-            }
+            return await self.sessionTreeCascadePlan(stashedTabIDs: stashedTabIDs)
         }
         promptManager.agentSessionCascadeSnapshotResolver = makeAgentSessionCascadeSnapshotResolver()
     }
@@ -1435,6 +1431,9 @@ extension AgentModeViewModel {
         stopCursorModelsSubscription()
         uiRefreshTask?.cancel()
         uiRefreshTask = nil
+        visibleTabSnapshotFetchTask?.cancel()
+        visibleTabSnapshotFetchTask = nil
+        visibleTabSnapshotFetchNeedsRerun = false
         pendingUIRefreshScopesByTabID.removeAll()
         pendingAssistantPresentationByTabID.removeAll()
         cancelSessionIndexRefresh()
