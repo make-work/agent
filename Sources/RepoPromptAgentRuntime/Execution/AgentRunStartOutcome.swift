@@ -137,7 +137,6 @@ package struct AgentDirectRunStartOptions: Equatable {
     package var externalInputFence: AgentDispatchFence?
     /// Positive, exact retained-row candidate; absent for every non-composer producer.
     package var localComposerCandidate: UUID?
-    package var autoEffortSelection: AutoEffortTurnSelection?
     /// Exact row appended by this submission, never inferred from transcript history.
     /// Auto-wake and maintenance producers append no user row and leave this absent.
     package var initialUserItemID: UUID?
@@ -156,7 +155,6 @@ package struct AgentDirectRunStartOptions: Equatable {
         stopFence: AgentRunStartStopFence? = nil,
         externalInputFence: AgentDispatchFence? = nil,
         localComposerCandidate: UUID? = nil,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         initialUserItemID: UUID? = nil,
         restorationDraftText: String? = nil,
         requiresCompleteTaggedFiles: Bool = false
@@ -170,7 +168,6 @@ package struct AgentDirectRunStartOptions: Equatable {
         self.stopFence = stopFence
         self.externalInputFence = externalInputFence
         self.localComposerCandidate = localComposerCandidate
-        self.autoEffortSelection = autoEffortSelection
         self.initialUserItemID = initialUserItemID
         self.restorationDraftText = restorationDraftText
         self.requiresCompleteTaggedFiles = requiresCompleteTaggedFiles

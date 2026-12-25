@@ -65,8 +65,6 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
 
         XCTAssertEqual(restoredSelection(), .init(agent: .antigravity, modelRaw: model))
         XCTAssertTrue(settings.agentAvailability.antigravityCLIAvailable)
-        XCTAssertFalse(settings.modelRouterAvailabilityContext.antigravityAvailable)
-        XCTAssertFalse(settings.modelRouterAvailabilityContext.antigravityCLIAvailable)
         standaloneInstalled = false
         await settings.refreshDirectCLIProviderConnectionState()
 

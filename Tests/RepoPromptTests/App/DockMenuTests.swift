@@ -314,25 +314,6 @@ final class AgentSessionRowDefaultsTests: XCTestCase {
 }
 
 @MainActor
-final class AgentComposerDraftAutoEditTests: XCTestCase {
-    func testUntouchedDraftFollowsTheGlobalDefaultAndAChoiceStays() {
-        let key = MCPFilesystemIdentity.current.authorityPreferenceKey("agentModeAutoEditEnabled")
-        let prior = UserDefaults.standard.object(forKey: key)
-        defer { UserDefaults.standard.set(prior, forKey: key) }
-        ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(true)
-        let untouched = AgentComposerDraftState()
-        var chosen = AgentComposerDraftState()
-        chosen.autoEdit = true
-        XCTAssertTrue(untouched.effectiveAutoEdit)
-
-        ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
-        XCTAssertFalse(untouched.effectiveAutoEdit, "An open draft follows a later change to the default")
-        XCTAssertNil(untouched.autoEdit)
-        XCTAssertTrue(chosen.effectiveAutoEdit)
-    }
-}
-
-@MainActor
 final class WorkspaceLibraryAndFolderTests: XCTestCase {
     override func setUp() {
         super.setUp()

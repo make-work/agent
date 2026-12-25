@@ -8,8 +8,6 @@ import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
-import RepoPromptProviderQuota
-import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
 import XCTest
@@ -180,54 +178,43 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
 
 @MainActor
 extension AgentComposerSubmissionAttemptTests {
-    func testSavedScopeProvidersConstrainCandidatesAndSubmittedTarget() async throws {
-        let backend = ComposerRoutingBackend(outcome: .preferClaude)
-        let controller = ComposerRoutingCodexController()
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend, codexController: controller)
-        store.setModelRouterProvider(.codexExec, scope: .primarySession)
-        store.setModelRouterProvider(.claudeCode, scope: .subagent)
-        await viewModel.modelRouterRuntime?.reconcileDemand()
+    func testSentTurnUsesThePickedModelAndEffort() async throws {
+        let controller = RecordingComposerCodexController()
+        let viewModel = try makeSendingViewModel(codexController: controller)
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         let session = viewModel.session(for: tabID)
         session.selectedAgent = .codexExec
         session.selectedModelRaw = "gpt-6.1-sol-high"
+        session.selectedReasoningEffortRaw = "high"
+        try installRestoredWriter(viewModel: viewModel, session: session)
         let text = "Implement parser and tests"
-        try installRestoredRoutingWriter(viewModel: viewModel, session: session)
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: text)
+        let claim = try composerClaim(viewModel: viewModel, session: session, text: text)
+        let shown = session.composerModelSelection
 
-        let result = await viewModel.submitUserTurnAfterFreshTaskRouting(
+        let result = await viewModel.submitClaimedComposerUserTurn(
             text: text, claim: claim, session: session, destinationTabID: tabID
         )
 
         XCTAssertEqual(result, .submitted)
-        XCTAssertEqual(session.selectedAgent, .codexExec)
-        let primaryRequests = await backend.requests
-        let primaryModelRequest = try XCTUnwrap(primaryRequests.first { $0.question.name == "model_route" })
-        XCTAssertTrue(primaryModelRequest.question.choices.allSatisfy { $0.description.hasPrefix("Provider: codexExec;") })
-        XCTAssertEqual(session.automationTurnAudit.last?.acceptedProviderRaw, "codexExec")
-        try await AsyncTestWait.waitUntil("routed Codex turn dispatched or rejected", timeout: 5) {
-            !controller.submittedModels.isEmpty || session.items.contains { $0.kind == .error }
+        try await AsyncTestWait.waitUntil("Codex turn dispatched or rejected", timeout: 5) {
+            !controller.submittedTurns.isEmpty || session.items.contains { $0.kind == .error }
         }
-        XCTAssertEqual(controller.submittedModels, [CodexModelSpecifier(raw: session.selectedModelRaw).baseModel], session.items.map(\.text).joined(separator: "\n"))
-
-        let child = try await viewModel.routeSubagentTargetIfEnabled(task: text, surface: .headless)
-        XCTAssertEqual(child?.agentRaw, "claudeCode")
-        let childRequests = await backend.requests.dropFirst(primaryRequests.count)
-        let childModelRequest = try XCTUnwrap(childRequests.first { $0.question.name == "model_route" })
-        XCTAssertTrue(childModelRequest.question.choices.allSatisfy { $0.description.hasPrefix("Provider: claudeCode;") })
+        let failures = session.items.map(\.text).joined(separator: "\n")
+        XCTAssertEqual(controller.submittedTurns.map(\.model), ["gpt-6.1-sol"], failures)
+        XCTAssertEqual(controller.submittedTurns.map(\.effort), ["high"], failures)
+        XCTAssertEqual(session.composerModelSelection, shown)
+        XCTAssertEqual(session.automationTurnAudit.last?.acceptedProviderRaw, "codexExec")
     }
 
     /// The fresh turn runs without managed tooling. A fake controller never opens the tool connection that a managed start waits for.
     func testCodexQueuedFileStartsNextTurnOnce() async throws {
-        let controller = ComposerRoutingCodexController()
-        let (viewModel, _) = try await makeRoutingViewModel(
-            backend: ComposerRoutingBackend(outcome: .abstain), codexController: controller
-        )
+        let controller = RecordingComposerCodexController()
+        let viewModel = try makeSendingViewModel(codexController: controller)
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         let session = viewModel.session(for: tabID)
-        try installRestoredRoutingWriter(viewModel: viewModel, session: session)
+        try installRestoredWriter(viewModel: viewModel, session: session)
         session.selectedAgent = .codexExec
         session.selectedModelRaw = "gpt-6.1-sol-high"
         session.installRunID(UUID())
@@ -259,710 +246,52 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertTrue(session.composerState.dispatchingFiles.isEmpty)
     }
 
-    func testSavedScopeProviderFallsBackOnlyWhenUnavailable() async throws {
-        let (viewModel, store) = try await makeRoutingViewModel(backend: ComposerRoutingBackend(outcome: .selectLast))
-        store.setModelRouterProvider(.codexExec, scope: .primarySession)
-        store.setModelRouterProvider(.claudeCode, scope: .subagent)
-        let configuration = store.modelRouterConfiguration()
-        for scope in [AgentTaskRoutingScope.primarySession, .subagent] {
-            let preferred: AgentProviderKind = scope == .primarySession ? .codexExec : .claudeCode
-            XCTAssertEqual(AgentTaskRoutingCandidateBuilder.providers(
-                for: scope, configuration: configuration, availability: viewModel.modelRouterAvailabilityContext
-            ), [preferred])
-            let fallback: AgentProviderKind = preferred == .codexExec ? .claudeCode : .codexExec
-            let availability = AgentModelCatalog.AvailabilityContext(
-                claudeCodeAvailable: fallback == .claudeCode, codexAvailable: fallback == .codexExec, openCodeAvailable: false
-            )
-            XCTAssertEqual(AgentTaskRoutingCandidateBuilder.providers(
-                for: scope, configuration: configuration, availability: availability, surface: .headless
-            ), [fallback])
-            XCTAssertTrue(AgentTaskRoutingCandidateBuilder.providers(
-                for: scope, configuration: configuration, availability: .none, surface: .headless
-            ).isEmpty)
+    /// Preparing the new chat suspends the send. The message belongs to that chat even if the user looks elsewhere.
+    func testFirstSendStaysWithItsNewChatAfterATabSwitch() async throws {
+        let send = try makeFirstSend()
+        let elsewhere = send.viewModel.session(for: UUID())
+        let result = await send.viewModel.executeComposerSubmitAttempt(text: send.text, claim: send.claim) {
+            send.viewModel.test_setCurrentTabIDOverride(elsewhere.tabID)
+            return send.destination.tabID
         }
-    }
-
-    func testAutoEffortFallbackKeepsManualComposerControlsForBothProviders() async throws {
-        let defaults = UserDefaults.standard
-        let keys = ["claudeCodeEffortLevel", "claudeCodeEffortLevelsByModelSlug"]
-        let previous = keys.map { defaults.object(forKey: $0) }
-        defer {
-            for (key, value) in zip(keys, previous) {
-                if let value { defaults.set(value, forKey: key) }
-                else { defaults.removeObject(forKey: key) }
-            }
-        }
-        for unavailable in [false, true] {
-            let backend = ComposerRoutingBackend(
-                outcome: .selectLast,
-                readiness: unavailable ? .needsConfiguration(generation: 1, reason: "No key") : .ready(generation: 1, policyVersion: "fake-v1")
-            )
-            let (viewModel, store) = try await makeRoutingViewModel(backend: backend)
-            store.setModelRouterEnabled(unavailable)
-            store.setAutoEffortBackend(backend.id)
-            store.setAutoEffortEnabled(true)
-            await viewModel.modelRouterRuntime?.reconcileDemand()
-            for provider in [AgentProviderKind.codexExec, .claudeCode] {
-                let tabID = UUID()
-                viewModel.test_setCurrentTabIDOverride(tabID)
-                let session = viewModel.session(for: tabID)
-                session.selectedAgent = provider
-                session.selectedModelRaw = provider == .codexExec ? "gpt-6.1-sol-high" : "claude-opus-5-5"
-                if !unavailable {
-                    session.selectedWorkflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Custom workflow", template: "$ARGUMENTS")
-                } else {
-                    session.hasSentFirstMessage = true
-                }
-                viewModel.updateBindingsFromSession(session)
-                let props = viewModel.makeComposerProps(tabID: tabID)
-                XCTAssertEqual(props.autoEffortServiceName, backend.displayName)
-                XCTAssertFalse(props.areModelControlsDisabled)
-                XCTAssertEqual(props.manualEffortControl, provider == .codexExec ? .codex : .claude)
-
-                if provider == .codexExec { viewModel.selectReasoningEffort(.low) }
-                else { viewModel.setClaudeEffortLevel(.low) }
-                let updated = viewModel.makeComposerProps(tabID: tabID)
-                if provider == .codexExec { XCTAssertEqual(updated.selectedReasoningEffortRaw, "low") }
-                else { XCTAssertEqual(updated.providerControls?.claudeTools?.effortLevel, .low) }
-                XCTAssertTrue(store.autoEffortEnabled(), "Choosing a fallback must not disable global Auto Effort")
-                session.saveDebounceTask?.cancel()
-            }
-        }
-    }
-
-    func testGlobalRouterOwnsFreshTaskModelPresentationUntilDisabled() async throws {
-        let backend = ComposerRoutingBackend(outcome: .selectLast, id: .jev, displayName: "Jev")
-        let decisions = ComposerRoutingBackend(outcome: .selectLast, id: .openAIDecisions, displayName: "Decisions by OpenAI")
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend, otherBackends: [decisions])
-        await viewModel.modelRouterRuntime?.reconcileDemand()
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        session.selectedModelRaw = AgentModel.claudeHaiku.rawValue
-
-        let routedProps = viewModel.makeComposerProps(tabID: tabID)
-        XCTAssertTrue(routedProps.isGlobalModelRouterControllingFreshTask)
-        XCTAssertTrue(routedProps.areModelControlsDisabled)
-        XCTAssertEqual(routedProps.automaticRouterServiceName, "Jev")
-        XCTAssertNil(routedProps.autoEffortServiceName)
-        XCTAssertNil(routedProps.manualEffortControl, "Router still owns the initial model and effort")
-        XCTAssertEqual(session.selectedAgent, .claudeCode)
-        XCTAssertEqual(session.selectedModelRaw, AgentModel.claudeHaiku.rawValue)
-
-        let namePublished = expectation(description: "Composer shows the newly selected routing service")
-        let observation = viewModel.ui.composer.$props
-            .filter { $0.automaticRouterServiceName == "Decisions by OpenAI" }
-            .prefix(1)
-            .sink { _ in namePublished.fulfill() }
-        store.setModelRouterBackend(.openAIDecisions)
-        await viewModel.modelRouterRuntime?.reconcileDemand()
-        await fulfillment(of: [namePublished], timeout: 5)
-        withExtendedLifetime(observation) {}
-        let decisionsProps = viewModel.ui.composer.props
-        XCTAssertTrue(decisionsProps.isGlobalModelRouterControllingFreshTask)
-        XCTAssertEqual(decisionsProps.automaticRouterServiceName, "Decisions by OpenAI")
-
-        store.setAutoEffortEnabled(true)
-        XCTAssertEqual(viewModel.makeComposerProps(tabID: tabID).autoEffortServiceName, "Jev")
-        store.setAutoEffortBackend(.openAIDecisions)
-        XCTAssertEqual(viewModel.makeComposerProps(tabID: tabID).autoEffortServiceName, "Decisions by OpenAI")
-        store.setAutoEffortEnabled(false)
-        XCTAssertNil(viewModel.makeComposerProps(tabID: tabID).autoEffortServiceName)
-
-        store.setModelRouterEnabled(false)
-
-        let manualProps = viewModel.makeComposerProps(tabID: tabID)
-        XCTAssertFalse(manualProps.isGlobalModelRouterControllingFreshTask)
-        XCTAssertFalse(manualProps.areModelControlsDisabled)
-        XCTAssertNil(manualProps.automaticRouterServiceName)
-        XCTAssertEqual(session.selectedModelRaw, AgentModel.claudeHaiku.rawValue)
-    }
-
-    func testGlobalRouterOwnsFreshTaskWithSelectedPromptWorkflow() async throws {
-        let backend = ComposerRoutingBackend(outcome: .selectLast)
-        let (viewModel, _) = try await makeRoutingViewModel(backend: backend)
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        session.selectedWorkflow = AgentWorkflowDefinition(
-            customID: UUID(),
-            displayName: "Worktree Orchestrate",
-            template: "$ARGUMENTS"
-        )
-
-        let props = viewModel.makeComposerProps(tabID: tabID)
-
-        XCTAssertTrue(props.isGlobalModelRouterControllingFreshTask)
-        XCTAssertTrue(props.areModelControlsDisabled)
-    }
-
-    func testMissingRouterCredentialPreservesPersistedEnablementIntent() async throws {
-        let backend = ComposerRoutingBackend(
-            outcome: .selectLast,
-            readiness: .needsConfiguration(generation: 1, reason: "Validate a TypeSafe API key.")
-        )
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend)
-        XCTAssertTrue(store.modelRouterConfiguration().enabled)
-
-        viewModel.handleModelRouterRuntimeChanged()
-
-        XCTAssertTrue(store.modelRouterConfiguration().enabled)
-        XCTAssertTrue(viewModel.modelRouterPillProps().isOn)
-        XCTAssertTrue(viewModel.modelRouterPillProps().isAvailable)
-        XCTAssertNotNil(viewModel.modelRouterPillProps().disabledReason)
-    }
-
-    func testMissingRouterCredentialUsesCurrentSelectionWithoutClearingIntent() async throws {
-        let backend = ComposerRoutingBackend(
-            outcome: .selectLast,
-            readiness: .needsConfiguration(generation: 1, reason: "Validate a TypeSafe API key.")
-        )
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend)
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: "Implement a parser")
-
-        let result = await viewModel.submitUserTurnAfterFreshTaskRouting(
-            text: "Implement a parser",
-            claim: claim,
-            session: session,
-            destinationTabID: tabID
-        )
 
         XCTAssertEqual(result, .submitted)
-        XCTAssertTrue(store.modelRouterConfiguration().enabled)
+        XCTAssertEqual(send.destination.items.filter { $0.kind == .user }.map(\.text), [send.text])
+        XCTAssertEqual(send.destination.selectedModelRaw, send.source.selectedModelRaw)
+        XCTAssertTrue(send.source.items.isEmpty)
+        XCTAssertTrue(elsewhere.items.isEmpty)
+        XCTAssertEqual(send.viewModel.currentTabID, elsewhere.tabID)
+        XCTAssertEqual(send.viewModel.draftRuntime.text(for: send.source.tabID), "")
     }
 
-    func testMissingRouterCredentialLeavesSubagentRoleDefaultInControl() async throws {
-        let backend = ComposerRoutingBackend(
-            outcome: .selectLast,
-            readiness: .needsConfiguration(generation: 1, reason: "Validate a TypeSafe API key.")
-        )
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend)
-
-        let routed = try await viewModel.routeSubagentTargetIfEnabled(task: "Explore the parser", surface: .general)
-        XCTAssertNil(routed)
-        XCTAssertTrue(store.modelRouterConfiguration().enabled)
-    }
-
-    func testFakeReadyRouterCommitsSelectedExecutableTargetAtSubmitBoundary() async throws {
-        let backend = ComposerRoutingBackend(outcome: .selectLast)
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend)
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        session.selectedModelRaw = AgentModel.claudeSonnet.rawValue
-        let baseline = AgentRoutingExecutableTarget(
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: session.selectedModelRaw,
-            reasoningEffortRaw: session.selectedReasoningEffortRaw,
-            modelParameters: session.acpModelParameterSelections
-        )
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: "Implement a parser")
-        XCTAssertNil(viewModel.modelRouterPillProps().routedModelDisplayName)
-
-        let result = await viewModel.submitUserTurnAfterFreshTaskRouting(
-            text: "Implement a parser",
-            claim: claim,
-            session: session,
-            destinationTabID: tabID
-        )
-
-        XCTAssertEqual(result, .submitted)
-        let selected = AgentRoutingExecutableTarget(
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: session.selectedModelRaw,
-            reasoningEffortRaw: session.selectedReasoningEffortRaw,
-            modelParameters: session.acpModelParameterSelections
-        )
-        XCTAssertNotEqual(selected, baseline)
-        XCTAssertTrue(store.modelRouterConfiguration().enabled)
-        XCTAssertEqual(
-            viewModel.ui.statusPills.snapshot.modelRouter.routedModelDisplayName,
-            "\(viewModel.selectedModelDisplayName) \(ClaudeCodeEffortLevel.parse(session.selectedClaudeEffortRaw)?.displayName ?? String())"
-        )
-
-        // Claude keeps its manual effort separately from the Codex-oriented selection field.
-        session.selectedReasoningEffortRaw = nil
-        session.selectedClaudeEffortRaw = ClaudeCodeEffortLevel.high.rawValue
-        viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot())
-        XCTAssertEqual(
-            viewModel.ui.statusPills.snapshot.modelRouter.routedModelDisplayName,
-            "\(viewModel.selectedModelDisplayName) High"
-        )
-
-        viewModel.selectedModelRaw = baseline.modelRaw
-        XCTAssertEqual(session.selectedModelRaw, baseline.modelRaw)
-        XCTAssertNil(viewModel.ui.statusPills.snapshot.modelRouter.routedModelDisplayName)
-        viewModel.selectedModelRaw = selected.modelRaw
-        XCTAssertEqual(
-            viewModel.ui.statusPills.snapshot.modelRouter.routedModelDisplayName,
-            "\(viewModel.selectedModelDisplayName) \(ClaudeCodeEffortLevel.parse(session.selectedClaudeEffortRaw)?.displayName ?? String())"
-        )
-        session.appendAutomationAudit(AgentAutomationTurnAudit(
-            turnID: UUID(),
-            createdAt: Date(),
-            router: .init(configured: true, eligible: true, judgmentRequested: true, decision: .fallback),
-            autoEffort: .init(configured: false, eligible: false, judgmentRequested: false, decision: .disabled),
-            acceptedProviderRaw: session.selectedAgent.rawValue,
-            acceptedModelRaw: session.selectedModelRaw,
-            acceptedEffortRaw: session.selectedReasoningEffortRaw
-        ))
-        viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot())
-        XCTAssertNil(viewModel.ui.statusPills.snapshot.modelRouter.routedModelDisplayName)
-    }
-
-    func testCodexEffortSelectionRefreshesRoutedModelPillWithoutManualSync() async throws {
-        let (viewModel, store) = try await makeRoutingViewModel(backend: ComposerRoutingBackend(outcome: .selectLast))
-        store.setAutoEffortEnabled(false)
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        viewModel.selectedAgent = .codexExec
-        viewModel.selectedModelRaw = "gpt-6.1-sol"
-        viewModel.selectReasoningEffort(.high)
-        session.appendAutomationAudit(AgentAutomationTurnAudit(
-            turnID: UUID(),
-            createdAt: Date(),
-            router: .init(
-                configured: true, eligible: true, judgmentRequested: true, decision: .selected,
-                chosenModelRaw: session.selectedModelRaw, chosenEffortRaw: "high"
-            ),
-            autoEffort: .init(configured: false, eligible: false, judgmentRequested: false, decision: .disabled),
-            acceptedProviderRaw: session.selectedAgent.rawValue,
-            acceptedModelRaw: session.selectedModelRaw,
-            acceptedEffortRaw: "high"
-        ))
-        viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot())
-        XCTAssertEqual(
-            viewModel.ui.statusPills.snapshot.modelRouter.routedModelDisplayName,
-            "\(viewModel.selectedModelDisplayName) High"
-        )
-
-        // Exercise the same action as the effort picker, without manually publishing status pills.
-        viewModel.selectReasoningEffort(.low)
-        XCTAssertEqual(session.selectedReasoningEffortRaw, "low")
-        XCTAssertEqual(
-            viewModel.ui.statusPills.snapshot.modelRouter.routedModelDisplayName,
-            "\(viewModel.selectedModelDisplayName) Low"
-        )
-
-        store.setAutoEffortEnabled(true)
-        viewModel.selectReasoningEffort(.high)
-        XCTAssertEqual(
-            viewModel.ui.statusPills.snapshot.modelRouter.routedModelDisplayName,
-            viewModel.selectedModelDisplayName,
-            "Auto Effort hides the manual fallback effort"
-        )
-        store.setAutoEffortEnabled(false)
-        viewModel.selectReasoningEffort(.low)
-        XCTAssertEqual(
-            viewModel.ui.statusPills.snapshot.modelRouter.routedModelDisplayName,
-            "\(viewModel.selectedModelDisplayName) Low"
-        )
-    }
-
-    func testFakeRouterAbstentionSubmitsWithCurrentSelection() async throws {
-        let backend = ComposerRoutingBackend(outcome: .abstain)
-        let (viewModel, _) = try await makeRoutingViewModel(backend: backend)
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        session.selectedModelRaw = AgentModel.claudeSonnet.rawValue
-        let baseline = (session.selectedAgent, session.selectedModelRaw, session.selectedReasoningEffortRaw, session.acpModelParameterSelections)
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: "Investigate a race")
-
-        let result = await viewModel.submitUserTurnAfterFreshTaskRouting(
-            text: "Investigate a race",
-            claim: claim,
-            session: session,
-            destinationTabID: tabID
-        )
-
-        XCTAssertEqual(result, .submitted)
-        XCTAssertEqual(session.selectedAgent, baseline.0)
-        XCTAssertEqual(session.selectedModelRaw, baseline.1)
-        XCTAssertEqual(session.selectedReasoningEffortRaw, baseline.2)
-        XCTAssertEqual(session.acpModelParameterSelections, baseline.3)
-        XCTAssertNil(viewModel.modelRouterPillProps().routedModelDisplayName)
-    }
-
-    func testLowConfidenceModelRouteKeepsCurrentSelection() async throws {
-        let backend = ComposerRoutingBackend(outcome: .lowConfidenceLast)
-        let (viewModel, _) = try await makeRoutingViewModel(backend: backend)
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        session.selectedModelRaw = AgentModel.claudeSonnet.rawValue
-        let baseline = (session.selectedAgent, session.selectedModelRaw)
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: "Investigate a race")
-
-        let result = await viewModel.submitUserTurnAfterFreshTaskRouting(
-            text: "Investigate a race",
-            claim: claim,
-            session: session,
-            destinationTabID: tabID
-        )
-
-        XCTAssertEqual(result, .submitted)
-        XCTAssertEqual(session.selectedAgent, baseline.0)
-        XCTAssertEqual(session.selectedModelRaw, baseline.1)
-        let requests = await backend.requests
-        XCTAssertEqual(requests.map(\.question.name), ["model_route"], "A low-confidence model pick must not proceed to effort routing")
-        let offered = try XCTUnwrap(requests.first).question.choices.map(\.description)
-        let weakModels = ["model: gpt-6-luna", "model: gpt-5.6-terra", "model: haiku", "model: sonnet"]
-        let offersWeakModel = offered.contains { description in weakModels.contains { description.contains($0) } }
-        XCTAssertFalse(offersWeakModel, "Primary sessions must not offer light or balanced models")
-    }
-
-    func testLongComposerTaskStillRoutesOnMaskedExcerpt() async throws {
-        let backend = ComposerRoutingBackend(outcome: .selectLast)
-        let (viewModel, _) = try await makeRoutingViewModel(backend: backend)
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        let text = "Implement a parser. password=private123 "
-            + String(repeating: "background detail ", count: 300)
-            + " Finally, add regression tests. token=lastsecret"
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: text)
-
-        let result = await viewModel.submitUserTurnAfterFreshTaskRouting(
-            text: text, claim: claim, session: session, destinationTabID: tabID
-        )
-
-        XCTAssertEqual(result, .submitted)
-        let requests = await backend.requests
-        XCTAssertEqual(requests.map(\.question.name), ["model_route", "effort_route"])
-        XCTAssertEqual(requests.first?.textContext, requests.last?.textContext)
-        XCTAssertTrue(requests.allSatisfy { $0.textContext.contains("Implement a parser") })
-        XCTAssertTrue(requests.allSatisfy { $0.textContext.contains("add regression tests") })
-        XCTAssertTrue(requests.allSatisfy { !$0.textContext.contains("private123") && !$0.textContext.contains("lastsecret") })
-        XCTAssertTrue(requests.allSatisfy { $0.textContext.count <= AgentTaskRoutingTaskExcerpt.maximumCharacters })
-        XCTAssertEqual(session.transcript.turns.first?.request?.text, text)
-    }
-
-    func testLongSubagentTaskStillRoutesOnBoundedExcerpt() async throws {
-        let backend = ComposerRoutingBackend(outcome: .selectLast)
-        let (viewModel, _) = try await makeRoutingViewModel(backend: backend)
-        let task = "Investigate a concurrency bug. "
-            + String(repeating: "background context ", count: 300)
-            + " Finally, review the cancellation path."
-
-        let selected = try await viewModel.routeSubagentTargetIfEnabled(task: task, surface: .general)
-
-        XCTAssertNotNil(selected)
-        let requests = await backend.requests
-        XCTAssertEqual(requests.map(\.question.name), ["model_route", "effort_route"])
-        XCTAssertTrue(requests.allSatisfy { $0.question.instructions.contains("delegated subagent session") })
-        XCTAssertTrue(requests.allSatisfy { $0.textContext.contains("concurrency bug") })
-        XCTAssertTrue(requests.allSatisfy { $0.textContext.contains("cancellation path") })
-        XCTAssertTrue(requests.allSatisfy { $0.textContext != task })
-    }
-
-    func testEffortAbstentionKeepsJevSelectedModelWithProviderDefaultEffort() async throws {
-        let backend = ComposerRoutingBackend(outcome: .abstainEffort)
-        let (viewModel, _) = try await makeRoutingViewModel(backend: backend)
-
-        let selected = try await viewModel.routeSubagentTargetIfEnabled(
-            task: "Implement parser and tests", surface: .general
-        )
-
-        XCTAssertNotNil(selected)
-        XCTAssertNil(selected?.reasoningEffortRaw)
-        let requests = await backend.requests
-        XCTAssertEqual(requests.map(\.question.name), ["model_route", "effort_route"])
-    }
-
-    func testModelAbstentionLeavesSubagentRoleDefaultInControl() async throws {
-        let backend = ComposerRoutingBackend(outcome: .abstain)
-        let (viewModel, _) = try await makeRoutingViewModel(backend: backend)
-        let selected = try await viewModel.routeSubagentTargetIfEnabled(
-            task: "Implement parser and tests", surface: .general
-        )
-        XCTAssertNil(selected)
-    }
-
-    func testGlobalRouterRoutesSubagentRequestWithScopeGuidanceAndTargetIdentity() async throws {
-        let backend = ComposerRoutingBackend(outcome: .selectLast)
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend)
-        XCTAssertTrue(store.setModelRouterCustomInstructions("Prefer Claude Opus for execution."))
-
-        let selected = try await viewModel.routeSubagentTargetIfEnabled(
-            task: "Implement the parser and tests",
-            surface: .general
-        )
-
-        XCTAssertNotNil(selected)
-        let requests = await backend.requests
-        XCTAssertEqual(requests.map(\.question.name), ["model_route", "effort_route"])
-        XCTAssertTrue(requests.allSatisfy { $0.question.instructions.contains("delegated subagent session") })
-        XCTAssertTrue(requests.allSatisfy { $0.textContext.contains("HIGHEST-PRIORITY USER ROUTING DIRECTIVE:\nPrefer Claude Opus for execution.") })
-        XCTAssertTrue(requests.allSatisfy { $0.textContext.contains("Implement the parser and tests") })
-        XCTAssertTrue(requests.allSatisfy { $0.question.choices.allSatisfy { !$0.description.isEmpty } })
-    }
-
-    func testRoutingFixtureWaitsForDelayedInitialReadiness() async throws {
-        let readinessGate = TestReleaseFence(name: "composer initial readiness")
-        let backend = StagedCancellationRoutingBackend(readinessGate: readinessGate)
-        var fixtureReady = false
-        let setupTask = Task { @MainActor in
-            _ = try await makeRoutingViewModel(backend: backend)
-            fixtureReady = true
-        }
-        defer {
-            readinessGate.release()
-            setupTask.cancel()
-        }
-        guard await readinessGate.waitUntilEntered(timeout: 5) else { return }
-        XCTAssertFalse(fixtureReady, "Fixture must not permit routing before readiness publication")
-        readinessGate.release()
-        try await AsyncTestWait.waitUntil("composer fixture ready after publication", timeout: 5) {
-            fixtureReady
-        }
-        try await setupTask.value
-        let requestCount = await backend.requestCount
-        XCTAssertEqual(requestCount, 0)
-    }
-
-    func testCancellationAfterModelSelectionDoesNotStartEffortRouting() async throws {
-        let backend = StagedCancellationRoutingBackend()
-        let (viewModel, _) = try await makeRoutingViewModel(backend: backend)
-        var routingResult: Result<AgentRoutingExecutableTarget?, Error>?
-        let routingTask = Task { @MainActor in
-            do {
-                let target = try await viewModel.routeSubagentTargetIfEnabled(
-                    task: "Review the concurrency boundary",
-                    surface: .general
-                )
-                routingResult = .success(target)
-            } catch {
-                routingResult = .failure(error)
-            }
-        }
-        defer {
-            routingTask.cancel()
-            Task { await backend.cancelPendingStage() }
-        }
-        try await AsyncTestWait.waitUntil("cancellation test model stage started", timeout: 5) {
-            await backend.requestCount == 1
+    func testModelChangeWhileANewChatIsPreparedKeepsTheDraft() async throws {
+        let send = try makeFirstSend()
+        let result = await send.viewModel.executeComposerSubmitAttempt(text: send.text, claim: send.claim) {
+            send.source.selectedModelRaw = "gpt-6-luna-low"
+            return send.destination.tabID
         }
 
-        routingTask.cancel()
-        await backend.completeFirstStageSelection()
-
-        try await AsyncTestWait.waitUntil("cancelled routing task completed", timeout: 5) {
-            routingResult != nil
-        }
-        do {
-            _ = try XCTUnwrap(routingResult).get()
-            XCTFail("Cancelled routing must not produce a target")
-        } catch AgentModeViewModel.GlobalModelRoutingError.cancelled {
-            // Expected.
-        }
-        let requestCount = await backend.requestCount
-        XCTAssertEqual(requestCount, 1)
-    }
-
-    func testNewDestinationOwnsVisibleCancelAndRejectsSecondSubmit() async throws {
-        let backend = SuspendedComposerRoutingBackend()
-        let (viewModel, _) = try await makeRoutingViewModel(backend: backend)
-        addTeardownBlock { await backend.completeLateSelection() }
-        let sourceTabID = UUID()
-        let destinationTabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(sourceTabID)
-        let sourceSession = viewModel.session(for: sourceTabID)
-        let claim = try routingClaim(viewModel: viewModel, session: sourceSession, text: "Route this task")
-        // Production creation returns an already-bound destination. Keep this routing-only fake
-        // on that contract rather than waiting forever for a request its unbound writer refuses.
-        let destinationSession = viewModel.session(for: destinationTabID)
-        try installRestoredRoutingWriter(viewModel: viewModel, session: destinationSession)
-        let secondTarget = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: destinationTabID, session: destinationSession))
-
-        let execution = Task { @MainActor in
-            await viewModel.executeComposerSubmitAttempt(
-                text: "Route this task",
-                claim: claim,
-                createAndActivateSessionTab: {
-                    viewModel.test_setCurrentTabIDOverride(destinationTabID)
-                    return destinationTabID
-                }
-            )
-        }
-        try await AsyncTestWait.waitUntil("bound destination routing started") { await backend.hasStarted }
-
-        XCTAssertTrue(viewModel.makeComposerProps(tabID: destinationTabID).isRoutingFreshTask)
-        XCTAssertNil(viewModel.makeComposerSubmitTarget(tabID: destinationTabID, session: destinationSession))
-        // A render-time target captured before the alias must also fail at authoritative claim.
-        let secondAttempt = AgentComposerSubmitAttempt(
-            id: UUID(),
-            target: secondTarget,
-            inputRevision: 0,
-            noticeRevision: 0,
-            rawDraftSnapshot: "second"
-        )
-        guard case let .rejected(.activeAttemptExists(activeAttemptID)) = viewModel.claimComposerSubmitAttempt(
-            secondAttempt,
-            requireActiveTabOwnership: false
-        ) else {
-            return XCTFail("The visible destination must share exact route ownership")
-        }
-        XCTAssertEqual(activeAttemptID, claim.attempt.id)
-
-        await viewModel.cancelFreshTaskRouting(tabID: destinationTabID)
-        guard case .blocked = await execution.value else {
-            return XCTFail("Visible destination cancellation must block the pending send")
-        }
-        XCTAssertFalse(viewModel.makeComposerProps(tabID: destinationTabID).isRoutingFreshTask)
-        XCTAssertTrue(sourceSession.items.isEmpty)
-        XCTAssertTrue(destinationSession.items.isEmpty)
-
-        await backend.completeLateSelection()
-        await Task.yield()
-        XCTAssertTrue(sourceSession.items.isEmpty)
-        XCTAssertTrue(destinationSession.items.isEmpty)
-    }
-
-    func testUsageBalancingRoutesFreshComposerAndSubagentWithoutJev() async throws {
-        let backend = ComposerRoutingBackend(outcome: .selectLast, readiness: .needsConfiguration(generation: 1, reason: "No key"))
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend)
-        await viewModel.modelRouterRuntime?.reconcileDemand()
-        store.setModelRouterEnabled(false)
-        store.setModelRouterProvider(nil, scope: .primarySession)
-        store.setUsageBalancingEnabled(true)
-        XCTAssertTrue(store.setModelRouterCustomInstructions("Prefer Claude for execution"))
-        let advisor = AgentUsageBalancer()
-        viewModel.modelRouterRuntime?.usageBalancer = advisor
-        let now = Date(), reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(18000))
-        for (provider, used) in [(AgentProviderKind.codexExec, 95), (.claudeCode, 10)] {
-            let value = try ClaudeAccountUsageMapper.snapshot(data: Data("{\"five_hour\":{\"utilization\":\(used),\"resets_at\":\"\(reset)\"}}".utf8), account: .init(lineage: .anthropicFirstParty, opaqueAccountID: nil, credentialProfileID: "test"), observedAt: now)
-            advisor.update(value, provider: provider.rawValue)
-        }
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .codexExec
-        session.selectedModelRaw = "gpt-6.1-sol-high"
-        let baseline = viewModel.executableTarget(for: session)
-        let peer = try XCTUnwrap(viewModel.localUsageDecision(basedOn: baseline, scope: .primarySession, surface: .general))
-        XCTAssertEqual(peer.candidate.target.agentRaw, AgentProviderKind.claudeCode.rawValue)
-        XCTAssertTrue(viewModel.makeStatusPillsSnapshot().modelRouter.usageBalancing)
-        XCTAssertFalse(viewModel.makeComposerProps(tabID: tabID).areModelControlsDisabled)
-        let subagent = try await viewModel.routeSubagentTargetIfEnabled(task: "Implement parser", surface: .headless, baseline: baseline)
-        XCTAssertEqual(subagent?.agentRaw, AgentProviderKind.claudeCode.rawValue)
-        let pinned = try await viewModel.routeSubagentTargetIfEnabled(task: "Implement parser", surface: .headless, baseline: baseline, allowUsageBalance: false)
-        XCTAssertNil(pinned)
-        store.setModelRouterEnabled(true) // Configured but unavailable Jev must remain visible in the audit.
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: "Implement parser")
-        let result = await viewModel.submitUserTurnAfterFreshTaskRouting(text: "Implement parser", claim: claim, session: session, destinationTabID: tabID)
-        XCTAssertEqual(result, .submitted)
-        XCTAssertEqual(session.selectedAgent, .claudeCode)
-        let audit = try XCTUnwrap(session.automationTurnAudit.last?.router)
-        XCTAssertTrue(audit.configured)
-        XCTAssertEqual(audit.decision, .unavailable)
-        XCTAssertFalse(audit.judgmentRequested)
-        XCTAssertNotNil(audit.usageBalancingReason)
-        XCTAssertEqual(audit.usageBalancingProviderRaw, AgentProviderKind.claudeCode.rawValue)
-        XCTAssertFalse(AgentTaskRoutingCandidateBuilder.isPaidFast(viewModel.executableTarget(for: session)))
-        XCTAssertFalse(viewModel.freshTaskRoutingEligibility(session: session, text: "Follow up"))
-        store.setUsageBalancingEnabled(false)
-        XCTAssertNil(viewModel.localUsageDecision(basedOn: baseline, scope: .primarySession, surface: .general), "Disabled balancing keeps the starting model")
-        let requests = await backend.requests
-        XCTAssertTrue(requests.isEmpty, "Independent balancing must not request Jev or require a credential")
-    }
-
-    func testUsageBalancingKeepsSavedProviderForPrimaryAndSubagent() async throws {
-        let backend = ComposerRoutingBackend(outcome: .selectLast, readiness: .needsConfiguration(generation: 1, reason: "No key"))
-        let controller = ComposerRoutingCodexController()
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend, codexController: controller)
-        store.setModelRouterProvider(.codexExec, scope: .primarySession)
-        store.setModelRouterProvider(.codexExec, scope: .subagent)
-        store.setUsageBalancingEnabled(true)
-        let advisor = AgentUsageBalancer()
-        viewModel.modelRouterRuntime?.usageBalancer = advisor
-        let now = Date(), reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(18000))
-        for (provider, used) in [(AgentProviderKind.codexExec, 95), (.claudeCode, 10)] {
-            let value = try ClaudeAccountUsageMapper.snapshot(data: Data("{\"five_hour\":{\"utilization\":\(used),\"resets_at\":\"\(reset)\"}}".utf8), account: .init(lineage: .anthropicFirstParty, opaqueAccountID: nil, credentialProfileID: "test"), observedAt: now)
-            advisor.update(value, provider: provider.rawValue)
-        }
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .codexExec
-        session.selectedModelRaw = "gpt-6.1-sol-high"
-        try installRestoredRoutingWriter(viewModel: viewModel, session: session)
-        let baseline = viewModel.executableTarget(for: session)
-        XCTAssertNil(viewModel.localUsageDecision(basedOn: baseline, scope: .primarySession, surface: .general))
-        let child = try await viewModel.routeSubagentTargetIfEnabled(task: "Implement parser", surface: .headless, baseline: baseline)
-        XCTAssertNil(child)
-        store.setModelRouterProvider(nil, scope: .subagent)
-        let unrestrictedChild = try await viewModel.routeSubagentTargetIfEnabled(task: "Implement parser", surface: .headless, baseline: baseline)
-        XCTAssertEqual(unrestrictedChild?.agentRaw, "claudeCode", "Clearing the child preference must not clear the primary preference")
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: "Implement parser")
-        let result = await viewModel.submitUserTurnAfterFreshTaskRouting(text: "Implement parser", claim: claim, session: session, destinationTabID: tabID)
-        XCTAssertEqual(result, .submitted)
-        XCTAssertEqual(session.selectedAgent, .codexExec)
-        XCTAssertNil(session.automationTurnAudit.last?.router.usageBalancingReason)
-        try await AsyncTestWait.waitUntil("manual Codex turn dispatched or rejected", timeout: 5) {
-            !controller.submittedModels.isEmpty || session.items.contains { $0.kind == .error }
-        }
-        XCTAssertEqual(controller.submittedModels, ["gpt-6.1-sol"], session.items.map(\.text).joined(separator: "\n"))
-        let requests = await backend.requests
-        XCTAssertTrue(requests.isEmpty)
-    }
-
-    func testUsageBalancedAuditCannotDispatchAfterModelOrProviderChange() async throws {
-        let backend = ComposerRoutingBackend(outcome: .selectLast, readiness: .needsConfiguration(generation: 1, reason: "No key"))
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend)
-        await viewModel.modelRouterRuntime?.reconcileDemand()
-        store.setModelRouterEnabled(false)
-        store.setModelRouterProvider(nil, scope: .primarySession)
-        store.setUsageBalancingEnabled(true)
-        store.setAutoEffortEnabled(true)
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .codexExec
-        session.selectedModelRaw = "gpt-6.1-sol-high"
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: "Implement parser")
-        let staleAudit = AgentAutomationTurnAudit.Feature(
-            configured: false,
-            eligible: true,
-            judgmentRequested: false,
-            decision: .selected,
-            chosenModelRaw: "claude-opus-5-5-high",
-            usageBalancingReason: "usage_balance_evenPace",
-            usageBalancingProviderRaw: "claudeCode"
-        )
-        let result = await viewModel.submitUserTurnAfterAutoEffort(text: "Implement parser", claim: claim, session: session, destinationTabID: tabID, routerAudit: staleAudit)
-        guard case .blocked = result else { return XCTFail("A changed balancing target must never silently dispatch") }
-        XCTAssertTrue(session.items.isEmpty)
-        XCTAssertTrue(session.automationTurnAudit.isEmpty)
-        XCTAssertEqual(session.selectedAgent, .codexExec)
-        let baseline = viewModel.executableTarget(for: session)
-        session.selectedAgent = .claudeCode
-        viewModel.restoreUsageStartingTarget(baseline, on: session)
-        XCTAssertEqual(viewModel.executableTarget(for: session), baseline)
+        guard case .blocked = result else { return XCTFail("The message was sent with another model") }
+        XCTAssertTrue(send.source.items.isEmpty)
+        XCTAssertTrue(send.destination.items.isEmpty)
+        XCTAssertTrue(send.controller.submittedTurns.isEmpty)
+        XCTAssertEqual(send.viewModel.draftRuntime.text(for: send.source.tabID), send.text)
     }
 
     func testLocalInputOnlyComposerClaimGivesRetainedQueuedRowPositiveOrigin() async throws {
-        let (viewModel, _) = try await makeRoutingViewModel(backend: ComposerRoutingBackend(outcome: .abstain))
+        let viewModel = try makeSendingViewModel()
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         let session = viewModel.session(for: tabID)
-        try installRestoredRoutingWriter(viewModel: viewModel, session: session)
+        try installRestoredWriter(viewModel: viewModel, session: session)
         session.installLocalInputSeed(.init())
         session.selectedAgent = .claudeCode
         session.installRunID(UUID())
         session.runState = .running
         session.isMCPInstructionDispatchInProgress = true // fake retained interrupt owner, no transport
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: "Research only; do not edit.")
+        let claim = try composerClaim(viewModel: viewModel, session: session, text: "Research only; do not edit.")
         defer { viewModel.releaseComposerSubmitClaim(claim) }
-        let result = await viewModel.submitUserTurnAfterAutoEffort(text: "Research only; do not edit.", claim: claim, session: session, destinationTabID: tabID)
+        let result = await viewModel.submitClaimedComposerUserTurn(text: "Research only; do not edit.", claim: claim, session: session, destinationTabID: tabID)
         XCTAssertEqual(result, .submitted)
         let composerRow = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
         XCTAssertEqual(composerRow.userInputOrigin, .localComposer)
@@ -980,19 +309,19 @@ extension AgentComposerSubmissionAttemptTests {
     /// The queued-interrupt settle must outlive reply finalization: when `endActiveAssistantSegment`
     /// runs its flag-only batch after the input settled, the retained record stays offerable.
     func testLocalComposerQueuedInterruptOriginSurvivesReplyFinalizationBatch() async throws {
-        let (viewModel, _) = try await makeRoutingViewModel(backend: ComposerRoutingBackend(outcome: .abstain))
+        let viewModel = try makeSendingViewModel()
         let tabID = UUID()
         viewModel.test_setCurrentTabIDOverride(tabID)
         let session = viewModel.session(for: tabID)
-        try installRestoredRoutingWriter(viewModel: viewModel, session: session)
+        try installRestoredWriter(viewModel: viewModel, session: session)
         session.installLocalInputSeed(.init())
         session.selectedAgent = .claudeCode
         session.installRunID(UUID())
         session.runState = .running
         session.isMCPInstructionDispatchInProgress = true // fake retained interrupt owner, no transport
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: "W1")
+        let claim = try composerClaim(viewModel: viewModel, session: session, text: "W1")
         defer { viewModel.releaseComposerSubmitClaim(claim) }
-        let result = await viewModel.submitUserTurnAfterAutoEffort(text: "W1", claim: claim, session: session, destinationTabID: tabID)
+        let result = await viewModel.submitClaimedComposerUserTurn(text: "W1", claim: claim, session: session, destinationTabID: tabID)
         XCTAssertEqual(result, .submitted)
 
         let composerRow = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
@@ -1021,256 +350,41 @@ extension AgentComposerSubmissionAttemptTests {
         session.derivedTranscriptRefreshTask?.cancel()
     }
 
-    func testDecisionsAdapterStagesPrimaryAndSubagentThroughSameBackend() async throws {
-        for primary in [false, true] {
-            let client = ComposerDecisionsClient()
-            let credentials = OpenAIDecisionsRouterCredentialService(secureKeys: SecureKeysService(secureStorage: TestSecureStorageBackend()), decide: { try await client.judge($0, key: $1) })
-            let saved = await credentials.validateAndSave("synthetic-test-key", operationID: UUID())
-            guard case .saved = saved else { return XCTFail("Synthetic validation failed") }
-            let jev = ComposerRoutingBackend(outcome: .selectLast, id: .jev)
-            let (viewModel, store) = try await makeRoutingViewModel(backend: OpenAIDecisionsDecisionService(credentialService: credentials), otherBackends: [jev])
-            await viewModel.modelRouterRuntime?.reconcileDemand()
-            store.setModelRouterCustomInstructions("Prefer reliable choices")
-            // This test exercises the two-stage service transaction, not provider ordering.
-            // Keep the primary send on the fixture's non-Codex execution path.
-            store.setModelRouterProvider(.claudeCode, scope: .primarySession)
-            store.setModelRouterProvider(.claudeCode, scope: .subagent)
-            await viewModel.modelRouterRuntime?.reconcileDemand()
-            let text = "Implement parser and tests"
-            if primary {
-                let tabID = UUID()
-                viewModel.test_setCurrentTabIDOverride(tabID)
-                let session = viewModel.session(for: tabID)
-                let claim = try routingClaim(viewModel: viewModel, session: session, text: text)
-                let result = await viewModel.submitUserTurnAfterFreshTaskRouting(text: text, claim: claim, session: session, destinationTabID: tabID)
-                XCTAssertEqual(result, .submitted)
-            } else {
-                let selected = try await viewModel.routeSubagentTargetIfEnabled(task: text, surface: .general)
-                XCTAssertNotNil(selected)
-            }
-            let requests = await client.requests.filter { $0.questions[0].name != "credential_access" }
-            XCTAssertEqual(requests.map { $0.questions[0].name }, ["model_route", "effort_route"])
-            XCTAssertEqual(requests.first?.input, requests.last?.input)
-            XCTAssertTrue(requests.allSatisfy { $0.input == "HIGHEST-PRIORITY USER ROUTING DIRECTIVE:\nPrefer reliable choices\n\nTASK:\n\(text)" })
-            let jevRequests = await jev.requests
-            XCTAssertTrue(jevRequests.isEmpty)
-            await viewModel.modelRouterRuntime?.teardown()
-        }
+    private struct FirstSend {
+        let viewModel: AgentModeViewModel
+        let controller: RecordingComposerCodexController
+        let source: AgentModeViewModel.TabSession
+        let destination: AgentModeViewModel.TabSession
+        let claim: AgentModeViewModel.AgentComposerSubmitClaim
+        let text: String
     }
 
-    func testDecisionsStageFallbacksDoNotUseOtherBackendOrInvalidateKey() async throws {
-        for failureStage in ["model_route", "effort_route"] {
-            let client = ComposerDecisionsClient(failureStage: failureStage)
-            let credentials = OpenAIDecisionsRouterCredentialService(secureKeys: SecureKeysService(secureStorage: TestSecureStorageBackend()), decide: { try await client.judge($0, key: $1) })
-            _ = await credentials.validateAndSave("synthetic-test-key", operationID: UUID())
-            let before = await credentials.readinessSnapshot()
-            let jev = ComposerRoutingBackend(outcome: .selectLast, id: .jev)
-            let (viewModel, _) = try await makeRoutingViewModel(backend: OpenAIDecisionsDecisionService(credentialService: credentials), otherBackends: [jev])
-            await viewModel.modelRouterRuntime?.reconcileDemand()
-            let selected = try await viewModel.routeSubagentTargetIfEnabled(task: "Implement parser", surface: .general)
-            if failureStage == "model_route" { XCTAssertNil(selected) }
-            else { XCTAssertNotNil(selected)
-                XCTAssertNil(selected?.reasoningEffortRaw)
-            }
-            let after = await credentials.readinessSnapshot()
-            XCTAssertEqual(after, before)
-            let jevRequests = await jev.requests
-            XCTAssertTrue(jevRequests.isEmpty)
-            await viewModel.modelRouterRuntime?.teardown()
-        }
-    }
-
-    func testDecisionsRejectedSubmissionRestoresCompleteNormalizedTarget() async throws {
-        let client = ComposerDecisionsClient(selectCodexModel: true)
-        let credentials = OpenAIDecisionsRouterCredentialService(secureKeys: SecureKeysService(secureStorage: TestSecureStorageBackend()), decide: { try await client.judge($0, key: $1) })
-        _ = await credentials.validateAndSave("synthetic-test-key", operationID: UUID())
-        let (viewModel, store) = try await makeRoutingViewModel(backend: OpenAIDecisionsDecisionService(credentialService: credentials))
-        store.setModelRouterProvider(.codexExec, scope: .primarySession)
-        await viewModel.modelRouterRuntime?.reconcileDemand()
-        let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        session.selectedModelRaw = AgentModel.claudeSonnet.rawValue
-        session.selectedReasoningEffortRaw = "high"
-        session.acpModelParameterSelections = [
-            .init(providerID: .openCode, baseModelRaw: "fixture", kind: .speed, configID: "tier", valueRaw: "fast"),
-            .init(providerID: .openCode, baseModelRaw: "fixture", kind: .thinking, configID: "effort", valueRaw: "low")
-        ]
-        let baseline = AgentRoutingExecutableTarget(agentRaw: session.selectedAgent.rawValue, modelRaw: session.selectedModelRaw, reasoningEffortRaw: session.selectedReasoningEffortRaw, modelParameters: session.acpModelParameterSelections)
-        let text = "Implement parser and tests"
-        let claim = try routingClaim(viewModel: viewModel, session: session, text: text)
-        // A local in-process provider-send fence rejects only after routing applies Codex.
-        let token = CodexManagedSessionFence.shared.beginLogout()
-        defer { CodexManagedSessionFence.shared.finishLogout(token: token, succeeded: false) }
-        let result = await viewModel.submitUserTurnAfterFreshTaskRouting(text: text, claim: claim, session: session, destinationTabID: tabID)
-        XCTAssertEqual(result, .blocked(message: CodexManagedSessionFence.blockedMessage))
-        let restored = AgentRoutingExecutableTarget(agentRaw: session.selectedAgent.rawValue, modelRaw: session.selectedModelRaw, reasoningEffortRaw: session.selectedReasoningEffortRaw, modelParameters: session.acpModelParameterSelections)
-        XCTAssertEqual(restored, baseline)
-        XCTAssertTrue(session.transcript.turns.isEmpty)
-        await viewModel.modelRouterRuntime?.teardown()
-    }
-
-    func testCancelledEffortAfterUsageBalancingDoesNotReturnFallbackTarget() async throws {
-        let backend = ComposerRoutingBackend(outcome: .cancelEffort)
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend)
-        store.setUsageBalancingEnabled(true)
-        let advisor = AgentUsageBalancer()
-        viewModel.modelRouterRuntime?.usageBalancer = advisor
-        let now = Date()
-        let reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(18000))
-        for (provider, used) in [(AgentProviderKind.claudeCode, 95), (.codexExec, 10)] {
-            let data = try JSONSerialization.data(withJSONObject: ["five_hour": ["utilization": used, "resets_at": reset]])
-            let usage = try ClaudeAccountUsageMapper.snapshot(
-                data: data,
-                account: .init(lineage: .anthropicFirstParty, opaqueAccountID: nil, credentialProfileID: "test"),
-                observedAt: now
-            )
-            advisor.update(usage, provider: provider.rawValue)
-        }
-        do {
-            _ = try await viewModel.routeSubagentTargetIfEnabled(task: "Implement parser", surface: .headless)
-            XCTFail("Cancellation must not return the usage-balanced model fallback")
-        } catch AgentModeViewModel.GlobalModelRoutingError.cancelled {
-            // Expected: a cancelled effort stage must not submit the substituted model.
-        }
-        let requests = await backend.requests
-        XCTAssertEqual(requests.map(\.question.name), ["model_route", "effort_route"])
-        XCTAssertTrue(
-            requests.last?.question.choices.allSatisfy { $0.description.hasPrefix("Provider: codexExec;") } == true,
-            "The effort stage must have received the substituted Codex peer"
+    /// A draft in an unbound tab, and the already bound chat that its first send will open.
+    private func makeFirstSend() throws -> FirstSend {
+        let controller = RecordingComposerCodexController()
+        let viewModel = try makeSendingViewModel(codexController: controller)
+        let source = viewModel.session(for: UUID())
+        viewModel.test_setCurrentTabIDOverride(source.tabID)
+        source.selectedAgent = .codexExec
+        source.selectedModelRaw = "gpt-6.1-sol-high"
+        let destination = viewModel.session(for: UUID())
+        try installRestoredWriter(viewModel: viewModel, session: destination)
+        let text = "Open a new chat for this"
+        viewModel.storeDraftText(for: source.tabID, text)
+        return try .init(
+            viewModel: viewModel, controller: controller, source: source, destination: destination,
+            claim: composerClaim(viewModel: viewModel, session: source, text: text), text: text
         )
     }
 
-    func testCriticalUsageOverrideMovesFreshTaskToClaudeWithUnknownCodexAndNoJev() async throws {
-        let backend = ComposerRoutingBackend(outcome: .selectLast, readiness: .needsConfiguration(generation: 1, reason: "No key"))
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend)
-        store.setModelRouterProvider(nil, scope: .primarySession)
-        store.setUsageBalancingEnabled(true)
-        store.setUsageBalancingOverride(true)
-        let advisor = AgentUsageBalancer()
-        viewModel.modelRouterRuntime?.usageBalancer = advisor
-        let now = Date()
-        let reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(37 * 3600))
-        let claude = try ClaudeAccountUsageMapper.snapshot(
-            data: JSONSerialization.data(withJSONObject: ["seven_day": ["utilization": 32, "resets_at": reset]]),
-            account: .init(lineage: .anthropicFirstParty, opaqueAccountID: nil, credentialProfileID: "test"),
-            observedAt: now
-        )
-        advisor.update(claude, provider: AgentProviderKind.claudeCode.rawValue)
-        advisor.update(nil, provider: AgentProviderKind.codexExec.rawValue)
-        let session = viewModel.session(for: UUID())
-        session.selectedAgent = .codexExec
-        session.selectedModelRaw = "gpt-6.1-sol-high"
-        let decision = try XCTUnwrap(viewModel.localUsageDecision(basedOn: viewModel.executableTarget(for: session), scope: .primarySession, surface: .general))
-        XCTAssertEqual(decision.candidate.target.agentRaw, AgentProviderKind.claudeCode.rawValue)
-        XCTAssertEqual(decision.reason, "usage_override_expiring")
-        XCTAssertTrue(AgentUsageBalancer.mainSessionPeerClasses.contains(decision.candidate.usagePeerClass ?? ""), "The main session never drops to Haiku or Sonnet")
-        let configuration = store.modelRouterConfiguration()
-        let models = try AgentTaskRoutingCandidateBuilder().build(allowedProviders: [.claudeCode, .codexExec], availability: viewModel.modelRouterAvailabilityContext)
-        let primary = try XCTUnwrap(advisor.routerOverride(candidates: models, configuration: configuration, scope: .primarySession))
-        XCTAssertTrue(primary.candidates.allSatisfy {
-            $0.target.agentRaw == AgentProviderKind.claudeCode.rawValue && AgentUsageBalancer.mainSessionPeerClasses.contains($0.usagePeerClass ?? "")
-        })
-        let subagent = try XCTUnwrap(advisor.routerOverride(candidates: models, configuration: configuration, scope: .subagent))
-        XCTAssertGreaterThanOrEqual(subagent.candidates.count, primary.candidates.count, "Subagents keep every Claude tier")
-        XCTAssertTrue(viewModel.applyRoutingTarget(decision.candidate, to: session))
-        let requests = await backend.requests
-        XCTAssertTrue(requests.isEmpty)
-    }
-
-    func testCriticalUsageOverrideNeverOffersTheOtherProviderToJev() async throws {
-        let backend = ComposerRoutingBackend(outcome: .cancelEffort)
-        let (viewModel, store) = try await makeRoutingViewModel(backend: backend)
-        store.setUsageBalancingEnabled(true)
-        store.setUsageBalancingOverride(true)
-        let advisor = AgentUsageBalancer()
-        viewModel.modelRouterRuntime?.usageBalancer = advisor
-        let now = Date()
-        let reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(18000))
-        for (provider, used) in [(AgentProviderKind.codexExec, 95), (.claudeCode, 10)] {
-            let data = try JSONSerialization.data(withJSONObject: ["five_hour": ["utilization": used, "resets_at": reset]])
-            let usage = try ClaudeAccountUsageMapper.snapshot(
-                data: data,
-                account: .init(lineage: .anthropicFirstParty, opaqueAccountID: nil, credentialProfileID: "test"),
-                observedAt: now
-            )
-            advisor.update(usage, provider: provider.rawValue)
-        }
-        _ = try? await viewModel.routeSubagentTargetIfEnabled(task: "Implement parser", surface: .headless)
-        let requests = await backend.requests
-        XCTAssertFalse(requests.isEmpty)
-        XCTAssertTrue(
-            requests.flatMap(\.question.choices).allSatisfy { $0.description.hasPrefix("Provider: claudeCode;") },
-            "Critical usage must not let Jev pick the other provider"
-        )
-        store.setUsageBalancingOverride(false)
-        XCTAssertFalse(store.modelRouterConfiguration().usageBalancing.overridesRouter)
-    }
-
-    func testStaleRouterAndUsagePeerCandidatesCannotMutateSelection() async throws {
-        let (viewModel, _) = try await makeRoutingViewModel(backend: ComposerRoutingBackend(outcome: .selectLast))
-        let builder = AgentTaskRoutingCandidateBuilder()
-        let snapshot = builder.capture(allowedProviders: [.claudeCode, .codexExec], availability: viewModel.modelRouterAvailabilityContext)
-        let candidate = try XCTUnwrap(try builder.build(snapshot: snapshot).first)
-        XCTAssertTrue(snapshot.contains(candidate.target))
-        let session = viewModel.session(for: UUID())
-        let before = viewModel.executableTarget(for: session)
-        let staleCatalog = RoutingExecutionMetadataSnapshot.Scope(
-            surface: snapshot.scope.surface,
-            availability: snapshot.scope.availability,
-            allowedProviders: snapshot.scope.allowedProviders,
-            catalogRevision: snapshot.scope.catalogRevision + "-stale"
-        )
-        let staleAvailability = RoutingExecutionMetadataSnapshot.Scope(
-            surface: snapshot.scope.surface,
-            availability: .init(claudeCodeAvailable: false, codexAvailable: false, openCodeAvailable: false),
-            allowedProviders: snapshot.scope.allowedProviders,
-            catalogRevision: snapshot.scope.catalogRevision
-        )
-        for (scope, profile) in [(staleCatalog, candidate.profileIdentity), (staleAvailability, candidate.profileIdentity), (snapshot.scope, "stale-profile")] {
-            let stale = AgentTaskRoutingCandidateBuilder.Candidate(
-                opaqueKey: candidate.opaqueKey,
-                utilityTier: candidate.utilityTier,
-                target: candidate.target,
-                descriptor: candidate.descriptor,
-                snapshotScope: scope,
-                profileIdentity: profile,
-                usagePeerClass: candidate.usagePeerClass,
-                usageModelAliases: candidate.usageModelAliases
-            )
-            XCTAssertFalse(viewModel.applyRoutingTarget(stale, to: session))
-            XCTAssertEqual(viewModel.executableTarget(for: session), before)
-        }
-    }
-
-    private func makeRoutingViewModel(
-        backend: any DecisionService,
-        otherBackends: [any DecisionService] = [],
-        codexController: (any CodexSessionControlling)? = nil
-    ) async throws -> (AgentModeViewModel, GlobalSettingsStore) {
+    private func makeSendingViewModel(codexController: (any CodexSessionControlling)? = nil) throws -> AgentModeViewModel {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: "AgentComposer.router.\(UUID())"))
-        let store = GlobalSettingsStore(
-            defaults: defaults,
-            fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("globalSettings.json"))
-        )
-        store.enableModelRouterWithCurrentPolicy(
-            backendID: backend.id,
-            roles: Set(AgentModelCatalog.TaskLabelKind.allCases),
-            providers: [.claudeCode, .codexExec]
-        )
-        // Keep ordinary submissions on the fixture's non-Codex execution path;
-        // tests covering a Codex preference supply a recording controller explicitly.
-        store.setModelRouterProvider(.claudeCode, scope: .primarySession)
-        let runtime = try AgentTaskRouterRuntime(registrations: [.init(service: backend)] + otherBackends.map { .init(service: $0) }, demandSource: store)
-        addTeardownBlock { await runtime.teardown() }
         let viewModel = AgentModeViewModel(
             testWorkspacePath: root.path,
             codexControllerFactory: { _, _, _, _, _, _ in
                 if let codexController { return codexController }
-                preconditionFailure("Routing transaction test must not start Codex")
+                preconditionFailure("This test must not start Codex")
             },
             headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") }
         )
@@ -1279,19 +393,14 @@ extension AgentComposerSubmissionAttemptTests {
                 await viewModel.test_codexCoordinator.shutdownCodexSession(session)
                 session.saveDebounceTask?.cancel()
             }
+            try? FileManager.default.removeItem(at: root)
         }
-        viewModel.modelRouterSettingsStore = store
-        viewModel.modelRouterRuntime = runtime
-        await runtime.reconcileDemand()
-        try await AsyncTestWait.waitUntil("composer fake router initial readiness", timeout: 5) {
-            runtime.backendReadiness(backend.id) != nil
-        }
-        return (viewModel, store)
+        return viewModel
     }
 
-    /// These isolated routing fixtures have no workspace manager. Give their restored payload
+    /// These isolated fixtures have no workspace manager. Give their restored payload
     /// a real workspace-qualified runtime binding rather than admitting an unscoped presenter.
-    private func installRestoredRoutingWriter(
+    private func installRestoredWriter(
         viewModel: AgentModeViewModel,
         session: AgentModeViewModel.TabSession
     ) throws {
@@ -1305,7 +414,7 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertTrue(command.isCurrent)
     }
 
-    private func routingClaim(
+    private func composerClaim(
         viewModel: AgentModeViewModel,
         session: AgentModeViewModel.TabSession,
         text: String
@@ -1328,101 +437,16 @@ extension AgentComposerSubmissionAttemptTests {
     }
 }
 
-/// Synthetic typed fixtures follow contract record Response mapping and acceptance.
-private actor ComposerDecisionsClient {
-    private(set) var requests: [OpenAIDecisionsWireRequest] = []
-    private let failureStage: String?
-    private let selectCodexModel: Bool
-    init(failureStage: String? = nil, selectCodexModel: Bool = false) {
-        self.failureStage = failureStage
-        self.selectCodexModel = selectCodexModel
-    }
-
-    func judge(_ request: OpenAIDecisionsWireRequest, key: String) throws -> OpenAIDecisionsWireResponse {
-        requests.append(request)
-        let question = request.questions[0]
-        if question.name == failureStage { throw OpenAIDecisionsRoutingClientError.policyUnavailable }
-        let selected = if selectCodexModel, question.name == "model_route" {
-            try XCTUnwrap(
-                question.choices.first { $0.description?.hasPrefix("Provider: \(AgentProviderKind.codexExec.rawValue);") == true },
-                "Router must offer an executable Codex model"
-            ).value
-        } else {
-            question.choices.last!.value
-        }
-        return .init(model: OpenAIDecisionsRouterCredentialService.pinnedModel, answers: [.choice(name: question.name, choice: selected, probabilities: question.choices.map { .init(value: $0.value, probability: $0.value == selected ? 1 : 0) }, confidence: 1)], usage: .init(inputTokens: 10, inputTokensDetails: .init(cachedTokens: 0, cacheWriteTokens: 0), outputTokens: 0, outputTokensDetails: .init(reasoningTokens: 0), totalTokens: 10))
-    }
-}
-
-private actor ComposerRoutingBackend: DecisionService {
-    enum Outcome { case selectLast, preferClaude, abstain, abstainEffort, cancelEffort, lowConfidenceLast }
-    nonisolated let id: DecisionServiceID
-    nonisolated let displayName: String
-    nonisolated let capabilities = DecisionServiceCapabilities.routerTest
-    let outcome: Outcome
-    let readiness: DecisionReadiness
-    private(set) var lastRequest: FiniteChoiceDecisionRequest?
-    private(set) var requests: [FiniteChoiceDecisionRequest] = []
-
-    init(
-        outcome: Outcome,
-        readiness: DecisionReadiness = .ready(generation: 1, policyVersion: "fake-v1"),
-        id: DecisionServiceID = .init(rawValue: "composer-fake"),
-        displayName: String = "Composer fake"
-    ) {
-        self.id = id
-        self.displayName = displayName
-        self.outcome = outcome
-        self.readiness = readiness
-    }
-
-    func readinessSnapshot() -> DecisionReadiness {
-        readiness
-    }
-
-    func decide(_ request: FiniteChoiceDecisionRequest) -> DecisionOutcome {
-        lastRequest = request
-        requests.append(request)
-        return switch outcome {
-        case .selectLast:
-            .selected(opaqueKey: request.question.choices[request.question.choices.count - 1].opaqueKey, evidence: nil)
-        case .preferClaude:
-            .selected(opaqueKey: request.question.choices.first {
-                $0.description.hasPrefix("Provider: claudeCode;")
-            }?.opaqueKey ?? request.question.choices.last!.opaqueKey, evidence: nil)
-        case .abstain:
-            .abstained(reasonCode: "ambiguous", evidence: nil)
-        case .lowConfidenceLast:
-            .selected(
-                opaqueKey: request.question.choices[request.question.choices.count - 1].opaqueKey,
-                evidence: .init(
-                    acceptancePolicyVersion: "fake-v1", confidence: 0.2, scores: nil, scoreSemantics: nil,
-                    probabilities: nil, probabilitySemantics: nil, usage: nil
-                )
-            )
-        case .cancelEffort:
-            request.question.name == "effort_route"
-                ? .cancelled
-                : .selected(opaqueKey: request.question.choices.first {
-                    $0.description.contains("model: claude-opus-")
-                }?.opaqueKey ?? "missing-claude-opus-fixture", evidence: nil)
-        case .abstainEffort:
-            request.question.name == "effort_route"
-                ? .abstained(reasonCode: "ambiguous effort", evidence: nil)
-                : .selected(opaqueKey: request.question.choices[request.question.choices.count - 1].opaqueKey, evidence: nil)
-        }
-    }
-}
-
-private final class ComposerRoutingCodexController: CodexSessionControllerPassiveStubDefaults, @unchecked Sendable {
+private final class RecordingComposerCodexController: CodexSessionControllerPassiveStubDefaults, @unchecked Sendable {
     struct Submission: Equatable {
         let text: String
         let attachments: [AgentFileAttachment]
-        let expectedTurnID: String?
+        var expectedTurnID: String?
+        var model: String?
+        var effort: String?
     }
 
     private let lock = NSLock()
-    private var models: [String?] = []
     private var submissions: [Submission] = []
     private var active = false
     private let stream = AsyncStream<CodexNativeSessionController.Event>.makeStream()
@@ -1432,10 +456,6 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
 
     var events: AsyncStream<CodexNativeSessionController.Event> {
         stream.stream
-    }
-
-    var submittedModels: [String?] {
-        lock.withLock { models }
     }
 
     var submittedTurns: [Submission] {
@@ -1459,114 +479,26 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
         serviceTier _: String?
     ) async throws -> CodexNativeSessionController.SessionRef {
         lock.withLock { active = true }
-        return .init(conversationID: "scope-preference-test", rolloutPath: nil, model: model, reasoningEffort: reasoningEffort)
+        return .init(conversationID: "composer-send-test", rolloutPath: nil, model: model, reasoningEffort: reasoningEffort)
     }
 
     func startUserTurn(
         text: String,
         attachments: [AgentFileAttachment],
         model: String?,
-        reasoningEffort _: String?,
+        reasoningEffort: String?,
         serviceTier _: String?
     ) async throws -> CodexTurnStartReceipt {
         lock.withLock {
-            models.append(model)
-            submissions.append(.init(text: text, attachments: attachments, expectedTurnID: nil))
+            submissions.append(.init(text: text, attachments: attachments, model: model, effort: reasoningEffort))
         }
-        return CodexTurnStartReceipt(provisionalSubmissionID: "scope-preference-test")
+        return CodexTurnStartReceipt(provisionalSubmissionID: "composer-send-test")
     }
 
     func shutdown() async {
         lock.withLock { active = false }
         stream.continuation.finish()
     }
-}
-
-private actor SuspendedComposerRoutingBackend: DecisionService {
-    nonisolated let id = DecisionServiceID(rawValue: "composer-suspended")
-    nonisolated let displayName = "Composer suspended"
-    nonisolated let capabilities = DecisionServiceCapabilities.routerTest
-    private var request: FiniteChoiceDecisionRequest?
-    private var startedWaiters: [CheckedContinuation<Void, Never>] = []
-    private var completion: CheckedContinuation<DecisionOutcome, Never>?
-    var hasStarted: Bool {
-        request != nil
-    }
-
-    func readinessSnapshot() -> DecisionReadiness {
-        .ready(generation: 1, policyVersion: "fake-v1")
-    }
-
-    func decide(_ request: FiniteChoiceDecisionRequest) async -> DecisionOutcome {
-        self.request = request
-        startedWaiters.forEach { $0.resume() }
-        startedWaiters.removeAll()
-        return await withCheckedContinuation { completion = $0 }
-    }
-
-    func waitUntilStarted() async {
-        if request != nil {
-            return
-        }
-        await withCheckedContinuation { startedWaiters.append($0) }
-    }
-
-    func completeLateSelection() {
-        guard let key = request?.question.choices.first?.opaqueKey else { return }
-        completion?.resume(returning: .selected(opaqueKey: key, evidence: nil))
-        completion = nil
-    }
-}
-
-private actor StagedCancellationRoutingBackend: DecisionService {
-    nonisolated let id = DecisionServiceID(rawValue: "staged-cancellation")
-    nonisolated let displayName = "Staged cancellation"
-    nonisolated let capabilities = DecisionServiceCapabilities.routerTest
-    private(set) var requestCount = 0
-    private var firstRequest: FiniteChoiceDecisionRequest?
-    private var firstStageCompletion: CheckedContinuation<DecisionOutcome, Never>?
-    private var isClosed = false
-    private let readinessGate: TestReleaseFence?
-
-    init(readinessGate: TestReleaseFence? = nil) {
-        self.readinessGate = readinessGate
-    }
-
-    func readinessSnapshot() async -> DecisionReadiness {
-        await readinessGate?.enterAndWait()
-        return .ready(generation: 1, policyVersion: "fake-v1")
-    }
-
-    func decide(_ request: FiniteChoiceDecisionRequest) async -> DecisionOutcome {
-        requestCount += 1
-        guard requestCount == 1, !isClosed else { return .cancelled }
-        firstRequest = request
-        return await withCheckedContinuation { firstStageCompletion = $0 }
-    }
-
-    func cancelPendingStage() {
-        isClosed = true
-        firstStageCompletion?.resume(returning: .cancelled)
-        firstStageCompletion = nil
-    }
-
-    func completeFirstStageSelection() {
-        guard let key = firstRequest?.question.choices.last?.opaqueKey else { return }
-        firstStageCompletion?.resume(returning: .selected(opaqueKey: key, evidence: nil))
-        firstStageCompletion = nil
-    }
-}
-
-private extension DecisionServiceCapabilities {
-    static let routerTest = Self(
-        contextKinds: [.text],
-        finiteChoice: .init(
-            minimumChoices: 2, maximumChoices: 12, maximumContextBytes: 24 * 1024,
-            maximumInstructionsBytes: 16 * 1024, maximumChoiceDescriptionBytes: 8 * 1024,
-            maximumAggregateBytes: 128 * 1024
-        ),
-        evidence: .init(confidence: true, probabilityDistribution: true, usage: true)
-    )
 }
 
 // MARK: - Slash-command composer suggestions
@@ -1824,56 +756,13 @@ private actor SlashSuggestionRuntime: NativeAgentRuntimeControlling {
     }
 }
 
-// MARK: - Auto Workflow regressions
+// MARK: - Workflow availability
 
 @MainActor
-final class AutoWorkflowSubmissionTests: XCTestCase {
-    func testRealComposerNewDestinationPathJudgesExactlyOnce() async throws {
-        let fixture = try await makeFixture()
-        let vm = fixture.viewModel
-        // Use configured creation, not a restored empty transcript posing as a fresh destination.
-        let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: vm, tabID: fixture.session.tabID, name: "Workflow creation")
-        await manager.awaitInitialized()
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("WorkflowFirstSend-\(UUID())")
-        let root = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: directory)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        var workspace = try XCTUnwrap(manager.activeWorkspace)
-        workspace.ephemeralFlag = false
-        workspace.customStoragePath = root
-        manager.workspaces = [workspace]
-        manager.activeWorkspace = workspace
-        manager.promptViewModel.loadComposeTabsFromWorkspace(workspace)
-        vm.promptManager = manager.promptViewModel
-        let api = try XCTUnwrap(manager.promptViewModel.apiSettingsViewModel)
-        api.isClaudeCodeConnected = true
-        addTeardownBlock { @MainActor in
-            await vm.test_retireAndCancelFixture()
-            manager.prepareForWindowClose()
-            try? FileManager.default.removeItem(at: directory)
-        }
-        var destination: AgentModeViewModel.TabSession?
-        let result = await vm.executeComposerSubmitAttempt(text: Self.text, claim: fixture.claim) {
-            guard let id = await vm.createAndActivateSessionTab() else { return nil }
-            api.isClaudeCodeConnected = true
-            XCTAssertTrue(vm.agentAvailabilityContext.claudeCodeAvailable)
-            vm.test_setCurrentTabIDOverride(id)
-            destination = vm.sessions[id]
-            return id
-        }
-        XCTAssertEqual(result, .submitted)
-        let requests = await fixture.backend.requests
-        XCTAssertEqual(requests.count(where: { $0.consumerID == .autoWorkflow }), 1)
-        let created = try XCTUnwrap(destination)
-        XCTAssertNotNil(created.persistentSessionBindingIdentity)
-        let item = try XCTUnwrap(created.items.first { $0.kind == .user })
-        XCTAssertEqual(item.workflow?.builtInWorkflow, .review)
-        XCTAssertNil(created.selectedWorkflow)
-    }
-
+final class WorkflowAvailabilityTests: XCTestCase {
     func testUnavailableWorkflowPreservesManualSelectionAndDraft() async throws {
-        let fixture = try await makeFixture()
+        let fixture = try makeFixture()
         let vm = fixture.viewModel
-        vm.test_autoWorkflowCatalog = nil
         fixture.session.selectedWorkflow = AgentWorkflow.review.definition
         let network = ServerNetworkManager.shared
         let previous = network.toolsGloballyEnabled
@@ -1884,7 +773,6 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
         XCTAssertEqual(result, .blocked(message: AgentWorkflowAvailability.Reason.mcpDisabled.message))
         XCTAssertEqual(fixture.session.selectedWorkflow, AgentWorkflow.review.definition)
         XCTAssertEqual(fixture.session.draftText, Self.text)
-        XCTAssertTrue(vm.autoWorkflowCatalog().allSatisfy(\.isCustom))
         XCTAssertTrue(fixture.session.items.isEmpty)
         await network.setEnabled(previous)
         fixture.session.selectedWorkflow = nil
@@ -2040,226 +928,30 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
         }
     }
 
-    func testChosenWorkflowReachesSubmissionWithoutChangingManualSelection() async throws {
-        let fixture = try await makeFixture()
-        let selection = await fixture.viewModel.chooseAutoWorkflow(text: Self.text, claim: fixture.claim, session: fixture.session)
-        XCTAssertEqual(selection?.workflow, AgentWorkflow.review.definition)
-        XCTAssertNil(fixture.session.selectedWorkflow)
-        let result = await fixture.viewModel.submitUserTurnAfterFreshTaskRouting(
-            text: Self.text, claim: fixture.claim, session: fixture.session,
-            destinationTabID: fixture.session.tabID, autoWorkflow: selection
-        )
-        XCTAssertEqual(result, .submitted)
-        let item = try XCTUnwrap(fixture.session.items.first { $0.kind == .user })
-        XCTAssertEqual(item.workflow?.builtInWorkflow, .review)
-        XCTAssertEqual(item.text, Self.text)
-        XCTAssertNil(fixture.session.selectedWorkflow)
-        XCTAssertFalse(fixture.viewModel.autoWorkflowIsEligible(session: fixture.session, text: "Follow up"))
-        _ = await fixture.viewModel.chooseAutoWorkflow(text: "Follow up", claim: fixture.claim, session: fixture.session)
-        let requests = await fixture.backend.requests
-        XCTAssertEqual(requests.count, 1)
-    }
-
-    func testNoneAndFailureSendNormally() async throws {
-        for outcome in [WorkflowTestBackend.Choice.none, .failure] {
-            let fixture = try await makeFixture(choice: outcome)
-            let selection = await fixture.viewModel.chooseAutoWorkflow(text: Self.text, claim: fixture.claim, session: fixture.session)
-            XCTAssertNil(selection)
-            let result = await fixture.viewModel.submitUserTurnAfterFreshTaskRouting(
-                text: Self.text, claim: fixture.claim, session: fixture.session,
-                destinationTabID: fixture.session.tabID, autoWorkflow: selection
-            )
-            XCTAssertEqual(result, .submitted)
-            let item = try XCTUnwrap(fixture.session.items.first { $0.kind == .user })
-            XCTAssertNil(item.workflow)
-            XCTAssertEqual(item.text, Self.text)
-        }
-    }
-
-    func testDisabledManualResumedSlashAndMCPInputsNeverJudge() async throws {
-        let fixture = try await makeFixture()
-        fixture.store.setAutoWorkflowEnabled(false)
-        let disabled = await fixture.viewModel.chooseAutoWorkflow(text: Self.text, claim: fixture.claim, session: fixture.session)
-        XCTAssertNil(disabled)
-        fixture.store.setAutoWorkflowEnabled(true)
-        fixture.session.selectedWorkflow = AgentWorkflow.refactor.definition
-        let manual = await fixture.viewModel.chooseAutoWorkflow(text: Self.text, claim: fixture.claim, session: fixture.session)
-        XCTAssertNil(manual)
-        fixture.session.selectedWorkflow = nil
-        for text in ["", "/compact"] {
-            let ineligible = await fixture.viewModel.chooseAutoWorkflow(text: text, claim: fixture.claim, session: fixture.session)
-            XCTAssertNil(ineligible)
-        }
-        fixture.session.providerSessionID = "restored-provider-conversation"
-        XCTAssertFalse(fixture.viewModel.autoWorkflowIsEligible(session: fixture.session, text: Self.text))
-        fixture.session.providerSessionID = nil
-        fixture.session.hasLoadedPersistedState = false
-        XCTAssertFalse(fixture.viewModel.autoWorkflowIsEligible(session: fixture.session, text: Self.text))
-        fixture.session.hasLoadedPersistedState = true
-        fixture.session.isMCPOriginated = true
-        XCTAssertFalse(fixture.viewModel.autoWorkflowIsEligible(session: fixture.session, text: Self.text))
-        fixture.session.isMCPOriginated = false
-        fixture.session.parentSessionID = UUID()
-        XCTAssertFalse(fixture.viewModel.autoWorkflowIsEligible(session: fixture.session, text: Self.text))
-        let requests = await fixture.backend.requests
-        XCTAssertTrue(requests.isEmpty)
-    }
-
-    func testSavedBindingAndUnknownProvenanceAreNotFreshEvenWithEmptyTranscript() async throws {
-        let fixture = try await makeFixture()
-        _ = fixture.viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: fixture.session)
-        fixture.session.hasLoadedPersistedState = true
-        XCTAssertFalse(fixture.viewModel.autoWorkflowIsEligible(session: fixture.session, text: Self.text))
-        let untracked = AgentModeViewModel.TabSession(tabID: UUID())
-        fixture.viewModel.test_installLiveSession(untracked)
-        XCTAssertFalse(fixture.viewModel.autoWorkflowIsEligible(session: untracked, text: Self.text))
-    }
-
-    func testManualEditOrSettingChangeDuringJudgmentSupersedesAutomaticChoice() async throws {
-        for edit in ["select", "select-clear", "disable", "service"] {
-            let fixture = try await makeFixture(hold: true)
-            let choosing = Task { await fixture.viewModel.chooseAutoWorkflow(text: Self.text, claim: fixture.claim, session: fixture.session) }
-            try await AsyncTestWait.waitUntil("workflow judgment started") { await fixture.backend.requestCount == 1 }
-            if edit == "disable" {
-                fixture.store.setAutoWorkflowEnabled(false)
-            } else if edit == "service" {
-                fixture.store.setModelRouterBackend(.jev)
-            } else {
-                fixture.viewModel.selectWorkflow(AgentWorkflow.refactor.definition)
-                if edit == "select-clear" { fixture.viewModel.selectWorkflow(nil) }
-            }
-            await fixture.backend.release()
-            let selection = await choosing.value
-            XCTAssertNil(selection)
-            XCTAssertEqual(fixture.session.selectedWorkflow?.builtInWorkflow, edit == "select" ? .refactor : nil)
-        }
-    }
-
-    func testCatalogChangeInvalidatesSelectionAndLongTasksUseBoundedMaskedExcerpts() async throws {
-        let fixture = try await makeFixture()
-        let longText = String(repeating: "Review the parser in /Users/private/project for errors. ", count: 120)
-        let selection = await fixture.viewModel.chooseAutoWorkflow(text: longText, claim: fixture.claim, session: fixture.session)
-        XCTAssertNotNil(selection)
-        let requests = await fixture.backend.requests
-        let request = try XCTUnwrap(requests.first)
-        XCTAssertLessThan(request.textContext.count, 1500)
-        XCTAssertFalse(request.textContext.contains("/Users/private"))
-        fixture.viewModel.test_autoWorkflowCatalog = [AgentWorkflow.refactor.definition]
-        XCTAssertNil(fixture.viewModel.effectiveWorkflow(session: fixture.session, autoWorkflow: selection))
-    }
-
-    func testRouterEnablementDoesNotCancelWorkflowConsumer() async throws {
-        let fixture = try await makeFixture(hold: true)
-        let choosing = Task { await fixture.viewModel.chooseAutoWorkflow(text: Self.text, claim: fixture.claim, session: fixture.session) }
-        try await AsyncTestWait.waitUntil("workflow judgment started") { await fixture.backend.requestCount == 1 }
-        fixture.store.setModelRouterEnabled(true)
-        await fixture.viewModel.modelRouterRuntime?.reconcileDemand()
-        await fixture.backend.release()
-        let selection = await choosing.value
-        XCTAssertEqual(selection?.workflow.builtInWorkflow, .review)
-    }
-
-    func testPresentedCancellationRestoresDraftAndPreventsLateDispatch() async throws {
-        let fixture = try await makeFixture(hold: true, presented: true)
-        let choosing = Task { await fixture.viewModel.chooseAutoWorkflow(text: Self.text, claim: fixture.claim, session: fixture.session) }
-        try await AsyncTestWait.waitUntil("workflow judgment started") { await fixture.backend.requestCount == 1 }
-        XCTAssertTrue(fixture.viewModel.ui.composer.pendingSubmissions[fixture.claim.attempt.id]?.isChoosingWorkflow == true)
-        await fixture.viewModel.cancelPresentedComposerSubmission(id: fixture.claim.attempt.id)
-        let selection = await choosing.value
-        XCTAssertNil(selection)
-        XCTAssertFalse(fixture.viewModel.composerSubmitRuntime.isCurrent(fixture.claim))
-        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), Self.text)
-        XCTAssertTrue(fixture.session.items.isEmpty)
-        await fixture.backend.release()
-        XCTAssertTrue(fixture.viewModel.autoWorkflowJudgments.isEmpty)
-    }
-
     func testUnsubmittedDraftReturnsWhenComposerCloses() async throws {
-        let fixture = try await makeFixture(presented: true)
+        let fixture = try makeFixture()
         fixture.viewModel.withdrawUnpublishedComposerSubmissionsForPresentationLoss()
         XCTAssertTrue(fixture.claim.cancellation.isWithdrawn)
         XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), Self.text)
-    }
-
-    func testLatePreparationRevalidationAndRejectedSendNeverInstallAutomaticPickerState() async throws {
-        let fixture = try await makeFixture()
-        let selection = await fixture.viewModel.chooseAutoWorkflow(text: Self.text, claim: fixture.claim, session: fixture.session)
-        XCTAssertNotNil(selection)
-        fixture.session.userWorkflowSelectionMutationGeneration &+= 1
-        XCTAssertNil(fixture.viewModel.effectiveWorkflow(session: fixture.session, autoWorkflow: selection))
-        let rejected = fixture.viewModel.submitUserTurn(text: "", tabID: fixture.session.tabID, autoWorkflow: selection)
-        XCTAssertEqual(rejected, .blocked(message: ""))
-        XCTAssertNil(fixture.session.selectedWorkflow)
-    }
-
-    func testEffectiveBuiltInWorkflowIsIncludedInAutoEffortJudgment() async throws {
-        let fixture = try await makeFixture()
-        fixture.store.setAutoEffortBackend(fixture.backend.id)
-        fixture.store.setAutoEffortEnabled(true)
-        let selection = await fixture.viewModel.chooseAutoWorkflow(text: Self.text, claim: fixture.claim, session: fixture.session)
-        _ = await fixture.viewModel.submitUserTurnAfterAutoEffort(
-            text: Self.text, claim: fixture.claim, session: fixture.session,
-            destinationTabID: fixture.session.tabID, autoWorkflow: selection
-        )
-        let requests = await fixture.backend.requests
-        let effort = try XCTUnwrap(requests.first { $0.consumerID == .autoEffort })
-        XCTAssertTrue(effort.textContext.contains("BUILT_IN_WORKFLOW_CATEGORY:\nreview"))
-        let custom = AgentWorkflowDefinition(customID: UUID(), displayName: "Private custom", template: "PRIVATE")
-        XCTAssertFalse(AutoEffortModelPolicy.shouldJudgeWorkflow(custom))
-    }
-
-    func testWorkflowInvalidatedDuringEffortDropsStaleEffortSelection() async throws {
-        let fixture = try await makeFixture(holdEffort: true)
-        fixture.store.setAutoEffortBackend(fixture.backend.id)
-        fixture.store.setAutoEffortEnabled(true)
-        let selection = await fixture.viewModel.chooseAutoWorkflow(text: Self.text, claim: fixture.claim, session: fixture.session)
-        let sending = Task {
-            await fixture.viewModel.submitUserTurnAfterAutoEffort(
-                text: Self.text, claim: fixture.claim, session: fixture.session,
-                destinationTabID: fixture.session.tabID, autoWorkflow: selection
-            )
-        }
-        try await AsyncTestWait.waitUntil("effort judgment started") { await fixture.backend.requestCount == 2 }
-        fixture.store.setAutoWorkflowEnabled(false)
-        await fixture.backend.release()
-        let result = await sending.value
-        XCTAssertEqual(result, .submitted)
-        XCTAssertNil(fixture.session.items.first { $0.kind == .user }?.workflow)
-        XCTAssertEqual(fixture.session.automationTurnAudit.last?.autoEffort.decision, .fallback)
-        XCTAssertTrue(fixture.session.automationTurnAudit.last?.autoEffort.fallbackApplied == true)
     }
 
     private static let text = "Review the parser for correctness and edge cases"
 
     private struct Fixture {
         let viewModel: AgentModeViewModel
-        let store: GlobalSettingsStore
-        let backend: WorkflowTestBackend
         let session: AgentModeViewModel.TabSession
         let claim: AgentModeViewModel.AgentComposerSubmitClaim
     }
 
-    private func makeFixture(choice: WorkflowTestBackend.Choice = .review, hold: Bool = false, presented: Bool = false, holdEffort: Bool = false) async throws -> Fixture {
+    private func makeFixture() throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let suite = "AutoWorkflowSubmission.\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let store = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json")))
-        let backend = WorkflowTestBackend(choice: choice, hold: hold || holdEffort, heldConsumer: holdEffort ? .autoEffort : .autoWorkflow)
-        store.setModelRouterBackend(backend.id)
-        store.setModelRouterEnabled(false)
-        store.setAutoWorkflowEnabled(true)
-        let runtime = try AgentTaskRouterRuntime(registrations: [.init(service: backend)], demandSource: store)
-        await runtime.reconcileDemand()
         let viewModel = AgentModeViewModel(
             testWorkspacePath: root.path,
-            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Auto Workflow test must not launch Codex") },
-            headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") },
-            testModelRouterSettingsStore: store
+            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Workflow tests must not launch Codex") },
+            headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") }
         )
-        viewModel.modelRouterRuntime = runtime
-        viewModel.test_autoWorkflowCatalog = [AgentWorkflow.review.definition, AgentWorkflow.refactor.definition]
-        let workspace = WorkspaceModel(id: UUID(), dateModified: Date(), name: "Auto Workflow", repoPaths: [root.path], lastUsed: Date(), composeTabs: [])
+        let workspace = WorkspaceModel(id: UUID(), dateModified: Date(), name: "Workflows", repoPaths: [root.path], lastUsed: Date(), composeTabs: [])
         let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
         viewModel.test_installSessionIndexSnapshot([:], owner: owner, latestOwner: owner, activeWorkspace: workspace)
         let tabID = UUID()
@@ -2268,62 +960,18 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
         session.selectedAgent = .claudeCode
         session.selectedModelRaw = "claude-opus-5-5"
         session.selectedClaudeEffortRaw = "high"
-        XCTAssertTrue(viewModel.autoWorkflowIsEligible(session: session, text: Self.text))
         viewModel.storeDraftText(for: tabID, Self.text)
         let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: tabID, session: session))
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: Self.text)
-        let result = presented ? viewModel.claimComposerSubmitForImmediatePresentation(attempt) : viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
-        guard case let .claimed(claim) = result else { throw NSError(domain: "AutoWorkflowTests", code: 1) }
+        guard case let .claimed(claim) = viewModel.claimComposerSubmitForImmediatePresentation(attempt) else {
+            throw NSError(domain: "WorkflowAvailabilityTests", code: 1)
+        }
         addTeardownBlock { @MainActor in
-            await backend.release()
             viewModel.releaseComposerSubmitClaim(claim)
             await viewModel.test_retireAndCancelFixture()
-            await runtime.teardown()
-            defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: root)
         }
-        return Fixture(viewModel: viewModel, store: store, backend: backend, session: session, claim: claim)
-    }
-}
-
-private actor WorkflowTestBackend: DecisionService {
-    enum Choice { case review, none, failure }
-    nonisolated let id = DecisionServiceID(rawValue: "workflow-test")
-    nonisolated let displayName = "Workflow Test"
-    nonisolated let capabilities = AutoWorkflowPolicyTests.capabilities
-    private let choice: Choice
-    private var hold: Bool
-    private let heldConsumer: DecisionConsumerID
-    private var gate: CheckedContinuation<Void, Never>?
-    private(set) var requests: [FiniteChoiceDecisionRequest] = []
-    var requestCount: Int {
-        requests.count
-    }
-
-    init(choice: Choice, hold: Bool, heldConsumer: DecisionConsumerID) {
-        self.choice = choice
-        self.hold = hold
-        self.heldConsumer = heldConsumer
-    }
-
-    func readinessSnapshot() -> DecisionReadiness {
-        .ready(generation: 1, policyVersion: "test-v1")
-    }
-
-    func decide(_ request: FiniteChoiceDecisionRequest) async -> DecisionOutcome {
-        requests.append(request)
-        if hold, request.consumerID == heldConsumer { await withCheckedContinuation { gate = $0 } }
-        if choice == .failure { return .failed(category: .transport, retryable: false, evidence: nil) }
-        let key = request.consumerID == .autoWorkflow
-            ? (choice == .none ? "workflow-none" : request.question.choices.first { $0.description.contains("Built-in category: review.") }?.opaqueKey)
-            : request.question.choices.first?.opaqueKey
-        return key.map { .selected(opaqueKey: $0, evidence: nil) } ?? .unavailable
-    }
-
-    func release() {
-        hold = false
-        gate?.resume()
-        gate = nil
+        return Fixture(viewModel: viewModel, session: session, claim: claim)
     }
 }
 
@@ -2345,14 +993,6 @@ private extension AgentModeViewModel {
         // not unlock a model/configuration already captured by that run.
         let acpRunLocksModelControls = session?.runState.isActive == true
             && (selectedAgent == .cursor || !acpControls.isEmpty)
-        let routerControlsFreshTask = session.map(isGlobalModelRouterControllingFreshTask) ?? false
-        let selectedRouterServiceID = routerControlsFreshTask
-            ? modelRouterSettingsStore.modelRouterConfiguration().selectedBackendID : nil
-        let automaticRouterServiceName = selectedRouterServiceID.flatMap { modelRouterRuntime?.serviceDisplayNamesByID[$0] }
-        let autoEffortConfiguration = modelRouterSettingsStore.autoEffortConfiguration()
-        let autoEffortServiceName = autoEffortConfiguration.enabled
-            ? autoEffortConfiguration.selectedBackendID.flatMap { modelRouterRuntime?.serviceDisplayNamesByID[$0] } ?? "Unavailable service"
-            : nil
         return AgentComposerProps(
             computerUse: computerUseComposerProps(session: session),
             imageAttachmentNotice: session?.imageAttachmentNotice,
@@ -2371,15 +1011,11 @@ private extension AgentModeViewModel {
             isWaitingForInstruction: isWaitingForInstruction,
             canUseLinkedAgentSession: hasLinkedAgentSession(for: tabID),
             isCurrentTabMCPControlled: isMCPControlled,
-            areModelControlsDisabled: isMCPControlled || acpRunLocksModelControls || routerControlsFreshTask,
+            areModelControlsDisabled: isMCPControlled || acpRunLocksModelControls,
             providerControls: activeProviderControlsBinding,
             isCodexRunActive: isCodexRunActive,
             hasAvailableAgentProviders: hasAvailableAgentProviders,
             canSendWithCurrentProvider: canSendWithCurrentProvider,
-            isRoutingFreshTask: tabID.map { freshTaskRoutingByTabID[$0] != nil } ?? false,
-            isGlobalModelRouterControllingFreshTask: routerControlsFreshTask,
-            automaticRouterServiceName: automaticRouterServiceName,
-            autoEffortServiceName: autoEffortServiceName,
             unavailableSelectedAgentMessage: unavailableSelectedAgentMessage,
             selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,
@@ -2400,18 +1036,13 @@ private extension AgentModeViewModel {
 
 @MainActor
 final class AgentComposerProjectionEquivalenceTests: XCTestCase {
-    func testCurrentWorkspaceProjectionMatchesFrozenMainAcrossProviderRunAndAutomationMatrix() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: "CC-equivalence-\(UUID().uuidString)"))
-        let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json")))
+    func testCurrentWorkspaceProjectionMatchesReferenceAcrossProvidersAndRunStates() throws {
         let vm = AgentModeViewModel(
             testWorkspacePath: nil,
             codexControllerFactory: { _, _, _, _, _, _ in fatalError("Projection must not launch a provider") },
             headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "projection only") }
         )
         vm.test_setSuppressesAgentSessionPersistence(true)
-        vm.modelRouterSettingsStore = settings
         XCTAssertEqual(vm.makeComposerProps(), vm.referenceCurrentComposerProps())
         let freshID = UUID()
         vm.test_setCurrentTabIDOverride(freshID)
@@ -2432,8 +1063,6 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                     session.isMCPOriginated = managed
                     session.pendingFileAttachments = [.init(source: .localFile(path: "/tmp/explicit.txt"), title: "explicit.txt", fileName: "explicit.txt")]
                     vm.updateBindingsFromSession(session)
-                    settings.setAutoEffortEnabled(managed, commit: false)
-                    settings.setModelRouterEnabled(managed, commit: false)
                     var expected = vm.referenceCurrentComposerProps()
                     // The pre-queue projection has no queue capability. This fixture has no Codex
                     // Computer Use or compaction. Without a prompt to steer, Cursor queues in any active state.
@@ -2536,21 +1165,6 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         XCTAssertEqual(Set(vm.sessions.keys), before)
     }
 
-    func testUnhostedDraftUsesSameProjectionWithLiveLocalOptionsAndNoSubmitTarget() {
-        let draft = AgentComposerDraftState(text: "message", agent: .codexExec, model: AgentModelCatalog.defaultModelRaw(for: .codexExec), effort: "low")
-        let props = AgentComposerProjection.props(vm: nil, subject: .draft(draft.id), draft: draft)
-        XCTAssertEqual(props.currentTabID, draft.id)
-        XCTAssertEqual(props.draftText, "message")
-        XCTAssertEqual(props.selectedModelRaw, draft.model)
-        XCTAssertEqual(props.selectedReasoningEffortRaw, "low")
-        XCTAssertNil(props.submitTarget, "Typing must never allocate a session/writer")
-        XCTAssertNil(props.submitDisabledReason)
-        XCTAssertFalse(props.areModelControlsDisabled)
-        XCTAssertNotNil(props.providerControls)
-        XCTAssertFalse(props.availableAgents.isEmpty)
-        XCTAssertEqual(props.autoEditEnabled, draft.effectiveAutoEdit)
-    }
-
     func testWorkspaceActivationAdoptingAndRefusedGateSubmitTargetWithoutThrowawaySessions() async {
         struct StubPreparationFailure: Error {}
 
@@ -2606,12 +1220,6 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         )
         XCTAssertNil(adoptingPropsFirst.submitTarget)
         XCTAssertEqual(adoptingPropsFirst.submitDisabledReason, "Wait for this workspace to finish loading.")
-
-        // Unbound drafts borrowing this VM as a catalog donor must not inherit its adoption gate.
-        let donorDraft = AgentComposerDraftState(text: "draft")
-        XCTAssertNil(
-            AgentComposerProjection.props(vm: vm, subject: .draft(donorDraft.id), draft: donorDraft).submitDisabledReason
-        )
 
         // 2. Refused activation (#1866): nil submitTarget, distinct failure reason published to UI store.
         releasePreparation?.resume()
@@ -3233,7 +1841,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                 return false
             })
         }
-        let controller = ComposerRoutingCodexController()
+        let controller = RecordingComposerCodexController()
         _ = try await controller.startOrResume(existing: nil, baseInstructions: "", model: "gpt-5.4", reasoningEffort: nil, serviceTier: nil)
         session.codexController = controller
         session.codexConversationID = "row1-thread-1"
@@ -3368,158 +1976,6 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" },
             "Valid mid-turn queued input must not suffer a fictitious owner-change refusal"
         )
-    }
-
-    func testCanonicalMCPAutoEffortDoesNotSubmitIntoReplacementPresenterHost() async throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("CanonicalEffortScope-\(UUID().uuidString)", isDirectory: true)
-        let repoA = directory.appendingPathComponent("repo-a", isDirectory: true)
-        let repoB = directory.appendingPathComponent("repo-b", isDirectory: true)
-        try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
-        let runtime = MCPDomainRuntime(configuration: .init(
-            mode: .app, profileIdentifier: "canonical-effort-scope-\(UUID().uuidString)", storageDirectory: directory,
-            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
-            eventDirectory: directory.appendingPathComponent("events"),
-            temporaryDirectory: directory.appendingPathComponent("tmp"),
-            externalReloadInterval: nil
-        ))
-        try await runtime.start()
-        addTeardownBlock {
-            _ = await runtime.shutdown()
-            try? FileManager.default.removeItem(at: directory)
-        }
-        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
-        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-        addTeardownBlock { @MainActor in
-            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
-        }
-        let transport = MCPService(
-            controller: ServerController(), hostBootstrapOperation: {},
-            controllerStartOperation: {}, controllerFullShutdownOperation: {}
-        )
-        addTeardownBlock { await transport.fullShutdown() }
-        let providerResources = AgentRunProviderComposition(
-            headless: { _, _ in preconditionFailure("MCP effort scope test must not launch a provider") },
-            acp: { _, _ in preconditionFailure("MCP effort scope test must not launch an ACP provider") },
-            controller: { _, _ in preconditionFailure("MCP effort scope test must not launch an ACP controller") }
-        )
-        let window = WindowState(domainRuntime: runtime, visibleAgentProviderResources: providerResources, mcpTransport: transport)
-        WindowStatesManager.shared.registerWindowState(window)
-        addTeardownBlock { @MainActor in
-            let activeHost = window.agentModeViewModel.runtimeHost
-            if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
-                WindowStatesManager.shared.unregisterWindowState(window)
-                await window.tearDown()
-            }
-            if activeHost.workspaceActivation != nil, !activeHost.scope.hasReleasedWriterClaims {
-                _ = await AgentSessionHostDrainRuntime.shutdown([activeHost.beginFinalShutdown()])
-            }
-        }
-
-        let sessionID = UUID()
-        let tabA = ComposeTabState(name: "MCP origin", activeAgentSessionID: sessionID)
-        let tabB = ComposeTabState(name: "Replacement presenter")
-        var workspaceA = WorkspaceModel(
-            name: "MCP origin", repoPaths: [repoA.path],
-            customStoragePath: directory.appendingPathComponent("sessions-a", isDirectory: true)
-        )
-        workspaceA.composeTabs = [tabA]
-        workspaceA.activeComposeTabID = tabA.id
-        var workspaceB = WorkspaceModel(
-            name: "Replacement presenter", repoPaths: [repoB.path],
-            customStoragePath: directory.appendingPathComponent("sessions-b", isDirectory: true)
-        )
-        workspaceB.composeTabs = [tabB]
-        workspaceB.activeComposeTabID = tabB.id
-        let model = "claude-opus-5-5"
-        let savedA = AgentSession(
-            id: sessionID, workspaceID: workspaceA.id, composeTabID: tabA.id,
-            name: tabA.name,
-            items: [AgentChatItemPersist(from: .user("Original turn", sequenceIndex: 0))],
-            agentKind: AgentProviderKind.claudeCode.rawValue, agentModel: model
-        )
-        _ = try await AgentSessionDataService.shared.saveAgentSession(savedA, for: workspaceA)
-        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
-        for workspace in [workspaceA, workspaceB] {
-            _ = try await authority.create(
-                workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
-            )
-        }
-        try await AsyncTestWait.waitUntil("project MCP effort workspaces") {
-            window.workspaceManager.workspace(withID: workspaceA.id) != nil
-                && window.workspaceManager.workspace(withID: workspaceB.id) != nil
-        }
-
-        let agent = window.agentModeViewModel
-        let switchedA = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceA, reason: "MCP effort origin", silent: true)
-        XCTAssertTrue(switchedA.didSwitch)
-        let adoptedA = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceA.id)
-        XCTAssertTrue(adoptedA)
-        let hostA = agent.runtimeHost
-        addTeardownBlock { @MainActor in
-            if !hostA.scope.hasReleasedWriterClaims {
-                _ = await AgentSessionHostDrainRuntime.shutdown([hostA.beginFinalShutdown()])
-            }
-        }
-        let sessionA = await agent.ensureSessionReady(tabID: tabA.id, expectedWorkspaceID: workspaceA.id)
-        sessionA.selectedAgent = .claudeCode
-        sessionA.selectedModelRaw = model
-        sessionA.runState = .idle
-        sessionA.isMCPOriginated = true
-        let context = try await agent.mcpActivateControlContext(
-            forTabID: tabA.id, sessionID: sessionID, originatingConnectionID: nil
-        )
-        let itemsA = sessionA.items
-
-        let suite = "CanonicalMCPEffortScope-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let settings = GlobalSettingsStore(
-            defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("settings.json"))
-        )
-        let backend = AgentRepromptDecisionBackend()
-        let gate = AgentRepromptStartGate()
-        await backend.setGate(gate)
-        settings.setAutoEffortBackendRaw(backend.id.rawValue)
-        settings.setAutoEffortEnabled(true)
-        let decisions = try AgentTaskRouterRuntime(registrations: [.init(service: backend)], demandSource: settings)
-        agent.modelRouterSettingsStore = settings
-        agent.modelRouterRuntime = decisions
-        addTeardownBlock { @MainActor in
-            await gate.release()
-            await decisions.teardown()
-            await AgentRunSessionStore.cleanup(registration: context.registration)
-            defaults.removePersistentDomain(forName: suite)
-        }
-        await decisions.reconcileDemand()
-        try await AsyncTestWait.waitUntil("MCP effort backend ready") { decisions.isBackendReady(backend.id) }
-
-        let dispatch = Task { @MainActor in
-            try await agent.mcpDispatchInstruction(sessionID: sessionID, text: "Review the parser behavior", allowStartingRun: true)
-        }
-        defer {
-            dispatch.cancel()
-            Task { await gate.release() }
-        }
-        try await AsyncTestWait.waitUntil("MCP effort choice suspended") { await backend.requests.count == 1 }
-
-        let switchedB = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "MCP effort replacement", silent: true)
-        XCTAssertTrue(switchedB.didSwitch)
-        let adoptedB = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceB.id)
-        XCTAssertTrue(adoptedB)
-        let hostB = agent.runtimeHost
-        XCTAssertFalse(hostB === hostA)
-        XCTAssertTrue(hostA.scope.mcp.controlledWriter(sessionID: sessionID)?.session === sessionA)
-        XCTAssertNil(hostB.scope.sessions[tabA.id])
-
-        await gate.release()
-        guard case let .failure(error) = await dispatch.result else {
-            return XCTFail("A presenter-scoped MCP submission must be refused after the host changes")
-        }
-        XCTAssertTrue(String(describing: error).contains("session changed"), "\(error)")
-        XCTAssertNil(hostB.scope.sessions[tabA.id], "The replacement scope must not create a tab for the old MCP instruction")
-        XCTAssertEqual(sessionA.items, itemsA)
-        XCTAssertNil(sessionA.autoEffortJudgmentID)
     }
 
     /// Defect #2 (#1877): A waiting-instruction reply queued on canonical Host A must complete on
@@ -3773,7 +2229,6 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         if attachment == .none { XCTAssertFalse(sessionA.items.contains { $0.kind == .user && $0.text == "rolled back reply" }) }
         XCTAssertEqual(sessionB.draftText, "Workspace B draft", "Host A rollback must never overwrite Workspace B draft")
         XCTAssertTrue(sessionB.items.isEmpty)
-        XCTAssertTrue(agent.repromptUIStore.recoveries.isEmpty, "Workspace B presenter must not receive Host A recovery UI")
     }
 }
 
@@ -3791,13 +2246,10 @@ private extension AgentModeViewModel {
             runState: runState,
             autoEditEnabled: autoEditEnabled,
             interviewFirst: interviewFirst,
-            modelRouter: modelRouterPillProps(),
-            autoEffort: autoEffortPillProps(),
             executionLocation: executionLocationProps(tabID: currentTabID),
             activeAgentSessionID: activeSession?.activeAgentSessionID,
             activeRunID: activeSession?.runID,
-            monitor: currentMonitorPillProps(),
-            reprompt: repromptPillProps()
+            monitor: currentMonitorPillProps()
         )
     }
 }

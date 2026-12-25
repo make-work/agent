@@ -162,7 +162,6 @@ final class ClaudeIntegratedAgentModeRunner {
         initialMessageForRun: String,
         attachments: [AgentFileAttachment],
         makeLease: (_ runID: UUID) -> MCPBootstrapLease,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         stopFence: AgentRunStartStopFence? = nil,
@@ -437,7 +436,6 @@ final class ClaudeIntegratedAgentModeRunner {
                         // The reserved attempt inbox migrates with a replacement controller;
                         // only its old stream incarnation is retired.
                         allowsCatalogRouteControllerRecovery: true,
-                        autoEffortSelection: autoEffortSelection,
                         providerControlCommand: providerControlCommand,
                         selfCompactDispatchID: selfCompactDispatchID,
                         // A replacement process's MCP child needs this run's one-shot admission

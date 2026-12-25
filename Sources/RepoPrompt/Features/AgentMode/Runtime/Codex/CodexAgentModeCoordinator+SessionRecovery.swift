@@ -1805,10 +1805,7 @@ extension CodexAgentModeCoordinator {
                 session.oracleBackgroundAwareness.accept(oracle)
                 if let auditTurnID = replayTurn.auditTurnID {
                     session.updateAutomationAudit(turnID: auditTurnID) {
-                        $0.recordCodexStartAccepted(
-                            effortRaw: replayTurn.reasoningEffort,
-                            autoEffortApplied: replayTurn.autoEffortApplied
-                        )
+                        $0.recordCodexStartAccepted(effortRaw: replayTurn.reasoningEffort)
                     }
                     persistenceRuntime?.scheduleSave(for: session)
                 }

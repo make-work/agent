@@ -725,7 +725,6 @@ extension AgentSessionLinkExecutionRuntime {
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
         linkReference: DomainAgentSessionLinkReference? = nil,
         directStartOptions: AgentDirectRunStartOptions? = nil,
-        audit: (@MainActor (AgentChatItem) -> AgentAutomationTurnAudit)? = nil,
         revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
         prePersistIsCurrent: (@MainActor () -> Bool)? = nil,
         noteAppended: (@MainActor (UUID) -> Void)? = nil,
@@ -824,7 +823,6 @@ extension AgentSessionLinkExecutionRuntime {
         switchPreparation = switchPreparation?.accepting(userItem.id, session: liveSession)
         liveSession.appendItem(userItem)
         noteAppended?(userItem.id)
-        if let audit { liveSession.appendAutomationAudit(audit(userItem)) }
         updateBindingsFromSession(liveSession)
         requestUIRefresh(tabID: tabID, urgent: true)
 

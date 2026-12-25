@@ -19,15 +19,12 @@ extension AgentModeViewModel {
             runState: current ? runState : (session?.runState ?? .idle),
             autoEditEnabled: current ? autoEditEnabled : (session?.autoEditEnabled ?? false),
             interviewFirst: current ? interviewFirst : false,
-            modelRouter: modelRouterPillProps(tabID: currentTabID),
-            autoEffort: autoEffortPillProps(tabID: currentTabID),
             executionLocation: executionLocationProps(tabID: currentTabID),
             activeAgentSessionID: session?.activeAgentSessionID,
             activeRunID: session?.runID,
             monitor: monitor,
             codexWindow: current && selectedAgent == .codexExec ? session.flatMap { AgentCodexWindowProps($0) } : nil,
-            keepAlive: keepAlivePillProps(session: session, endpoint: monitor.endpoint),
-            reprompt: current ? repromptPillProps() : .init(unavailableReason: "Open this session in its workspace to configure reprompt.")
+            keepAlive: keepAlivePillProps(session: session, endpoint: monitor.endpoint)
         )
     }
 

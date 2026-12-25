@@ -356,7 +356,6 @@ final class ProviderQuotaIndicatorLifecycleTests: XCTestCase {
 
         let latest = await service.latestSnapshot()
         XCTAssertEqual(latest?.buckets.first?.window(role: "five_hour")?.percent?.rawValue, 42, "the service snapshot is untouched")
-        XCTAssertFalse(ProviderUsageBalancePolicy.reading(latest, now: clock.now).known, "balancing still sees a stale, unknown reading")
 
         try store.applyDisplayOverlay(sdkSnapshot(utilization: 0.99, observedAt: clock.now.addingTimeInterval(60), profile: "/other/.claude"))
         XCTAssertNotEqual(store.indicatorState?.usedPercent, 99, "another profile's run never reaches the pill")

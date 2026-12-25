@@ -75,7 +75,6 @@ extension ClaudeAgentModeCoordinator {
         cooperativeSteering: CooperativeSteeringContext? = nil,
         interruptingSteer: AgentTabSession.ClaudeSteeringInstruction? = nil,
         steerDidYield: (@MainActor () -> Void)? = nil,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         reinstallRunRoutingPolicy: (@MainActor () async -> Bool)? = nil,
@@ -485,14 +484,10 @@ extension ClaudeAgentModeCoordinator {
                 )
             }
 
-            let controllerID = ObjectIdentifier(controller)
-            if appliedAutoEffortByTabID[session.tabID]?.controllerID != controllerID {
-                appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
-            }
             let selectedProvider = session.selectedAgent
             let selectedModelRaw = session.selectedModelRaw
             let selectedModel = effectiveClaudeModel(for: session)
-            let manualEffort = currentClaudeEffortLevel(for: session)
+            let effort = currentClaudeEffortLevel(for: session)
             func configurationIsCurrent() -> Bool {
                 !Task.isCancelled
                     && intentIsCurrent(intent, for: session)
@@ -500,48 +495,17 @@ extension ClaudeAgentModeCoordinator {
                     && session.selectedAgent == selectedProvider
                     && session.selectedModelRaw == selectedModelRaw
                     && effectiveClaudeModel(for: session) == selectedModel
-                    && currentClaudeEffortLevel(for: session) == manualEffort
-            }
-            let autoEffort: ClaudeCodeEffortLevel? = {
-                guard let autoEffortSelection,
-                      autoEffortSelection.isCurrent(
-                          provider: session.selectedAgent,
-                          selectedModelRaw: session.selectedModelRaw,
-                          manualEffortRaw: manualEffort.rawValue,
-                          configuration: autoEffortConfigurationProvider()
-                      ),
-                      AutoEffortModelPolicy.claudeEfforts(
-                          modelRaw: session.selectedModelRaw,
-                          advertised: AgentModelCatalog.supportedClaudeEfforts(
-                              forSelectedModelRaw: session.selectedModelRaw,
-                              agentKind: session.selectedAgent
-                          )
-                      ).contains(autoEffortSelection.effortRaw)
-                else { return nil }
-                return ClaudeCodeEffortLevel.parse(autoEffortSelection.effortRaw)
-            }()
-            if !isMaintenance,
-               autoEffortSelection != nil, autoEffort == nil, let auditTurnID
-            {
-                session.updateAutomationAudit(turnID: auditTurnID) {
-                    if $0.autoEffort.decision == .selected {
-                        $0.autoEffort.application = .fallbackToManual
-                        $0.autoEffort.fallbackApplied = true
-                    }
-                }
-                hostCapabilities.scheduleSave(session)
+                    && currentClaudeEffortLevel(for: session) == effort
             }
             var configurationProof: NativeAgentRuntimeConfigurationProof?
             if !isMaintenance {
-                var appliedAutoEffort = autoEffort
                 let application: NativeAgentRuntimeConfigurationApplication
                 do {
                     application = try await controller.applyModelAndEffortWithProof(
                         model: selectedModel,
-                        effortLevel: autoEffort ?? manualEffort
+                        effortLevel: effort
                     )
                 } catch {
-                    // Only optional Auto may fall back, and only for the same still-current model.
                     // Application failure is not a missing conversation or fresh-start recovery.
                     guard configurationIsCurrent() else { return .superseded }
                     let applicationError = (error as? NativeAgentRuntimeConfigurationFailure)?.underlyingError ?? error
@@ -558,49 +522,13 @@ extension ClaudeAgentModeCoordinator {
                         handler = toolHandler(for: session)
                         continue
                     }
-                    guard autoEffort != nil, let failure = error as? NativeAgentRuntimeConfigurationFailure else {
-                        return recordSendFailure(
-                            "Claude could not apply model and effort before sending: \(error.localizedDescription)",
-                            session: session,
-                            intent: intent
-                        )
-                    }
-                    do {
-                        application = try await controller.applyModelAndEffortWithProof(
-                            model: selectedModel,
-                            effortLevel: manualEffort,
-                            replacingFailure: failure
-                        )
-                        appliedAutoEffort = nil
-                    } catch {
-                        guard configurationIsCurrent() else { return .superseded }
-                        return recordSendFailure(
-                            "Claude could not restore manual effort before sending: \(error.localizedDescription)",
-                            session: session,
-                            intent: intent
-                        )
-                    }
-                }
-                // A landed Auto write still needs restoration, even when it cannot authorize a turn.
-                if application == .appliedButSuperseded, let appliedAutoEffort,
-                   sessionOwnsClaudeController(controller, for: session), appliedAutoEffortByTabID[session.tabID] == nil
-                {
-                    appliedAutoEffortByTabID[session.tabID] = (controllerID, appliedAutoEffort)
-                }
-                guard configurationIsCurrent() else { return .superseded }
-                guard autoEffort == nil || autoEffortSelection?.isCurrent(
-                    provider: session.selectedAgent,
-                    selectedModelRaw: session.selectedModelRaw,
-                    manualEffortRaw: manualEffort.rawValue,
-                    configuration: autoEffortConfigurationProvider()
-                ) == true
-                else {
                     return recordSendFailure(
-                        "Claude effort selection changed while applying configuration. No message was sent; retry the turn.",
+                        "Claude could not apply model and effort before sending: \(error.localizedDescription)",
                         session: session,
                         intent: intent
                     )
                 }
+                guard configurationIsCurrent() else { return .superseded }
                 switch application {
                 case let .applied(proof):
                     configurationProof = proof
@@ -628,18 +556,6 @@ extension ClaudeAgentModeCoordinator {
                         session: session,
                         intent: intent
                     )
-                }
-                if let appliedAutoEffort {
-                    appliedAutoEffortByTabID[session.tabID] = (controllerID, appliedAutoEffort)
-                } else {
-                    appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
-                }
-                if let auditTurnID, autoEffort != nil {
-                    session.updateAutomationAudit(turnID: auditTurnID) {
-                        $0.autoEffort.application = appliedAutoEffort == nil ? .fallbackToManual : .controlAccepted
-                        $0.autoEffort.fallbackApplied = appliedAutoEffort == nil
-                    }
-                    hostCapabilities.scheduleSave(session)
                 }
             }
 
@@ -876,15 +792,8 @@ extension ClaudeAgentModeCoordinator {
                     hostCapabilities.scheduleSave(session)
                 }
                 if let auditTurnID {
-                    let acceptedAutoEffortRaw = appliedAutoEffortByTabID[session.tabID].flatMap { applied in
-                        applied.controllerID == controllerID && applied.effort == autoEffort
-                            ? applied.effort.rawValue : nil
-                    }
                     session.updateAutomationAudit(turnID: auditTurnID) {
-                        $0.recordClaudeTurnAccepted(
-                            autoEffortRaw: acceptedAutoEffortRaw,
-                            manualEffortRaw: manualEffort.rawValue
-                        )
+                        $0.recordClaudeTurnAccepted(effortRaw: effort.rawValue)
                     }
                     hostCapabilities.scheduleSave(session)
                 }

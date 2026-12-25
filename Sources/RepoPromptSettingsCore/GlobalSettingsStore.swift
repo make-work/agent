@@ -113,10 +113,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     @Published package private(set) var codeMapsGloballyDisabled: Bool = false
     @Published package private(set) var nonGitCodeMapsEnabled: Bool = false
-    @Published package private(set) var modelRouterSettingsRevision: UInt64 = 0
-    @Published package private(set) var autoEffortSettingsRevision: UInt64 = 0
-    @Published package private(set) var autoWorkflowSettingsRevision: UInt64 = 0
-    private var routerDemandObservers: [UUID: AsyncStream<RoutingSettingsSnapshot>.Continuation] = [:]
     /// Non-nil when the on-disk settings file is blocked (unreadable or a newer schema).
     /// UI surfaces this when the store cannot safely repair the document automatically.
     @Published package private(set) var persistenceBlockReason: GlobalSettingsPersistenceBlockReason? {
@@ -429,15 +425,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     package func workspaceAgentModelsSettings(for workspaceID: UUID) -> WorkspaceAgentModelsSettings {
         agentModelsSettingsByWorkspaceID[workspaceID] ?? WorkspaceAgentModelsSettings()
-    }
-
-    package func setWorkspaceAgentRepromptEnabled(workspaceID: UUID, enabled: Bool) {
-        var settings = workspaceAgentModelsSettings(for: workspaceID)
-        guard (settings.agentRepromptEnabled ?? false) != enabled else { return }
-        settings.agentRepromptEnabled = enabled ? true : nil
-        agentModelsSettingsByWorkspaceID[workspaceID] = settings
-        save()
-        postAgentModelsSettingsDidChange(scope: .workspace(workspaceID))
     }
 
     package func setWorkspaceAgentModelsInheritanceMode(
@@ -1212,73 +1199,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    /// Independent of Model Router. Missing settings retain the manual-effort path.
-    package func routingSettingsSnapshot() -> RoutingSettingsSnapshot {
-        .init(
-            routerEnabled: scalarPreferences.modelRouter?.enabled == true,
-            selectedBackendRawValue: scalarPreferences.modelRouter?.selectedBackendRawValue,
-            autoEffortEnabled: autoEffortEnabled(),
-            routerRevision: modelRouterSettingsRevision,
-            autoEffortBackendRawValue: scalarPreferences.agentMode?.autoEffortBackendRawValue,
-            autoEffortRevision: autoEffortSettingsRevision,
-            autoWorkflowEnabled: autoWorkflowEnabled(),
-            autoWorkflowRevision: autoWorkflowSettingsRevision
-        )
-    }
-
-    package func routingSettingsUpdates() -> AsyncStream<RoutingSettingsSnapshot> {
-        let id = UUID()
-        return AsyncStream { continuation in
-            routerDemandObservers[id] = continuation
-            continuation.yield(routingSettingsSnapshot())
-            continuation.onTermination = { [weak self] _ in
-                Task { @MainActor in self?.routerDemandObservers.removeValue(forKey: id) }
-            }
-        }
-    }
-
-    private func publishRouterDemand() {
-        let snapshot = routingSettingsSnapshot()
-        for continuation in routerDemandObservers.values {
-            continuation.yield(snapshot)
-        }
-    }
-
-    package func setAutoEffortBackendRaw(_ raw: String, commit: Bool = true) {
-        guard scalarPreferences.agentMode?.autoEffortBackendRawValue != raw else { return }
-        updateAgentModeScalar(commit: false) { $0.autoEffortBackendRawValue = raw }
-        autoEffortSettingsRevision &+= 1
-        publishRouterDemand()
-        if commit { save() }
-    }
-
-    package func autoWorkflowEnabled() -> Bool {
-        scalarPreferences.agentMode?.autoWorkflowEnabled == true
-    }
-
-    package func setAutoWorkflowEnabled(_ enabled: Bool, commit: Bool = true) {
-        guard autoWorkflowEnabled() != enabled else { return }
-        updateAgentModeScalar(commit: false) { $0.autoWorkflowEnabled = enabled ? true : nil }
-        autoWorkflowSettingsRevision &+= 1
-        publishRouterDemand()
-        if commit { save() }
-    }
-
-    package func autoEffortEnabled() -> Bool {
-        scalarPreferences.agentMode?.autoEffortEnabled == true
-    }
-
-    package func setAutoEffortEnabled(_ enabled: Bool, commit: Bool = true) {
-        guard autoEffortEnabled() != enabled else { return }
-        updateAgentModeScalar(commit: false) { settings in
-            // Clearing returns to the baseline scalar shape for older CE builds.
-            settings.autoEffortEnabled = enabled ? true : nil
-        }
-        autoEffortSettingsRevision &+= 1
-        publishRouterDemand()
-        if commit { save() }
-    }
-
     package func setCodexMemoriesEnabled(_ enabled: Bool, commit: Bool = true) {
         updateAgentModeScalar(commit: commit) { settings in
             settings.codexMemoriesEnabled = enabled
@@ -1579,22 +1499,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         scalarPreferences.agentMode?.agentSessionHandoffInstructions ?? ""
     }
 
-    // MARK: - Model Router
-
-    package func setModelRouterEnabled(_ enabled: Bool, commit: Bool = true) {
-        updateModelRouterScalar(commit: commit) { $0.enabled = enabled }
-    }
-
-    @discardableResult
-    package func setModelRouterCustomInstructions(_ instructions: String, commit: Bool = true) -> Bool {
-        let normalized = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard normalized.count <= 1000, normalized.utf8.count <= 4096 else { return false }
-        updateModelRouterScalar(commit: commit) { settings in
-            settings.customInstructions = normalized.isEmpty ? nil : normalized
-        }
-        return true
-    }
-
     #if DEBUG
         package func claudeRawEventLoggingEnabled() -> Bool {
             defaults.bool(forKey: "claudeRawEventLoggingEnabled")
@@ -1834,28 +1738,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             var settings = preferences.agentMode ?? GlobalScalarPreferences.AgentModeSettings()
             mutation(&settings)
             preferences.agentMode = settings
-        }
-    }
-
-    package func updateModelRouterScalar(
-        commit: Bool,
-        _ mutation: (inout GlobalScalarPreferences.ModelRouterSettings) -> Void
-    ) {
-        let before = scalarPreferences.modelRouter
-        updateScalarPreferences(commit: false) { preferences in
-            var settings = preferences.modelRouter ?? GlobalScalarPreferences.ModelRouterSettings()
-            mutation(&settings)
-            preferences.modelRouter = settings
-        }
-        if before?.selectedBackendRawValue != scalarPreferences.modelRouter?.selectedBackendRawValue {
-            autoWorkflowSettingsRevision &+= 1
-        }
-        if before != scalarPreferences.modelRouter {
-            modelRouterSettingsRevision &+= 1
-            publishRouterDemand()
-        }
-        if commit {
-            save()
         }
     }
 
@@ -2380,23 +2262,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     // MARK: - Persistence
 
     private func load(notifyAgentModelsChanges: Bool = false) {
-        let oldRouterSettings = scalarPreferences.modelRouter
-        let oldAutoWorkflowEnabled = autoWorkflowEnabled()
-        let oldEnabled = autoEffortEnabled()
-        let oldBackend = scalarPreferences.agentMode?.autoEffortBackendRawValue
-        defer {
-            if oldAutoWorkflowEnabled != autoWorkflowEnabled()
-                || oldRouterSettings?.selectedBackendRawValue != scalarPreferences.modelRouter?.selectedBackendRawValue
-            {
-                autoWorkflowSettingsRevision &+= 1
-            }
-            if oldRouterSettings != scalarPreferences.modelRouter { modelRouterSettingsRevision &+= 1 }
-            if oldEnabled != autoEffortEnabled() || oldBackend != scalarPreferences.agentMode?.autoEffortBackendRawValue {
-                autoEffortSettingsRevision &+= 1
-            }
-            publishRouterDemand()
-        }
-
         let oldGlobalProfile = globalAgentModelsProfile()
         let oldWorkspaceSettings = agentModelsSettingsByWorkspaceID
         let fileStore = beginSynchronousPersistence()
@@ -2510,23 +2375,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     @discardableResult
     package func reloadFromDisk() -> Bool {
-        let oldRouterSettings = scalarPreferences.modelRouter
-        let oldAutoWorkflowEnabled = autoWorkflowEnabled()
-        let oldEnabled = autoEffortEnabled()
-        let oldBackend = scalarPreferences.agentMode?.autoEffortBackendRawValue
-        defer {
-            if oldAutoWorkflowEnabled != autoWorkflowEnabled()
-                || oldRouterSettings?.selectedBackendRawValue != scalarPreferences.modelRouter?.selectedBackendRawValue
-            {
-                autoWorkflowSettingsRevision &+= 1
-            }
-            if oldRouterSettings != scalarPreferences.modelRouter { modelRouterSettingsRevision &+= 1 }
-            if oldEnabled != autoEffortEnabled() || oldBackend != scalarPreferences.agentMode?.autoEffortBackendRawValue {
-                autoEffortSettingsRevision &+= 1
-            }
-            publishRouterDemand()
-        }
-
         let fileStore = beginSynchronousPersistence()
         do {
             let oldGlobalProfile = globalAgentModelsProfile()

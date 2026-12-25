@@ -737,7 +737,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             shouldManageCodexTooling: false, codexHookApprovalSettings: settings
         )
         coordinator.installExecutionServices(
-            drafts: scope.drafts, mcpServerEnabler: { false }, modelRouterSettingsStore: .shared
+            drafts: scope.drafts, mcpServerEnabler: { false }
         )
         XCTAssertTrue(coordinator.isCodexHookApprovalStrictModeEnabled(for: session))
         XCTAssertEqual(settings.lastWorkspaceID, settings.strictWorkspaceID)
@@ -2017,9 +2017,6 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             defaults: defaults,
             fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("globalSettings.json"))
         )
-        store.setModelRouterEnabled(false)
-        store.setUsageBalancingEnabled(false)
-        store.setAutoEffortEnabled(false)
         fixture.viewModel.modelRouterSettingsStore = store
         addTeardownBlock { @MainActor in
             for session in Array(fixture.viewModel.sessions.values) {

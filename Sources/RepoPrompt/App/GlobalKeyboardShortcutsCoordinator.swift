@@ -289,7 +289,7 @@ final class GlobalKeyboardShortcutsCoordinator {
         guard let win = guardedFocusedWindowState() else { return }
         if win.stopAgentRunFromShortcut() { return }
         // Carbon cannot yield the press back to AppKit. With nothing to stop, give the default ⌘.
-        // its native meaning (cancelOperation:, the Escape equivalent) so editors and Re-prompt keep it.
+        // its native meaning (cancelOperation:, the Escape equivalent) so editors keep it.
         guard Self.shouldForwardNativeCancel(stopShortcut: KeyboardShortcuts.getShortcut(for: .stopAgentRun)) else { return }
         let cancel = #selector(NSResponder.cancelOperation(_:))
         if let textView = NSApplication.shared.keyWindow?.firstResponder as? NSTextView {

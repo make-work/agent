@@ -14,18 +14,12 @@ package struct NativeAgentRuntimeConfigurationProof: Equatable {
     }
 }
 
-/// Ephemeral failure authority for one controller lifetime/intent, never an application receipt.
+/// Marks an error raised while applying a configuration that is still the current one.
 package struct NativeAgentRuntimeConfigurationFailure: Error, LocalizedError {
     package let underlyingError: any Error
-    package let lifetime: UUID
-    package let intentGeneration: UInt64
-    package let requestGeneration: UInt64
 
-    package init(underlyingError: any Error, lifetime: UUID, intentGeneration: UInt64, requestGeneration: UInt64) {
+    package init(underlyingError: any Error) {
         self.underlyingError = underlyingError
-        self.lifetime = lifetime
-        self.intentGeneration = intentGeneration
-        self.requestGeneration = requestGeneration
     }
 
     package var errorDescription: String? {
@@ -38,9 +32,4 @@ package enum NativeAgentRuntimeConfigurationApplication: Equatable {
     case appliedButSuperseded
     case superseded
     case notReady
-}
-
-/// Distinguishes turn authorization from provider settings that landed after newer intent.
-package enum NativeAgentRuntimeTurnConfigurationOutcome: Equatable {
-    case applied, appliedButSuperseded, superseded
 }

@@ -31,9 +31,6 @@ struct ExperimentalSettingsView: View {
                     description: "Show optional buttons in the composer and context controls. Hiding a button does not turn off its feature. Active composer controls stay available."
                 ) {
                     toolbarToggle("Interview", button: .interview)
-                    toolbarToggle("Re-prompt", button: .reprompt)
-                    toolbarToggle("Model Router", button: .modelRouter)
-                    toolbarToggle("Auto Effort", button: .autoEffort)
                     SettingToggle(
                         title: "Code Maps",
                         description: "Show Code Map entry points without changing scanning, prompt inclusion, or tools.",

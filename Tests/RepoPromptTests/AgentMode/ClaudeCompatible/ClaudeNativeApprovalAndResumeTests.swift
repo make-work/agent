@@ -122,16 +122,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertEqual(everythingAged.freshness, .resetPassed, "the 5-hour reset has passed with nothing newer")
     }
 
-    func testCLIUsageWeeklyReadingInformsBalancingWithinSixHours() throws {
-        let date = Date(timeIntervalSince1970: 1_900_000_000)
-        let snapshot = try cliPlanUsageSnapshot(observedAt: date)
-        let recent = ProviderUsageBalancePolicy.reading(snapshot, now: date.addingTimeInterval(40 * 60))
-        XCTAssertTrue(recent.known)
-        XCTAssertNotNil(recent.weeklySparePace)
-        XCTAssertEqual(recent.weeklyHeadroom, 95)
-        XCTAssertFalse(ProviderUsageBalancePolicy.reading(snapshot, now: date.addingTimeInterval(6 * 3600 + 1)).known, "weekly routing evidence is capped at six hours")
-    }
-
     func testCLIUsageRejectsInvalidOrMissingNumbersRatherThanShowingZero() throws {
         for raw in [
             #"{"rate_limits":{"five_hour":{"used_percentage":true}}}"#,
@@ -662,8 +652,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             claudeControllerFactory: { _, _, _, _ in
                 creations += 1
                 return creations == 1 ? controller : (replacement ?? controller)
-            },
-            autoEffortConfigurationProvider: { .init(enabled: true, selectedBackendRawValue: nil, revision: 0) }
+            }
         )
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
@@ -783,45 +772,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertEqual(outcome, .sent)
         XCTAssertEqual(writes.count, 1)
         XCTAssertTrue(session.claudeController === replacement)
-        XCTAssertEqual(session.providerSessionID, "application-proof-session")
-    }
-
-    private actor EffortRequests {
-        private(set) var models: [String?] = []
-        private(set) var efforts: [String?] = []
-        func respond(_ request: [String: Any]) throws -> [String: Any] {
-            let settings = request["settings"] as? [String: Any]
-            models.append(settings?["model"] as? String)
-            efforts.append(settings?["effortLevel"] as? String)
-            if efforts.count == 1 { throw ResolverError.unsupportedModel }
-            return [:]
-        }
-    }
-
-    @MainActor
-    func testOptionalAutoFailureReestablishesSameModelManualProofBeforePrompt() async throws {
-        let controller = applicationController()
-        let requests = EffortRequests()
-        let writes = WrittenLines()
-        await controller.test_installConfigurationTransport(
-            initialized: true, controlRequest: { try await requests.respond($0) }, write: { writes.append($0) }
-        )
-        let (coordinator, session, intent) = try ordinaryTurnFixture(controller: controller)
-        let outcome = await coordinator.test_sendClaudeNativeMessage(
-            session: session, text: "ordinary", attachments: [], intent: intent,
-            allowsCatalogRouteControllerRecovery: false,
-            autoEffortSelection: .init(
-                provider: .claudeCode, selectedModelRaw: session.selectedModelRaw,
-                manualEffortRaw: "high", effortRaw: "low", backendID: .jev, autoEffortRevision: 0
-            )
-        )
-        XCTAssertEqual(outcome, .sent)
-        let models = await requests.models
-        let efforts = await requests.efforts
-        XCTAssertEqual(models, ["claude-opus-5-5:high", "claude-opus-5-5:high"])
-        XCTAssertEqual(efforts, ["low", "high"])
-        XCTAssertEqual(writes.count, 1)
-        XCTAssertFalse(session.isMCPOriginated)
         XCTAssertEqual(session.providerSessionID, "application-proof-session")
     }
 
@@ -948,50 +898,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
                 XCTAssertEqual(session.selfCompactState.latest?.outcome, .deliveryUnknown)
                 XCTAssertEqual(session.selfCompactState.latest?.recoveryNote, "keep this exact note")
             }
-        }
-    }
-
-    @MainActor
-    func testSupersededAutoErrorDoesNotFallbackForIdenticalOrABAConfiguration() async throws {
-        for interveningModels in [["claude-opus-5-5:high"], ["claude-sonnet-4-6:high", "claude-opus-5-5:high"]] {
-            let controller = applicationController()
-            let gate = ApplicationGate()
-            let controls = WrittenLines()
-            let writes = WrittenLines()
-            await controller.test_installConfigurationTransport(initialized: true, controlRequest: { request in
-                controls.append(Data())
-                if (request["settings"] as? [String: Any])?["effortLevel"] as? String == "low" {
-                    _ = await gate.respond()
-                    throw NativeAgentRuntimeControllerError.invalidControlResponse("late Auto rejection")
-                }
-                return [:]
-            }, write: { writes.append($0) })
-            let (coordinator, session, intent) = try ordinaryTurnFixture(controller: controller)
-            let send = Task {
-                await coordinator.test_sendClaudeNativeMessage(
-                    session: session, text: "ordinary", attachments: [], intent: intent,
-                    allowsCatalogRouteControllerRecovery: false,
-                    autoEffortSelection: .init(
-                        provider: .claudeCode,
-                        selectedModelRaw: session.selectedModelRaw,
-                        manualEffortRaw: "high",
-                        effortRaw: "low", backendID: .jev, autoEffortRevision: 0
-                    )
-                )
-            }
-            defer { send.cancel()
-                gate.resume()
-            }
-            try await gate.waitUntilEntered()
-            for model in interveningModels {
-                _ = try await controller.applyModelAndEffortWithProof(model: model, effortLevel: .high)
-            }
-            gate.resume()
-            let outcome = await send.value
-            guard case .failed = outcome else { return XCTFail("Stale Auto error must refuse, not fall back and send") }
-            XCTAssertEqual(controls.count, 1 + interveningModels.count, "No manual fallback from a superseded application")
-            XCTAssertEqual(writes.count, 0)
-            XCTAssertEqual(session.providerSessionID, "application-proof-session")
         }
     }
 

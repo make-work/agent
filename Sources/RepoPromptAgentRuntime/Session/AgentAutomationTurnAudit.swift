@@ -23,7 +23,10 @@ package struct AgentAutomationTurnAudit: Codable, Equatable {
         case failed
     }
 
+    /// Kept so older turns still decode. New turns store `.disabled`.
     package struct Feature: Codable, Equatable {
+        package static let disabled = Self(configured: false, eligible: false, judgmentRequested: false, decision: .disabled)
+
         package var configured: Bool
         package var eligible: Bool
         package var judgmentRequested: Bool
@@ -37,15 +40,6 @@ package struct AgentAutomationTurnAudit: Codable, Equatable {
         /// Local advisory adjustment; contains no account, profile, or quota values.
         package var usageBalancingReason: String?
         package var usageBalancingProviderRaw: String?
-
-        package func discardedAfterMCPReclassification() -> Self {
-            var result = self
-            if result.decision == .selected {
-                result.fallbackApplied = true
-                result.application = .fallbackToManual
-            }
-            return result
-        }
 
         package init(
             configured: Bool,
@@ -129,16 +123,9 @@ package struct AgentAutomationTurnAudit: Codable, Equatable {
         providerDispatchAttempted = true
     }
 
-    package mutating func recordCodexStartAccepted(effortRaw: String?, autoEffortApplied: Bool) {
+    package mutating func recordCodexStartAccepted(effortRaw: String?) {
         providerTurnAccepted = true
         acceptedEffortRaw = effortRaw
-        if router.decision == .selected {
-            router.application = .turnAccepted
-        }
-        if autoEffort.decision == .selected {
-            autoEffort.application = autoEffortApplied ? .turnAccepted : .fallbackToManual
-            autoEffort.fallbackApplied = !autoEffortApplied
-        }
     }
 
     package mutating func recordCodexSteerAccepted() {
@@ -146,20 +133,9 @@ package struct AgentAutomationTurnAudit: Codable, Equatable {
         providerTurnAccepted = true
     }
 
-    package mutating func recordClaudeTurnAccepted(autoEffortRaw: String?, manualEffortRaw: String) {
+    package mutating func recordClaudeTurnAccepted(effortRaw: String) {
         providerTurnAccepted = true
-        acceptedEffortRaw = autoEffortRaw ?? manualEffortRaw
-        if router.decision == .selected {
-            router.application = .turnAccepted
-        }
-        if autoEffort.decision == .selected {
-            if autoEffortRaw != nil, autoEffort.application == .controlAccepted {
-                autoEffort.application = .turnAccepted
-            } else {
-                autoEffort.application = .fallbackToManual
-                autoEffort.fallbackApplied = true
-            }
-        }
+        acceptedEffortRaw = effortRaw
     }
 
     package static func retain(_ records: [Self]) -> [Self] {

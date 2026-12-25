@@ -41,7 +41,6 @@ ROLES = {
     "template": "Placeholder the workflow renderer replaces with the documented command.",
     "in-process": "Visible only inside this process, such as error domains and view identifiers.",
     "preference": "A key inside this product's own preferences domain.",
-    "routing-contract": "Version of a model-routing policy or its evidence.",
     "quota": "Synthesized quota bucket identifier or collector flag passed to this product's own helper.",
     "diagnostics": "Debug-only harness, benchmark or fixture.",
     "display": "Text or an export file name shown to people, never used to find a resource.",

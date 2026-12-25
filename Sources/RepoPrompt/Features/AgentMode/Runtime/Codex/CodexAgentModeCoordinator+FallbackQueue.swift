@@ -21,7 +21,6 @@ extension CodexAgentModeCoordinator {
         text: String,
         attachments: [AgentFileAttachment],
         selection: (model: String?, reasoningEffort: String?, serviceTier: String?),
-        autoEffortApplied: Bool,
         attachmentReservationID: UUID?,
         reason: CodexTurnFallbackDecision,
         controller: any CodexSessionControlling,
@@ -61,7 +60,6 @@ extension CodexAgentModeCoordinator {
             model: selection.model,
             reasoningEffort: selection.reasoningEffort,
             serviceTier: selection.serviceTier,
-            autoEffortApplied: autoEffortApplied,
             attachmentReservationID: attachmentReservationID,
             optimisticUserItemID: submission.optimisticUserItemID,
             draftText: submission.draftText,
@@ -651,10 +649,7 @@ extension CodexAgentModeCoordinator {
             // path; the in-flight bookkeeping below is local state, not provider acceptance.
             if let auditTurnID = head.optimisticUserItemID {
                 session.updateAutomationAudit(turnID: auditTurnID) {
-                    $0.recordCodexStartAccepted(
-                        effortRaw: head.reasoningEffort,
-                        autoEffortApplied: head.autoEffortApplied
-                    )
+                    $0.recordCodexStartAccepted(effortRaw: head.reasoningEffort)
                 }
                 persistenceRuntime?.scheduleSave(for: session)
             }

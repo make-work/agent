@@ -6,10 +6,8 @@ import Foundation
 // snapshot a usage surface already shows, so the Agent Mode pill stays current during runs
 // without launching another CLI read.
 //
-// This is deliberately NOT a service merge. Provider services, `ProviderUsageHub`, routing
-// observation, and `ProviderUsageBalancePolicy` never see the overlaid snapshot: balancing keeps
-// ignoring `.claudeSDKEvent` data and keeps its own freshness caps. Only the MainActor UI
-// projection calls this.
+// This is deliberately NOT a service merge. Provider services and `ProviderUsageHub` never see
+// the overlaid snapshot. Only the MainActor UI projection calls this.
 //
 // Merge rule, per account-wide plan window (`five_hour`, `seven_day`):
 //  - Only first-party Claude telemetry overlays a first-party Claude CLI/account snapshot,

@@ -392,7 +392,7 @@ extension WindowState {
         let viewModel = agentModeViewModel
         guard viewModel.isAgentModeActive, let tabID = viewModel.currentTabID, let nsWindow else { return }
         if nsWindow.firstResponder !== nsWindow { nsWindow.makeFirstResponder(nil) }
-        viewModel.repromptUIStore.requestComposerFocus(tabID: tabID)
+        viewModel.ui.composer.focusRequests.send(tabID)
     }
 
     /// Restores the most recently stashed session, like reopening the last closed tab.

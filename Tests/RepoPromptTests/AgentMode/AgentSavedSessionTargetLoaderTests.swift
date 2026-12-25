@@ -1799,9 +1799,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let modelID = AgentModelSelectionID(agentRaw: "openCode", modelRaw: "model-a").rawValue
                     let beforeWorkflowRefusal = try await spawn.canonicalSnapshot()
                     let providerChecksBeforeRefusal = provider.supportCallCount
-                    var routingDecisions = 0
-                    AgentRunHostAdmission.test_didRequestStartRouting = { routingDecisions += 1 }
-                    defer { AgentRunHostAdmission.test_didRequestStartRouting = nil }
                     for targetTab in [nil, unparented.id] {
                         var args: [String: Value] = [
                             "op": .string("start"), "message": .string("Refactor"),
@@ -1827,7 +1824,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     } catch let MCPError.invalidRequest(message) {
                         XCTAssertTrue(message?.contains("prompt") == true)
                     }
-                    XCTAssertEqual(routingDecisions, 0)
                     XCTAssertEqual(provider.supportCallCount, providerChecksBeforeRefusal)
                     let worktreesAfterRefusal = try await invoke("manage_worktree", ["op": .string("list")])
                     XCTAssertEqual(worktreesAfterRefusal.objectValue?["total_count"], worktrees.objectValue?["total_count"])

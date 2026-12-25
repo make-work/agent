@@ -210,7 +210,6 @@ final class ClaudeAgentModeCoordinator {
     private let hasActiveMCPTools: MCPActiveToolQuery
     private let hasActiveChildAgentRunWaits: ActiveAgentRunWaitQuery
     private let steeringInterruptSafePointTimeoutSeconds: TimeInterval
-    let autoEffortConfigurationProvider: @MainActor () -> AutoEffortConfiguration
     /// Longest single wait for the exact oversight route, for steering or a controller this send launched.
     private(set) var providerInputRouteWaitTimeoutSeconds: TimeInterval
     /// Cap on the total route waiting one send may do across its controller attempts.
@@ -219,9 +218,6 @@ final class ClaudeAgentModeCoordinator {
     /// Per-tab tool tracking handler for Claude sessions.
     /// Each tab gets its own handler instance to isolate correlation state across concurrent sessions.
     var toolHandlerByTabID: [UUID: ClaudeAgentToolTrackingHandler] = [:]
-    /// Tracks only a temporary Auto effort applied to this exact live controller.
-    /// The next ordinary turn restores the user's manual effort before dispatch.
-    var appliedAutoEffortByTabID: [UUID: (controllerID: ObjectIdentifier, effort: ClaudeCodeEffortLevel)] = [:]
     private var permissionUpdatesByTabID: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
     var toolTrackingHooks: AgentToolTrackingHooks = .noOp {
         didSet {
@@ -240,7 +236,6 @@ final class ClaudeAgentModeCoordinator {
         hasActiveMCPTools: @escaping MCPActiveToolQuery = { _ in false },
         hasActiveChildAgentRunWaits: @escaping ActiveAgentRunWaitQuery = { _ in false },
         steeringInterruptSafePointTimeoutSeconds: TimeInterval = 2.0,
-        autoEffortConfigurationProvider: @escaping @MainActor () -> AutoEffortConfiguration = { GlobalSettingsStore.shared.autoEffortConfiguration() },
         providerInputRouteWaitTimeoutSeconds: TimeInterval = 10,
         providerInputRouteTotalWaitBudgetSeconds: TimeInterval = 15
     ) {
@@ -252,7 +247,6 @@ final class ClaudeAgentModeCoordinator {
         self.hasActiveMCPTools = hasActiveMCPTools
         self.hasActiveChildAgentRunWaits = hasActiveChildAgentRunWaits
         self.steeringInterruptSafePointTimeoutSeconds = steeringInterruptSafePointTimeoutSeconds
-        self.autoEffortConfigurationProvider = autoEffortConfigurationProvider
         self.providerInputRouteWaitTimeoutSeconds = providerInputRouteWaitTimeoutSeconds
         self.providerInputRouteTotalWaitBudgetSeconds = providerInputRouteTotalWaitBudgetSeconds
     }
@@ -608,9 +602,6 @@ final class ClaudeAgentModeCoordinator {
         let effortLevel = currentClaudeEffortLevel(for: session)
         do {
             try await controller.applyModelAndEffort(model: model, effortLevel: effortLevel)
-            if session.claudeController.map(ObjectIdentifier.init) == ObjectIdentifier(controller) {
-                appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
-            }
             Self.flagSettingsLogger.debug(
                 "Applied Claude flag settings for tab=\(session.tabID.uuidString, privacy: .public) reason=\(reason, privacy: .public) model=\(model ?? "default", privacy: .public) effort=\(effortLevel.rawValue, privacy: .public)"
             )
@@ -1050,7 +1041,6 @@ final class ClaudeAgentModeCoordinator {
         session.claudeController = nil
         lifecycleState.controllerLaunchSettingsByTabID.removeValue(forKey: session.tabID)
         permissionUpdatesByTabID.removeValue(forKey: session.tabID)
-        appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
     }
 
     func stopToolTracking(
@@ -1100,7 +1090,6 @@ final class ClaudeAgentModeCoordinator {
         func test_discardRuntimeState(for session: AgentTabSession) {
             controllerListeners.removeValue(forKey: session.tabID)?.retire()
             session.claudeController = nil
-            appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
             lifecycleState.discardTabState(for: session.tabID)
             if let toolHandler = toolHandlerByTabID.removeValue(forKey: session.tabID) {
                 Task { await toolHandler.stopTracking(for: session) }

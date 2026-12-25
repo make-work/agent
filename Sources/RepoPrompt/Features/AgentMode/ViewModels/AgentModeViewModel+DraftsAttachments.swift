@@ -36,7 +36,6 @@ extension AgentModeViewModel {
     /// coalesce in the UI.
     @discardableResult
     func restoreRejectedManualSubmissionComposerState(
-        repromptedText: String? = nil,
         tabID: UUID,
         session: TabSession,
         draftText: String,
@@ -55,12 +54,6 @@ extension AgentModeViewModel {
               ) else { return false }
         guard runtimeSessionStore === scope else { return true }
         if tabID == currentTabID { selectedWorkflow = session.selectedWorkflow }
-        if let repromptedText {
-            repromptUIStore.recoveries[tabID] = .init(
-                text: repromptedText, originalDraft: draftText, reason: message,
-                draftAtInvalidation: scope.drafts.text(for: tabID)
-            )
-        }
         return true
     }
 
@@ -106,30 +99,10 @@ extension AgentModeViewModel {
 
     func publishDraftTextChange(tabID: UUID, previousText: String, session: TabSession?) {
         let text = draftRuntime.text(for: tabID)
-        if !repromptUIStore.hasCancelledDraft(tabID: tabID, text: text) {
-            repromptUIStore.clearCancelledDraft(tabID: tabID)
-        }
         // Live writes already preserve equal Strings; pending storage can replace the bytes.
         let unchanged = session == nil ? previousText.utf8.elementsEqual(text.utf8) : previousText == text
-        guard !unchanged else {
-            if session == nil { invalidateRepromptIfNeeded() }
-            return
-        }
+        guard !unchanged else { return }
         let previousStagedSlashCommand = stagedSlashCommandProps(tabID: tabID, draftTextOverride: previousText)
-        if let session {
-            if let operation = repromptOperations[tabID] {
-                operation.noteUserMutation(text: text, generation: session.draftMutationGeneration)
-            } else if var recovery = repromptUIStore.recoveries[tabID], recovery.bypassesPreparation,
-                      !recovery.draftAtInvalidation.utf8.elementsEqual(text.utf8)
-            {
-                // Editing ends exact-draft authority. Preserve the old alternative without
-                // re-stamping its original/classification onto an unrelated new message.
-                recovery.bypassesPreparation = false
-                recovery.requiresDecision = false
-                repromptUIStore.recoveries[tabID] = recovery
-            }
-        }
-        invalidateRepromptIfNeeded()
         let nextStagedSlashCommand = stagedSlashCommandProps(tabID: tabID)
         if tabID == currentTabID, previousStagedSlashCommand != nextStagedSlashCommand {
             syncComposerUIState(tabID: tabID)
@@ -401,7 +374,6 @@ extension AgentModeViewModel {
     func allowsAttachmentIntake(_ session: TabSession) -> Bool {
         !session.bindingTransitionInProgress
             && session.activeComposerSubmitAttempt == nil
-            && repromptUIStore.allowsAttachmentMutation(tabID: session.tabID, currentTabID: session.tabID)
     }
 
     /// Paste and drop entry point: attaches when the guard allows it, otherwise explains why not.

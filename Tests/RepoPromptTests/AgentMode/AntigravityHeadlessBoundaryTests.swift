@@ -530,7 +530,6 @@ final class AgentMCPSelectionResolverTests: XCTestCase {
         XCTAssertEqual(result.modelRaw, model, label, file: file, line: line)
         XCTAssertEqual(result.taskLabelKind, role, label, file: file, line: line)
         XCTAssertEqual(result.modelParameterSelections, parameters, label, file: file, line: line)
-        XCTAssertFalse(result.usageBalancingEligible, label, file: file, line: line)
     }
 }
 

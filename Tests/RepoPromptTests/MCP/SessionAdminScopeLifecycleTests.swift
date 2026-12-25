@@ -10345,7 +10345,6 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertEqual(props.currentTabID, tabID)
             XCTAssertEqual(props.selectedAgent, session.selectedAgent)
             XCTAssertEqual(props.attachments.attachments, session.pendingFileAttachments)
-            XCTAssertEqual(props.autoEffortServiceName, vm.makeComposerProps().autoEffortServiceName)
             XCTAssertNil(props.stagedSlashCommand)
             XCTAssertEqual(starts, 0)
             XCTAssertEqual(vm.currentTabID, tab)

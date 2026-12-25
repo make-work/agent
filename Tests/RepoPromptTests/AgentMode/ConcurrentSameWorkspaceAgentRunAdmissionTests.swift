@@ -1341,7 +1341,7 @@ import XCTest
             session.codexFallbackQueue = inputs.map { input in
                 var entry = AgentTabSession.CodexFallbackQueueEntry(
                     id: UUID(), providerText: input.text, attachments: [], taggedFileAttachments: [],
-                    model: nil, reasoningEffort: nil, serviceTier: nil, autoEffortApplied: false,
+                    model: nil, reasoningEffort: nil, serviceTier: nil,
                     attachmentReservationID: nil, optimisticUserItemID: nil, draftText: input.text,
                     origin: .manual, fallbackReason: .activeWithoutAuthoritativeIdentity,
                     originThreadID: "thread", originControllerInstanceID: ObjectIdentifier(session),
@@ -3321,7 +3321,7 @@ import XCTest
                 resolveSpawnParentSourceTabID: { _ in nil },
                 resolveSpawnParentSessionID: { _, _ in nil },
                 withHeartbeat: { _, _, _, _, operation in try await operation() },
-                startRun: { target, _, _, agentModeVM, agentRaw, modelRaw, reasoningEffortRaw, _, _, _, _, _, _ in
+                startRun: { target, _, _, agentModeVM, agentRaw, modelRaw, _, _, _, _, _ in
                     let sessionID = try XCTUnwrap(target.sessionID)
                     let pair = AdmissionIdentityPair(tabID: target.tabID, sessionID: sessionID)
                     try await validateBeforeProviderDispatch?(pair)
@@ -3331,7 +3331,7 @@ import XCTest
                         tabID: target.tabID,
                         agentRaw: agentRaw,
                         modelRaw: modelRaw,
-                        reasoningEffortRaw: reasoningEffortRaw,
+                        reasoningEffortRaw: nil,
                         creationHandle: target.creationHandle
                     )
                     let committed = await agentModeVM.commitConfiguredSessionCreation(target: target)
@@ -3353,7 +3353,7 @@ import XCTest
                             agentRaw: agentRaw,
                             agentDisplayName: agentRaw.flatMap { AgentProviderKind(rawValue: $0)?.displayName },
                             modelRaw: modelRaw,
-                            reasoningEffortRaw: reasoningEffortRaw,
+                            reasoningEffortRaw: nil,
                             status: .running,
                             statusText: "Provider admitted",
                             latestAssistantPreview: nil,

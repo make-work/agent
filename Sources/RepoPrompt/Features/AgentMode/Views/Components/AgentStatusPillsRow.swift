@@ -19,26 +19,10 @@ struct AgentStatusPillsRow: View {
     let windowID: Int
     var subject = AgentComposerSubject.currentTab
     var projectChip: AnyView?
-    var setAutoEdit: ((Bool) -> Void)?
     var selectWorkflow: ((AgentWorkflowDefinition?) -> Void)?
-
-    static func showsRepromptButton(_ props: AgentRepromptPillProps, in shownButtons: Set<OptionalToolbarButton>) -> Bool {
-        OptionalToolbarButton.reprompt.isVisible(in: shownButtons, activeOrBusy: props.enabledIntent || props.isPreparing)
-    }
 
     private var snapshot: AgentStatusPillsSnapshot {
         statusPillsUI.snapshot
-    }
-
-    private func openAgentDecisionsSettings(section: SettingsWindowCoordinator.AgentDecisionsSection) {
-        NotificationCenter.default.post(
-            name: .showModelRouterSettingsTab,
-            object: nil,
-            userInfo: [
-                "windowID": windowID,
-                "agentDecisionsSection": section
-            ]
-        )
     }
 
     var body: some View {
@@ -92,7 +76,6 @@ struct AgentStatusPillsRow: View {
 
             AgentWorkflowPill(
                 statusPillsUI: statusPillsUI,
-                settingsStore: agentModeVM?.modelRouterSettingsStore ?? .shared,
                 windowID: windowID,
                 availability: { workflow in
                     agentModeVM?.effectiveWorkflowAvailability(for: workflow)
@@ -102,9 +85,7 @@ struct AgentStatusPillsRow: View {
             )
 
             AgentMonitorPill(statusPillsUI: statusPillsUI)
-            if !subject.isDraft {
-                AgentKeepAlivePill(props: snapshot.keepAlive)
-            }
+            AgentKeepAlivePill(props: snapshot.keepAlive)
             if subject.isCurrent, let tabID = snapshot.currentTabID,
                let window = WindowStatesManager.shared.indexedRegisteredWindow(withID: windowID)
             {
@@ -117,55 +98,6 @@ struct AgentStatusPillsRow: View {
                     onToggle: {
                         if subject.isCurrent { agentModeVM?.toggleInterviewFirst() }
                     }
-                )
-            }
-
-            if let agentModeVM, !subject.isDraft {
-                if Self.showsRepromptButton(snapshot.reprompt, in: shownButtons) {
-                    AgentRepromptPill(
-                        props: snapshot.reprompt,
-                        viewModel: agentModeVM,
-                        canRepromptDraft: subject.isCurrent,
-                        setEnabled: { enabled in
-                            if subject.isCurrent { agentModeVM.setRepromptEnabled(enabled) }
-                        },
-                        openSettings: {
-                            NotificationCenter.default.post(name: .showAgentModelsSettingsTab, object: nil, userInfo: ["windowID": windowID])
-                        }
-                    )
-                }
-            } else {
-                AgentIconTogglePill(systemImage: "wand.and.stars", isOn: snapshot.autoEditEnabled, isBusy: false, onToggle: { setAutoEdit?(!snapshot.autoEditEnabled) })
-                    .hoverTooltip("Auto Edit for this draft", .top)
-            }
-
-            if OptionalToolbarButton.modelRouter.isVisible(
-                in: shownButtons, activeOrBusy: snapshot.modelRouter.isOn || snapshot.modelRouter.isRouting || snapshot.modelRouter.usageBalancing
-            ) {
-                AgentModelRouterPill(
-                    props: snapshot.modelRouter,
-                    onToggle: {
-                        if let agentModeVM {
-                            agentModeVM.toggleGlobalModelRouter()
-                        } else {
-                            openAgentDecisionsSettings(section: .modelRouter)
-                        }
-                    },
-                    onOpenSettings: { openAgentDecisionsSettings(section: .modelRouter) }
-                )
-            }
-
-            if OptionalToolbarButton.autoEffort.isVisible(in: shownButtons, activeOrBusy: snapshot.autoEffort.isOn || snapshot.autoEffort.isJudging) {
-                AgentAutoEffortPill(
-                    props: snapshot.autoEffort,
-                    onToggle: {
-                        if let agentModeVM {
-                            agentModeVM.toggleAutoEffort()
-                        } else {
-                            openAgentDecisionsSettings(section: .autoEffort)
-                        }
-                    },
-                    onOpenSettings: { openAgentDecisionsSettings(section: .autoEffort) }
                 )
             }
 
