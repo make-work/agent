@@ -247,6 +247,27 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         assertComposerUntouched(fixture, workflow: workflow)
     }
 
+    func testWithdrawnClaudeInterruptLeavesOneNoticeAfterTheQueueReceipt() async throws {
+        let fixture = try makeFixture()
+        let workflow = stageComposerState(fixture)
+        makeRunning(fixture)
+        let session = fixture.session
+        session.isMCPInstructionDispatchInProgress = true // Hold the flush until after acceptance.
+        defer { session.isMCPInstructionDispatchInProgress = false }
+        guard case let .delivered(receipt) = await steer(fixture) else { return XCTFail("Expected queue acceptance") }
+        XCTAssertEqual(receipt.deliveryState, .queuedInterrupt)
+        let row = try XCTUnwrap(session.items.first { $0.id == receipt.targetItemID })
+        let links = fixture.viewModel.linkExecutionRuntime
+        links.withdrawQueuedWorkForManagedStop(session: session)
+        links.withdrawQueuedWorkForManagedStop(session: session)
+
+        XCTAssertTrue(fixture.providerLog.messages.isEmpty)
+        XCTAssertFalse(session.items.contains { $0.id == row.id })
+        let notices = session.items.filter { $0.kind == .system && $0.recoveryDiagnostic?.outcome == "notDispatched" }
+        XCTAssertEqual(notices.map(\.text), ["Message \(row.sequenceIndex + 1) from another agent was not delivered."])
+        assertComposerUntouched(fixture, workflow: workflow)
+    }
+
     func testWaitingInstructionReceivesTheSteerAsItsNextInstruction() async throws {
         let fixture = try makeFixture()
         let workflow = stageComposerState(fixture)

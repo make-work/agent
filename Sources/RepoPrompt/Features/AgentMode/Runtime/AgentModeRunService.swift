@@ -1165,11 +1165,29 @@ final class AgentModeRunService {
     }
 
     private func withdrawUnsentClaudeRows(_ unsent: [AgentTabSession.ClaudeSteeringInstruction], session: AgentTabSession) {
-        // Managed messages have no draft to restore or trigger a compensating save.
-        if session.withdrawUnsentRows(Set(unsent.compactMap(\.optimisticUserItemID)), includingNonLocal: true) {
-            hooks.persistence.scheduleSave(session)
-            hooks.presentation.requestUIRefresh(session, true)
+        let ids = Set(unsent.compactMap(\.optimisticUserItemID))
+        guard !ids.isEmpty else { return }
+        // The sender already received a final queue receipt. Keep a notice even if the
+        // request has left the live rows, without replaying its instructions as system text.
+        var numbers = session.items.compactMap { row in
+            ids.contains(row.id) && row.crossSessionAttribution != nil ? row.sequenceIndex + 1 : nil
         }
+        if !ids.isSubset(of: session.liveItemIDs) {
+            numbers += session.transcript.turns.compactMap { turn in
+                guard let request = turn.request, ids.contains(request.id), !session.liveItemIDs.contains(request.id),
+                      request.crossSessionAttribution != nil else { return nil }
+                return request.sequenceIndex + 1
+            }
+        }
+        guard session.withdrawUnsentRows(ids, includingNonLocal: true) else { return }
+        for number in numbers.sorted() {
+            let text = "Message \(number) from another agent was not delivered."
+            session.appendItem(.system(text, sequenceIndex: session.nextSequenceIndex, recoveryDiagnostic: .init(
+                reason: "agentInput", outcome: "notDispatched", text: text
+            )))
+        }
+        hooks.persistence.scheduleSave(session)
+        hooks.presentation.requestUIRefresh(session, true)
     }
 
     /// Takes the messages no provider has out of a closing chat, in the order sent, with their rows.
