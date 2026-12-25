@@ -107,7 +107,7 @@ enum AgentHeadlessHumanTurnRunner {
             return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
         }
         let attempt = AgentComposerSubmitAttempt(
-            id: UUID(),
+            id: peerInput?.id ?? UUID(),
             target: target,
             inputRevision: 0,
             noticeRevision: 0,
@@ -123,6 +123,7 @@ enum AgentHeadlessHumanTurnRunner {
             return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
         }
         claim.cancellation.peerInput = peerInput
+        scope.submissions.keepCopy(claim)
         defer { scope.submissions.release(claim) }
         guard claim.cancellation.beginExecution(), scope.submissions.isCurrent(claim) else {
             return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
@@ -155,6 +156,7 @@ enum AgentHeadlessHumanTurnRunner {
             .asBubbleWorkflowDefinition()
         let userItem = AgentChatItem.user(
             trimmedText,
+            id: attempt.id,
             sequenceIndex: session.nextSequenceIndex,
             workflow: bubbleWorkflow
         )

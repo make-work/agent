@@ -63,7 +63,7 @@ extension AgentModeViewModel {
         createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
         let attempt = AgentComposerSubmitAttempt(
-            id: UUID(),
+            id: peerInput?.id ?? UUID(),
             target: target,
             inputRevision: 0,
             noticeRevision: 0,
@@ -71,7 +71,10 @@ extension AgentModeViewModel {
         )
         switch claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) {
         case let .claimed(claim):
-            if draftOrigin == .peerWindow { claim.cancellation.peerInput = peerInput }
+            if draftOrigin == .peerWindow {
+                claim.cancellation.peerInput = peerInput
+                claim.scope.submissions.keepCopy(claim)
+            }
             return await executeComposerSubmitAttempt(
                 text: text,
                 claim: claim,

@@ -6,6 +6,8 @@ import RepoPromptDomainRuntime
 /// is handed off or withdrawn. No window or presenter is required for local input.
 @MainActor
 package protocol AgentPeerComposerInput: AnyObject {
+    /// The send, its row and its saved copy share this ID.
+    var id: UUID { get }
     var text: String { get }
     func isCurrent(for session: AgentTabSession) -> Bool
     func accepted()
@@ -255,7 +257,35 @@ package final class AgentSessionComposerSubmitRuntime {
     package func captureSubmittedDraft(_ claim: AgentSessionComposerSubmitClaim) {
         guard claim.attempt.draftOrigin == .session, isCurrent(claim) else { return }
         claim.cancellation.oweDraftRestoration(claim.attempt.rawDraftSnapshot)
+        keepCopy(claim)
         clearSubmittedDraft(claim)
+    }
+
+    /// A force-quit before a finished save has this message's row would lose it otherwise.
+    package func keepCopy(_ claim: AgentSessionComposerSubmitClaim) {
+        let session = claim.sourceSession
+        let usesFiles = claim.attempt.draftOrigin.usesSessionAttachments
+        let copy = AgentQueuedDraft(
+            text: claim.attempt.rawDraftSnapshot, attachments: usesFiles ? session.pendingFileAttachments : [],
+            tags: usesFiles ? session.pendingTaggedFileAttachments : [], workflow: session.selectedWorkflow, queuedID: claim.attempt.id
+        )
+        claim.cancellation.copy = copy
+        claim.scope.drafts.keepCopy(copy, for: session)
+    }
+
+    /// The text is back in `session`, or no row will come. A chat that can save writes the text to its
+    /// own file, and that save replaces the copy.
+    package func endCopy(_ cancellation: AgentComposerStartCancellation, returnedTo session: AgentTabSession? = nil) {
+        guard let scope, !scope.isRetiring, session.map(scope.drafts.savesReturnedInput) != true else { return }
+        for tabID in [cancellation.sourceTabID, cancellation.destination?.tabID].compactMap(\.self) {
+            scope.drafts.dropCopy(cancellation.attemptID, of: tabID)
+        }
+    }
+
+    /// The row is in another tab than the text came from.
+    fileprivate func moveCopy(_ cancellation: AgentComposerStartCancellation, to session: AgentTabSession) {
+        scope?.drafts.keepCopy(cancellation.copy, for: session)
+        scope?.drafts.dropCopy(cancellation.attemptID, of: cancellation.sourceTabID)
     }
 
     /// Record the text this claim owes back before publishing the empty composer.
@@ -372,8 +402,8 @@ package final class AgentSessionComposerSubmitRuntime {
         if let peer = cancellation.peerInput {
             if let session = cancellation.runTarget {
                 scope.drafts.returnToPeer(peer, for: session)
-            } else {
-                _ = peer.restore()
+            } else if peer.restore() {
+                endCopy(cancellation)
             }
             return
         }
@@ -382,6 +412,7 @@ package final class AgentSessionComposerSubmitRuntime {
         if let current = scope.sessions[cancellation.sourceTabID], ObjectIdentifier(current) != cancellation.sourceObjectIdentity { return }
         guard let draft = cancellation.takeOwedDraft() else { return }
         scope.drafts.restore(tabID: cancellation.sourceTabID, text: draft, message: message, strategy: .prependAlways)
+        endCopy(cancellation, returnedTo: scope.sessions[cancellation.sourceTabID])
     }
 
     fileprivate func withdrawOptimisticInput(_ cancellation: AgentComposerStartCancellation) {
@@ -402,6 +433,7 @@ package final class AgentSessionComposerSubmitRuntime {
                     workflowMutationGeneration: cancellation.sourceWorkflowGeneration,
                     message: "Send cancelled. Your draft was restored."
                 )
+                endCopy(cancellation, returnedTo: source ?? session)
                 guard isCurrent(cancellation, on: session), session.bindingTransitionGeneration == generation,
                       session.items.indices.contains(index), session.items[index].id == itemID else { return }
             }
@@ -469,6 +501,7 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
     private var owedDraft: String?
     package var peerInput: (any AgentPeerComposerInput)?
     package var modelAtSend: AgentComposerModelSelection?
+    fileprivate var copy: AgentQueuedDraft?
     private var stopFence: AgentRunStartStopFence
     package private(set) var optimisticUserItemID: UUID?
     fileprivate var typedText: String?
@@ -616,6 +649,7 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
         guard session === runTarget, !isWithdrawn else { return }
         optimisticUserItemID = itemID
         self.typedText = typedText
+        if session !== source { runtime?.moveCopy(self, to: session) }
     }
 
     package func ownsInitialPreparation(on session: AgentTabSession) {

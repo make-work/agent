@@ -101,6 +101,9 @@ extension AgentModeViewModel {
         )
         if case let .blocked(message) = result {
             claim.cancellation.restoreOwedDraftIfNeeded(message: message)
+        } else if claim.cancellation.optimisticUserItemID == nil {
+            // A control command has no row.
+            claim.scope.submissions.endCopy(claim.cancellation)
         }
         // The executor owns release. UI cleanup is not evidence of producer completion.
         ui.composer.pendingSubmissions[claim.attempt.id] = nil

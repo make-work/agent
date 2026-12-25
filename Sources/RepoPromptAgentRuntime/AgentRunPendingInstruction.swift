@@ -8,7 +8,7 @@ package struct AgentQueuedDraft: Codable, Equatable {
     package let tags: [AgentTaggedFileAttachment]
     package let workflowID: String?
     package let workflowName: String?
-    /// The queued turn this is a copy of. The chat's file and the unsent-text file can both hold one.
+    /// The queued or sent message this is a copy of. The chat's file and the unsent-text file can both hold one.
     /// Without it, this is what the composer itself holds.
     package var queuedID: UUID?
 
@@ -38,6 +38,10 @@ package struct AgentQueuedDraft: Codable, Equatable {
         workflowID = try values.decodeIfPresent(String.self, forKey: .workflowID)
         workflowName = try values.decodeIfPresent(String.self, forKey: .workflowName)
         queuedID = try values.decodeIfPresent(UUID.self, forKey: .queuedID)
+    }
+
+    package var isEmpty: Bool {
+        !text.contains { !$0.isWhitespace } && attachments.isEmpty && tags.isEmpty
     }
 
     /// Persisted paths cannot grant access to files outside the intake directory.
