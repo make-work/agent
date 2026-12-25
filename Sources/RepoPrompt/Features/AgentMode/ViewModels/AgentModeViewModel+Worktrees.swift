@@ -24,12 +24,16 @@ extension AgentModeViewModel {
     ) -> AgentSessionWorktreeBindingState {
         switch persistentBindingResolution(for: sessionID, using: resolutionSnapshot) {
         case let .unique(authoritativeTabID):
-            if let live = sessions[authoritativeTabID], live.activeAgentSessionID == sessionID {
+            if let live = w25_tabSessionSnapshotsByTabID[authoritativeTabID],
+               live.activeAgentSessionID == sessionID
+            {
                 return live.hasLoadedPersistedState ? .hydrated(live.worktreeBindings) : .unhydrated
             }
             // Retain the scalar API's explicit-tab compatibility for a unique
             // persisted claim whose live session has not yet joined the map.
-            if let tabID, let live = sessions[tabID], live.activeAgentSessionID == sessionID {
+            if let tabID, let live = w25_tabSessionSnapshotsByTabID[tabID],
+               live.activeAgentSessionID == sessionID
+            {
                 return live.hasLoadedPersistedState ? .hydrated(live.worktreeBindings) : .unhydrated
             }
             return .unhydrated
@@ -75,31 +79,41 @@ extension AgentModeViewModel {
     ) -> AgentSessionWorktreeBindingState? {
         let refused = refusedWorkspaceActivationOwner
         guard refused != nil || canonicalWorkspaceHostPreparation != nil else { return nil }
-        let resolution = runtimeSessionStore.resolveWriter(sessionID: sessionID)
+        let localScopeID = w25_runtimeScopeID ?? runtimeHost.scope.id
+        let matches = sessionDirectory.snapshot.entries(forSessionID: sessionID)
         if refused == nil {
-            switch resolution {
-            case .unavailable(.absent): return nil
-            case let .unique(writer) where writer.scope === runtimeSessionStore: return nil
-            case .unique: break
-            case .unavailable, .conflicting: return .unavailable
+            if matches.isEmpty { return nil }
+            if matches.count == 1, let only = matches.first,
+               only.isUniqueLiveWriter, !only.isConflicting,
+               !only.isRetiring, !only.isAwaitingWorkspaceAdoption,
+               only.scopeID == localScopeID
+            {
+                return nil
             }
         }
-        guard case let .unique(writer) = resolution,
+        guard matches.count == 1, let entry = matches.first,
+              entry.isUniqueLiveWriter, !entry.isConflicting,
+              !entry.isRetiring, !entry.isAwaitingWorkspaceAdoption,
               let workspaceID = (refused ?? sessionIndexOwner)?.workspaceID,
-              writer.binding.workspaceID == workspaceID,
+              entry.workspaceID == workspaceID,
               let manager = workspaceManager, manager.activeWorkspaceID == workspaceID,
-              tabID == writer.binding.tabID,
-              manager.composeTab(for: .init(workspaceID: workspaceID, tabID: writer.binding.tabID))?.activeAgentSessionID == sessionID,
-              let query = writer.query(), query.commandRejection == nil,
-              !writer.session.worktreeBindingTransitionInProgress,
-              let host = writer.scope.executableHost,
-              let activation = host.workspaceActivation,
-              activation.owns(scope: writer.scope, route: host.route),
-              let lease = activation.catalogFileLease,
-              lease.rootsAreCurrent,
-              lease.resources.files === promptManager?.workspaceFileContextStore
+              let bindingTabID = entry.bindingTabID,
+              tabID == bindingTabID,
+              manager.composeTab(for: .init(workspaceID: workspaceID, tabID: bindingTabID))?.activeAgentSessionID == sessionID,
+              entry.hasLoadedPersistedState
         else { return .unavailable }
-        return .hydrated(writer.session.worktreeBindings)
+        if let cached = Self.w25_liveWorktreeBindingsBySessionID[sessionID],
+           cached.scopeID == entry.scopeID
+        {
+            guard !cached.transitionInProgress,
+                  cached.workspaceFileContextStore === promptManager?.workspaceFileContextStore
+            else { return .unavailable }
+            return .hydrated(cached.bindings)
+        }
+        if entry.worktreeBindingSummaries.isEmpty {
+            return .hydrated([])
+        }
+        return .unavailable
     }
 
     func mcpWorktreeBindingState(sessionID: UUID, tabID: UUID?) -> AgentSessionWorktreeBindingState {
@@ -125,10 +139,28 @@ extension AgentModeViewModel {
         sessionID: UUID,
         tabID: UUID?
     ) async -> AgentSessionWorktreeBindingState {
-        if let shared = sharedLiveOwnerWorktreeBindingState(
-            forAgentSessionID: sessionID,
-            tabID: tabID
-        ) {
+        let refused = refusedWorkspaceActivationOwner
+        let expectedWorkspaceID = (refused ?? sessionIndexOwner)?.workspaceID
+        let activeTabSessionIDMatches: Bool = {
+            guard let workspaceID = expectedWorkspaceID,
+                  let manager = workspaceManager,
+                  manager.activeWorkspaceID == workspaceID,
+                  let tabID
+            else { return false }
+            return manager.composeTab(for: .init(workspaceID: workspaceID, tabID: tabID))?.activeAgentSessionID == sessionID
+        }()
+        let isRefusedOrCanonical = refused != nil || canonicalWorkspaceHostPreparation != nil
+        let initialLookup = await runtimeHost.w25_resolveWorktreeBindingState(
+            sessionID: sessionID,
+            tabID: tabID,
+            expectedWorkspaceID: expectedWorkspaceID,
+            workspaceFileContextStore: promptManager?.workspaceFileContextStore,
+            activeTabSessionIDMatches: activeTabSessionIDMatches,
+            isRefusedOrCanonical: isRefusedOrCanonical,
+            hasRefusedActivation: refused != nil
+        )
+        if initialLookup.isSharedLiveOwner {
+            let shared = initialLookup.state
             // A replica can verify the writer's ownership, but must never replace or release it.
             guard case let .hydrated(bindings) = shared, !bindings.isEmpty else { return shared }
             do {
@@ -142,17 +174,32 @@ extension AgentModeViewModel {
                       bindingFingerprint: AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(bindings),
                       physicalRootPaths: Set(bindings.map(\.worktreeRootPath))
                   ),
-                  store === promptManager?.workspaceFileContextStore,
-                  sharedLiveOwnerWorktreeBindingState(forAgentSessionID: sessionID, tabID: tabID) == shared
+                  store === promptManager?.workspaceFileContextStore
             else { return .unavailable }
+            let recheck = await runtimeHost.w25_resolveWorktreeBindingState(
+                sessionID: sessionID,
+                tabID: tabID,
+                expectedWorkspaceID: expectedWorkspaceID,
+                workspaceFileContextStore: store,
+                activeTabSessionIDMatches: activeTabSessionIDMatches,
+                isRefusedOrCanonical: isRefusedOrCanonical,
+                hasRefusedActivation: refused != nil
+            )
+            guard recheck.isSharedLiveOwner, recheck.state == shared else { return .unavailable }
             return shared
         }
         guard let tabID else { return .unavailable }
-        let session = await ensureSessionReady(tabID: tabID)
-        guard session.activeAgentSessionID == sessionID,
-              !session.worktreeBindingTransitionInProgress
-        else { return .unavailable }
-        let state = worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+        _ = await ensureSessionReady(tabID: tabID)
+        let lookup = await runtimeHost.w25_resolveWorktreeBindingState(
+            sessionID: sessionID,
+            tabID: tabID,
+            expectedWorkspaceID: expectedWorkspaceID,
+            workspaceFileContextStore: promptManager?.workspaceFileContextStore,
+            activeTabSessionIDMatches: activeTabSessionIDMatches,
+            isRefusedOrCanonical: false,
+            hasRefusedActivation: false
+        )
+        let state = lookup.state
         guard case let .hydrated(bindings) = state else { return state }
         do {
             try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(bindings)
@@ -174,30 +221,46 @@ extension AgentModeViewModel {
     }
 
     @discardableResult
-    func commitWorktreeBindings(
+    func w25_commitWorktreeBindings(
         _ bindings: [AgentSessionWorktreeBinding],
-        to session: TabSession
-    ) -> [AgentSessionWorktreeBinding] {
-        // Read before the mutation so the notification below can compare effective labels rather
-        // than binding fields: this is the single mutation point for a session's worktree binding.
-        let previousLocation = worktreeOversightLocationSnapshot(forTabID: session.tabID)
-        guard let committed = runtimeSessionStore.worktrees.commitBindings(bindings, to: session) else {
-            return session.worktreeBindings
+        tabID: UUID
+    ) async -> [AgentSessionWorktreeBinding] {
+        let previousLocation = worktreeOversightLocationSnapshot(forTabID: tabID)
+        guard let committed = await runtimeHost.w25_commitWorktreeBindings(bindings, tabID: tabID) else {
+            return w25_tabSessionSnapshotsByTabID[tabID]?.worktreeBindings ?? []
         }
+        w25_tabSessionSnapshotsByTabID[tabID]?.worktreeBindings = bindings
         presentWorktreeBindingChange(committed.change, from: previousLocation)
         return committed.previousBindings
     }
 
-    private func worktreeOversightLocationSnapshot(forTabID tabID: UUID) -> AgentSessionWorktreeRuntime.OversightLocationSnapshot? {
+    @discardableResult
+    func commitWorktreeBindings(
+        _ bindings: [AgentSessionWorktreeBinding],
+        to session: TabSession
+    ) -> [AgentSessionWorktreeBinding] {
+        // W4-REMOVE: sync compat for tests (NewWindowInitialSelectionTests,
+        // AgentSessionLinkLocationPresentationRefreshTests) & MCPControlPlane.
+        let tabID = w25_tabID(for: session) ?? session.tabID
+        let previousLocation = worktreeOversightLocationSnapshot(forTabID: tabID)
+        guard let committed = runtimeSessionStore.worktrees.commitBindings(bindings, to: session) else {
+            return w25_tabSessionSnapshotsByTabID[tabID]?.worktreeBindings ?? []
+        }
+        w25_tabSessionSnapshotsByTabID[tabID]?.worktreeBindings = bindings
+        presentWorktreeBindingChange(committed.change, from: previousLocation)
+        return committed.previousBindings
+    }
+
+    func worktreeOversightLocationSnapshot(forTabID tabID: UUID) -> AgentSessionWorktreeRuntime.OversightLocationSnapshot? {
         agentSessionLinkLocationProjection(forTabID: tabID).map(AgentSessionWorktreeRuntime.OversightLocationSnapshot.init)
     }
 
-    private func presentWorktreeGateChange(tabID: UUID) {
+    func presentWorktreeGateChange(tabID: UUID) {
         syncComposerUIState(tabID: tabID)
         ui.statusPills.update(makeStatusPillsSnapshot())
     }
 
-    private func presentWorktreeBindingChange(
+    func presentWorktreeBindingChange(
         _ change: AgentSessionWorktreeRuntime.WorktreeBindingsChange,
         from previousLocation: AgentSessionWorktreeRuntime.OversightLocationSnapshot?
     ) {
@@ -206,42 +269,6 @@ extension AgentModeViewModel {
         syncSidebarUIState(refresh: true, reason: .metadataUpdated)
         ui.statusPills.update(makeStatusPillsSnapshot())
         notifyAgentSessionLinkLocationChange(forTabID: change.tabID, from: previousLocation?.projection)
-    }
-
-    func installWorktreeComposition(_ runtime: AgentSessionWorktreeRuntime) {
-        runtime.captureResources = { [weak self] command in
-            guard let self, workspaceManager?.activeWorkspaceID == command.identity.workspaceID,
-                  let manager = workspaceManager else { return nil }
-            let store = promptManager?.workspaceFileContextStore
-            let paths = manager.activeWorkspace?.repoPaths
-            let storageDirectory = manager.activeWorkspace?.customStoragePath
-            let fallback = workspacePathProvider()
-            return .init(store: store, fallbackWorkspacePath: fallback, declaredRepoPaths: paths ?? [], storageDirectory: storageDirectory, awaitRootReadiness: { [weak manager] in
-                guard manager != nil else { throw AgentSessionWorktreeRuntime.TransitionError.stale }
-            }, isCurrent: { [weak self, weak manager] in
-                guard let self, let manager else { return false }
-                return workspaceManager === manager
-                    && manager.activeWorkspaceID == command.identity.workspaceID
-                    && manager.activeWorkspace?.repoPaths == paths
-                    && manager.activeWorkspace?.customStoragePath == storageDirectory
-                    && promptManager?.workspaceFileContextStore === store
-                    && workspacePathProvider() == fallback
-            })
-        }
-        runtime.presentation = .init(
-            gateChanged: { [weak self] tabID in
-                await self?.presentWorktreeGateChange(tabID: tabID)
-            },
-            location: { [weak self] tabID in
-                await self?.worktreeOversightLocationSnapshot(forTabID: tabID)
-            },
-            bindingsChanged: { [weak self] change, previous in
-                await self?.presentWorktreeBindingChange(change, from: previous)
-            },
-            recoveryChanged: { [weak self] in
-                await self?.syncTranscriptUIState()
-            }
-        )
     }
 
     typealias ExecutionLocationTransitionError = AgentSessionWorktreeRuntime.TransitionError
@@ -270,45 +297,62 @@ extension AgentModeViewModel {
             }
     }
 
+    private func w25_isExecutionLocationPresentationCurrent(
+        tabID: UUID,
+        presentingSessionObjectID: ObjectIdentifier?,
+        sessionID: UUID
+    ) -> Bool {
+        guard tabID == currentTabID,
+              executionLocationProps(tabID: tabID)?.isEnabled == true
+        else { return false }
+        if let presentingSessionObjectID,
+           let currentSnap = w25_tabSessionSnapshotsByTabID[tabID]
+        {
+            return currentSnap.sessionObjectID == presentingSessionObjectID
+                && currentSnap.activeAgentSessionID == sessionID
+        }
+        return true
+    }
+
     func selectExecutionLocation(
         _ choice: InitialStartLocation,
         for tabID: UUID,
         confirmedChange: ExecutionLocationChangeConfirmation? = nil
     ) async -> ExecutionLocationChangeResult {
-        if isEligibleForInitialStartLocation(tabID: tabID, session: sessions[tabID]) {
+        if isEligibleForInitialStartLocation(tabID: tabID, snapshot: statusPillsSessionSnapshot(for: tabID)) {
             selectInitialStartLocation(choice, for: tabID)
             return .applied
         }
         guard tabID == currentTabID,
-              let presentingSession = sessions[tabID],
               let props = executionLocationProps(tabID: tabID),
-              props.isEnabled,
-              let sessionID = presentingSession.activeAgentSessionID
+              props.isEnabled
         else {
             return .blocked("This thread cannot change execution location right now.")
         }
-        func presentationIsCurrent() -> Bool {
-            tabID == currentTabID
-                && sessions[tabID] === presentingSession
-                && presentingSession.activeAgentSessionID == sessionID
-                && executionLocationProps(tabID: tabID)?.isEnabled == true
+        let sessionID: UUID? = if let cached = w25_tabSessionSnapshotsByTabID[tabID]?.activeAgentSessionID {
+            cached
+        } else {
+            await runtimeHost.w25_activeSessionID(forTabID: tabID)
         }
-        let admission: AgentSessionWorktreeRuntime.Admission
-        do {
-            admission = try await admitWorktreeTransition(forSessionID: sessionID)
-        } catch {
-            guard presentationIsCurrent() else { return .blocked("This thread cannot change execution location right now.") }
-            return .blocked((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
-        }
-        guard presentationIsCurrent() else {
+        guard let sessionID else {
             return .blocked("This thread cannot change execution location right now.")
         }
+        let presentingSessionObjectID = w25_tabSessionSnapshotsByTabID[tabID]?.sessionObjectID
         let sessionName = resolvedSessionDisplayName(for: tabID)
-        return await admission.command.writer.scope.worktrees.changeStartedExecutionLocation(
+        await runtimeHost.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
+        return await runtimeHost.w25_selectStartedExecutionLocation(
             choice,
-            admission: admission,
+            tabID: tabID,
+            sessionID: sessionID,
             sessionName: sessionName,
-            confirmedChange: confirmedChange
+            confirmedChange: confirmedChange,
+            presentationIsCurrent: { [weak self] in
+                await self?.w25_isExecutionLocationPresentationCurrent(
+                    tabID: tabID,
+                    presentingSessionObjectID: presentingSessionObjectID,
+                    sessionID: sessionID
+                ) ?? false
+            }
         )
     }
 
@@ -316,15 +360,8 @@ extension AgentModeViewModel {
     /// adapter. Admission failures propagate so callers can report the canonical refusal; callers
     /// must revalidate their own presentation currency after the suspension.
     func admitWorktreeTransition(forSessionID sessionID: UUID) async throws -> AgentSessionWorktreeRuntime.Admission {
-        guard let command = try runtimeCommand(sessionID: sessionID) else {
-            throw AgentSessionWorktreeRuntime.TransitionError.unavailable("This thread has no available execution-location writer.")
-        }
-        let admission = try await command.writer.scope.worktrees.admitForExecution(command)
-        guard admission.command.writer.scope === runtimeSessionStore else {
-            throw AgentSessionWorktreeRuntime.TransitionError.stale
-        }
-        try admission.requireCurrent()
-        return admission
+        await runtimeHost.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
+        return try await runtimeHost.w25_admitWorktreeTransition(sessionID: sessionID)
     }
 
     @discardableResult
@@ -340,20 +377,27 @@ extension AgentModeViewModel {
         commitAuthority: (@MainActor (@MainActor () throws -> Void) throws -> Void)? = nil,
         afterCommit: (@MainActor () -> Void)? = nil
     ) async throws -> [AgentSessionWorktreeBinding] {
-        let command: AgentSessionRuntimeStore.Command
-        do {
-            guard let admitted = try runtimeCommand(
-                sessionID: sessionID, requirement: creationHandle.map { .creation($0) } ?? .restored
-            ) else { throw MCPError.invalidParams("The requested agent session is not currently available.") }
-            command = admitted
-        } catch {
-            throw MCPError.invalidParams("The requested agent session has no available restored or creation writer. \(error.localizedDescription)")
+        let sendableBefore: (@Sendable () async throws -> Void)? = beforeCommit.map { hook in
+            { try await hook() }
         }
-        return try await command.writer.scope.worktrees.transition(
-            desiredBindings, command: command, intent: intent,
-            startupContext: startupContext, initializationHintsByBindingID: initializationHintsByBindingID,
-            beforeCommit: beforeCommit, revalidateAuthority: revalidateAuthority,
-            commitAuthority: commitAuthority, afterCommit: afterCommit
+        let sendableRevalidate: (@Sendable () async throws -> Void)? = revalidateAuthority.map { hook in
+            { try await hook() }
+        }
+        let sendableAfter: (@Sendable () async -> Void)? = afterCommit.map { hook in
+            { await hook() }
+        }
+        await runtimeHost.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
+        return try await runtimeHost.w25_transitionWorktreeBindings(
+            desiredBindings,
+            sessionID: sessionID,
+            intent: intent,
+            creationHandle: creationHandle,
+            startupContext: startupContext,
+            initializationHintsByBindingID: initializationHintsByBindingID,
+            beforeCommit: sendableBefore,
+            revalidateAuthority: sendableRevalidate,
+            commitAuthority: commitAuthority,
+            afterCommit: sendableAfter
         )
     }
 
@@ -398,9 +442,12 @@ extension AgentModeViewModel {
     }
 
     func updateWorktreeBindingSummariesInIndex(for session: TabSession) {
+        guard let tabID = w25_tabID(for: session),
+              let snap = w25_tabSessionSnapshotsByTabID[tabID]
+        else { return }
         updateWorktreeBindingSummariesInIndex(
-            sessionID: session.activeAgentSessionID,
-            summaries: session.worktreeBindings.worktreeBindingSummaries
+            sessionID: snap.activeAgentSessionID,
+            summaries: snap.worktreeBindings.worktreeBindingSummaries
         )
     }
 
@@ -418,9 +465,12 @@ extension AgentModeViewModel {
     }
 
     func updateWorktreeMergeSummariesInIndex(for session: TabSession) {
+        guard let tabID = w25_tabID(for: session),
+              let snap = w25_tabSessionSnapshotsByTabID[tabID]
+        else { return }
         updateWorktreeMergeSummariesInIndex(
-            sessionID: session.activeAgentSessionID,
-            summaries: session.worktreeMergeOperations.activeWorktreeMergeSummaries
+            sessionID: snap.activeAgentSessionID,
+            summaries: snap.worktreeMergeOperations.activeWorktreeMergeSummaries
         )
     }
 }

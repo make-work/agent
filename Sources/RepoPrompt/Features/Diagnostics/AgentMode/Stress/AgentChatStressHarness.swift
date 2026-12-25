@@ -689,7 +689,7 @@
             let batch = scenarioBatches[takeScenarioCursor(for: tabID) % scenarioBatches.count]
             note("Appending batch: \(batch.title)")
             if configuration.scenario == .richToolChurn {
-                agentModeViewModel.testSetStressRunState(
+                await agentModeViewModel.w25_testSetStressRunState(
                     tabID: tabID,
                     state: .running,
                     statusText: "Rich stress turn running",
@@ -697,7 +697,7 @@
                 )
             }
             if batch.includeUserTurn, let userText = batch.userText {
-                agentModeViewModel.testAppendMockTranscriptMessage(
+                await agentModeViewModel.w25_testAppendMockTranscriptMessage(
                     tabID: tabID,
                     role: .user,
                     text: userText,
@@ -705,7 +705,7 @@
                 )
             }
             for (role, text) in batch.preamble {
-                agentModeViewModel.testAppendMockTranscriptMessage(
+                await agentModeViewModel.w25_testAppendMockTranscriptMessage(
                     tabID: tabID,
                     role: role.toViewModelRole,
                     text: text,
@@ -723,7 +723,7 @@
                     let progressText = configuration.toolStepRepeatCount > 2
                         ? "[pass \(repeatIndex + 1)] \(message.1)"
                         : message.1
-                    agentModeViewModel.testAppendMockTranscriptMessage(
+                    await agentModeViewModel.w25_testAppendMockTranscriptMessage(
                         tabID: tabID,
                         role: message.0.toViewModelRole,
                         text: progressText,
@@ -731,21 +731,21 @@
                     )
                 }
             }
-            agentModeViewModel.testAppendMockTranscriptMessage(
+            await agentModeViewModel.w25_testAppendMockTranscriptMessage(
                 tabID: tabID,
                 role: .assistant,
                 text: batch.assistantText,
                 urgentUIRefresh: usesUrgentMutationRefresh
             )
             if configuration.scenario == .richToolChurn {
-                agentModeViewModel.testSetStressRunState(
+                await agentModeViewModel.w25_testSetStressRunState(
                     tabID: tabID,
                     state: .completed,
                     statusText: "Rich stress turn complete",
                     urgentUIRefresh: usesUrgentMutationRefresh
                 )
             } else {
-                agentModeViewModel.testSetStressRunState(
+                await agentModeViewModel.w25_testSetStressRunState(
                     tabID: tabID,
                     state: .running,
                     statusText: "Stress harness running",
@@ -779,13 +779,13 @@
                     }
                 }
                 let invocationID = UUID()
-                agentModeViewModel.testSimulateCodexRepoPromptToolCall(
+                await agentModeViewModel.w25_testSimulateCodexRepoPromptToolCall(
                     tabID: tabID,
                     invocationID: invocationID,
                     toolName: toolName,
                     args: args
                 )
-                agentModeViewModel.testSimulateCodexRepoPromptToolResult(
+                await agentModeViewModel.w25_testSimulateCodexRepoPromptToolResult(
                     tabID: tabID,
                     invocationID: invocationID,
                     toolName: toolName,
@@ -807,13 +807,13 @@
                 let invocationID = UUID()
                 let args: [String: Value] = ["cmd": .string(command)]
                 note("payload=bashLiveBurst pid=\(processID) chunks=\(outputChunks.count)")
-                agentModeViewModel.testSimulateCodexRepoPromptToolCall(
+                await agentModeViewModel.w25_testSimulateCodexRepoPromptToolCall(
                     tabID: tabID,
                     invocationID: invocationID,
                     toolName: "bash",
                     args: args
                 )
-                agentModeViewModel.testSimulateCodexRepoPromptToolResult(
+                await agentModeViewModel.w25_testSimulateCodexRepoPromptToolResult(
                     tabID: tabID,
                     invocationID: invocationID,
                     toolName: "bash",
@@ -839,7 +839,7 @@
                 if chunkDelayNanos > 0 {
                     try? await Task.sleep(nanoseconds: chunkDelayNanos)
                 }
-                agentModeViewModel.testSimulateCodexRepoPromptToolResult(
+                await agentModeViewModel.w25_testSimulateCodexRepoPromptToolResult(
                     tabID: tabID,
                     invocationID: invocationID,
                     toolName: "bash",
@@ -919,7 +919,7 @@
                 let isActivePlaybackTab = promptManager.activeComposeTabID == tabID && agentModeViewModel.currentTabID == tabID
                 let hasHydratedBindings = agentModeViewModel.activeSessionBindingsAreHydrated
                 let hasTranscriptContent = !agentModeViewModel.transcriptItems.isEmpty
-                let sessionMatches = agentModeViewModel.activeSession?.activeAgentSessionID == persistedReplaySessionID
+                let sessionMatches = await agentModeViewModel.runtimeHost.w25_activeSessionID(forTabID: tabID) == persistedReplaySessionID
                 let settledTelemetry = telemetry.tabID == tabID
                     && telemetry.coldRestoreStartCount > 0
                     && telemetry.coldRestoreCompletionCount > 0
@@ -1003,7 +1003,7 @@
                 let isActivePlaybackTab = promptManager.activeComposeTabID == tabID && agentModeViewModel.currentTabID == tabID
                 let hasHydratedBindings = agentModeViewModel.activeSessionBindingsAreHydrated
                 let hasTranscriptContent = !agentModeViewModel.transcriptItems.isEmpty
-                let sessionMatches = agentModeViewModel.activeSession?.activeAgentSessionID == sessionID
+                let sessionMatches = await agentModeViewModel.runtimeHost.w25_activeSessionID(forTabID: tabID) == sessionID
                 let settledTelemetry = telemetry.tabID == tabID
                     && (telemetry.coldRestoreStartCount ?? 0) > 0
                     && (telemetry.coldRestoreCompletionCount ?? 0) > 0
