@@ -1,12 +1,13 @@
 """Temporary. Opens one generated profile with build 73, the app under test, and build 73 again.
 
-Each app starts in a separate home folder, runs for 90 seconds, answers its command-line helper and is asked
-to quit. The windows, workspaces, chats, queued messages, prompt text and settings must stay as build 73 left them.
+Each app starts in this disposable machine's own home folder, from /Applications and with its login keychain. It runs
+for 90 seconds, answers its command-line helper and is asked to quit. The windows, workspaces, chats, queued messages,
+prompt text and settings must stay as build 73 left them.
 Two windows start minimised. The app under test opens one of them: first when macOS brings the windows back, and in
 a fourth launch when macOS doesn't and the app does it from its own list.
 
-Given a release run's files instead of our own unsigned package, it checks and starts the signed app unchanged, in the
-machine's own home folder and /Applications, with its login keychain. Build 73 then comes from its disk image.
+Given a release run's files instead of our own unsigned package, it checks and starts the signed app unchanged.
+Build 73 then comes from its disk image.
 """
 import json
 import os
@@ -47,15 +48,13 @@ SETTINGS = {'ui.show_tooltips': False, 'ui.appearance_mode': 'Dark'}
 NEW, RESULTS = Path(sys.argv[1]), Path(sys.argv[2])
 SIGNED = NEW.is_dir()
 WORK = Path(os.environ['RUNNER_TEMP']) / f'launch-{uuid.uuid4().hex[:8]}'
-HOME, TEMPORARY = (Path.home(), Path(tempfile.gettempdir())) if SIGNED else (WORK / 'home', WORK / 'tmp')
+HOME = Path.home()
 # An update replaces the app where it is, so each version runs from the same place.
-INSTALLED = (Path('/') if SIGNED else WORK) / 'Applications/Minibrain Agent.app'
+INSTALLED = Path('/Applications/Minibrain Agent.app')
 STATE = HOME / 'Library/Application Support/Minibrain Agent'
-ENVIRONMENT = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', HOME=str(HOME), TMPDIR=f'{TEMPORARY}/',
+ENVIRONMENT = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', HOME=str(HOME), TMPDIR=f'{tempfile.gettempdir()}/',
                    USER=os.environ['USER'], LOGNAME=os.environ['USER'], LANG='C', LC_ALL='C')
-if not SIGNED:
-    ENVIRONMENT['CFFIXED_USER_HOME'] = str(HOME)
-REPORTS = [Path.home() / 'Library/Logs/DiagnosticReports', HOME / 'Library/Logs/DiagnosticReports', Path('/Library/Logs/DiagnosticReports')]
+REPORTS = [HOME / 'Library/Logs/DiagnosticReports', Path('/Library/Logs/DiagnosticReports')]
 failures = []
 
 # What a person would do or see, without the app's help.
@@ -272,6 +271,7 @@ def write_profile():
                             frame='{{0, 0}, {1100, 700}}' if number in minimised else f'{{{{{20 * order}, {15 * order}}}, {{1100, 700}}}}'))
     write(STATE / 'windowSessions.json', dict(version=5, windows=entries))
     run('defaults', 'write', BUNDLE, 'startupRestorePolicy_v1', 'allSavedWindows', env=ENVIRONMENT)
+    run('defaults', 'write', BUNDLE, 'NSQuitAlwaysKeepsWindows', '-bool', 'true', env=ENVIRONMENT)
     return chats, prompts, places
 
 
@@ -287,16 +287,6 @@ def add_unsent_texts(chats, tab_chat, state):
         chats[chat]['texts'].append(unsent)
         saved[3].append(unsent)
         saved[4] += '\n' + unsent
-
-
-def make_keychain():
-    """Build 73 keeps secrets in the Keychain, and a new home folder has none."""
-    path = HOME / 'Library/Keychains/launch.keychain-db'
-    password = uuid.uuid4().hex
-    for arguments in (('create-keychain', '-p', password, path), ('set-keychain-settings', '-lut', '7200', path),
-                      ('unlock-keychain', '-p', password, path), ('list-keychains', '-d', 'user', '-s', path),
-                      ('default-keychain', '-d', 'user', '-s', path)):
-        run('security', *arguments, env=ENVIRONMENT)
 
 
 # MARK: Reading a profile
@@ -367,7 +357,7 @@ def check_saved(label, state, chats):
 # MARK: Running an app
 
 class Launch:
-    def __init__(self, label, app):
+    def __init__(self, label, app, arguments):
         self.label, self.app = label, app
         self.output = RESULTS / label
         self.output.mkdir(parents=True)
@@ -376,7 +366,7 @@ class Launch:
         self.reports = self.crash_reports()
         self.started = time.monotonic()
         print(f'\n== {label}', flush=True)
-        self.process = subprocess.Popen([str(app / 'Contents/MacOS' / EXECUTABLE)], env=ENVIRONMENT, cwd=HOME,
+        self.process = subprocess.Popen([str(app / 'Contents/MacOS' / EXECUTABLE), *arguments], env=ENVIRONMENT, cwd=HOME,
                                         stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT)
 
     @staticmethod
@@ -473,12 +463,12 @@ class Launch:
         check(waiting == expected and len(expected) == len(minimised), f'{self.label}: {moment}, only the {len(minimised)} minimised windows are undrawn '
                                    f'(deferred=1 for {waiting}, minimised {expected})')
 
-    def startup_lines(self):
-        """The app's own record of whether macOS already called each window minimised when it arrived."""
+    def startup_lines(self, phase='windowPresentation'):
+        """The app's own record: whether each window's contents wait to be shown, or who brought the windows back."""
         reply = subprocess.run(['log', 'show', '--style', 'compact', '--last', '5m', '--predicate',
                                 f'processID == {self.process.pid} AND category == "Startup"'], text=True, capture_output=True, check=False)
         (self.output / 'startup.txt').write_text(reply.stdout + reply.stderr)
-        return [line[line.index('phase='):] for line in reply.stdout.splitlines() if 'phase=windowPresentation' in line]
+        return [line[line.index('phase='):] for line in reply.stdout.splitlines() if f'phase={phase} ' in line]
 
     def quit(self):
         """Asks as the Dock does, and waits. Never signals the app unless it ignores the request."""
@@ -538,22 +528,15 @@ def window_names(reply):
     return windows
 
 
-def visit(label, app, chats, changes_settings=False, macos_restores=True, opens=None, tab_chat=None, waits=False):
-    run('defaults', 'write', BUNDLE, 'NSQuitAlwaysKeepsWindows', '-bool', str(macos_restores).lower(), env=ENVIRONMENT)
-    remembered = [path for home in {HOME, Path.home()} if (path := home / f'Library/Saved Application State/{BUNDLE}.savedState').exists()]
-    if not macos_restores:
-        for path in remembered:
-            shutil.rmtree(path)
+def visit(label, app, chats, first_launch=False, macos_restores=True, opens=None, tab_chat=None, waits=False):
     expected = sorted(f'Example {number}' for number in WINDOWS)
-    INSTALLED.parent.mkdir(exist_ok=True)
     app.rename(INSTALLED)
-    launch = Launch(label, INSTALLED)
+    launch = Launch(label, INSTALLED, [] if macos_restores else ['-ApplePersistenceIgnoreState', 'YES'])
     starts_minimised = len(minimised)
-    print(f'note  {label}: macOS {"had" if remembered else "had not"} saved its windows{"" if macos_restores else ", now cleared"}')
     try:
         launch.settle(expected)
         if launch.process.poll() is None:
-            if changes_settings:
+            if first_launch:
                 for key, value in SETTINGS.items():
                     launch.ask(f'set-{key}', 'call app_settings ' + json.dumps(dict(op='set', key=key, value=value)))
             for key, value in SETTINGS.items():
@@ -588,8 +571,10 @@ def visit(label, app, chats, changes_settings=False, macos_restores=True, opens=
             launch.process.wait()
         launch.finish()
         INSTALLED.rename(app)
-    if SIGNED:
-        print(f'note  {label}: keychain items {keychain_items()}')
+    print(f'note  {label}: keychain items {keychain_items()}')
+    returned = [int(count) for line in launch.startup_lines('sceneIdentity') for count in re.findall(r'decodeSeen=(\d+)', line)][-1:]
+    wanted = 0 if first_launch or not macos_restores else len(WINDOWS)
+    check(returned == [wanted], f'{label}: macOS itself brought back {wanted} windows (brought back {returned})')
     lines = launch.startup_lines()
     first = {}
     for line in lines:
@@ -611,15 +596,10 @@ def visit(label, app, chats, changes_settings=False, macos_restores=True, opens=
 
 def main():
     RESULTS.mkdir(parents=True, exist_ok=True)
-    if SIGNED:
-        for path in (STATE, INSTALLED):
-            if path.exists():
-                sys.exit(f'{path} already exists')
-        WORK.mkdir(mode=0o700)
-    else:
-        for folder in (HOME / 'Library/Keychains', HOME / 'Library/Preferences', TEMPORARY):
-            folder.mkdir(parents=True, mode=0o700)
-        WORK.chmod(0o700)
+    for path in (STATE, INSTALLED):
+        if path.exists():
+            sys.exit(f'{path} already exists')
+    WORK.mkdir(mode=0o700)
     source = WORK / 'app-tool.swift'
     source.write_text(TOOL)
     run('swiftc', '-o', WORK / 'app-tool', source)
@@ -627,15 +607,12 @@ def main():
         old, new = prepare_signed_old(), prepare_signed_new()
         check_updates('before')
         block_downloads()
-        subprocess.run(['security', 'default-keychain'], check=False)
     else:
         old, new = prepare_old(), prepare_new()
     chats, prompts, places = write_profile()
-    if not SIGNED:
-        make_keychain()
     tab_chat = {number: next((workspace, chat) for chat, workspace in places if chats[chat]['name'] == f'Chat {number}x0 end')
                 for number in minimised}
-    first = visit('1-build-73', old, chats, changes_settings=True)
+    first = visit('1-build-73', old, chats, first_launch=True)
     check_saved('1-build-73', first, chats)
     check(len(first['workspaces']) == WORKSPACES and len(first['chats']) == len(chats), '1-build-73: kept every generated workspace and chat')
     check(sum(len(chat[3]) for chat in first['chats'].values()) == sum(len(chat['texts']) for chat in chats.values()),
