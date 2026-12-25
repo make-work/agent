@@ -2,6 +2,7 @@
     import Foundation
     @testable import RepoPromptAgentRuntime
     import RepoPromptAIContracts
+    import RepoPromptDomainRuntime
     import RepoPromptInstrumentation
     import XCTest
 
