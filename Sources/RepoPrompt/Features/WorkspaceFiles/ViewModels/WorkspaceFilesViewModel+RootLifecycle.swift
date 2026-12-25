@@ -524,9 +524,6 @@ extension WorkspaceFilesViewModel {
                         reorderRootFolders(to: workspace.repoPaths)
                     }
                 }
-                if rootKind == .user {
-                    await presentation.store.setRootOrder(workspace.repoPaths)
-                }
                 let rootFolderVM = rootShellAttachment.folder
                 attachedRootFolder = rootFolderVM
                 if rootShellAttachment.didAppend {
@@ -547,6 +544,9 @@ extension WorkspaceFilesViewModel {
                         await rootLoadDidAttachRootShellHandler(stdRootPath, workspaceRootRecord.id)
                     }
                 #endif
+                if rootKind == .user {
+                    await presentation.store.setRootOrder(workspace.repoPaths)
+                }
                 try validateRootLoadToken(loadToken)
                 rootShellLoadedPaths.insert(stdRootPath)
                 invalidateStaticSnapshot(forRootFullPath: rootFolderVM.standardizedFullPath)

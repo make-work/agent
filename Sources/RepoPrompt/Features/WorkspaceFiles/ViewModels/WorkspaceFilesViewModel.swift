@@ -300,6 +300,7 @@ class WorkspaceFilesViewModel: ObservableObject {
     var enableHierarchicalIgnores: Bool = true
 
     var onRootFoldersChanged: (() -> Void)?
+
     @MainActor
     func publishRootFoldersChanged() {
         onRootFoldersChanged?()
@@ -312,10 +313,11 @@ class WorkspaceFilesViewModel: ObservableObject {
     @Published var folderBeingAdded: FolderViewModel?
 
     @Published private(set) var workspaceFileContextStore: WorkspaceFileContextStore
+
     /// The shown roots of whichever store the window is bound to. Values can arrive on any thread.
     var shownRootsPublisher: AnyPublisher<[WorkspaceRootRecord], Never> {
         $workspaceFileContextStore
-            .map { $0.shownRootsPublisher }
+            .map(\.shownRootsPublisher)
             .switchToLatest()
             .eraseToAnyPublisher()
     }
