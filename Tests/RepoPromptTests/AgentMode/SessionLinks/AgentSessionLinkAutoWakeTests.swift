@@ -1846,7 +1846,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     /// The saved chat must have each message once: as text to send again, and not as a row that looks sent.
     private func assertQuitKeepsWaitingMessages(agent: AgentProviderKind) async throws {
         let (host, f, _, provider, _, _, _) = try await hostStartupFixture(
-            codexController: agent == .codexExec ? MonitorFakeCodexController() : nil
+            codexController: agent == .codexExec ? .init(dispatches: MonitorCodexDispatchRecorder()) : nil
         )
         host.scope.retainExecutableHost()
         let session = f.session
