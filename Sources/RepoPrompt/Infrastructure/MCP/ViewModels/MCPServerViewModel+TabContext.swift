@@ -599,7 +599,7 @@ extension MCPServerViewModel {
 
         stampBinding(route: routeResources, &context)
         routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = context
-        routeResources.publishBinding(connectionID: connectionID, context: context)
+        routeResources.publishWindowBinding(connectionID: connectionID, context: context)
         routeResources.runRouteBindings.presentationWindowByConnection[connectionID] = windowID
         if let runID {
             let mappingSucceeded = registerRunIDMapping(route: routeResources, connectionID: connectionID, runID: runID, windowID: windowID)
@@ -776,7 +776,7 @@ extension MCPServerViewModel {
             }
             stampBinding(route: routeResources, &context)
             routeResources.runRouteBindings.tabContextByConnectionID[uuid] = context
-            routeResources.publishBinding(connectionID: uuid, context: context, cleanupReceipt: cleanupReceipt)
+            routeResources.publishWindowBinding(connectionID: uuid, context: context, cleanupReceipt: cleanupReceipt)
             routeResources.runRouteBindings.presentationWindowByConnection[uuid] = context.windowID
             if let runID = context.runID {
                 if pendingPolicyToken != nil {
@@ -892,7 +892,7 @@ extension MCPServerViewModel {
 
         stampBinding(route: routeResources, &context)
         routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = context
-        routeResources.publishBinding(connectionID: connectionID, context: context)
+        routeResources.publishWindowBinding(connectionID: connectionID, context: context)
         routeResources.runRouteBindings.presentationWindowByConnection[connectionID] = context.windowID
         if let runID = context.runID {
             if registerRunMapping {
@@ -953,7 +953,7 @@ extension MCPServerViewModel {
         else { return }
         context.frozenFileToolAuthority = authority
         routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = context
-        routeResources.publishBinding(connectionID: connectionID, context: context)
+        routeResources.publishWindowBinding(connectionID: connectionID, context: context)
     }
 
     func captureRequestMetadata() async -> MCPRequestMetadata {

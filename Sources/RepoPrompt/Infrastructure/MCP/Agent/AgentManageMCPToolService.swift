@@ -11,7 +11,7 @@ import RepoPromptSettingsCore
 struct AgentManageMCPToolService {
     typealias RequestMetadata = MCPRequestMetadata
 
-    static let maxCleanupSessionIDs = 256
+    nonisolated static let maxCleanupSessionIDs = 256
 
     #if DEBUG
         @TaskLocal static var beforeArchiveHeaderReadForTesting: (@MainActor @Sendable (UUID) async throws -> Void)?
@@ -226,65 +226,10 @@ struct AgentManageMCPToolService {
         return !snapshot.status.isTerminal || snapshot.interaction != nil
     }
 
-    static func writerBlocksCleanup(_ writer: AgentSessionRuntimeStore.Writer?) -> Bool {
-        guard let writer else { return false }
-        // A dedicated or detached-retained host still owns its control and workspace resources after its run ends.
-        // The window cleanup path cannot settle that owner; wait for its normal drain or handoff.
-        return hasUnfinishedWork(writer)
-            || writer.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == writer.identity.sessionID
-            || AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer)
-    }
-
-    static func hasUnfinishedWork(_ writer: AgentSessionRuntimeStore.Writer) -> Bool {
-        writer.session.blocksOwnedSubagentCleanup
-            || writer.session.selfCompactState.blocksOverseerDelivery
-            || writer.scope.linkExecution?.hasPendingSelfCompactEffects(for: writer.session) == true
-    }
-
     static func cleanupTabHasActiveWork(_ carrier: OwnedSubagentCarrier?, windows: [WindowState]) -> Bool {
         guard let carrier, let window = windows.first(where: { $0.windowID == carrier.windowID }) else { return false }
         return window.contextBuilderAgentViewModel.hasActiveWork(forTabID: carrier.tabID)
             || window.oracleViewModel.hasActiveWork(forTabID: carrier.tabID)
-    }
-
-    static func cleanupLocallyActive(
-        _ id: UUID, workspaceID: UUID, carrier: OwnedSubagentCarrier?, windows: [WindowState]
-    ) -> Bool {
-        !OracleBackgroundInvocationRegistry.shared.isIdleForDeletion(id)
-            || writerBlocksCleanup(try? cleanupWriter(id, workspaceID: workspaceID))
-            || cleanupTabHasActiveWork(carrier, windows: windows)
-    }
-
-    static func cleanupWriter(
-        _ id: UUID, workspaceID: UUID
-    ) throws -> AgentSessionRuntimeStore.Writer? {
-        let store = AgentSessionRuntimeStore.shared
-        guard !store.hasRetiringWriter(sessionID: id) else { throw AgentSessionDestructiveCommitRefused() }
-        switch store.resolveWriter(workspaceID: workspaceID, sessionID: id) {
-        case let .unique(writer): return writer
-        case .unavailable(.absent): return nil
-        case .conflicting, .unavailable: throw AgentSessionDestructiveCommitRefused()
-        }
-    }
-
-    static func beginCleanup(_ id: UUID, in workspace: WorkspaceModel, saved: AgentSession?, origin: AgentSessionDeletionOrigin) async throws -> AgentSessionDeletionRegistry.AttemptToken {
-        let tabs = (workspace.composeTabs + workspace.stashedTabs.map(\.tab)).filter { $0.activeAgentSessionID == id }.map(\.id)
-        for tab in tabs {
-            if try await hasSavedInput(tab, in: workspace) { throw CleanupAuthorityFailure(subreason: "unsent_input") }
-        }
-        // Checking the composer and detaching it via deletionStatus share a single main-actor turn.
-        let session = try cleanupWriter(id, workspaceID: workspace.id)?.session
-        guard session?.holdsUnsentInput != true,
-              session?.hasLoadedPersistedState == true || saved?.pendingComposerQueueRecovery?.isEmpty != false,
-              !tabs.contains(where: { AgentUnsentTextStore.shared.hasRecordedInput(for: $0, in: workspace.id) })
-        else { throw CleanupAuthorityFailure(subreason: "unsent_input") }
-        return try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: id, origin: origin)
-    }
-
-    private static func hasSavedInput(_ tabID: UUID, in workspace: WorkspaceModel) async throws -> Bool {
-        try await AgentUnsentTextStore.shared.hasInput(for: tabID, in: workspace.id) {
-            workspace.isEphemeral ? nil : WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
-        }
     }
 
     static func cleanupCarrier(
@@ -313,7 +258,10 @@ struct AgentManageMCPToolService {
         guard case let .agentSession(ownerID) = await operationCaller(metadata: metadata, targetWindow: window),
               let sourceTabID = await resolveSpawnSourceTabID(metadata),
               let workspace = window.workspaceManager.activeWorkspace, !window.isClosing,
-              let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: sourceTabID),
+              let endpoint = await AgentSessionMCPBridge.observerEndpoint(
+                  runtime: window.agentModeViewModel.linkExecutionRuntime,
+                  tabID: sourceTabID
+              ),
               endpoint.sessionID == ownerID, endpoint.workspaceID == workspace.id
         else { throw Self.needsAgentSession }
         let workspaceID = workspace.id
@@ -323,7 +271,7 @@ struct AgentManageMCPToolService {
             guard clock.now < deadline else { throw MCPError.internalError("cleanup_subagents census did not complete before the deadline.") }
         })
         let visibleWindows = WindowStatesManager.shared.allWindows.filter { !$0.isClosing }
-        let census = AgentSessionCarrierResolver.capture(windows: visibleWindows, sessionIDs: Set(ids))
+        let census = await AgentSessionMCPBridge.captureCarrierCensus(windows: visibleWindows, sessionIDs: Set(ids))
         var carriers: [UUID: OwnedSubagentCarrier] = [:]
         var writers: [UUID: AgentSessionRuntimeStore.WriterIdentity] = [:]
         var actionable: [UUID] = []
@@ -338,13 +286,13 @@ struct AgentManageMCPToolService {
             }
             let registered = await Self.cleanupRunIsActive(sessionID: id)
             try Task.checkCancellation()
-            if registered || !OracleBackgroundInvocationRegistry.shared.isIdleForDeletion(id) {
+            if registered || !(await AgentSessionMCPBridge.isOracleIdleForDeletion(id)) {
                 active += 1
                 continue
             }
             do {
-                let writer = try Self.cleanupWriter(id, workspaceID: workspaceID)
-                if Self.writerBlocksCleanup(writer) {
+                let writerSnapshot = try await AgentSessionMCPBridge.cleanupWriterSnapshot(id, workspaceID: workspaceID)
+                if writerSnapshot.blocksCleanup {
                     active += 1
                     continue
                 }
@@ -354,7 +302,7 @@ struct AgentManageMCPToolService {
                     continue
                 }
                 carriers[id] = carrier
-                writers[id] = writer?.identity
+                writers[id] = writerSnapshot.identity
                 if action == "archive", carrier == nil { noTab += 1 }
                 else if action == "archive", carrier?.stashID != nil { stashed += 1 }
                 else { actionable.append(id) }
@@ -365,32 +313,53 @@ struct AgentManageMCPToolService {
         }
         let frozenCarriers = carriers
         let frozenWriters = writers
-        let callerBindingIsCurrent: @MainActor @Sendable () -> Bool = {
-            guard !window.isClosing, let current = window.workspaceManager.activeWorkspace,
-                  current.id == workspaceID, current.name == workspace.name,
-                  current.registeredDocumentURL == workspace.registeredDocumentURL,
-                  current.customStoragePath == workspace.customStoragePath, current.isEphemeral == workspace.isEphemeral
-            else { return false }
-            return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: sourceTabID) == endpoint
-        }
+        let callerAnchor = AgentSessionMCPBridge.SubagentCallerAnchor(
+            windowID: window.windowID,
+            windowIdentity: ObjectIdentifier(window),
+            workspaceID: workspaceID,
+            workspaceName: workspace.name,
+            registeredDocumentURL: workspace.registeredDocumentURL,
+            customStoragePath: workspace.customStoragePath,
+            isEphemeral: workspace.isEphemeral,
+            sourceTabID: sourceTabID,
+            endpoint: endpoint,
+            linkRuntime: window.agentModeViewModel.linkExecutionRuntime
+        )
         let authority: @MainActor @Sendable () async -> Bool = {
             guard !Task.isCancelled, clock.now < deadline,
-                  callerBindingIsCurrent(),
+                  await AgentSessionMCPBridge.callerSessionBindingIsCurrentAsync(callerAnchor),
                   await resolveSpawnSourceTabID(metadata) == sourceTabID,
                   case let .agentSession(current) = await operationCaller(metadata: metadata, targetWindow: window), current == ownerID
             else { return false }
-            return callerBindingIsCurrent() && clock.now < deadline
+            return await AgentSessionMCPBridge.callerSessionBindingIsCurrentAsync(callerAnchor) && clock.now < deadline
         }
-        let liveProof: @MainActor @Sendable (Set<UUID>) -> Bool = { targets in
+        let liveMainActorCarrierProof: @MainActor @Sendable (Set<UUID>) -> Bool = { targets in
             let windows = WindowStatesManager.shared.allWindows.filter { !$0.isClosing }
-            let current = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: targets)
             for id in targets {
-                do {
-                    let writer = try Self.cleanupWriter(id, workspaceID: workspaceID)
-                    guard writer?.identity == frozenWriters[id], !Self.writerBlocksCleanup(writer),
-                          try Self.cleanupCarrier(id, in: current, workspaceID: workspaceID) == frozenCarriers[id]
-                    else { return false }
-                } catch { return false }
+                var matches: [OwnedSubagentCarrier] = []
+                for candidateWindow in windows {
+                    for candidateWorkspace in candidateWindow.workspaceManager.workspaces {
+                        for tab in candidateWorkspace.composeTabs where tab.activeAgentSessionID == id {
+                            guard candidateWorkspace.id == workspaceID else { return false }
+                            matches.append(OwnedSubagentCarrier(
+                                windowID: candidateWindow.windowID, tabID: tab.id, stashID: nil,
+                                lifecycle: candidateWindow.agentModeViewModel.agentSessionLifecycleIdentity(tabID: tab.id, expectedSessionID: id)
+                            ))
+                        }
+                        for stashed in candidateWorkspace.stashedTabs where stashed.tab.activeAgentSessionID == id {
+                            guard candidateWorkspace.id == workspaceID else { return false }
+                            matches.append(OwnedSubagentCarrier(
+                                windowID: candidateWindow.windowID, tabID: stashed.tab.id, stashID: stashed.id,
+                                lifecycle: candidateWindow.agentModeViewModel.agentSessionLifecycleIdentity(tabID: stashed.tab.id, expectedSessionID: id)
+                            ))
+                        }
+                    }
+                }
+                if let expected = frozenCarriers[id] {
+                    guard matches.count == 1, matches[0] == expected else { return false }
+                } else if !matches.isEmpty {
+                    return false
+                }
             }
             return true
         }
@@ -406,22 +375,24 @@ struct AgentManageMCPToolService {
             let runtimeOwners = WindowStatesManager.shared.allWindows
             let physicalOwners = Set(visibleWindows.map(ObjectIdentifier.init))
             let workspaceFileURL = workspace.isEphemeral ? nil : window.workspaceManager.workspaceFileURL(for: workspace)
-            let result = try await data.deleteOwnedSubagents(
-                eligible, ownerID: ownerID, workspace: workspace, deadline: deadline,
-                commitIsCurrent: { id in
-                    if try Self.cleanupWriter(id, workspaceID: workspaceID)?.session.holdsUnsentInput == true
-                        || frozenCarriers[id].map({ AgentUnsentTextStore.shared.hasRecordedInput(for: $0.tabID, in: workspaceID) }) == true
-                        || Self.cleanupLocallyActive(id, workspaceID: workspaceID, carrier: frozenCarriers[id], windows: visibleWindows) {
-                        throw AgentSessionDataService.OwnedSubagentBecameActive()
-                    }
-                    return callerBindingIsCurrent() && liveProof([id])
-                },
+            let result = try await AgentSessionMCPBridge.deleteOwnedSubagents(
+                eligible,
+                ownerID: ownerID,
+                workspace: workspace,
+                deadline: deadline,
+                anchor: callerAnchor,
+                frozenWriters: frozenWriters,
+                frozenCarriers: frozenCarriers,
                 canUnlink: { id in
                     if let tab = frozenCarriers[id], try await Self.hasSavedInput(tab.tabID, in: workspace) {
                         throw AgentSessionDataService.OwnedSubagentBecameActive()
                     }
-                    if await Self.cleanupRunIsActive(sessionID: id) { throw AgentSessionDataService.OwnedSubagentBecameActive() }
-                    return await authority()
+                    if await Self.cleanupRunIsActive(sessionID: id)
+                        || Self.cleanupTabHasActiveWork(frozenCarriers[id], windows: visibleWindows)
+                    {
+                        throw AgentSessionDataService.OwnedSubagentBecameActive()
+                    }
+                    return await authority() && liveMainActorCarrierProof([id])
                 }
             )
             let committed = Set(result.deleted)
@@ -499,7 +470,6 @@ struct AgentManageMCPToolService {
                     break
                 }
             }
-            let organizer = OpenWindowsAgentSessionOrganizer()
             // The first UUID in each group determines order; one stash/save per carrier.
             let groups = Dictionary(grouping: verified, by: { frozenCarriers[$0]?.windowID })
             var admittedWindows = Set<Int>()
@@ -520,29 +490,26 @@ struct AgentManageMCPToolService {
                 var pending = Set(groups[windowID] ?? [])
                 while !pending.isEmpty {
                     let group = pending
-                    var becameActive = Set<UUID>()
-                    let outcome = await organizer.archiveOwnedSubagents(
-                        group, in: carrierWindow, workspaceID: workspaceID,
+                    let (outcome, becameActive) = await AgentSessionMCPBridge.archiveOwnedSubagentsGroup(
+                        group,
+                        in: carrierWindow,
+                        workspaceID: workspaceID,
+                        deadline: deadline,
+                        anchor: callerAnchor,
+                        frozenWriters: frozenWriters,
+                        frozenCarriers: frozenCarriers,
                         validateBeforeRequiredSave: {
                             for id in group {
-                                guard clock.now < deadline, !Task.isCancelled else { return false }
-                                if await Self.cleanupRunIsActive(sessionID: id) {
-                                    becameActive.insert(id)
-                                    return false
+                                guard clock.now < deadline, !Task.isCancelled else { return .refused }
+                                if await Self.cleanupRunIsActive(sessionID: id)
+                                    || Self.cleanupTabHasActiveWork(frozenCarriers[id], windows: visibleWindows)
+                                {
+                                    return .becameActive(id)
                                 }
                                 guard await (try? data.ownedSubagentHeader(sessionID: id, ownerID: ownerID, workspace: workspace)) != nil
-                                else { return false }
+                                else { return .refused }
                             }
-                            return await authority()
-                        },
-                        isAuthorized: {
-                            guard clock.now < deadline, !Task.isCancelled, callerBindingIsCurrent() else { return false }
-                            becameActive.formUnion(group.filter {
-                                Self.cleanupLocallyActive($0, workspaceID: workspaceID, carrier: frozenCarriers[$0], windows: visibleWindows)
-                            })
-                            return becameActive.isEmpty
-                                && group.allSatisfy { !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: $0) }
-                                && liveProof(group)
+                            return await authority() && liveMainActorCarrierProof(group) ? .authorized : .refused
                         }
                     )
                     if outcome.archived.isEmpty, outcome.failures.isEmpty {
@@ -801,53 +768,23 @@ struct AgentManageMCPToolService {
             )
         }
 
-        for session in agentModeVM.sessions.values {
-            guard let activeSessionID = session.activeAgentSessionID else { continue }
-            let tabName = targetWindow.workspaceManager.composeTab(with: session.tabID)?.name
-            entriesByID[activeSessionID] = AgentManageSessionSummary.object(
-                sessionID: activeSessionID,
-                name: tabName ?? "Agent Session",
-                lastModified: session.lastActivityAt,
-                itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-                agentRaw: session.selectedAgent.rawValue,
-                modelRaw: session.selectedModelRaw,
-                stateRaw: session.runState.rawValue,
-                isLive: true,
-                // A loading carrier has no provenance yet. Do not erase the persisted immutable
-                // spawn parent with its default nil. A completed load remains authoritative, even nil.
-                parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID
-                    : entriesByID[activeSessionID]?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:)),
-                isMCPOriginated: session.isMCPOriginated,
-                modelParameterSelections: session.acpModelParameterSelections
-            )
-        }
-
-        // Overlay live sessions owned by detached-retained canonical hosts for this workspace.
-        for host in AgentSessionRuntimeStore.shared.retainedExecutionHosts {
-            guard host.scope !== agentModeVM.runtimeSessionStore,
-                  host.route.identity.kind == .independent,
-                  !host.route.isClosing,
-                  !host.scope.isRetiring,
-                  let activation = host.workspaceActivation,
-                  activation.isCurrent,
-                  activation.key.owner.workspaceID == workspace.id,
-                  activation.owns(scope: host.scope, route: host.route),
-                  !host.scope.sessions.values.contains(where: { host.scope.presentation.hasPresenter(for: $0) })
-            else { continue }
-            for session in host.scope.sessions.values {
-                guard let activeSessionID = session.activeAgentSessionID,
-                      entriesByID[activeSessionID]?["is_live"]?.boolValue != true,
-                      case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                          workspaceID: workspace.id, sessionID: activeSessionID
-                      ),
-                      writer.scope === host.scope,
-                      writer.session === session
-                else { continue }
-                entriesByID[activeSessionID] = Self.summary(
-                    writer, savedParentID: entriesByID[activeSessionID]?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:))
-                )
+        var tabNamesByTabID: [UUID: String] = [:]
+        for tabID in agentModeVM.sessions.keys {
+            if let name = targetWindow.workspaceManager.composeTab(with: tabID)?.name {
+                tabNamesByTabID[tabID] = name
             }
         }
+        let includeChildListingGuidance: Bool = if case .directChildren = discoveryScope { true } else { false }
+        let overlay = await AgentSessionMCPBridge.listSessionsLiveOverlay(
+            localSessions: Array(agentModeVM.sessions.values),
+            tabNamesByTabID: tabNamesByTabID,
+            localScope: agentModeVM.runtimeSessionStore,
+            workspaceID: workspace.id,
+            existingEntries: entriesByID,
+            includeChildListingGuidance: includeChildListingGuidance
+        )
+        try checkOwner()
+        entriesByID = overlay.entries
 
         // Agent-origin discovery is filtered to the caller's direct children so an unrelated sibling
         // cannot be enumerated before a target operation is attempted. An Agent Mode run whose
@@ -879,7 +816,7 @@ struct AgentManageMCPToolService {
             result["truncated"] = .bool(filtered.count > limit)
             result["note"] = .string(
                 "These are matching direct child sessions only, not a workspace inventory; zero children does not mean this workspace is empty. "
-                    + OverseerAuthorizationEngine.current.childListingGuidance(workspaceID: workspace.id)
+                    + (overlay.childListingGuidance ?? "")
                     + "Tool discovery grants no authority."
             )
         case .none:

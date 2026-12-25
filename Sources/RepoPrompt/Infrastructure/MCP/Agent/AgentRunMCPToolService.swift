@@ -15,7 +15,7 @@ struct AgentRunMCPToolService {
     typealias RequestMetadata = MCPRequestMetadata
     typealias HeartbeatOperation = @Sendable () async throws -> Value
 
-    static func requireWritableWorkspaceAuthority(_ issue: DomainWorkspaceAuthorityIssue?) throws {
+    nonisolated static func requireWritableWorkspaceAuthority(_ issue: DomainWorkspaceAuthorityIssue?) throws {
         guard let issue else { return }
         throw MCPError.invalidParams(issue.agentAdmissionMessage)
     }
@@ -38,35 +38,38 @@ struct AgentRunMCPToolService {
         _ targetWindow: WindowState
     ) async throws -> ResolvedAgentRunOracleReviewLaunchSource
 
-    static let defaultWaitTimeoutSeconds = MCPTimeoutPolicy.agentLifecycleDefaultWaitSeconds
-    static let defaultStartTaskLabelKind: AgentModelCatalog.TaskLabelKind = .pair
+    nonisolated static let defaultWaitTimeoutSeconds = MCPTimeoutPolicy.agentLifecycleDefaultWaitSeconds
+    nonisolated static let defaultStartTaskLabelKind: AgentModelCatalog.TaskLabelKind = .pair
 
-    static func capturedDefaultWaitTimeoutSeconds(from store: GlobalSettingsStore = .shared) -> TimeInterval {
-        TimeInterval(store.subagentDefaultWaitSeconds())
+    nonisolated static func capturedDefaultWaitTimeoutSeconds(from store: GlobalSettingsStore? = nil) -> TimeInterval {
+        if let store {
+            return TimeInterval(store.subagentDefaultWaitSeconds())
+        }
+        return TimeInterval(GlobalSettingsStore.sharedSessionSettings().subagentDefaultWaitSeconds)
     }
 
-    static func resolvedStartTimeoutSeconds(
+    nonisolated static func resolvedStartTimeoutSeconds(
         _ value: Value?,
         capturedDefaultWaitSeconds: TimeInterval
     ) throws -> TimeInterval {
         try resolvedLifecycleWaitTimeoutSeconds(value, capturedDefaultWaitSeconds: capturedDefaultWaitSeconds)
     }
 
-    static func resolvedWaitTimeoutSeconds(
+    nonisolated static func resolvedWaitTimeoutSeconds(
         _ value: Value?,
         capturedDefaultWaitSeconds: TimeInterval
     ) throws -> TimeInterval {
         try resolvedLifecycleWaitTimeoutSeconds(value, capturedDefaultWaitSeconds: capturedDefaultWaitSeconds)
     }
 
-    static func resolvedSteerTimeoutSeconds(
+    nonisolated static func resolvedSteerTimeoutSeconds(
         _ value: Value?,
         capturedDefaultWaitSeconds: TimeInterval
     ) throws -> TimeInterval {
         try resolvedLifecycleWaitTimeoutSeconds(value, capturedDefaultWaitSeconds: capturedDefaultWaitSeconds)
     }
 
-    static func resolvedLifecycleWaitTimeoutSeconds(
+    nonisolated static func resolvedLifecycleWaitTimeoutSeconds(
         _ value: Value?,
         capturedDefaultWaitSeconds: TimeInterval
     ) throws -> TimeInterval {
@@ -80,7 +83,7 @@ struct AgentRunMCPToolService {
         )
     }
 
-    static func defaultTaskLabelForStart(
+    nonisolated static func defaultTaskLabelForStart(
         resolvedTabID: UUID?,
         workflow _: AgentWorkflowDefinition? = nil
     ) -> AgentModelCatalog.TaskLabelKind? {
@@ -91,7 +94,7 @@ struct AgentRunMCPToolService {
         resolvedTabID == nil ? defaultStartTaskLabelKind : nil
     }
 
-    static func requestedTaskLabelKind(
+    nonisolated static func requestedTaskLabelKind(
         requestedModelID: String?,
         defaultTaskLabel: AgentModelCatalog.TaskLabelKind?
     ) -> AgentModelCatalog.TaskLabelKind? {
@@ -206,7 +209,7 @@ struct AgentRunMCPToolService {
         }
     }
 
-    static func requireOversightSteerArguments(_ args: [String: Value]) throws {
+    nonisolated static func requireOversightSteerArguments(_ args: [String: Value]) throws {
         let allowedKeys: Set = ["op", "session_id", "message", "idempotency_key", "wait"]
         if let rejected = args.keys.sorted().first(where: {
             !allowedKeys.contains($0) || ($0 == "wait" && args[$0] != .bool(false))
@@ -223,12 +226,17 @@ struct AgentRunMCPToolService {
         detach || timeoutSeconds <= 0 ? capturedDefaultWaitSeconds : timeoutSeconds
     }
 
-    struct StartResult {
+    struct StartResult: Sendable {
         let value: Value
         let sessionID: UUID
         let metadata: MCPRequestMetadata
         let delivery: AgentMCPInstructionDispatch
         let running: Bool
+    }
+
+    private enum StartRaceOutcome: Sendable {
+        case started(StartResult)
+        case expired(UUID)
     }
 
     struct StartRequest {
@@ -270,8 +278,8 @@ struct AgentRunMCPToolService {
                 worktreeStartRequest: request.worktree, targetWindow: targetWindow, expiry: expiry
             )
         }, expiredResult: { sessionID in
-            StartResult(
-                value: Self.startExpiryValue(sessionID: sessionID, agentModeVM: agentModeVM),
+            await StartResult(
+                value: Self.startExpiryValueAsync(sessionID: sessionID, agentModeVM: agentModeVM),
                 sessionID: sessionID, metadata: .init(connectionID: nil, clientName: nil, windowID: nil),
                 delivery: .startedRun, running: false
             )
@@ -283,7 +291,7 @@ struct AgentRunMCPToolService {
     func executeResolvedStart(
         _ request: StartRequest,
         operation: @escaping @MainActor (AgentRunStartExpiry) async throws -> StartResult,
-        expiredResult: (UUID) throws -> StartResult,
+        expiredResult: (UUID) async throws -> StartResult,
         awaitStartedRun: (StartResult) async throws -> Value
     ) async throws -> Value {
         var resolvedStartBudgetSeconds = Self.startBudgetSeconds(
@@ -300,11 +308,17 @@ struct AgentRunMCPToolService {
         #endif
 
         try expiry.throwIfExpired()
-        let result = try await AgentRunStartBudget.run(expiry: expiry) {
-            try await operation(expiry)
+        let raceOutcome = try await AgentRunStartBudget.run(expiry: expiry) {
+            try await StartRaceOutcome.started(operation(expiry))
         } onExpiry: {
             guard let sessionID = expiry.activatedSessionID else { throw expiry.timeoutError }
-            return try expiredResult(sessionID)
+            return StartRaceOutcome.expired(sessionID)
+        }
+        let result: StartResult = switch raceOutcome {
+        case let .started(started):
+            started
+        case let .expired(sessionID):
+            try await expiredResult(sessionID)
         }
         if request.detached || !result.running || request.timeoutSeconds <= 0 {
             return result.value
@@ -322,50 +336,35 @@ struct AgentRunMCPToolService {
         )
     }
 
+    static func startExpiryValueAsync(sessionID: UUID, agentModeVM: AgentModeViewModel) async -> Value {
+        await startExpiryValue(startExpirySnapshotAsync(sessionID: sessionID, agentModeVM: agentModeVM))
+    }
+
+    static func startExpirySnapshotAsync(sessionID: UUID, agentModeVM: AgentModeViewModel) async -> AgentRunMCPSnapshot {
+        await AgentSessionMCPBridge.startExpirySnapshotAsync(
+            sessionID: sessionID,
+            localScope: agentModeVM.runtimeSessionStore
+        )
+    }
+
+    // W4 test-migration shim (only callers: AgentRunMCPToolServiceSteerResumeTests, BindContextFileAuthorityTests).
     static func startExpiryValue(sessionID: UUID, agentModeVM: AgentModeViewModel) -> Value {
         startExpiryValue(startExpirySnapshot(sessionID: sessionID, agentModeVM: agentModeVM))
     }
 
-    static func startExpiryValue(_ snapshot: AgentRunMCPSnapshot) -> Value {
+    nonisolated static func startExpiryValue(_ snapshot: AgentRunMCPSnapshot) -> Value {
         var object = snapshot.asObject()
         object["_meta"] = .object(["wait_result": .string(snapshot.isStartupPendingForMCPWait ? "startup_pending" : "timed_out")])
         return .object(object)
     }
 
+    // W4 test-migration shim (only callers: AgentRunMCPToolServiceSteerResumeTests, BindContextFileAuthorityTests).
     static func startExpirySnapshot(sessionID: UUID, agentModeVM: AgentModeViewModel) -> AgentRunMCPSnapshot {
         let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
         return startExpirySnapshot(
             sessionID: sessionID,
             live: runtime.mcpSnapshot(sessionID: sessionID),
             ownerSession: runtime.controlledWriter(sessionID: sessionID)?.session
-        )
-    }
-
-    static func startExpirySnapshot(
-        sessionID: UUID, live: AgentRunMCPSnapshot?, ownerSession: AgentTabSession?
-    ) -> AgentRunMCPSnapshot {
-        guard let live else { return .expired(sessionID: sessionID) }
-        if let session = ownerSession, let epoch = session.mcpControlContext?.currentEpoch {
-            let ownership = session.runState.isActive
-                ? session.activeRunOwnership
-                : session.lastTerminalCommitRevision?.ownership
-            // Preparation alone leaves prior-run IDs/text visible; only this turn's attempt owns them.
-            if ownership?.turnEpoch == epoch, live.runID != nil || !live.isStartupPendingForMCPWait {
-                return live
-            }
-        }
-        return AgentRunMCPSnapshot(
-            sessionID: live.sessionID, runID: nil, tabID: live.tabID, sessionName: live.sessionName,
-            agentRaw: live.agentRaw, agentDisplayName: live.agentDisplayName, modelRaw: live.modelRaw,
-            reasoningEffortRaw: live.reasoningEffortRaw, modelParameterSelections: live.modelParameterSelections,
-            status: .running, statusText: AgentRunMCPSnapshot.startupPendingStatusText,
-            latestAssistantPreview: live.latestAssistantPreview,
-            latestAssistantPreviewTotalCharacters: live.latestAssistantPreviewTotalCharacters,
-            interaction: live.interaction, hookGate: live.hookGate,
-            transcriptItemCount: live.transcriptItemCount, updatedAt: live.updatedAt,
-            parentSessionID: live.parentSessionID, failureReason: live.failureReason,
-            worktreeBindings: live.worktreeBindings, activeWorktreeMerges: live.activeWorktreeMerges,
-            worktreeBindingState: live.worktreeBindingState, parentIsWorktreeBound: live.parentIsWorktreeBound
         )
     }
 
@@ -415,9 +414,13 @@ struct AgentRunMCPToolService {
             await resolveSpawnParentSessionID(metadata, targetWindow)
         }
         let resolvedTabID = try resolveRequestedTabID(args)
-        let residentActivationTarget: MCPResidentTarget? = if let resolvedTabID,
-                                                              let existingID = agentModeVM.session(for: resolvedTabID, createIfNeeded: false)?.activeAgentSessionID
-        {
+        let existingSessionIDs: (activeSessionID: UUID?, parentSessionID: UUID?) =
+            if let resolvedTabID, let existingSession = agentModeVM.session(for: resolvedTabID, createIfNeeded: false) {
+                await AgentSessionMCPBridge.sessionActiveAndParentIDs(existingSession)
+            } else {
+                (nil, nil)
+            }
+        let residentActivationTarget: MCPResidentTarget? = if let existingID = existingSessionIDs.activeSessionID {
             // Spawn routing and workspace authority were validated above; retain that policy.
             try await agentModeVM.mcpPreflightResidentActivation(sessionID: existingID)
         } else {
@@ -441,7 +444,7 @@ struct AgentRunMCPToolService {
         }
 
         func requireWorkflow(_ role: AgentModelCatalog.TaskLabelKind?) throws {
-            let existingParent = resolvedTabID.flatMap { agentModeVM.session(for: $0, createIfNeeded: false)?.parentSessionID }
+            let existingParent = existingSessionIDs.parentSessionID
             if case let .unavailable(reason) = AgentWorkflowAvailability.current(
                 workflow, sessionPolicy: .init(taskLabelKind: role, isParented: spawnParentSessionID != nil || existingParent != nil, isMCPControlled: true)
             ) { throw MCPError.invalidRequest(reason.message) }
@@ -517,33 +520,41 @@ struct AgentRunMCPToolService {
         // anchor is never grafted. `nil` for every other caller, whose start is unchanged.
         let spawnAdmission = spawnParentSessionID == nil
             ? nil
-            : try DelegationSpawnAdmission.admitOrThrow(
+            : try await AgentSessionMCPBridge.delegationSpawnAdmit(
                 creatorSessionID: spawnParentSessionID,
                 target: agentModeVM.delegationSpawnTarget(tabID: resolvedTabID, creatorSessionID: spawnParentSessionID)
             )
-        defer { DelegationSpawnAdmission.finish(spawnAdmission) }
-        try requireWorkflow(selection.taskLabelKind)
-        let target = try await agentModeVM.mcpResolveOrCreateSessionTarget(
-            tabID: resolvedTabID,
-            sessionID: nil,
-            createIfNeeded: true,
-            sessionName: sessionName,
-            parentSessionID: spawnParentSessionID,
-            inheritWorktreeBindings: usesRoutedParentSource
-                ? false
-                : worktreeStartRequest.inheritsParentWorktreeBindings(for: resolvedTabID == nil ? .newSession : .existingSession),
-            expectedWorkspaceID: workspace.id
-        )
-        guard let targetSessionID = target.sessionID else {
-            await agentModeVM.mcpDiscardSessionTarget(target)
-            throw MCPError.internalError("agent_run.start target did not resolve a session ID.")
+        let target: AgentModeViewModel.MCPSessionTarget
+        let targetSessionID: UUID
+        do {
+            try requireWorkflow(selection.taskLabelKind)
+            let resolvedTarget = try await agentModeVM.mcpResolveOrCreateSessionTarget(
+                tabID: resolvedTabID,
+                sessionID: nil,
+                createIfNeeded: true,
+                sessionName: sessionName,
+                parentSessionID: spawnParentSessionID,
+                inheritWorktreeBindings: usesRoutedParentSource
+                    ? false
+                    : worktreeStartRequest.inheritsParentWorktreeBindings(for: resolvedTabID == nil ? .newSession : .existingSession),
+                expectedWorkspaceID: workspace.id
+            )
+            guard let resolvedTargetSessionID = resolvedTarget.sessionID else {
+                await agentModeVM.mcpDiscardSessionTarget(resolvedTarget)
+                throw MCPError.internalError("agent_run.start target did not resolve a session ID.")
+            }
+            await DelegationSpawnAdmission.stamp(
+                spawnAdmission, newSessionID: resolvedTargetSessionID, viewModel: agentModeVM,
+                creationHandle: resolvedTarget.creationHandle
+            )
+            // The new member is visible to the projector now; the reservation is not held through the run.
+            await AgentSessionMCPBridge.delegationSpawnFinish(spawnAdmission)
+            target = resolvedTarget
+            targetSessionID = resolvedTargetSessionID
+        } catch {
+            await AgentSessionMCPBridge.delegationSpawnFinish(spawnAdmission)
+            throw error
         }
-        await DelegationSpawnAdmission.stamp(
-            spawnAdmission, newSessionID: targetSessionID, viewModel: agentModeVM,
-            creationHandle: target.creationHandle
-        )
-        // The new member is visible to the projector now; the reservation is not held through the run.
-        DelegationSpawnAdmission.finish(spawnAdmission)
         #if DEBUG
             if worktreeStartupBenchmarkToken != nil {
                 do {

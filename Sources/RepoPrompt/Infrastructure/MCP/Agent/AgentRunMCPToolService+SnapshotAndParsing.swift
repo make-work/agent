@@ -10,7 +10,7 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 
 extension AgentRunMCPToolService {
-    func decoratedRunValue(
+    nonisolated func decoratedRunValue(
         snapshot: AgentRunMCPSnapshot,
         workflow: AgentWorkflowDefinition? = nil,
         delivery: AgentModeViewModel.MCPInstructionDispatch? = nil,
@@ -123,7 +123,7 @@ extension AgentRunMCPToolService {
         ])
     }
 
-    func metadataObject(
+    nonisolated func metadataObject(
         for snapshot: AgentRunMCPSnapshot,
         delivery: AgentModeViewModel.MCPInstructionDispatch?,
         wakeReason: AgentRunSessionStore.WakeReason?
@@ -147,16 +147,16 @@ extension AgentRunMCPToolService {
         return metadata.isEmpty ? nil : metadata
     }
 
-    func wakeReason(from object: [String: Value]) -> AgentRunSessionStore.WakeReason? {
+    nonisolated func wakeReason(from object: [String: Value]) -> AgentRunSessionStore.WakeReason? {
         guard let raw = object["_meta"]?.objectValue?["wake_reason"]?.stringValue else { return nil }
         return AgentRunSessionStore.WakeReason(rawValue: raw)
     }
 
-    func steeringMessage(from object: [String: Value]) -> String? {
+    nonisolated func steeringMessage(from object: [String: Value]) -> String? {
         object["wait"]?.objectValue?["steering_message"]?.stringValue
     }
 
-    func snapshot(from object: [String: Value]) throws -> AgentRunMCPSnapshot {
+    nonisolated func snapshot(from object: [String: Value]) throws -> AgentRunMCPSnapshot {
         guard let sessionIDRaw = object["session_id"]?.stringValue,
               let sessionID = UUID(uuidString: sessionIDRaw),
               let statusRaw = object["status"]?.stringValue,
@@ -233,7 +233,7 @@ extension AgentRunMCPToolService {
         )
     }
 
-    func modelParameterSelections(
+    nonisolated func modelParameterSelections(
         from agent: [String: Value]?
     ) throws -> [AgentRunMCPSnapshot.ModelParameterSelection] {
         guard let raw = agent?["model_parameters"] else { return [] }
@@ -262,7 +262,7 @@ extension AgentRunMCPToolService {
         }
     }
 
-    func hookGate(from object: [String: Value]) -> AgentRunMCPSnapshot.HookGate? {
+    nonisolated func hookGate(from object: [String: Value]) -> AgentRunMCPSnapshot.HookGate? {
         guard let statusRaw = object["status"]?.stringValue,
               let status = AgentRunMCPSnapshot.HookGate.Status(rawValue: statusRaw),
               let approvedHookCount = object["approved_hook_count"]?.intValue,
@@ -288,7 +288,7 @@ extension AgentRunMCPToolService {
         )
     }
 
-    func activeWorktreeMerges(from object: [String: Value]) throws -> [AgentSessionWorktreeMergeSummary] {
+    nonisolated func activeWorktreeMerges(from object: [String: Value]) throws -> [AgentSessionWorktreeMergeSummary] {
         guard let rawValue = object["active_worktree_merges"] else { return [] }
         guard let values = rawValue.arrayValue else {
             throw MCPError.internalError("Agent run snapshot active worktree merges were malformed.")
@@ -330,7 +330,7 @@ extension AgentRunMCPToolService {
         }
     }
 
-    func worktreeBindings(from object: [String: Value]) throws -> [AgentRunMCPSnapshot.WorktreeBinding] {
+    nonisolated func worktreeBindings(from object: [String: Value]) throws -> [AgentRunMCPSnapshot.WorktreeBinding] {
         if let rawValue = object["worktree_bindings"] {
             guard let values = rawValue.arrayValue else {
                 throw MCPError.internalError("Agent run snapshot worktree bindings were malformed.")
@@ -352,7 +352,7 @@ extension AgentRunMCPToolService {
         return []
     }
 
-    func worktreeBinding(from object: [String: Value]) -> AgentRunMCPSnapshot.WorktreeBinding? {
+    nonisolated func worktreeBinding(from object: [String: Value]) -> AgentRunMCPSnapshot.WorktreeBinding? {
         guard let id = object["id"]?.stringValue,
               let repositoryID = object["repository_id"]?.stringValue,
               let repoKey = object["repo_key"]?.stringValue,
@@ -384,7 +384,7 @@ extension AgentRunMCPToolService {
         )
     }
 
-    func interaction(from object: [String: Value]) throws -> AgentRunMCPSnapshot.Interaction {
+    nonisolated func interaction(from object: [String: Value]) throws -> AgentRunMCPSnapshot.Interaction {
         guard let idRaw = object["id"]?.stringValue,
               let id = UUID(uuidString: idRaw),
               let kindRaw = object["kind"]?.stringValue,
@@ -458,7 +458,7 @@ extension AgentRunMCPToolService {
         )
     }
 
-    func interactionOptions(
+    nonisolated func interactionOptions(
         from value: Value?
     ) throws -> [AgentRunMCPSnapshot.Interaction.Option] {
         guard let value else { return [] }
@@ -478,7 +478,7 @@ extension AgentRunMCPToolService {
         }
     }
 
-    func optionalString(in object: [String: Value], key: String) throws -> String? {
+    nonisolated func optionalString(in object: [String: Value], key: String) throws -> String? {
         guard let value = object[key] else { return nil }
         if case .null = value {
             return nil
@@ -489,7 +489,7 @@ extension AgentRunMCPToolService {
         return string
     }
 
-    func optionalBool(in object: [String: Value], key: String) throws -> Bool? {
+    nonisolated func optionalBool(in object: [String: Value], key: String) throws -> Bool? {
         guard let value = object[key] else { return nil }
         guard let bool = value.boolValue else {
             throw MCPError.internalError("Agent run snapshot interaction contained a malformed boolean field.")
@@ -497,7 +497,7 @@ extension AgentRunMCPToolService {
         return bool
     }
 
-    func nullableBool(in object: [String: Value], key: String) throws -> Bool? {
+    nonisolated func nullableBool(in object: [String: Value], key: String) throws -> Bool? {
         guard let value = object[key] else { return nil }
         if case .null = value {
             return nil
@@ -538,15 +538,16 @@ extension AgentRunMCPToolService {
         guard let refusalError = agentModeVM.workspaceActivationRefusalMCPError(
             expectedWorkspaceID: expectedWorkspaceID
         ) else { return }
-        let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
-        if let registration = runtime.registration(sessionID: sessionID) {
-            if await AgentRunSessionStore.snapshot(for: registration) != nil
-                || runtime.mcpSnapshot(registration: registration) != nil
-            {
+        let check = await AgentSessionMCPBridge.mcpRuntimeAdoptionCheck(
+            sessionID: sessionID,
+            localScope: agentModeVM.runtimeSessionStore
+        )
+        if let registration = check.registration {
+            if check.hasLiveSnapshot || await AgentRunSessionStore.snapshot(for: registration) != nil {
                 return
             }
         }
-        if case .unavailable = runtime.controlRead(sessionID: sessionID) {
+        if check.isControlReadUnavailable {
             return
         }
         throw refusalError
@@ -557,41 +558,27 @@ extension AgentRunMCPToolService {
         registration suppliedRegistration: AgentRunSessionStore.Registration? = nil,
         agentModeVM: AgentModeViewModel
     ) async -> AgentRunMCPSnapshot {
-        let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
-        return await currentSnapshot(sessionID: sessionID, registration: suppliedRegistration, runtime: runtime) {
-            await currentSnapshotProvider?(sessionID, agentModeVM)
-        }
+        let provided = currentSnapshotProvider
+        return await AgentSessionMCPBridge.currentSnapshotAsync(
+            sessionID: sessionID,
+            registration: suppliedRegistration,
+            localScope: agentModeVM.runtimeSessionStore,
+            providedSnapshot: provided.map { provider in { await provider(sessionID, agentModeVM) } }
+        )
     }
 
     func currentSnapshot(
         sessionID: UUID,
         registration suppliedRegistration: AgentRunSessionStore.Registration? = nil,
         runtime: AgentSessionMCPRuntime,
-        providedSnapshot: (@MainActor () async -> AgentRunMCPSnapshot?)? = nil
+        providedSnapshot: (@Sendable () async -> AgentRunMCPSnapshot?)? = nil
     ) async -> AgentRunMCPSnapshot {
-        let registration = suppliedRegistration ?? runtime.registration(sessionID: sessionID)
-        let storedSnapshot: AgentRunMCPSnapshot? = if let registration {
-            await AgentRunSessionStore.snapshot(for: registration)
-        } else {
-            nil
-        }
-        if let storedSnapshot, storedSnapshot.status.isTerminal {
-            return storedSnapshot
-        }
-        if let providedSnapshot = await providedSnapshot?() {
-            return providedSnapshot
-        }
-        guard let registration else {
-            return unavailableControlReadSnapshot(sessionID: sessionID, runtime: runtime)
-                ?? Self.agentRunExpiredSnapshot(sessionID: sessionID)
-        }
-        if let liveSnapshot = runtime.mcpSnapshot(registration: registration) {
-            return liveSnapshot
-        }
-        if let storedSnapshot {
-            return storedSnapshot
-        }
-        return Self.agentRunExpiredSnapshot(sessionID: sessionID)
+        await AgentSessionMCPBridge.currentSnapshotAsync(
+            sessionID: sessionID,
+            registration: suppliedRegistration,
+            runtime: runtime,
+            providedSnapshot: providedSnapshot
+        )
     }
 
     func resolveSessionID(reference: String?, workspace: WorkspaceModel, agentModeVM: AgentModeViewModel) async throws -> UUID? {
@@ -612,7 +599,7 @@ extension AgentRunMCPToolService {
         return workflow
     }
 
-    func resolveMessage(_ value: Value?, name: String) throws -> String {
+    nonisolated func resolveMessage(_ value: Value?, name: String) throws -> String {
         let message = normalizedString(value) ?? ""
         guard !message.isEmpty else {
             throw MCPError.invalidParams("\(name) is required.")
@@ -636,7 +623,7 @@ extension AgentRunMCPToolService {
 
     /// Wait controls belong to `agent_run`, not to the answer. They are checked before anything is
     /// applied, so a malformed wait never consumes the pending prompt.
-    static func parseRunResponse(
+    nonisolated static func parseRunResponse(
         args: [String: Value]
     ) throws -> (payload: AgentModeViewModel.MCPInteractionResponsePayload, wait: RespondWait) {
         let requested = AgentMCPToolHelpers.parseBool(args["wait"])
@@ -661,7 +648,7 @@ extension AgentRunMCPToolService {
     }
 
     /// Shared with `agent_session_link respond`, so both surfaces accept exactly the same answers.
-    static func parseResponsePayload(args: [String: Value]) throws -> AgentModeViewModel.MCPInteractionResponsePayload {
+    nonisolated static func parseResponsePayload(args: [String: Value]) throws -> AgentModeViewModel.MCPInteractionResponsePayload {
         let parsedAnswers: ParsedAnswers = if let rawAnswers = args["answers"] {
             try parseAnswers(rawAnswers)
         } else {
@@ -722,7 +709,7 @@ extension AgentRunMCPToolService {
         )
     }
 
-    static func parseAgentJSONObject(_ value: Value?, name: String) throws -> [String: AgentJSONValue] {
+    nonisolated static func parseAgentJSONObject(_ value: Value?, name: String) throws -> [String: AgentJSONValue] {
         guard let value else { return [:] }
         guard let object = value.objectValue else {
             throw MCPError.invalidParams("\(name) must be an object.")
@@ -732,7 +719,7 @@ extension AgentRunMCPToolService {
         }
     }
 
-    static func agentJSONValue(from value: Value) throws -> AgentJSONValue {
+    nonisolated static func agentJSONValue(from value: Value) throws -> AgentJSONValue {
         switch value {
         case .null:
             return .null
@@ -755,7 +742,7 @@ extension AgentRunMCPToolService {
         }
     }
 
-    private static func parseAnswers(_ value: Value) throws -> ParsedAnswers {
+    nonisolated private static func parseAnswers(_ value: Value) throws -> ParsedAnswers {
         guard let object = value.objectValue else {
             throw MCPError.invalidParams("answers must be an object keyed by question ID.")
         }
@@ -796,7 +783,7 @@ extension AgentRunMCPToolService {
         )
     }
 
-    static func parseAnswerValue(_ value: Value, questionID: String) throws -> AgentAskUserAnswer {
+    nonisolated static func parseAnswerValue(_ value: Value, questionID: String) throws -> AgentAskUserAnswer {
         if let answer = value.stringValue {
             return AgentAskUserAnswer(
                 answers: [answer],
@@ -851,7 +838,7 @@ extension AgentRunMCPToolService {
         )
     }
 
-    static func parseOptionalAnswerStrings(_ value: Value?, name: String) throws -> [String]? {
+    nonisolated static func parseOptionalAnswerStrings(_ value: Value?, name: String) throws -> [String]? {
         guard let value else { return nil }
         if let answer = value.stringValue {
             return [answer]
@@ -862,7 +849,7 @@ extension AgentRunMCPToolService {
         return try parseAnswerStringArray(answerArray, name: name)
     }
 
-    static func parseAnswerStringArray(_ values: [Value], name: String) throws -> [String] {
+    nonisolated static func parseAnswerStringArray(_ values: [Value], name: String) throws -> [String] {
         try values.map { element -> String in
             guard let text = element.stringValue else {
                 throw MCPError.invalidParams("\(name) must contain only strings.")
@@ -871,7 +858,7 @@ extension AgentRunMCPToolService {
         }
     }
 
-    static func payloadNormalizedString(_ value: Value?) -> String? {
+    nonisolated static func payloadNormalizedString(_ value: Value?) -> String? {
         let trimmed = value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
     }
@@ -962,7 +949,7 @@ extension AgentRunMCPToolService {
         }
     }
 
-    static func parseSessionIDArray(_ args: [String: Value]) throws -> [String] {
+    nonisolated static func parseSessionIDArray(_ args: [String: Value]) throws -> [String] {
         if AgentMCPToolHelpers.normalizedString(args["session_id"]) != nil {
             throw MCPError.invalidParams("Specify either session_id or session_ids, not both.")
         }
@@ -1003,26 +990,26 @@ extension AgentRunMCPToolService {
         return resolved
     }
 
-    func requireUUID(_ value: Value?, name: String) throws -> UUID {
+    nonisolated func requireUUID(_ value: Value?, name: String) throws -> UUID {
         guard let raw = normalizedString(value), let uuid = UUID(uuidString: raw) else {
             throw MCPError.invalidParams("\(name) must be a UUID string.")
         }
         return uuid
     }
 
-    func requireNonEmptyString(_ value: Value?, name: String) throws -> String {
+    nonisolated func requireNonEmptyString(_ value: Value?, name: String) throws -> String {
         guard let normalized = normalizedString(value), !normalized.isEmpty else {
             throw MCPError.invalidParams("\(name) is required.")
         }
         return normalized
     }
 
-    func normalizedString(_ value: Value?) -> String? {
+    nonisolated func normalizedString(_ value: Value?) -> String? {
         let trimmed = value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    func parseBool(_ value: Value?) -> Bool? {
+    nonisolated func parseBool(_ value: Value?) -> Bool? {
         switch value {
         case let .bool(boolValue):
             boolValue
@@ -1046,11 +1033,11 @@ extension AgentRunMCPToolService {
         }
     }
 
-    static let timestampFormatter: ISO8601DateFormatter = {
+    nonisolated static var timestampFormatter: ISO8601DateFormatter {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
-    }()
+    }
 }
 
 private extension AgentRunSessionStore.WakeReason {
