@@ -120,3 +120,208 @@ final class OptionalFeatureLaunchTests: XCTestCase {
         Dictionary(uniqueKeysWithValues: OptionalFeature.allCases.map { ($0, isOn) })
     }
 }
+
+@MainActor
+final class AgentsMapLiveStateProjectionTests: XCTestCase {
+    private func makeTempDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AgentsMapLiveStateProjectionTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    func testAtomicSchemaEncodingAndExplicitNulls() async throws {
+        let dir = try makeTempDirectory()
+        let fileURL = dir.appendingPathComponent("AgentsMap/live-state.json")
+        let epoch = UUID()
+        let fixedNow = Date(timeIntervalSince1970: 1_766_650_000.123)
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let turnID = UUID()
+
+        let writer = AgentsMapLiveStateProjection(
+            fileURL: fileURL,
+            appEpoch: epoch,
+            pid: 4242,
+            now: { fixedNow },
+            registerAsActive: false,
+            captureSnapshot: { nil }
+        )
+
+        let windowEntry = AgentsMapLiveStateProjection.WindowEntry(
+            workspaceID: workspaceID.uuidString,
+            workspaceName: "Demo",
+            primaryRepoPath: "/tmp/demo",
+            isSystemWorkspace: false,
+            isWindowless: true,
+            activeTabID: nil,
+            activeSessionID: nil
+        )
+        let sessionEntry = AgentsMapLiveStateProjection.SessionEntry(
+            workspaceID: workspaceID.uuidString,
+            tabID: tabID.uuidString,
+            name: "Worker",
+            runState: AgentSessionRunState.idle.rawValue,
+            hasPendingInteraction: false,
+            pendingKind: nil,
+            currentStep: nil,
+            contextUsed: 12000,
+            contextLimit: 200_000,
+            lastTurnID: turnID.uuidString,
+            lastReplyAt: AgentsMapLiveStateProjection.formatISO8601UTC(fixedNow),
+            agentKind: AgentProviderKind.claudeCode.rawValue,
+            agentModel: "claude-sonnet-4-6",
+            agentReasoningEffort: "high"
+        )
+        let content = AgentsMapLiveStateProjection.Content(
+            windows: [windowEntry],
+            sessions: [sessionID.uuidString: sessionEntry]
+        )
+
+        let wroteFirst = await writer.writeIfChanged(content)
+        XCTAssertTrue(wroteFirst)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Identical semantic content performs zero disk writes even if clock advances.
+        let wroteSecond = await writer.writeIfChanged(content)
+        XCTAssertFalse(wroteSecond)
+        let writeCount = await writer.recordedWriteCount()
+        XCTAssertEqual(writeCount, 1)
+
+        let data = try Data(contentsOf: fileURL)
+        let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(raw["version"] as? Int, 1)
+        XCTAssertEqual(raw["app_epoch"] as? String, epoch.uuidString)
+        XCTAssertEqual(raw["pid"] as? Int, 4242)
+        XCTAssertEqual(raw["updated_at"] as? String, "2025-12-25T08:06:40.123Z")
+
+        let windows = try XCTUnwrap(raw["windows"] as? [[String: Any]])
+        XCTAssertEqual(windows.count, 1)
+        let win = windows[0]
+        XCTAssertEqual(win["workspace_id"] as? String, workspaceID.uuidString)
+        XCTAssertEqual(win["workspace_name"] as? String, "Demo")
+        XCTAssertEqual(win["primary_repo_path"] as? String, "/tmp/demo")
+        XCTAssertEqual(win["is_system_workspace"] as? Bool, false)
+        XCTAssertEqual(win["is_windowless"] as? Bool, true)
+        XCTAssertTrue(win["active_tab_id"] is NSNull)
+        XCTAssertTrue(win["active_session_id"] is NSNull)
+
+        let sessions = try XCTUnwrap(raw["sessions"] as? [String: [String: Any]])
+        let session = try XCTUnwrap(sessions[sessionID.uuidString])
+        XCTAssertEqual(session["workspace_id"] as? String, workspaceID.uuidString)
+        XCTAssertEqual(session["tab_id"] as? String, tabID.uuidString)
+        XCTAssertEqual(session["name"] as? String, "Worker")
+        XCTAssertEqual(session["run_state"] as? String, "idle")
+        XCTAssertEqual(session["has_pending_interaction"] as? Bool, false)
+        XCTAssertTrue(session["pending_kind"] is NSNull)
+        XCTAssertTrue(session["current_step"] is NSNull)
+        XCTAssertEqual(session["context_used"] as? Int, 12000)
+        XCTAssertEqual(session["context_limit"] as? Int, 200_000)
+        XCTAssertEqual(session["last_turn_id"] as? String, turnID.uuidString)
+        XCTAssertEqual(session["last_reply_at"] as? String, "2025-12-25T08:06:40.123Z")
+        XCTAssertEqual(session["agent_kind"] as? String, AgentProviderKind.claudeCode.rawValue)
+        XCTAssertEqual(session["agent_model"] as? String, "claude-sonnet-4-6")
+        XCTAssertEqual(session["agent_reasoning_effort"] as? String, "high")
+    }
+
+    func testSessionEntryNeverLeaksTranscriptBodyOrDraftTextAndNullsIdleStep() async throws {
+        let dir = try makeTempDirectory()
+        let fileURL = dir.appendingPathComponent("AgentsMap/live-state.json")
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let turnID = UUID()
+        let replyDate = Date(timeIntervalSince1970: 1_766_650_100)
+        let secretUserText = "TOP_SECRET_USER_PROMPT_BODY_9911"
+        let secretAssistantText = "TOP_SECRET_ASSISTANT_REPLY_BODY_8822"
+        let secretDraftText = "TOP_SECRET_UNSENT_DRAFT_7733"
+
+        let session = AgentTabSession(tabID: tabID)
+        session.selectedAgent = .codexExec
+        session.selectedModelRaw = "gpt-5.4"
+        session.selectedReasoningEffortRaw = "high"
+        session.draftText = secretDraftText
+        session.items = [
+            .user(secretUserText, sequenceIndex: 0),
+            AgentChatItem(timestamp: replyDate, kind: .assistant, text: secretAssistantText, sequenceIndex: 1)
+        ]
+        session.transcript = AgentTranscript(turns: [
+            AgentTranscriptTurn(id: turnID, startedAt: replyDate, lastActivityAt: replyDate, completedAt: replyDate)
+        ])
+        session.contextUsageSnapshot = ContextUsageSnapshot(
+            used: 4096,
+            window: 128_000,
+            confidence: .exact,
+            source: .codexNativeUsage
+        )
+        session.runState = .running
+        _ = session.setRunningStatus("Running tool\nread_file\tfoo.swift", source: .transport)
+
+        let runningEntry = WindowStatesManager.makeAgentsMapLiveStateSessionEntry(
+            session: session,
+            workspaceID: workspaceID,
+            name: "Alpha"
+        )
+        XCTAssertEqual(runningEntry.runState, "running")
+        XCTAssertEqual(runningEntry.currentStep, "Running tool read_file foo.swift")
+        XCTAssertEqual(runningEntry.contextUsed, 4096)
+        XCTAssertEqual(runningEntry.contextLimit, 128_000)
+        XCTAssertEqual(runningEntry.lastTurnID, turnID.uuidString)
+        XCTAssertEqual(runningEntry.lastReplyAt, AgentsMapLiveStateProjection.formatISO8601UTC(replyDate))
+
+        let writer = AgentsMapLiveStateProjection(
+            fileURL: fileURL,
+            appEpoch: UUID(),
+            pid: 100,
+            registerAsActive: false,
+            captureSnapshot: { nil }
+        )
+        _ = await writer.writeIfChanged(.init(windows: [], sessions: [UUID().uuidString: runningEntry]))
+        let jsonText = try String(contentsOf: fileURL, encoding: .utf8)
+        XCTAssertFalse(jsonText.contains(secretUserText))
+        XCTAssertFalse(jsonText.contains(secretAssistantText))
+        XCTAssertFalse(jsonText.contains(secretDraftText))
+
+        // Once idle, current_step must become nil even if stale runningStatusText remained set.
+        session.runState = .idle
+        let idleEntry = WindowStatesManager.makeAgentsMapLiveStateSessionEntry(
+            session: session,
+            workspaceID: workspaceID,
+            name: "Alpha"
+        )
+        XCTAssertNil(idleEntry.currentStep)
+    }
+
+    func testProjectionLifecycleDebouncesDeduplicatesAndStopsCleanly() async throws {
+        let dir = try makeTempDirectory()
+        let sessionURL = dir.appendingPathComponent("windowSessions.json")
+        let liveStateURL = dir.appendingPathComponent("AgentsMap/live-state.json")
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: sessionURL)
+        let projection = AgentsMapLiveStateProjection(
+            fileURL: liveStateURL,
+            debounceNanoseconds: 20_000_000,
+            registerAsActive: false,
+            captureSnapshot: { [weak manager] in
+                await manager?.captureAgentsMapLiveStateContent()
+            }
+        )
+
+        projection.start()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let countAfterStart = await projection.recordedWriteCount()
+        XCTAssertEqual(countAfterStart, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: liveStateURL.path))
+
+        // Repeated dirty signals with unchanged state produce zero extra disk writes.
+        projection.markDirty()
+        projection.markDirty()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let countAfterNoOp = await projection.recordedWriteCount()
+        XCTAssertEqual(countAfterNoOp, 1)
+
+        projection.freezeForTermination()
+        let flushedAfterFreeze = await projection.flushNow()
+        XCTAssertFalse(flushedAfterFreeze)
+    }
+}

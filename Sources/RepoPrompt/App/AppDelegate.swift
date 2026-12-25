@@ -36,6 +36,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     private var remoteGatewayController: RemoteGatewayController?
     private var spotlightWindowIndexer: SpotlightWindowIndexer?
     private var spotlightRemoval: Task<Void, Never>?
+    private var agentsMapLiveStateProjection: AgentsMapLiveStateProjection?
+    private var agentsMapLiveStateObservations: Set<AnyCancellable> = []
     private lazy var optionalFeatures = OptionalFeatureReconciler(settings: .shared, manager: .shared, workers: [
         .mobileRemote: .init(start: { [unowned self] in startRemoteGateway() }, stop: { [unowned self] in
             remoteGatewayController?.stop()
@@ -257,6 +259,16 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         startGlobalMCPServiceRegistration()
         optionalFeatures.start()
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
+            let manager = WindowStatesManager.shared
+            let liveStateProjection = AgentsMapLiveStateProjection { [weak manager] in
+                await manager?.captureAgentsMapLiveStateContent()
+            }
+            agentsMapLiveStateProjection = liveStateProjection
+            agentsMapLiveStateObservations = manager.observeAgentsMapLiveStateChanges { [weak liveStateProjection] in
+                liveStateProjection?.markDirty()
+            }
+            liveStateProjection.start()
+
             // Request notification authorization
             Task {
                 await NotificationService.shared.requestAuthorization()
@@ -387,6 +399,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
         AppDeepLinkRouter.shared.cancelSpotlightNavigation()
         spotlightWindowIndexer?.freezeForTermination()
+        agentsMapLiveStateObservations.removeAll()
+        agentsMapLiveStateProjection?.freezeForTermination()
         remoteGatewayController?.stop()
     }
 
@@ -436,6 +450,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
         AppDeepLinkRouter.shared.cancelSpotlightNavigation()
         spotlightWindowIndexer?.freezeForTermination()
+        agentsMapLiveStateObservations.removeAll()
+        agentsMapLiveStateProjection?.freezeForTermination()
         remoteGatewayController?.stop()
     }
 

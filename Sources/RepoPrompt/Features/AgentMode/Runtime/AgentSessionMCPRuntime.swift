@@ -551,7 +551,8 @@ final class AgentSessionMCPRuntime {
         session.mcpStateObservationCancellable?.cancel()
         let publishers: [AnyPublisher<Void, Never>] = [
             session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$runningStatusText.map { _ in () }.eraseToAnyPublisher()
+            session.$runningStatusText.map { _ in () }.eraseToAnyPublisher(),
+            session.$contextUsageSnapshot.map { _ in () }.eraseToAnyPublisher()
         ] + session.interactionStatePublishers(includeHookGate: true) + [
             session.$items.map { _ in () }.eraseToAnyPublisher()
         ]
@@ -1231,6 +1232,7 @@ final class AgentSessionMCPRuntime {
         for session: AgentTabSession,
         store: DomainAgentRunSessionStore = AgentRunSessionStore.shared
     ) {
+        AgentsMapLiveStateProjection.noteSessionStateChanged()
         guard let publish = observedStatePublication(for: session, store: store) else { return }
         Task { await publish() }
     }
