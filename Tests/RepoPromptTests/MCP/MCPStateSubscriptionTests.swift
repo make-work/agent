@@ -1107,14 +1107,14 @@ final class MCPStateSubscriptionTests: XCTestCase {
             XCTAssertEqual(applied.outcome, "applied")
             let boundContext = await manager.workflowPromptContext(for: connectionID)
             let agent = try XCTUnwrap(boundContext)
-            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: agent).map(\.name), ["rp-reminder"])
-            XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: agent))
+            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: agent).map(\.name), [RepoPromptWorkflowID.reminder.commandName])
+            XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.build.commandName, arguments: nil, agent: agent))
             let external = await manager.workflowPromptContext(for: UUID())
             XCTAssertNil(external)
-            XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: external).contains { $0.name == "rp-build" })
-            let mcpBuild = try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: external)
+            XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: external).contains { $0.name == RepoPromptWorkflowID.build.commandName })
+            let mcpBuild = try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.build.commandName, arguments: nil, agent: external)
             let allowed = MCPPromptRegistry.AgentContext(support: .unrestricted, sessionPolicy: .init(), disabledTools: [], mcpEnabled: true)
-            let agentBuild = try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: allowed)
+            let agentBuild = try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.build.commandName, arguments: nil, agent: allowed)
             guard case let .text(externalText) = mcpBuild.messages.first?.content,
                   case let .text(agentText) = agentBuild.messages.first?.content else { return XCTFail("Missing Build prompt") }
             XCTAssertTrue(externalText.contains("oracle_send"))
@@ -1136,7 +1136,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
             let retiringContext = await manager.workflowPromptContext(for: connectionID)
             let retiringAgent = try XCTUnwrap(retiringContext)
             XCTAssertEqual(retiringAgent.support, .none)
-            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: retiringAgent).map(\.name), ["rp-reminder"])
+            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: retiringAgent).map(\.name), [RepoPromptWorkflowID.reminder.commandName])
 
             route.closeDomainAdmission()
             let closed = await manager.resolvedRouteToolSupport(forConnection: UUID(), windowID: route.identity.routeID)
@@ -1155,9 +1155,9 @@ final class MCPStateSubscriptionTests: XCTestCase {
         let restricted = MCPPromptRegistry.AgentContext(
             support: support, sessionPolicy: policy, disabledTools: [MCPWindowToolName.fileActions], mcpEnabled: true
         )
-        let agentPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil, agent: agent)
-        let restrictedPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil, agent: restricted)
-        let externalPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil)
+        let agentPrompt = try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.orchestrate.commandName, arguments: nil, agent: agent)
+        let restrictedPrompt = try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.orchestrate.commandName, arguments: nil, agent: restricted)
+        let externalPrompt = try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.orchestrate.commandName, arguments: nil)
         guard case let .text(agentText) = agentPrompt.messages.first?.content,
               case let .text(restrictedText) = restrictedPrompt.messages.first?.content,
               case let .text(externalText) = externalPrompt.messages.first?.content else { return XCTFail("Missing Orchestrate prompt") }

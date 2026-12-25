@@ -1164,7 +1164,7 @@ import XCTest
             XCTAssertEqual(shared.writer.promptManager.activeComposeTabID, foreground.id)
             let registry = WindowStatesManager.shared
             let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: fixture.runtime.workspaceStore)
-            let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(fixture.workspaceID)&session_id=\(shared.session)&window_id=\(fixture.window.windowID)"))
+            let url = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(fixture.workspaceID)&session_id=\(shared.session)&window_id=\(fixture.window.windowID)"))
             await router.route(url: url)
             XCTAssertEqual(shared.writer.promptManager.activeComposeTabID, shared.tab)
             XCTAssertNil(fixture.window.agentModeViewModel.sessions[shared.tab])

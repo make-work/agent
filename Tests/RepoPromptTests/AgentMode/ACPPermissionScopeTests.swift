@@ -10,6 +10,8 @@ import RepoPromptSettingsCore
 import XCTest
 
 final class ACPPermissionScopeTests: XCTestCase {
+    private let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
+
     func testOrdinaryApproveNeverSelectsAnAlwaysGrantForGenericProviders() async throws {
         for providerID: ACPProviderID in [.openCode, .cursor] {
             for optionID in ["allow_always", "always", "opaque-always", "once", "allow_once"] {
@@ -145,17 +147,17 @@ final class ACPPermissionScopeTests: XCTestCase {
 
     func testUnattestedRepoPromptLabelsAlwaysRequireManualApproval() async throws {
         let toolCalls = [
-            #"{"toolCallId":"tool-1","title":"mcp__RepoPromptCE__git","kind":"other"}"#,
-            #"{"toolCallId":"tool-1","title":"RepoPromptCE_read_file"}"#,
-            #"{"toolCallId":"tool-1","name":"mcp__RepoPromptCE__git","kind":"other"}"#,
-            #"{"toolCallId":"tool-1","title":"git","server":"RepoPromptCE","kind":"other"}"#,
-            #"{"toolCallId":"tool-1","title":"mcp__RepoPromptCE__git","server":"OtherServer","kind":"other"}"#,
-            #"{"toolCallId":"tool-1","title":"mcp__RepoPromptCE__git","kind":"edit"}"#,
-            #"{"toolCallId":"tool-1","title":"Shell","kind":"execute","rawInput":{"server":"RepoPromptCE","name":"git"}}"#,
-            #"{"toolCallId":"tool-1","title":"mcp__RepoPromptCE__git","_meta":{"cognition.ai/toolName":"mcp__OtherServer__git"}}"#,
-            #"{"toolCallId":"tool-1","title":"Calling git","_meta":{"cognition.ai/toolName":"mcp__RepoPromptCE__git"}}"#,
-            #"{"toolCallId":"tool-1","name":"mcp__RepoPromptCE__git","server":"RepoPromptCE","_meta":{"cognition.ai/toolName":"mcp__RepoPromptCE__unknown_tool"}}"#,
-            #"{"toolCallId":"tool-1","title":"git (RepoPromptCE MCP Server)","_meta":{"cognition.ai/toolName":"mcp__RepoPromptCE__foreign__git"}}"#
+            #"{"toolCallId":"tool-1","title":"mcp__\#(ownServer)__git","kind":"other"}"#,
+            #"{"toolCallId":"tool-1","title":"\#(ownServer)_read_file"}"#,
+            #"{"toolCallId":"tool-1","name":"mcp__\#(ownServer)__git","kind":"other"}"#,
+            #"{"toolCallId":"tool-1","title":"git","server":"\#(ownServer)","kind":"other"}"#,
+            #"{"toolCallId":"tool-1","title":"mcp__\#(ownServer)__git","server":"OtherServer","kind":"other"}"#,
+            #"{"toolCallId":"tool-1","title":"mcp__\#(ownServer)__git","kind":"edit"}"#,
+            #"{"toolCallId":"tool-1","title":"Shell","kind":"execute","rawInput":{"server":"\#(ownServer)","name":"git"}}"#,
+            #"{"toolCallId":"tool-1","title":"mcp__\#(ownServer)__git","_meta":{"cognition.ai/toolName":"mcp__OtherServer__git"}}"#,
+            #"{"toolCallId":"tool-1","title":"Calling git","_meta":{"cognition.ai/toolName":"mcp__\#(ownServer)__git"}}"#,
+            #"{"toolCallId":"tool-1","name":"mcp__\#(ownServer)__git","server":"\#(ownServer)","_meta":{"cognition.ai/toolName":"mcp__\#(ownServer)__unknown_tool"}}"#,
+            #"{"toolCallId":"tool-1","title":"git (\#(ownServer) MCP Server)","_meta":{"cognition.ai/toolName":"mcp__\#(ownServer)__foreign__git"}}"#
         ]
         for providerID: ACPProviderID in [.openCode, .cursor, .antigravity, .grokBuild, .devin] {
             for toolCall in toolCalls {
@@ -167,7 +169,7 @@ final class ACPPermissionScopeTests: XCTestCase {
     }
 
     func testAutomaticSelectionsRequireGenuineOneTimeOptions() async throws {
-        let toolCall = #"{"toolCallId":"tool-1","_meta":{"cognition.ai/toolName":"mcp__RepoPromptCE__git"}}"#
+        let toolCall = #"{"toolCallId":"tool-1","_meta":{"cognition.ai/toolName":"mcp__\#(ownServer)__git"}}"#
         let invalidOptions = [
             ["optionId": "allow_once", "kind": "allow_always"],
             ["optionId": "always", "kind": "allow_once"],

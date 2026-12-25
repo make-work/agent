@@ -7,7 +7,9 @@ import XCTest
 final class CodexNativeSessionControllerInterruptTests: XCTestCase {
     func testNativeDeveloperNoteMatchesApprovedBytes() throws {
         let fixture = try XCTUnwrap(Bundle.module.url(forResource: "CodexNativeDeveloperNote", withExtension: "txt"))
-        XCTAssertEqual(Data(AgentModePrompts.codexNativeDeveloperNote().utf8), try Data(contentsOf: fixture))
+        let approved = try String(contentsOf: fixture, encoding: .utf8)
+            .replacingOccurrences(of: "RepoPromptCE", with: MCPIntegrationHelper.repoPromptMCPServerName)
+        XCTAssertEqual(Data(AgentModePrompts.codexNativeDeveloperNote().utf8), Data(approved.utf8))
     }
 
     func testThreadBindingsKeepBaseAndDeveloperInstructionsSeparate() async throws {
@@ -78,9 +80,11 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
 }
 
 final class CodexMCPDiscoveryPolicyTests: XCTestCase {
+    private let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
+
     /// Pure configuration tests: no controller/provider factory or process is reachable.
     func testOnlyRepoPromptIsRequiredWithoutChangingThirdPartyEnablement() {
-        let entries = ["RepoPromptCE", "Selected", "Disabled"].map {
+        let entries = [ownServer, "Selected", "Disabled"].map {
             MCPIntegrationHelper.CodexServerEntry(rawName: $0, normalizedName: $0, cliPathComponent: $0)
         }
         for suppressThirdParty in [false, true] {
@@ -91,8 +95,8 @@ final class CodexMCPDiscoveryPolicyTests: XCTestCase {
                 computerUseEnabled: false
             )
             XCTAssertEqual(overrides.count, 4)
-            XCTAssertEqual(overrides["mcp_servers.RepoPromptCE.enabled"] as? Bool, true)
-            XCTAssertEqual(overrides["mcp_servers.RepoPromptCE.required"] as? Bool, true)
+            XCTAssertEqual(overrides["mcp_servers.\(ownServer).enabled"] as? Bool, true)
+            XCTAssertEqual(overrides["mcp_servers.\(ownServer).required"] as? Bool, true)
             XCTAssertEqual(overrides["mcp_servers.Selected.enabled"] as? Bool, !suppressThirdParty)
             XCTAssertEqual(overrides["mcp_servers.Disabled.enabled"] as? Bool, false)
             XCTAssertNil(overrides["mcp_servers.Selected.required"])
@@ -108,8 +112,8 @@ final class CodexMCPDiscoveryPolicyTests: XCTestCase {
             computerUseEnabled: false
         )
         XCTAssertEqual(overrides.count, 2)
-        XCTAssertEqual(overrides["mcp_servers.RepoPromptCE.enabled"] as? Bool, true)
-        XCTAssertEqual(overrides["mcp_servers.RepoPromptCE.required"] as? Bool, true)
+        XCTAssertEqual(overrides["mcp_servers.\(ownServer).enabled"] as? Bool, true)
+        XCTAssertEqual(overrides["mcp_servers.\(ownServer).required"] as? Bool, true)
     }
 }
 

@@ -1523,12 +1523,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
         let cases: [(String?, String, Bool, Bool)] = [
-            ("RepoPromptCE", "apply_edits", true, true),
+            (MCPIntegrationHelper.repoPromptMCPServerName, "apply_edits", true, true),
             ("computer-use", "apply_edits", true, true),
             ("computer-use", "apply_edits", false, false),
-            ("NotRepoPromptCE", "mcp__RepoPromptCE__apply_edits", false, true),
+            ("Not\(MCPIntegrationHelper.repoPromptMCPServerName)", "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__apply_edits", false, true),
             (nil, "apply_edits", false, true),
-            ("RepoPromptCE", "mcp__OtherServer__apply_edits", false, true)
+            (MCPIntegrationHelper.repoPromptMCPServerName, "mcp__OtherServer__apply_edits", false, true)
         ]
         for (server, tool, autoApproved, fullAccess) in cases {
             let fixture = makeFixture([])
@@ -4640,7 +4640,7 @@ extension CodexResumeWedgeCommitTests {
                     await f.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "request-turn"), session: f.session, sourceController: current)
                     if scope != "no-request" {
                         var params: [String: CodexJSONValue] = [
-                            "serverName": .string("RepoPromptCE"), "toolName": .string("apply_edits"),
+                            "serverName": .string(MCPIntegrationHelper.repoPromptMCPServerName), "toolName": .string("apply_edits"),
                             "threadId": .string(scope.hasPrefix("foreign-thread") ? "other-thread" : Self.oldThreadID),
                             "turnId": .string(scope == "foreign-turn" ? "other-turn" : "request-turn"),
                             "itemId": .string("permission-item"), "cwd": .string("/tmp"),
@@ -5273,7 +5273,7 @@ extension CodexResumeWedgeCommitTests {
         let itemID = "mcp-conflicting-completion"
         let scope: [String: CodexJSONValue] = ["threadId": .string(Self.oldThreadID), "turnId": .string("progress-turn")]
         let successful: [String: CodexJSONValue] = [
-            "id": .string(itemID), "type": .string("mcpToolCall"), "server": .string("RepoPromptCE"),
+            "id": .string(itemID), "type": .string("mcpToolCall"), "server": .string(MCPIntegrationHelper.repoPromptMCPServerName),
             "tool": .string("read_file"), "arguments": .object([:]), "status": .string("completed"),
             "result": .object(["content": .array([])])
         ]
@@ -5285,7 +5285,7 @@ extension CodexResumeWedgeCommitTests {
         await controller.test_handleNotification(method: "codex/event/mcp_tool_call_end", params: scope.merging([
             "msg": .object([
                 "call_id": .string(itemID),
-                "invocation": .object(["server": .string("RepoPromptCE"), "tool": .string("read_file"), "arguments": .object([:])]),
+                "invocation": .object(["server": .string(MCPIntegrationHelper.repoPromptMCPServerName), "tool": .string("read_file"), "arguments": .object([:])]),
                 "result": .object(["Err": .string("conflicting failure")])
             ])
         ]) { _, value in value })

@@ -9,6 +9,8 @@ import RepoPromptSettingsCore
 import Security
 import XCTest
 
+private let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
+
 #if DEBUG
     @MainActor
     final class CodexAssistantStreamingNormalizationTests: XCTestCase {
@@ -436,7 +438,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
     }
 
     func testElicitationUnderStricterPolicyIsEmittedNotAutoaccepted() async throws {
-        for server in ["computer-use", "NotRepoPromptCE"] {
+        for server in ["computer-use", "Not\(ownServer)"] {
             var armed = true
             let controller = makeController(options: .agentModeDefault(approvalPolicyProvider: { .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { armed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
             _ = try await controller.test_computerUseApprovalPolicy()
@@ -479,16 +481,16 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         let cases: [(Bool, String?, String, Bool, Bool, Bool)] = [
-            (true, "RepoPromptCE", "apply_edits", true, true, false),
-            (false, "RepoPromptCE", "apply_edits", true, true, false),
+            (true, ownServer, "apply_edits", true, true, false),
+            (false, ownServer, "apply_edits", true, true, false),
             (true, "computer-use", "apply_edits", true, true, false),
             (true, "computer-use", "apply_edits", false, true, true),
             (true, "computer-use", "apply_edits", false, false, false),
             (false, "computer-use", "apply_edits", false, true, false),
             (true, "computer-use", "mcp__OtherServer__apply_edits", false, true, false),
-            (true, "NotRepoPromptCE", "mcp__RepoPromptCE__apply_edits", false, true, false),
+            (true, "Not\(ownServer)", "mcp__\(ownServer)__apply_edits", false, true, false),
             (true, nil, "apply_edits", false, true, false),
-            (true, "RepoPromptCE", "mcp__OtherServer__apply_edits", false, true, false)
+            (true, ownServer, "mcp__OtherServer__apply_edits", false, true, false)
         ]
         for (enabled, server, tool, autoApproved, fullAccess, revoked) in cases {
             let recorder = MCPApprovalWireRecorder()
@@ -520,7 +522,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             permissionParams["cwd"] = .string(root.path)
             permissionParams["permissions"] = .object(["network": .object(["enabled": .bool(true)])])
             await controller.test_handleServerRequest(receipt: .fixture(.int(43), generation: client.debugTransportGeneration(), clientID: client.instanceID), method: "item/permissions/requestApproval", params: permissionParams)
-            let hostTypedAutoApproved = server == "RepoPromptCE" && autoApproved
+            let hostTypedAutoApproved = server == ownServer && autoApproved
             XCTAssertEqual(recorder.permissionScopes, autoApproved && !hostTypedAutoApproved ? ["turn"] : [], "Typed companion grants must follow the same policy without remembered consent")
             await controller.shutdown()
             if autoApproved {
@@ -586,7 +588,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         """
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-        for (server, fullAccess, accepted) in [("RepoPromptCE", true, true), ("computer-use", false, false), ("OtherServer", true, false), ("RepoPromptCE-lookalike", true, false)] {
+        for (server, fullAccess, accepted) in [(ownServer, true, true), ("computer-use", false, false), ("OtherServer", true, false), ("\(ownServer)-lookalike", true, false)] {
             let recorder = MCPApprovalWireRecorder()
             let environment = ["HOME": root.path, "PATH": "/usr/bin:/bin"]
             let client = CodexAppServerClient(
@@ -614,7 +616,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             )
             session.codexController = controller
             addTeardownBlock { await controller.shutdown() }
-            let existing = server == "RepoPromptCE" ? CodexNativeSessionController.SessionRef(conversationID: "thread", rolloutPath: nil, model: nil, reasoningEffort: nil) : nil
+            let existing = server == ownServer ? CodexNativeSessionController.SessionRef(conversationID: "thread", rolloutPath: nil, model: nil, reasoningEffort: nil) : nil
             _ = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
                 try await controller.startOrResume(existing: existing, baseInstructions: "")
             }
@@ -650,7 +652,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
                     "turnId": "turn",
                     "request": [
                         "type": "form",
-                        "message": "Allow RepoPromptCE MCP server to run apply_edits?",
+                        "message": "Allow \(ownServer) MCP server to run apply_edits?",
                         "requestedSchema": ["type": "object", "properties": [:]],
                         "_meta": ["codex_approval_kind": "mcp_tool_call"]
                     ]
@@ -664,7 +666,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
                     "threadId": "thread", "turnId": "turn", "itemId": "approval",
                     "questions": [[
                         "id": "mcp_tool_call_approval_apply_edits", "header": "Approve app tool call?",
-                        "question": "Allow RepoPromptCE MCP server to run apply_edits?",
+                        "question": "Allow \(ownServer) MCP server to run apply_edits?",
                         "isOther": false, "isSecret": false,
                         "options": [
                             ["label": "Allow", "description": "One call"],

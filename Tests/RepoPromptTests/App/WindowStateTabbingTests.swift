@@ -7,6 +7,7 @@ import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import RepoPromptShared
 import SwiftUI
 import XCTest
 
@@ -137,7 +138,7 @@ final class WindowStateTabbingTests: XCTestCase {
         XCTAssertFalse(spotlight.host.isAgentDetailDeferred)
         XCTAssertTrue(url.host.isAgentDetailDeferred)
         let id = try XCTUnwrap(url.state.workspaceManager.activeWorkspaceID)
-        let link = try XCTUnwrap(URL(string: "repoprompt-ce://workspace/open?workspace_id=\(id)"))
+        let link = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://workspace/open?workspace_id=\(id)"))
         let target = router.receiveOpenURLs([link], trace: .init())
         if target != nil { manager.workspaceNavigation.end(id) }
         XCTAssertTrue(target === url.state)
@@ -1999,35 +2000,36 @@ private enum SpotlightTestHelpers {
 @MainActor
 final class SpotlightWindowIndexerTests: XCTestCase {
     func testItemIDRoundTripAndStrictRejection() {
+        let prefix = SpotlightWindowItemID.prefix
         let scene = UUID()
         let workspace = UUID()
         let tab = UUID()
         let session = UUID()
 
         let windowID = SpotlightWindowItemID.window(sceneID: scene, workspaceID: workspace)
-        XCTAssertEqual(windowID.rawValue, "rpce.spotlight.v1.w.\(scene.uuidString).\(workspace.uuidString)")
+        XCTAssertEqual(windowID.rawValue, "\(prefix)w.\(scene.uuidString).\(workspace.uuidString)")
         XCTAssertEqual(SpotlightWindowItemID(rawValue: windowID.rawValue), windowID)
 
         let agentID = SpotlightWindowItemID.agent(sceneID: scene, workspaceID: workspace, tabID: tab, sessionID: session)
         XCTAssertEqual(
             agentID.rawValue,
-            "rpce.spotlight.v1.s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString).\(session.uuidString)"
+            "\(prefix)s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString).\(session.uuidString)"
         )
         XCTAssertEqual(SpotlightWindowItemID(rawValue: agentID.rawValue), agentID)
-        XCTAssertEqual(SpotlightWindowItemID.domainIdentifier(bundleIdentifier: "dev.minibrain.agent"), "dev.minibrain.agent.open-windows")
+        XCTAssertEqual(SpotlightWindowItemID.domainIdentifier(bundleIdentifier: "dev.minibrain.agent"), "dev.minibrain.agent.\(MCPFilesystemIdentity.current.spotlightDomainSuffix)")
 
         let malformed = [
             "",
             "foreign.id",
-            "rpce.spotlight.v2.w.\(scene.uuidString).\(workspace.uuidString)",
-            "rpce.spotlight.v1.x.\(scene.uuidString).\(workspace.uuidString)",
-            "rpce.spotlight.v1.w.\(scene.uuidString)",
-            "rpce.spotlight.v1.w.\(scene.uuidString).\(workspace.uuidString).extra",
-            "rpce.spotlight.v1.w..\(workspace.uuidString)",
-            "rpce.spotlight.v1.w.\(scene.uuidString.lowercased()).\(workspace.uuidString)",
-            "rpce.spotlight.v1.s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString)",
-            "rpce.spotlight.v1.s.\(scene.uuidString).\(workspace.uuidString).not-a-uuid.\(session.uuidString)",
-            "rpce.spotlight.v1.s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString).\(session.uuidString)."
+            "\(prefix.replacingOccurrences(of: ".v1.", with: ".v2."))w.\(scene.uuidString).\(workspace.uuidString)",
+            "\(prefix)x.\(scene.uuidString).\(workspace.uuidString)",
+            "\(prefix)w.\(scene.uuidString)",
+            "\(prefix)w.\(scene.uuidString).\(workspace.uuidString).extra",
+            "\(prefix)w..\(workspace.uuidString)",
+            "\(prefix)w.\(scene.uuidString.lowercased()).\(workspace.uuidString)",
+            "\(prefix)s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString)",
+            "\(prefix)s.\(scene.uuidString).\(workspace.uuidString).not-a-uuid.\(session.uuidString)",
+            "\(prefix)s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString).\(session.uuidString)."
         ]
         for raw in malformed {
             XCTAssertNil(SpotlightWindowItemID(rawValue: raw), "Expected rejection for: \(raw)")
@@ -3409,7 +3411,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         XCTAssertFalse(AppDelegate.handleSpotlightUserActivity(missingID, router: router))
 
         let malformed = NSUserActivity(activityType: CSSearchableItemActionType)
-        malformed.userInfo = [CSSearchableItemActivityIdentifier: "rpce.spotlight.v1.w.not-a-uuid"]
+        malformed.userInfo = [CSSearchableItemActivityIdentifier: "\(SpotlightWindowItemID.prefix)w.not-a-uuid"]
         XCTAssertFalse(AppDelegate.handleSpotlightUserActivity(malformed, router: router))
 
         XCTAssertTrue(revealed.isEmpty)

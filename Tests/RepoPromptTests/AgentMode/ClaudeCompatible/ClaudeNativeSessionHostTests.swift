@@ -101,7 +101,7 @@ final class ClaudeNativeSessionHostTests: XCTestCase {
 
     func testPermissionDecisionUsesRequiredHostAtControlRequest() async {
         let payload: [String: Any] = [
-            "tool_name": "mcp__RepoPromptCE__read_file",
+            "tool_name": "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file",
             "tool_use_id": "toolu_host",
             "input": ["path": "Sources/App.swift"]
         ]

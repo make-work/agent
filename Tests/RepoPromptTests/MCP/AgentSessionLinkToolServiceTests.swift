@@ -1800,7 +1800,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(replay["workspace"], first["workspace"])
         XCTAssertEqual(replay["session_id"], first["session_id"])
         let createdID = try XCTUnwrap(first["session_id"]?.stringValue)
-        XCTAssertEqual(first["deep_link"], .string("repoprompt-ce://agent/session?workspace_id=\(workspace.id)&session_id=\(createdID)"))
+        XCTAssertEqual(first["deep_link"], .string("\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(workspace.id)&session_id=\(createdID)"))
         XCTAssertEqual(replay["deep_link"], first["deep_link"])
         XCTAssertEqual(replay["duplicate"], .bool(true))
         XCTAssertEqual(first["lanes"], .string("1"))
@@ -1920,7 +1920,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         defer { fixture.tearDown() }
         let target = fixture.target
         XCTAssertNotEqual(target.workspaceID, fixture.observer.workspaceID)
-        let expected = Value.string("repoprompt-ce://agent/session?workspace_id=\(target.workspaceID)&session_id=\(target.sessionID)")
+        let expected = Value.string("\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\(target.workspaceID)&session_id=\(target.sessionID)")
         let list = try await Self.executeObject(fixture.service, args: ["op": .string("list")])
         let item = try XCTUnwrap(list["items"]?.arrayValue?.first?.objectValue)
         XCTAssertEqual(item["session_id"], .string(target.sessionID.uuidString))
@@ -1948,7 +1948,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             "op": .string("poll"), "session_ids": .array(requested)
         ])
         var rows = try XCTUnwrap(polled["targets"]?.arrayValue)
-        let expectedLinks = [second, fixture.target].map { Value.string("repoprompt-ce://agent/session?workspace_id=\($0.workspaceID)&session_id=\($0.sessionID)") }
+        let expectedLinks = [second, fixture.target].map { Value.string("\(AppDeepLinkURLScheme.canonical)://agent/session?workspace_id=\($0.workspaceID)&session_id=\($0.sessionID)") }
         XCTAssertEqual(rows.map { $0.objectValue?["deep_link"] }, expectedLinks.map(Optional.some))
         fixture.host.waitingOn = try XCTUnwrap(DomainAgentSessionWaitingOn(
             summary: "Waiting for LANE_OK", declaredAt: Date(timeIntervalSince1970: 1001)

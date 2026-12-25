@@ -6,6 +6,7 @@ import RepoPromptAgentRuntime
     @testable import RepoPromptApp
     import RepoPromptDomainRuntime
     import RepoPromptSettingsCore
+    import RepoPromptShared
     import XCTest
 
     final class AgentProviderSwitchTests: XCTestCase {
@@ -1103,7 +1104,7 @@ import RepoPromptAgentRuntime
                             : directory.appendingPathComponent(name + ".md")
                         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                         let description = "Fixture \(bucket)-\(index)"
-                        let template = "---\nname: \(name)\ndescription: \(description)\nrepoprompt_variant: diagnostic\n---\nBody \(bucket)-\(index)"
+                        let template = "---\nname: \(name)\ndescription: \(description)\n\(MCPFilesystemIdentity.current.managedSkillKeyPrefix)variant: diagnostic\n---\nBody \(bucket)-\(index)"
                         try template.write(to: file, atomically: true, encoding: .utf8)
                         definitions.append(AgentSkillDefinition(
                             id: "\(sources[bucket].rawValue):\(name):\(file.path)", name: name,
