@@ -137,7 +137,7 @@ extension AgentSessionRuntimeHost {
                         AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
                         if session.runState.isActive {
                             await scope.execution?.cancelRun(
-                                tabID: session.tabID, session: session,
+                                tabID: session.tabID, session: session, intent: .runtimeShutdown,
                                 completion: .terminalTeardownCompleted, origin: .internalLifecycle
                             )
                         }

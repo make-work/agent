@@ -3252,6 +3252,43 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         ])
     }
 
+    func testShutdownTakesFollowUpsAndReturnsOtherWindowsMessages() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let fence = AgentRunStartStopFence(session: session)
+        func row(_ text: String) -> UUID {
+            let item = AgentChatItem.user(text, sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(item)
+            return item.id
+        }
+        func followUp(_ text: String) -> AgentRunPendingInstruction {
+            var instruction = AgentRunPendingInstruction(providerText: text, localDraftText: text, stopFence: fence)
+            instruction.rowID = row(text)
+            return instruction
+        }
+        let open = StubPeerComposerInput("open window"), closed = StubPeerComposerInput("closed window", isOpen: false)
+        session.pendingInstructions = [followUp("follow-up")]
+        session.scheduledACPFollowUp = .init(id: UUID(), instruction: followUp("scheduled"), stopFence: fence)
+        session.pendingACPSteeringInstructions = [open, closed].map { peer in
+            var steer = AgentTabSession.ACPSteeringInstruction(
+                id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+                providerText: peer.text, attachments: [], taggedFileAttachments: [], draftText: peer.text,
+                optimisticUserItemID: row(peer.text), createdAt: Date()
+            )
+            steer.peerOrigin = .init(input: peer)
+            return steer
+        }
+
+        await fixture.viewModel.runService.cancelRun(
+            tabID: session.tabID, session: session, intent: .runtimeShutdown, completion: .terminalTeardownCompleted
+        )
+        XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["follow-up", "scheduled", "closed window"])
+        XCTAssertEqual([open.returned, closed.returned], [1, 1])
+        XCTAssertNil(session.scheduledACPFollowUp)
+        XCTAssertFalse(session.items.contains { $0.kind == .user })
+        XCTAssertEqual(session.draftText, "")
+    }
+
     #if DEBUG
         func testQuestionThatEndsDuringPreparationNeverInterrupts() async throws {
             let fixture = try await makeRealFixture(providerID: .openCode)

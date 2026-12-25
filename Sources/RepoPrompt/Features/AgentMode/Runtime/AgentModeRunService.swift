@@ -1163,17 +1163,60 @@ final class AgentModeRunService {
         hooks.queuedWorkRecovery.restoreDraftText(session, combined, "Restored queued steering messages", strategy)
     }
 
-    /// Local steers that left the composer but never reached the provider, in the order sent.
-    private func unsentLocalSteers(_ session: AgentTabSession) -> [AgentQueuedDraft] {
-        let claude = session.pendingClaudeSteeringInstructions.filter { $0.runtimeInputAdmission?.ownsCleanup() != false }
-            .map { AgentQueuedDraft(text: $0.draftText, attachments: $0.attachments, tags: $0.taggedFileAttachments, workflow: nil, queuedID: UUID()) }
-        let rolledOver = session.pendingInstructions
-            .filter { $0.stopFence?.binding == session.persistentSessionBindingIdentity }.flatMap(\.localACPSegments)
-        let acp = session.pendingACPSteeringInstructions
-            .filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
-        return (claude + (rolledOver + acp).map {
-            AgentQueuedDraft(text: $0.draftText, attachments: $0.attachments, tags: $0.taggedFileAttachments, workflow: nil, queuedID: UUID())
-        }).filter { !$0.text.isEmpty || !$0.attachments.isEmpty || !$0.tags.isEmpty }
+    /// Takes the messages no provider has out of a closing chat, in the order sent, with their rows.
+    /// Another window's message goes back to that window, unless it has closed.
+    private func takeUnsentLocalMessages(_ session: AgentTabSession) -> [AgentQueuedDraft] {
+        var unsent: [(draft: AgentQueuedDraft, peer: AgentPeerInputOrigin?, rowID: UUID?)] = []
+        func add(
+            _ text: String, _ files: [AgentFileAttachment] = [], _ tags: [AgentTaggedFileAttachment] = [],
+            peer: AgentPeerInputOrigin?, rowID: UUID?
+        ) {
+            guard !text.isEmpty || !files.isEmpty || !tags.isEmpty else { return }
+            unsent.append((.init(text: text, attachments: files, tags: tags, workflow: nil, queuedID: UUID()), peer, rowID))
+        }
+        func addACP(_ steers: [AgentTabSession.ACPSteeringInstruction]) {
+            for steer in steers where steer.managed == nil && steer.runtimeInputAdmission?.ownsCleanup() != false {
+                add(steer.draftText, steer.attachments, steer.taggedFileAttachments, peer: steer.peerOrigin, rowID: steer.optimisticUserItemID)
+            }
+        }
+        let followUps = session.pendingInstructions.filter {
+            $0.queuedTurn == nil && ($0.stopFence == nil || $0.stopFence?.binding == session.persistentSessionBindingIdentity)
+        }
+        for followUp in followUps + takeScheduledACPFollowUps(session) {
+            if let context = followUp.acpManagedContext {
+                addACP(context.segments)
+            } else {
+                add(followUp.localDraftText ?? "", peer: followUp.peerOrigin, rowID: followUp.rowID)
+            }
+        }
+        addACP(session.pendingACPSteeringInstructions)
+        for steer in session.pendingClaudeSteeringInstructions where steer.runtimeInputAdmission?.ownsCleanup() != false {
+            add(steer.draftText, steer.attachments, steer.taggedFileAttachments, peer: steer.peerOrigin, rowID: steer.optimisticUserItemID)
+        }
+        // Codex withdraws its own rows when it empties this queue.
+        for entry in session.codexFallbackQueue {
+            guard case .manual = entry.origin else { continue }
+            add(entry.draftText, entry.attachments, entry.taggedFileAttachments, peer: entry.peerOrigin, rowID: nil)
+        }
+        session.withdrawUnsentRows(Set(unsent.compactMap(\.rowID)))
+        // Each return lands above the window's current text, so go backwards to keep the order sent.
+        return unsent.reversed().filter { $0.peer?.input.restore() != true }.reversed().map(\.draft)
+    }
+
+    /// The task keeps a follow-up it has installed; only that task knows whether it was written.
+    private func takeScheduledACPFollowUps(_ session: AgentTabSession) -> [AgentRunPendingInstruction] {
+        guard let scheduled = session.scheduledACPFollowUp else { return [] }
+        session.scheduledACPFollowUp = nil
+        var all = scheduled.queuedInstructions
+        if scheduled.initialDelivery?.installed != true {
+            all.insert(.init(instruction: scheduled.instruction, stopFence: scheduled.stopFence), at: 0)
+        }
+        for item in all {
+            if let context = item.instruction.acpManagedContext {
+                withdrawManagedACPSteering(context.segments, session: session, stopFence: item.stopFence)
+            }
+        }
+        return all.filter { $0.stopFence.binding == session.persistentSessionBindingIdentity }.map(\.instruction)
     }
 
     private func withdrawRolloverRows(_ session: AgentTabSession) {
@@ -1279,28 +1322,16 @@ final class AgentModeRunService {
         withdrawManagedACPSteering(allUnwrittenACP, session: session)
         session.pendingACPSteeringInstructions.removeAll()
 
-        if let scheduled = session.scheduledACPFollowUp {
-            session.scheduledACPFollowUp = nil
-            // An installed task alone can classify its initial write. Stop still owns
-            // all siblings that have not crossed into a provider task.
-            var allScheduled = scheduled.queuedInstructions
-            if scheduled.initialDelivery?.installed != true {
-                allScheduled.insert(.init(instruction: scheduled.instruction, stopFence: scheduled.stopFence), at: 0)
-            }
-            for item in allScheduled {
-                if let context = item.instruction.acpManagedContext {
-                    withdrawManagedACPSteering(context.segments, session: session, stopFence: item.stopFence)
-                }
-            }
-            let current = allScheduled.filter { $0.stopFence.binding == session.persistentSessionBindingIdentity }
-            let local = current.flatMap(\.instruction.localACPSegments)
-            session.withdrawUnsentRows(Set(local.compactMap(\.optimisticUserItemID) + current.compactMap(\.instruction.rowID)))
+        let scheduled = takeScheduledACPFollowUps(session)
+        if !scheduled.isEmpty {
+            let local = scheduled.flatMap(\.localACPSegments)
+            session.withdrawUnsentRows(Set(local.compactMap(\.optimisticUserItemID) + scheduled.compactMap(\.rowID)))
             if AgentSessionDraftRuntime.restoreAttachments(
                 session: session, attachments: local.flatMap(\.attachments), taggedFiles: local.flatMap(\.taggedFileAttachments)
             ) {
                 session.isDirty = true
             }
-            let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, current.flatMap(\.instruction.restorableDrafts))
+            let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, scheduled.flatMap(\.restorableDrafts))
             if !drafts.isEmpty {
                 hooks.queuedWorkRecovery.restoreDraftText(
                     session, drafts.joined(separator: "\n"), "Restored local ACP follow-up after Stop", .prependAlways
@@ -1442,9 +1473,10 @@ final class AgentModeRunService {
         case .runtimeShutdown:
             // The cancelled terminal save must not overwrite durable local drafts with an empty queue.
             // Leave only editable recovery, never a provider instruction that could run on restart.
-            let steers = unsentLocalSteers(session)
+            let unsent = takeUnsentLocalMessages(session)
             withdrawRolloverRows(session)
-            session.composerState.recoveredQueue = steers + (AgentSessionPayloadBuilder.queuedDrafts(session) ?? [])
+            session.composerState.recoveredQueue = unsent + (AgentSessionPayloadBuilder.queuedDrafts(session) ?? [])
+            session.isDirty = true
         }
 
         let hadPendingTokenQueue = !session.pendingNonCodexUserInputTokenQueue.isEmpty
@@ -1487,7 +1519,9 @@ final class AgentModeRunService {
         session.agentTask?.cancel()
 
         if session.selectedAgent == .codexExec {
-            dependencies.codexCoordinator.drainCodexTerminalBuffersForCancellation(session)
+            dependencies.codexCoordinator.drainCodexTerminalBuffersForCancellation(
+                session, mode: intent == .runtimeShutdown ? .inputTaken : .restoreInput
+            )
         }
 
         #if DEBUG

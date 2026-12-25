@@ -1831,6 +1831,83 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(provider.promptedMessages.isEmpty)
     }
 
+    func testQuitKeepsClaudeMessagesWaitingBehindARunningTool() async throws {
+        try await assertQuitKeepsWaitingMessages(agent: .claudeCode)
+    }
+
+    func testQuitKeepsACPMessagesWaitingBehindARunningTool() async throws {
+        try await assertQuitKeepsWaitingMessages(agent: .openCode)
+    }
+
+    func testQuitKeepsCodexMessagesWaitingBehindARunningTool() async throws {
+        try await assertQuitKeepsWaitingMessages(agent: .codexExec)
+    }
+
+    /// The saved chat must have each message once: as text to send again, and not as a row that looks sent.
+    private func assertQuitKeepsWaitingMessages(agent: AgentProviderKind) async throws {
+        let (host, f, _, provider, _, _, _) = try await hostStartupFixture(
+            codexController: agent == .codexExec ? .init(dispatches: MonitorCodexDispatchRecorder()) : nil
+        )
+        host.scope.retainExecutableHost()
+        let session = f.session
+        session.selectedAgent = agent
+        let opening = AgentChatItem.user("opening", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(opening)
+        let ownership = session.beginRunAttempt(source: "quit-behind-a-tool")
+        session.runState = .running
+
+        let file = AgentFileAttachment(source: .url("https://example.invalid/waiting.png"))
+        let tag = AgentTaggedFileAttachment(relativePath: "A.swift", displayName: "A.swift")
+        let waiting = [AgentQueuedDraft(text: "first", attachments: [file], tags: [tag], workflow: nil), .init(text: "second", tags: [], workflow: nil)]
+        var rowIDs: [UUID] = []
+        for draft in waiting {
+            let row = AgentChatItem.user(
+                draft.text, attachments: draft.attachments, taggedFileAttachments: draft.tags, sequenceIndex: session.nextSequenceIndex
+            )
+            session.appendItem(row)
+            rowIDs.append(row.id)
+            if agent == .codexExec {
+                session.codexFallbackQueue.append(.init(
+                    id: UUID(), providerText: draft.text, attachments: draft.attachments, taggedFileAttachments: draft.tags,
+                    model: nil, reasoningEffort: nil, serviceTier: nil, attachmentReservationID: nil,
+                    optimisticUserItemID: row.id, draftText: draft.text, origin: .manual,
+                    fallbackReason: .activeWithoutAuthoritativeIdentity, originThreadID: "thread",
+                    originControllerInstanceID: ObjectIdentifier(session), originControllerGeneration: session.codexControllerGeneration,
+                    originRunID: UUID(), originRunAttemptID: ownership.attemptID, state: .queued
+                ))
+            } else if agent == .claudeCode {
+                session.pendingClaudeSteeringInstructions.append(.init(
+                    id: UUID(), targetRunID: session.runID, targetRunAttemptID: ownership.attemptID, providerText: draft.text,
+                    attachments: draft.attachments, taggedFileAttachments: draft.tags, draftText: draft.text,
+                    optimisticUserItemID: row.id, createdAt: Date()
+                ))
+            } else {
+                session.pendingACPSteeringInstructions.append(.init(
+                    id: UUID(), targetRunID: session.runID, targetRunAttemptID: ownership.attemptID, providerText: draft.text,
+                    attachments: draft.attachments, taggedFileAttachments: draft.tags, draftText: draft.text,
+                    optimisticUserItemID: row.id, createdAt: Date()
+                ))
+            }
+        }
+        // Still in the visible queue, so it was to go out last.
+        session.pendingInstructions = [.init(
+            providerText: "third", localDraftText: "third", stopFence: .init(session: session),
+            queuedTurn: .init(displayText: "third", tags: [], workflow: nil, workflowGeneration: 0)
+        )]
+        let target = await host.scope.persistence.composition?.readWorkspace(withID: f.endpoint.workspaceID)
+        let workspace = try AgentSessionWorkspaceDescriptor(XCTUnwrap(target))
+
+        let result = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
+        XCTAssertEqual(result, [.released])
+
+        let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: f.endpoint.sessionID, for: workspace)
+        let saved = try XCTUnwrap(loaded)
+        XCTAssertEqual(saved.pendingComposerQueueRecovery, waiting + [.init(text: "third", tags: [], workflow: nil)])
+        XCTAssertEqual(saved.transcript?.hasRequest(opening.id), true)
+        XCTAssertFalse(rowIDs.contains { saved.transcript?.hasRequest($0) == true })
+        XCTAssertTrue(provider.promptedMessages.isEmpty)
+    }
+
     func testAuthorizedRetirementStartsRetainedDrainBeforeWaiting() async throws {
         let (host, f, resources, provider, _, _, _) = try await hostStartupFixture()
         host.scope.retainExecutableHost()
