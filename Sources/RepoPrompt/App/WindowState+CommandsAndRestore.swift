@@ -81,7 +81,10 @@ extension WindowState {
         windowStatesManager?.windowRestoreExecutionDidChange()
         displacedCompletion?()
         StartupPhaseLog.mark(.restoreEntryAssigned, window: windowID)
-        applyRestoredMCPToolsPreference(entry.mcpToolsEnabled)
+        applyRestoredMCPToolsPreference(
+            entry.mcpToolsEnabled,
+            isUnfocusedInactive: entry.lastFocusedAt == nil && (entry.isMiniaturized == true || entry.isSelectedTab == false)
+        )
         applyPendingRestoreEntryIfPossible()
     }
 
@@ -89,14 +92,17 @@ extension WindowState {
     /// the workspace the entry names, so it applies at acceptance rather than after the switch.
     /// New windows keep seeding from the global default inside `MCPServerViewModel`; a `nil`
     /// (legacy) preference leaves that seeding untouched, and the global default is never written.
-    func applyRestoredMCPToolsPreference(_ preference: Bool?) {
+    func applyRestoredMCPToolsPreference(_ preference: Bool?, isUnfocusedInactive: Bool = false) {
         guard let preference else { return }
         // Directly created states may have queued a default seed during composition.
         // SwiftUI scenes defer that seed until their saved preference is known.
         Task { [weak self] in
             guard let self, !isClosing, windowStatesManager?.isTerminating != true,
                   preference != mcpServer.windowToolsAreRequested else { return }
-            _ = await mcpServer.setWindowToolsEnabled(preference)
+            _ = await mcpServer.setWindowToolsEnabled(
+                preference,
+                marksExplicitlyDisabled: !isUnfocusedInactive
+            )
         }
     }
 

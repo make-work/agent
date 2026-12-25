@@ -387,4 +387,19 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             "/src/\(identity.worktreeContainerDirectoryName)/app"
         )
     }
+
+    func testAgentsMapConnectionRecordPathsAreDistinctAcrossAllFourProducts() {
+        let paths = [release, debug, minibrain, minibrainDebug].map { identity in
+            AgentsMapConnection.recordURL(
+                in: AppProfileLocations(identity: identity, homeDirectory: home, releaseCustomStorageRoots: [])
+            ).path
+        }
+        XCTAssertEqual(paths, [
+            "/Users/golden/Library/Application Support/RepoPrompt CE/agentsMapConnection.json",
+            "/Users/golden/Library/Application Support/RepoPrompt CE Debug/agentsMapConnection.json",
+            "/Users/golden/Library/Application Support/Minibrain Agent/agentsMapConnection.json",
+            "/Users/golden/Library/Application Support/Minibrain Agent Debug/agentsMapConnection.json"
+        ])
+        XCTAssertEqual(Set(paths).count, 4)
+    }
 }

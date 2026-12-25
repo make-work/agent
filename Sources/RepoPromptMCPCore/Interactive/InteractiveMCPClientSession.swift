@@ -853,7 +853,7 @@ actor InteractiveMCPClientSession {
         toolsChangeNoticePending = false
     }
 
-    func sendAgentsMapRequest(_ params: AgentsMapDirectSend.Request) async throws -> AgentsMapDirectSend.Response {
+    func sendAgentsMapRequest(_ params: AgentsMapDirectSend.Document) async throws -> AgentsMapDirectSend.Response {
         try await sendDirectClientRequest { try await $0.send(AgentsMapSendMethod.request(params)) }
     }
 

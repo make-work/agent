@@ -1,0 +1,154 @@
+import CryptoKit
+import Foundation
+@testable import RepoPromptDomainRuntime
+import XCTest
+
+final class AgentsMapConnectionTests: XCTestCase {
+    private var tempDirectory: URL!
+    private var recordURL: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AgentsMapConnectionTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        recordURL = tempDirectory.appendingPathComponent(AgentsMapConnection.recordFileName, isDirectory: false)
+    }
+
+    override func tearDownWithError() throws {
+        if let tempDirectory {
+            _ = try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempDirectory.path)
+            try? FileManager.default.removeItem(at: tempDirectory)
+        }
+        try super.tearDownWithError()
+    }
+
+    func testCreateAcceptsReturnedTokenAndWritesHashed0600Record() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        let fixedDate = Date(timeIntervalSince1970: 1_798_098_660) // 2026-12-24T07:51:00Z
+        let payloadData = try await connection.connect(at: fixedDate)
+
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: payloadData) as? [String: Any])
+        XCTAssertEqual(Set(payload.keys), ["version", "token", "token_id", "connected_at"])
+        XCTAssertEqual(payload["version"] as? Int, 1)
+        let token = try XCTUnwrap(payload["token"] as? String)
+        let tokenID = try XCTUnwrap(payload["token_id"] as? String)
+        let connectedAt = try XCTUnwrap(payload["connected_at"] as? String)
+        XCTAssertEqual(token.count, 64)
+        XCTAssertTrue(token.allSatisfy { ("0" ... "9").contains($0) || ("a" ... "f").contains($0) })
+        XCTAssertEqual(connectedAt, "2026-12-24T07:51:00Z")
+
+        let expectedDigest = SHA256.hash(data: Data(token.utf8))
+        let expectedTokenID = expectedDigest.prefix(6).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(tokenID, expectedTokenID)
+
+        let state = await connection.state()
+        XCTAssertEqual(state, .connected(tokenID: tokenID, at: fixedDate))
+        let accepted = await connection.accepts(token)
+        XCTAssertTrue(accepted)
+
+        // File contents and mode: 0600, raw token never appears on disk.
+        let attrs = try FileManager.default.attributesOfItem(atPath: recordURL.path)
+        XCTAssertEqual(attrs[.posixPermissions] as? Int, 0o600)
+        let diskBytes = try Data(contentsOf: recordURL)
+        let diskText = try XCTUnwrap(String(data: diskBytes, encoding: .utf8))
+        XCTAssertFalse(diskText.contains(token))
+        let diskJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: diskBytes) as? [String: Any])
+        XCTAssertEqual(Set(diskJSON.keys), ["version", "token_sha256", "connected_at"])
+        XCTAssertEqual(diskJSON["token_sha256"] as? String, Data(expectedDigest).base64EncodedString())
+
+        // Variants and bad values are all refused without trimming or case folding.
+        for rejected in ["", " ", token + "\n", " " + token, token.uppercased(), String(repeating: "0", count: 64)] {
+            let ok = await connection.accepts(rejected)
+            XCTAssertFalse(ok, "Should reject variant: \(rejected.debugDescription)")
+        }
+    }
+
+    func testReplaceInvalidatesOldTokenAndLateRevokeWithOldTokenLeavesNewRecordIntact() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        let firstToken = try await connectToken(connection)
+        let secondToken = try await connectToken(connection)
+        XCTAssertNotEqual(firstToken, secondToken)
+
+        let oldAccepted = await connection.accepts(firstToken)
+        let newAccepted = await connection.accepts(secondToken)
+        XCTAssertFalse(oldAccepted)
+        XCTAssertTrue(newAccepted)
+
+        let staleRevoke = try await connection.revoke(firstToken)
+        XCTAssertFalse(staleRevoke)
+        let stillAccepted = await connection.accepts(secondToken)
+        XCTAssertTrue(stillAccepted)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recordURL.path))
+
+        let validRevoke = try await connection.revoke(secondToken)
+        XCTAssertTrue(validRevoke)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
+        let secondState = await connection.state()
+        XCTAssertEqual(secondState, .notConnected)
+
+        let repeatRevoke = try await connection.revoke(secondToken)
+        XCTAssertFalse(repeatRevoke)
+    }
+
+    func testMissingRecordAcceptsNothingAndDisconnectSucceeds() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        let state = await connection.state()
+        XCTAssertEqual(state, .notConnected)
+        let accepted = await connection.accepts(String(repeating: "a", count: 64))
+        XCTAssertFalse(accepted)
+        let revoked = try await connection.revoke(String(repeating: "a", count: 64))
+        XCTAssertFalse(revoked)
+        try await connection.disconnect()
+        let afterState = await connection.state()
+        XCTAssertEqual(afterState, .notConnected)
+    }
+
+    func testMalformedRecordsAreUnreadableNeverNotConnected() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        let validHash = Data(repeating: 0xAB, count: 32).base64EncodedString()
+        let shortHash = Data(repeating: 0xAB, count: 16).base64EncodedString()
+        let malformedDocuments: [String] = [
+            "{",
+            "[]",
+            #"{"version":2,"token_sha256":"\#(validHash)","connected_at":"2026-12-24T07:51:00Z"}"#,
+            #"{"version":"1","token_sha256":"\#(validHash)","connected_at":"2026-12-24T07:51:00Z"}"#,
+            #"{"version":1,"token_sha256":"not-valid-base64!!!","connected_at":"2026-12-24T07:51:00Z"}"#,
+            #"{"version":1,"token_sha256":"\#(shortHash)","connected_at":"2026-12-24T07:51:00Z"}"#,
+            #"{"version":1,"token_sha256":"\#(validHash)","connected_at":"not-a-date"}"#,
+            #"{"version":1,"token_sha256":"\#(validHash)","connected_at":"2026-12-24T07:51:00Z","extra":true}"#
+        ]
+        for raw in malformedDocuments {
+            try Data(raw.utf8).write(to: recordURL, options: .atomic)
+            let state = await connection.state()
+            XCTAssertEqual(state, .unreadable, "Expected unreadable for: \(raw)")
+            let accepted = await connection.accepts("anything")
+            XCTAssertFalse(accepted, "Malformed record must accept nothing: \(raw)")
+        }
+    }
+
+    func testWriteIntoUnwritableDirectoryThrowsAndPreservesPreviousToken() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        let originalToken = try await connectToken(connection)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: tempDirectory.path)
+        defer {
+            _ = try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempDirectory.path)
+        }
+
+        do {
+            _ = try await connection.connect()
+            XCTFail("Expected write into read-only directory to throw")
+        } catch {
+            // Expected failure
+        }
+
+        let stillAccepted = await connection.accepts(originalToken)
+        XCTAssertTrue(stillAccepted)
+    }
+
+    private func connectToken(_ connection: AgentsMapConnection) async throws -> String {
+        let data = try await connection.connect()
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        return try XCTUnwrap(json["token"] as? String)
+    }
+}

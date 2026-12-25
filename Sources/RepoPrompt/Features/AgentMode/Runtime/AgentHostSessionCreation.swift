@@ -10,6 +10,7 @@ final class AgentHostSessionCreation {
         case child(parentID: UUID)
         case topLevel
         case oversightLane(creatorID: UUID)
+        case directSend
 
         var usesDedicatedHost: Bool {
             if case .oversightLane = self { return false }
@@ -25,6 +26,7 @@ final class AgentHostSessionCreation {
                 if !bindingExistingTab { session.ownedSubagentOf = parentID }
             case .topLevel: break
             case let .oversightLane(creatorID): session.createdByOverseerSessionID = creatorID
+            case .directSend: break
             }
         }
     }

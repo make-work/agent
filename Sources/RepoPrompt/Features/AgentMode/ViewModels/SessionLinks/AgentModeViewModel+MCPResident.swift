@@ -233,12 +233,15 @@ extension AgentModeViewModel {
         AgentMCPResidentTaskEnvelope.displayText(text, origin: origin, attribution: attribution)
     }
 
-    nonisolated static func externalClientMessageFrame(_ text: String, context: String?) -> String {
+    nonisolated static func externalClientMessageFrame(_ text: String, context: String?, connected: Bool = false) -> String {
         let body = AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(text))
         let contextFrame = if let context, !context.isEmpty {
             "<context>\n\(AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(context)))\n</context>\n"
         } else { "" }
-        return "<client_message source=\"local_client\" verified=\"false\">\n\(contextFrame)<message>\n\(body)\n</message>\n</client_message>"
+        let openingTag = connected
+            ? "<client_message source=\"agents_map\">"
+            : "<client_message source=\"local_client\" verified=\"false\">"
+        return "\(openingTag)\n\(contextFrame)<message>\n\(body)\n</message>\n</client_message>"
     }
 
     func agentsMapResidentWriter(_ target: MCPResidentTarget) -> AgentSessionRuntimeStore.Command? {
@@ -320,13 +323,14 @@ extension AgentModeViewModel {
 
     func agentsMapSubmitResidentTask(
         _ target: MCPResidentTarget, incarnation: AgentsMapDirectSend.Target, requestID: UUID, text: String,
+        when: AgentsMapDirectSend.SubmitWhen? = nil,
         writer: AgentSessionRuntimeStore.Command,
         externalInputMetadata: AgentExternalInputMetadata = .init(origin: .agentsMap, clientLabel: "Agents Map"),
         windowIsCurrent: @escaping @MainActor () -> Bool
     ) async -> AgentsMapDirectSend.Response {
         await AgentSessionResidentInput(runtime: linkExecutionRuntime).submitDirectSend(
             session: target.session, endpoint: target.endpoint, incarnation: incarnation,
-            requestID: requestID, text: text, writer: writer, externalInputMetadata: externalInputMetadata,
+            requestID: requestID, text: text, when: when, writer: writer, externalInputMetadata: externalInputMetadata,
             context: residentInputContext(for: target.session, sessionID: target.endpoint.sessionID),
             targetIsCurrent: windowIsCurrent
         )

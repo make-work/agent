@@ -1,4 +1,5 @@
 import Foundation
+import MCP
 @testable import RepoPromptMCPCore
 import RepoPromptShared
 import XCTest
@@ -46,53 +47,59 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
 
     func testResolveOnlyAcceptsSessionAndOptionalAssertions() throws {
         let document = #"{"version":1,"op":"resolve","target":{"session_id":"\#(id)"}}"#
-        let request = try AgentsMapDirectSend.Request.decodeDocument(Data(document.utf8))
-        guard case let .resolve(lookup) = request else { return XCTFail("Expected resolve") }
+        let decoded = try AgentsMapDirectSend.Document.decodeDocument(Data(document.utf8))
+        guard case let .request(.resolve(lookup), nil) = decoded else { return XCTFail("Expected resolve with nil token") }
         XCTAssertEqual(lookup.sessionID, UUID(uuidString: id))
         XCTAssertNil(lookup.workspaceID)
         XCTAssertNil(lookup.tabID)
+        let reencoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as? [String: Any]
+        XCTAssertNil(reencoded?["bearer_token"])
 
         for extra in [#","window_id":1"#, #","tab_id":null"#, #","workspace_id":"not-a-uuid""#] {
             let invalid = document.replacingOccurrences(of: "}}", with: extra + "}}")
-            XCTAssertThrowsError(try AgentsMapDirectSend.Request.decodeDocument(Data(invalid.utf8)))
+            XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(Data(invalid.utf8)))
         }
     }
 
     func testSubmitPreservesExactTextAndMaximumGeneration() throws {
         let original = try submitDocument(text: String(repeating: "é", count: 4096))
-        let request = try AgentsMapDirectSend.Request.decodeDocument(original)
-        guard case let .submit(_, target, text) = request else { return XCTFail("Expected submit") }
+        let decoded = try AgentsMapDirectSend.Document.decodeDocument(original)
+        guard case let .request(.submit(_, target, text, nil), nil) = decoded else { return XCTFail("Expected submit") }
         XCTAssertEqual(target.bindingTransitionGeneration, String(UInt64.max))
         XCTAssertEqual(text.utf8.count, 8192)
-        XCTAssertEqual(try AgentsMapDirectSend.Request.decodeDocument(JSONEncoder().encode(request)), request)
+        let reencoded = try JSONEncoder().encode(decoded)
+        XCTAssertEqual(try AgentsMapDirectSend.Document.decodeDocument(reencoded), decoded)
+        let reencodedObject = try XCTUnwrap(JSONSerialization.jsonObject(with: reencoded) as? [String: Any])
+        XCTAssertNil(reencodedObject["bearer_token"])
+        XCTAssertNil(reencodedObject["when"])
 
         let spaced = "  preserve these spaces\n"
-        guard case let .submit(_, _, text) = try AgentsMapDirectSend.Request.decodeDocument(submitDocument(text: spaced))
+        guard case let .request(.submit(_, _, text, nil), nil) = try AgentsMapDirectSend.Document.decodeDocument(submitDocument(text: spaced))
         else { return XCTFail("Expected submit") }
         XCTAssertEqual(text, spaced)
     }
 
     func testRejectsInvalidGenerationWindowAndText() throws {
         for generation in ["01", "-1", "18446744073709551616"] {
-            XCTAssertThrowsError(try AgentsMapDirectSend.Request.decodeDocument(submitDocument(generation: generation)))
+            XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(submitDocument(generation: generation)))
         }
         for window in [0, -1, 9_007_199_254_740_992] {
-            XCTAssertThrowsError(try AgentsMapDirectSend.Request.decodeDocument(submitDocument(window: window)))
+            XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(submitDocument(window: window)))
         }
         for text in [" \n\t", String(repeating: "é", count: 4097)] {
-            XCTAssertThrowsError(try AgentsMapDirectSend.Request.decodeDocument(submitDocument(text: text)))
+            XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(submitDocument(text: text)))
         }
     }
 
     func testRejectsWrongVersionOversizeAndInvalidUTF8() throws {
         let raw = #"{"version":2,"op":"receipt","request_id":"\#(id)","app_epoch":"\#(id)"}"#
-        XCTAssertThrowsError(try AgentsMapDirectSend.Request.decodeDocument(Data(raw.utf8))) { error in
+        XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(Data(raw.utf8))) { error in
             guard case AgentsMapDirectSend.ValidationError.unsupportedVersion = error else {
                 return XCTFail("Expected unsupported version")
             }
         }
-        XCTAssertThrowsError(try AgentsMapDirectSend.Request.decodeDocument(Data(repeating: 0x20, count: 16385)))
-        XCTAssertThrowsError(try AgentsMapDirectSend.Request.decodeDocument(Data([0xFF])))
+        XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(Data(repeating: 0x20, count: 16385)))
+        XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(Data([0xFF])))
     }
 
     func testReceiptIncludesExplicitNullsAndRejectsUnexpectedReasonFields() throws {
@@ -110,6 +117,122 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
         invalid["reason"] = ["code": "receipt_unavailable", "acceptance_unknown": true, "text": "unexpected"]
         let invalidData = try JSONSerialization.data(withJSONObject: invalid)
         XCTAssertThrowsError(try JSONDecoder().decode(AgentsMapDirectSend.Response.self, from: invalidData))
+
+        var revokedReceipt = object
+        revokedReceipt["status"] = "revoked"
+        XCTAssertThrowsError(try JSONDecoder().decode(
+            AgentsMapDirectSend.Response.self,
+            from: JSONSerialization.data(withJSONObject: revokedReceipt)
+        ))
+    }
+
+    func testBearerTokenRoundTripsOnAllOperationsAndPreservesEmptyOrWhitespace() throws {
+        let token = String(repeating: "a", count: 64)
+        let resolveDoc = Data(#"{"version":1,"op":"resolve","target":{"session_id":"\#(id)"},"bearer_token":"\#(token)"}"#.utf8)
+        let receiptDoc = Data(#"{"version":1,"op":"receipt","request_id":"\#(id)","app_epoch":"\#(id)","bearer_token":"\#(token)"}"#.utf8)
+        let revokeDoc = Data(#"{"version":1,"op":"revoke","bearer_token":"\#(token)"}"#.utf8)
+        let submitDoc = try submitDocument(bearerToken: token)
+
+        for raw in [resolveDoc, submitDoc, receiptDoc, revokeDoc] {
+            let decoded = try AgentsMapDirectSend.Document.decodeDocument(raw)
+            let encoded = try JSONEncoder().encode(decoded)
+            XCTAssertEqual(try AgentsMapDirectSend.Document.decodeDocument(encoded), decoded)
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            XCTAssertEqual(obj["bearer_token"] as? String, token)
+        }
+
+        // Empty and whitespace strings decode as supplied (never nil) and survive re-encode.
+        for supplied in ["", " "] {
+            let doc = try AgentsMapDirectSend.Document.decodeDocument(submitDocument(bearerToken: supplied))
+            guard case let .request(.submit, decodedToken) = doc else { return XCTFail("Expected submit") }
+            XCTAssertEqual(decodedToken, supplied)
+            let encoded = try JSONEncoder().encode(doc)
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            XCTAssertEqual(obj["bearer_token"] as? String, supplied)
+        }
+
+        // Non-string values (null, number, object) are rejected as invalid_request.
+        for badValue in [NSNull(), 42, ["nested": "token"]] as [Any] {
+            var obj = try XCTUnwrap(JSONSerialization.jsonObject(with: submitDocument()) as? [String: Any])
+            obj["bearer_token"] = badValue
+            XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(JSONSerialization.data(withJSONObject: obj)))
+        }
+    }
+
+    func testEmptyObjectProbeAndMalformedRevokeReplies() async throws {
+        XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(Data("{}".utf8)))
+        let probeReply = await AgentsMapDirectSendCLI.exchange(Data("{}".utf8), externalClient: false)
+        let probeJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(probeReply)) as? [String: Any])
+        XCTAssertEqual(probeJSON["version"] as? Int, 1)
+        XCTAssertEqual(probeJSON["status"] as? String, "error")
+        XCTAssertTrue(probeJSON["request_id"] is NSNull)
+        XCTAssertEqual(probeJSON["accepted"] as? Bool, false)
+        XCTAssertEqual(probeJSON["persisted"] as? Bool, false)
+        XCTAssertEqual(probeJSON["dispatched"] as? Bool, false)
+        XCTAssertTrue(probeJSON["transcript_item_id"] is NSNull)
+        XCTAssertTrue(probeJSON["target"] is NSNull)
+        let probeReason = try XCTUnwrap(probeJSON["reason"] as? [String: Any])
+        XCTAssertEqual(probeReason["code"] as? String, "invalid_request")
+        XCTAssertEqual(probeReason["acceptance_unknown"] as? Bool, false)
+
+        // Revoke without bearer_token or with extra keys fails in lookup shape.
+        for invalidRevoke in [
+            #"{"version":1,"op":"revoke"}"#,
+            #"{"version":1,"op":"revoke","bearer_token":"abc","extra":1}"#
+        ] {
+            XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(Data(invalidRevoke.utf8)))
+            let reply = await AgentsMapDirectSendCLI.exchange(Data(invalidRevoke.utf8), externalClient: false)
+            guard case let .resolve(.error, nil, reason?) = reply else {
+                return XCTFail("Expected lookup-shaped invalid_request for \(invalidRevoke), got \(reply)")
+            }
+            XCTAssertEqual(reason, .init(.invalidRequest, acceptanceUnknown: false))
+        }
+    }
+
+    func testCLIReplyMismatchAndRevokeFailureAcceptanceUnknown() async throws {
+        let token = String(repeating: "b", count: 64)
+        let revokeDoc = Data(#"{"version":1,"op":"revoke","bearer_token":"\#(token)"}"#.utf8)
+        let resolveDoc = Data(#"{"version":1,"op":"resolve","target":{"session_id":"\#(id)"}}"#.utf8)
+        let fakeTarget = try AgentsMapDirectSend.Target(
+            windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+            appEpoch: UUID(), persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+        )
+
+        // Ready in reply to revoke -> outcome_unknown (acceptance_unknown: true).
+        let readyForRevoke = await AgentsMapDirectSendCLI.exchange(revokeDoc, externalClient: false) { _ in
+            .resolve(status: .ready, target: fakeTarget, reason: nil)
+        }
+        guard case let .resolve(.error, nil, revokeMismatch?) = readyForRevoke else {
+            return XCTFail("Expected lookup-shaped outcome_unknown, got \(readyForRevoke)")
+        }
+        XCTAssertEqual(revokeMismatch, .init(.outcomeUnknown, acceptanceUnknown: true))
+
+        // Revoked in reply to resolve -> outcome_unknown (acceptance_unknown: false).
+        let revokedForResolve = await AgentsMapDirectSendCLI.exchange(resolveDoc, externalClient: false) { _ in
+            .resolve(status: .revoked, target: nil, reason: nil)
+        }
+        guard case let .resolve(.error, nil, resolveMismatch?) = revokedForResolve else {
+            return XCTFail("Expected lookup-shaped outcome_unknown, got \(revokedForResolve)")
+        }
+        XCTAssertEqual(resolveMismatch, .init(.outcomeUnknown, acceptanceUnknown: false))
+
+        // Revoke that fails before sending -> acceptance_unknown: false.
+        let beforeSend = await AgentsMapDirectSendCLI.exchange(revokeDoc, externalClient: false) { _ in
+            throw AgentsMapDirectSendCLI.CallFailure.notSent
+        }
+        guard case let .resolve(.error, nil, notSentReason?) = beforeSend else {
+            return XCTFail("Expected lookup-shaped transport_not_sent, got \(beforeSend)")
+        }
+        XCTAssertEqual(notSentReason, .init(.transportNotSent, acceptanceUnknown: false))
+
+        // Revoke that loses its reply -> acceptance_unknown: true.
+        let lostReply = await AgentsMapDirectSendCLI.exchange(revokeDoc, externalClient: false) { _ in
+            throw AgentsMapDirectSendCLI.CallFailure.outcomeUnknown
+        }
+        guard case let .resolve(.error, nil, lostReason?) = lostReply else {
+            return XCTFail("Expected lookup-shaped outcome_unknown, got \(lostReply)")
+        }
+        XCTAssertEqual(lostReason, .init(.outcomeUnknown, acceptanceUnknown: true))
     }
 
     func testGenericArgumentsAreAppOnlyAndDoNotMixChannels() {
@@ -128,7 +251,7 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
         }
     }
 
-    func testGenericFieldsAreStrictAndLegacyKeysStayFrozen() throws {
+    func testGenericFieldsAreStrictAndLegacyKeysStayFrozen() async throws {
         let legacy = try submitDocument()
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: legacy) as? [String: Any])
         object["message"] = object.removeValue(forKey: "text")
@@ -141,7 +264,7 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
         XCTAssertEqual(label?.utf8.count, 128)
         XCTAssertEqual(context?.utf8.count, 2048)
         XCTAssertEqual(try ExternalClientSend.Request.decodeDocument(JSONEncoder().encode(request)), request)
-        XCTAssertThrowsError(try AgentsMapDirectSend.Request.decodeDocument(data))
+        XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(data))
         XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(legacy))
         for value in [NSNull(), "", " ", "a\nb", "a\tb", "a\u{0085}b", "a\u{202E}b", String(repeating: "é", count: 65)] as [Any] {
             var invalid = object
@@ -163,6 +286,25 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
         object["text"] = "unexpected"
         XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(JSONSerialization.data(withJSONObject: object)))
         XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(Data(repeating: 0x20, count: 16385)))
+
+        // bearer_token and op: "revoke" on the external-client channel fail as invalid_request in receipt shape.
+        var withToken = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        withToken["bearer_token"] = String(repeating: "c", count: 64)
+        let externalWithToken = try JSONSerialization.data(withJSONObject: withToken)
+        XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(externalWithToken))
+        let externalTokenReply = await AgentsMapDirectSendCLI.exchange(externalWithToken, externalClient: true)
+        guard case let .receipt(_, .error, false, false, false, nil, nil, tokenReason?) = externalTokenReply else {
+            return XCTFail("Expected receipt-shaped invalid_request, got \(externalTokenReply)")
+        }
+        XCTAssertEqual(tokenReason, .init(.invalidRequest, acceptanceUnknown: false))
+
+        let externalRevoke = Data(#"{"version":1,"op":"revoke","bearer_token":"\#(String(repeating: "c", count: 64))"}"#.utf8)
+        XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(externalRevoke))
+        let externalRevokeReply = await AgentsMapDirectSendCLI.exchange(externalRevoke, externalClient: true)
+        guard case let .receipt(nil, .error, false, false, false, nil, nil, revokeReason?) = externalRevokeReply else {
+            return XCTFail("Expected receipt-shaped invalid_request for external revoke, got \(externalRevokeReply)")
+        }
+        XCTAssertEqual(revokeReason, .init(.invalidRequest, acceptanceUnknown: false))
     }
 
     func testGenericResolveAndReceiptDisallowExtraFieldsAndWrongVersion() throws {
@@ -170,7 +312,7 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
         let receipt = #"{"version":1,"op":"receipt","request_id":"\#(id)","app_epoch":"\#(id)"}"#
         for document in [resolve, receipt] {
             XCTAssertNoThrow(try ExternalClientSend.Request.decodeDocument(Data(document.utf8)))
-            for key in ["client_label", "context", "message", "text"] {
+            for key in ["client_label", "context", "message", "text", "bearer_token"] {
                 let extra = String(document.dropLast()) + ",\"\(key)\":\"unexpected\"}"
                 XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(Data(extra.utf8)))
             }
@@ -181,15 +323,173 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
         }
     }
 
+    func testV11OpsDecodeEncodeAndValidateStrictly() async throws {
+        let token = String(repeating: "d", count: 64)
+        let targetObj: [String: Any] = [
+            "window_id": 4, "workspace_id": id, "tab_id": id, "session_id": id,
+            "app_epoch": id, "persistent_binding_generation": id, "binding_transition_generation": "7"
+        ]
+
+        // submit with when: "after_turn"
+        var afterTurnObj = try XCTUnwrap(JSONSerialization.jsonObject(with: submitDocument(bearerToken: token)) as? [String: Any])
+        afterTurnObj["when"] = "after_turn"
+        let afterTurnData = try JSONSerialization.data(withJSONObject: afterTurnObj)
+        let afterTurnDoc = try AgentsMapDirectSend.Document.decodeDocument(afterTurnData)
+        guard case let .request(.submit(_, _, _, .afterTurn), decodedToken) = afterTurnDoc else {
+            return XCTFail("Expected submit with when=after_turn")
+        }
+        XCTAssertEqual(decodedToken, token)
+        XCTAssertEqual(try AgentsMapDirectSend.Document.decodeDocument(JSONEncoder().encode(afterTurnDoc)), afterTurnDoc)
+
+        for badWhen in [NSNull(), "", "immediate", 1] as [Any] {
+            var bad = afterTurnObj
+            bad["when"] = badWhen
+            XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(JSONSerialization.data(withJSONObject: bad)))
+        }
+
+        // pending with Lookup and with Target
+        let pendingLookup = Data(#"{"version":1,"op":"pending","target":{"session_id":"\#(id)"}}"#.utf8)
+        guard case .request(.pending(.lookup), nil) = try AgentsMapDirectSend.Document.decodeDocument(pendingLookup) else {
+            return XCTFail("Expected pending lookup")
+        }
+        let pendingTarget = try JSONSerialization.data(withJSONObject: [
+            "version": 1, "op": "pending", "target": targetObj, "bearer_token": token
+        ])
+        let decodedPendingTarget = try AgentsMapDirectSend.Document.decodeDocument(pendingTarget)
+        guard case let .request(.pending(.target(t)), decodedPendingToken) = decodedPendingTarget else {
+            return XCTFail("Expected pending target")
+        }
+        XCTAssertEqual(t.windowID, 4)
+        XCTAssertEqual(decodedPendingToken, token)
+        XCTAssertEqual(try AgentsMapDirectSend.Document.decodeDocument(JSONEncoder().encode(decodedPendingTarget)), decodedPendingTarget)
+
+        // pending response round-trip (waiting and none) and strict validation
+        let interaction = AgentsMapDirectSend.PendingInteraction(
+            id: UUID(uuidString: id)!,
+            kind: .question,
+            text: "Choose strategy",
+            freeText: true,
+            multiple: false,
+            options: [.init(id: "Fast", label: "Fast", description: "Quick path")]
+        )
+        let waitingResp = AgentsMapDirectSend.Response.pending(status: .waiting, target: t, interaction: interaction, reason: nil)
+        let waitingJSON = try JSONEncoder().encode(waitingResp)
+        XCTAssertEqual(try JSONDecoder().decode(AgentsMapDirectSend.Response.self, from: waitingJSON), waitingResp)
+        let noneResp = AgentsMapDirectSend.Response.pending(status: .none, target: t, interaction: nil, reason: nil)
+        XCTAssertEqual(try JSONDecoder().decode(AgentsMapDirectSend.Response.self, from: JSONEncoder().encode(noneResp)), noneResp)
+
+        var badPending = try XCTUnwrap(JSONSerialization.jsonObject(with: waitingJSON) as? [String: Any])
+        badPending["interaction"] = NSNull()
+        XCTAssertThrowsError(try JSONDecoder().decode(
+            AgentsMapDirectSend.Response.self, from: JSONSerialization.data(withJSONObject: badPending)
+        ))
+
+        // respond with question answer and with decision
+        for answerObj in [
+            ["options": ["Fast"], "text": "extra"],
+            ["options": ["Fast"]],
+            ["text": "custom answer"],
+            ["decision": "accept"],
+            ["decision": "decline"],
+            ["decision": "cancel"]
+        ] as [[String: Any]] {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "version": 1, "op": "respond", "request_id": id, "target": targetObj,
+                "interaction_id": id, "answer": answerObj, "bearer_token": token
+            ])
+            let doc = try AgentsMapDirectSend.Document.decodeDocument(data)
+            XCTAssertEqual(try AgentsMapDirectSend.Document.decodeDocument(JSONEncoder().encode(doc)), doc)
+        }
+        for badAnswer in [
+            [:],
+            ["options": []],
+            ["text": "   "],
+            ["decision": "always"],
+            ["decision": "accept", "text": "mixed"],
+            ["options": ["A"], "extra": true]
+        ] as [[String: Any]] {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "version": 1, "op": "respond", "request_id": id, "target": targetObj,
+                "interaction_id": id, "answer": badAnswer, "bearer_token": token
+            ])
+            XCTAssertThrowsError(try AgentsMapDirectSend.Document.decodeDocument(data))
+        }
+
+        // stop and create
+        let stopData = try JSONSerialization.data(withJSONObject: [
+            "version": 1, "op": "stop", "request_id": id, "target": targetObj, "turn_id": id, "bearer_token": token
+        ])
+        let stopDoc = try AgentsMapDirectSend.Document.decodeDocument(stopData)
+        guard case let .request(.stop(stopID, _, turnID), stopToken) = stopDoc else { return XCTFail("Expected stop") }
+        XCTAssertEqual(stopID, UUID(uuidString: id))
+        XCTAssertEqual(turnID, UUID(uuidString: id))
+        XCTAssertEqual(stopToken, token)
+        XCTAssertEqual(try AgentsMapDirectSend.Document.decodeDocument(JSONEncoder().encode(stopDoc)), stopDoc)
+
+        let createData = try JSONSerialization.data(withJSONObject: [
+            "version": 1, "op": "create", "request_id": id, "workspace_id": id, "text": "Start task", "bearer_token": token
+        ])
+        let createDoc = try AgentsMapDirectSend.Document.decodeDocument(createData)
+        guard case let .request(.create(createID, workspaceID, createText), createToken) = createDoc else {
+            return XCTFail("Expected create")
+        }
+        XCTAssertEqual(createID, UUID(uuidString: id))
+        XCTAssertEqual(workspaceID, UUID(uuidString: id))
+        XCTAssertEqual(createText, "Start task")
+        XCTAssertEqual(createToken, token)
+        XCTAssertEqual(try AgentsMapDirectSend.Document.decodeDocument(JSONEncoder().encode(createDoc)), createDoc)
+
+        // Malformed pending returns pending shape with acceptance_unknown: false; lost pending reply also acceptance_unknown: false.
+        let malformedPending = await AgentsMapDirectSendCLI.exchange(Data(#"{"version":1,"op":"pending"}"#.utf8), externalClient: false)
+        guard case let .pending(.error, nil, nil, malformedPendingReason?) = malformedPending else {
+            return XCTFail("Expected pending-shaped error, got \(malformedPending)")
+        }
+        XCTAssertEqual(malformedPendingReason, .init(.invalidRequest, acceptanceUnknown: false))
+
+        let lostPending = await AgentsMapDirectSendCLI.exchange(pendingLookup, externalClient: false) { _ in
+            throw AgentsMapDirectSendCLI.CallFailure.outcomeUnknown
+        }
+        guard case let .pending(.error, nil, nil, lostPendingReason?) = lostPending else {
+            return XCTFail("Expected pending-shaped outcome_unknown, got \(lostPending)")
+        }
+        XCTAssertEqual(lostPendingReason, .init(.outcomeUnknown, acceptanceUnknown: false))
+
+        // Lost stop reply -> receipt shape with acceptance_unknown: true; pre-send failure -> acceptance_unknown: false.
+        let stopPreSend = await AgentsMapDirectSendCLI.exchange(stopData, externalClient: false) { _ in
+            throw AgentsMapDirectSendCLI.CallFailure.notSent
+        }
+        guard case let .receipt(_, .error, false, false, false, nil, nil, stopNotSent?) = stopPreSend else {
+            return XCTFail("Expected receipt-shaped transport_not_sent, got \(stopPreSend)")
+        }
+        XCTAssertEqual(stopNotSent, .init(.transportNotSent, acceptanceUnknown: false))
+
+        let stopLost = await AgentsMapDirectSendCLI.exchange(stopData, externalClient: false) { _ in
+            throw AgentsMapDirectSendCLI.CallFailure.outcomeUnknown
+        }
+        guard case let .receipt(_, .error, false, false, false, nil, nil, stopUnknown?) = stopLost else {
+            return XCTFail("Expected receipt-shaped outcome_unknown, got \(stopLost)")
+        }
+        XCTAssertEqual(stopUnknown, .init(.outcomeUnknown, acceptanceUnknown: true))
+
+        // External client channel rejects all v1.1 ops.
+        for externalInvalid in [pendingLookup, stopData, createData] {
+            XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(externalInvalid))
+        }
+    }
+
     private func submitDocument(
-        window: Int = 4, generation: String = String(UInt64.max), text: String = "hello"
+        window: Int = 4, generation: String = String(UInt64.max), text: String = "hello", bearerToken: String? = nil
     ) throws -> Data {
-        try JSONSerialization.data(withJSONObject: [
+        var object: [String: Any] = [
             "version": 1, "op": "submit", "request_id": id, "text": text,
             "target": [
                 "window_id": window, "workspace_id": id, "tab_id": id, "session_id": id,
                 "app_epoch": id, "persistent_binding_generation": id, "binding_transition_generation": generation
             ]
-        ])
+        ]
+        if let bearerToken {
+            object["bearer_token"] = bearerToken
+        }
+        return try JSONSerialization.data(withJSONObject: object)
     }
 }

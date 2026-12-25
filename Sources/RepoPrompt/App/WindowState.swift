@@ -694,13 +694,18 @@ class WindowState: ObservableObject {
         windowStatesManager = manager
 
         let compositionSpan = StartupPhaseLog.begin(.windowComposition, window: windowID)
+        let savedRestoreEntry = manager.restoreCoordinator.savedEntry(windowID: windowID)
+        let restoredToolsExplicitlyDisabled = savedRestoreEntry.map { entry in
+            entry.mcpToolsEnabled == false && !(entry.lastFocusedAt == nil && (entry.isMiniaturized == true || entry.isSelectedTab == false))
+        } ?? false
         let composition = WindowStateCompositionFactory.make(
             windowID: windowID,
             sharedMCPService: mcpTransport ?? Self.sharedMCPService,
             deferWindowTools: sceneSample != nil,
-            restoredToolsRequest: manager.restoreCoordinator.savedEntry(windowID: windowID).map {
+            restoredToolsRequest: savedRestoreEntry.map {
                 $0.mcpToolsEnabled ?? GlobalSettingsStore.shared.mcpAutoStart()
             },
+            restoredToolsExplicitlyDisabled: restoredToolsExplicitlyDisabled,
             domainRuntime: domainRuntimeOverride,
             contextBuilderProviderFactory: contextBuilderProviderFactory,
             keyManager: injectedKeyManager ?? manager.keyManager,

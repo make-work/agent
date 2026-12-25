@@ -553,6 +553,11 @@ final class MCPServerViewModel: ObservableObject {
         didSet { onToolsSwitchChange?() }
     }
 
+    /// True only when MCP window tools were explicitly disabled for this window (user toggle or
+    /// restored from a previously focused window with tools off). Minimized/never-focused windows
+    /// and transient registration delays stay false so direct sends are not falsely refused.
+    private(set) var windowToolsExplicitlyDisabled = false
+
     var windowToolsAreRequested: Bool {
         windowToolsRequested
     }
@@ -733,6 +738,7 @@ final class MCPServerViewModel: ObservableObject {
         service: MCPService,
         deferWindowTools: Bool = false,
         restoredToolsRequest: Bool? = nil,
+        restoredToolsExplicitlyDisabled: Bool = false,
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
         promptVM: PromptViewModel,
         oracleVM: OracleViewModel,
@@ -813,6 +819,7 @@ final class MCPServerViewModel: ObservableObject {
 
         // Enable tools based on auto-start setting. Publish the enabled state only
         // after the domain registry owns the complete catalog.
+        windowToolsExplicitlyDisabled = restoredToolsExplicitlyDisabled
         if let restoredToolsRequest {
             // Save the request immediately. Only the ready host may register the catalog.
             windowToolsRequested = restoredToolsRequest
@@ -945,7 +952,14 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     func updateWindowToolsEnabled(_ enabled: Bool) {
+        applyWindowToolsEnabled(enabled, explicitlyDisabled: !enabled)
+    }
+
+    func applyWindowToolsEnabled(_ enabled: Bool, explicitlyDisabled: Bool?) {
         windowToolsEnabled = enabled
+        if let explicitlyDisabled {
+            windowToolsExplicitlyDisabled = explicitlyDisabled
+        }
     }
 
     func setWindowToolRegistrationFailureDescription(_ description: String?) {

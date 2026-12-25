@@ -144,6 +144,7 @@ final class AgentSessionLinkAttributionPersistenceTests: XCTestCase {
             (.init(origin: .externalClient, clientLabel: "Unverified label", context: "password=fixture ~/note"), .localClient, "password=[redacted] ~/note"),
             (.init(origin: .externalClient), .localClient, nil),
             (.init(origin: .agentsMap, clientLabel: "Agents Map"), .localClient, nil),
+            (.init(origin: .connectedAgentsMap, clientLabel: "Agents Map"), .localClient, nil),
             (.init(origin: .mcpResident, clientLabel: "MCP client"), .mcpClient, nil),
             (.init(origin: .unknownExternal), .externalClient, nil)
         ]
@@ -176,8 +177,44 @@ final class AgentSessionLinkAttributionPersistenceTests: XCTestCase {
         """
         let row = try JSONDecoder().decode(AgentChatItem.self, from: Data(json.utf8))
         XCTAssertEqual(row.externalInputMetadata, .init(origin: .unknownExternal, context: "valid <ref>"))
+        XCTAssertNil(row.externalInputMetadata?.requestId)
         XCTAssertTrue(row.hasNonLocalProvenance)
         XCTAssertNil(row.userInputOrigin)
+    }
+
+    func testExternalMetadataRequestIdRoundTripsAndDecodesBackwardsCompatibly() throws {
+        let requestID = UUID()
+        let withRequestID = AgentExternalInputMetadata(
+            origin: .connectedAgentsMap, clientLabel: "Agents Map", requestId: requestID
+        )
+        let user = AgentChatItem.user("tracked send", sequenceIndex: 0, externalInputMetadata: withRequestID)
+        let transcript = AgentTranscriptIO.buildTranscript(from: [user, .assistant("done", sequenceIndex: 1)])
+        let encoded = try JSONEncoder().encode(transcript)
+        let decoded = try JSONDecoder().decode(AgentTranscript.self, from: encoded)
+        XCTAssertEqual(decoded.turns.first?.request?.id, user.id)
+        XCTAssertEqual(decoded.turns.first?.request?.externalInputMetadata?.origin, .connectedAgentsMap)
+        XCTAssertEqual(decoded.turns.first?.request?.externalInputMetadata?.requestId, requestID)
+
+        for tier in [AgentTranscriptRetentionTier.condensed, .summary, .archived] {
+            var retained = decoded
+            retained.turns[0].retentionTier = tier
+            let compacted = AgentTranscriptCompactor.compact(retained)
+            let roundTrip = try JSONDecoder().decode(AgentTranscript.self, from: JSONEncoder().encode(compacted))
+            XCTAssertEqual(roundTrip.turns.first?.request?.externalInputMetadata?.requestId, requestID)
+        }
+
+        // Legacy payload without requestId decodes cleanly with nil requestId, and malformed requestId does not erase provenance.
+        let legacyJSON = Data(#"{"origin":"agentsMap","clientLabel":"Agents Map"}"#.utf8)
+        let legacyDecoded = try JSONDecoder().decode(AgentExternalInputMetadata.self, from: legacyJSON)
+        XCTAssertEqual(legacyDecoded, .init(origin: .agentsMap, clientLabel: "Agents Map"))
+        XCTAssertNil(legacyDecoded.requestId)
+        let legacyReencoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(legacyDecoded)) as? [String: Any])
+        XCTAssertNil(legacyReencoded["requestId"])
+
+        let badRequestIDJSON = Data(#"{"origin":"agentsMap","clientLabel":"Agents Map","requestId":"not-a-uuid"}"#.utf8)
+        let badDecoded = try JSONDecoder().decode(AgentExternalInputMetadata.self, from: badRequestIDJSON)
+        XCTAssertEqual(badDecoded.origin, .agentsMap)
+        XCTAssertNil(badDecoded.requestId)
     }
 
     // MARK: - Whole-transcript reconstruction
