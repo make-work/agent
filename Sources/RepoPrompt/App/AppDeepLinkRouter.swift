@@ -197,7 +197,7 @@ final class AppDeepLinkRouter {
         }, prepareNavigation: { route in
             guard let window = self.windowStatesManager.allWindows.first(where: {
                 $0.windowID == route.windowID && !$0.isClosing
-            }), self.isPresented(window) else { return }
+            }), self.isReady(window) else { return }
             if window.promptManager.activeComposeTabID != route.tabID {
                 await window.promptManager.switchComposeTab(route.tabID)
             }
@@ -266,7 +266,7 @@ final class AppDeepLinkRouter {
             windowStatesManager.pendingURLs.append(url)
             return
         }
-        guard isPresented(targetWindow) else { return }
+        guard isReady(targetWindow) else { return }
         guard let command = targetWindow.decodeOpenCommand(from: url) else {
             targetWindow.handleIncomingURL(url)
             return
@@ -442,9 +442,9 @@ final class AppDeepLinkRouter {
         }
     }
 
-    private func isPresented(_ window: WindowState) -> Bool {
+    private func isReady(_ window: WindowState) -> Bool {
         guard !window.isClosing, !Task.isCancelled, !windowStatesManager.isTerminating else { return false }
-        return windowStatesManager.sceneHosts.contains { $0.presented === window }
+        return windowStatesManager.sceneHosts.contains { $0.readyState === window }
     }
 
     private func awaitLinkDestination(_ id: UUID, trace: WorkspaceRevealTrace? = nil) async {
@@ -657,7 +657,7 @@ final class AppDeepLinkRouter {
             guard matches.count == 1, let match = matches.first,
                   let window = windowStatesManager.allWindows.first(where: { $0.windowID == match.windowID }) else { return true }
             guard showing(window), !match.isDeletionInProgress, !match.bindingTransitionInProgress,
-                  isPresented(window), showing(window), hasOpenCarrier(tabID: match.tabID, presenter: match.eligibilityInput.hasLoadedPersistedState ? window : nil) else { return true }
+                  isReady(window), showing(window), hasOpenCarrier(tabID: match.tabID, presenter: match.eligibilityInput.hasLoadedPersistedState ? window : nil) else { return true }
             if !match.eligibilityInput.hasLoadedPersistedState {
                 // A restored but unhydrated tab is already the exact carrier; do not redirect it.
                 await navigateExact(window, tabID: match.tabID)
@@ -764,7 +764,7 @@ final class AppDeepLinkRouter {
         }
         if await openUnloadedTab() { return }
         if await navigateLive() { return }
-        guard isPresented(window), showing(window), let active = window.workspaceManager.activeWorkspace,
+        guard isReady(window), showing(window), let active = window.workspaceManager.activeWorkspace,
               Self.matchesSavedCarrier(target, in: active) else { return }
         await navigateExact(window, tabID: target.tab.id)
     }
@@ -773,7 +773,7 @@ final class AppDeepLinkRouter {
     private func unloadedOpenTab(workspaceID: UUID, sessionID: UUID) -> (window: WindowState, tabID: UUID)? {
         let open = windowStatesManager.allWindows.filter { !$0.isClosing }
         let windows = open.filter { $0.workspaceManager.activeWorkspaceID == workspaceID }
-        guard windows.count == 1, let window = windows.first, isPresented(window), !window.hasUnfinishedRestoreExecution else { return nil }
+        guard windows.count == 1, let window = windows.first, isReady(window), !window.hasUnfinishedRestoreExecution else { return nil }
         let manager = window.workspaceManager, vm = window.agentModeViewModel
         guard manager.isInitialized, !manager.isSwitchingWorkspace, manager.activeWorkspaceSwitch == nil,
               let workspace = manager.activeWorkspace, !workspace.composeTabsDecodeWasLossy,
@@ -847,7 +847,7 @@ final class AppDeepLinkRouter {
             windows: windowStatesManager.allWindows,
             navigation: windowStatesManager.workspaceNavigation,
             attached: { window in
-                window.nsWindow != nil && self.windowStatesManager.sceneHosts.contains { $0.presented === window }
+                window.nsWindow != nil && self.windowStatesManager.sceneHosts.contains { $0.readyState === window }
             }
         ) { target in
             if let id = target.workspaceManager.activeWorkspaceID { target.lastFastWorkspaceReveal = (id, trace.receipt) }
@@ -1052,7 +1052,7 @@ final class AppDeepLinkRouter {
             claimed = true
             return opened
         }, show: { target in
-            guard isPresented(target), isShowing(target), isCurrent() else { return }
+            guard isReady(target), isShowing(target), isCurrent() else { return }
             if let presence {
                 guard let tabID = route.tabID, target.workspaceManager.activeWorkspace?.composeTabs.contains(where: {
                     $0.id == tabID && $0.activeAgentSessionID == route.sessionID
@@ -1205,7 +1205,7 @@ final class AppDeepLinkRouter {
                 return .canSwitch(window, localEphemeralWorkspace: workspace.isEphemeral ? workspace : nil)
             }
         }, resolveWorkspace: resolveWorkspace, navigate: { window, workspace in
-            guard isPresented(window) else { return .workspaceUnavailable }
+            guard isReady(window) else { return .workspaceUnavailable }
             return await window.routeToAgentSession(route, validatedWorkspace: workspace, canReadRunningTranscript: canReadRunningTranscript)
         })
     }
@@ -1814,8 +1814,7 @@ final class AppDeepLinkRouter {
         guard !windowStatesManager.isTerminating else { return nil }
         let matches = windowStatesManager.sceneHosts.compactMap { host -> WindowState? in
             guard !host.isClosing,
-                  let window = host.presented,
-                  host.readyState === window,
+                  let window = host.readyState,
                   !window.isClosing,
                   window.sceneID == sceneID,
                   window.nsWindow != nil,

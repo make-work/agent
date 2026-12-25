@@ -3,6 +3,7 @@ import Combine
 import Darwin
 import ObjectiveC
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
@@ -14,7 +15,7 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 import XCTest
 
-/// Exercise the real production factory without putting a test window in the Dock.
+/// Reports itself minimized without putting a test window in the Dock.
 @MainActor
 final class AgentDetailTestWindow: NSWindow {
     var mini = true
@@ -71,15 +72,12 @@ extension XCTestCase {
 
     @MainActor
     func agentDetailScene(
-        in owner: WindowStatesManager, enabled: Bool = true,
+        in owner: WindowStatesManager,
         configure: (MainWindowSceneHost, AgentDetailTestWindow) -> Void = { _, _ in }
     ) throws -> (host: MainWindowSceneHost, state: WindowState, window: AgentDetailTestWindow) {
         _ = NSApplication.shared
         let key = UUID()
-        let host = WindowContentView.makeSceneHost(
-            sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner,
-            defersMinimizedAgentDetail: enabled
-        )
+        let host = MainWindowSceneHost(sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner)
         let window = AgentDetailTestWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
             styleMask: [.titled, .miniaturizable, .resizable], backing: .buffered, defer: false
@@ -98,7 +96,7 @@ extension XCTestCase {
             owner.unregisterWindowState(state)
             await state.tearDown()
         }
-        return try (host, XCTUnwrap(host.presented), window)
+        return try (host, XCTUnwrap(host.readyState), window)
     }
 }
 
@@ -300,7 +298,7 @@ final class MainWindowSceneHostTests: XCTestCase {
         log.installLifecycleTrace()
         defer { log.resetLifecycleTrace() }
         let key = UUID()
-        let host = WindowContentView.makeSceneHost(sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner)
+        let host = MainWindowSceneHost(sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner)
         let window = SampleWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
         host.attachWindow(window)
         let publication = host.$presented.compactMap(\.self).sink { state in
@@ -348,7 +346,7 @@ final class MainWindowSceneHostTests: XCTestCase {
     func testHostedWitnessTracksNativeLifetimeNotValueUpdatesOrWindowDetachment() async throws {
         let owner = manager()
         let key = UUID()
-        let host = WindowContentView.makeSceneHost(sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner)
+        let host = MainWindowSceneHost(sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner)
         let window = makeWindow()
         host.attachWindow(window)
         host.receiveScene(.constant(key), attached: true)
@@ -380,41 +378,42 @@ final class MainWindowSceneHostTests: XCTestCase {
         await tearDown(owner, windows: [window])
     }
 
-    func testFirstPresentationCensusUsesSameNativePolicyWithSwitchOffAndOn() throws {
+    func testOnlyAWindowThatStartsHiddenWaitsForItsFirstShow() throws {
         let log = StartupPhaseLogTests.Recorder(ticks: [1])
         log.installLifecycleTrace()
         defer { log.resetLifecycleTrace() }
         let owner = manager()
-        for enabled in [false, true] {
-            var publication: AnyCancellable?
-            var decision: Bool?
-            let scene = try agentDetailScene(in: owner, enabled: enabled) { host, _ in
-                publication = host.$presented.compactMap(\.self).sink { [weak host] _ in
-                    decision = host?.isAgentDetailDeferred
-                }
-            }
-            publication?.cancel()
-            XCTAssertEqual(decision, enabled)
-            let fields = try XCTUnwrap(log.events("present").last)
-            XCTAssertEqual(fields["eligible"], 1)
-            XCTAssertEqual(fields["deferred"], enabled ? 1 : 0)
-            XCTAssertTrue(scene.host.readyState === scene.state && scene.host.state === scene.state)
-            XCTAssertTrue(owner.window(withID: scene.host.windowID) === scene.state)
-            let direct = MainWindowSceneHost(state: scene.state)
-            XCTAssertFalse(direct.isAgentDetailDeferred)
-            direct.terminate()
+        let scene = try agentDetailScene(in: owner)
+        XCTAssertTrue(scene.host.awaitsFirstShow)
+        XCTAssertNil(scene.host.presented)
+        XCTAssertTrue(scene.host.readyState === scene.state && scene.host.state === scene.state)
+        XCTAssertTrue(owner.window(withID: scene.host.windowID) === scene.state)
+        XCTAssertEqual(log.events("present").last?["deferred"], 1)
+        func startupLines() -> [[String: Int]] {
+            log.events("deferred", phase: "windowPresentation").filter { $0["window"] == scene.host.windowID }
         }
+        XCTAssertEqual(startupLines().map { $0["mini"] }, [1], "Says what AppKit reported when the window attached")
+        scene.window.deminiaturize(nil)
+        XCTAssertTrue(scene.host.presented === scene.state)
+        XCTAssertEqual(startupLines().map { $0["deferred"] }, [1, 0])
+
+        let direct = MainWindowSceneHost(state: scene.state)
+        XCTAssertTrue(direct.presented === scene.state)
+        direct.terminate()
         let late = try agentDetailScene(in: owner) { _, window in window.mini = false }
         late.window.mini = true
         NotificationCenter.default.post(name: NSWindow.didMiniaturizeNotification, object: late.window)
-        XCTAssertFalse(late.host.isAgentDetailDeferred)
-        XCTAssertEqual(log.events("present").last?["eligible"], 0)
-        XCTAssertFalse(try agentDetailScene(in: owner) { _, window in window.key = true }.host.isAgentDetailDeferred)
-        XCTAssertFalse(try agentDetailScene(in: owner) { _, window in window.shown = true }.host.isAgentDetailDeferred)
-        XCTAssertFalse(try agentDetailScene(in: owner) { host, _ in
-            host.pendingRestorePlacement = .init(isMiniaturized: true)
-        }.host.isAgentDetailDeferred)
-        XCTAssertFalse(try agentDetailScene(in: owner) { host, _ in host.sceneInteracted = true }.host.isAgentDetailDeferred)
+        XCTAssertTrue(late.host.presented === late.state)
+        let drawnAtOnce: [(MainWindowSceneHost, AgentDetailTestWindow) -> Void] = [
+            { _, window in window.key = true },
+            { _, window in window.shown = true },
+            { host, _ in host.pendingRestorePlacement = .init(isMiniaturized: true) },
+            { host, _ in host.sceneInteracted = true }
+        ]
+        for configure in drawnAtOnce {
+            let scene = try agentDetailScene(in: owner, configure: configure)
+            XCTAssertTrue(scene.host.presented === scene.state)
+        }
     }
 
     func testOnlyPositiveTargetDemandEndsDeferralEvenWithoutPresentationSampling() throws {
@@ -428,20 +427,20 @@ final class MainWindowSceneHostTests: XCTestCase {
         center.post(name: NSWindow.didChangeOcclusionStateNotification, object: scene.window)
         let proxy = try XCTUnwrap(scene.window.delegate as? InterceptingWindowDelegateProxy)
         proxy.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: other.window))
-        XCTAssertTrue(scene.host.isAgentDetailDeferred)
+        XCTAssertTrue(scene.host.awaitsFirstShow)
         scene.window.setVisibleForTesting(true)
-        XCTAssertFalse(scene.host.isAgentDetailDeferred)
-        XCTAssertTrue(other.host.isAgentDetailDeferred)
+        XCTAssertFalse(scene.host.awaitsFirstShow)
+        XCTAssertTrue(other.host.awaitsFirstShow)
         center.post(name: NSWindow.didBecomeMainNotification, object: other.window)
-        XCTAssertFalse(other.host.isAgentDetailDeferred)
+        XCTAssertFalse(other.host.awaitsFirstShow)
         let key = try agentDetailScene(in: owner)
-        XCTAssertTrue(key.host.isAgentDetailDeferred)
+        XCTAssertTrue(key.host.awaitsFirstShow)
         key.window.makeKeyAndOrderFront(nil)
-        XCTAssertFalse(key.host.isAgentDetailDeferred)
+        XCTAssertFalse(key.host.awaitsFirstShow)
         let replaced = try agentDetailScene(in: owner)
-        XCTAssertTrue(replaced.host.isAgentDetailDeferred)
+        XCTAssertTrue(replaced.host.awaitsFirstShow)
         replaced.window.delegate = nil
-        XCTAssertFalse(replaced.host.isAgentDetailDeferred)
+        XCTAssertFalse(replaced.host.awaitsFirstShow)
     }
 
     func testMembershipAndReplacementRetireOnlyTheOldDecisionAndCloseNeverMounts() throws {
@@ -451,24 +450,24 @@ final class MainWindowSceneHostTests: XCTestCase {
             window.addTabbedWindow(existing, ordered: .above)
         }
         XCTAssertGreaterThan(grouped.window.tabGroup?.windows.count ?? 0, 1)
-        XCTAssertFalse(grouped.host.isAgentDetailDeferred)
+        XCTAssertFalse(grouped.host.awaitsFirstShow)
         grouped.window.tabGroup?.removeWindow(existing)
         let scene = try agentDetailScene(in: owner)
         let sibling = makeWindow()
-        XCTAssertTrue(scene.host.isAgentDetailDeferred)
+        XCTAssertTrue(scene.host.awaitsFirstShow)
         scene.window.addTabbedWindow(sibling, ordered: .above)
-        XCTAssertFalse(scene.host.isAgentDetailDeferred)
+        XCTAssertFalse(scene.host.awaitsFirstShow)
         scene.window.tabGroup?.removeWindow(sibling)
-        XCTAssertFalse(scene.host.isAgentDetailDeferred)
+        XCTAssertFalse(scene.host.awaitsFirstShow)
 
         for detach in [true, false] {
             let prior = try agentDetailScene(in: owner)
             let proxy = try XCTUnwrap(prior.window.delegate as? InterceptingWindowDelegateProxy)
             let replacement = makeWindow()
-            XCTAssertTrue(prior.host.isAgentDetailDeferred)
+            XCTAssertTrue(prior.host.awaitsFirstShow)
             if detach { prior.host.attachWindow(nil) }
             prior.host.attachWindow(replacement)
-            XCTAssertFalse(prior.host.isAgentDetailDeferred)
+            XCTAssertFalse(prior.host.awaitsFirstShow)
             let close = Notification(name: NSWindow.willCloseNotification, object: prior.window)
             if detach { proxy.windowWillClose(close) }
             prior.window.deminiaturize(nil)
@@ -484,21 +483,21 @@ final class MainWindowSceneHostTests: XCTestCase {
         closing.state.beginClose()
         closing.window.deminiaturize(nil)
         closing.host.attachWindow(nil)
-        XCTAssertTrue(closing.host.isAgentDetailDeferred)
+        XCTAssertNil(closing.host.presented)
         let interrupted = try agentDetailScene(in: owner)
         owner.setTerminatingForTesting(true)
-        interrupted.host.requestAgentDetail()
-        XCTAssertTrue(interrupted.host.isAgentDetailDeferred)
+        interrupted.host.requestContent()
+        XCTAssertTrue(interrupted.host.awaitsFirstShow)
         owner.setTerminatingForTesting(false)
         interrupted.window.deminiaturize(nil)
-        XCTAssertFalse(interrupted.host.isAgentDetailDeferred)
+        XCTAssertFalse(interrupted.host.awaitsFirstShow)
         let quitting = try agentDetailScene(in: owner)
         owner.setTerminatingForTesting(true)
         quitting.host.terminate()
         quitting.window.makeKeyAndOrderFront(nil)
         quitting.window.deminiaturize(nil)
         quitting.host.attachWindow(nil)
-        XCTAssertTrue(quitting.host.isAgentDetailDeferred)
+        XCTAssertNil(quitting.host.presented)
     }
 
     private struct HostedAgent: View {
@@ -508,7 +507,6 @@ final class MainWindowSceneHostTests: XCTestCase {
             if let state = host.presented {
                 AgentModeView(windowState: state, agentModeVM: state.agentModeViewModel, promptManager: state.promptManager)
                     .environmentObject(state)
-                    .agentDetailPresentation(in: host)
             }
         }
     }
@@ -566,106 +564,242 @@ final class MainWindowSceneHostTests: XCTestCase {
         }
     }
 
-    func testRealAgentSplitKeepsSidebarAndBuildsCurrentDraftSelectionAndQuestionOnlyOnce() async throws {
-        let tab = ComposeTabState(name: "Current")
-        let model = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
-        try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
-            try await verifyRealAgentSplit(in: workspace, tab: tab)
+    private func saveChat(_ sessionID: UUID, in tab: ComposeTabState, of workspace: WorkspaceModel) async throws {
+        _ = try await AgentSessionDataService.shared.saveAgentSession(
+            .init(
+                id: sessionID, workspaceID: workspace.id, composeTabID: tab.id, name: tab.name,
+                items: [AgentChatItemPersist(from: .user("Saved", sequenceIndex: 0))],
+                agentKind: AgentProviderKind.claudeCode.rawValue
+            ), for: workspace
+        )
+    }
+
+    private func releaseWriters(of hosts: [AgentSessionRuntimeHost]) async {
+        for host in hosts where !host.scope.hasReleasedWriterClaims {
+            _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
         }
     }
 
-    private func verifyRealAgentSplit(in model: WorkspaceModel, tab: ComposeTabState) async throws {
+    func testAWindowThatStartsMinimizedDrawsOnceWhenFirstShownWithItsUnsentText() async throws {
+        let sessionID = UUID()
+        let tab = ComposeTabState(name: "Current", activeAgentSessionID: sessionID)
+        let model = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+        try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
+            try await saveChat(sessionID, in: tab, of: workspace)
+            try await verifyFirstShow(of: workspace, tab: tab)
+        }
+    }
+
+    private func verifyFirstShow(of model: WorkspaceModel, tab: ComposeTabState) async throws {
+        let unsent = "Never sent 🪴"
+        let file = try CanonicalSavedWorkspaceFixture.documentURL(for: model)
+            .deletingLastPathComponent().appendingPathComponent(AgentUnsentTextStore.filename)
+        // As the previous run left it.
+        try JSONEncoder().encode([tab.id.uuidString: [AgentQueuedDraft(text: unsent, tags: [], workflow: nil)]]).write(to: file)
+        func savedTexts(_ tabID: UUID) throws -> [String]? {
+            try JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: Data(contentsOf: file))[tabID.uuidString]?.map(\.text)
+        }
+
         let owner = manager()
         let log = StartupPhaseLogTests.Recorder(ticks: [1])
         log.installLifecycleTrace()
         defer { log.resetLifecycleTrace() }
         let (host, state, window) = try agentDetailScene(in: owner)
         let vm = state.agentModeViewModel
-        let workspace = state.workspaceManager
-        try await open(model, tabID: tab.id, in: state)
         let view = NSHostingView(rootView: Optional(HostedAgent(host: host)))
         window.contentView = view
         defer { window.contentView = nil }
-        try await AsyncTestWait.waitUntil("Real Agent sidebar mounted") {
+        func assertNothingDrawn(_ moment: String) {
             view.layoutSubtreeIfNeeded()
-            return vm.isAgentModeActive && !log.events("created").isEmpty
+            XCTAssertNil(host.presented, moment)
+            XCTAssertFalse(vm.isAgentModeActive, moment)
+            XCTAssertTrue(log.events("created").isEmpty, moment)
+            XCTAssertFalse(descendants(view).contains { $0 is NSSplitView || $0 is NSTextView }, moment)
         }
-        let split = try XCTUnwrap(descendants(view).first { $0 is NSSplitView })
-        let sidebar = try XCTUnwrap(log.events("created").first?["mount"])
-        let runtime = vm.runtimeHost
-        let server = state.mcpServer
-        let session = await vm.ensureSessionReady(tabID: tab.id, expectedWorkspaceID: model.id)
-        XCTAssertTrue(vm.sessions[tab.id] === session)
-        vm.storeDraftText(for: tab.id, "old")
-        vm.storeDraftText(for: tab.id, "current draft 🪴")
-        let selection = StoredSelection(selectedPaths: ["/fixture/current.swift"])
-        let identity = try XCTUnwrap(state.selectionCoordinator.activeSelectionIdentity())
-        let stored = await state.selectionCoordinator.persistSelection(
-            selection, for: identity, source: .mcpTabContext, mirrorToUIIfActive: false
+        try await open(model, tabID: tab.id, in: state)
+        assertNothingDrawn("After the project opened")
+        XCTAssertNotEqual(vm.sessions[tab.id]?.hasLoadedPersistedState, true, "Nothing needs this chat yet")
+
+        // Another chat's text rewrites the whole file; quitting then writes it once more.
+        let otherTab = UUID()
+        AgentUnsentTextStore.shared.record(
+            .init(text: "Elsewhere", tags: [], workflow: nil), for: otherTab, in: model.id, by: vm.draftRuntime
         )
-        XCTAssertEqual(stored, selection)
+        await AgentUnsentTextStore.shared.flushAll()
+        XCTAssertEqual(try savedTexts(tab.id), [unsent], "A chat that isn't loaded keeps its text")
+        XCTAssertEqual(try savedTexts(otherTab), ["Elsewhere"])
+
+        let session = await vm.ensureSessionReady(tabID: tab.id, expectedWorkspaceID: model.id)
+        XCTAssertEqual(vm.draftRuntime.text(for: tab.id), unsent)
+        await AgentUnsentTextStore.shared.flushAll()
+        XCTAssertEqual(try savedTexts(tab.id), [unsent])
         let questionID = UUID()
         session.pendingAskUser = AgentAskUserPendingState(interaction: AgentAskUserInteraction(
             id: questionID, questions: [AgentAskUserQuestion(id: "q", question: "Proceed?", options: [], allowsCustom: true)]
         ))
         vm.notificationAttention.revealRequests.send(tab.id)
         state.promptManager.requestUserComposerActivation(tabID: UUID())
-        view.layoutSubtreeIfNeeded()
-        XCTAssertTrue(host.isAgentDetailDeferred)
-        XCTAssertEqual(log.events("created").compactMap { $0["branch"] }, [AgentColumnWitness.Branch.sidebar.rawValue])
+        assertNothingDrawn("After a tool loaded the chat")
+
         var focus: [UUID] = []
         let token = vm.ui.runInteraction.$pendingCardFocusRequest.compactMap { $0?.tabID }.sink { focus.append($0) }
         defer { token.cancel() }
         state.promptManager.requestUserComposerActivation(tabID: tab.id)
-        XCTAssertFalse(host.isAgentDetailDeferred)
-        let request = try XCTUnwrap(log.events("detailRequested").first?["uptime_ns"])
+        XCTAssertTrue(host.presented === state)
         func draftEditor() -> NSTextView? {
-            descendants(view).compactMap { $0 as? NSTextView }.first { $0.string == "current draft 🪴" }
+            descendants(view).compactMap { $0 as? NSTextView }.first { $0.string == unsent }
         }
-        try await AsyncTestWait.waitUntil("First composer restored current draft and routed question focus") {
+        try await AsyncTestWait.waitUntil("The composer shows the unsent text and the question has focus") {
             view.layoutSubtreeIfNeeded()
             return draftEditor() != nil && !focus.isEmpty
         }
         let editor = try XCTUnwrap(draftEditor())
-        XCTAssertEqual(focus, [tab.id])
+        XCTAssertEqual(Set(focus), [tab.id])
         XCTAssertEqual(vm.ui.runInteraction.snapshot.pendingAskUser?.interaction.id, questionID)
-        XCTAssertEqual(state.selectionCoordinator.selectionSnapshot(for: identity, flushPendingUIIfActive: false)?.selection, selection)
-        XCTAssertEqual(vm.draftRuntime.text(for: tab.id), editor.string)
+        XCTAssertTrue(vm.sessions[tab.id] === session)
+
         window.deminiaturize(nil)
         window.mini = true
         NotificationCenter.default.post(name: NSWindow.didMiniaturizeNotification, object: window)
         host.attachWindow(window)
-        host.requestAgentDetail()
+        host.requestContent()
         view.layoutSubtreeIfNeeded()
-        XCTAssertTrue(vm.isAgentModeActive && vm.runtimeHost === runtime && vm.sessions[tab.id] === session)
-        XCTAssertTrue(state.mcpServer === server && state.workspaceManager === workspace)
-        XCTAssertTrue(host.readyState === state && host.presented === state && host.state === state)
-        XCTAssertTrue(descendants(view).contains { $0 === split })
-        XCTAssertTrue(draftEditor() === editor)
+        XCTAssertTrue(vm.isAgentModeActive && host.presented === state && draftEditor() === editor)
         XCTAssertEqual(host.materializationCount, 1)
-        XCTAssertEqual(log.events("detailRequested").count, 1)
+        XCTAssertEqual(log.events("contentRequested").count, 1)
         let created = log.events("created")
-        XCTAssertEqual(created.first?["mount"], sidebar)
-        XCTAssertEqual(created.compactMap { $0["branch"] }, [AgentColumnWitness.Branch.sidebar.rawValue, AgentColumnWitness.Branch.detail.rawValue])
-        XCTAssertGreaterThanOrEqual(try XCTUnwrap(created.last?["uptime_ns"]), request)
+        XCTAssertEqual(
+            created.compactMap { $0["branch"] }.sorted(),
+            [AgentColumnWitness.Branch.sidebar.rawValue, AgentColumnWitness.Branch.detail.rawValue].sorted()
+        )
         XCTAssertTrue(log.events("dismantled").isEmpty)
-        XCTAssertFalse(host.isAgentDetailDeferred)
         view.rootView = nil
         view.layoutSubtreeIfNeeded()
         XCTAssertEqual(log.events("dismantled").compactMap { $0["mount"] }.sorted(), created.compactMap { $0["mount"] }.sorted())
+        session.pendingAskUser = nil
+        let runtime = vm.runtimeHost
+        await tearDown(owner, windows: [window])
+        await releaseWriters(of: [runtime])
     }
 
-    func testDeferredReaderBuildsLatestProjectionWithoutAcquiringWriter() async throws {
+    func testToolCallLinkedMessageQueuedMessageAndWakeReachAChatWhoseWindowWasNeverDrawn() async throws {
+        let settings = GlobalSettingsStore.shared
+        let paused = settings.scalarPreferences.agentMode?.automaticWakesPaused
+        settings.setAutomaticWakesPaused(false, commit: false)
+        defer { settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = paused } }
+        let sessionID = UUID()
+        let tab = ComposeTabState(name: "Hidden", activeAgentSessionID: sessionID)
+        let model = WorkspaceModel(name: "Hidden", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+        try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
+            try await saveChat(sessionID, in: tab, of: workspace)
+            let claude = MonitorFakeNativeController()
+            await claude.installOwnedRouteConnector { receipt in
+                _ = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: tab.id)
+            }
+            let owner = manager()
+            let (host, state, window) = try agentDetailScene(in: owner) { host, _ in
+                host.claudeControllerFactoryForTesting = { _, _, _, _ in claude }
+            }
+            let view = NSHostingView(rootView: HostedAgent(host: host))
+            window.contentView = view
+            try await open(workspace, tabID: tab.id, in: state)
+            let vm = state.agentModeViewModel
+            @MainActor func waitUntilClaudeReceives(_ text: String) async throws {
+                try await AsyncTestWait.waitUntil("Claude receives: \(text)") {
+                    await claude.sentMessages.contains { $0.contains(text) }
+                }
+                view.layoutSubtreeIfNeeded()
+                XCTAssertNil(host.presented, text)
+                XCTAssertTrue(host.awaitsFirstShow, text)
+                XCTAssertFalse(vm.isAgentModeActive, text)
+                XCTAssertEqual(window.fronts + window.restores, 0, text)
+            }
+
+            // Every chat tool starts here.
+            let session = await vm.ensureSessionReady(tabID: tab.id, expectedWorkspaceID: workspace.id)
+            XCTAssertEqual(session.activeAgentSessionID, sessionID)
+            XCTAssertTrue(session.hasLoadedPersistedState)
+
+            let links = vm.linkExecutionRuntime
+            let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: tab.id))
+            let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(for: endpoint, includeLocation: false))
+            let delivery = await links.agentSessionLinkPerformSend(
+                to: candidate,
+                request: AgentSessionLinkSendRequest(
+                    linkID: UUID(), linkGeneration: 1,
+                    observerEndpoint: .init(
+                        windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                        persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+                    ),
+                    observerDisplayName: "Planning", message: "Run the tests", workflow: nil
+                ),
+                liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                commitAuthorization: { .committed }
+            )
+            guard case .delivered = delivery else { return XCTFail("The message was refused: \(delivery)") }
+            try await waitUntilClaudeReceives("Run the tests")
+
+            XCTAssertEqual(vm.enqueueComposerMessage(tabID: tab.id, rawDraftSnapshot: "Then the docs"), .queued)
+            await claude.completeLastTurn(text: "Done")
+            try await waitUntilClaudeReceives("Then the docs")
+            await claude.completeLastTurn(text: "Done")
+            try await AsyncTestWait.waitUntil("The chat is idle") {
+                AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session)
+            }
+
+            vm.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+            session.oversight.periodicIdleWakeEnabled = true
+            session.oversight.periodicIdleWakeAllowsStandalone = true
+            let wake = AgentSessionLinkAutoWakeAttempt(
+                wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
+                wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
+                physicalOutcome: .notAttempted, phase: .scheduled, task: nil,
+                stopFence: AgentRunStartStopFence(session: session)
+            )
+            session.oversight.pendingAutoWake = wake
+            await links.agentSessionLinkRunPeriodicAttempt(wake, session: session)
+            try await waitUntilClaudeReceives("[Periodic wake-up.")
+            session.oversight.periodicIdleWakeEnabled = false
+            await claude.completeLastTurn(text: "Nothing due")
+            try await AsyncTestWait.waitUntil("The wake finished") { !session.runState.isActive }
+
+            window.contentView = nil
+            let runtime = vm.runtimeHost
+            await tearDown(owner, windows: [window])
+            await releaseWriters(of: [runtime])
+        }
+    }
+
+    /// Settings can belong to a window that has no contents yet, so its pages must not depend on them.
+    func testSettingsPagesAndTheConnectionsSheetNeedNoDrawnWindow() throws {
+        let owner = manager()
+        let scene = try agentDetailScene(in: owner)
+        let other = try agentDetailScene(in: owner)
+        func request(_ name: Notification.Name, _ userInfo: [AnyHashable: Any]? = nil) -> (windowState: WindowState, page: SettingsTab)? {
+            SettingsWindowCoordinator.pageRequest(from: Notification(name: name, userInfo: userInfo), windows: owner)
+        }
+        let named = try XCTUnwrap(request(.showCLIProvidersTab, ["windowID": scene.host.windowID]))
+        XCTAssertTrue(named.windowState === scene.state)
+        XCTAssertEqual(named.page, .cliProviders)
+        let unnamed = try XCTUnwrap(request(.showMCPSettingsTab))
+        XCTAssertTrue(unnamed.windowState === other.state)
+        XCTAssertEqual(unnamed.page, .mcp)
+        XCTAssertNil(request(.showCLIProvidersTab, ["windowID": -1]), "A closed window's request opens nothing")
+        XCTAssertNil(scene.host.presented)
+        XCTAssertNil(other.host.presented)
+
+        let target = try agentDetailScene(in: .shared)
+        MCPBackgroundModeCoordinator.shared.showConnectionsDashboard(windowID: target.host.windowID)
+        XCTAssertTrue(target.host.presented === target.state)
+        XCTAssertTrue(target.state.wantsMCPStatusSheet, "Kept for the contents, which are only now being drawn")
+    }
+
+    func testFirstShowOfAReaderBuildsItsProjectionWithoutAcquiringWriter() async throws {
         let sessionID = UUID()
         let tab = ComposeTabState(name: "Shared", activeAgentSessionID: sessionID)
         let model = WorkspaceModel(name: "Reader", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
         try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
-            _ = try await AgentSessionDataService.shared.saveAgentSession(
-                .init(
-                    id: sessionID, workspaceID: workspace.id, composeTabID: tab.id, name: tab.name,
-                    items: [AgentChatItemPersist(from: .user("Saved", sequenceIndex: 0))], agentKind: "openCode"
-                ), for: workspace
-            )
+            try await saveChat(sessionID, in: tab, of: workspace)
             let owner = manager()
             let writer = try agentDetailScene(in: owner)
             try await open(workspace, tabID: tab.id, in: writer.state)
@@ -681,30 +815,19 @@ final class MainWindowSceneHostTests: XCTestCase {
             let view = NSHostingView(rootView: HostedAgent(host: reader.host))
             reader.window.contentView = view
             let store = vm.ui.sharedSession
-            try await AsyncTestWait.waitUntil("Replica follows canonical writer") {
-                view.layoutSubtreeIfNeeded()
-                return vm.isAgentModeActive && store.current?.tabID == tab.id && !log.events("created").isEmpty
-            }
-            let projection = try XCTUnwrap(store.current)
-            projection.draft.text = "reader draft"
             func branches() -> [Int] {
                 log.events("created").compactMap { $0["branch"] }
             }
             typealias Branch = AgentColumnWitness.Branch
-            for unavailable in [tab.id, nil] {
-                store.unavailableTabID = unavailable
-                view.layoutSubtreeIfNeeded()
-                XCTAssertEqual(branches(), [Branch.sidebar.rawValue])
-            }
-            XCTAssertTrue(reader.host.isAgentDetailDeferred)
+            view.layoutSubtreeIfNeeded()
+            XCTAssertTrue(reader.host.awaitsFirstShow && branches().isEmpty)
             reader.window.deminiaturize(nil)
             try await AsyncTestWait.waitUntil("Shared detail built") {
                 view.layoutSubtreeIfNeeded()
-                return branches().contains(Branch.sharedReader.rawValue)
+                return store.current?.tabID == tab.id && branches().contains(Branch.sharedReader.rawValue)
             }
-            XCTAssertEqual(branches(), [Branch.sidebar.rawValue, Branch.sharedReader.rawValue])
-            XCTAssertTrue(store.current === projection && projection.isCurrent())
-            XCTAssertEqual(projection.draft.text, "reader draft")
+            let projection = try XCTUnwrap(store.current)
+            XCTAssertTrue(projection.isCurrent())
             store.unavailableTabID = tab.id
             try await AsyncTestWait.waitUntil("Unavailable reader stays nonwritable") {
                 view.layoutSubtreeIfNeeded()
@@ -712,38 +835,12 @@ final class MainWindowSceneHostTests: XCTestCase {
             }
             XCTAssertFalse(branches().contains(Branch.detail.rawValue))
             XCTAssertNil(vm.sessions[tab.id])
-            XCTAssertTrue(source.sessions[tab.id] === session && writer.host.isAgentDetailDeferred)
+            XCTAssertTrue(source.sessions[tab.id] === session && writer.host.awaitsFirstShow)
             reader.window.contentView = nil
             let hosts = [source.runtimeHost, vm.runtimeHost]
             await tearDown(owner, windows: [reader.window, writer.window])
-            for host in hosts where !host.scope.hasReleasedWriterClaims {
-                _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
-            }
+            await releaseWriters(of: hosts)
         }
-    }
-
-    func testMissingEnvironmentBuildsUnavailableDetailEvenForDeferredOwner() async throws {
-        let log = StartupPhaseLogTests.Recorder(ticks: [1])
-        log.installLifecycleTrace()
-        defer { log.resetLifecycleTrace() }
-        let scene = try agentDetailScene(in: manager())
-        let state = scene.state
-        let tab = ComposeTabState(name: "Unavailable")
-        let model = WorkspaceModel(name: "Reader", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
-        await seedAgentDetailWorkspace(model, in: state)
-        let vm = state.agentModeViewModel
-        let view = NSHostingView(rootView: AgentModeView(
-            windowState: state, agentModeVM: vm, promptManager: state.promptManager
-        ).environmentObject(state))
-        scene.window.contentView = view
-        defer { scene.window.contentView = nil }
-        view.layoutSubtreeIfNeeded()
-        vm.ui.sharedSession.unavailableTabID = tab.id
-        try await AsyncTestWait.waitUntil("Missing environment defaults to mounted") {
-            view.layoutSubtreeIfNeeded()
-            return log.events("created").contains { $0["branch"] == AgentColumnWitness.Branch.unavailable.rawValue }
-        }
-        XCTAssertTrue(scene.host.isAgentDetailDeferred)
     }
 
     #if DEBUG
@@ -789,7 +886,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             let previousOverride = AgentModePerfDiagnostics.debugProcessOverrideEnabled
             AgentModePerfDiagnostics.setDebugProcessOverrideEnabled(true)
             defer { AgentModePerfDiagnostics.setDebugProcessOverrideEnabled(previousOverride) }
-            let scene = try agentDetailScene(in: manager(), enabled: false)
+            let scene = try agentDetailScene(in: manager()) { _, window in window.mini = false }
             let state = scene.state
             let workspaces = state.workspaceManager
             let tab = ComposeTabState(name: "Chat")
@@ -805,7 +902,6 @@ final class MainWindowSceneHostTests: XCTestCase {
                 )
                 .environmentObject(state)
                 .environment(\.agentModePerfRecorder, AppAgentModePerfRecorder())
-                .agentDetailPresentation(in: scene.host)
             )
             scene.window.contentView = view
             defer { scene.window.contentView = nil }
@@ -944,10 +1040,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             let coordinator = owner.restoreCoordinator
             coordinator.beginLoading(awaitNativeRestoration: true)
             let hosts = entries.map { entry in
-                WindowContentView.makeSceneHost(
-                    sceneSample: .init(initial: entry.sceneID, stateInitial: entry.sceneID),
-                    windowStatesManager: owner, defersMinimizedAgentDetail: true
-                )
+                MainWindowSceneHost(sceneSample: .init(initial: entry.sceneID, stateInitial: entry.sceneID), windowStatesManager: owner)
             }
             let windows = hosts.map { _ in makeWindow() }
             for (index, host) in hosts.enumerated() {
@@ -983,9 +1076,8 @@ final class MainWindowSceneHostTests: XCTestCase {
                     continue
                 }
                 XCTAssertTrue(owner.window(withID: host.windowID) === state)
-                XCTAssertTrue(host.presented === state)
+                XCTAssertTrue(host.presented === state, "Saved miniaturization alone is not a native sample")
                 XCTAssertTrue(state.nsWindow === windows[index])
-                XCTAssertFalse(host.isAgentDetailDeferred, "Saved miniaturization alone is not a native sample")
                 XCTAssertEqual(state.sceneID, entry.sceneID)
                 let saved = state.sessionCaptureCandidate().entry
                 XCTAssertEqual(saved?.workspaceID, entry.workspaceID)
@@ -1021,12 +1113,13 @@ final class MainWindowSceneHostTests: XCTestCase {
             @ObservedObject var state: WindowState
 
             var body: some View {
-                ContentView(windowState: state)
-                    .environmentObject(state)
-                    .environment(\.windowIsPresentationVisible, state.isPresentationVisible)
-                    .agentDetailPresentation(in: host)
-                    .navigationTitle(host.title)
-                    .toolbarRole(.automatic)
+                if host.presented != nil {
+                    ContentView(windowState: state)
+                        .environmentObject(state)
+                        .environment(\.windowIsPresentationVisible, state.isPresentationVisible)
+                        .navigationTitle(host.title)
+                        .toolbarRole(.automatic)
+                }
             }
         }
 
@@ -1047,7 +1140,7 @@ final class MainWindowSceneHostTests: XCTestCase {
 
             var draft: String? {
                 guard let tab = workspace.activeComposeTabID else { return nil }
-                return host.presented?.agentModeViewModel.draftRuntime.text(for: tab)
+                return host.readyState?.agentModeViewModel.draftRuntime.text(for: tab)
             }
         }
 
@@ -1194,11 +1287,7 @@ final class MainWindowSceneHostTests: XCTestCase {
                     throw WindowActivationFailure.isolation
                 }
                 let key = UUID()
-                let host = WindowContentView.makeSceneHost(
-                    sceneSample: .init(initial: key, stateInitial: key),
-                    windowStatesManager: owner,
-                    defersMinimizedAgentDetail: cell.fresh
-                )
+                let host = MainWindowSceneHost(sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner)
                 host.automaticProviderModelDiscoveryEnabledForTesting = false
                 let window = NSWindow(
                     contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
@@ -1224,7 +1313,10 @@ final class MainWindowSceneHostTests: XCTestCase {
                 let window = scene.window
                 host.attachWindow(window)
                 host.receiveScene(.constant(host.sceneSample?.observedKey), attached: true)
-                let state = try XCTUnwrap(host.presented)
+                if !cell.fresh {
+                    host.requestContent()
+                }
+                let state = try XCTUnwrap(host.readyState)
                 let manager = state.workspaceManager
                 await manager.awaitInitialized()
                 try await WindowActivationDriver.wait { manager.workspace(withID: scene.workspace.id) != nil }
@@ -1240,15 +1332,14 @@ final class MainWindowSceneHostTests: XCTestCase {
                 view.layoutSubtreeIfNeeded()
                 window.tabbingMode = .disallowed
                 window.isRestorable = false
-                guard host.isAgentDetailDeferred == (cell.fresh && index > 0) else { throw WindowActivationFailure.placement }
+                guard host.awaitsFirstShow == (cell.fresh && index > 0) else { throw WindowActivationFailure.placement }
             }
-            for scene in scenes {
+            let drawn = scenes.filter { !$0.host.awaitsFirstShow }
+            for scene in drawn {
                 try await WindowActivationDriver.wait(failure: .sidebar) { scene.host.presented?.agentModeViewModel.isAgentModeActive == true }
-                if !scene.host.isAgentDetailDeferred {
-                    try await WindowActivationDriver.wait(failure: .detail) { self.editor(in: scene.window.contentView) != nil }
-                }
+                try await WindowActivationDriver.wait(failure: .detail) { self.editor(in: scene.window.contentView) != nil }
             }
-            try await WindowActivationDriver.wait(failure: .chrome) { self.scenes.allSatisfy(self.chromeMatches) }
+            try await WindowActivationDriver.wait(failure: .chrome) { drawn.allSatisfy(self.chromeMatches) }
             if cell.contrast != "probes-off" {
                 try validateInitialRealization(cell, log: log)
             }
@@ -1267,15 +1358,15 @@ final class MainWindowSceneHostTests: XCTestCase {
             try await WindowActivationDriver.wait { target.isKeyWindow && NSApp.isActive }
             guard targetWindowID != nil, windowServerID(target) == targetWindowID else { throw WindowActivationFailure.windowMapping }
             guard owner.allWindows.count == cell.count,
-                  scenes.count(where: { $0.host.isAgentDetailDeferred }) == cell.deferredCount else { throw WindowActivationFailure.topology }
+                  scenes.count(where: { $0.host.awaitsFirstShow }) == cell.deferredCount else { throw WindowActivationFailure.topology }
             for (index, scene) in scenes.enumerated() {
                 let host = scene.host
-                guard let state = host.presented, state === host.readyState, state.nsWindow === scene.window, host.materializationCount == 1,
+                guard let state = host.readyState, state.nsWindow === scene.window, host.materializationCount == 1,
                       state.workspaceManager.activeWorkspaceID == scene.workspace.id, state.promptManager.activeComposeTabID == scene.workspace.activeComposeTabID,
                       !state.mcpServer.windowToolsAreRequested, scene.window.isMiniaturized == (index > 0 && index != cell.targetIndex),
                       scene.draft == "", scene.window.tabbingMode == .disallowed,
-                      (scene.window.tabbedWindows?.count ?? 0) <= 1, chromeMatches(scene),
-                      (editor(in: scene.window.contentView) == nil) == host.isAgentDetailDeferred else { throw WindowActivationFailure.topology }
+                      (scene.window.tabbedWindows?.count ?? 0) <= 1, host.awaitsFirstShow || chromeMatches(scene),
+                      (editor(in: scene.window.contentView) == nil) == host.awaitsFirstShow else { throw WindowActivationFailure.topology }
             }
         }
 
@@ -1290,14 +1381,13 @@ final class MainWindowSceneHostTests: XCTestCase {
                 guard scene.host.pendingRestorePlacement == nil, scene.host.state?.pendingRestorePlacement == nil,
                       !scene.host.awaitingNativeTabs, presentations[id]?.count == 1, let first = presentations[id]?.first,
                       first["native"] == scene.window.windowNumber, first["pending"] == 0, first["bound"] == 1,
-                      first["eligible"] == (hidden ? 1 : 0), first["mini"] == (hidden ? 1 : 0),
-                      first["deferred"] == (deferred ? 1 : 0), scene.host.isAgentDetailDeferred == deferred,
+                      first["deferred"] == (hidden ? 1 : 0), first["mini"] == (hidden ? 1 : 0), scene.host.awaitsFirstShow == deferred,
                       scene.host.materializationCount == 1, scene.window.isMiniaturized == hidden else { throw WindowActivationFailure.placement }
                 let mounted = Set((attachments[id] ?? []).filter { $0["native"] == scene.window.windowNumber }.compactMap { $0["mount"] })
                 let views = creations[id] ?? []
                 let branches = views.filter { mounted.contains($0["mount"] ?? -1) }.compactMap { $0["branch"] }
-                guard branches.count(where: { $0 == AgentColumnWitness.Branch.sidebar.rawValue }) == 1 else { throw WindowActivationFailure.sidebar }
-                guard views.count == (deferred ? 1 : 2),
+                guard branches.count(where: { $0 == AgentColumnWitness.Branch.sidebar.rawValue }) == (deferred ? 0 : 1) else { throw WindowActivationFailure.sidebar }
+                guard views.count == (deferred ? 0 : 2),
                       branches.count(where: { $0 == AgentColumnWitness.Branch.detail.rawValue }) == (deferred ? 0 : 1)
                 else {
                     throw WindowActivationFailure.detail
@@ -1315,7 +1405,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             }
             let evidence: [String: Any] = [
                 "scene": "hosted", "isolated": true, "live": scenes.compactMap(\.host.readyState).count,
-                "eligible": observed(log.events("present").count(where: { $0["eligible"] == 1 })),
+                "eligible": observed(log.events("present").count(where: { $0["deferred"] == 1 })),
                 "sidebars": observed(created.count(where: { $0["branch"] == AgentColumnWitness.Branch.sidebar.rawValue })),
                 "details": observed(created.count(where: { $0["branch"] == AgentColumnWitness.Branch.detail.rawValue })),
                 "sparkle_substitute": SparkleUpdaterManager.shared == nil, "toolbar_substitute": ContentViewToolbarContent.omitToolbarForTesting,

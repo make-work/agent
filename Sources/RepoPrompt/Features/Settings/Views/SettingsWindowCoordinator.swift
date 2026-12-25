@@ -62,6 +62,49 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
 
     override private init() {}
 
+    private static let requestedPages: [Notification.Name: SettingsTab] = [
+        .showAPISettingsTab: .apiGeneral,
+        .showManageWorkspacesTab: .manageWorkspaces,
+        .showMCPSettingsTab: .mcp,
+        .showCLIProvidersTab: .cliProviders,
+        .showAgentModeSettingsTab: .agentMode,
+        .showModelPresetsTab: .modelPresets,
+        .showChatPresetsTab: .chatPresets,
+        .showContextBuilderSettingsTab: .contextBuilder,
+        .showLicenseUpdatesTab: .licenseUpdates,
+        .showKeyboardShortcutsSettingsTab: .keyboardShortcuts,
+        .showAgentModelsSettingsTab: .agentModels,
+        .showAgentPermissionsSettingsTab: .agentPermissions,
+        .showWorkspaceApprovalsSettingsTab: .permissions
+    ]
+
+    /// Answered here rather than in the project's window, whose contents may not be drawn yet.
+    func observePageRequests() {
+        for name in Self.requestedPages.keys {
+            NotificationCenter.default.addObserver(self, selector: #selector(openRequestedPage(_:)), name: name, object: nil)
+        }
+    }
+
+    @objc private func openRequestedPage(_ note: Notification) {
+        guard let request = Self.pageRequest(from: note, windows: .shared) else { return }
+        open(windowState: request.windowState, selectedTab: request.page)
+    }
+
+    /// The window a request names, or the focused one when it names none.
+    static func pageRequest(
+        from note: Notification, windows: WindowStatesManager
+    ) -> (windowState: WindowState, page: SettingsTab)? {
+        guard let page = requestedPages[note.name] else { return nil }
+        let target = if let sender = note.object as? WindowState {
+            sender
+        } else if let id = note.userInfo?["windowID"] as? Int {
+            windows.window(withID: id)
+        } else {
+            windows.allWindows.first(where: \.isCurrentlyFocused) ?? windows.latestWindowState
+        }
+        return target.map { ($0, page) }
+    }
+
     func open(windowState: WindowState, selectedTab: SettingsTab? = nil) {
         let model = ensureModel(selectedTab: selectedTab)
         targetedWindowState = windowState

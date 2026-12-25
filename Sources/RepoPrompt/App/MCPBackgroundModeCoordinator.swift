@@ -75,6 +75,11 @@ final class MCPBackgroundModeCoordinator: NSObject {
         showConnectionsDashboard(in: target)
     }
 
+    func showConnectionsDashboard(windowID: Int) {
+        guard let target = WindowStatesManager.shared.window(withID: windowID) else { return }
+        showConnectionsDashboard(in: target)
+    }
+
     private func showConnectionsDashboard(in target: WindowState) {
         guard !WindowStatesManager.shared.isTerminating,
               NSApplication.shared.modalWindow == nil,
@@ -86,14 +91,13 @@ final class MCPBackgroundModeCoordinator: NSObject {
             if window.isMiniaturized { window.deminiaturize(nil) }
             target.focusWindowIfPossible()
         }
+        target.wantsMCPStatusSheet = true
         NotificationCenter.default.post(name: .showMCPStatusWindow, object: nil, userInfo: ["windowID": target.windowID])
     }
 
     @objc private func showConnectionsDashboardAction(_ sender: Any?) {
-        guard let backgroundedWindowID,
-              let target = WindowStatesManager.shared.allWindows.first(where: { $0.windowID == backgroundedWindowID })
-        else { return }
-        showConnectionsDashboard(in: target)
+        guard let backgroundedWindowID else { return }
+        showConnectionsDashboard(windowID: backgroundedWindowID)
     }
 
     @objc private func restoreAction(_ sender: Any?) {
