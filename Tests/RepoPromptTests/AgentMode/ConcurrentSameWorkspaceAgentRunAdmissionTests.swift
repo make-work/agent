@@ -1281,7 +1281,13 @@ import XCTest
             try await verifyStopReturnsQueuedCodexMessages(closesPane: true, paneDraft: "")
         }
 
-        private func verifyStopReturnsQueuedCodexMessages(closesPane: Bool, paneDraft: String) async throws {
+        func testQuitKeepsQueuedCodexMessagesWithTheWriterWhileThePaneIsOpen() async throws {
+            try await verifyStopReturnsQueuedCodexMessages(closesPane: false, paneDraft: "", isQuitting: true)
+        }
+
+        private func verifyStopReturnsQueuedCodexMessages(
+            closesPane: Bool, paneDraft: String, isQuitting: Bool = false
+        ) async throws {
             let fixture = try await DurableAgentAdmissionFixture.make()
             trackCleanup { await fixture.cleanup() }
             let shared = try await presentSharedAgentTab(in: fixture)
@@ -1331,9 +1337,11 @@ import XCTest
                 WindowStatesManager.shared.unregisterWindowState(reader)
             }
 
+            if isQuitting { WindowStatesManager.shared.setTerminatingForTesting(true) }
+            defer { if isQuitting { WindowStatesManager.shared.setTerminatingForTesting(false) } }
             owner.test_codexCoordinator.abandonCodexFallbackQueue(session: session, reason: "Stopped")
 
-            if closesPane {
+            if closesPane || isQuitting {
                 XCTAssertEqual(session.draftText, "B\nC\nC\nwriter draft")
                 XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["B\nC\nC\nwriter draft"])
             } else {

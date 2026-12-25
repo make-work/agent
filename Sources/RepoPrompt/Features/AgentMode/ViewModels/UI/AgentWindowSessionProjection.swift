@@ -218,6 +218,8 @@ final class AgentWindowSessionProjection: Identifiable {
         func restore() -> Bool {
             guard !restored else { return true }
             restored = true
+            // The pane's text goes with the app. The chat saves what it keeps.
+            guard !WindowStatesManager.shared.isTerminating else { return false }
             // Text that was never accepted is still in the pane, or was kept when its window closed.
             guard consumed else { return true }
             guard let store, !store.isClosed else { return false }
