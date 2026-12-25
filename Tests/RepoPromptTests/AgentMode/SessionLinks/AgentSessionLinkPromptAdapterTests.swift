@@ -5472,6 +5472,9 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             let session = fixture.session
             XCTAssertEqual(viewModel.submitUserTurn(text: "first", tabID: fixture.tabID), .submitted)
             viewModel.storeDraftText(for: fixture.tabID, "newer draft")
+            try await AsyncTestWait.waitUntil("the unsent message to return", timeout: 10) {
+                !session.items.contains { $0.kind == .user && $0.text == "first" }
+            }
             await session.agentTask?.value
 
             let starts = await controller.startOrResumeExistingSessionIDs
