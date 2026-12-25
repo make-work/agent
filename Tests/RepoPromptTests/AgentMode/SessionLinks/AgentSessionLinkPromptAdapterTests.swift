@@ -4756,7 +4756,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                 let refused = await MainActor.run {
                     fixture.session.items.contains {
                         $0.kind == .error && $0.text.contains("[route:configuration-fence]")
-                    }
+                    } && !fixture.viewModel.draftRuntime.text(for: fixture.tabID).isEmpty
                 }
                 if refused {
                     return true
@@ -4767,8 +4767,12 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             XCTAssertEqual(sent, ["seed"], "removal must cause definite no-call, not an uncertain write")
             XCTAssertEqual(
                 fixture.session.items.filter { $0.kind == .user }.map(\.text),
-                [confirmed.text, rawDraft],
-                "native refusal preserves the unsent message in the transcript for retry"
+                [confirmed.text],
+                "the unsent row is withdrawn so a resend cannot duplicate it"
+            )
+            XCTAssertEqual(
+                fixture.viewModel.draftRuntime.text(for: fixture.tabID), rawDraft,
+                "native refusal returns the unsent message to the composer for retry"
             )
             XCTAssertTrue(fixture.session.items.contains {
                 $0.kind == .error && $0.text.contains("No provider message was sent")
