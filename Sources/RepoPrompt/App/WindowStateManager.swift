@@ -1950,10 +1950,6 @@ extension WindowStatesManager: SettingsProviderRuntimeHost {
         providerQuotaRuntime.applyCodexUsageEnabled(enabled)
     }
 
-    func applyUsageDisplayEnabled(_ enabled: Bool) {
-        providerQuotaRuntime.applyUsageDisplayEnabled(enabled)
-    }
-
     func applyAntigravityUsageEnabled(_ enabled: Bool) {
         providerQuotaRuntime.applyAntigravityUsageEnabled(enabled)
     }

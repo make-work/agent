@@ -153,16 +153,6 @@ final class ProviderQuotaRuntime {
         }
     }
 
-    func applyUsageDisplayEnabled(_ enabled: Bool) {
-        if !enabled {
-            claudeConnectionGeneration &+= 1
-        }
-        codexUI.setPresentationEnabled(enabled)
-        claudeUI.setPresentationEnabled(enabled)
-        antigravityUI.setPresentationEnabled(enabled)
-        applyAcquisitionConsent()
-    }
-
     func applyAntigravityUsageEnabled(_ enabled: Bool) {
         settingsStore.setAntigravityUsageQuotaEnabled(enabled)
         antigravityUI.setEnabled(enabled)

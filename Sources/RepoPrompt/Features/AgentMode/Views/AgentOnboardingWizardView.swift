@@ -615,7 +615,7 @@ private struct AgentModeIntroStepView: View {
                 AnimatedFeatureRow(
                     icon: "rectangle.stack",
                     title: "Per-Tab Sessions",
-                    description: "Each compose tab gets its own agent session. Run multiple agents in parallel across different tasks with isolated context.",
+                    description: "Each chat gets its own agent session. Run multiple agents in parallel across different tasks with isolated context.",
                     delay: 0.4,
                     appeared: $showRows[2]
                 )
