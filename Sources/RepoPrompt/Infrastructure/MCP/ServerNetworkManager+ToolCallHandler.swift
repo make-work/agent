@@ -857,6 +857,10 @@ extension ServerNetworkManager {
                 guard await self.isCurrentToolPolicyAdmission(policyAdmissionToken) else {
                     return policyChangedResult()
                 }
+                // The feature can be switched off while the call waits for its turn.
+                if let refusal = GlobalSettingsStore.sharedOptionalFeatures().refusal(forTool: toolName) {
+                    return Self.toolErrorResult(rawJSON: capturedRawJSON, message: refusal)
+                }
                 EditFlowPerf.lifecycleEvent(
                     EditFlowPerf.Lifecycle.MCPToolCall.limiterAcquired,
                     correlation: lifecycleCorrelation,
