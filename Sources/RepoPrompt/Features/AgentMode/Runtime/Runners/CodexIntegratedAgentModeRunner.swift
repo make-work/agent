@@ -123,9 +123,9 @@ final class CodexIntegratedAgentModeRunner {
                       allowsDispatch?() != false else { return .cancelled }
                 guard mcpServerReady else {
                     let message = "MCP catalog registration failed before Agent launch."
-                    // A serial file submission may have no reservation of its own to unwind.
-                    // The coordinator has not run, so its composer can recover the whole input.
-                    if hasSerialFiles {
+                    // Nothing reached the coordinator. The sender can withdraw an agent's
+                    // optimistic row or recover a serial file submission without guessing.
+                    if hasSerialFiles || fallbackContext?.origin.isMCP == true {
                         return .preDispatchRejected(message: message)
                     }
                     return .failed(message: message)
