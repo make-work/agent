@@ -432,18 +432,14 @@ package final class AgentSessionObservationRuntime {
         finish(build)
         guard isCurrent() else { return }
         session.derivedTranscriptRefreshTask = nil
-        let canApply = Refresh.canApplyRebuild(from: input, newerOutput: changes, to: session)
-        guard canApply,
-              Refresh.transcriptProjectionProtection(for: session) == input.syncState.projectionProtection
-        else {
+        guard Refresh.canApplyRebuild(from: input, newerOutput: changes, to: session) else {
             // Drop the result. A structural change makes the next rebuild a full one.
             session.pendingSourceItemsMutationSummary = .adding(.structural, to: session.pendingSourceItemsMutationSummary)
-            if isRetry, !canApply {
+            if isRetry {
                 // Steady changes could make every background result late.
                 refreshDerivedTranscriptState(for: session, reason: .liveMutation)
             } else {
-                // Scrolling to another turn always tries again in the background.
-                startRefreshTask(for: session, owner: owner, delayed: false, isRetry: isRetry || !canApply)
+                startRefreshTask(for: session, owner: owner, delayed: false, isRetry: true)
             }
             return
         }
@@ -454,7 +450,8 @@ package final class AgentSessionObservationRuntime {
             return
         }
         Refresh.applyRebuild(output, from: input, newerOutput: changes, to: session)
-        if changes != nil {
+        // Scrolling to a turn that must keep its detail also needs another rebuild, but never holds back this one.
+        if changes != nil || Refresh.transcriptProjectionProtection(for: session) != input.syncState.projectionProtection {
             startRefreshTask(for: session, owner: owner, delayed: delaysForBackground(session, owner: owner))
         }
         owner.presentation.derivedTranscriptChanged(session)

@@ -262,7 +262,7 @@
             assertMatchesTwin(f)
         }
 
-        func testScrollingDuringEveryRebuildStaysInTheBackground() async {
+        func testNewRowAppearsAfterOneRebuildWhileScrollingContinues() async {
             let f = makeFixture()
             let turns = (0 ..< 3).flatMap { [AgentChatItem.user("Question \($0)"), .assistant("Answer \($0)")] }
             let output = AgentChatItem.assistant("More")
@@ -283,6 +283,10 @@
             f.session.appendItem(output)
             for turn in 0 ..< 3 {
                 await fulfillment(of: [started], timeout: 10)
+                XCTAssertEqual(
+                    f.session.workingTranscriptProjection.workingRows.contains { $0.id == output.id }, turn > 0,
+                    "The first result shows the new row"
+                )
                 scroll(f.session, toTurn: turn)
                 started = f.gate.holdNextBuild()
                 f.gate.release()

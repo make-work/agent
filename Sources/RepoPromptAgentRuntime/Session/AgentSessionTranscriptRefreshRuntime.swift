@@ -564,7 +564,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
 
     /// Whether a background result still belongs on the session. `newerOutput` holds what changed
     /// since the copy; added or updated output is fine, because the next rebuild covers it.
-    /// The caller checks projection protection, which scrolling changes.
+    /// Scrolling may have moved projection protection to another turn; the caller then rebuilds once more.
     static func canApplyRebuild(
         from input: RebuildInput,
         newerOutput: AgentPendingSourceItemsMutationSummary?,
