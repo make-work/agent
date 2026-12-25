@@ -282,8 +282,10 @@ final class OraclePresetExecutionTests: XCTestCase {
                     XCTAssertEqual(policy.purpose, .agentModeRun)
                     for refresh in [false, true] {
                         if refresh {
-                            await AppDomainRuntimeComposition.shared.unregister(fixture.contextA.catalogService)
-                            try await AppDomainRuntimeComposition.shared.register(fixture.contextA.catalogService)
+                            let route = fixture.contextA.window.mcpServer.routeResources
+                            let previousHandle = try XCTUnwrap(route.catalogHandle)
+                            await route.unregisterCatalog(previousHandle)
+                            _ = try await route.registerCatalog(fixture.contextA.catalogService)
                         }
                         let catalog = await AppDomainRuntimeComposition.shared.runtime.domainHost.advertisedCatalog(.init(
                             isGloballyEnabled: true, disabledToolNames: [],

@@ -577,11 +577,15 @@ final class MCPHostRouteResources {
                 guard let registration else { return }
                 replaceConnection(connectionID, with: RetainedConnection(registration: registration, policyID: ownership?.policyID))
                 guard !isClosing, ownership?.isConsumed != true else { return }
-                if case let .context(context, _) = binding {
+                switch binding {
+                case let .context(context, _), let .runScoped(_, context):
                     _ = await ensureWindowReadWorkspaceRegistered(
                         workspaceID: context.workspaceID,
                         tabID: context.contextID
                     )
+                    guard !isClosing, ownership?.isConsumed != true else { return }
+                case .canonicalRunScoped, .savedRunScoped, .appPresentationWindow, .unbound:
+                    break
                 }
                 let bound = await coordinator.bind(connection: registration, binding: binding, operationID: UUID())
                 if bound.disposition != .applied, bound.disposition != .unchanged {
