@@ -1009,20 +1009,31 @@ extension ServerNetworkManager {
             return isCurrentAgentSessionRelistRecipient(recipient) ? recipient : nil
         }
         guard !candidates.isEmpty else { return }
-        let matching = await MainActor.run {
-            candidates.filter { recipient in
-                if let owner = recipient.routeOwner, owner.identity.kind == .independent {
-                    let bindings = owner.runRouteBindings
-                    guard owner.identity.routeID == recipient.routeID, !owner.isClosing,
-                          bindings.connectionID(forRunID: recipient.runID) == recipient.connectionID,
-                          bindings.cleanupOwnership(for: recipient.connectionID)?.policyID == recipient.policyID,
-                          let context = bindings.tabContextByConnectionID[recipient.connectionID],
-                          context.runID == recipient.runID, context.tabID == recipient.tabID else { return false }
-                    return context.activeAgentSessionID == sessionID
-                }
-                return WindowStatesManager.shared.window(withID: recipient.routeID)?
-                    .agentModeViewModel.sessions[recipient.tabID]?.activeAgentSessionID == sessionID
+        var matching: [AgentSessionRelistRecipient] = []
+        var windowCandidates: [AgentSessionRelistRecipient] = []
+        for recipient in candidates {
+            if let owner = recipient.routeOwner, owner.identity.kind == .independent {
+                let bindings = owner.runRouteBindings
+                guard owner.identity.routeID == recipient.routeID, !owner.isClosing,
+                      bindings.connectionID(forRunID: recipient.runID) == recipient.connectionID,
+                      bindings.cleanupOwnership(for: recipient.connectionID)?.policyID == recipient.policyID,
+                      let context = bindings.tabContextByConnectionID[recipient.connectionID],
+                      context.runID == recipient.runID, context.tabID == recipient.tabID,
+                      context.activeAgentSessionID == sessionID
+                else { continue }
+                matching.append(recipient)
+            } else {
+                windowCandidates.append(recipient)
             }
+        }
+        if !windowCandidates.isEmpty {
+            let matchingWindows = await MainActor.run {
+                windowCandidates.filter { recipient in
+                    WindowStatesManager.shared.window(withID: recipient.routeID)?
+                        .agentModeViewModel.sessions[recipient.tabID]?.activeAgentSessionID == sessionID
+                }
+            }
+            matching.append(contentsOf: matchingWindows)
         }
         for recipient in matching {
             let connectionID = recipient.connectionID
@@ -1416,12 +1427,17 @@ extension ServerNetworkManager {
         case .none:
             // The window was chosen as the only one. Save it only while that is still true.
             let inventory = MCPRoutingInventory.shared.snapshot
-            guard inventory.hasSoleScene, inventory.window(withID: windowID)?.isClosing == false,
+            guard inventory.hasSoleScene,
+                  let window = inventory.window(withID: windowID),
+                  !window.isClosing, window.toolsEnabled,
                   liveRunAffinity(for: connectionID) == nil,
                   presentationWindowByConnection[connectionID] == nil else { return false }
             setConnectionWindowMapping(connectionID, windowID: windowID)
             return true
         case let .resolved(preferredWindowID) where preferredWindowID == windowID:
+            if let window = MCPRoutingInventory.shared.snapshot.window(withID: windowID), window.isClosing {
+                return false
+            }
             setConnectionWindowMapping(connectionID, windowID: windowID)
             return true
         case .resolved, .unresolved:

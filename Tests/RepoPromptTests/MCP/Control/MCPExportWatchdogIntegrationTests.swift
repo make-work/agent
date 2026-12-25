@@ -6551,6 +6551,71 @@ import XCTest
             XCTAssertNil(object["error"])
             return object
         }
+
+        func testValidateToolInvocationContextRejectsDisabledWindowToolsMidCall() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let endpoint = try fixture.endpointA()
+                let manager = fixture.networkManager
+                let window = fixture.contextA.window
+                do {
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    let handle = try XCTUnwrap(window.mcpServer.routeResources.catalogHandle)
+                    let resolutionCandidate = await manager.connectionCallLimiterResolution(for: endpoint.connectionID)
+                    let resolution = try XCTUnwrap(resolutionCandidate)
+                    let identityCandidate = await manager.captureWindowToolDispatchIdentity(
+                        windowID: window.windowID,
+                        catalogRegistrationHandle: handle,
+                        workspaceID: fixture.contextA.workspaceID
+                    )
+                    let identity = try XCTUnwrap(identityCandidate)
+                    let authorization = await manager.toolDispatchAuthorization(
+                        connectionID: endpoint.connectionID,
+                        resolution: resolution,
+                        windowIdentity: identity,
+                        policyAdmissionToken: nil
+                    )
+                    let invocationID = UUID()
+                    let context = ToolInvocationContext(
+                        origin: .network,
+                        invocationID: invocationID,
+                        requestID: nil,
+                        toolName: MCPWindowToolName.readFile,
+                        metadata: MCPRequestMetadata(
+                            connectionID: endpoint.connectionID,
+                            clientName: endpoint.clientName,
+                            windowID: window.windowID,
+                            invocationID: invocationID
+                        ),
+                        dispatchAuthorization: authorization
+                    )
+                    let validBefore = await manager.validateToolInvocationContext(
+                        context,
+                        expectedWindowID: window.windowID,
+                        expectedServerViewModelIdentity: ObjectIdentifier(window.mcpServer)
+                    )
+                    XCTAssertTrue(validBefore)
+
+                    window.mcpServer.updateWindowToolsEnabled(false)
+                    let validAfterDisable = await manager.validateToolInvocationContext(
+                        context,
+                        expectedWindowID: window.windowID,
+                        expectedServerViewModelIdentity: ObjectIdentifier(window.mcpServer)
+                    )
+                    XCTAssertFalse(validAfterDisable)
+
+                    window.mcpServer.updateWindowToolsEnabled(true)
+                    await fixture.cleanup()
+                    try await fixture.assertCleanedUp()
+                } catch {
+                    await fixture.cleanup()
+                    throw error
+                }
+            }
+        }
     }
 
     private final class MCPResponseDeliveryManualClock: @unchecked Sendable {

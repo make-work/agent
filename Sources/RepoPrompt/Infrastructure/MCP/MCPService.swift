@@ -311,8 +311,8 @@ actor MCPService: Sendable {
     /// Clears any previous error events for this client from the UI.
     func clientConnectedSuccessfully(name: String) async {
         mcpServiceLog("Client connected successfully: \(name)")
-        await MainActor.run {
-            MCPExternalEventsMonitor.shared.clearEventForClient(name)
+        Task {
+            await MCPExternalEventsMonitor.shared.clearEventForClient(name)
         }
         // Trigger state update so the UI refreshes the dashboard
         yieldState()

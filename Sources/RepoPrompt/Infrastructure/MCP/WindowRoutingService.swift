@@ -89,8 +89,7 @@ private extension Array {
     }
 }
 
-@MainActor
-final class WindowRoutingService: Service {
+final class WindowRoutingService: Service, @unchecked Sendable {
     let domainRegistrationID = MCPDomainToolRegistrationID()
 
     @MainActor
@@ -179,6 +178,7 @@ final class WindowRoutingService: Service {
         }
     }
 
+    @MainActor
     private var agentWorkspaceOpens: [UUID: AgentWorkspaceOpen] = [:]
 
     nonisolated static func validateAddFolderWorkspace(_ workspace: WorkspaceModel) throws {
@@ -214,7 +214,7 @@ final class WindowRoutingService: Service {
         let creation: PendingPersistentWorkspaceCreation
         do {
             try Task.checkCancellation()
-            creation = try workspaceManager.createPersistentWorkspace(name: name, repoPaths: repoPaths, savedInLibrary: false)
+            creation = try await workspaceManager.createPersistentWorkspace(name: name, repoPaths: repoPaths, savedInLibrary: false)
         } catch {
             throw MCPError.invalidRequest("Workspace creation could not start in window \(windowID): \(error.localizedDescription)\(windowNote)")
         }
@@ -273,14 +273,12 @@ final class WindowRoutingService: Service {
     /// Materializes the static M1 routing definitions without publishing them.
     /// The process composition batches this service with the other application
     /// service so registration and availability become visible atomically.
-    @MainActor
     func prepareDomainTools() async {
         await updateCachedTools()
     }
 
     /// Materializes and registers the static M1 routing definitions. The process
     /// composition owns the returned handle; constructing a service is inert.
-    @MainActor
     @discardableResult
     func registerDomainTools() async throws -> MCPDomainToolRegistrationResult {
         await prepareDomainTools()
@@ -318,9 +316,7 @@ final class WindowRoutingService: Service {
         includeHidden: Bool
     ) async -> [WorkspaceModel] {
         let workspaces = await referenceManager.loadWorkspaceSnapshotFromDisk()
-        let incompleteIDs = await MainActor.run {
-            referenceManager.pendingConsolidatedRestoreIDs
-        }
+        let incompleteIDs = await referenceManager.pendingConsolidatedRestoreIDs
         return Self.workspaceInventoryModels(
             workspaces,
             authorityIncompleteWorkspaceIDs: incompleteIDs,
@@ -345,8 +341,10 @@ final class WindowRoutingService: Service {
     typealias WorkspaceListRow = (id: UUID, name: String, repoPaths: [String], isHiddenInMenus: Bool)
 
     func workspaceListRows(includeHidden: Bool) async -> [WorkspaceListRow] {
-        if let manager = windowStates.allWindows.first?.workspaceManager {
-            return await loadWorkspaceInventorySnapshot(from: manager, includeHidden: includeHidden).map {
+        if !windowStates.routingInventory.snapshot.windows.isEmpty,
+           let firstWindow = await windowStates.allWindows.first
+        {
+            return await loadWorkspaceInventorySnapshot(from: firstWindow.workspaceManager, includeHidden: includeHidden).map {
                 ($0.id, $0.name, $0.repoPaths, $0.isHiddenInMenus)
             }
         }
@@ -357,8 +355,10 @@ final class WindowRoutingService: Service {
     }
 
     private func loadWorkspaceDiskSnapshot(matching reference: String) async throws -> [WorkspaceModel] {
-        if let manager = windowStates.allWindows.first?.workspaceManager {
-            return await loadWorkspaceInventorySnapshot(from: manager, includeHidden: true)
+        if !windowStates.routingInventory.snapshot.windows.isEmpty,
+           let firstWindow = await windowStates.allWindows.first
+        {
+            return await loadWorkspaceInventorySnapshot(from: firstWindow.workspaceManager, includeHidden: true)
         }
         // Explicit new-window switches need a full document, never a synthetic summary model.
         let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
@@ -507,7 +507,7 @@ final class WindowRoutingService: Service {
     func resolveTargetWindow(windowID: Int?) async throws -> WindowState {
         // Only the policy-admitted network handler can wake explicit tool targets.
         try Task.checkCancellation()
-        return try resolveWindowForBinding(windowID: windowID)
+        return try await resolveWindowForBinding(windowID: windowID)
     }
 
     func resolveComposeTab(rawTabParam: String, tabs: [ComposeTabState]) throws -> ComposeTabState {
@@ -875,12 +875,12 @@ final class WindowRoutingService: Service {
         }
     }
 
-    private static func activeWorkspaceSnapshots(from windows: [WindowState]) -> [ActiveWorkspaceWindowSnapshot] {
+    private static func activeWorkspaceSnapshots(from windows: [MCPRoutingInventory.Window]) -> [ActiveWorkspaceWindowSnapshot] {
         windows.compactMap { window in
-            guard let workspace = window.workspaceManager.activeWorkspace else { return nil }
+            guard let workspace = window.activeWorkspace else { return nil }
             return ActiveWorkspaceWindowSnapshot(
                 windowID: window.windowID,
-                isFocused: window.isCurrentlyFocused,
+                isFocused: window.isFocused,
                 workspace: workspace
             )
         }
@@ -997,38 +997,17 @@ final class WindowRoutingService: Service {
         }
     }
 
-    private func workspaceMatchesFromDisk(
-        normalizedWorkingDirs: [String],
-        kind: WorkingDirsWorkspaceMatchKind
-    ) async throws -> [WorkspaceMatch] {
-        let windows = windowStates.allWindows
-        guard let inventoryWindow = windows.first else {
-            throw MCPError.invalidParams("No windows available to load workspace list. Open at least one window first.")
-        }
-        let activeWindowSnapshots = Self.activeWorkspaceSnapshots(from: windows)
-        let diskWorkspaces = await loadWorkspaceInventorySnapshot(
-            from: inventoryWindow.workspaceManager,
-            includeHidden: false
-        )
-        return Self.collapsedWorkspaceMatches(
-            normalizedWorkingDirs: normalizedWorkingDirs,
-            kind: kind,
-            diskWorkspaces: diskWorkspaces,
-            activeWindowSnapshots: activeWindowSnapshots,
-            includeActiveWindowWorkspaces: false,
-            includeHidden: false
-        )
-    }
-
     private func workspaceMatchesIncludingActiveWindows(
         normalizedWorkingDirs: [String],
         kind: WorkingDirsWorkspaceMatchKind
     ) async throws -> [WorkspaceMatch] {
-        let windows = windowStates.allWindows
-        guard let inventoryWindow = windows.first else {
+        let inventory = windowStates.routingInventory.snapshot
+        guard !inventory.windows.isEmpty,
+              let inventoryWindow = await windowStates.allWindows.first
+        else {
             throw MCPError.invalidParams("No windows available to load workspace list. Open at least one window first.")
         }
-        let activeWindowSnapshots = Self.activeWorkspaceSnapshots(from: windows)
+        let activeWindowSnapshots = Self.activeWorkspaceSnapshots(from: inventory.windows)
         let diskWorkspaces = await loadWorkspaceInventorySnapshot(
             from: inventoryWindow.workspaceManager,
             includeHidden: false
@@ -1197,58 +1176,6 @@ final class WindowRoutingService: Service {
         }
     }
 
-    private func openInitializedWindow() async throws -> WindowState {
-        let newWindow = try await openRoutingWindow()
-        await newWindow.workspaceManager.awaitInitialized()
-        return newWindow
-    }
-
-    private func openNewWindowShowingWorkspace(
-        _ workspace: WorkspaceModel,
-        agentOpen: AgentWorkspaceOpen? = nil,
-        admitCorrelatedDispatch: (@MainActor () -> Bool)? = nil
-    ) async throws -> WindowState {
-        let newWindow: WindowState = if let agentOpen {
-            try await windowStates.openNewMainWindow(requestID: agentOpen.requestID, admitDispatch: admitCorrelatedDispatch)
-        } else {
-            try await openRoutingWindow()
-        }
-        agentOpen?.windowID = newWindow.windowID
-        agentOpen?.window = newWindow
-        await newWindow.awaitWorkspaceRoutingReadiness()
-        try Task.checkCancellation()
-        if agentOpen != nil {
-            while !newWindow.workspaceManager.isInitialized || newWindow.workspaceManager.isSwitchingWorkspace || newWindow.nsWindow == nil {
-                guard !newWindow.isClosing else { throw CancellationError() }
-                try await Task.sleep(for: .milliseconds(50))
-            }
-            try Task.checkCancellation()
-            if let existing = readyAgentWorkspaceWindow(workspace.id, excluding: newWindow.windowID) {
-                let eligible = await existing.workspaceManager.agentOpenDestinationIsEligible(workspace, agentFolder: agentOpen?.agentFolder)
-                try Task.checkCancellation()
-                guard eligible else { throw MCPError.invalidRequest("Saved workspace is unavailable.") }
-                if readyAgentWorkspaceWindow(workspace.id, excluding: newWindow.windowID) === existing {
-                    agentOpen?.reusedWindow = true
-                    return existing
-                }
-            }
-        }
-        let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(
-            to: workspace, saveState: true, silent: agentOpen != nil,
-            requiresEligibleAgentDestination: agentOpen != nil, agentFolder: agentOpen?.agentFolder
-        )
-        if agentOpen != nil {
-            guard switchResult.didSwitch, !newWindow.isClosing, newWindow.nsWindow != nil,
-                  newWindow.workspaceManager.activeWorkspaceID == workspace.id
-            else {
-                throw MCPError.invalidRequest("Workspace switch was not confirmed.")
-            }
-        } else if !switchResult.didSwitch {
-            throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
-        }
-        return newWindow
-    }
-
     func waitForAgentWorkspaceRestore(id: UUID) async {
         // Use the same window registry that chooses and creates the destination.
         _ = await windowStates.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
@@ -1266,148 +1193,37 @@ final class WindowRoutingService: Service {
         return workspace
     }
 
-    func ensureAgentWorkspaceWindow(
-        _ workspace: WorkspaceModel,
-        sourceWindowID: Int?,
-        agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
-        canDispatch: @escaping @MainActor () -> Bool,
-        claimDispatch: @escaping @MainActor (@Sendable () -> Bool) -> Bool
-    ) async throws -> AgentWorkspaceOpenResult {
-        try Task.checkCancellation()
-        guard canDispatch() else { return .ineligible }
-        if agentWorkspaceOpens[workspace.id] == nil,
-           let window = readyAgentWorkspaceWindow(workspace.id, preferred: sourceWindowID)
-        {
-            let eligible = await window.workspaceManager.agentOpenDestinationIsEligible(workspace, agentFolder: agentFolder)
-            try Task.checkCancellation()
-            guard canDispatch() else { return .ineligible }
-            guard eligible else { return .failed }
-            if agentWorkspaceOpens[workspace.id] == nil, readyAgentWorkspaceWindow(workspace.id, preferred: sourceWindowID) === window {
-                return .alreadyOpen(window.windowID)
-            }
-        }
-
-        let cancelledBeforeDispatch = OSAllocatedUnfairLock(initialState: false)
-        let pending: AgentWorkspaceOpen
-        let joins: Bool
-        if let existing = agentWorkspaceOpens[workspace.id] {
-            guard existing.destination == workspace.agentOpenDestination, existing.agentFolder == agentFolder else { return .failed }
-            pending = existing
-            joins = true
-        } else {
-            pending = AgentWorkspaceOpen(destination: workspace.agentOpenDestination, agentFolder: agentFolder)
-            joins = false
-            agentWorkspaceOpens[workspace.id] = pending
-            // The SwiftUI open request cannot be retracted; keep tracking it even if all callers leave.
-            let opening = Task { @MainActor in
-                defer {
-                    pending.settlementWatchdog?.cancel()
-                    pending.settlementWatchdog = nil
-                    if agentWorkspaceOpens[workspace.id] === pending {
-                        agentWorkspaceOpens.removeValue(forKey: workspace.id)
-                    }
-                }
-                guard !windowStates.isTerminating else {
-                    pending.result = .failed
-                    return
-                }
-                var refusedBeforeDispatch = false
-                do {
-                    let admit: @MainActor () -> Bool = {
-                        // Cancellation and dispatch compete at the final point before submitting demand.
-                        let accepted = canDispatch() && claimDispatch {
-                            cancelledBeforeDispatch.withLock { decided in
-                                guard !decided else { return false }
-                                decided = true
-                                return true
-                            }
-                        }
-                        refusedBeforeDispatch = !accepted
-                        return accepted
-                    }
-                    let window = try await openNewWindowShowingWorkspace(workspace, agentOpen: pending, admitCorrelatedDispatch: admit)
-                    pending.result = pending.reusedWindow ? .alreadyOpen(window.windowID) : .opened(window.windowID)
-                } catch is CancellationError {
-                    pending.result = refusedBeforeDispatch ? .ineligible : .unconfirmed(pending.windowID)
-                } catch WindowOpenError.openerUnavailable {
-                    pending.result = .failed
-                } catch {
-                    pending.result = .unconfirmed(pending.windowID)
-                }
-            }
-            pending.settlementWatchdog = Task { @MainActor in
-                do { try await Task.sleep(for: .seconds(30)) } catch { return }
-                pending.result = .unconfirmed(pending.windowID)
-                opening.cancel()
-                // A cancelled worker cannot publish a switch that has not passed its commit gate.
-                // Keep the reservation if activation already owns that gate; don't open over it.
-                if pending.window?.workspaceManager.hasCommittedRequestedWorkspaceSwitch != true,
-                   agentWorkspaceOpens[workspace.id] === pending
-                {
-                    agentWorkspaceOpens.removeValue(forKey: workspace.id)
-                }
-            }
-        }
-        let result = try await withTaskCancellationHandler {
-            try await pending.waitForConfirmation()
-        } onCancel: {
-            if !joins { cancelledBeforeDispatch.withLock { $0 = true } }
-        }
-        let confirmed = try await result.confirmingDestination(joining: joins, destinationIsCurrent: { id in
-            guard let window = windowStates.window(withID: id) else { return false }
-            return await window.workspaceManager.agentOpenDestinationIsEligible(workspace, agentFolder: agentFolder)
-        }, canDispatch: canDispatch, readyWindowID: { id in
-            readyAgentWorkspaceWindow(workspace.id, preferred: id)?.windowID
-        })
-        if joins, result == .ineligible, confirmed == .ineligible, canDispatch() {
-            // The first caller lost authority before creating any window. Use this caller's fence.
-            return try await ensureAgentWorkspaceWindow(
-                workspace, sourceWindowID: sourceWindowID, agentFolder: agentFolder, canDispatch: canDispatch, claimDispatch: claimDispatch
-            )
-        }
-        return confirmed
-    }
-
-    private func isPendingAgentWindow(_ window: WindowState) -> Bool {
-        guard let requestID = window.mcpOpenRequestID else { return false }
-        return agentWorkspaceOpens.values.contains { $0.requestID == requestID }
-    }
-
-    private func readyAgentWorkspaceWindow(_ id: UUID, preferred: Int? = nil, excluding: Int? = nil) -> WindowState? {
-        let matches = windowStates.allWindows.filter {
-            $0.windowID != excluding && !$0.isClosing && $0.nsWindow != nil
-                && !$0.workspaceManager.isSwitchingWorkspace && $0.workspaceManager.activeWorkspaceID == id
-                && !isPendingAgentWindow($0)
-        }
-        return matches.first { $0.windowID == preferred } ?? matches.min { $0.windowID < $1.windowID }
-    }
-
     func resolveWorkspaceApprovalWindow(
         requestedWindowID: Int?,
         openInNewWindow: Bool
     ) async throws -> WindowState {
-        let windows = windowStates.allWindows
-        let focusedWindowID = windows.first(where: { $0.isCurrentlyFocused })?.windowID
-        let approvalWindow: WindowState? = {
+        let inventory = windowStates.routingInventory.snapshot
+        let windows = inventory.windows
+        let focusedWindowID = windows.first(where: \.isFocused)?.windowID
+        let chosenEntry: MCPRoutingInventory.Window? = {
             if let requestedWindowID {
-                return windows.first(where: { $0.windowID == requestedWindowID })
+                return inventory.window(withID: requestedWindowID)
             }
             if openInNewWindow {
                 if let focusedWindowID {
-                    return windows.first(where: { $0.windowID == focusedWindowID })
+                    return inventory.window(withID: focusedWindowID)
                 }
                 return windows.last ?? windows.first
             }
             return windows.only
         }()
-        if let requestedWindowID, approvalWindow == nil {
+        if let requestedWindowID, chosenEntry == nil {
             let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
             throw MCPError.invalidParams("Unknown window_id \(requestedWindowID). Valid window IDs: \(validIDs)")
         }
-        if !openInNewWindow, requestedWindowID == nil, !windowStates.hasSoleRoutingScene {
+        if !openInNewWindow, requestedWindowID == nil, !inventory.hasSoleScene {
             throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
         }
-        guard let approvalWindow, !approvalWindow.isClosing, approvalWindow.nsWindow != nil else {
+        guard let chosenEntry, !chosenEntry.isClosing,
+              let approvalWindow = await windowStates.window(withID: chosenEntry.windowID),
+              await !approvalWindow.isClosing,
+              await approvalWindow.nsWindow != nil
+        else {
             throw MCPError.invalidParams("No windows available to create workspace. Open at least one window first.")
         }
         return approvalWindow
@@ -1419,7 +1235,7 @@ final class WindowRoutingService: Service {
         repoPaths: [String],
         switchToCreated: Bool
     ) async throws -> WorkspaceModel {
-        let newWorkspace = window.workspaceManager.createWorkspace(name: name, repoPaths: repoPaths, savedInLibrary: false)
+        let newWorkspace = await window.workspaceManager.createWorkspace(name: name, repoPaths: repoPaths, savedInLibrary: false)
         if switchToCreated {
             let switchResult = await window.workspaceManager.requestWorkspaceSwitch(to: newWorkspace, saveState: true)
             if !switchResult.didSwitch {
@@ -1524,7 +1340,8 @@ final class WindowRoutingService: Service {
     }
 
     private func requireCompleteRoutingInventory() throws {
-        guard windowStates.routingInventoryComplete, windowStates.routingSceneCount <= windowStates.allWindows.count else {
+        let inventory = windowStates.routingInventory.snapshot
+        guard inventory.isComplete, inventory.sceneCount <= inventory.windows.count else {
             throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
         }
     }
@@ -1542,7 +1359,8 @@ final class WindowRoutingService: Service {
             nil
         }
         try requireCompleteRoutingInventory()
-        let focusedWindowID = windowStates.allWindows.first(where: { $0.isCurrentlyFocused })?.windowID
+        let inventory = windowStates.routingInventory.snapshot
+        let focusedWindowID = inventory.windows.first(where: \.isFocused)?.windowID
         if let preferredWindowID = Self.preferredOpenWindowID(
             showingWindowIDs: match.showingWindowIDs,
             selectedWindowID: selectedWindowID,
@@ -1558,10 +1376,10 @@ final class WindowRoutingService: Service {
                 )
             }
 
-            if let targetWindow = windowStates.allWindows.first(where: { $0.windowID == preferredWindowID }) {
+            if let targetWindow = await windowStates.window(withID: preferredWindowID) {
                 await targetWindow.awaitWorkspaceRoutingReadiness(for: match.workspace.id)
                 try Task.checkCancellation()
-                if targetWindow.workspaceManager.activeWorkspace?.id != match.workspace.id {
+                if await targetWindow.workspaceManager.activeWorkspace?.id != match.workspace.id {
                     let switchResult = await targetWindow.workspaceManager.requestWorkspaceSwitch(to: match.workspace, saveState: true)
                     if !switchResult.didSwitch {
                         throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
@@ -1596,23 +1414,27 @@ final class WindowRoutingService: Service {
         createdWorkspace: Bool
     ) async throws -> WorkingDirsBindResolution {
         if let requestedWindowID {
-            let windows = windowStates.allWindows
-            guard let requestedWindow = windows.first(where: { $0.windowID == requestedWindowID }) else {
-                let validIDs = windows.map(\.windowID).sorted().map(String.init).joined(separator: ", ")
+            let inventory = windowStates.routingInventory.snapshot
+            guard inventory.window(withID: requestedWindowID) != nil else {
+                let validIDs = inventory.windows.map(\.windowID).sorted().map(String.init).joined(separator: ", ")
                 throw MCPError.invalidParams("Requested window_id \(requestedWindowID) is no longer available. Valid window IDs: \(validIDs)")
             }
             if let activeEquivalentWorkspace = match.activeWorkspaceByWindowID[requestedWindowID] {
                 return workingDirsResolution(
-                    windowID: requestedWindow.windowID,
+                    windowID: requestedWindowID,
                     workspace: activeEquivalentWorkspace,
                     normalizedWorkingDirs: normalizedWorkingDirs,
                     matchedBy: matchedBy,
                     createdWorkspace: createdWorkspace
                 )
             }
+            guard let requestedWindow = await windowStates.window(withID: requestedWindowID) else {
+                let validIDs = windowStates.routingInventory.snapshot.windows.map(\.windowID).sorted().map(String.init).joined(separator: ", ")
+                throw MCPError.invalidParams("Requested window_id \(requestedWindowID) is no longer available. Valid window IDs: \(validIDs)")
+            }
             await requestedWindow.awaitWorkspaceRoutingReadiness(for: match.workspace.id)
             try Task.checkCancellation()
-            if requestedWindow.workspaceManager.activeWorkspace?.id != match.workspace.id {
+            if await requestedWindow.workspaceManager.activeWorkspace?.id != match.workspace.id {
                 let switchResult = await requestedWindow.workspaceManager.requestWorkspaceSwitch(to: match.workspace, saveState: true)
                 if !switchResult.didSwitch {
                     throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
@@ -1637,9 +1459,9 @@ final class WindowRoutingService: Service {
     }
 
     private func ensureResolvedWorkspaceIsLoaded(_ resolution: WorkingDirsBindResolution) throws {
-        guard let targetWindow = windowStates.allWindows.first(where: { $0.windowID == resolution.windowID }),
-              let activeWorkspace = targetWindow.workspaceManager.activeWorkspace,
-              activeWorkspace.id == resolution.workspaceID
+        guard let targetWindow = windowStates.routingInventory.snapshot.window(withID: resolution.windowID),
+              !targetWindow.isClosing,
+              targetWindow.workspaceID == resolution.workspaceID
         else {
             throw MCPError.invalidRequest(
                 "Workspace '\(resolution.workspaceName)' was matched but is not loaded in window \(resolution.windowID). Use manage_workspaces action='switch' workspace='\(resolution.workspaceName)' window_id=\(resolution.windowID) to load it."
@@ -1694,40 +1516,7 @@ final class WindowRoutingService: Service {
         return resolution
     }
 
-    private func createBlankBindTarget(
-        in window: WindowState,
-        tabName: String?,
-        matchedBy: String,
-        normalizedWorkingDirs: [String]? = nil
-    ) async throws -> ResolvedBindTarget {
-        guard let workspace = window.workspaceManager.activeWorkspace else {
-            throw MCPError.invalidParams("No active workspace in target window. Use manage_workspaces action='list' to see available workspaces, then action='switch' to load one.")
-        }
-        guard let createdTab = await window.promptManager.createBackgroundComposeTab(strategy: .blank, name: tabName) else {
-            throw MCPError.internalError("Failed to create a blank compose tab in window \(window.windowID).")
-        }
-        return ResolvedBindTarget(
-            windowID: window.windowID,
-            workspaceID: workspace.id,
-            workspaceName: workspace.name,
-            tabID: createdTab.id,
-            tabName: createdTab.name,
-            repoPaths: workspace.repoPaths,
-            matchedBy: matchedBy,
-            createdTab: true,
-            normalizedWorkingDirs: normalizedWorkingDirs
-        )
-    }
-
-    func resolveWindowForBinding(windowID: Int?) throws -> WindowState {
-        let target = try routableWindow(windowID: windowID)
-        guard let window = windowStates.window(withID: target.windowID) else {
-            throw MCPError.invalidParams("No valid target window found")
-        }
-        return window
-    }
-
-    nonisolated func routableWindow(windowID: Int?) throws -> MCPRoutingInventory.Window {
+    func routableWindow(windowID: Int?) throws -> MCPRoutingInventory.Window {
         let inventory = windowStates.routingInventory.snapshot
         let targetWindow: MCPRoutingInventory.Window? = if let windowID {
             inventory.window(withID: windowID)
@@ -1749,31 +1538,35 @@ final class WindowRoutingService: Service {
     }
 
     func resolveContextIDBindTarget(contextID: UUID, windowID: Int?, connectionPreferredWindowID: Int?) throws -> ResolvedBindTarget {
-        let windows = windowStates.allWindows
+        let inventory = windowStates.routingInventory.snapshot
+        let windows = inventory.windows
         if let windowID, !windows.contains(where: { $0.windowID == windowID }) {
             let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
             throw MCPError.invalidParams("Unknown window_id \(windowID). Valid window IDs: \(validIDs)")
         }
 
-        if windowID == nil, !windowStates.routingInventoryComplete {
+        if windowID == nil, !inventory.isComplete {
             throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
         }
-        if windowID == nil, windowStates.routingSceneCount > windows.count,
-           !windows.contains(where: { $0.windowID == connectionPreferredWindowID && $0.workspaceManager.bindingCandidate(forContextID: contextID) != nil })
+        if windowID == nil, inventory.sceneCount > windows.count,
+           !windows.contains(where: {
+               $0.windowID == connectionPreferredWindowID && $0.activeWorkspace(owningTab: contextID) != nil
+           })
         {
             throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
         }
         let matches = windows.compactMap { window -> ResolvedBindTarget? in
             guard windowID == nil || window.windowID == windowID else { return nil }
-            guard let candidate = window.workspaceManager.bindingCandidate(forContextID: contextID) else { return nil }
-            let tabName = window.workspaceManager.composeTabName(with: candidate.tabID) ?? contextID.uuidString
+            guard let workspace = window.activeWorkspace(owningTab: contextID),
+                  let tab = workspace.composeTabs.first(where: { $0.id == contextID })
+            else { return nil }
             return ResolvedBindTarget(
                 windowID: window.windowID,
-                workspaceID: candidate.workspaceID,
-                workspaceName: candidate.workspaceName,
-                tabID: candidate.tabID,
-                tabName: tabName,
-                repoPaths: candidate.repoPaths,
+                workspaceID: workspace.id,
+                workspaceName: workspace.name,
+                tabID: tab.id,
+                tabName: tab.name,
+                repoPaths: workspace.repoPaths,
                 matchedBy: "context_id",
                 createdTab: false,
                 normalizedWorkingDirs: nil
@@ -1829,7 +1622,7 @@ final class WindowRoutingService: Service {
         connectionID: UUID?,
         invocationContext: ToolInvocationContext
     ) async throws -> WorkingDirsBindResolution {
-        let windows = windowStates.allWindows
+        let windows = windowStates.routingInventory.snapshot.windows
         if let windowID, !windows.contains(where: { $0.windowID == windowID }) {
             let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
             throw MCPError.invalidParams("Unknown window_id \(windowID). Valid window IDs: \(validIDs)")
@@ -1908,9 +1701,185 @@ final class WindowRoutingService: Service {
     // MARK: Tools
 
     /// ---------------------------------------------------------------------
-    nonisolated var tools: [Tool] {
+    var tools: [Tool] {
         get async {
             await toolsCache.get()
         }
+    }
+}
+
+@MainActor
+extension WindowRoutingService {
+    func resolveWindowForBinding(windowID: Int?) throws -> WindowState {
+        let target = try routableWindow(windowID: windowID)
+        guard let window = windowStates.window(withID: target.windowID) else {
+            throw MCPError.invalidParams("No valid target window found")
+        }
+        return window
+    }
+
+    private func openNewWindowShowingWorkspace(
+        _ workspace: WorkspaceModel,
+        agentOpen: AgentWorkspaceOpen? = nil,
+        admitCorrelatedDispatch: (@MainActor () -> Bool)? = nil
+    ) async throws -> WindowState {
+        let newWindow: WindowState = if let agentOpen {
+            try await windowStates.openNewMainWindow(requestID: agentOpen.requestID, admitDispatch: admitCorrelatedDispatch)
+        } else {
+            try await openRoutingWindow()
+        }
+        agentOpen?.windowID = newWindow.windowID
+        agentOpen?.window = newWindow
+        await newWindow.awaitWorkspaceRoutingReadiness()
+        try Task.checkCancellation()
+        if agentOpen != nil {
+            while !newWindow.workspaceManager.isInitialized || newWindow.workspaceManager.isSwitchingWorkspace || newWindow.nsWindow == nil {
+                guard !newWindow.isClosing else { throw CancellationError() }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            try Task.checkCancellation()
+            if let existing = readyAgentWorkspaceWindow(workspace.id, excluding: newWindow.windowID) {
+                let eligible = await existing.workspaceManager.agentOpenDestinationIsEligible(workspace, agentFolder: agentOpen?.agentFolder)
+                try Task.checkCancellation()
+                guard eligible else { throw MCPError.invalidRequest("Saved workspace is unavailable.") }
+                if readyAgentWorkspaceWindow(workspace.id, excluding: newWindow.windowID) === existing {
+                    agentOpen?.reusedWindow = true
+                    return existing
+                }
+            }
+        }
+        let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(
+            to: workspace, saveState: true, silent: agentOpen != nil,
+            requiresEligibleAgentDestination: agentOpen != nil, agentFolder: agentOpen?.agentFolder
+        )
+        if agentOpen != nil {
+            guard switchResult.didSwitch, !newWindow.isClosing, newWindow.nsWindow != nil,
+                  newWindow.workspaceManager.activeWorkspaceID == workspace.id
+            else {
+                throw MCPError.invalidRequest("Workspace switch was not confirmed.")
+            }
+        } else if !switchResult.didSwitch {
+            throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
+        }
+        return newWindow
+    }
+
+    func ensureAgentWorkspaceWindow(
+        _ workspace: WorkspaceModel,
+        sourceWindowID: Int?,
+        agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
+        canDispatch: @escaping @MainActor () -> Bool,
+        claimDispatch: @escaping @MainActor (@Sendable () -> Bool) -> Bool
+    ) async throws -> AgentWorkspaceOpenResult {
+        try Task.checkCancellation()
+        guard canDispatch() else { return .ineligible }
+        if agentWorkspaceOpens[workspace.id] == nil,
+           let window = readyAgentWorkspaceWindow(workspace.id, preferred: sourceWindowID)
+        {
+            let eligible = await window.workspaceManager.agentOpenDestinationIsEligible(workspace, agentFolder: agentFolder)
+            try Task.checkCancellation()
+            guard canDispatch() else { return .ineligible }
+            guard eligible else { return .failed }
+            if agentWorkspaceOpens[workspace.id] == nil, readyAgentWorkspaceWindow(workspace.id, preferred: sourceWindowID) === window {
+                return .alreadyOpen(window.windowID)
+            }
+        }
+
+        let cancelledBeforeDispatch = OSAllocatedUnfairLock(initialState: false)
+        let pending: AgentWorkspaceOpen
+        let joins: Bool
+        if let existing = agentWorkspaceOpens[workspace.id] {
+            guard existing.destination == workspace.agentOpenDestination, existing.agentFolder == agentFolder else { return .failed }
+            pending = existing
+            joins = true
+        } else {
+            pending = AgentWorkspaceOpen(destination: workspace.agentOpenDestination, agentFolder: agentFolder)
+            joins = false
+            agentWorkspaceOpens[workspace.id] = pending
+            // The SwiftUI open request cannot be retracted; keep tracking it even if all callers leave.
+            let opening = Task {
+                defer {
+                    pending.settlementWatchdog?.cancel()
+                    pending.settlementWatchdog = nil
+                    if agentWorkspaceOpens[workspace.id] === pending {
+                        agentWorkspaceOpens.removeValue(forKey: workspace.id)
+                    }
+                }
+                guard !windowStates.isTerminating else {
+                    pending.result = .failed
+                    return
+                }
+                var refusedBeforeDispatch = false
+                do {
+                    let window = try await openNewWindowShowingWorkspace(
+                        workspace,
+                        agentOpen: pending,
+                        admitCorrelatedDispatch: {
+                            // Cancellation and dispatch compete at the final point before submitting demand.
+                            let accepted = canDispatch() && claimDispatch {
+                                cancelledBeforeDispatch.withLock { decided in
+                                    guard !decided else { return false }
+                                    decided = true
+                                    return true
+                                }
+                            }
+                            refusedBeforeDispatch = !accepted
+                            return accepted
+                        }
+                    )
+                    pending.result = pending.reusedWindow ? .alreadyOpen(window.windowID) : .opened(window.windowID)
+                } catch is CancellationError {
+                    pending.result = refusedBeforeDispatch ? .ineligible : .unconfirmed(pending.windowID)
+                } catch WindowOpenError.openerUnavailable {
+                    pending.result = .failed
+                } catch {
+                    pending.result = .unconfirmed(pending.windowID)
+                }
+            }
+            pending.settlementWatchdog = Task {
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                pending.result = .unconfirmed(pending.windowID)
+                opening.cancel()
+                // A cancelled worker cannot publish a switch that has not passed its commit gate.
+                // Keep the reservation if activation already owns that gate; don't open over it.
+                if pending.window?.workspaceManager.hasCommittedRequestedWorkspaceSwitch != true,
+                   agentWorkspaceOpens[workspace.id] === pending
+                {
+                    agentWorkspaceOpens.removeValue(forKey: workspace.id)
+                }
+            }
+        }
+        let result = try await withTaskCancellationHandler {
+            try await pending.waitForConfirmation()
+        } onCancel: {
+            if !joins { cancelledBeforeDispatch.withLock { $0 = true } }
+        }
+        let confirmed = try await result.confirmingDestination(joining: joins, destinationIsCurrent: { id in
+            guard let window = windowStates.window(withID: id) else { return false }
+            return await window.workspaceManager.agentOpenDestinationIsEligible(workspace, agentFolder: agentFolder)
+        }, canDispatch: canDispatch, readyWindowID: { id in
+            readyAgentWorkspaceWindow(workspace.id, preferred: id)?.windowID
+        })
+        if joins, result == .ineligible, confirmed == .ineligible, canDispatch() {
+            // The first caller lost authority before creating any window. Use this caller's fence.
+            return try await ensureAgentWorkspaceWindow(
+                workspace, sourceWindowID: sourceWindowID, agentFolder: agentFolder, canDispatch: canDispatch, claimDispatch: claimDispatch
+            )
+        }
+        return confirmed
+    }
+
+    private func isPendingAgentWindow(_ window: WindowState) -> Bool {
+        guard let requestID = window.mcpOpenRequestID else { return false }
+        return agentWorkspaceOpens.values.contains { $0.requestID == requestID }
+    }
+
+    private func readyAgentWorkspaceWindow(_ id: UUID, preferred: Int? = nil, excluding: Int? = nil) -> WindowState? {
+        let matches = windowStates.allWindows.filter {
+            $0.windowID != excluding && !$0.isClosing && $0.nsWindow != nil
+                && !$0.workspaceManager.isSwitchingWorkspace && $0.workspaceManager.activeWorkspaceID == id
+                && !isPendingAgentWindow($0)
+        }
+        return matches.first { $0.windowID == preferred } ?? matches.min { $0.windowID < $1.windowID }
     }
 }

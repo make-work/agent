@@ -101,8 +101,8 @@ final class MCPExternalEventsMonitor: ObservableObject {
         )
 
         source.setEventHandler { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.handleDirectoryChange()
+            Task { [weak self] in
+                await self?.handleDirectoryChange()
             }
         }
 
@@ -343,7 +343,7 @@ extension MCPExternalEventsMonitor {
         if let cleanupTask { return cleanupTask }
         let directory = eventsDirectory
         let operation = cleanupOperation
-        let task = Task { @MainActor in
+        let task = Task {
             // Queue housekeeping asynchronously from appearance; this is not a frame-presented fence.
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 DispatchQueue.main.async {

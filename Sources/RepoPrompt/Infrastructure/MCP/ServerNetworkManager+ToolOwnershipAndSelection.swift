@@ -564,20 +564,25 @@ extension ServerNetworkManager {
             }
         #endif
 
-        let cancelledCount = await { @MainActor in
-            let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
+        var cancelledCount = 0
+        let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
+        for owner in independent {
+            let runtime = owner.toolExecutionRuntime
+            let executionIDs = await runtime.executionIDs(connectionID: connectionID)
+            for id in executionIDs where await runtime.cancelToolExecution(executionID: id, reason: reason) {
+                cancelledCount += 1
+            }
+        }
+        if !MCPRoutingInventory.shared.snapshot.windows.isEmpty {
             // Per-call route overrides may differ from the connection's assigned window.
-            var count = WindowStatesManager.shared.allWindows.reduce(into: 0) { count, window in
-                count += window.mcpServer.cancelActiveToolsForConnection(connectionID: connectionID, reason: reason)
+            let windows = await WindowStatesManager.shared.allWindows
+            for window in windows {
+                cancelledCount += await window.mcpServer.cancelActiveToolsForConnection(
+                    connectionID: connectionID,
+                    reason: reason
+                )
             }
-            for owner in independent {
-                let runtime = owner.toolExecutionRuntime
-                for id in runtime.executionIDs(connectionID: connectionID) where runtime.cancelToolExecution(executionID: id, reason: reason) {
-                    count += 1
-                }
-            }
-            return count
-        }()
+        }
 
         _ = removeActiveToolScopes(capturedScopeIDsByWindow)
         return cancelledCount
@@ -686,8 +691,24 @@ extension ServerNetworkManager {
                 windowIdentity,
                 expectedServerViewModelIdentity: expectedServerViewModelIdentity
             )
+            guard windowIsCurrent else { return false }
+            if expectedWindowID > 0 {
+                let inventory = MCPRoutingInventory.shared.snapshot
+                guard let window = inventory.window(withID: expectedWindowID), !window.isClosing else {
+                    return false
+                }
+                if let workspaceID = windowIdentity.workspaceID, window.workspaceID != workspaceID {
+                    return false
+                }
+                let isRunOrModelRoute = windowIdentity.modelRouteToken != nil
+                    || authorization.runRoutingRegistrationID != nil
+                    || runIDByConnectionID[authorization.connectionID] != nil
+                if !isRunOrModelRoute, !window.toolsEnabled {
+                    return false
+                }
+            }
             // The catalog check suspends; a disconnect may retire the connection meanwhile.
-            return windowIsCurrent && isCurrentToolDispatchAuthorization(authorization)
+            return isCurrentToolDispatchAuthorization(authorization)
         }
     }
 
@@ -775,7 +796,8 @@ extension ServerNetworkManager {
     func withValidatedWindowBinding(
         windowID: Int?,
         connectionID: UUID,
-        operation: @escaping @MainActor @Sendable () async throws -> Bool
+        validateBeforeSave: (@Sendable () -> Bool)? = nil,
+        operation: @escaping @Sendable () async throws -> Bool
     ) async throws -> Bool {
         guard Self.currentConnectionID == connectionID else {
             throw MCPError.internalError("No matching active connection context")
@@ -793,7 +815,10 @@ extension ServerNetworkManager {
         }
         return try await mutex.withLock { [self] in
             try await commitValidatedWindowBinding(
-                windowID: windowID, connectionID: connectionID, operation: operation
+                windowID: windowID,
+                connectionID: connectionID,
+                validateBeforeSave: validateBeforeSave,
+                operation: operation
             )
         }
     }
@@ -801,13 +826,21 @@ extension ServerNetworkManager {
     private func commitValidatedWindowBinding(
         windowID: Int?,
         connectionID: UUID,
-        operation: @MainActor @Sendable () async throws -> Bool
+        validateBeforeSave: (@Sendable () -> Bool)? = nil,
+        operation: @Sendable () async throws -> Bool
     ) async throws -> Bool {
         try Task.checkCancellation()
         guard !connectionsBeingRemoved.contains(connectionID) else {
             throw ToolDispatchAdmissionError.connectionTerminal
         }
+        if let validateBeforeSave, !validateBeforeSave() {
+            throw MCPError.invalidRequest("Target window routing state changed before saving connection mapping.")
+        }
         let changed = try await operation()
+        // Re-check routing inventory right before publishing mapping and persisted affinity.
+        if let validateBeforeSave, !validateBeforeSave() {
+            throw MCPError.invalidRequest("Target window routing state changed before saving connection mapping.")
+        }
         // No failure or suspension is allowed between successful replacement and publication.
         if let windowID {
             setConnectionWindowMapping(connectionID, windowID: windowID, schedulePersistence: false)
@@ -828,11 +861,18 @@ extension ServerNetworkManager {
         }
     #endif
 
-    func setActiveWindowForCurrentConnection(_ windowID: Int) async throws {
+    func setActiveWindowForCurrentConnection(
+        _ windowID: Int,
+        validateBeforeSave: (@Sendable () -> Bool)? = nil
+    ) async throws {
         guard let connID = Self.currentConnectionID else {
             throw MCPError.internalError("No active connection context")
         }
-        _ = try await withValidatedWindowBinding(windowID: windowID, connectionID: connID) { false }
+        _ = try await withValidatedWindowBinding(
+            windowID: windowID,
+            connectionID: connID,
+            validateBeforeSave: validateBeforeSave
+        ) { false }
     }
 
     func clearActiveWindowForCurrentConnection() async throws {

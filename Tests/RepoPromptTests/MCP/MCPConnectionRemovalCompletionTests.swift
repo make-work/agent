@@ -1024,4 +1024,50 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         XCTAssertTrue(partialDiscoveryHint.contains("committed the selection gathered so far"))
         XCTAssertTrue(partialDiscoveryHint.contains("ask_oracle(mode: \"review\", new_chat: true)"))
     }
+
+    func testValidatedWindowBindingAndAutoMappingCompleteOffMainWhileMainBlocked() async throws {
+        let manager = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)
+        let connectionID = UUID()
+        let mainBlocked = DispatchSemaphore(value: 0)
+        let releaseMain = DispatchSemaphore(value: 0)
+        let mainFinished = DispatchSemaphore(value: 0)
+        var didReleaseMain = false
+        defer {
+            if !didReleaseMain {
+                releaseMain.signal()
+            }
+            _ = mainFinished.wait(timeout: .now() + .seconds(5))
+        }
+
+        DispatchQueue.main.async {
+            mainBlocked.signal()
+            _ = releaseMain.wait(timeout: .now() + .seconds(5))
+            mainFinished.signal()
+        }
+        XCTAssertEqual(mainBlocked.wait(timeout: .now() + .seconds(5)), .success, "Main thread must enter blocked barrier")
+
+        let offMainResult = try await Task.detached(priority: .userInitiated) { () async throws -> (Bool, Int?, Bool) in
+            let changed = try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(connectionID) {
+                try await manager.withValidatedWindowBinding(
+                    windowID: 4242,
+                    connectionID: connectionID,
+                    validateBeforeSave: { !Thread.isMainThread }
+                ) {
+                    XCTAssertFalse(Thread.isMainThread)
+                    return true
+                }
+            }
+            let selected = await manager.selectedWindow(for: connectionID)
+            let rejectedAuto = await manager.setAutomaticConnectionWindowMapping(connectionID, windowID: 4242)
+            return (changed, selected, rejectedAuto)
+        }.value
+
+        didReleaseMain = true
+        releaseMain.signal()
+        XCTAssertEqual(mainFinished.wait(timeout: .now() + .seconds(5)), .success)
+
+        XCTAssertTrue(offMainResult.0)
+        XCTAssertEqual(offMainResult.1, 4242)
+        XCTAssertFalse(offMainResult.2)
+    }
 }

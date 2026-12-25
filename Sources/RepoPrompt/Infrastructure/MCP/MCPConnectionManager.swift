@@ -1311,30 +1311,48 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         return projection
     }
 
-    /// Rechecks the registry immediately before UI publication. A stale busy
-    /// result never leaves a warning behind after the cap has recovered.
+    /// Rechecks the registry immediately before UI publication without stalling the network actor.
+    /// A stale busy result never leaves a warning behind after the cap has recovered.
     func presentCodeStructureSettlementLimitNotice(
         windowID: Int,
         projection: CodeStructureSettlementLimitNoticeProjection
     ) async {
         let registry = codeStructureSettlementRegistry
-        let didPresent = await MainActor.run {
-            guard registry.hasReleasedProviderLimitBlockage(windowID: windowID) else {
+        let generation = projection.generation
+        guard registry.hasReleasedProviderLimitBlockage(windowID: windowID) else {
+            clearCodeStructureSettlementLimitNoticeRecordIfMatching(windowID: windowID, generation: generation)
+            guard MCPRoutingInventory.shared.snapshot.window(withID: windowID) != nil else { return }
+            Task {
+                if let window = await WindowStatesManager.shared.window(withID: windowID) {
+                    await window.mcpServer.clearCodeStructureSettlementLimitNotice(generation: generation)
+                }
+            }
+            return
+        }
+        guard MCPRoutingInventory.shared.snapshot.window(withID: windowID) != nil else { return }
+        Task { [weak self] in
+            if registry.hasReleasedProviderLimitBlockage(windowID: windowID) {
+                if let window = await WindowStatesManager.shared.window(withID: windowID) {
+                    await window.mcpServer.presentCodeStructureSettlementLimitNotice(generation: generation)
+                }
+            } else {
                 // A newer projection may have replaced an already-visible warning
                 // before this main-actor hop. Tombstone-clearing this generation
                 // also dismisses that older visible projection without allowing
                 // either delayed presentation to reappear.
-                WindowStatesManager.shared.window(withID: windowID)?
-                    .mcpServer.clearCodeStructureSettlementLimitNotice(generation: projection.generation)
-                return false
+                if let window = await WindowStatesManager.shared.window(withID: windowID) {
+                    await window.mcpServer.clearCodeStructureSettlementLimitNotice(generation: generation)
+                }
+                await self?.clearCodeStructureSettlementLimitNoticeRecordIfMatching(windowID: windowID, generation: generation)
             }
-            WindowStatesManager.shared.window(withID: windowID)?
-                .mcpServer.presentCodeStructureSettlementLimitNotice(generation: projection.generation)
-            return true
         }
-        guard !didPresent,
-              codeStructureSettlementLimitNoticeByWindowID[windowID]?.generation == projection.generation
-        else { return }
+    }
+
+    private func clearCodeStructureSettlementLimitNoticeRecordIfMatching(
+        windowID: Int,
+        generation: UInt64
+    ) {
+        guard codeStructureSettlementLimitNoticeByWindowID[windowID]?.generation == generation else { return }
         codeStructureSettlementLimitNoticeByWindowID.removeValue(forKey: windowID)
     }
 
@@ -1342,9 +1360,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         windowID: Int,
         projection: CodeStructureSettlementLimitNoticeProjection
     ) async {
-        await MainActor.run {
-            WindowStatesManager.shared.window(withID: windowID)?
-                .mcpServer.clearCodeStructureSettlementLimitNotice(generation: projection.generation)
+        guard MCPRoutingInventory.shared.snapshot.window(withID: windowID) != nil else { return }
+        let generation = projection.generation
+        Task {
+            if let window = await WindowStatesManager.shared.window(withID: windowID) {
+                await window.mcpServer.clearCodeStructureSettlementLimitNotice(generation: generation)
+            }
         }
     }
 
