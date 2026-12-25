@@ -555,10 +555,12 @@ package extension AgentTabSession {
     /// Removes the rows of messages that go back to the composer. Left here they would look sent.
     @discardableResult
     func withdrawUnsentRows(_ ids: Set<UUID>) -> Bool {
-        let rows = items.indices.filter { ids.contains(items[$0].id) && items[$0].kind == .user && !items[$0].hasNonLocalProvenance }
+        let rows = items.filter { ids.contains($0.id) && $0.kind == .user && !$0.hasNonLocalProvenance }.map(\.id)
         guard !rows.isEmpty else { return false }
-        for index in rows.reversed() {
-            retireRequestTurn(items[index].id)
+        for id in rows.reversed() {
+            // Each removal can rebuild the chat at once and trim older rows, which moves the others.
+            guard let index = items.lastIndex(where: { $0.id == id }) else { continue }
+            retireRequestTurn(id)
             _ = removeItem(at: index)
         }
         pendingTurnRuntimeAnchors.removeAll { ids.contains($0.userItemID) }

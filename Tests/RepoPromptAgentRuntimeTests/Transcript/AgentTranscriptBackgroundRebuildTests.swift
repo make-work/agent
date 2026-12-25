@@ -361,6 +361,24 @@
             XCTAssertEqual(Set(shownMessages().map(\.id)).count, shownMessages().count, "Nothing is shown twice")
         }
 
+        func testWithdrawingTwoRequestsSurvivesARebuildThatTrimsOlderRows() {
+            let chat = makeFixture().twin
+            let waiting = [AgentChatItem.user("First waiting"), .user("Second waiting")]
+            append(finishedTurns(60) + waiting, to: chat)
+            let rowsBefore = chat.items.count
+            var rowsAfterEachRemoval: [Int] = []
+            chat.onSourceItemsChanged = { [unowned self] chat, _ in
+                rebuildDirectly(chat)
+                rowsAfterEachRemoval.append(chat.items.count)
+            }
+
+            XCTAssertTrue(chat.withdrawUnsentRows(Set(waiting.map(\.id))))
+            XCTAssertEqual(rowsAfterEachRemoval.count, 2)
+            XCTAssertLessThan(rowsAfterEachRemoval.first ?? rowsBefore, rowsBefore - 1, "precondition: older rows are trimmed")
+            XCTAssertEqual(chat.items.last?.text, "Completed turn 59.")
+            XCTAssertFalse(waiting.contains { chat.transcript.hasRequest($0.id) })
+        }
+
         /// Compares the message and output texts of each turn, in the next save and after the next rebuild,
         /// and the visible rows with a chat that never had the request.
         private func assertWithdrawing(
