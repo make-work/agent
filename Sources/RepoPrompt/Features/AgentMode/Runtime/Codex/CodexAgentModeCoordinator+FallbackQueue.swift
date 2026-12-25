@@ -788,6 +788,8 @@ extension CodexAgentModeCoordinator {
     enum CodexFallbackAbandonmentMode: Equatable {
         case restoreInput
         case discardInput
+        /// The chat is closing and its unsent messages are already set aside.
+        case inputTaken
     }
 
     private func withdrawQueuedInput(
@@ -892,7 +894,7 @@ extension CodexAgentModeCoordinator {
                 disposition: .keepFiles
             )
             session.codexFallbackDispatchInFlight = nil
-            if mode == .restoreInput {
+            if mode != .discardInput {
                 session.appendItem(.error(reason, sequenceIndex: session.nextSequenceIndex))
             }
         }

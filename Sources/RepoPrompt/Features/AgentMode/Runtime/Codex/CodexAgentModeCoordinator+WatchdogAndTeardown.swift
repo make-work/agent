@@ -630,12 +630,15 @@ extension CodexAgentModeCoordinator {
         stopCodexToolTracking(for: session)
     }
 
-    func drainCodexTerminalBuffersForCancellation(_ session: AgentTabSession) {
+    func drainCodexTerminalBuffersForCancellation(
+        _ session: AgentTabSession, mode: CodexFallbackAbandonmentMode = .restoreInput
+    ) {
         guard session.selectedAgent == .codexExec else { return }
         drainCodexTerminalOutput(session, turnStatus: .interrupted)
         abandonCodexFallbackQueue(
             session: session,
-            reason: "Codex queued follow-up was cancelled with the active run."
+            reason: "Codex queued follow-up was cancelled with the active run.",
+            mode: mode
         )
         resetTrackedCodexTurns(session)
         session.activeReasoningItemID = nil
