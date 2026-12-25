@@ -39,12 +39,14 @@ final class AgentSessionLinkRuntimeBridge {
     /// queries can reach its actor directly without a presentation/MainActor forwarding hop.
     nonisolated static let sharedLinkAuthority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
     nonisolated static let sharedPresentation = AgentSessionLinkPresentation()
+    nonisolated static let sharedParkedReferences = AgentSessionOversightParkedReferenceIndex()
     static let shared = AgentSessionLinkRuntimeBridge(
         authority: sharedLinkAuthority,
         delegationScopes: DelegationScopeRuntime(
             persistenceMode: AppLaunchConfiguration.isUnitTestProcess ? .ephemeral : .requiresStore,
             presentation: sharedPresentation
-        )
+        ),
+        parkedReferences: sharedParkedReferences
     )
 
     let readOnlyApprovalState = ReadOnlyApprovalState()
@@ -80,6 +82,7 @@ final class AgentSessionLinkRuntimeBridge {
     }
 
     let authority: DomainAgentSessionLinkAuthority
+    let parkedReferences: AgentSessionOversightParkedReferenceIndex
     let turnBudget = AgentSessionLinkTurnBudgetCoordinator()
     var localInputGenerations: [DomainAgentSessionLinkEndpointIdentity: UInt64] = [:]
     var localInputReleaseTasks: [DomainAgentSessionLinkEndpointIdentity: Task<Void, Never>] = [:]
@@ -496,11 +499,13 @@ final class AgentSessionLinkRuntimeBridge {
         now: @escaping @Sendable () -> Date = { Date() },
         monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
-        delegationScopes: DelegationScopeRuntime? = nil
+        delegationScopes: DelegationScopeRuntime? = nil,
+        parkedReferences: AgentSessionOversightParkedReferenceIndex = .init()
     ) {
         self.delegationScopes = delegationScopes ?? DelegationScopeRuntime(
             persistenceMode: AppLaunchConfiguration.isUnitTestProcess ? .ephemeral : .requiresStore
         )
+        self.parkedReferences = parkedReferences
         self.restorePerfRecorder = restorePerfRecorder
         self.authority = authority
         self.host = host
@@ -935,7 +940,8 @@ final class AgentSessionLinkRuntimeBridge {
         let coordinator = AgentSessionOversightLaunchCoordinator(
             delegate: self,
             deletionStatus: { AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: $0) },
-            restorePerfRecorder: restorePerfRecorder
+            restorePerfRecorder: restorePerfRecorder,
+            parkedReferences: parkedReferences
         )
         // Born frozen when the process already is. The freeze is a one-way latch on the bridge, so a
         // coordinator created afterwards has to inherit it rather than start a reconciliation drain

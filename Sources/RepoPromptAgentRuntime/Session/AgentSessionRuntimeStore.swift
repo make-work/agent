@@ -330,6 +330,7 @@ package final class AgentSessionRuntimeStore {
     // Only index membership. The installed session remains the sole source of run state.
     private var scopeIDsBySessionID: [UUID: Set<UUID>] = [:]
     var writerChanges = WriterChanges()
+    nonisolated let syncObservers = OSAllocatedUnfairLock(initialState: SyncObservers())
     nonisolated let checkouts = OSAllocatedUnfairLock(initialState: [UUID: AgentSessionCheckout]())
 
     /// Only outstanding startup projections, keyed like writer invalidation. Withdraw synchronously,
@@ -957,8 +958,11 @@ package final class AgentSessionRuntimeStore {
             self?.notifyWriterLiveStateChanged()
         }
         session.checkoutDidChange = { [weak self, weak session] in
-            guard let id = session?.activeAgentSessionID else { return }
-            self?.publishCheckout(of: id)
+            guard let self, let session else { return }
+            if let id = session.activeAgentSessionID {
+                publishCheckout(of: id)
+            }
+            enqueueDirectoryUpdate(for: session)
         }
         session.persistentSessionBindingDidChange = { [weak self, weak session] discardedRecovery in
             guard let self, let session else { return }

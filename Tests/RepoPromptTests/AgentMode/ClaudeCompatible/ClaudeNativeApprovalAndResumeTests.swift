@@ -4020,9 +4020,9 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         struct ForeignCleanupToken: ClaudeControllerRoutingCleanupToken {}
 
         let f = try await fixture()
-        let route = f.harness.host.runtimeHost.route
+        let route = f.harness.host.test_runtimeHost.route
         let runID = try XCTUnwrap(f.session.runID)
-        let coordinator = f.harness.host.claudeCoordinator
+        let coordinator = f.harness.host.test_runtimeHost.claudeCoordinator
 
         XCTAssertNil(f.listener.routingCleanup)
         XCTAssertEqual(

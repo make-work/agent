@@ -120,6 +120,9 @@ package struct AgentPendingSourceItemsMutationSummary: Equatable, Sendable {
 package final class AgentSessionObservationRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
     package var coalescesDerivedRefresh: @AgentSessionActor () -> Bool = { true }
+    #if DEBUG
+        package var test_beforeBackgroundRebuild: (@Sendable () async -> Void)?
+    #endif
 
     private struct RunningRebuild {
         let build: Task<AgentSessionTranscriptRefreshRuntime.RebuildOutput, Never>
@@ -431,6 +434,12 @@ package final class AgentSessionObservationRuntime {
             if runningRebuilds[key]?.build == build { runningRebuilds[key] = nil }
         }
         guard isCurrent() else { return }
+        #if DEBUG
+            if let hook = test_beforeBackgroundRebuild {
+                await hook()
+                guard isCurrent() else { return }
+            }
+        #endif
         session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
         // A replaced rebuild cannot stop early. Wait for it, so that a chat never has two.
         if let replaced = runningRebuilds[key]?.build {

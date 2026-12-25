@@ -12,9 +12,7 @@ enum ToolAvailability {
     fileprivate static let disabled = OSAllocatedUnfairLock<Set<String>?>(initialState: nil)
 
     static func disabledTools() async -> Set<String> {
-        if let disabled = disabled.withLock({ $0 }) { return disabled }
-        // Nothing has loaded the saved switches yet.
-        return await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        disabledToolsSnapshot()
     }
 
     static func disabledToolsSnapshot() -> Set<String> {

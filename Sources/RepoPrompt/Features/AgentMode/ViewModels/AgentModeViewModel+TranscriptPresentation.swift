@@ -469,7 +469,10 @@ extension AgentModeViewModel {
         let presentationTabID = activeTranscriptPresentation.tabID
         let hasWorkspaceManager = workspaceManager != nil
         let activeSessionIDForTab = w25TabID(for: session).flatMap { workspaceManager?.activeAgentSessionID(forTabID: $0) }
+        let screenUpdates = ui.screenUpdates
+        screenUpdates.beginAsyncRefresh()
         Task { [weak self] in
+            defer { screenUpdates.endAsyncRefresh() }
             let snapshot = await host.w25PrepareUpdateBindingsSnapshot(
                 session: session,
                 rebuildsTranscript: true,
@@ -768,6 +771,26 @@ extension AgentModeViewModel {
         scheduleUIRefreshFlushIfNeeded()
     }
 
+    func admitAssistantPresentationRefresh(
+        request: AssistantPresentationRequest,
+        canAdmitRuntime: Bool,
+        session: TabSession
+    ) {
+        guard canAdmitRuntime,
+              canAdmitAssistantPresentationRequestOnMain(request, session: session)
+        else {
+            #if DEBUG
+                perfRecorder.increment("ui.assistantPresentation.rejectedBeforeAdmission", tabID: request.tabID)
+            #endif
+            return
+        }
+        pendingAssistantPresentationByTabID[request.tabID] = request
+        #if DEBUG
+            perfRecorder.increment("ui.assistantPresentation.admitted", tabID: request.tabID)
+        #endif
+        scheduleUIRefreshFlushIfNeeded()
+    }
+
     func requestAssistantPresentationRefresh(
         session: TabSession,
         sourceItemsRevision: Int,
@@ -781,19 +804,7 @@ extension AgentModeViewModel {
                 flushGeneration: flushGeneration
             )
             guard let self, ObjectIdentifier(runtimeHost) == ObjectIdentifier(host) else { return }
-            guard canAdmitRuntime,
-                  canAdmitAssistantPresentationRequestOnMain(request, session: session)
-            else {
-                #if DEBUG
-                    perfRecorder.increment("ui.assistantPresentation.rejectedBeforeAdmission", tabID: request.tabID)
-                #endif
-                return
-            }
-            pendingAssistantPresentationByTabID[request.tabID] = request
-            #if DEBUG
-                perfRecorder.increment("ui.assistantPresentation.admitted", tabID: request.tabID)
-            #endif
-            scheduleUIRefreshFlushIfNeeded()
+            admitAssistantPresentationRefresh(request: request, canAdmitRuntime: canAdmitRuntime, session: session)
         }
     }
 
@@ -1065,7 +1076,10 @@ extension AgentModeViewModel {
         let activeSessionIDForTab = workspaceManager?.activeAgentSessionID(forTabID: request.tabID)
         let revision = activeTranscriptPresentation.revision
         let restorationStore = transcriptRestoration
+        let screenUpdates = ui.screenUpdates
+        screenUpdates.beginAsyncRefresh()
         Task { [weak self] in
+            defer { screenUpdates.endAsyncRefresh() }
             let outcome = await host.w25PerformAssistantPresentationRefresh(
                 tabID: request.tabID,
                 request: request,
@@ -1122,7 +1136,10 @@ extension AgentModeViewModel {
         let activeSessionIDForTab = workspaceManager?.activeAgentSessionID(forTabID: tabID)
         let revision = activeTranscriptPresentation.revision
         let restorationStore = transcriptRestoration
+        let screenUpdates = ui.screenUpdates
+        screenUpdates.beginAsyncRefresh()
         Task { [weak self] in
+            defer { screenUpdates.endAsyncRefresh() }
             guard let result = await host.w25PerformScopedUIRefresh(
                 tabID: tabID,
                 scopes: scopes,
@@ -1452,7 +1469,10 @@ extension AgentModeViewModel {
         #else
             let includeDebugSummary = false
         #endif
+        let screenUpdates = ui.screenUpdates
+        screenUpdates.beginAsyncRefresh()
         Task { [weak self] in
+            defer { screenUpdates.endAsyncRefresh() }
             let snapshot = await host.w25PrepareUpdateBindingsSnapshot(
                 session: session,
                 rebuildsTranscript: rebuildsTranscript,

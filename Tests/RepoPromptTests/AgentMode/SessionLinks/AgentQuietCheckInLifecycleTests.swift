@@ -1461,8 +1461,21 @@ extension AgentQuietCheckInLifecycleTests {
             "Enabled at the W4 @AgentSessionActor switch commit"
         )
 
-        let (h, s, owner, _) = await fixture()
+        let harness = await AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+            replayTranscript: true
+        )
+        let s = harness.makeSession(agent: .claudeCode)
         defer { s.saveDebounceTask?.cancel() }
+        s.appendItem(.user("Existing ordinary request", sequenceIndex: 0))
+        s.appendItem(.assistant("Existing ordinary conclusion", sequenceIndex: 1))
+        s.runState = .completed
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: s, reason: .liveMutation)
+        let runID = UUID()
+        s.runLifecycle.installRunID(runID)
+        let owner = s.beginRunAttempt(source: "quiet-replay")
+        s.runState = .running
+        s.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
         let token = AgentQuietCheckInMode.token
         s.appendItem(.assistant(token, sequenceIndex: s.nextSequenceIndex))
         s.quietLedger.noteAssistantMessage(owner: owner, text: token)
@@ -1477,7 +1490,7 @@ extension AgentQuietCheckInLifecycleTests {
             }
             defer { releaseMain.signal() }
 
-            _ = await self.commit(h, s, owner, normal: true)
+            _ = await self.commit(harness, s, owner, normal: true)
             return await s.quietLedger.facts
         }.value
 

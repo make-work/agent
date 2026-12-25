@@ -522,9 +522,10 @@ extension AgentModeViewModel {
         if let notice = w25_tabSessionSnapshotsByTabID[tabID]?.restorationRecoveryNotice {
             ui.transcript.updateRestorationRecoveryNotice(notice, for: tabID)
         }
+        let host = runtimeHost
         Task { [weak self] in
-            guard let self else { return }
-            let notice = await runtimeHost.w25_installRestorationRecoveryObserver(tabID: tabID)
+            let notice = await host.w25_installRestorationRecoveryObserver(tabID: tabID)
+            guard let self, runtimeHost === host else { return }
             guard sessions[tabID] === session || w25_tabSessionSnapshotsByTabID[tabID] != nil else { return }
             ui.transcript.updateRestorationRecoveryNotice(notice, for: tabID)
         }

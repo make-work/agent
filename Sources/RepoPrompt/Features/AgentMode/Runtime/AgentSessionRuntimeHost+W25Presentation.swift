@@ -946,9 +946,9 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    func w25MakeAssistantPresentationRequest(
+    func w25MakeAssistantPresentationRequestSync(
         session: AgentTabSession, sourceItemsRevision: Int, flushGeneration: UInt64
-    ) async -> (request: AgentModeViewModel.AssistantPresentationRequest, canAdmitRuntime: Bool) {
+    ) -> (request: AgentModeViewModel.AssistantPresentationRequest, canAdmitRuntime: Bool) {
         let request = AgentModeViewModel.AssistantPresentationRequest(
             tabID: session.tabID, sessionIdentity: ObjectIdentifier(session),
             persistentBinding: session.persistentSessionBindingIdentity,
@@ -959,6 +959,14 @@ extension AgentSessionRuntimeHost {
             && !session.bindingTransitionInProgress && session.hasLoadedPersistedState
             && session.sourceItemsRevision == sourceItemsRevision && session.assistantDeltaFlushGeneration == flushGeneration
         return (request, canAdmitRuntime)
+    }
+
+    func w25MakeAssistantPresentationRequest(
+        session: AgentTabSession, sourceItemsRevision: Int, flushGeneration: UInt64
+    ) async -> (request: AgentModeViewModel.AssistantPresentationRequest, canAdmitRuntime: Bool) {
+        w25MakeAssistantPresentationRequestSync(
+            session: session, sourceItemsRevision: sourceItemsRevision, flushGeneration: flushGeneration
+        )
     }
 
     func w25PerformAssistantPresentationRefresh(

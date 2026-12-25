@@ -534,7 +534,7 @@ extension AgentSessionRuntimeHost {
         let refresh: @MainActor @Sendable (UUID, ObjectIdentifier, Bool, AgentSessionPresentationRefreshScope) -> Void
         let turnComplete: @MainActor @Sendable (UUID, ObjectIdentifier, AgentAttentionSessionSnapshot, String?) -> Void
         let turnFailed: @MainActor @Sendable (UUID, ObjectIdentifier, AgentAttentionSessionSnapshot, String?) -> Void
-        let assistantDelta: @MainActor @Sendable (UUID, ObjectIdentifier, Int, UInt64) -> Void
+        let assistantDelta: @MainActor @Sendable (UUID, ObjectIdentifier, AgentModeViewModel.AssistantPresentationRequest, Bool) -> Void
         let derivedTranscript: @MainActor @Sendable (UUID, ObjectIdentifier, Bool) -> Void
         let prepareTerminal: @MainActor @Sendable (UUID, ObjectIdentifier) -> Void
         let composerClaim: @MainActor @Sendable (UUID, ObjectIdentifier) -> Void
@@ -734,10 +734,16 @@ extension AgentSessionRuntimeHost {
                     let snapshot = Self.w25AttentionSessionSnapshot(for: session, includeInteraction: false)
                     dispatcher.enqueue { callbacks.turnFailed(tabID, objectID, snapshot, error) }
                 },
-                assistantDelta: { session, revision, generation in
+                assistantDelta: { [weak self] session, revision, generation in
+                    guard let self else { return }
                     let tabID = session.tabID
                     let objectID = ObjectIdentifier(session)
-                    dispatcher.enqueue { callbacks.assistantDelta(tabID, objectID, revision, generation) }
+                    let (request, canAdmitRuntime) = w25MakeAssistantPresentationRequestSync(
+                        session: session,
+                        sourceItemsRevision: revision,
+                        flushGeneration: generation
+                    )
+                    dispatcher.enqueue { callbacks.assistantDelta(tabID, objectID, request, canAdmitRuntime) }
                 },
                 derivedTranscript: { [weak self] session in
                     self?.w25_refreshSnapshotCache(for: session)

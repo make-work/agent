@@ -321,6 +321,8 @@ struct W25GitBranchSwitchResult: Equatable {
 struct W25StressStreamingFlushMetrics: Equatable, Sendable {
     let sourceItemsRevision: Int
     let flushGeneration: UInt64
+    let request: AgentModeViewModel.AssistantPresentationRequest
+    let canAdmitRuntime: Bool
 }
 
 struct W25RemovalPreflightClaim: Equatable {

@@ -17,6 +17,12 @@ package enum AgentSessionHydrationProjection {
 }
 
 package extension AgentSessionRuntimeStore {
+    /// Lock-backed synchronous observers registered from any actor without hopping to `@AgentSessionActor`.
+    internal struct SyncObservers {
+        var liveState: [UUID: @Sendable () -> Void] = [:]
+        var invalidations: [UUID: @Sendable (UUID) -> Void] = [:]
+    }
+
     /// Store-wide invalidation for readers that have no presentation attachment to the writer.
     internal struct WriterChanges {
         fileprivate let subject = PassthroughSubject<Set<UUID>, Never>()
@@ -42,6 +48,28 @@ package extension AgentSessionRuntimeStore {
         writerChanges.liveState.send(())
         for continuation in writerChanges.liveStateContinuations.values {
             continuation.yield(())
+        }
+        let observers = syncObservers.withLock { Array($0.liveState.values) }
+        for observer in observers {
+            observer()
+        }
+    }
+
+    /// Synchronously observe writer live-state changes from any actor without a startup Task race.
+    nonisolated func addWriterLiveStateObserver(_ observer: @escaping @Sendable () -> Void) -> AnyCancellable {
+        let id = UUID()
+        syncObservers.withLock { $0.liveState[id] = observer }
+        return AnyCancellable { [weak self] in
+            self?.syncObservers.withLock { _ = $0.liveState.removeValue(forKey: id) }
+        }
+    }
+
+    /// Synchronously observe immediate writer invalidations from any actor during the mutation itself.
+    nonisolated func addWriterInvalidationObserver(_ observer: @escaping @Sendable (UUID) -> Void) -> AnyCancellable {
+        let id = UUID()
+        syncObservers.withLock { $0.invalidations[id] = observer }
+        return AnyCancellable { [weak self] in
+            self?.syncObservers.withLock { _ = $0.invalidations.removeValue(forKey: id) }
         }
     }
 
@@ -89,6 +117,10 @@ package extension AgentSessionRuntimeStore {
         withdrawStartupCatalog(sessionID: sessionID)
         publishCheckout(of: sessionID)
         writerChanges.immediate.send(sessionID)
+        let immediateObservers = syncObservers.withLock { Array($0.invalidations.values) }
+        for observer in immediateObservers {
+            observer(sessionID)
+        }
         let schedule = writerChanges.pending.isEmpty
         writerChanges.pending.insert(sessionID)
         guard schedule else { return }

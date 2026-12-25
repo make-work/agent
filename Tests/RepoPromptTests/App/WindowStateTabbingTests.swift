@@ -1191,7 +1191,9 @@ final class WindowOperatorPresenceTests: XCTestCase {
                 let revokedScope = scope
                 await AgentSessionActor.run { _ = AgentSessionLinkRuntimeBridge.shared.delegationScopes.revoke(scopeID: revokedScope) }
                 XCTAssertFalse(here.participates, label)
-                XCTAssertEqual(here.state, "away", "\(label): withdrawn consent ends Here at once")
+                try await AsyncTestWait.waitUntil("\(label): withdrawn consent ends Here at once") { @MainActor in
+                    here.state == "away"
+                }
                 scope = try await approveScope(observer, over: peer)
             }
             let finalScope = scope
@@ -1707,9 +1709,14 @@ final class WindowOperatorPresenceTests: XCTestCase {
 
     func testOperatorPresenceSharingCheckboxUsesAutoForDefaultAndOverrideOtherwise() async throws {
         let regular = UUID(), observer = UUID(), peer = UUID()
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        let saved = bridge.bookkeepingByReference
-        defer { bridge.bookkeepingByReference = saved }
+        let saved = await AgentSessionActor.run {
+            AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference
+        }
+        addTeardownBlock {
+            await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved
+            }
+        }
         let authority = makeAuthority()
         let index = try makeIndex(authority: authority)
         let regularPresence = WindowOperatorPresence(index: index)

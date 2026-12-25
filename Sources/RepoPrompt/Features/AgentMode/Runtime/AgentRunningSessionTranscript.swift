@@ -226,7 +226,10 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         coalesceTask?.cancel()
         coalesceTask = nil
         refreshTask?.cancel()
+        let updates = screenUpdates
+        updates.beginAsyncRefresh()
         refreshTask = Task { [weak self] in
+            defer { updates.endAsyncRefresh() }
             guard !Task.isCancelled, let self, !isInvalidated else { return }
             await refreshFromRuntime()
         }

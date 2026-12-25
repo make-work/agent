@@ -5750,7 +5750,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 return XCTFail("Expected busy refusal for immediate submit on running OpenCode turn, got \(immediate)")
             }
             XCTAssertEqual(immediateReason.code, .notSendable)
-            XCTAssertFalse(session.hasDirectFollowUps)
+            await AgentSessionActor.run {
+                XCTAssertFalse(session.hasDirectFollowUps)
+            }
 
             let afterTurnID = UUID()
             let reply = await fixture.service.handle(.request(
@@ -6553,7 +6555,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             in fixture: Fixture,
             host: AgentSessionRuntimeHost
         ) async throws -> Wire.Response {
-            let existingTabIDs = Set(host.scope.sessions.keys)
+            let existingTabIDs = await AgentSessionActor.run { Set(host.scope.sessions.keys) }
             var settled: Wire.Response?
             let submission = Task { @MainActor in
                 let reply = await fixture.service.handle(document)
@@ -6563,8 +6565,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             var createdSession: AgentTabSession?
             try await AsyncTestWait.waitUntil("create launches its provider") {
                 if settled != nil { return true }
-                createdSession = host.scope.sessions.values.first {
-                    !existingTabIDs.contains($0.tabID) && $0.runID != nil && $0.acpController != nil
+                createdSession = await AgentSessionActor.run {
+                    host.scope.sessions.values.first {
+                        !existingTabIDs.contains($0.tabID) && $0.runID != nil && $0.acpController != nil
+                    }
                 }
                 return createdSession != nil
             }

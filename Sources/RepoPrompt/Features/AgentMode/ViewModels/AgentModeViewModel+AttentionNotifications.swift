@@ -21,15 +21,20 @@ struct AgentAttentionSessionSnapshot: Equatable, Sendable {
 
 @MainActor
 extension AgentModeViewModel {
+    private static func w25_scheduleAttentionNotificationPublish(_ box: W25WeakViewModelBox) {
+        box.value?.scheduleAttentionNotificationPublish()
+    }
+
     /// Keeps one observer per live session inside `AgentSessionRuntimeHost`. Called from the
     /// `sessions` mutation hook for insertion, replacement, and removal.
     func syncAttentionNotificationObservers() {
         let tracker = notificationAttention
         let host = runtimeHost
-        Task { [weak self] in
-            await host.w25SyncAttentionNotificationObservers { [weak self] in
-                Task { [weak self] in
-                    await self?.scheduleAttentionNotificationPublish()
+        let box = W25WeakViewModelBox(self)
+        Task {
+            await host.w25SyncAttentionNotificationObservers {
+                Task {
+                    await Self.w25_scheduleAttentionNotificationPublish(box)
                 }
             }
         }
@@ -56,8 +61,8 @@ extension AgentModeViewModel {
     func publishAttentionNotificationStates() {
         let host = runtimeHost
         Task { [weak self] in
-            guard let self else { return }
             let snapshots = await host.w25AttentionSessionSnapshots(includeInteraction: true)
+            guard let self else { return }
             publishAttentionNotificationStates(from: snapshots)
         }
     }

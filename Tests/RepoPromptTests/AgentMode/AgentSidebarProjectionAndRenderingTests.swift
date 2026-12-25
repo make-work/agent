@@ -230,16 +230,12 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         let tabs = (1 ... 3).map { ComposeTabState(id: id($0), name: "Session \($0)") }
         let store = viewModel.ui.sessionSidebar
         let backgroundTabID = id(2)
-        let session = await AgentSessionActor.run { AgentModeViewModel.TabSession(tabID: backgroundTabID) }
-        await viewModel.test_installLiveSession(session)
 
         // Seed the observed run state so the first real transition is not swallowed.
-        await AgentSessionActor.run { session.runState = .idle }
-        viewModel.observeSidebarRunStateTransition(for: session)
+        viewModel.observeSidebarRunStateTransition(tabID: backgroundTabID, runState: .idle)
 
         // A background completion raises an unseen-attention badge.
-        await AgentSessionActor.run { session.runState = .completed }
-        viewModel.observeSidebarRunStateTransition(for: session)
+        viewModel.observeSidebarRunStateTransition(tabID: backgroundTabID, runState: .completed)
         XCTAssertEqual(store.attentionRunState(for: backgroundTabID), .completed)
 
         _ = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
@@ -249,8 +245,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         let rowContentRevisionBeforeClear = store.snapshot.rowContentRevision
 
         // Resuming the run supersedes the stale badge.
-        await AgentSessionActor.run { session.runState = .running }
-        viewModel.observeSidebarRunStateTransition(for: session)
+        viewModel.observeSidebarRunStateTransition(tabID: backgroundTabID, runState: .running)
 
         XCTAssertNil(
             store.attentionRunState(for: backgroundTabID),
@@ -428,7 +423,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         let viewModel = makeViewModel()
         let threadCount = AgentModeViewModel.sessionSidebarPageSize + 3
         var tabs: [ComposeTabState] = []
-        var sessions: [UUID: AgentModeViewModel.TabSession] = [:]
+        var sessionSnapshots: [UUID: AgentSidebarLiveSessionSnapshot] = [:]
         var bindings: [UUID: UUID] = [:]
         for thread in 0 ..< threadCount {
             for level in 0 ..< 3 {
@@ -444,7 +439,12 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
                 }
                 let installed = await viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
                 XCTAssertNotNil(installed)
-                sessions[tabID] = session
+                sessionSnapshots[tabID] = AgentSidebarLiveSessionSnapshot(
+                    tabID: tabID,
+                    activeAgentSessionID: sessionID,
+                    hasLoadedPersistedState: true,
+                    parentSessionID: parentSessionID
+                )
                 bindings[tabID] = sessionID
             }
         }
@@ -453,7 +453,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         }
         tabs.append(contentsOf: ordinary)
         let rows = AgentModeSidebarSessionBuilder(
-            allTabs: tabs, rowTabs: tabs, sessions: sessions, authoritativeSessionIDByTabID: bindings,
+            allTabs: tabs, rowTabs: tabs, sessionSnapshots: sessionSnapshots, authoritativeSessionIDByTabID: bindings,
             sessionIndex: [:], sessionListSortDates: [:], restoreBaseline: nil, mcpControlledTabIDs: []
         ).build()
         XCTAssertEqual(rows.filter(\.isPinned).map(\.depth), Array(repeating: 2, count: threadCount))
@@ -1588,7 +1588,10 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
 
         let parentID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
         let childSession = try XCTUnwrap(fixture.vm.sessions[fixture.tabs[1].id])
-        childSession.parentSessionID = parentID
+        await AgentSessionActor.run {
+            childSession.parentSessionID = parentID
+        }
+        await fixture.vm.test_installLiveSession(childSession)
         fixture.vm.ui.sessionSidebar.refresh()
         await settleButton()
         XCTAssertEqual(renderedStates.last, .canCollapse, "A sub-agent thread must enable the button")
@@ -1769,6 +1772,11 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
                 session.items = [AgentChatItem(kind: .user, text: "Pinned fixture message")]
             }
         }
+        let runtimeHost = vm.runtimeHost
+        let refreshedSnapshots = await AgentSessionActor.run {
+            runtimeHost.w25_refreshAllSnapshotCaches()
+        }
+        vm.w25_applyAllTabSessionSnapshots(refreshedSnapshots)
         WindowStatesManager.shared.registerWindowState(state)
         addTeardownBlock {
             await MainActor.run {

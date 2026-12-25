@@ -60,7 +60,7 @@ extension AgentModeViewModel {
 
     typealias UIRefreshScope = AgentSessionPresentationRefreshScope
 
-    struct AssistantPresentationRequest: Equatable {
+    struct AssistantPresentationRequest: Equatable, Sendable {
         let tabID: UUID
         let sessionIdentity: ObjectIdentifier
         let persistentBinding: AgentPersistentSessionBindingIdentity?

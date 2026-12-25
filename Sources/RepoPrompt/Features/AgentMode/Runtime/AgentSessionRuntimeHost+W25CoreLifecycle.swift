@@ -1132,7 +1132,7 @@ extension AgentSessionRuntimeHost {
                         let key = "\(session.selectedAgent.rawValue)|\(session.selectedModelRaw)"
                         return aux?.workspaceInputs.modelDisplayNamesByKey[key] ?? session.selectedModelRaw
                     },
-                    start: { [weak self] command, text, attachments, options, outcome, _ in
+                    start: { [weak self, weak aux] command, text, attachments, options, outcome, preparation in
                         let session = command.writer.session
                         guard let self, command.writer.scope === scope,
                               command.isCurrent, scope.sessions[session.tabID] === session
@@ -1140,6 +1140,19 @@ extension AgentSessionRuntimeHost {
                         if let startLegacyRun {
                             return await startLegacyRun(session.tabID, text, attachments, options)
                         }
+                        #if DEBUG
+                            if workspaceActivation == nil, scope.execution != nil {
+                                return await w25_startDebugLinkCommandRun(
+                                    tabID: session.tabID,
+                                    text: text,
+                                    attachments: attachments,
+                                    options: options,
+                                    outcome: outcome,
+                                    preparation: preparation,
+                                    providerInput: providerInput
+                                )
+                            }
+                        #endif
                         outcome?.recordStartFailure(message: staleSubmitMessage)
                         return .preDispatchRejected(message: staleSubmitMessage)
                     },

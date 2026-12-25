@@ -102,10 +102,10 @@ import RepoPromptAgentRuntime
                 defaultModelRaw: defaultModelRaw(for: .codexExec),
                 perfRecorder: perfRecorder
             ) else { return }
-            requestAssistantPresentationRefresh(
-                session: session,
-                sourceItemsRevision: metrics.sourceItemsRevision,
-                flushGeneration: metrics.flushGeneration
+            admitAssistantPresentationRefresh(
+                request: metrics.request,
+                canAdmitRuntime: metrics.canAdmitRuntime,
+                session: session
             )
             if urgentUIRefresh {
                 test_flushPendingUIRefresh()
@@ -127,10 +127,10 @@ import RepoPromptAgentRuntime
                     defaultModelRaw: vm.defaultModelRaw(for: .codexExec),
                     perfRecorder: vm.perfRecorder
                 ) else { return }
-                vm.requestAssistantPresentationRefresh(
-                    session: session,
-                    sourceItemsRevision: metrics.sourceItemsRevision,
-                    flushGeneration: metrics.flushGeneration
+                vm.admitAssistantPresentationRefresh(
+                    request: metrics.request,
+                    canAdmitRuntime: metrics.canAdmitRuntime,
+                    session: session
                 )
                 if urgentUIRefresh {
                     vm.test_flushPendingUIRefresh()
@@ -147,10 +147,10 @@ import RepoPromptAgentRuntime
             let session = await session(for: tabID)
             let fullBindingSyncCount = test_updateBindingsCallCount
             guard let metrics = await runtimeHost.w25_stressFinalizeStreamingAssistant(tabID: tabID) else { return }
-            requestAssistantPresentationRefresh(
-                session: session,
-                sourceItemsRevision: metrics.sourceItemsRevision,
-                flushGeneration: metrics.flushGeneration
+            admitAssistantPresentationRefresh(
+                request: metrics.request,
+                canAdmitRuntime: metrics.canAdmitRuntime,
+                session: session
             )
             if urgentUIRefresh {
                 test_flushPendingUIRefresh()
@@ -166,10 +166,10 @@ import RepoPromptAgentRuntime
                 let session = await vm.session(for: tabID)
                 let fullBindingSyncCount = vm.test_updateBindingsCallCount
                 guard let metrics = await vm.runtimeHost.w25_stressFinalizeStreamingAssistant(tabID: tabID) else { return }
-                vm.requestAssistantPresentationRefresh(
-                    session: session,
-                    sourceItemsRevision: metrics.sourceItemsRevision,
-                    flushGeneration: metrics.flushGeneration
+                vm.admitAssistantPresentationRefresh(
+                    request: metrics.request,
+                    canAdmitRuntime: metrics.canAdmitRuntime,
+                    session: session
                 )
                 if urgentUIRefresh {
                     vm.test_flushPendingUIRefresh()

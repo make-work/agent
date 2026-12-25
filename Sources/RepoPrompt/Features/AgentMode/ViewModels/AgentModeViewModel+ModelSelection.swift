@@ -414,37 +414,42 @@ extension AgentModeViewModel {
         }
     }
 
+    private static func w25_currentSession(
+        in viewModel: AgentModeViewModel,
+        tabID: UUID,
+        objectID: ObjectIdentifier
+    ) -> TabSession? {
+        guard let session = viewModel.sessions[tabID], ObjectIdentifier(session) == objectID else { return nil }
+        return session
+    }
+
     private func makeRunPresentationCallbacks(
         host: AgentSessionRuntimeHost,
         workspaceOwner: SessionIndexOwner?
     ) -> AgentSessionRuntimeHost.W25RunPresentationCallbacks {
-        func currentSession(tabID: UUID, objectID: ObjectIdentifier) -> TabSession? {
-            guard let session = sessions[tabID], ObjectIdentifier(session) == objectID else { return nil }
-            return session
-        }
         return AgentSessionRuntimeHost.W25RunPresentationCallbacks(
             activityChanged: { [weak self] tabID, objectID, isActive, startedAt in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
                 publishAgentRunActivity(tabID: tabID, startedAt: startedAt, isActive: isActive)
             },
             refresh: { [weak self] tabID, objectID, urgent, scope in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
                 requestUIRefresh(tabID: tabID, urgent: urgent, scope: scope)
             },
             turnComplete: { [weak self] tabID, objectID, snapshot, preview in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
                 notifyAgentTurnComplete(for: snapshot, preview: preview)
             },
             turnFailed: { [weak self] tabID, objectID, snapshot, error in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
                 notifyAgentTurnFailed(for: snapshot, errorText: error)
             },
-            assistantDelta: { [weak self] tabID, objectID, revision, generation in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
-                requestAssistantPresentationRefresh(session: session, sourceItemsRevision: revision, flushGeneration: generation)
+            assistantDelta: { [weak self] tabID, objectID, request, canAdmitRuntime in
+                guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
+                admitAssistantPresentationRefresh(request: request, canAdmitRuntime: canAdmitRuntime, session: session)
             },
             derivedTranscript: { [weak self] tabID, objectID, isRunning in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 // While text streams, rebuilt rows wait like the text itself. A refresh in
                 // progress reads the result right away.
                 if isRunning, ui.screenUpdates.hasWindow, !isActiveUISyncSuppressed,
@@ -456,48 +461,48 @@ extension AgentModeViewModel {
                 }
             },
             prepareTerminal: { [weak self] tabID, objectID in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
                 removePendingUIRefresh(for: tabID)
             },
             composerClaim: { [weak self] tabID, objectID in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
                 syncComposerUIState(tabID: tabID)
             },
             composerStartWithdrawal: { [weak self] tabID, objectID, attemptID in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 finishWithdrawnComposerSubmission(session: session, attemptID: attemptID)
             },
             steerReady: { [weak self] tabID, objectID in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
                 sendReadyMessages(tabID: tabID, mayInterrupt: false)
             },
             binding: { [weak self] tabID, objectID in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 updateBindingsFromSession(session)
             },
             interaction: { [weak self] tabID, objectID in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
                 syncRunInteractionUIState()
             },
             elapsedTime: { [weak self] tabID, objectID, startedAt in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
                 publishActiveAgentRunStartedAt(for: tabID, startedAt: startedAt)
             },
             runState: { [weak self] tabID, objectID in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 republishTranscriptPresentationForRunStateChangeIfNeeded(session)
             },
             oversightBinding: { [weak self] tabID, objectID in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 agentSessionLinkRepaintCurrentPillIfOwned(session)
             },
             oversightProjection: { [weak self] tabID, objectID, monitorProps in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
                 w25_applyMonitorPillPropsFromHost(monitorProps)
                 agentSessionLinkProjectionDidChange()
             },
             oversightPolicy: { [weak self] tabID, objectID in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 agentSessionLinkWakePolicyDidChange(session)
             },
             providerSwitchSummary: { [weak self] tabID in
@@ -505,36 +510,36 @@ extension AgentModeViewModel {
                 providerSwitchGenerationSettled(session)
             },
             worktreeOperations: { [weak self] tabID, objectID in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 publishWorktreeMergeOperationsChange(in: session)
             },
             draftChanged: { [weak self] tabID, objectID, previousText in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 publishDraftTextChange(tabID: tabID, previousText: previousText, session: session)
             },
             draftRestored: { [weak self] tabID, objectID, event in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
                 publishDraftRestoration(event)
             },
             modelConfiguration: { [weak self] tabID, objectID, selection in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 publishSessionLinkModelConfiguration(session, selection: selection)
             },
             reasoningEffort: { [weak self] tabID, objectID, reasoningEffortRaw in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
                 let restoring = isRestoringState
                 isRestoringState = true
                 defer { isRestoringState = restoring }
                 selectedReasoningEffortRaw = reasoningEffortRaw
             },
             mcpControl: { [weak self] tabID, objectID, controlled in
-                guard let self, let session = currentSession(tabID: tabID, objectID: objectID) else { return }
+                guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 if controlled { mcpControlledTabIDs.insert(tabID) }
                 else { mcpControlledTabIDs.remove(tabID) }
                 if tabID == currentTabID { updateBindingsFromSession(session) }
             },
             hydration: { [weak self] tabID, objectID, event, modelRaw, reasoningEffortRaw in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil else { return }
                 switch event {
                 case let .sortDate(date):
                     if let date { sessionIndexStore.setSortDate(date, forTabID: tabID) }
@@ -551,12 +556,12 @@ extension AgentModeViewModel {
             },
             saveCommitted: { [weak self, weak host] tabID, objectID, receipt, count in
                 guard let self, let host, runtimeHost === host,
-                      let session = currentSession(tabID: tabID, objectID: objectID),
+                      let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID),
                       !hasDetachedClosingPresentation, !hasPreparedForWindowClose else { return }
                 publishSessionSave(session, receipt: receipt, canonicalItemCount: count)
             },
             codexSelection: { [weak self] tabID, objectID, modelRaw, reasoningEffortRaw in
-                guard let self, currentSession(tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
+                guard let self, Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) != nil, currentTabID == tabID else { return }
                 applyCodexSelectionToBindings(
                     modelRaw: modelRaw,
                     reasoningEffortRaw: reasoningEffortRaw
@@ -569,7 +574,7 @@ extension AgentModeViewModel {
                 if seed.isMCPControlled { mcpControlledTabIDs.insert(seed.tabID) }
                 else { mcpControlledTabIDs.remove(seed.tabID) }
                 publishActiveAgentRunStartedAt(for: seed.tabID, startedAt: seed.activeAgentRunStartedAt)
-                if let session = currentSession(tabID: seed.tabID, objectID: seed.sessionObjectID) {
+                if let session = Self.w25_currentSession(in: self, tabID: seed.tabID, objectID: seed.sessionObjectID) {
                     publishDerivedTranscriptState(for: session)
                 }
             },

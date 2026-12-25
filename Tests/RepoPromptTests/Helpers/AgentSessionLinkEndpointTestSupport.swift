@@ -17,6 +17,7 @@ extension AgentModeViewModel {
     /// installed, only refreshes `w25Aux.workspaceInputs`.
     @MainActor
     func test_ensureRuntimeBootstrapped() async {
+        await w25_initialBootstrapTask?.value
         let inputs = w25_captureWorkspaceInputs()
         let hasLinkExecution = await AgentSessionActor.run { [scope = w25_currentRuntimeScope] in
             scope.linkExecution != nil

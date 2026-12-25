@@ -1577,44 +1577,119 @@ extension AgentModeViewModel {
         return receipt
     }
 
+    final class W25WeakViewModelBox: @unchecked Sendable {
+        weak var value: AgentModeViewModel?
+        init(_ value: AgentModeViewModel) { self.value = value }
+    }
+
+    private static func w25_applySessions(_ box: W25WeakViewModelBox, _ snapshots: [UUID: W25TabSessionSnapshot]) {
+        box.value?.w25_applyAllTabSessionSnapshots(snapshots)
+    }
+
+    private static func w25_applyRestorationNotice(_ box: W25WeakViewModelBox, _ tabID: UUID, _ notice: AgentSessionRestorationRecoveryNotice?) {
+        box.value?.restorationRecoveryNoticeDidChange(for: tabID, notice: notice)
+    }
+
+    private static func w25_applyWorktreeGate(_ box: W25WeakViewModelBox, _ tabID: UUID) {
+        box.value?.w25_handleWorktreeGateChanged(tabID: tabID)
+    }
+
+    private static func w25_readWorktreeLocation(_ box: W25WeakViewModelBox, _ tabID: UUID) -> AgentSessionWorktreeRuntime.OversightLocationSnapshot? {
+        box.value?.w25_handleWorktreeLocationRequested(tabID: tabID)
+    }
+
+    private static func w25_applyWorktreeBindings(
+        _ box: W25WeakViewModelBox,
+        _ change: AgentSessionWorktreeRuntime.WorktreeBindingsChange,
+        _ previous: AgentSessionWorktreeRuntime.OversightLocationSnapshot?
+    ) {
+        box.value?.w25_handleWorktreeBindingsChanged(change, previous: previous)
+    }
+
+    private static func w25_applyWorktreeRecovery(_ box: W25WeakViewModelBox) {
+        box.value?.syncAllActiveUIState()
+    }
+
+    private static func w25_applyPersistenceCommit(_ box: W25WeakViewModelBox, _ tabID: UUID, _ receipt: AgentSessionSaveRuntime.Receipt, _ count: Int) {
+        box.value?.publishSessionSave(tabID: tabID, receipt: receipt, canonicalItemCount: count)
+    }
+
+    private static func w25_applyRequestUIRefresh(_ box: W25WeakViewModelBox, _ tabID: UUID, _ urgent: Bool) {
+        box.value?.requestUIRefresh(tabID: tabID, urgent: urgent)
+    }
+
+    private static func w25_applyDerivedStateRefreshed(_ box: W25WeakViewModelBox, _ tabID: UUID) {
+        box.value?.w25_handleDerivedStateRefreshed(tabID: tabID)
+    }
+
+    private static func w25_applyOracleAvailability(_ box: W25WeakViewModelBox, _ owner: OracleBackgroundInvocationRegistry.Owner) {
+        box.value?.refreshOracleBackgroundCancelTarget(owner: owner)
+    }
+
+    private static func w25_applySidebarWriters(_ box: W25WeakViewModelBox, _ changedIDs: Set<UUID>) {
+        box.value?.refreshSidebarWriters(changedIDs)
+    }
+
+    private static func w25_prepareForkDestination(
+        _ box: W25WeakViewModelBox,
+        workspaceID: UUID,
+        sourceTabID: UUID,
+        cutoff: UUID,
+        destinationAgent: AgentProviderKind,
+        destinationModelRaw: String,
+        destinationReasoningEffortRaw: String?
+    ) async throws -> AgentSessionAdministrationRuntime.ForkReceipt {
+        guard let viewModel = box.value else { throw SessionAdminHostError.sessionUnavailable }
+        return try await viewModel.w25_handlePrepareForkDestination(
+            workspaceID: workspaceID,
+            sourceTabID: sourceTabID,
+            cutoff: cutoff,
+            destinationAgent: destinationAgent,
+            destinationModelRaw: destinationModelRaw,
+            destinationReasoningEffortRaw: destinationReasoningEffortRaw
+        )
+    }
+
     func w25_makeHostPresentationCallbacks() -> W25HostPresentationCallbacks {
-        W25HostPresentationCallbacks(
-            onSessionsChanged: { [weak self] snapshots in
-                await self?.w25_applyAllTabSessionSnapshots(snapshots)
+        let box = W25WeakViewModelBox(self)
+        return W25HostPresentationCallbacks(
+            onSessionsChanged: { snapshots in
+                await Self.w25_applySessions(box, snapshots)
             },
-            onRestorationNoticeChanged: { [weak self] tabID, notice in
-                await self?.restorationRecoveryNoticeDidChange(for: tabID, notice: notice)
+            onRestorationNoticeChanged: { tabID, notice in
+                await Self.w25_applyRestorationNotice(box, tabID, notice)
             },
-            onWorktreeGateChanged: { [weak self] tabID in
-                await self?.w25_handleWorktreeGateChanged(tabID: tabID)
+            onWorktreeGateChanged: { tabID in
+                await Self.w25_applyWorktreeGate(box, tabID)
             },
-            onWorktreeLocationRequested: { [weak self] tabID in
-                await self?.w25_handleWorktreeLocationRequested(tabID: tabID)
+            onWorktreeLocationRequested: { tabID in
+                await Self.w25_readWorktreeLocation(box, tabID)
             },
-            onWorktreeBindingsChanged: { [weak self] change, previous in
-                await self?.w25_handleWorktreeBindingsChanged(change, previous: previous)
+            onWorktreeBindingsChanged: { change, previous in
+                await Self.w25_applyWorktreeBindings(box, change, previous)
             },
-            onWorktreeRecoveryChanged: { [weak self] in
-                await self?.syncAllActiveUIState()
+            onWorktreeRecoveryChanged: {
+                await Self.w25_applyWorktreeRecovery(box)
             },
-            onPersistenceCommit: { [weak self] tabID, receipt, count in
-                await self?.publishSessionSave(tabID: tabID, receipt: receipt, canonicalItemCount: count)
+            onPersistenceCommit: { tabID, receipt, count in
+                await Self.w25_applyPersistenceCommit(box, tabID, receipt, count)
             },
-            onRequestUIRefresh: { [weak self] tabID, urgent in
-                await self?.requestUIRefresh(tabID: tabID, urgent: urgent)
+            onRequestUIRefresh: { tabID, urgent in
+                await Self.w25_applyRequestUIRefresh(box, tabID, urgent)
             },
-            onDerivedStateRefreshed: { [weak self] tabID in
-                await self?.w25_handleDerivedStateRefreshed(tabID: tabID)
+            onDerivedStateRefreshed: { tabID in
+                await Self.w25_applyDerivedStateRefreshed(box, tabID)
             },
-            onOracleAvailabilityChanged: { [weak self] owner in
-                await self?.refreshOracleBackgroundCancelTarget(owner: owner)
+            onOracleAvailabilityChanged: { owner in
+                await Self.w25_applyOracleAvailability(box, owner)
             },
-            onSidebarWritersChanged: { [weak self] changedIDs in
-                await self?.refreshSidebarWriters(changedIDs)
+            onSidebarWritersChanged: { changedIDs in
+                await Self.w25_applySidebarWriters(box, changedIDs)
             },
-            onPrepareForkDestination: { [weak self] workspaceID, sourceTabID, cutoff, destinationAgent, destinationModelRaw, destinationReasoningEffortRaw, isStillAuthorized in
-                guard await isStillAuthorized(), let self else { throw SessionAdminHostError.sessionUnavailable }
-                return try await self.w25_handlePrepareForkDestination(
+            onPrepareForkDestination: { workspaceID, sourceTabID, cutoff, destinationAgent, destinationModelRaw, destinationReasoningEffortRaw, isStillAuthorized in
+                guard await isStillAuthorized() else { throw SessionAdminHostError.sessionUnavailable }
+                return try await Self.w25_prepareForkDestination(
+                    box,
                     workspaceID: workspaceID,
                     sourceTabID: sourceTabID,
                     cutoff: cutoff,

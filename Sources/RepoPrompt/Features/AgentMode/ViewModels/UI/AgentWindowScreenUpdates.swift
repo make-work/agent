@@ -20,6 +20,13 @@ final class AgentWindowScreenUpdates: NSObject {
     private weak var window: NSWindow?
     private var displayLink: CADisplayLink?
     private var isVisible = true
+    private var pendingAsyncRefreshCount = 0
+    private var deferredShowLatest = false
+    #if DEBUG
+        /// Tests drive display refreshes explicitly via `run()`, avoiding wall-clock vsync races
+        /// when async actor hops yield to the main run loop.
+        var pausesAutomaticDisplayLinkForTesting = false
+    #endif
 
     var hasWindow: Bool {
         displayLink != nil
@@ -42,6 +49,7 @@ final class AgentWindowScreenUpdates: NSObject {
         displayLink = nil
         self.window = window
         guard let window else {
+            deferredShowLatest = false
             run()
             return
         }
@@ -55,17 +63,39 @@ final class AgentWindowScreenUpdates: NSObject {
     func setVisible(_ visible: Bool) {
         isVisible = visible
         guard visible else {
+            deferredShowLatest = false
             displayLink?.isPaused = true
             return
         }
         showLatest()
     }
 
+    /// Marks an asynchronous catch-up refresh (e.g. crossing `@AgentSessionActor`) in flight so
+    /// `showLatest()` waits for it to apply before flushing queued redraw signals once.
+    func beginAsyncRefresh() {
+        pendingAsyncRefreshCount += 1
+    }
+
+    func endAsyncRefresh() {
+        guard pendingAsyncRefreshCount > 0 else { return }
+        pendingAsyncRefreshCount -= 1
+        if pendingAsyncRefreshCount == 0, deferredShowLatest {
+            deferredShowLatest = false
+            if isVisible {
+                run()
+            }
+        }
+    }
+
     /// Draws everything that waits, for a window that is shown or comes to the front.
     func showLatest() {
         guard isVisible else { return }
+        deferredShowLatest = true
         shown.send()
-        run()
+        if pendingAsyncRefreshCount == 0 {
+            deferredShowLatest = false
+            run()
+        }
     }
 
     func redraw(_ signal: ObservableObjectPublisher) {
@@ -112,6 +142,12 @@ final class AgentWindowScreenUpdates: NSObject {
     }
 
     private func resumeIfNeeded() {
+        #if DEBUG
+            if pausesAutomaticDisplayLinkForTesting {
+                displayLink?.isPaused = true
+                return
+            }
+        #endif
         guard isVisible, !waitingRefreshes.isEmpty || !waitingSignals.isEmpty else { return }
         displayLink?.isPaused = false
     }

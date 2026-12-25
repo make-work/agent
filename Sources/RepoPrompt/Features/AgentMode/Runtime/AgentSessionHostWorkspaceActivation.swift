@@ -227,17 +227,13 @@ final class AgentSessionHostWorkspaceActivation {
         activations.latestSessionIndexOwnerSnapshot ?? cachedLatestOwner
     }
 
-    private func refreshMainActorSnapshots() async {
-        let (released, latestOwner, availability) = await MainActor.run {
-            (
-                settings.isReleased,
-                activations.latestSessionIndexOwner,
-                settings.settings.agentModeAvailabilityContext
-            )
+    private func refreshSnapshots() {
+        cachedSettingsReleased = settings.isReleasedSnapshot
+        cachedLatestOwner = activations.latestSessionIndexOwnerSnapshot
+        let snapshot = settings.settings.agentAvailabilitySnapshot
+        if snapshot != .none {
+            cachedModelAvailability = snapshot
         }
-        cachedSettingsReleased = released
-        cachedLatestOwner = latestOwner
-        cachedModelAvailability = availability
     }
 
     /// A new chat owns its own activation and settings lease. It borrows its caller's file store
@@ -330,13 +326,13 @@ final class AgentSessionHostWorkspaceActivation {
     func validateExecutionInput(
         lease: AgentHostWorkspaceResources.Lease, command: AgentSessionRuntimeStore.Command
     ) async -> Bool {
-        await refreshMainActorSnapshots()
+        refreshSnapshots()
         // Pinning, focus and other chats' edits leave the start alone. An edit to this chat's
         // input ends it, even when the old bytes were subsequently restored.
         guard isCurrent, command.isCurrent,
               await lease.isCurrent(matchesSnapshot: { self.executionInputMatches($0, $1, command: command) })
         else { return false }
-        await refreshMainActorSnapshots()
+        refreshSnapshots()
         return isCurrent && command.isCurrent && lease.rootsAreCurrent && !Task.isCancelled
     }
 
@@ -632,7 +628,7 @@ final class AgentSessionHostWorkspaceActivation {
     func capture(
         command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentSessionHostStartupResources {
-        await refreshMainActorSnapshots()
+        refreshSnapshots()
         try command.requireCurrent()
         guard case .restored = command.requirement, isCurrent, command.identity.workspaceID == key.owner.workspaceID,
               !route.isClosing, authority.windowID == route.identity.routeID
@@ -641,7 +637,7 @@ final class AgentSessionHostWorkspaceActivation {
         }
         let lease = try await captureLease(command: command, route: route)
         do {
-            await refreshMainActorSnapshots()
+            refreshSnapshots()
             let captured = try AgentSessionHostStartupResources(
                 origin: command, lease: lease, settings: settings, activations: activations,
                 route: route, hostActivation: self,
@@ -664,7 +660,7 @@ final class AgentSessionHostWorkspaceActivation {
     func captureInput(
         command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput {
-        await refreshMainActorSnapshots()
+        refreshSnapshots()
         let lease = try await captureLease(command: command, route: route)
         let session = command.writer.session
         guard let tab = executionTab(in: lease.snapshot, command: command)

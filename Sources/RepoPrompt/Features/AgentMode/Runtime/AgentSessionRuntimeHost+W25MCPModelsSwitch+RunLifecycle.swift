@@ -100,6 +100,70 @@ extension AgentSessionRuntimeHost {
                 environment: environment
             )
         }
+
+        func w25_startDebugLinkCommandRun(
+            tabID: UUID,
+            text: String,
+            attachments: [AgentFileAttachment],
+            options: AgentDirectRunStartOptions,
+            outcome: AgentRunStartOutcomeRecorder?,
+            preparation: AgentProviderSwitchSendPreparation?,
+            providerInput: AgentSessionProviderInputRuntime
+        ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
+            guard let execution = scope.execution else { return nil }
+            let aux = w25Aux
+            let environment = AgentSessionRunStartRuntime.Environment(
+                currentWorkspaceID: { [weak aux] in aux?.workspaceInputs.activeWorkspaceID },
+                prepareSession: { _ in },
+                availabilityFailure: { [weak aux] agent in
+                    guard let availability = aux?.workspaceInputs.agentAvailability else { return nil }
+                    return AgentModelCatalog.isAgentAvailable(agent, availability: availability)
+                        ? nil : "\(agent.displayName) is unavailable."
+                },
+                bindSession: { session in
+                    session.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) }
+                },
+                providerSwitchRefusal: { AgentSessionLinkExecutionRuntime.providerSwitchStartRefusal($0).message },
+                input: providerInput,
+                workspacePaths: { [weak aux] in aux?.workspaceInputs.workspacePaths ?? [] },
+                inputWorkspace: { [weak self, weak aux] session in
+                    guard let self, let store = aux?.workspaceInputs.workspaceFileContextStore else { return nil }
+                    return .init(store: store, lookupSource: self.w25_workspaceLookupContextSource(for: session))
+                },
+                initialThreadInput: { _ in nil },
+                composition: { [weak self, weak aux] in
+                    let fallback = aux?.workspaceInputs.fallbackWorkspacePath
+                    let resources = self?.providerResources ?? .init(
+                        headless: { agent, modelString in
+                            AgentRunProviderComposition.makeHeadlessProvider(agent: agent, modelString: modelString)
+                        },
+                        acp: { agent, modelString in
+                            try await ACPAgentProviderFactory.makeProvider(for: agent, modelString: modelString)
+                        },
+                        controller: { provider, runRequest in
+                            try ACPAgentSessionController(provider: provider, runRequest: runRequest)
+                        }
+                    )
+                    return AgentModeRunComposition(
+                        execution: execution,
+                        resources: resources,
+                        workspace: .init(fallbackWorkspacePath: fallback)
+                    )
+                }
+            )
+            return await w25_startDebugAgentRun(
+                tabID: tabID,
+                initialMessage: text,
+                attachments: attachments,
+                taggedFileAttachments: [],
+                codexFallbackContext: nil,
+                appliedWorkflow: nil,
+                directStartOptions: options,
+                startOutcome: outcome,
+                providerSwitchPreparation: preparation,
+                environment: environment
+            )
+        }
     #endif
 
     func w25_workspaceLookupContextSource(

@@ -133,16 +133,12 @@ final class AgentSessionHostStartupResources {
     }
 
     func validate() async -> Bool {
-        let (released, latestOwner, availability) = await MainActor.run {
-            (
-                settings.isReleased,
-                activations.latestSessionIndexOwner,
-                settings.settings.agentModeAvailabilityContext
-            )
+        cachedSettingsReleased = settings.isReleasedSnapshot
+        cachedLatestActivation = activations.latestSessionIndexOwnerSnapshot
+        let availability = settings.settings.agentAvailabilitySnapshot
+        if availability != .none {
+            cachedAvailability = availability
         }
-        cachedSettingsReleased = released
-        cachedLatestActivation = latestOwner
-        cachedAvailability = availability
         guard isCurrent else { return false }
         #if DEBUG
             await test_beforeValidation?()
@@ -152,10 +148,9 @@ final class AgentSessionHostStartupResources {
         } else {
             await lease.isCurrent()
         }
-        let refreshedReleased = await MainActor.run { settings.isReleased }
-        cachedSettingsReleased = refreshedReleased
+        cachedSettingsReleased = settings.isReleasedSnapshot
         if hostActivation == nil {
-            cachedLatestActivation = await MainActor.run { activations.latestSessionIndexOwner }
+            cachedLatestActivation = activations.latestSessionIndexOwnerSnapshot
         }
         return resourcesAreCurrent && isCurrent
     }

@@ -280,7 +280,7 @@ extension WindowStatesManager {
 
     func publishCanonicalOversightMetadata(_ records: [DomainWorkspaceSnapshot]) {
         guard !records.isEmpty, !isTerminating else { return }
-        operatorPresenceIndex.committedTabsChanged(in: Set(records.map(\.document.workspaceID)))
+        operatorPresenceIndex.committedTabsChanged(records: records)
         let host = agentSessionLinksHost
         Task {
             await host.publishCanonicalOversightMetadata(records, notifyOperatorPresence: false)

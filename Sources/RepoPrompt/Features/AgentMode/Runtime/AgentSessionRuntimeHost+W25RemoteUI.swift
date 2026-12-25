@@ -1635,27 +1635,6 @@ extension AgentSessionHostWorkspaceActivation {
     }
 }
 
-extension AgentSessionLinkRuntimeBridge {
-    struct W25ParkedReferenceQuery {
-        let reference: DomainAgentSessionLinkReference
-        let pair: AgentSessionOversightIntent
-        let token: AgentSessionOversightIntentToken?
-        let assertionGeneration: UInt64?
-    }
-
-    func w25ParkedReferences(for queries: [W25ParkedReferenceQuery]) async -> Set<DomainAgentSessionLinkReference> {
-        guard let launchCoordinator else { return [] }
-        var parked: Set<DomainAgentSessionLinkReference> = []
-        for query in queries {
-            guard let token = query.token, let generation = query.assertionGeneration else { continue }
-            if launchCoordinator.parkedReference(for: query.pair, token: token, assertedAt: generation) == query.reference {
-                parked.insert(query.reference)
-            }
-        }
-        return parked
-    }
-}
-
 extension AgentSessionLinkExecutionRuntime {
     func w25MonitorProps(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> AgentMonitorPillProps? {
         scope?.presentation.monitorProps(for: endpoint)

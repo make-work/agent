@@ -6160,26 +6160,39 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(Dictionary(uniqueKeysWithValues: chats.map { ($0.endpoint.sessionID.uuidString, "on") }), forKey: OperatorPresencePreferences.sessionModesKey)
-        let carriers = try Dictionary(uniqueKeysWithValues: chats.map { chat in
+        let firstSession = chats[0].session
+        let firstOpenTabCalls = OSAllocatedUnfairLock(initialState: 0)
+        let carriers = try Dictionary(uniqueKeysWithValues: chats.enumerated().map { offset, chat in
             try (chat.endpoint.sessionID, OperatorPresenceCoordinator.Carrier(
                 writer: .init(scopeID: UUID(), incarnationID: UUID(), workspaceID: chat.endpoint.workspaceID, restoration: .init(
                     bindingIdentity: XCTUnwrap(chat.session.persistentSessionBindingIdentity),
                     bindingTransitionGeneration: chat.session.bindingTransitionGeneration
-                )), endpoint: chat.endpoint, runtime: chat.runtime, openTab: { (true, 1) }, stillCarriesOpenTab: { _ in true }
+                )), endpoint: chat.endpoint, runtime: chat.runtime, openTab: {
+                    if offset == 0 {
+                        let call = firstOpenTabCalls.withLock { count -> Int in
+                            count += 1
+                            return count
+                        }
+                        if call >= 2 {
+                            // Clear after click-time busy sampling, while perform's open-tab proof runs.
+                            await AgentSessionActor.run { firstSession.draftText = "" }
+                        }
+                    }
+                    return (true, 1)
+                }, stillCarriesOpenTab: { _ in true }
             ))
         })
-        let index = try await MainActor.run {
+        // Nothing has proven these hidden tabs open yet. The first chat is busy at the click
+        // and clears its draft only while perform's open-tab proof completes.
+        chats[0].session.draftText = "reply"
+        let (index, back) = try await MainActor.run {
             let mainDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             let coordinator = OperatorPresenceCoordinator(defaults: mainDefaults, resolve: { carriers[$0].map { .live($0) } ?? .gone })
             coordinator.start(in: nil)
             chats.forEach { coordinator.refresh($0.endpoint.sessionID) }
-            return coordinator
+            let back = coordinator.perform(.here, presents: false)
+            return (coordinator, back)
         }
-
-        // Nothing has proven these hidden tabs open yet. The first chat is busy only at the click.
-        chats[0].session.draftText = "reply"
-        let back = await MainActor.run { index.perform(.here, presents: false) }
-        chats[0].session.draftText = ""
         let here = await back.value
         XCTAssertEqual(here.wakes.count, 66)
         XCTAssertEqual(here.wakes[chats[0].endpoint.sessionID], "busy", "A busy chat is skipped, not retried")
@@ -6225,29 +6238,36 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 )), endpoint: chat.endpoint, runtime: chat.runtime, openTab: { (true, 1) }, stillCarriesOpenTab: { _ in true }
             ))
         })
-        let index = OperatorPresenceCoordinator(defaults: defaults) { carriers[$0].map { .live($0) } ?? .gone }
-        index.presentation = .init(window: { _ in nil }, ordered: { [] }, activate: { _ in }, backgroundProjects: { [] }, reopen: { _, _, _ in })
-        index.start(in: nil)
-        chats.forEach { index.refresh($0.endpoint.sessionID) }
+        let index = try await MainActor.run {
+            let mainDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let index = OperatorPresenceCoordinator(defaults: mainDefaults) { carriers[$0].map { .live($0) } ?? .gone }
+            index.presentation = .init(window: { _ in nil }, ordered: { [] }, activate: { _ in }, backgroundProjects: { [] }, reopen: { _, _, _ in })
+            index.start(in: nil)
+            chats.forEach { index.refresh($0.endpoint.sessionID) }
+            return index
+        }
 
         // I'm Back wakes idle sharing chats and marks them Here.
-        let back = await index.performUIAction(.here).value
+        let back = await MainActor.run { index.performUIAction(.here) }.value
         XCTAssertEqual(Set(back.wakes.keys), Set(chats.map(\.endpoint.sessionID)))
         XCTAssertTrue(back.wakes.values.allSatisfy { $0 == "requested" })
-        try await AsyncTestWait.waitUntil("I'm Back announcements dispatch") { @MainActor in
-            sent.count == 2 && index.records.values.allSatisfy { $0.pending == nil }
+        try await AsyncTestWait.waitUntil("I'm Back announcements dispatch") { @AgentSessionActor in
+            let settled = await MainActor.run { index.records.values.allSatisfy { $0.pending == nil } }
+            return sent.count == 2 && settled
         }
-        XCTAssertEqual(Set(index.records.values.map(\.state)), ["here"])
+        let hereStates = await MainActor.run { Set(index.records.values.map(\.state)) }
+        XCTAssertEqual(hereStates, ["here"])
         XCTAssertTrue(sent.allSatisfy { $0.announcement.state == .here && $0.announcement.origin == .global })
 
         // I'm Away marks all sharing chats Away silently without waking agents or fronting windows.
         sent.removeAll()
-        let away = await index.performUIAction(.away).value
+        let away = await MainActor.run { index.performUIAction(.away) }.value
         XCTAssertEqual(Set(away.wakes.keys), Set(chats.map(\.endpoint.sessionID)))
         XCTAssertTrue(away.wakes.values.allSatisfy { $0 == "none" })
         XCTAssertTrue(away.fronted.isEmpty)
         XCTAssertEqual(away.summary(.away), "Away")
-        XCTAssertEqual(Set(index.records.values.map(\.state)), ["away"])
+        let awayStates = await MainActor.run { Set(index.records.values.map(\.state)) }
+        XCTAssertEqual(awayStates, ["away"])
         XCTAssertTrue(sent.isEmpty, "UI I'm Away must not wake idle agents")
     }
 
@@ -15310,11 +15330,11 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
 
     // MARK: - Values
 
-    private static func targetID(_ index: Int) -> UUID {
+    private nonisolated static func targetID(_ index: Int) -> UUID {
         UUID(uuidString: String(format: "0000000%d-0000-0000-0000-000000005501", index))!
     }
 
-    static func inventory(
+    nonisolated static func inventory(
         observerSessionID: UUID,
         revision: UInt64,
         targetCount: Int = 2
@@ -15347,7 +15367,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
     }
 
-    static func laneReference(
+    nonisolated static func laneReference(
         _ index: Int,
         generation: UInt64 = 1
     ) -> DomainAgentSessionLinkReference {
@@ -15357,7 +15377,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
     }
 
-    private static func laneTargetEndpoint(_ index: Int) -> DomainAgentSessionLinkEndpointIdentity {
+    private nonisolated static func laneTargetEndpoint(_ index: Int) -> DomainAgentSessionLinkEndpointIdentity {
         DomainAgentSessionLinkEndpointIdentity(
             windowID: 2,
             workspaceID: UUID(
@@ -15401,7 +15421,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
     /// `laneIndices` defaults to the entry set, but is separable so a test can reproduce the
     /// activation publication: lanes exist and carry a target epoch while no status edge has been
     /// queued for them yet.
-    static func laneSnapshot(
+    nonisolated static func laneSnapshot(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         linkSetRevision: UInt64 = 1,
         queueRevision: UInt64 = 1,

@@ -173,12 +173,12 @@ actor MCPBootstrapLease {
     private let routingOwner: MCPHostRouteResources?
     private let originatingContextSource: MCPHostRouteResources.ProviderContextSource?
     private let acquisitionDeadline: ContinuousClock.Instant?
-    private let processRegistrationProvider: (@MainActor @Sendable () async -> MCPRunRoutingProcessRegistration?)?
+    private let processRegistrationProvider: (@Sendable () async -> MCPRunRoutingProcessRegistration?)?
     private var routingWaitGeneration: UUID?
     private var cleanupReceipts: [MCPRunRoutingCleanupReceipt] = []
     private let expectedPIDPolicyArmer: (MCPBootstrapLeaseSpec) async -> Bool
     private let policyClearer: (MCPBootstrapLeaseSpec) async -> Void
-    private let routingStateOwner: (@MainActor @Sendable () -> Bool)?
+    private let routingStateOwner: (@Sendable () -> Bool)?
     private let routeAuthorityResolver: (MCPBootstrapLeaseSpec) async -> MCPRunRouteAuthorityDecision
 
     private(set) var lastAcquireWasTimeout = false
@@ -230,12 +230,12 @@ actor MCPBootstrapLease {
         policyInstaller: ((MCPBootstrapLeaseSpec) async -> Void)? = nil,
         expectedPIDPolicyArmer: ((MCPBootstrapLeaseSpec) async -> Bool)? = nil,
         policyClearer: ((MCPBootstrapLeaseSpec) async -> Void)? = nil,
-        routingStateOwner: (@MainActor @Sendable () -> Bool)? = nil,
+        routingStateOwner: (@Sendable () -> Bool)? = nil,
         routeAuthorityResolver: ((MCPBootstrapLeaseSpec) async -> MCPRunRouteAuthorityDecision)? = nil,
         routingOwner: MCPHostRouteResources? = nil,
         originatingContextSource: MCPHostRouteResources.ProviderContextSource? = nil,
         acquisitionDeadline: ContinuousClock.Instant? = nil,
-        processRegistrationProvider: (@MainActor @Sendable () async -> MCPRunRoutingProcessRegistration?)? = nil
+        processRegistrationProvider: (@Sendable () async -> MCPRunRoutingProcessRegistration?)? = nil
     ) {
         self.spec = spec
         runID = spec.runID
@@ -356,9 +356,9 @@ actor MCPBootstrapLease {
     }
 
     /// Default callers own their run scope; cold resumes additionally fence replacement state.
-    private func ownsRoutingState() async -> Bool {
+    private func ownsRoutingState() -> Bool {
         guard let routingStateOwner else { return true }
-        return await routingStateOwner()
+        return routingStateOwner()
     }
 
     // MARK: - Core Lifecycle
@@ -759,7 +759,7 @@ actor MCPBootstrapLease {
             return .failed(.cleanedUp)
         }
         hasReleased = true
-        guard await ownsRoutingState() else {
+        guard ownsRoutingState() else {
             let outcome: MCPRoutingWaitOutcome = Task.isCancelled ? .cancelled : .failed(.signalled)
             routingTerminalOutcome = outcome
             await releaseOwnedGate(reason: "routing_superseded")
@@ -844,7 +844,7 @@ actor MCPBootstrapLease {
         let releaseResult = await pendingReleaseResult
         ownsGate = false
         var outcome = releaseResult.routingOutcome
-        if await !ownsRoutingState() {
+        if !ownsRoutingState() {
             outcome = Task.isCancelled ? .cancelled : .failed(.signalled)
         }
 
@@ -966,7 +966,7 @@ actor MCPBootstrapLease {
             await existing.value
             return
         }
-        let ownsState = if routingOwner != nil { true } else { await ownsRoutingState() }
+        let ownsState = if routingOwner != nil { true } else { ownsRoutingState() }
         // The ownership hop may have let another caller start the single-flight clear.
         if policyClearOperation != nil {
             await clearPolicyOnce()
@@ -990,7 +990,7 @@ actor MCPBootstrapLease {
             await existing.value
             return
         }
-        let ownsState = if routingOwner != nil { true } else { await ownsRoutingState() }
+        let ownsState = if routingOwner != nil { true } else { ownsRoutingState() }
         if let existing = routingCleanupOperation {
             await existing.value
             return
@@ -1080,7 +1080,7 @@ actor MCPBootstrapLease {
             acpLeaseLog("[ACP-Runner] lease run=\(spec.runID) gate=\(spec.gateID) failAndRelease() ignored because lease already released")
             return
         }
-        guard await ownsRoutingState() else {
+        guard ownsRoutingState() else {
             await failAndCleanup()
             return
         }
@@ -1208,7 +1208,7 @@ actor MCPBootstrapLease {
                 ]
             )
         #endif
-        let retainsCleanup = if routingOwner != nil { true } else { await ownsRoutingState() }
+        let retainsCleanup = if routingOwner != nil { true } else { ownsRoutingState() }
         guard retainsCleanup else {
             await releaseOwnedGate(reason: reason)
             if let operation = policyClearOperation { await operation.value }
@@ -1267,7 +1267,7 @@ actor MCPBootstrapLease {
     /// the run, and the caller must then perform the full revoke.
     private func cancellationFindsCommittedAgentModeRoute() async -> Bool {
         guard spec.purpose == .agentModeRun, policyClearOperation == nil,
-              await ownsRoutingState()
+              ownsRoutingState()
         else { return false }
         let decision = await resolveRouteAuthority()
         return decision == .committed && policyClearOperation == nil

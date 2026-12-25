@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import KeyboardShortcuts
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -97,7 +98,6 @@ final class OperatorPresenceCoordinator: ObservableObject {
         fileprivate var outbound: Set<DomainAgentSessionLinkReference> = []
         fileprivate var role: DomainAgentSessionLinkOutboundCommit?
         fileprivate var parkable: [DomainAgentSessionLinkReference: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping] = [:]
-        fileprivate var parkedReferences: Set<DomainAgentSessionLinkReference> = []
         fileprivate var openTabRevision: UInt64?
         fileprivate var cachedStillCarriesOpenTab = true
         /// The last window just left an unproven tab. It counts as open until the first proof settles.
@@ -225,6 +225,16 @@ final class OperatorPresenceCoordinator: ObservableObject {
         }
     }
 
+    private final class WeakCoordinatorBox: @unchecked Sendable {
+        weak var value: OperatorPresenceCoordinator?
+        init(_ value: OperatorPresenceCoordinator) { self.value = value }
+    }
+
+    private static func handleWriterInvalidated(_ box: WeakCoordinatorBox, id: UUID) {
+        guard let coordinator = box.value, coordinator.isActive else { return }
+        coordinator.writerInvalidated(id)
+    }
+
     func start(in manager: WindowStatesManager?) {
         guard !isActive else { return }
         isActive = true
@@ -242,14 +252,15 @@ final class OperatorPresenceCoordinator: ObservableObject {
             }
             .store(in: &observations)
         let store = manager.agentRuntimeStore
-        let invalidationsTask = Task { [weak self, store] in
-            let stream = await store.w25ObserveWriterInvalidations()
-            for await id in stream {
-                guard let self, isActive else { break }
-                writerInvalidated(id)
+        let weakSelf = WeakCoordinatorBox(self)
+        store.addWriterInvalidationObserver { id in
+            guard let coordinator = weakSelf.value else { return }
+            coordinator.withdrawPublishedEntryForInvalidation(sessionID: id)
+            Task {
+                await Self.handleWriterInvalidated(weakSelf, id: id)
             }
         }
-        AnyCancellable { invalidationsTask.cancel() }.store(in: &observations)
+        .store(in: &observations)
         let runStatesTask = Task { [weak self, store] in
             let stream = await store.w25ObserveWriterRunStateChanges()
             for await ids in stream {
@@ -291,10 +302,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     }
 
     private func reconcileAllKeepingResumable() {
-        records.values.forEach { record in
-            reconcile(record, keepingResumable: true)
-            refreshParkedReferences(for: record)
-        }
+        records.values.forEach { reconcile($0, keepingResumable: true) }
     }
 
     private func handleLocalInputEvent(_ event: NSEvent) -> NSEvent? {
@@ -394,6 +402,10 @@ final class OperatorPresenceCoordinator: ObservableObject {
 
     /// Readable from any thread. Nil unless the window shows this tab's chat and it shares presence now: a stored
     /// choice that is not applied yet, or a link that is no longer live, already hides it.
+    private nonisolated func withdrawPublishedEntryForInvalidation(sessionID: UUID) {
+        published.withLock { $0.entries[sessionID] = nil }
+    }
+
     nonisolated func listedState(
         windowID: Int, workspaceID: UUID?, tabID: UUID?, at now: ContinuousClock.Instant = .now
     ) -> String? {
@@ -590,6 +602,29 @@ final class OperatorPresenceCoordinator: ObservableObject {
         publish(sessionID)
     }
 
+    /// Synchronous canonical tab-removal fence used by `publishCanonicalOversightMetadata` so
+    /// stashed/closed hidden tabs end `Here` immediately without racing an async actor hop.
+    func committedTabsChanged(records snapshots: [DomainWorkspaceSnapshot]) {
+        guard !snapshots.isEmpty else { return }
+        let byWorkspace = Dictionary(snapshots.map { ($0.document.workspaceID, $0) }, uniquingKeysWith: { first, _ in first })
+        for record in records.values where !isPresented(record) {
+            guard let snapshot = byWorkspace[record.carrier.endpoint.workspaceID] else { continue }
+            let revision = record.openTabRevision ?? 0
+            if snapshot.revisions.workingRevision > revision {
+                let carries = DomainAgentCarrierPlacement(
+                    tabID: record.carrier.endpoint.tabID,
+                    sessionID: record.sessionID,
+                    claims: snapshot.document.metadata.agentIdentityClaims
+                ) == .openTab
+                record.cachedStillCarriesOpenTab = carries
+                if !carries {
+                    close(record)
+                    publish(record.sessionID)
+                }
+            }
+        }
+    }
+
     /// A committed stash or close ends a hidden Here, so reopening that tab cannot revive it.
     /// With no earlier read to defend, the committed tabs decide.
     func committedTabsChanged(in workspaces: Set<UUID>) {
@@ -763,12 +798,6 @@ final class OperatorPresenceCoordinator: ObservableObject {
             guard let self, let record, records[record.sessionID] === record, record.outbound == outbound else { return }
             if commit.withLiveGrant({ true }) == true {
                 let bookkeeping = await AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference
-                let existingQueries = record.parkable.map { reference, link in
-                    AgentSessionLinkRuntimeBridge.W25ParkedReferenceQuery(
-                        reference: reference, pair: link.pair, token: link.token, assertionGeneration: link.assertionGeneration
-                    )
-                }
-                let currentlyParked = await AgentSessionLinkRuntimeBridge.shared.w25ParkedReferences(for: existingQueries)
                 guard records[record.sessionID] === record, record.outbound == outbound else { return }
                 let links = Dictionary(uniqueKeysWithValues: outbound.compactMap { reference in
                     bookkeeping[reference].flatMap { $0.observerEndpoint == endpoint ? (reference, $0) : nil }
@@ -776,30 +805,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 // After a gap, Here survives only if the same saved link resumed. A new link starts Away.
                 let saved = Set(record.parkable.values.compactMap(\.token))
                 if !participates(record), saved.isDisjoint(with: links.values.compactMap(\.token)) { endSharing(record) }
-                record.parkedReferences = currentlyParked
-                record.parkable = links.merging(record.parkable.filter { currentlyParked.contains($0.key) }) { live, _ in live }
+                record.parkable = links.merging(record.parkable.filter { isParkedReference($0.key, $0.value) }) { live, _ in live }
             }
             record.role = commit
-            reconcile(record)
-            refreshParkedReferences(for: record)
-        }
-    }
-
-    private func refreshParkedReferences(for record: Record) {
-        let queries = record.parkable.map { reference, link in
-            AgentSessionLinkRuntimeBridge.W25ParkedReferenceQuery(
-                reference: reference, pair: link.pair, token: link.token, assertionGeneration: link.assertionGeneration
-            )
-        }
-        guard !queries.isEmpty else {
-            record.parkedReferences = []
-            return
-        }
-        Task { [weak self, weak record] in
-            let parked = await AgentSessionLinkRuntimeBridge.shared.w25ParkedReferences(for: queries)
-            guard let self, let record, records[record.sessionID] === record else { return }
-            guard record.parkedReferences != parked else { return }
-            record.parkedReferences = parked
             reconcile(record)
         }
     }
@@ -827,8 +835,10 @@ final class OperatorPresenceCoordinator: ObservableObject {
     private func isParkedReference(
         _ reference: DomainAgentSessionLinkReference, _ link: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping
     ) -> Bool {
-        guard link.token != nil, link.assertionGeneration != nil else { return false }
-        return records[link.observerEndpoint.sessionID]?.parkedReferences.contains(reference) == true
+        guard let token = link.token, let generation = link.assertionGeneration else { return false }
+        return AgentSessionLinkRuntimeBridge.sharedParkedReferences.contains(
+            pair: link.pair, token: token, assertedAt: generation, reference: reference
+        )
     }
 
     private func hasConsent(_ link: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping) -> Bool {
@@ -1137,8 +1147,40 @@ final class OperatorPresenceCoordinator: ObservableObject {
             for record in immediateAnnounceRecords {
                 outcome.wakes[record.sessionID] = await enqueue(state, isGlobal: exact == nil, record)
             }
+            // Sample busy state for all unproven chats in one session-actor pass before any
+            // open-tab proof runs so a chat that was busy at the click stays skipped.
+            let initialRefusals: [UUID: String]
+            if announces, !unproven.isEmpty {
+                var sampled: [UUID: String] = [:]
+                var probes: [(sessionID: UUID, endpoint: DomainAgentSessionLinkEndpointIdentity, runtime: AgentSessionLinkExecutionRuntime)] = []
+                probes.reserveCapacity(unproven.count)
+                for (record, _) in unproven {
+                    guard let runtime = record.carrier.runtime else {
+                        sampled[record.sessionID] = "unavailable"
+                        continue
+                    }
+                    guard record.pending == nil, record.pendingSlot == nil else {
+                        sampled[record.sessionID] = "busy"
+                        continue
+                    }
+                    probes.append((record.sessionID, record.carrier.endpoint, runtime))
+                }
+                if !probes.isEmpty {
+                    let busyIDs = await AgentSessionActor.run {
+                        var busy: Set<UUID> = []
+                        for probe in probes where !probe.runtime.operatorAnnouncementIsIdle(probe.endpoint) {
+                            busy.insert(probe.sessionID)
+                        }
+                        return busy
+                    }
+                    for id in busyIDs { sampled[id] = "busy" }
+                }
+                initialRefusals = sampled
+            } else {
+                initialRefusals = [:]
+            }
             for (record, generation) in unproven {
-                let initialRefusal = announces ? await refusal(record) : nil
+                let initialRefusal = initialRefusals[record.sessionID]
                 guard await proveOpenTab(record), record.generation == generation, shares(record) else { continue }
                 set(state, record)
                 // A chat that was busy at the click stays skipped.

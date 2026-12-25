@@ -37,7 +37,7 @@ enum AgentRunExecutionContracts {
         _ allowsAgentExternalControlTools: Bool,
         _ requiresExpectedAgentPID: Bool
     ) async -> Void
-    typealias MCPServerEnabler = @MainActor () async -> Bool
+    typealias MCPServerEnabler = @Sendable () async -> Bool
 }
 
 extension AgentACPRunInput {

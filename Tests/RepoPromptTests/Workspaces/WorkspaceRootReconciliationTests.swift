@@ -939,7 +939,7 @@ import XCTest
                 XCTAssertEqual(ready.roots.map(\.id), desiredIDs)
                 let pendingFile = URL(fileURLWithPath: unwantedPath)
                     .appendingPathComponent("pending.swift").standardizedFileURL.path
-                fixture.files.installStoredSelection(StoredSelection(selectedPaths: [pendingFile]))
+                await fixture.files.applyStoredSelection(StoredSelection(selectedPaths: [pendingFile]))
                 for _ in 0 ..< 2 {
                     let repeated = await fixture.files.unloadRootFolder(unwantedRef, kind: .primaryWorkspace)
                     XCTAssertEqual(repeated, .alreadyAbsent)

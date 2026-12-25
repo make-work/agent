@@ -416,13 +416,7 @@ extension WindowStatesManager {
         }
         AnyCancellable { directoryTask.cancel() }
             .store(in: &cancellables)
-        let liveStateTask = Task { [agentRuntimeStore] in
-            let stream = await agentRuntimeStore.observeWriterLiveStateChanges()
-            for await _ in stream {
-                notify()
-            }
-        }
-        AnyCancellable { liveStateTask.cancel() }
+        agentRuntimeStore.addWriterLiveStateObserver(notify)
             .store(in: &cancellables)
         for name in [
             Notification.Name.windowCountDidChange,

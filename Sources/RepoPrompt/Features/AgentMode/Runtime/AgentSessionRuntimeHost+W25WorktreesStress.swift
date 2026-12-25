@@ -802,9 +802,16 @@ extension AgentSessionRuntimeHost {
             )
             guard scope.stream.applyAssistantDelta(delta, session: session) else { return nil }
             session.assistantDeltaFlushGeneration &+= 1
-            return W25StressStreamingFlushMetrics(
+            let (request, canAdmitRuntime) = w25MakeAssistantPresentationRequestSync(
+                session: session,
                 sourceItemsRevision: session.sourceItemsRevision,
                 flushGeneration: session.assistantDeltaFlushGeneration
+            )
+            return W25StressStreamingFlushMetrics(
+                sourceItemsRevision: session.sourceItemsRevision,
+                flushGeneration: session.assistantDeltaFlushGeneration,
+                request: request,
+                canAdmitRuntime: canAdmitRuntime
             )
         }
 
@@ -844,9 +851,16 @@ extension AgentSessionRuntimeHost {
             guard let session = scope.sessions[tabID] else { return nil }
             scope.stream.endActiveAssistantSegment(session)
             session.assistantDeltaFlushGeneration &+= 1
-            return W25StressStreamingFlushMetrics(
+            let (request, canAdmitRuntime) = w25MakeAssistantPresentationRequestSync(
+                session: session,
                 sourceItemsRevision: session.sourceItemsRevision,
                 flushGeneration: session.assistantDeltaFlushGeneration
+            )
+            return W25StressStreamingFlushMetrics(
+                sourceItemsRevision: session.sourceItemsRevision,
+                flushGeneration: session.assistantDeltaFlushGeneration,
+                request: request,
+                canAdmitRuntime: canAdmitRuntime
             )
         }
 

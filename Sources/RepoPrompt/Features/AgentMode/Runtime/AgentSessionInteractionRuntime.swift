@@ -318,9 +318,15 @@ final class AgentSessionInteractionRuntime {
             }
             return cutoff.reviewID == review.id
         } == true
-        session.pendingApplyEditsReview = cancelled ? nil : snapshot.pendingReview
+        let nextReview = cancelled ? nil : snapshot.pendingReview
+        let reviewChanged = session.pendingApplyEditsReview != nextReview
+        let previousRunState = session.runState
+        session.pendingApplyEditsReview = nextReview
         Self.reconcileInteractiveRunState(session)
-        scope.presentation.makeRunHooks().requestUIRefresh(session, true)
+        let runStateChanged = session.runState != previousRunState
+        if changed || reviewChanged || runStateChanged {
+            scope.presentation.makeRunHooks().requestUIRefresh(session, true)
+        }
     }
 
     func teardownApprovalSync(for session: AgentTabSession, cleanupScope: Bool) async {

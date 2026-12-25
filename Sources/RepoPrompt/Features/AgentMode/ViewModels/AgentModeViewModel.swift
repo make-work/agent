@@ -1586,11 +1586,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #else
             let useBootstrapPlaceholder = true
         #endif
-        Task { [weak self] in
+        w25_initialBootstrapTask = Task { [weak self] in
             await self?.w25_bootstrapRuntimeHostComposition(
                 useBootstrapPlaceholderLinks: useBootstrapPlaceholder,
                 usesSharedSkillCatalog: true
             )
+            self?.w25_initialBootstrapTask = nil
         }
         observeOverseerProjection()
         mcpServer.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
@@ -1798,11 +1799,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             workspaceHostBinding = WorkspaceHostBinding(testRuntimeHost)
             sessionIndexStore = AgentWorkspaceSessionIndexStore(perfRecorder: perfRecorder)
             self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
-            Task { [weak self] in
+            w25_initialBootstrapTask = Task { [weak self] in
                 await self?.w25_bootstrapRuntimeHostComposition(
                     useBootstrapPlaceholderLinks: false,
                     usesSharedSkillCatalog: false
                 )
+                self?.w25_initialBootstrapTask = nil
             }
             observeOverseerProjection()
             testMCPServer?.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
@@ -1841,6 +1843,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // convention used by `ContextBuilderAgentViewModel` (no deinit) and
         // `WindowState` (deinit skips MainActor work).
         cancellables.removeAll()
+        w25_initialBootstrapTask?.cancel()
         uiRefreshTask?.cancel()
         visibleTabSnapshotFetchTask?.cancel()
         codexModelsSubscriptionTask?.cancel()
@@ -1876,6 +1879,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var w25_hostContextWritesByTabID: [UUID: AgentSessionLifecycleAuthority.HostContextWrites] = [:]
     let w25_lifecycleReconciler = MainActorLifecycleProjectionReconciler()
     var w25_outstandingProvisionalTargetsCache: [UUID: MCPSessionTarget] = [:]
+    var w25_initialBootstrapTask: Task<Void, Never>?
     var w25_stressSerialTask: Task<Void, Never>?
 
     typealias W25SessionRetirementOverride = @MainActor (TabSession) async -> Void
