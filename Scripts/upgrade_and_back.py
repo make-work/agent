@@ -42,10 +42,22 @@ def digest(name):
     return hashlib.sha256(name.encode()).hexdigest()[:10]
 
 
-# Changes that need no edit, by summary key. Field names are digests in the summaries.
+def value_digest(value):
+    """The digest a summary holds for one saved value."""
+    return hashlib.sha256(json.dumps([value], separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+ACTIVE_RUN_STATES = {value_digest(s) for s in ("running", "waitingForUser", "waitingForQuestion", "waitingForApproval")}
+
+# Changes that need no edit: summary key, whether these old and new values are expected, and why.
+# Field names are digests in the summaries. A value that is missing on either side is never expected.
 EXPECTED = [
-    (f"settings/{digest('updatedAt')}", "The time of the last settings save"),
-    (f"chat/[^/]+/{digest('lastRunState')}", "A chat that was running is saved as stopped once it is opened"),
+    (f"settings/{digest('updatedAt')}", lambda old, new: True, "The time of the last settings save"),
+    (
+        f"chat/[^/]+/{digest('lastRunState')}",
+        lambda old, new: old in ACTIVE_RUN_STATES and new == value_digest("idle"),
+        "A chat that was running is saved as stopped once it is opened",
+    ),
 ]
 
 
@@ -163,11 +175,17 @@ def compare(before, after, edits, ignored):
             continue
         what = "disappeared" if key not in after else "appeared" if key not in before else "changed"
         edit = edit_for(key)
-        reason = edit["why"] if edit else next((why for rule, why in EXPECTED if re.fullmatch(rule, key)), None)
         if edit:
             shown.add(edit["key"])
-        # An edit explains a missing item only if it was meant to remove it.
-        if reason is None or (what == "disappeared" and edit and not edit["removes"]):
+            reason = edit["why"]
+        elif what == "changed":
+            reason = next(
+                (why for rule, fits, why in EXPECTED if re.fullmatch(rule, key) and fits(before[key], after[key])), None
+            )
+        else:
+            reason = None
+        # An edit that removes explains only a missing item, and any other edit never does.
+        if reason is None or (edit and (what == "disappeared") != edit["removes"]):
             unexplained.append((key, what, reason or "no edit and no known reason"))
         else:
             expected.append((key, what, reason))
