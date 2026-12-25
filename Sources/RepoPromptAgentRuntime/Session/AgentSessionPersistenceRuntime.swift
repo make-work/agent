@@ -235,6 +235,8 @@ package final class AgentSessionPersistenceRuntime {
 
     /// Names a rename gave to live chats whose tab still shows the old one here.
     private var pendingNames: [UUID: PendingName] = [:]
+    /// Monotonic counter incremented per session whenever `rename(_:to:)` runs.
+    private var renameGenerations: [UUID: UInt64] = [:]
     package var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     package var saver: Saver = { payload, workspace, count in
         try await AgentSessionDataService.shared.saveAgentSession(
@@ -358,6 +360,7 @@ package final class AgentSessionPersistenceRuntime {
     package func rename(_ session: TabSession, to name: String) {
         guard sessions[session.tabID] === session, let sessionID = session.activeAgentSessionID,
               !session.subscriptionAccountBinding.blocksProviderOperations else { return }
+        renameGenerations[sessionID, default: 0] &+= 1
         pendingNames[sessionID] = PendingName(session: session, name: name)
         // A chat with unsaved changes may refuse to load, so until its file has loaded the name only waits.
         guard session.hasLoadedPersistedState || session.restorationAdmissionFailureMessage == nil else { return }
@@ -628,33 +631,57 @@ package final class AgentSessionPersistenceRuntime {
             return pending.name
         }
 
-        /// Re-validates writer, binding, admission, and unchanged storage placement before retrying
-        /// a required save superseded strictly by concurrent content mutations on the same session.
+        /// Re-validates writer, binding, admission, display name, and unchanged storage placement
+        /// before retrying a required save superseded strictly by concurrent content mutations on
+        /// the same session.
         func retryWorkspaceAfterContentSupersession(
             for token: SessionSaveCommitToken,
-            writer: AgentSessionRuntimeStore.Writer
+            writer: AgentSessionRuntimeStore.Writer,
+            sessionName: String,
+            renameGeneration: UInt64
         ) async -> (any AgentSessionWorkspaceTarget)? {
             guard !Task.isCancelled, membership.isCurrent, admissionFailure() == nil,
                   writer.isCurrent, session.isDirty,
+                  renameGenerations[sessionID] ?? 0 == renameGeneration,
                   token.matchesIdentity(session, creationHandle: nil),
                   session.sourceItemsRevision != token.sourceItemsRevision
                       || session.persistenceMutationGeneration != token.persistenceMutationGeneration
             else { return nil }
             guard let refreshed = await composition?.readWorkspace(withID: token.workspaceID),
                   refreshed.id == token.workspaceID,
-                  sessionSaveWorkspaceDirectoryPath(for: refreshed) == token.workspaceDirectoryPath
+                  sessionSaveWorkspaceDirectoryPath(for: refreshed) == token.workspaceDirectoryPath,
+                  displayName(in: refreshed) == sessionName
             else { return nil }
             if composition?.canonicalStorage == nil {
                 guard let currentWorkspace = composition?.workspace(),
                       currentWorkspace.id == token.workspaceID,
-                      sessionSaveWorkspaceDirectoryPath(for: currentWorkspace) == token.workspaceDirectoryPath
+                      sessionSaveWorkspaceDirectoryPath(for: currentWorkspace) == token.workspaceDirectoryPath,
+                      displayName(in: currentWorkspace) == sessionName
                 else { return nil }
             }
             guard !Task.isCancelled, membership.isCurrent, admissionFailure() == nil,
                   writer.isCurrent, session.isDirty,
+                  renameGenerations[sessionID] ?? 0 == renameGeneration,
                   token.matchesIdentity(session, creationHandle: nil)
             else { return nil }
             return refreshed
+        }
+
+        // Keep phase evidence strictly monotonic across content-supersession retries so a retry
+        // never downgrades `.writeReturned` back to `.writeMayHaveCommitted` or emits duplicates.
+        var highestObservedWriteRank = 0
+        let forwardPhase: AgentSessionPayloadWriter.PhaseObserver? = observingPhase.map { observer in
+            { phase in
+                let rank: Int = switch phase {
+                case .beforeWrite: 0
+                case .writeMayHaveCommitted: 1
+                case .writeReturned: 2
+                case .durablySaved: 3
+                }
+                guard rank > highestObservedWriteRank else { return }
+                highestObservedWriteRank = rank
+                observer(phase)
+            }
         }
 
         let maxContentSupersessionRetries = 3
@@ -700,6 +727,7 @@ package final class AgentSessionPersistenceRuntime {
 
             // Build the persisted session only for the binding generation captured below.
             let canonicalItemCount = persistableSnapshot.canonicalVisibleRowCount
+            let renameGeneration = renameGenerations[sessionID] ?? 0
             let sessionName = displayName(in: targetWorkspace)
             var lastValidatedWorkspace = targetWorkspace
             let agentSession = AgentSessionPayloadBuilder.makePayload(
@@ -761,9 +789,7 @@ package final class AgentSessionPersistenceRuntime {
                         return true
                     },
                     currentName: { displayName(in: lastValidatedWorkspace) },
-                    observingPhase: observingPhase.map { observer -> AgentSessionPayloadWriter.PhaseObserver in
-                        { phase in observer(phase) }
-                    },
+                    observingPhase: forwardPhase,
                     saver: saver
                 )
                 let receipt: AgentSessionSaveRuntime.Receipt
@@ -771,7 +797,12 @@ package final class AgentSessionPersistenceRuntime {
                 case let .deferred(message, requestFreshSave):
                     if kind == .required, effectiveCreationSave == nil,
                        requestFreshSave, attempt < maxContentSupersessionRetries,
-                       let refreshedWorkspace = await retryWorkspaceAfterContentSupersession(for: saveToken, writer: writer)
+                       let refreshedWorkspace = await retryWorkspaceAfterContentSupersession(
+                           for: saveToken,
+                           writer: writer,
+                           sessionName: sessionName,
+                           renameGeneration: renameGeneration
+                       )
                     {
                         workspace = refreshedWorkspace
                         continue
@@ -819,7 +850,7 @@ package final class AgentSessionPersistenceRuntime {
                     saveQueue.requestFollowUp(sessionID: sessionID)
                     return .deferred("The next save writes the newest output.")
                 }
-                observingPhase?(.durablySaved(durableBindingToken))
+                forwardPhase?(.durablySaved(durableBindingToken))
                 return .durablySaved(durableBindingToken)
             } catch {
                 #if DEBUG
