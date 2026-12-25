@@ -16,14 +16,12 @@ struct OperatorPresencePreferences: Equatable {
     static let sessionModesKey = "agentModeOperatorPresenceSessionModes"
     static let defaultInactivityMinutes = 25
 
-    let enabled: Bool
     let scope: Scope
     /// Nil means Never.
     let inactivityMinutes: Int?
     let announcesAway: Bool
 
     init(_ defaults: UserDefaults) {
-        enabled = defaults.bool(forKey: SettingKeys.agentModeOperatorPresenceEnabled)
         scope = Scope(rawValue: defaults.string(forKey: Self.scopeKey) ?? "") ?? .overseersAndOptedIn
         let minutes = Self.normalizedMinutes(defaults.object(forKey: Self.inactivityKey) as? Int)
         inactivityMinutes = minutes == 0 ? nil : minutes
@@ -56,7 +54,7 @@ protocol OperatorPresenceReading: AnyObject {
 /// The one live presence owner. State belongs to an exact writer, not to the window showing it.
 /// It is informational: it grants nothing, and it is never persisted.
 @MainActor
-final class OperatorPresenceCoordinator {
+final class OperatorPresenceCoordinator: ObservableObject {
     typealias Endpoint = DomainAgentSessionLinkEndpointIdentity
 
     /// Evidence for one current writer. It holds no window, host or session.
@@ -130,16 +128,17 @@ final class OperatorPresenceCoordinator {
     private let grantCommit: @MainActor (Endpoint) async -> DomainAgentSessionLinkOutboundCommit
     private let customResolve: (@MainActor (UUID) -> Resolution)?
     private weak var manager: WindowStatesManager?
-    @Published private(set) var preferences: OperatorPresencePreferences
+    /// Whether presence is running. The feature switch starts and stops it.
+    @Published private(set) var isActive = false
+    private var preferences: OperatorPresencePreferences
     private var sessionModes: [String: String]?
     private(set) var records: [UUID: Record] = [:]
     fileprivate var windows: [UUID: Set<Int>] = [:]
     fileprivate var presenters: [UUID: NSHashTable<WindowOperatorPresence>] = [:]
     private var lastGeneration: UInt64 = 0
     private var isAsleep = false
-    private var preferenceChanges: AnyCancellable?
-    private var observations: Set<AnyCancellable> = []
-    private var inputMonitor: Any?
+    private(set) var observations: Set<AnyCancellable> = []
+    private(set) var inputMonitor: Any?
     private var queuedStarts: [(record: Record, deliver: @MainActor () async -> String)] = []
     private var activeStarts = 0
     /// Each Back whose windows are not settled, oldest first. Only the first one runs, because until it ends
@@ -167,21 +166,11 @@ final class OperatorPresenceCoordinator {
         sessionModes = OperatorPresencePreferences.sessionModes(in: defaults)
     }
 
-    func start(in manager: WindowStatesManager) {
-        self.manager = manager
-        // Another `UserDefaults` instance can write the same suite, so this cannot filter by object.
-        preferenceChanges = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in MainActor.assumeIsolated { self?.preferencesChanged() } }
-        if preferences.enabled { activate() }
-    }
-
     func preferencesChanged() {
         let old = preferences, oldModes = sessionModes
         preferences = .init(defaults)
         sessionModes = OperatorPresencePreferences.sessionModes(in: defaults)
         guard preferences != old || sessionModes != oldModes else { return }
-        guard preferences.enabled == old.enabled else { return preferences.enabled ? activate() : deactivate() }
         for record in records.values {
             if !preferences.announcesAway { withdrawAutomatic(record) }
             reconcile(record, keepingResumable: true)
@@ -191,8 +180,17 @@ final class OperatorPresenceCoordinator {
         }
     }
 
-    private func activate() {
+    func start(in manager: WindowStatesManager?) {
+        guard !isActive else { return }
+        isActive = true
+        preferencesChanged()
+        self.manager = manager
         guard let manager else { return }
+        // Another `UserDefaults` instance can write the same suite, so this cannot filter by object.
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.preferencesChanged() } }
+            .store(in: &observations)
         manager.agentRuntimeStore.writerRunStateChanges.sink { [weak self] ids in
             MainActor.assumeIsolated { ids.forEach { self?.refresh($0) } }
         }.store(in: &observations)
@@ -229,7 +227,10 @@ final class OperatorPresenceCoordinator {
         Set(sessions.compactMap(\.activeAgentSessionID)).forEach(refresh)
     }
 
-    private func deactivate() {
+    /// Every chat reads as not sharing at once. Its saved mode and the other choices stay.
+    func stop() {
+        guard isActive else { return }
+        isActive = false
         observations.removeAll()
         inputMonitor.map(NSEvent.removeMonitor)
         inputMonitor = nil
@@ -277,7 +278,7 @@ final class OperatorPresenceCoordinator {
 
     /// One changed writer. A replacement always starts Away.
     func refresh(_ sessionID: UUID) {
-        guard preferences.enabled else { return }
+        guard isActive else { return }
         switch resolve(sessionID) {
         case .suspended: break
         case .gone:
@@ -343,7 +344,7 @@ final class OperatorPresenceCoordinator {
 
     /// Nil unless this exact writer is still the live one. It does not show that its tab is open.
     private func currentCarrier(_ record: Record) -> Carrier? {
-        guard preferences.enabled, records[record.sessionID] === record, case let .live(carrier) = resolve(record.sessionID),
+        guard isActive, records[record.sessionID] === record, case let .live(carrier) = resolve(record.sessionID),
               carrier.writer == record.carrier.writer, carrier.endpoint == record.carrier.endpoint else { return nil }
         return carrier
     }
@@ -404,7 +405,7 @@ final class OperatorPresenceCoordinator {
     /// It changes nothing; `preferencesChanged` settles state later.
     func shares(_ record: Record) -> Bool {
         let stored = OperatorPresencePreferences(defaults)
-        return stored.enabled && participates(record, stored, OperatorPresencePreferences.sessionModes(in: defaults)) && isLive(record)
+        return isActive && participates(record, stored, OperatorPresencePreferences.sessionModes(in: defaults)) && isLive(record)
     }
 
     /// Participation can change while the state stays Away, so this always publishes. An Auto Here is only
@@ -671,7 +672,7 @@ final class OperatorPresenceCoordinator {
         _ state: OperatorPresenceState, announces: Bool = true, presents: Bool = true, on exact: Set<UUID>? = nil
     ) -> Task<Outcome, Never> {
         preferencesChanged()
-        guard preferences.enabled, manager?.isTerminating != true else { return Task { Outcome() } }
+        guard isActive, manager?.isTerminating != true else { return Task { Outcome() } }
         if let exact { exact.forEach(refresh) } else { refreshRetainedWriters() }
         var outcome = Outcome()
         var shown: [Shown] = [], unproven: [(record: Record, generation: UInt64, refusal: String?)] = []
@@ -852,7 +853,7 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
     }
 
     static var enabled: Bool {
-        UserDefaults.standard.bool(forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+        WindowStatesManager.shared.operatorPresenceIndex.isActive
     }
 
     /// Read-only. A displayed chat answers through its window; a hidden live writer through its record.

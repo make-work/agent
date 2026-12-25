@@ -17,7 +17,6 @@ struct WindowStateComposition {
     let promptManager: PromptViewModel
     let oracleViewModel: OracleViewModel
     let apiSettingsViewModel: APISettingsViewModel
-    let makeRouterSettingsViewModel: @MainActor () -> RouterSettingsViewModel
     let contextBuilderAgentViewModel: ContextBuilderAgentViewModel
     let agentModeViewModel: AgentModeViewModel
     #if DEBUG
@@ -222,7 +221,6 @@ enum WindowStateCompositionFactory {
         loadStoredAPISettingsDataOnInit: Bool = true,
         automaticProviderModelDiscoveryEnabled: Bool = true,
         codexModelPollingService: CodexModelPollingService = .shared,
-        modelRouterRuntime injectedModelRouterRuntime: AgentTaskRouterRuntime? = nil,
         agentModeViewModelFactory: AgentModeViewModelFactory? = nil,
         visibleAgentProviderResources: AgentRunProviderComposition? = nil,
         visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil
@@ -235,7 +233,6 @@ enum WindowStateCompositionFactory {
             WorkspaceRootLoadFieldHooks.install(AppWorkspaceRootLoadFieldProvider())
             WorkspaceApplyEditsRebaseProbeHooks.install(AppWorkspaceApplyEditsRebaseProbeRecorder())
         #endif
-        let modelRouterRuntime = injectedModelRouterRuntime ?? WindowStatesManager.shared.modelRouterRuntime
         // 1) Workspace file context store + visible file-tree UI adapter
         let workspaceResources = AgentHostWorkspaceResources(
             files: injectedWorkspaceFileContextStore ?? AgentHostWorkspaceResources.makeFiles(),
@@ -300,14 +297,6 @@ enum WindowStateCompositionFactory {
             switchTimingPolicy: workspaceSwitchTimingPolicy,
             restorePerfRecorder: AppWorkspaceRestorePerfRecorder()
         )
-        let makeRouterSettingsViewModel = { @MainActor in
-            RouterSettingsViewModel(
-                settingsStore: settingsStore,
-                runtime: modelRouterRuntime,
-                apiSettingsViewModel: apiSettingsViewModel,
-                workspaceManager: workspaceManager
-            )
-        }
         let domainWorkspacePresentationBridge = domainWorkspaceClient.map {
             DomainWorkspacePresentationBridge(
                 workspaceManager: workspaceManager,
@@ -466,7 +455,6 @@ enum WindowStateCompositionFactory {
                 oracleViewModel: oracleViewModel,
                 applyEditsApprovalStore: applyEditsApprovalStore,
                 modelRouterSettingsStore: settingsStore,
-                modelRouterRuntime: modelRouterRuntime,
                 usesProductionAgentDefaultsAndModelPolling: automaticProviderModelDiscoveryEnabled,
                 catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
                 restorePerfRecorder: AppWorkspaceRestorePerfRecorder(),
@@ -475,7 +463,6 @@ enum WindowStateCompositionFactory {
             )
         }
         agentModeViewModel.ui.sharedSession.resolveActions = AgentWindowSessionActions.live
-        agentModeViewModel.repromptService = .live(keyManager: keyManager)
         agentModeViewModel.preparedSessionRuntimes = WindowStatesManager.shared
         agentModeViewModel.providerSwitchExactOwnerProbe = { session in
             guard let id = session.activeAgentSessionID else { return false }
@@ -545,7 +532,6 @@ enum WindowStateCompositionFactory {
                 promptManager: promptManager,
                 oracleViewModel: oracleViewModel,
                 apiSettingsViewModel: apiSettingsViewModel,
-                makeRouterSettingsViewModel: makeRouterSettingsViewModel,
                 contextBuilderAgentViewModel: contextBuilderAgentViewModel,
                 agentModeViewModel: agentModeViewModel,
                 agentChatStressHarness: agentChatStressHarness,
@@ -570,7 +556,6 @@ enum WindowStateCompositionFactory {
                 promptManager: promptManager,
                 oracleViewModel: oracleViewModel,
                 apiSettingsViewModel: apiSettingsViewModel,
-                makeRouterSettingsViewModel: makeRouterSettingsViewModel,
                 contextBuilderAgentViewModel: contextBuilderAgentViewModel,
                 agentModeViewModel: agentModeViewModel,
                 mcpServer: mcpServer,

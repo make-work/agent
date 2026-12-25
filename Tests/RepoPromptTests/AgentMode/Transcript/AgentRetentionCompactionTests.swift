@@ -146,8 +146,18 @@ import RepoPromptAgentRuntime
             let revision = session.ephemeralToolResultPayloadRevisionByItemID[result.id]
             XCTAssertTrue(viewModel.streamRuntime.applyAssistantDelta("Synthetic next-tool preamble", session: session))
             XCTAssertEqual(session.items.last?.isStreaming, true)
+            let observer = session.onSourceItemsChanged
+            var changedRows: [ClosedRange<Int>?] = []
+            session.onSourceItemsChanged = { session, mutation in
+                changedRows.append(mutation.changedIndexRange)
+                observer?(session, mutation)
+            }
 
             viewModel.streamRuntime.endActiveAssistantSegment(session)
+
+            // A change without a range makes the running turn import every row again.
+            let last = session.items.count - 1
+            XCTAssertEqual(changedRows, [last ... last])
 
             XCTAssertEqual(session.items.last?.isStreaming, false)
             XCTAssertEqual(viewModel.rawToolResultPayloadForRendering(tabID: session.tabID, itemID: result.id), payload)
@@ -844,7 +854,7 @@ import RepoPromptAgentRuntime
                     currentTabID: promptManager.activeComposeTabID,
                     codexManagedLoginAction: login
                 )
-                .environment(\.agentWindowIsFocused, false)
+                .environment(\.controlActiveState, .inactive)
                 .environment(\.windowIsPresentationVisible, true)
             }
         }
@@ -1240,7 +1250,7 @@ import RepoPromptAgentRuntime
             return info.phys_footprint
         }
 
-        private nonisolated static func percentile(_ values: [Double], _ p: Double) -> Double {
+        nonisolated static func percentile(_ values: [Double], _ p: Double) -> Double {
             guard !values.isEmpty else { return 0 }
             let sorted = values.sorted()
             let rank = Int(ceil(p * Double(sorted.count))) - 1

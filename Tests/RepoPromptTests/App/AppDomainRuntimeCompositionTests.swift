@@ -2428,7 +2428,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             resolveSpawnParentSourceTabID: { _ in nil },
             resolveSpawnParentSessionID: { _, _ in nil },
             withHeartbeat: { _, _, _, _, op in try await op() },
-            startRun: { _, _, _, _, _, _, _, _, _, _, _, _, _ in
+            startRun: { _, _, _, _, _, _, _, _, _, _, _ in
                 throw MCPError.internalError("startRun unused")
             }
         )

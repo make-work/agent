@@ -318,7 +318,7 @@ extension ServerNetworkManager {
     ) async -> Data? {
         guard let snapshot, let windowID = runPolicyStateByRunID[snapshot.routeToken.runID]?.windowID else { return nil }
         let policy = effectivePolicyState(for: connectionID)
-        let disabled = if let startup { startup.disabled } else { await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools } }
+        let disabled = if let startup { startup.disabled } else { await ToolAvailability.disabledTools() }
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
             restricted: policy.restricted,
             additional: policy.additional.union(snapshot.additionalGrants),
@@ -1246,7 +1246,7 @@ extension ServerNetworkManager {
 
         // Resolve persisted stable affinity before considering any inferred binding.
         // A live-run affinity is checked separately below and remains its own authority.
-        let persistedResolution = await persistedRoutingResolution(for: connectionID)
+        let persistedResolution = persistedRoutingResolution(for: connectionID)
 
         // Preserve an explicit or already-authoritative binding exactly as before.
         if let existing = presentationWindowByConnection[connectionID] {
@@ -1260,7 +1260,7 @@ extension ServerNetworkManager {
 
         switch persistedResolution {
         case let .resolved(windowID):
-            guard await setAutomaticConnectionWindowMapping(connectionID, windowID: windowID) else {
+            guard setAutomaticConnectionWindowMapping(connectionID, windowID: windowID) else {
                 return nil
             }
             connectionLog("\(reason): restored persisted affinity for connection \(connectionID) to window \(windowID)")
@@ -1272,10 +1272,10 @@ extension ServerNetworkManager {
             break
         }
 
-        if let id = await MainActor.run(body: {
-            let manager = WindowStatesManager.shared
-            return manager.hasSoleRoutingScene ? manager.firstMCPEnabledWindow()?.windowID : nil
-        }), await setAutomaticConnectionWindowMapping(connectionID, windowID: id) {
+        let inventory = MCPRoutingInventory.shared.snapshot
+        if inventory.hasSoleScene, let id = inventory.openToolWindow?.windowID,
+           setAutomaticConnectionWindowMapping(connectionID, windowID: id)
+        {
             return id
         }
 
@@ -1371,7 +1371,7 @@ extension ServerNetworkManager {
         if liveRunAffinity(for: newConnectionID) != nil {
             return nil
         }
-        let persistedResolution = await persistedRoutingResolution(for: newConnectionID)
+        let persistedResolution = persistedRoutingResolution(for: newConnectionID)
         if case .unresolved = persistedResolution {
             return nil
         }
@@ -1406,15 +1406,17 @@ extension ServerNetworkManager {
         return preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey)
     }
 
-    func setAutomaticConnectionWindowMapping(_ connectionID: UUID, windowID: Int) async -> Bool {
+    func setAutomaticConnectionWindowMapping(_ connectionID: UUID, windowID: Int) -> Bool {
         // Re-check immediately before publication: this setter is the last boundary
         // before presentationWindowByConnection and durable routing state can change.
         if liveRunAffinity(for: connectionID) != nil {
             return false
         }
-        switch await persistedRoutingResolution(for: connectionID) {
+        switch persistedRoutingResolution(for: connectionID) {
         case .none:
-            guard await WindowStatesManager.shared.hasSoleRoutingScene,
+            // The window was chosen as the only one. Save it only while that is still true.
+            let inventory = MCPRoutingInventory.shared.snapshot
+            guard inventory.hasSoleScene, inventory.window(withID: windowID)?.isClosing == false,
                   liveRunAffinity(for: connectionID) == nil,
                   presentationWindowByConnection[connectionID] == nil else { return false }
             setConnectionWindowMapping(connectionID, windowID: windowID)
@@ -1435,24 +1437,14 @@ extension ServerNetworkManager {
             return cachedRunID
         }
 
-        let resolved = await { @MainActor () -> (runID: UUID, identity: MCPHostRouteIdentity, ownership: MCPRunRoutingCleanupReceipt.MappingOwnership?)? in
-            for owner in await Self.liveRouteOwners() {
-                guard let candidateRunID = owner.runRouteBindings.connectionIDToRunID[connectionID],
-                      let runID = Self.validatedLiveRunID(
-                          candidateRunID: candidateRunID,
-                          connectionID: connectionID,
-                          connectionIDByRunID: owner.runRouteBindings.connectionIDByRunID.snapshot,
-                          connectionIDToRunID: owner.runRouteBindings.connectionIDToRunID.snapshot
-                      ),
-                      owner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
-                else {
-                    continue
-                }
-                return (runID, owner.identity, owner.runRouteBindings.cleanupOwnership(for: connectionID))
+        var resolved: (runID: UUID, identity: MCPHostRouteIdentity, ownership: MCPRunRoutingCleanupReceipt.MappingOwnership?)?
+        for owner in await Self.liveRouteOwners() {
+            if let run = owner.runRouteBindings.currentRun(for: connectionID) {
+                resolved = (run.runID, owner.identity, run.ownership)
+                break
             }
-            return nil
-        }()
-        guard let resolved, resolved.ownership?.isConsumed != true else {
+        }
+        guard let resolved else {
             connectionLog("runIDForConnection: no run mapping found for connection \(connectionID)")
             return nil
         }
@@ -1468,9 +1460,9 @@ extension ServerNetworkManager {
 
     /// Rechecks committed route authority after a waiter deadline.
     ///
-    /// The MainActor forward mapping deterministically identifies the candidate connection.
+    /// The forward mapping deterministically identifies the candidate connection.
     /// Actor-owned application, policy identity, expected window/tab, and connection liveness
-    /// are then sampled on both sides of a second MainActor mapping validation.
+    /// are then sampled on both sides of a second mapping validation.
     func isRunRouteAuthoritativelyCommitted(
         runID: UUID,
         windowID: Int,
@@ -1479,16 +1471,7 @@ extension ServerNetworkManager {
         registration: MCPRunRoutingCleanupReceipt? = nil
     ) async -> Bool {
         guard registration.map({ ownsRunRegistration($0) && $0.runID == runID && $0.routeID == windowID }) ?? true else { return false }
-        let connectionID = await MainActor.run { () -> UUID? in
-            let bindings: MCPRunRouteBindings? = if let registration { registration.routeOwner?.runRouteBindings }
-            else { WindowStatesManager.shared.window(withID: windowID)?.mcpServer.runRouteBindings }
-            guard let bindings, let connectionID = bindings.connectionIDByRunID[runID],
-                  bindings.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID)
-            else { return nil }
-            return connectionID
-        }
-        guard registration.map(ownsRunRegistration) ?? true,
-              let connectionID,
+        guard let connectionID = currentRunConnectionID(runID: runID, windowID: windowID, tabID: tabID, registration: registration),
               let actorSnapshot = authoritativeRunRouteActorSnapshot(
                   runID: runID,
                   connectionID: connectionID,
@@ -1502,12 +1485,7 @@ extension ServerNetworkManager {
             else { return false }
         }
 
-        let mappingIsStillCurrent = await MainActor.run {
-            let bindings: MCPRunRouteBindings? = if let registration { registration.routeOwner?.runRouteBindings }
-            else { WindowStatesManager.shared.window(withID: windowID)?.mcpServer.runRouteBindings }
-            return bindings?.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID) == true
-        }
-        guard registration.map(ownsRunRegistration) ?? true, mappingIsStillCurrent,
+        guard currentRunConnectionID(runID: runID, windowID: windowID, tabID: tabID, registration: registration) == connectionID,
               let revalidatedActorSnapshot = authoritativeRunRouteActorSnapshot(
                   runID: runID,
                   connectionID: connectionID,
@@ -1517,6 +1495,17 @@ extension ServerNetworkManager {
               revalidatedActorSnapshot == actorSnapshot
         else { return false }
         return true
+    }
+
+    /// The connection this run is mapped to in both directions, for this exact tab.
+    func currentRunConnectionID(
+        runID: UUID, windowID: Int, tabID: UUID?, registration: MCPRunRoutingCleanupReceipt?
+    ) -> UUID? {
+        guard let bindings = Self.runRouteBindings(windowID: windowID, registration: registration),
+              let connectionID = bindings.connectionIDByRunID[runID],
+              bindings.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID)
+        else { return nil }
+        return connectionID
     }
 
     /// Final synchronous lifecycle fence for a previously actor-qualified provider route.
@@ -1620,20 +1609,16 @@ extension ServerNetworkManager {
         if isHostOwned, let registration, registration.routeID != windowID || !ownsRunRegistration(registration) {
             return .policy
         }
-        let mapping: (connectionID: UUID, attemptID: UUID?)? = await MainActor.run {
-            let bindings: MCPRunRouteBindings? = if isHostOwned { registration?.routeOwner?.runRouteBindings }
-            else { WindowStatesManager.shared.window(withID: windowID)?.mcpServer.runRouteBindings }
-            guard let bindings, let connectionID = bindings.connectionID(forRunID: runID) else { return nil }
-            return (connectionID, bindings.tabContextByConnectionID[connectionID]?.runAttemptIDAtBinding)
-        }
-        guard let mapping else { return .notConnected }
+        guard let bindings = Self.runRouteBindings(windowID: windowID, registration: isHostOwned ? registration : nil),
+              let connectionID = bindings.connectionID(forRunID: runID) else { return .notConnected }
+        let mappedAttemptID = bindings.tabContextByConnectionID[connectionID]?.runAttemptIDAtBinding
         guard await runCatalogEndpointProjection(
             runID: runID, windowID: windowID, tabID: tabID, workspaceID: state.workspaceID, registration: registration
         ) != nil else {
-            return mapping.attemptID.map { $0 != attemptID } == true ? .attemptMismatch : .endpoint
+            return mappedAttemptID.map { $0 != attemptID } == true ? .attemptMismatch : .endpoint
         }
         guard authoritativeRunRouteActorSnapshot(
-            runID: runID, connectionID: mapping.connectionID, windowID: windowID, tabID: tabID
+            runID: runID, connectionID: connectionID, windowID: windowID, tabID: tabID
         ) != nil, runRoutingAuthorityGenerationByRunID[runID] != nil else { return .connectionState }
         return .changed
     }

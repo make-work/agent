@@ -8,24 +8,6 @@ import RepoPromptFoundation
 import XCTest
 
 final class CursorACPResolverOwnerTests: XCTestCase {
-    func testInjectedFailureRecorderReceivesSourceAndCandidateCount() async throws {
-        let directory = try makeTemporaryDirectory()
-        let failures = CursorResolutionFailures()
-        let resolver = makeTestResolver(
-            launchEnvironmentProvider: { _ in
-                ACPLaunchEnvironment(environment: ["PATH": directory.path, "SHELL": "/bin/false"], shellEnvironmentSource: .enrichedFallback)
-            },
-            supplementalPathProvider: { $0 },
-            failureRecorder: { source, count in failures.record(source: source, count: count) }
-        )
-        let config = CursorAgentConfig(commandName: directory.appendingPathComponent("cursor-agent").path, additionalPathHints: [])
-
-        let result = try await resolver.probeSupport(for: config)
-        guard case .unsupported = result else { return XCTFail("Expected missing executable") }
-        XCTAssertEqual(failures.snapshot().map(\.source), [.enrichedFallback])
-        XCTAssertEqual(failures.snapshot().map(\.count), [1])
-    }
-
     func testInjectedFilterReachesPhysicalProbeAndRemovesCredentials() async throws {
         let directory = try makeTemporaryDirectory()
         let executable = try makeExecutable(named: "cursor-agent", in: directory)
@@ -536,23 +518,6 @@ final class CursorACPResolverOwnerTests: XCTestCase {
     }
 }
 
-private final class CursorResolutionFailures: @unchecked Sendable {
-    private let lock = NSLock()
-    private var entries: [(source: ShellEnvironmentSource?, count: Int)] = []
-
-    func record(source: ShellEnvironmentSource?, count: Int) {
-        lock.lock()
-        entries.append((source, count))
-        lock.unlock()
-    }
-
-    func snapshot() -> [(source: ShellEnvironmentSource?, count: Int)] {
-        lock.lock()
-        defer { lock.unlock() }
-        return entries
-    }
-}
-
 private final class CursorProbeTimeline: @unchecked Sendable {
     private let lock = NSLock()
     private var nowValues: [TimeInterval]
@@ -795,7 +760,6 @@ private func makeTestResolver(
     supplementalPathProvider: @escaping CursorACPLaunchResolver.SupplementalPathProvider,
     probeRunner: CursorACPLaunchResolver.ProbeRunner? = nil,
     environmentFilter: @escaping CLIProcessConfiguration.EnvironmentFilter = { environment, _ in environment },
-    failureRecorder: @escaping CursorACPLaunchResolver.FailureRecorder = { _, _ in },
     nowProvider: @escaping CursorACPLaunchResolver.NowProvider = { ProcessInfo.processInfo.systemUptime },
     deadlineWaiter: @escaping CursorACPLaunchResolver.DeadlineWaiter = { deadline in await CursorACPLaunchResolver.defaultDeadlineWaiter(deadline) },
     aggregateProbeTimeout: TimeInterval = 10,
@@ -806,7 +770,6 @@ private func makeTestResolver(
         supplementalPathProvider: supplementalPathProvider,
         probeRunner: probeRunner,
         environmentFilter: environmentFilter,
-        failureRecorder: failureRecorder,
         nowProvider: nowProvider,
         deadlineWaiter: deadlineWaiter,
         aggregateProbeTimeout: aggregateProbeTimeout,
@@ -819,7 +782,6 @@ private func makeTestResolver(
     supplementalPathProvider: @escaping CursorACPLaunchResolver.SupplementalPathProvider,
     probeRunner: CursorACPLaunchResolver.ProbeRunner? = nil,
     environmentFilter: @escaping CLIProcessConfiguration.EnvironmentFilter = { environment, _ in environment },
-    failureRecorder: @escaping CursorACPLaunchResolver.FailureRecorder = { _, _ in },
     nowProvider: @escaping CursorACPLaunchResolver.NowProvider = { ProcessInfo.processInfo.systemUptime },
     deadlineWaiter: @escaping CursorACPLaunchResolver.DeadlineWaiter = { deadline in await CursorACPLaunchResolver.defaultDeadlineWaiter(deadline) },
     aggregateProbeTimeout: TimeInterval = 10,
@@ -834,14 +796,14 @@ private func makeTestResolver(
     if let shared {
         return CursorACPLaunchResolver(
             launchEnvironmentProvider: launchEnvironmentProvider, supplementalPathProvider: supplementalPathProvider,
-            probeRunner: runner, failureRecorder: failureRecorder, nowProvider: nowProvider,
+            probeRunner: runner, nowProvider: nowProvider,
             deadlineWaiter: deadlineWaiter, aggregateProbeTimeout: aggregateProbeTimeout,
             sharingProbeOwnershipWith: shared
         )
     }
     return CursorACPLaunchResolver(
         launchEnvironmentProvider: launchEnvironmentProvider, supplementalPathProvider: supplementalPathProvider,
-        probeRunner: runner, failureRecorder: failureRecorder, nowProvider: nowProvider,
+        probeRunner: runner, nowProvider: nowProvider,
         deadlineWaiter: deadlineWaiter, aggregateProbeTimeout: aggregateProbeTimeout
     )
 }

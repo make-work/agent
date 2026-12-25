@@ -69,7 +69,13 @@ class WindowState: ObservableObject {
 
     // MARK: - Focus Tracking
 
-    @Published var isCurrentlyFocused: Bool = false
+    /// Not published: that would redraw the whole window and its toolbar. Views read SwiftUI's own window state.
+    var isCurrentlyFocused: Bool = false {
+        didSet {
+            guard oldValue != isCurrentlyFocused else { return }
+            windowStatesManager?.publishRoutingInventory()
+        }
+    }
 
     /// Ignore older queued tab hints after this window was presented ahead of the queue.
     var lastFastWorkspaceReveal: (workspaceID: UUID, receipt: DispatchTime)?
@@ -82,6 +88,7 @@ class WindowState: ObservableObject {
     private(set) var isClosing: Bool = false {
         didSet {
             guard oldValue != isClosing else { return }
+            windowStatesManager?.publishRoutingInventory()
             // Exact candidate lookup excludes this window only after the flag changes.
             AgentSessionLinkCandidateReadinessSignal.didChange()
             WindowStatesManager.shared.schedulePreparedOversightCleanup()
@@ -132,17 +139,6 @@ class WindowState: ObservableObject {
     let promptManager: PromptViewModel
     let oracleViewModel: OracleViewModel
     let apiSettingsViewModel: APISettingsViewModel
-    private let makeRouterSettingsViewModel: @MainActor () -> RouterSettingsViewModel
-    private(set) lazy var routerSettingsViewModel: RouterSettingsViewModel = {
-        #if DEBUG
-            routerPresentationCountForTesting += 1
-        #endif
-        return makeRouterSettingsViewModel()
-    }()
-
-    #if DEBUG
-        private(set) var routerPresentationCountForTesting = 0
-    #endif
     let contextBuilderAgentViewModel: ContextBuilderAgentViewModel
     let agentModeViewModel: AgentModeViewModel
     let operatorPresence: WindowOperatorPresence
@@ -193,7 +189,9 @@ class WindowState: ObservableObject {
 
     /// The sticky instance number assigned for this window's workspace, qualified by that workspace.
     /// Installed only by `setWorkspaceInstanceAssignment(_:)`; never allocated here.
-    @Published private(set) var workspaceInstanceAssignment: WorkspaceInstanceAssignment?
+    @Published private(set) var workspaceInstanceAssignment: WorkspaceInstanceAssignment? {
+        didSet { windowStatesManager?.publishRoutingInventory() }
+    }
 
     /// Durable restorable identity is separate from the fail-closed live routing pair. Never mix
     /// an incoming workspace's metadata with an outgoing assignment during publication/listener gaps.
@@ -480,7 +478,10 @@ class WindowState: ObservableObject {
     /// `WindowRestoreLifetime` for why the two lifetimes stay independent.
     var unusedNavigationRequest: UUID?
     private(set) var supersededStartupRestore = false
-    var restoreLifetime = WindowRestoreLifetime()
+    var restoreLifetime = WindowRestoreLifetime() {
+        didSet { windowStatesManager?.publishRoutingInventory() }
+    }
+
     var hasUnfinishedRestoreExecution: Bool {
         restoreLifetime.hasUnfinishedExecution
     }
@@ -721,7 +722,6 @@ class WindowState: ObservableObject {
         promptManager = composition.promptManager
         oracleViewModel = composition.oracleViewModel
         apiSettingsViewModel = composition.apiSettingsViewModel
-        makeRouterSettingsViewModel = composition.makeRouterSettingsViewModel
         contextBuilderAgentViewModel = composition.contextBuilderAgentViewModel
         agentModeViewModel = composition.agentModeViewModel
         operatorPresence = WindowOperatorPresence(index: manager.operatorPresenceIndex, viewModel: composition.agentModeViewModel)
@@ -737,6 +737,9 @@ class WindowState: ObservableObject {
         workspaceCatalogStore = composition.workspaceCatalogStore
         workspaceRuntimeRegistry = composition.workspaceRuntimeRegistry
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
+
+        workspaceManager.onRoutingFactsChange = { [weak manager] in manager?.publishRoutingInventory() }
+        mcpServer.onToolsSwitchChange = { [weak manager] in manager?.publishRoutingInventory() }
 
         contextBuilderAgentViewModel.onRevealPendingQuestion = { [weak self] tabID in
             guard let self,

@@ -162,7 +162,6 @@ final class ClaudeIntegratedAgentModeRunner {
         initialMessageForRun: String,
         attachments: [AgentFileAttachment],
         makeLease: (_ runID: UUID) -> MCPBootstrapLease,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         stopFence: AgentRunStartStopFence? = nil,
@@ -302,6 +301,7 @@ final class ClaudeIntegratedAgentModeRunner {
         // Only the producer can identify its newly appended row. An Auto-wake can follow an
         // unanswered historical user row, so even a trailing-row check cannot establish ownership.
         let opening = recordsHandoff ? openingInput : nil
+        let providerLaunchInput = providerLaunchInput?.retainingOpening(opening)
         let queuedDelivery = startOutcome?.installQueuedClaudeDelivery()
         let allowsStartup = startOutcome?.allowsPostStartDispatch
         session.claudeOpeningInputAttemptID = runAttemptID
@@ -346,7 +346,8 @@ final class ClaudeIntegratedAgentModeRunner {
                 allowsStartup: allowsStartup,
                 listener: listener, subscription: subscription, lease: lease, acquired: false,
                 attachmentReservationID: attachmentReservationID,
-                recordsHandoff: recordsHandoff
+                recordsHandoff: recordsHandoff,
+                returnWaiting: settleOpeningInput
             ) else { return }
             await withTaskCancellationHandler {
                 let acquired = await lease.acquire()
@@ -357,7 +358,8 @@ final class ClaudeIntegratedAgentModeRunner {
                         allowsStartup: allowsStartup,
                         listener: listener, subscription: subscription, lease: lease, acquired: true,
                         attachmentReservationID: attachmentReservationID,
-                        recordsHandoff: recordsHandoff
+                        recordsHandoff: recordsHandoff,
+                        returnWaiting: settleOpeningInput
                     ) else { return }
                 }
                 guard acquired else {
@@ -394,7 +396,8 @@ final class ClaudeIntegratedAgentModeRunner {
                     allowsStartup: allowsStartup,
                     listener: listener, subscription: subscription, lease: lease, acquired: true,
                     attachmentReservationID: attachmentReservationID,
-                    recordsHandoff: recordsHandoff
+                    recordsHandoff: recordsHandoff,
+                    returnWaiting: settleOpeningInput
                 ) else { return }
 
                 let providerName = session.selectedAgent.rawValue
@@ -418,7 +421,8 @@ final class ClaudeIntegratedAgentModeRunner {
                         allowsStartup: allowsStartup,
                         listener: listener, subscription: subscription, lease: lease, acquired: true,
                         attachmentReservationID: attachmentReservationID,
-                        recordsHandoff: recordsHandoff
+                        recordsHandoff: recordsHandoff,
+                        returnWaiting: settleOpeningInput
                     ) else {
                         startupRefused = true
                         await lease.providerInitializationCompleted(provider: providerName, outcome: "superseded")
@@ -432,7 +436,6 @@ final class ClaudeIntegratedAgentModeRunner {
                         // The reserved attempt inbox migrates with a replacement controller;
                         // only its old stream incarnation is retired.
                         allowsCatalogRouteControllerRecovery: true,
-                        autoEffortSelection: autoEffortSelection,
                         providerControlCommand: providerControlCommand,
                         selfCompactDispatchID: selfCompactDispatchID,
                         // A replacement process's MCP child needs this run's one-shot admission
@@ -542,10 +545,17 @@ final class ClaudeIntegratedAgentModeRunner {
                             runID: runID,
                             ownership: ownership,
                             attachmentReservationID: attachmentReservationID,
+                            attachmentDisposition: opening == nil || endedText == nil ? .deleteFiles : .keepFiles,
                             terminalState: .cancelled,
-                            errorText: endedText,
+                            errorText: opening == nil ? endedText : nil,
                             notifyTurnComplete: false
                         )
+                        if revision != nil, let opening, let endedText {
+                            self.hooks.core.returnOpening(
+                                opening, session: session, message: endedText, showsReasonIfKept: true,
+                                returnWaiting: settleOpeningInput
+                            )
+                        }
                         if revision == nil {
                             await Self.cancelAttemptLease(lease, session: session, runID: runID)
                         }
@@ -585,16 +595,10 @@ final class ClaudeIntegratedAgentModeRunner {
                         startOutcome?.claudeWakeCompactionVerified = true
                     }
                     if let refused {
-                        // Every return goes on top of the last, so what waited behind this message goes back first.
-                        let waiting = session.pendingClaudeSteeringInstructions
-                        settleOpeningInput()
-                        let stillWaiting = Set(session.pendingClaudeSteeringInstructions.map(\.id))
-                        let returned = waiting.filter { !stillWaiting.contains($0.id) }
-                        self.hooks.queuedWorkRecovery.restoreRouteRefusedUnsentTurn(
-                            session,
-                            refused.rowID,
-                            "\(session.selectedAgent.displayName) did not send. Your message was restored.",
-                            .init(peer: refused.peer, returnedRows: Set(returned.compactMap(\.optimisticUserItemID)))
+                        self.hooks.core.returnOpening(
+                            refused, session: session,
+                            message: "\(session.selectedAgent.displayName) did not send. Your message was restored.",
+                            returnWaiting: settleOpeningInput
                         )
                     }
                 }
@@ -1056,7 +1060,8 @@ final class ClaudeIntegratedAgentModeRunner {
         lease: MCPBootstrapLease,
         acquired: Bool,
         attachmentReservationID: UUID?,
-        recordsHandoff: Bool
+        recordsHandoff: Bool,
+        returnWaiting: @MainActor () -> Void
     ) async -> Bool {
         guard Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) else {
             listener.close(subscription, returningTail: false)
@@ -1074,11 +1079,18 @@ final class ClaudeIntegratedAgentModeRunner {
         if Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) {
             if recordsHandoff { hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
             if Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) {
-                await finalize(
+                let opening = endedText == nil ? nil : providerLaunchInput?.opening
+                let revision = await finalize(
                     session: session, runID: runID, ownership: ownership,
-                    attachmentReservationID: attachmentReservationID, terminalState: .cancelled,
-                    errorText: endedText, notifyTurnComplete: false
+                    attachmentReservationID: attachmentReservationID,
+                    attachmentDisposition: opening == nil ? .deleteFiles : .keepFiles, terminalState: .cancelled,
+                    errorText: opening == nil ? endedText : nil, notifyTurnComplete: false
                 )
+                if revision != nil, let opening, let endedText {
+                    hooks.core.returnOpening(
+                        opening, session: session, message: endedText, showsReasonIfKept: true, returnWaiting: returnWaiting
+                    )
+                }
             }
         }
         // Never re-resolve the controller or revoke its policy after an awaited terminal commit.

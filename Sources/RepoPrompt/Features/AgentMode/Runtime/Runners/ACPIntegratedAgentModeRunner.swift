@@ -100,6 +100,7 @@ final class ACPIntegratedAgentModeRunner {
         initialUserItemID: UUID? = nil
     ) async -> AgentRunResourceRequest? {
         let opening = AgentRunOpeningInput(rowID: initialUserItemID, session: session, startOutcome: startOutcome)
+        let providerLaunchInput = providerLaunchInput?.retainingOpening(opening)
         var candidateTransferred = false
         defer {
             // Without a task or resource handoff nobody can finish this observation. Don't
@@ -1149,12 +1150,18 @@ final class ACPIntegratedAgentModeRunner {
             )
             guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
                   session.acpController === controller else { return false }
-            await finalize(
+            let opening = endedText == nil ? nil : providerLaunchInput?.opening
+            let revision = await finalize(
                 session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, attachmentReservationID: attachmentReservationID,
-                terminalState: .cancelled, errorText: endedText, notifyTurnComplete: false,
-                shouldShutdownController: !retainsController, retainsController: retainsController
+                terminalState: .cancelled, errorText: opening == nil ? endedText : nil, notifyTurnComplete: false,
+                shouldShutdownController: !retainsController, retainsController: retainsController,
+                attachmentDisposition: opening == nil ? .deleteFiles : .keepFiles
             )
+            // Only the check that ended the run may give its message back, never one that lost to Stop.
+            if revision != nil, let opening, let endedText {
+                hooks.core.returnOpening(opening, session: session, message: endedText, showsReasonIfKept: true)
+            }
             return false
         }
     }

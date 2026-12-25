@@ -39,7 +39,6 @@ extension APISettingsViewModel {
     }
 
     /// Fills in the saved endpoint, or clears the fields when there is none or the endpoint is switched off.
-    @MainActor
     func loadCustomProviderConfiguration() {
         if isOn(.customEndpoint), let customConfig = try? CustomProviderConfiguration.load() {
             if let version = customConfig.apiVersion, !version.isEmpty {
@@ -349,6 +348,8 @@ extension APISettingsViewModel {
         openCodeModelsTask?.cancel()
         openCodeModelsTask = nil
         stopCursorModelsSubscription()
+        azureModelsTask?.cancel()
+        azureModelsTask = nil
         openRouterModelsTask?.cancel()
         openRouterModelsTask = nil
         customModelsTask?.cancel()

@@ -8,6 +8,8 @@
 import AppKit
 import Combine
 import Foundation
+import RepoPromptDomainRuntime
+import RepoPromptProcess
 
 // MARK: - Onboarding Step
 
@@ -68,6 +70,8 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     @Published private(set) var steps: [AgentOnboardingStep] = []
     @Published var currentStepIndex: Int = 0
     @Published private(set) var providerStatus: ProviderStatusSnapshot?
+    /// Optional agent CLIs installed on this Mac. The provider step offers only these.
+    @Published private(set) var installedProviders: Set<OptionalFeature> = []
 
     // Inline provider testing
     @Published var isLoadingClaudeCode = false
@@ -217,15 +221,46 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     }
 
     var openCodeConnected: Bool {
-        apiSettingsViewModel?.isOpenCodeConnected ?? false
+        isConnected(.openCode, \.isOpenCodeConnected)
     }
 
     var cursorConnected: Bool {
-        apiSettingsViewModel?.isCursorConnected ?? false
+        isConnected(.cursor, \.isCursorConnected)
     }
 
     var grokBuildConnected: Bool {
-        apiSettingsViewModel?.isGrokBuildConnected ?? false
+        isConnected(.grokBuild, \.isGrokBuildConnected)
+    }
+
+    var devinConnected: Bool {
+        isConnected(.devin, \.isDevinRuntimeInstalled)
+    }
+
+    /// A provider that was connected and then switched off is offered again.
+    private func isConnected(_ feature: OptionalFeature, _ flag: KeyPath<APISettingsViewModel, Bool>) -> Bool {
+        apiSettingsViewModel.map { $0.isOn(feature) && $0[keyPath: flag] } ?? false
+    }
+
+    func findInstalledProviders() async {
+        let environment = await CLIEnvironmentCache.shared.environment(enableLogging: false)
+        installedProviders = await Task.detached(priority: .utility) {
+            Self.installedProviders(environment: environment)
+        }.value
+    }
+
+    nonisolated static func installedProviders(
+        environment: [String: String],
+        additionalPaths: [String]? = nil
+    ) -> Set<OptionalFeature> {
+        let profiles: [OptionalFeature: CLILaunchProfile] = [
+            .openCode: CLILaunchProfiles.openCode,
+            .cursor: CLILaunchProfiles.cursor,
+            .devin: CLILaunchProfiles.devin,
+            .grokBuild: CLILaunchProfiles.grokBuild
+        ]
+        return Set(profiles.filter {
+            $0.value.installedCommand(environment: environment, additionalPaths: additionalPaths) != nil
+        }.keys)
     }
 
     var antigravityConnected: Bool {
@@ -334,6 +369,15 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
                 // Error state is set on apiSettingsViewModel
             }
             isLoadingGrokBuild = false
+            refreshProviderStatus()
+        }
+    }
+
+    /// Devin signs in by itself, so being installed and switched on is being connected.
+    func connectDevin() {
+        apiSettingsViewModel?.turnOn(.devin)
+        Task {
+            _ = await apiSettingsViewModel?.refreshCLIAvailability()
             refreshProviderStatus()
         }
     }

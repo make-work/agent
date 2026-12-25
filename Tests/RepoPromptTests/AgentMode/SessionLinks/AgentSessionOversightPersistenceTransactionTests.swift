@@ -279,17 +279,56 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
         let outcome = await stop(fixture, linkID: reference.linkID, generation: reference.generation)
 
         let tokenAfterStop = await fixture.store.token(for: fixture.pair)
-        XCTAssertEqual(outcome, .stopped)
+        XCTAssertEqual(outcome, .failed(message: AgentSessionOversightPersistenceCopy.stopWriteFailed))
         XCTAssertNil(tokenAfterStop)
         let inventory = await fixture.authority.links(forObserver: fixture.observer.sessionID)
         XCTAssertTrue(inventory.items.isEmpty, "Saving cannot undo a live revocation.")
-        await fixture.store.serializationBarrier()
         let failedState = await fixture.store.saveState
         XCTAssertEqual(failedState, "failed")
+
+        // Asking again, by either entry point, must not turn an unsaved removal into a success.
+        let repeated = await stop(fixture, linkID: reference.linkID, generation: reference.generation)
+        XCTAssertEqual(repeated, outcome)
+        let repeatedBySession = await fixture.bridge.stopMonitorLink(
+            observerSessionID: fixture.observer.sessionID, targetSessionID: fixture.target.sessionID,
+            linkID: reference.linkID, generation: reference.generation
+        )
+        XCTAssertEqual(repeatedBySession, outcome)
+
         fixture.gate.failsNextWrites = false
         await fixture.store.retrySaving()
         let savedState = await fixture.store.saveState
         XCTAssertEqual(savedState, "saved")
+        let afterSave = await stop(fixture, linkID: reference.linkID, generation: reference.generation)
+        XCTAssertEqual(afterSave, .alreadyStopped)
+    }
+
+    /// A slow save delays only the reply: access ends, and the pair can be linked again, meanwhile.
+    func testSlowRemovalSaveDelaysOnlyTheReply() async throws {
+        let fixture = makeFixture()
+        guard case .added = await add(fixture) else { return XCTFail("Expected the link to be added") }
+        let live = await liveReference(fixture)
+        let reference = try XCTUnwrap(live)
+        await fixture.store.serializationBarrier()
+        fixture.gate.holdWrites()
+        defer { fixture.gate.releaseWrites() }
+
+        @MainActor final class Reply { var outcome: AgentMonitorStopOutcome? }
+        let reply = Reply()
+        let stopping = Task { @MainActor in
+            reply.outcome = await self.stop(fixture, linkID: reference.linkID, generation: reference.generation)
+        }
+        try await AsyncTestWait.waitUntil("access ends while the save is held") {
+            await fixture.authority.activeGrant(for: reference) == nil
+        }
+        // The Add waits for the pair's retirement, so its success proves the save is not inside it.
+        guard case .added = await add(fixture) else { return XCTFail("A held save must not block a new Add") }
+        XCTAssertNil(reply.outcome, "The reply must wait for the first save attempt")
+
+        fixture.gate.releaseWrites()
+        await stopping.value
+        XCTAssertEqual(reply.outcome, .stopped)
+        await fixture.store.serializationBarrier()
     }
 
     func testExactStopEndpointMismatchLeavesTheDurableTokenAndGrantIntact() async throws {

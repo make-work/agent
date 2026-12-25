@@ -34,6 +34,7 @@ package actor GrokBuildACPModelPollingService {
     private var inFlightRefresh: Task<RefreshOutcome, Never>?
     /// The refresh `suspend()` cancelled. Nothing new starts until it has ended.
     private var stoppedRefresh: Task<RefreshOutcome, Never>?
+    private var oneShotDiscoveries: Set<Task<ACPDiscoveredSessionModels?, any Error>> = []
     private var continuations: [UUID: AsyncStream<Snapshot>.Continuation] = [:]
     #if DEBUG
         private var testRefreshNowInFlightJoinObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -79,9 +80,15 @@ package actor GrokBuildACPModelPollingService {
         await awaitStoppedRefresh()
         guard !isSuspended else { throw CancellationError() }
         preferredWorkspacePath = normalizedWorkspacePath(workspacePath)
-        let discovered = try await client.discoverModels(workspacePath: preferredWorkspacePath)
-        guard !isSuspended else { throw CancellationError() }
-        guard let discovered else { return nil }
+        let discovery = Task { [client, workspacePath = preferredWorkspacePath] in
+            try await client.discoverModels(workspacePath: workspacePath)
+        }
+        oneShotDiscoveries.insert(discovery)
+        let result = await withTaskCancellationHandler { await discovery.result } onCancel: { discovery.cancel() }
+        oneShotDiscoveries.remove(discovery)
+        // Stays true after `resume()`, so a result from before the switch-off is never published.
+        guard !discovery.isCancelled, !isSuspended else { throw CancellationError() }
+        guard let discovered = try result.get() else { return nil }
         applyRefreshResult(discovered)
         return await latestSnapshot()
     }
@@ -131,8 +138,8 @@ package actor GrokBuildACPModelPollingService {
         return await performRefresh()
     }
 
-    /// Stops discovery while the provider is switched off, and returns once the refresh in flight has
-    /// ended. Unlike `shutdown()`, subscribers stay attached so that `resume()` can serve them again.
+    /// Stops discovery while the provider is switched off, and returns once all discovery in flight
+    /// has ended. Unlike `shutdown()`, subscribers stay attached so that `resume()` can serve them again.
     package func suspend() async {
         guard !isShutdown else { return }
         isSuspended = true
@@ -143,6 +150,9 @@ package actor GrokBuildACPModelPollingService {
             inFlightRefresh.cancel()
             stoppedRefresh = inFlightRefresh
             self.inFlightRefresh = nil
+        }
+        for discovery in oneShotDiscoveries {
+            discovery.cancel()
         }
         await awaitStoppedRefresh()
     }
@@ -157,6 +167,10 @@ package actor GrokBuildACPModelPollingService {
         while let refresh = stoppedRefresh {
             _ = await refresh.value
             if stoppedRefresh == refresh { stoppedRefresh = nil }
+        }
+        while let discovery = oneShotDiscoveries.first(where: \.isCancelled) {
+            _ = await discovery.result
+            oneShotDiscoveries.remove(discovery)
         }
     }
 

@@ -1218,7 +1218,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let builderRun = ContextBuilderRunRecord(
             runID: UUID(), tabID: builderChild.tabID, session: builderSession,
             ownership: builderSession.beginRunAttempt(source: "owned-subagent-cleanup-test"),
-            origin: .ui, agentKind: .claudeCode, modelRaw: AgentModel.defaultModel.rawValue,
+            controlToken: UUID(), agentKind: .claudeCode, modelRaw: AgentModel.defaultModel.rawValue,
             continuation: nil
         )
         defer {
@@ -2131,7 +2131,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             resolveSpawnParentSourceTabID: { _ in nil },
             resolveSpawnParentSessionID: { _, _ in callerSessionID },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
-            startRun: { _, _, _, _, _, _, _, _, _, _, _, _, _ in
+            startRun: { _, _, _, _, _, _, _, _, _, _, _ in
                 throw MCPError.internalError("startRun is not used by authorization tests")
             }
         )

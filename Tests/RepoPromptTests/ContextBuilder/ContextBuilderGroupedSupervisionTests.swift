@@ -9,18 +9,10 @@ import XCTest
 #if DEBUG
     @MainActor
     final class ContextBuilderGroupedSupervisionTests: XCTestCase {
-        func testUIGroupWaitsForAuthoritativeCompletionAfterInteractiveGrace() async throws {
+        func testGroupWaitsForAuthoritativeCompletionAfterInteractiveGrace() async throws {
             try await withHarness { harness in
                 let driver = harness.driver
-                let index = try XCTUnwrap(driver.manager.workspaces.firstIndex { $0.id == driver.fixture.workspace.id })
-                driver.manager.workspaces[index].composeTabs[0].promptText = "Build the controlled plan"
-                driver.window.promptManager.loadComposeTabsFromWorkspace(driver.manager.workspaces[index], syncPromptText: true)
-                harness.start {
-                    harness.uiReply = try await driver.vm.generatePlanFromDiscovery(
-                        tabID: driver.tabID, originWorkspaceID: driver.fixture.workspace.id,
-                        oracleViewModel: driver.window.oracleViewModel
-                    )
-                }
+                try harness.startPlan()
                 try await harness.waitForStreams()
                 try await harness.emit(.gpt54Mini, text: "first ")
                 harness.clock.advance(to: 2)
@@ -38,7 +30,7 @@ import XCTest
                 harness.complete(.gpt54, text: "auxiliary complete")
                 try await harness.wait(harness.settled)
                 XCTAssertNil(harness.error)
-                let result = try XCTUnwrap(harness.uiReply?.oracleGroup?.result)
+                let result = try XCTUnwrap(harness.reply?.oracleGroup?.result)
                 XCTAssertEqual(result.oracleResults.map(\.status), [.completed, .completed])
                 XCTAssertEqual(result.oracleResults[0].response, "first second late completion")
                 XCTAssertEqual(result.oracleResults[1].response, "auxiliary complete")
@@ -93,7 +85,7 @@ import XCTest
         func testUnthrottledTransportRenewsButTokenOnlyProgressDoesNot() async throws {
             for transport in [true, false] {
                 try await withHarness { harness in
-                    try harness.startUI()
+                    try harness.startPlan()
                     try await harness.waitForStreams()
                     harness.clock.advance(to: 599)
                     try await harness.emit(.gpt54Mini, text: "partial ")
@@ -106,7 +98,7 @@ import XCTest
                     // This terminal admission itself checks expiry; no poll scheduling assumption.
                     harness.complete(.gpt54Mini, text: "complete")
                     try await harness.wait(harness.settled)
-                    let result = try XCTUnwrap(harness.uiReply?.oracleGroup?.result.oracleResults.first)
+                    let result = try XCTUnwrap(harness.reply?.oracleGroup?.result.oracleResults.first)
                     if transport {
                         XCTAssertEqual(result.status, .completed)
                         XCTAssertEqual(result.response, "partial complete")
@@ -134,7 +126,7 @@ import XCTest
                     oracle.contextBuilderLaneReleasedForTesting = { scope in
                         if scope === primary { released.fulfill() }
                     }
-                    try harness.startUI { text, reasoning in
+                    try harness.startPlan { text, reasoning in
                         progressTexts.append(text)
                         progressReasoning.append(reasoning)
                     }
@@ -175,7 +167,7 @@ import XCTest
                     harness.complete(.gpt54, text: "complete")
                     try await harness.wait(harness.settled)
                     XCTAssertNil(harness.error)
-                    let results = try XCTUnwrap(harness.uiReply?.oracleGroup?.result.oracleResults)
+                    let results = try XCTUnwrap(harness.reply?.oracleGroup?.result.oracleResults)
                     XCTAssertEqual(results.map(\.status), [cancels ? .cancelled : .failed, .completed])
                     XCTAssertEqual(results[0].error?.code, cancels ? "cancelled" : "context_builder_inactivity_timeout")
                     XCTAssertEqual(results[0].error?.partialResponse, "accepted ", "Rejected delta reached the returned partial")
@@ -214,7 +206,7 @@ import XCTest
                     workspaceID: harness.driver.fixture.workspace.id,
                     profile: .init(planningModelRaw: AIModel.gpt54Mini.rawValue)
                 )
-                try harness.startUI()
+                try harness.startPlan()
                 try await harness.waitForStream(.gpt54Mini)
                 try await harness.emit(.gpt54Mini, text: "N1 ")
                 harness.clock.advance(to: 2)
@@ -225,8 +217,8 @@ import XCTest
                 harness.complete(.gpt54Mini, text: "complete")
                 try await harness.wait(harness.settled)
                 XCTAssertNil(harness.error)
-                XCTAssertNil(harness.uiReply?.oracleGroup)
-                XCTAssertEqual(harness.uiReply?.response, "N1 strict complete")
+                XCTAssertNil(harness.reply?.oracleGroup)
+                XCTAssertEqual(harness.reply?.response, "N1 strict complete")
                 XCTAssertEqual(harness.registeredModels, [.gpt54Mini])
             }
         }
@@ -243,7 +235,7 @@ import XCTest
                         await gate.wait()
                     }
                 }
-                try harness.startUI()
+                try harness.startPlan()
                 try await harness.wait(entered)
                 try await harness.waitForStream(.gpt54)
                 try await harness.clock.waitForSleep(5)
@@ -264,7 +256,7 @@ import XCTest
                 XCTAssertNil(harness.error)
                 XCTAssertEqual(harness.registeredModels, [.gpt54])
                 XCTAssertTrue(scope.hasDrainedForTesting)
-                XCTAssertEqual(harness.uiReply?.oracleGroup?.result.oracleResults[0].error?.code, "context_builder_inactivity_timeout")
+                XCTAssertEqual(harness.reply?.oracleGroup?.result.oracleResults[0].error?.code, "context_builder_inactivity_timeout")
             }
         }
 
@@ -281,7 +273,7 @@ import XCTest
                         oracle.pinSession(scope.sessionID) // Resident, as a displayed or recently viewed chat.
                     }
                 }
-                try harness.startUI()
+                try harness.startPlan()
                 try await harness.waitForStream(.gpt54)
                 harness.complete(.gpt54, text: "available sibling")
                 try await harness.wait(harness.settled)
@@ -291,14 +283,14 @@ import XCTest
                 XCTAssertNil(scope.streamID)
                 XCTAssertTrue(scope.hasDrainedForTesting)
                 XCTAssertEqual(harness.registeredModels, [.gpt54])
-                XCTAssertEqual(harness.uiReply?.oracleGroup?.result.oracleResults.map(\.status), [.failed, .completed])
-                let results = try XCTUnwrap(harness.uiReply?.oracleGroup?.result.oracleResults)
+                XCTAssertEqual(harness.reply?.oracleGroup?.result.oracleResults.map(\.status), [.failed, .completed])
+                let results = try XCTUnwrap(harness.reply?.oracleGroup?.result.oracleResults)
                 let presented = try results.map { lane in
                     let member = try XCTUnwrap(oracle.sessions.first { $0.shortID == lane.chatID })
                     return oracle.oracleMemberPresentation(for: member).status
                 }
                 XCTAssertEqual(presented, [.failed, .completed], "Normal completion publishes both member outcomes")
-                let error = try XCTUnwrap(harness.uiReply?.oracleGroup?.result.oracleResults.first?.error)
+                let error = try XCTUnwrap(harness.reply?.oracleGroup?.result.oracleResults.first?.error)
                 XCTAssertTrue(error.message.contains("not available"))
                 // Opening the lane chat must not show the failed send's MCP mode/model/preset label.
                 XCTAssertTrue(oracle.isSessionPinnedForTesting(scope.sessionID))
@@ -323,7 +315,7 @@ import XCTest
                     oracle.pinSession(scope.sessionID)
                     scope.cancellation.request()
                 }
-                try harness.startUI()
+                try harness.startPlan()
                 try await harness.waitForStream(.gpt54)
                 harness.complete(.gpt54, text: "available sibling")
                 try await harness.wait(harness.settled)
@@ -333,7 +325,7 @@ import XCTest
                 XCTAssertNil(scope.streamID)
                 XCTAssertTrue(scope.hasDrainedForTesting)
                 XCTAssertEqual(harness.registeredModels, [.gpt54])
-                XCTAssertEqual(harness.uiReply?.oracleGroup?.result.oracleResults.map(\.status), [.cancelled, .completed])
+                XCTAssertEqual(harness.reply?.oracleGroup?.result.oracleResults.map(\.status), [.cancelled, .completed])
                 XCTAssertTrue(oracle.isSessionPinnedForTesting(scope.sessionID))
                 XCTAssertEqual(
                     oracle.messagesSnapshot(for: scope.sessionID).map(\.id), [],
@@ -360,7 +352,7 @@ import XCTest
                     oracle.pinSession(scope.sessionID) // Resident, as a displayed or recently viewed chat.
                     scope.cancellation.request()
                 }
-                try harness.startUI()
+                try harness.startPlan()
                 try await harness.waitForStream(.gpt54)
                 harness.complete(.gpt54, text: "available sibling")
                 try await harness.wait(harness.settled)
@@ -369,7 +361,7 @@ import XCTest
                 XCTAssertNil(scope.queryID)
                 XCTAssertTrue(scope.hasDrainedForTesting)
                 XCTAssertEqual(harness.registeredModels, [.gpt54])
-                XCTAssertEqual(harness.uiReply?.oracleGroup?.result.oracleResults.map(\.status), [.cancelled, .completed])
+                XCTAssertEqual(harness.reply?.oracleGroup?.result.oracleResults.map(\.status), [.cancelled, .completed])
                 XCTAssertTrue(oracle.isSessionPinnedForTesting(scope.sessionID))
                 XCTAssertEqual(
                     oracle.messagesSnapshot(for: scope.sessionID).map(\.id), [],
@@ -411,7 +403,7 @@ import XCTest
                     oracle.contextBuilderBeforeChatResolutionForTesting = { scope, model in
                         if model == .gpt54Mini { primary = scope }
                     }
-                    try harness.startUI()
+                    try harness.startPlan()
                     try await harness.waitForStreams()
                     if let partial { try await harness.emit(.gpt54Mini, text: partial) }
                     harness.complete(.gpt54, text: "sibling")
@@ -441,7 +433,7 @@ import XCTest
                     }
                     try await harness.wait(harness.settled)
                     XCTAssertNil(harness.error, stop)
-                    let result = try XCTUnwrap(harness.uiReply?.oracleGroup?.result.oracleResults.first, stop)
+                    let result = try XCTUnwrap(harness.reply?.oracleGroup?.result.oracleResults.first, stop)
                     XCTAssertEqual(result.status, stop == "cancel" ? .cancelled : .failed, stop)
                     XCTAssertEqual(result.error?.partialResponse, partial, "\(stop): the admitted partial")
                     // Read the saved chat back from disk, independent of what is still in memory.
@@ -465,7 +457,7 @@ import XCTest
                 oracle.contextBuilderBeforeChatResolutionForTesting = { scope, model in
                     if model == .gpt54Mini { primary = scope }
                 }
-                try harness.startUI()
+                try harness.startPlan()
                 try await harness.waitForStreams()
                 try await harness.emit(.gpt54Mini, text: "partial ")
                 harness.complete(.gpt54, text: "sibling")
@@ -502,7 +494,7 @@ import XCTest
                 oracle.contextBuilderLaneReleasedForTesting = { scope in
                     if scope === primary { released.fulfill() }
                 }
-                try harness.startUI()
+                try harness.startPlan()
                 try await harness.waitForStreams()
                 harness.complete(.gpt54Mini, text: "unprocessed <chatName name=\"Stale rename\"/>")
                 harness.complete(.gpt54, text: "complete sibling")
@@ -568,7 +560,7 @@ import XCTest
                 oracle.contextBuilderLaneReleasedForTesting = { scope in
                     if scope === primary { released.fulfill() }
                 }
-                try harness.startUI()
+                try harness.startPlan()
                 try await harness.waitForStreams()
                 harness.complete(.gpt54Mini, text: "cancelled partial")
                 harness.complete(.gpt54, text: "completed sibling")
@@ -594,7 +586,7 @@ import XCTest
                 try await harness.wait(harness.settled)
                 XCTAssertNil(harness.error)
                 XCTAssertTrue(scope.hasDrainedForTesting)
-                XCTAssertEqual(harness.uiReply?.oracleGroup?.result.oracleResults.map(\.status), [.cancelled, .completed])
+                XCTAssertEqual(harness.reply?.oracleGroup?.result.oracleResults.map(\.status), [.cancelled, .completed])
             }
         }
 
@@ -615,7 +607,7 @@ import XCTest
                         XCTAssertFalse(Task.isCancelled)
                         finished = true
                     }
-                    try harness.startUI()
+                    try harness.startPlan()
                     try await harness.waitForStreams()
                     try await harness.emitOutput(.gpt54Mini, output: .init(
                         text: "partial ", reasoning: nil, tokens: .init(),
@@ -631,9 +623,9 @@ import XCTest
                     try await harness.wait(entered)
                     try await harness.wait(harness.settled)
                     XCTAssertNil(harness.error)
-                    XCTAssertEqual(harness.uiReply?.oracleGroup?.result.oracleResults[0].status, timesOut ? .failed : .completed)
+                    XCTAssertEqual(harness.reply?.oracleGroup?.result.oracleResults[0].status, timesOut ? .failed : .completed)
                     if timesOut {
-                        XCTAssertEqual(harness.uiReply?.oracleGroup?.result.oracleResults[0].error?.code, "context_builder_inactivity_timeout")
+                        XCTAssertEqual(harness.reply?.oracleGroup?.result.oracleResults[0].error?.code, "context_builder_inactivity_timeout")
                     }
                     XCTAssertEqual(calls, 1, "Transferred cleanup handle must not be reused by producer catch")
                     XCTAssertFalse(finished, "Group must settle while remote disposal is still gated")
@@ -721,7 +713,7 @@ import XCTest
             .gpt54Mini: XCTestExpectation(description: "primary stream cancelled by production owner"),
             .gpt54: XCTestExpectation(description: "auxiliary stream cancelled by production owner")
         ]
-        var uiReply: ChatSendReply?
+        var reply: ChatSendReply?
         var mcpReply: [String: Any]?
         var error: Error?
         private(set) var didSettle = false
@@ -803,14 +795,25 @@ import XCTest
             }
         }
 
-        func startUI(onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil) throws {
+        func startPlan(onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil) throws {
             let index = try XCTUnwrap(driver.manager.workspaces.firstIndex { $0.id == driver.fixture.workspace.id })
             driver.manager.workspaces[index].composeTabs[0].promptText = "Build the controlled plan"
+            let selection = driver.manager.workspaces[index].composeTabs[0].selection
             driver.window.promptManager.loadComposeTabsFromWorkspace(driver.manager.workspaces[index], syncPromptText: true)
+            let execution = try OracleExecutionResolver(promptViewModel: driver.window.promptManager).resolve(
+                choice: .automatic, mode: "plan",
+                snapshot: OracleSelectionSnapshot(
+                    agentModelsProfile: GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: driver.fixture.workspace.id),
+                    modelPresets: [], modelPresetsExposed: false, modelPresetsTemporarilyDisabled: false,
+                    chatPresets: ChatPreset.BuiltIn.all(), defaultChatPresets: [.plan: ChatPreset.BuiltIn.plan]
+                )
+            )
             start {
-                self.uiReply = try await self.driver.vm.generatePlanFromDiscovery(
-                    tabID: self.driver.tabID, originWorkspaceID: self.driver.fixture.workspace.id,
-                    oracleViewModel: self.driver.window.oracleViewModel, onProgress: onProgress
+                self.reply = try await self.driver.vm.runFollowUpOracleStream(
+                    for: self.driver.tabID, originWorkspaceID: self.driver.fixture.workspace.id,
+                    oracleViewModel: self.driver.window.oracleViewModel, mode: .plan,
+                    prompt: "Build the controlled plan", selection: selection, reviewGitContext: .automaticOnly(),
+                    chatName: "Plan", execution: execution, onProgress: onProgress
                 )
             }
         }

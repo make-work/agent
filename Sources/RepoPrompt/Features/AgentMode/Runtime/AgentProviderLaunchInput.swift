@@ -48,6 +48,8 @@ struct AgentProviderLaunchInput {
     private let validateResources: (@MainActor () async -> Bool)?
     private(set) var dispatchObservation: AgentRunDispatchObservation?
     private(set) var dispatchFence: DispatchFence?
+    /// The message this start would send. A start refused before its first turn gives it back.
+    private(set) var opening: AgentRunOpeningInput?
     private var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource]
     private let capturedAt = ContinuousClock.now
     /// An Auto-wake carries no message from the user, so ending one early stays quiet in the chat.
@@ -136,6 +138,12 @@ struct AgentProviderLaunchInput {
         captured.isAutoWake = isAutoWake
         captured.dispatchFence = fence
         captured.dispatchObservation = observation
+        return captured
+    }
+
+    func retainingOpening(_ opening: AgentRunOpeningInput?) -> Self {
+        var captured = self
+        captured.opening = opening
         return captured
     }
 

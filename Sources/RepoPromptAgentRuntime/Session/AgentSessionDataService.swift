@@ -113,6 +113,8 @@ package actor AgentSessionDataService {
     var pendingOwnedSubagentIndexPrunes: Set<URL> = []
     /// Overlapping reversible deletions share the local save fence; one failure cannot clear another.
     var deletionAttemptsByFileURL: [URL: DeletionAttempts] = [:]
+    /// A chat has an entry while its closed file is being renamed; later renames of it wait here.
+    var renameWaitersBySessionID: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     #if DEBUG
         var metadataIndexWriteCountsByFolder: [URL: Int] = [:]
         var deletionTombstoneWaitersByURL: [URL: [CheckedContinuation<Void, Never>]] = [:]
@@ -214,6 +216,7 @@ package actor AgentSessionDataService {
 
     /// Renames the file of a chat that is not open. The write is refused if the file has changed
     /// since it was read, because a chat opened meanwhile may have saved newer messages and closed.
+    /// Renames of one chat take turns, so each sees the name the one before it saved.
     package func renameAgentSession(
         id: UUID,
         to newName: String,
@@ -222,8 +225,18 @@ package actor AgentSessionDataService {
     ) async throws {
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        while renameWaitersBySessionID[id] != nil {
+            await withCheckedContinuation { renameWaitersBySessionID[id]?.append($0) }
+        }
+        renameWaitersBySessionID[id] = []
+        defer { renameWaitersBySessionID.removeValue(forKey: id)?.forEach { $0.resume() } }
         for _ in 0 ..< 3 {
             guard let record = try savedConversationRecord(id: id, for: workspace) else { return }
+            if record.session.name == validatedName, await diskWriter.hasPendingWrite(for: record.fileURL) {
+                // A save still being written may carry another name.
+                await diskWriter.waitUntilIdle(for: record.fileURL)
+                continue
+            }
             guard record.session.name != validatedName, await isWanted() else { return }
             if record.session.selfCompactPersistenceWarning {
                 try preserveMalformedSelfCompactRecord(record.data, from: record.fileURL)

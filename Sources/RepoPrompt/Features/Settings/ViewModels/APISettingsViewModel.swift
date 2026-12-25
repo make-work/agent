@@ -151,8 +151,7 @@ public class APISettingsViewModel: ObservableObject {
     @Published private(set) var availableGrokBuildModelOptions: [AgentModelOption] = []
     var grokBuildLogCollector: CLIProcessLogCollector?
 
-    /// Installed-runtime inputs are refreshed when CLI Providers or Agent Decisions is shown.
-    /// They intentionally remain separate from current-process Router verification.
+    /// Installed-runtime inputs are refreshed when CLI Providers is shown.
     @Published private(set) var isAntigravityRuntimeInstalled = false
     @Published private(set) var isAntigravityCLIInstalled = false
     @Published private(set) var isAntigravityConnected = false
@@ -229,6 +228,7 @@ public class APISettingsViewModel: ObservableObject {
     var devinModelsTask: Task<Void, Never>?
     @Published private(set) var isDiscoveringDevinModels = false
     @Published private(set) var devinModelDiscoveryMessage: String?
+    var azureModelsTask: Task<Void, Never>?
     var openRouterModelsTask: Task<Void, Never>?
     var customModelsTask: Task<Void, Never>?
     var initialLoadTask: Task<Void, Never>?
@@ -328,8 +328,7 @@ public class APISettingsViewModel: ObservableObject {
         }
         let standaloneOverride = antigravityCLIInstalledProvider?()
         let runtimeOverride = antigravityRuntimeInstalledProvider?()
-        let checksDevin = featureSettings.storedFeatureChoice(.devin) != false
-        let devinOverride = checksDevin ? devinRuntimeInstalledProvider?() : false
+        let devinOverride = isOn(.devin) ? devinRuntimeInstalledProvider?() : false
         let task = Task { [weak self] in
             guard !Task.isCancelled, self?.hasPreparedForWindowClose == false else {
                 self?.cliAvailabilityRefresh = nil
@@ -375,11 +374,6 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func applyCLIAvailability(standalone antigravityCLIInstalled: Bool, runtime antigravityInstalled: Bool, devin devinInstalled: Bool) {
-        if devinInstalled {
-            // Installed is in use. Whoever asked discovers the models, so this is not a flipped switch.
-            featureSettings.recordEvidence([.devin: true])
-            appliedProviders.insert(.devin)
-        }
         if isAntigravityCLIInstalled != antigravityCLIInstalled {
             isAntigravityCLIInstalled = antigravityCLIInstalled
         }
@@ -442,28 +436,18 @@ public class APISettingsViewModel: ObservableObject {
     /// check succeeds. Compatible backends are loaded from their actual config/secret state
     /// before the validation pass completes.
     var contextBuilderRestorationAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        verifiedAgentAvailability(antigravityCLIAvailable: isAntigravityCLIInstalled)
-    }
-
-    func verifiedAgentAvailability(antigravityCLIAvailable: Bool) -> AgentModelCatalog.AvailabilityContext {
         AgentModelCatalog.AvailabilityContext(
             claudeCodeAvailable: isVerifiedContextBuilderProvider(.claudeCode) && isClaudeCodeConnected,
             codexAvailable: isVerifiedContextBuilderProvider(.codexExec) && isCodexConnected,
             openCodeAvailable: isVerifiedContextBuilderProvider(.openCode) && isOpenCodeConnected,
             cursorAvailable: isVerifiedContextBuilderProvider(.cursor) && isCursorConnected,
             grokBuildAvailable: isVerifiedContextBuilderProvider(.grokBuild) && isGrokBuildConnected,
-            antigravityCLIAvailable: antigravityCLIAvailable,
+            antigravityCLIAvailable: isAntigravityCLIInstalled,
             devinAvailable: isDevinRuntimeInstalled,
             zaiConfigured: compatibleBackendIsActive(.glmZAI),
             kimiConfigured: compatibleBackendIsActive(.kimi),
             customClaudeCompatibleConfigured: compatibleBackendIsActive(.custom)
         ).masked(by: featureSettings.optionalFeatures())
-    }
-
-    /// Provider availability safe for automatic routing. Persisted connection flags are only
-    /// configuration hints; Router may choose a provider only after this process has verified it.
-    var modelRouterAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        verifiedAgentAvailability(antigravityCLIAvailable: false)
     }
 
     var recommendationProviderStatusSnapshot: ProviderStatusSnapshot {
@@ -651,7 +635,6 @@ public class APISettingsViewModel: ObservableObject {
 
     func refreshClaudeCodeGLMAvailability() {
         ClaudeCodeGLMIntegration.setConfigured(hasStoredZAIKey)
-        recordProviderEvidence()
         compatibleBackendSecretPresence[.glmZAI] = hasStoredZAIKey
         refreshAgentAvailability()
     }
@@ -702,13 +685,12 @@ public class APISettingsViewModel: ObservableObject {
         self.codexExecutablePreflight = codexExecutablePreflight
         self.storedDataLoadBoundary = storedDataLoadBoundary
         self.contextBuilderProviderValidationWillBegin = contextBuilderProviderValidationWillBegin
-        recordProviderEvidence()
         appliedProviders = providersOn
         installCLIConnectionObservers()
         installProviderSwitchObserver()
         if antigravityCLIInstalledProvider != nil || antigravityRuntimeInstalledProvider != nil || devinRuntimeInstalledProvider != nil {
             let standalone = antigravityCLIInstalledProvider?() ?? false
-            let devin = featureSettings.storedFeatureChoice(.devin) != false && devinRuntimeInstalledProvider?() ?? false
+            let devin = isOn(.devin) && devinRuntimeInstalledProvider?() ?? false
             applyCLIAvailability(standalone: standalone, runtime: antigravityRuntimeInstalledProvider?() ?? standalone, devin: devin)
             if standalone || devin { rebuildAvailableModels() }
         }
@@ -808,6 +790,8 @@ public class APISettingsViewModel: ObservableObject {
         openCodeModelsTask = nil
         stopCursorModelsSubscription()
         stopGrokBuildModelsSubscription()
+        azureModelsTask?.cancel()
+        azureModelsTask = nil
         openRouterModelsTask?.cancel()
         openRouterModelsTask = nil
         customModelsTask?.cancel()
@@ -832,6 +816,7 @@ public class APISettingsViewModel: ObservableObject {
         cursorModelsRefreshTask?.cancel()
         cursorModelsTask?.cancel()
         grokBuildModelsTask?.cancel()
+        azureModelsTask?.cancel()
         openRouterModelsTask?.cancel()
         customModelsTask?.cancel()
         contextBuilderProviderValidationTask?.cancel()
@@ -969,7 +954,7 @@ extension APISettingsViewModel {
 
 extension APISettingsViewModel {
     func oracleModelIsAvailable(_ model: AIModel) -> Bool {
-        AgentOperationEligibility.AIOperation.oracle.eligibility(for: model, available: isProviderConfigured(for: model)).isEligible
+        isProviderConfigured(for: model)
     }
 
     func isProviderConfigured(for model: AIModel) -> Bool {

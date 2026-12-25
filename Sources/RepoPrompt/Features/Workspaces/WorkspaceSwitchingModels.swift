@@ -188,7 +188,10 @@ struct WorkspaceSwitchOverlayState: Equatable {
 // Extracted to reduce type-checking complexity in ContentView
 
 struct WorkspaceSwitchConfirmationModifier: ViewModifier {
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    /// Not observed: it changes with every tab and workspace edit, and this shows only two alerts.
+    let workspaceManager: WorkspaceManagerViewModel
+    @State private var confirmation: WorkspaceSwitchConfirmation?
+    @State private var blockedNotice: WorkspaceSwitchBlockedNotice?
 
     static func confirmationPresentationBinding(
         manager: WorkspaceManagerViewModel,
@@ -219,7 +222,7 @@ struct WorkspaceSwitchConfirmationModifier: ViewModifier {
     }
 
     private var isPresented: Binding<Bool> {
-        guard let confirmationID = workspaceManager.pendingSwitchConfirmation?.id else {
+        guard let confirmationID = confirmation?.id else {
             return .constant(false)
         }
         return Self.confirmationPresentationBinding(
@@ -233,7 +236,7 @@ struct WorkspaceSwitchConfirmationModifier: ViewModifier {
             .alert(
                 "Switch Workspace?",
                 isPresented: isPresented,
-                presenting: workspaceManager.pendingSwitchConfirmation
+                presenting: confirmation
             ) { confirmation in
                 Button("Switch and End Sessions", role: .destructive) {
                     workspaceManager.resolveSwitchConfirmation(id: confirmation.id, allow: true)
@@ -245,9 +248,7 @@ struct WorkspaceSwitchConfirmationModifier: ViewModifier {
                 Text(confirmation.message)
             }
             .background {
-                if workspaceManager.pendingSwitchConfirmation == nil,
-                   let notice = workspaceManager.pendingWorkspaceSwitchBlockedNotice
-                {
+                if confirmation == nil, let notice = blockedNotice {
                     Color.clear
                         .alert(
                             notice.title,
@@ -267,6 +268,10 @@ struct WorkspaceSwitchConfirmationModifier: ViewModifier {
                         }
                 }
             }
+            .onReceive(workspaceManager.$pendingSwitchConfirmation) { next in
+                if next?.id != confirmation?.id { confirmation = next }
+            }
+            .onReceive(workspaceManager.$pendingWorkspaceSwitchBlockedNotice) { blockedNotice = $0 }
     }
 }
 

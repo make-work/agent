@@ -463,12 +463,14 @@ package enum BashToolResultParser {
             return Metadata(isRunning: false, statusWord: nil, exitCode: nil, processID: nil, isSummaryOnly: false)
         }
         return cache.metadata(raw: raw) {
-            parseLivenessMetadata(raw: raw)
+            scanMetadata(raw: raw)
         }
     }
 
-    package static func parseLivenessMetadata(raw: String?) -> Metadata {
-        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    /// Private so that every caller goes through the cache: a live command update looks at every
+    /// earlier command's result, not only its own.
+    private static func scanMetadata(raw: String) -> Metadata {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return Metadata(isRunning: false, statusWord: nil, exitCode: nil, processID: nil, isSummaryOnly: false)
         }
@@ -526,7 +528,10 @@ package enum BashToolResultParser {
 
     private static func livenessScanText(from raw: String) -> String {
         let limit = livenessScanCharacterLimit
-        guard raw.count > limit * 2 else { return raw }
+        // Counting the characters of a long output costs more than scanning its two ends.
+        guard let end = raw.index(raw.startIndex, offsetBy: limit * 2, limitedBy: raw.endIndex),
+              end < raw.endIndex
+        else { return raw }
         return String(raw.prefix(limit)) + "\n" + String(raw.suffix(limit))
     }
 

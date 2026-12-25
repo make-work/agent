@@ -29,34 +29,6 @@ final class OpenCodeACPLaunchResolverOwnerTests: XCTestCase {
         XCTAssertEqual(launch.command, try canonicalExecutablePath(executable))
     }
 
-    func testInjectedFailureRecorderReceivesResolutionSourceAndCandidateCount() async throws {
-        final class Recorder: @unchecked Sendable {
-            private let lock = NSLock()
-            private var value: (ShellEnvironmentSource?, Int)?
-            func record(_ source: ShellEnvironmentSource?, _ count: Int) {
-                lock.withLock { value = (source, count) }
-            }
-
-            func snapshot() -> (ShellEnvironmentSource?, Int)? {
-                lock.withLock { value }
-            }
-        }
-        let directory = try makeTemporaryDirectory()
-        let recorder = Recorder()
-        let resolver = OpenCodeACPLaunchResolver(
-            launchEnvironmentProvider: { _ in ACPLaunchEnvironment(environment: ["PATH": directory.path], shellEnvironmentSource: .enrichedFallback) },
-            probeRunner: { _, _ in XCTFail("Unresolved command must not probe")
-                throw CancellationError()
-            },
-            recordFailure: { recorder.record($0, $1) }
-        )
-        let support = try await resolver.probeSupport(for: OpenCodeAgentConfig(commandName: "missing-\(UUID().uuidString)", additionalPathHints: []))
-        guard case .unsupported = support else { return XCTFail("Expected unsupported result") }
-        let recorded = try XCTUnwrap(recorder.snapshot())
-        XCTAssertEqual(recorded.0, .enrichedFallback)
-        XCTAssertGreaterThan(recorded.1, 0)
-    }
-
     func testDefaultProfileResolvesOpenCodeFromProviderSpecificHomeBin() async throws {
         let fakeHome = try makeTemporaryDirectory()
         let minimalPath = try makeTemporaryDirectory()
@@ -174,7 +146,7 @@ final class OpenCodeACPLaunchResolverOwnerTests: XCTestCase {
         OpenCodeACPLaunchResolver(launchEnvironmentProvider: launchEnvironmentProvider, probeRunner: { launch, config in
             let processConfig = CLIProcessConfiguration(command: launch.command, additionalPaths: [], enableDebugLogging: config.enableDebugLogging, shellLookupMode: .fallbackOnly)
             return try await CLIProcessRunner(config: processConfig).run(args: ["acp", "--help"], stdin: nil, outputMode: .none, timeout: 10, cancelChildOnTaskCancellation: true)
-        }, recordFailure: { _, _ in })
+        })
     }
 
     private func canonicalExecutablePath(_ url: URL) throws -> String {

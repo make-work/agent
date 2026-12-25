@@ -1108,14 +1108,11 @@ extension AgentSessionLinkRuntimeBridge {
             kind: delivery == .managedSteer ? .steer : .send, reservation: reservation, idempotencyKey: idempotencyKey
         )
         request.turnBudgetDispatchID = dispatchID
-        let debitBox = AgentSessionLinkTurnBudgetWiring.DebitBox(dispatchID: dispatchID)
-        defer { if debitBox.hasDebit { AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(dispatchID) } }
         let commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome = {
             await AgentSessionLinkTurnBudgetWiring.commitSendAuthorization(
-                bridge: self, observerSessionID: target.lease.observer.sessionID,
-                targetSessionID: target.lease.target.sessionID, reservation: reservation,
+                bridge: self, lease: target.lease, reservation: reservation,
                 idempotencyKey: idempotencyKey, causeKind: delivery == .managedSteer ? .steer : .send,
-                requiresManagement: requiresManagement, commitFence: commitFence, debitBox: debitBox
+                requiresManagement: requiresManagement, commitFence: commitFence, dispatchID: dispatchID
             )
         }
         let outcome: AgentSessionLinkSendTransactionOutcome = switch delivery {
@@ -1135,6 +1132,7 @@ extension AgentSessionLinkRuntimeBridge {
             )
         }
 
+        AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(dispatchID)
         return await settleSendOutcome(outcome, target: target, reservation: reservation, includeCompactionStatus: false)
     }
 
@@ -1311,22 +1309,20 @@ extension AgentSessionLinkRuntimeBridge {
                 target: target.lease.target
             )
         }
-        let debitBox = AgentSessionLinkTurnBudgetWiring.DebitBox(dispatchID: dispatchID)
-        defer { if debitBox.hasDebit { AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(dispatchID) } }
         let outcome = await host.agentSessionLinkPerformCompact(
             to: target.candidate,
             request: request,
             liveness: liveness,
             commitAuthorization: {
                 await AgentSessionLinkTurnBudgetWiring.commitSendAuthorization(
-                    bridge: self, observerSessionID: target.lease.observer.sessionID,
-                    targetSessionID: target.lease.target.sessionID, reservation: reservation,
+                    bridge: self, lease: target.lease, reservation: reservation,
                     idempotencyKey: idempotencyKey, causeKind: .compact,
-                    requiresManagement: false, commitFence: nil, debitBox: debitBox
+                    requiresManagement: false, commitFence: nil, dispatchID: dispatchID
                 )
             }
         )
 
+        AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(dispatchID)
         return await settleSendOutcome(outcome, target: target, reservation: reservation, includeCompactionStatus: true)
     }
 

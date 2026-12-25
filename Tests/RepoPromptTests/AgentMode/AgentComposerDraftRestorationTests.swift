@@ -351,7 +351,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
             XCTAssertNil(host.sessions[tabID])
         }
 
-        func testDuplicateLiveDraftSkipsSlashProjectionButPreservesCancellationAndTransitions() {
+        func testDuplicateLiveDraftSkipsSlashProjectionButPreservesTransitions() {
             CodexGoalSupport.setEnabledForTesting(true)
             defer { CodexGoalSupport.setEnabledForTesting(nil) }
             let host = makeViewModel()
@@ -365,12 +365,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
 
             let calls = host.test_stagedSlashCommandPropsCallCount
             let syncs = host.test_syncComposerCallCount
-            host.repromptUIStore.rememberCancelledDraft(tabID: tabID, text: goal)
             host.storeDraftText(for: tabID, goal)
-            XCTAssertTrue(host.repromptUIStore.hasCancelledDraft(tabID: tabID, text: goal))
-            host.repromptUIStore.rememberCancelledDraft(tabID: tabID, text: "stale")
-            host.storeDraftText(for: tabID, goal)
-            XCTAssertFalse(host.repromptUIStore.hasCancelledDraft(tabID: tabID, text: "stale"))
             XCTAssertEqual(host.test_stagedSlashCommandPropsCallCount, calls)
             XCTAssertEqual(host.test_syncComposerCallCount, syncs)
 
@@ -613,14 +608,13 @@ final class AgentAttachmentIntakeTests: XCTestCase {
     }
 
     func testDelayedIntakeRechecksComposerAdmissionBeforePublishingAndCleansRejectedCopies() async throws {
-        for change in ["unchanged", "reprompt", "cleared selection", "different selection", "replaced session", "rebound session", "cycled binding"] {
+        for change in ["unchanged", "cleared selection", "different selection", "replaced session", "rebound session", "cycled binding"] {
             let file = root.appendingPathComponent("delayed.txt")
             let data = Data("attachment content".utf8)
             try data.write(to: file)
             let viewModel = makeViewModel()
             let tabID = UUID()
             let session = viewModel.session(for: tabID)
-            let store = AgentRepromptUIStore()
             let gate = AttachmentIntakePublicationGate()
             gate.selectedTabID = tabID
             let storageRoot = AgentAttachmentStore.managedStorageRootURL(for: workspaceDirectory)
@@ -630,7 +624,7 @@ final class AgentAttachmentIntakeTests: XCTestCase {
                 await gate.wait()
             }
             let task = viewModel.attachFiles(tabID: tabID, urls: [file, root], admission: {
-                store.allowsAttachmentMutation(tabID: tabID, currentTabID: gate.selectedTabID)
+                gate.selectedTabID == tabID
             })
             addTeardownBlock { @MainActor in
                 gate.release()
@@ -645,9 +639,6 @@ final class AgentAttachmentIntakeTests: XCTestCase {
             XCTAssertTrue(session.items.isEmpty, change)
 
             switch change {
-            case "reprompt":
-                store.presentation = .init(id: UUID(), sourceTabID: tabID, original: "Draft", modelName: "Model")
-                store.presentation?.phase = .generating
             case "cleared selection": gate.selectedTabID = nil
             case "different selection": gate.selectedTabID = UUID()
             case "replaced session":

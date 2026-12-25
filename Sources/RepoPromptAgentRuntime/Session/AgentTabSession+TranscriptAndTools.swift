@@ -515,6 +515,24 @@ package extension AgentTabSession {
         return true
     }
 
+    /// Only the streaming flag changes, never membership, order or text. Reporting just those
+    /// rows lets the running turn update in place instead of importing every row again.
+    @discardableResult
+    func finishStreamingItems(
+        preservesQuietRange: Bool = false,
+        where matches: (AgentChatItem) -> Bool = { _ in true }
+    ) -> Bool {
+        let finished = items.indices.filter { items[$0].isStreaming && matches(items[$0]) }
+        guard let first = finished.first, let last = finished.last else { return false }
+        return mutateItemsBatch(
+            mutation: .metadataRange(first ... last), touchActivity: false, preservesQuietRange: preservesQuietRange
+        ) { items in
+            for index in finished {
+                items[index].isStreaming = false
+            }
+        }
+    }
+
     typealias SilentItemReplacementReason = AgentSilentItemReplacementReason
 
     func setItemsSilently(_ items: [AgentChatItem], reason: SilentItemReplacementReason) {

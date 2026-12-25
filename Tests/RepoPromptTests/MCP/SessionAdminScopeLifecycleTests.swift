@@ -5602,6 +5602,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         var stoppedLinkIDs: [UUID] = []
         /// Links whose stop fails (and stays live), for partial-commit witnesses.
         var failingLinkIDs: Set<UUID> = []
+        var failureMessage = "injected stop failure"
         /// Runs after each stop completes (the stop's suspension), before the next step.
         var afterStop: (@MainActor (DomainAgentSessionLinkInventoryItem) -> Void)?
 
@@ -5622,7 +5623,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             isStillAuthorized: @escaping @MainActor () -> Bool
         ) async -> AgentMonitorStopOutcome {
             guard isStillAuthorized() else { return .failed(message: "authority ended") }
-            if failingLinkIDs.contains(item.linkID) { return .failed(message: "injected stop failure") }
+            if failingLinkIDs.contains(item.linkID) { return .failed(message: failureMessage) }
             stoppedLinkIDs.append(item.linkID)
             live.removeAll { $0.linkID == item.linkID }
             persisted.removeAll { $0.observerSessionID == item.observerSessionID && $0.targetSessionID == item.targetSessionID }
@@ -7335,12 +7336,15 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
     }
 
     func testRetireUnlinkFailurePreservesArchiveOutcome() async throws {
-        for alreadyArchived in [false, true] {
+        // An unsaved unlink has already ended the live link, so it counts as a committed change.
+        for (alreadyArchived, unsaved) in [(false, false), (true, false), (true, true)] {
             let fixture = Fixture()
             let lane = fixture.member("Lane", archived: alreadyArchived)
             fixture.links.link(fixture.member("Peer"), lane)
             let failingLink = try XCTUnwrap(fixture.links.live.single?.linkID)
             fixture.links.failingLinkIDs = [failingLink]
+            if unsaved { fixture.links.failureMessage = AgentSessionOversightPersistenceCopy.stopWriteFailed }
+            let committed = !alreadyArchived || unsaved
             try fixture.grant([.observe, .organize, .restructure])
             let args: [String: Value] = [
                 "op": .string("retire"), "session_id": .string(lane.uuidString),
@@ -7354,12 +7358,12 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             ])
             let applied = try XCTUnwrap(status["applied_result"]?.objectValue)
             let row = try XCTUnwrap(applied["items"]?.arrayValue?.single?.objectValue)
-            let expected: Value = .string(alreadyArchived ? "not_applied" : "partial")
+            let expected: Value = .string(committed ? "partial" : "not_applied")
             XCTAssertEqual(status["confirmation_state"], .string("consumed"))
             XCTAssertEqual(status["result"], expected)
             XCTAssertEqual(applied["result"], expected)
             XCTAssertEqual(applied["changed_count"], .int(0))
-            XCTAssertEqual(applied["committed_changes"] == .bool(true), !alreadyArchived)
+            XCTAssertEqual(applied["committed_changes"] == .bool(true), committed)
             XCTAssertEqual(row["status"], .string("failed"))
             XCTAssertEqual(row["reason"], .string("unlink_failed"))
             XCTAssertEqual(row["archived"], .bool(true))
@@ -10341,7 +10345,6 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertEqual(props.currentTabID, tabID)
             XCTAssertEqual(props.selectedAgent, session.selectedAgent)
             XCTAssertEqual(props.attachments.attachments, session.pendingFileAttachments)
-            XCTAssertEqual(props.autoEffortServiceName, vm.makeComposerProps().autoEffortServiceName)
             XCTAssertNil(props.stagedSlashCommand)
             XCTAssertEqual(starts, 0)
             XCTAssertEqual(vm.currentTabID, tab)

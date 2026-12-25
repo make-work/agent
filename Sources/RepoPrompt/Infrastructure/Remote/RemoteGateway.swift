@@ -5,6 +5,7 @@ import OSLog
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
+import RepoPromptSettingsCore
 import RepoPromptShared
 
 /// Opt-in Iroh gateway for the Remote control surface. The gateway is
@@ -37,8 +38,9 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         phoneReadiness == .connected
     }
 
-    @Published var isEnabled: Bool {
-        didSet { defaults.set(isEnabled, forKey: Self.enabledKey) }
+    /// The feature switch. Changing it starts or stops this gateway; nothing here does.
+    var isEnabled: Bool {
+        settings.optionalFeatures().isOn(.mobileRemote)
     }
 
     /// Consent follows the credential across renames, never a nickname or a replacement pairing.
@@ -64,7 +66,6 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     }
 
     private static let workspaceVoiceConsentKey = MCPFilesystemIdentity.current.authorityPreferenceKey("RepoPrompt.remote.workspaceVoiceOpenAIDataSharing")
-    private static let enabledKey = MCPFilesystemIdentity.current.authorityPreferenceKey("RepoPrompt.remote.gatewayEnabled")
     private static let defaultAuthorityKey = MCPFilesystemIdentity.current.authorityPreferenceKey("RepoPrompt.remote.defaultAuthority")
 
     private weak var windowStatesManager: WindowStatesManager?
@@ -73,6 +74,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private let workspaceVoice = RemoteWorkspaceVoiceService()
     private let workspacePresentation = RemoteWorkspacePresentationController()
     private let defaults: UserDefaults
+    private let settings: GlobalSettingsStore
     private let pairingManager: RemotePairingManager
     private let irohIdentityStore = RemoteIrohIdentityStore()
     let availabilityController = RemoteAvailabilityController()
@@ -90,7 +92,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private var liveStatePublisherGeneration: UInt64?
     private var baselineReaders: [CheckedContinuation<Void, Never>] = []
     private var needsLiveStateRepublish = false
-    private var pairingExpiryTask: Task<Void, Never>?
+    private(set) var pairingExpiryTask: Task<Void, Never>?
     private var lastPublishedSnapshot: RemoteSnapshot?
     private var lastIdleInputs: IdlePollInputs?
     private var deferredIdleRefresh = false
@@ -119,10 +121,10 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         self.init(pairingManager: RemotePairingManager(), defaults: .standard)
     }
 
-    init(pairingManager: RemotePairingManager, defaults: UserDefaults) {
+    init(pairingManager: RemotePairingManager, defaults: UserDefaults, settings: GlobalSettingsStore? = nil) {
         self.pairingManager = pairingManager
         self.defaults = defaults
-        isEnabled = defaults.bool(forKey: Self.enabledKey)
+        self.settings = settings ?? .shared
         if let legacy = defaults.data(forKey: Self.workspaceVoiceConsentKey) {
             workspaceVoiceConsents = [legacy]
         } else {
@@ -136,11 +138,6 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         if self.windowStatesManager !== windowStatesManager {
             retainControlServices(for: [])
             self.windowStatesManager = windowStatesManager
-        }
-        if isEnabled, !isRunning {
-            Task { [weak self] in
-                try? await self?.start()
-            }
         }
     }
 
@@ -223,6 +220,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         guard windowStatesManager != nil else { throw RemoteGatewayError.configurationUnavailable }
 
         isStarting = true
+        schedulePairingExpiry()
         irohGeneration &+= 1
         let generation = irohGeneration
         defer {
@@ -276,6 +274,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         irohAdapter.stop()
         pairingCode = nil
         refreshPairingStatus()
+        schedulePairingExpiry()
         isRunning = false
         availabilityController.releaseSleepAssertion()
     }
@@ -296,15 +295,6 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             irohLastTransitionAt: irohDiagnostics.lastTransitionAt,
             irohLastError: irohDiagnostics.lastError
         )
-    }
-
-    func setEnabled(_ enabled: Bool) async {
-        isEnabled = enabled
-        if enabled {
-            do { try await start() } catch { lastError = error.localizedDescription }
-        } else {
-            stop()
-        }
     }
 
     @discardableResult
@@ -365,17 +355,19 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             }
         }
         pairingStatus = updated
+        if case .codeReady = updated {} else { pairingCode = nil }
+        schedulePairingExpiry()
+    }
+
+    /// The one timer that outlives a stopped listener, so it runs only while the feature is on.
+    private func schedulePairingExpiry() {
         pairingExpiryTask?.cancel()
         pairingExpiryTask = nil
-        var deadlines = devices.filter { !$0.isExpired }.map(\.expiresAt)
-        switch updated {
-        case let .codeReady(expiresAt):
-            deadlines.append(expiresAt)
-        case let .pending(_, expiresAt):
-            pairingCode = nil
-            deadlines.append(expiresAt)
-        default:
-            pairingCode = nil
+        guard isEnabled else { return }
+        var deadlines = pairedDevices.filter { !$0.isExpired }.map(\.expiresAt)
+        switch pairingStatus {
+        case let .codeReady(expiresAt), let .pending(_, expiresAt): deadlines.append(expiresAt)
+        default: break
         }
         guard let expiry = deadlines.min() else { return }
         pairingExpiryTask = Task { [weak self] in

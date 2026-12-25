@@ -658,19 +658,42 @@ final class WindowOperatorPresenceTests: XCTestCase {
     }
 
     private func makeIndex(
-        sharing sessions: UUID..., now: @escaping () -> ContinuousClock.Instant = { .now },
+        sharing sessions: UUID..., in owner: WindowStatesManager? = nil, now: @escaping () -> ContinuousClock.Instant = { .now },
         sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) },
         authority: DomainAgentSessionLinkAuthority? = nil
     ) throws -> OperatorPresenceCoordinator {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defaults.set(true, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
         defaults.set(Dictionary(uniqueKeysWithValues: sessions.map { ($0.uuidString, "on") }), forKey: OperatorPresencePreferences.sessionModesKey)
         let authority = authority ?? makeAuthority()
-        return .init(defaults: defaults, now: now, sleep: sleep, grantCommit: {
+        let index = OperatorPresenceCoordinator(defaults: defaults, now: now, sleep: sleep, grantCommit: {
             await authority.outboundGrantCommit(observerEndpoint: $0)
         }) { [weak self] in
             self?.suspended.contains($0) == true ? .suspended : self?.carriers[$0].map(OperatorPresenceCoordinator.Resolution.live) ?? .gone
         }
+        index.start(in: owner)
+        return index
+    }
+
+    func testSwitchingPresenceOffLeavesNoMonitorAndOnRestoresOne() throws {
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        let index = try makeIndex(in: owner)
+        defer { index.stop() }
+        let running = index.observations.count
+        XCTAssertNotNil(index.inputMonitor)
+        XCTAssertGreaterThan(running, 0)
+        index.start(in: owner)
+        XCTAssertEqual(index.observations.count, running, "A second start must not observe twice")
+
+        index.stop()
+        XCTAssertNil(index.inputMonitor)
+        XCTAssertTrue(index.observations.isEmpty)
+        XCTAssertTrue(index.records.isEmpty)
+
+        index.start(in: owner)
+        XCTAssertNotNil(index.inputMonitor)
+        XCTAssertEqual(index.observations.count, running)
     }
 
     func testStatusPillShowsAnExcludedChatAsOffAndRejectsStaleActions() throws {
@@ -763,8 +786,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         now += .seconds(86400)
         XCTAssertEqual(presence.state, "here", "Never keeps an unexpired Here")
         XCTAssertNil(presence.remaining)
-        defaults.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
-        index.preferencesChanged()
+        index.stop()
         XCTAssertTrue(index.records.isEmpty)
     }
 
@@ -954,10 +976,8 @@ final class WindowOperatorPresenceTests: XCTestCase {
             index.preferencesChanged()
             XCTAssertFalse(presence.participates, "\(stored)")
             XCTAssertEqual(presence.state, "away", "\(stored)")
-            for enabled in [false, true] {
-                defaults.set(enabled, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
-                index.preferencesChanged()
-            }
+            index.stop()
+            index.start(in: nil)
             presence.install(windowID: 1, pane: original)
             presence.setHere(true)
             XCTAssertFalse(presence.participates, "\(stored) must survive turning the feature off and on")
@@ -994,14 +1014,9 @@ final class WindowOperatorPresenceTests: XCTestCase {
             let label = "\(ending), \(minutes) min"
             let observer = UUID(), peer = UUID()
             let authority = makeAuthority()
-            let index = try makeIndex(authority: authority)
             defaults.set(minutes, forKey: OperatorPresencePreferences.inactivityKey)
-            index.preferencesChanged()
-            index.start(in: owner)
-            defer {
-                defaults.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
-                index.preferencesChanged()
-            }
+            let index = try makeIndex(in: owner, authority: authority)
+            defer { index.stop() }
             let (here, lane) = (WindowOperatorPresence(index: index), WindowOperatorPresence(index: index))
             here.install(windowID: 1, pane: pane(observer))
             lane.install(windowID: 2, pane: pane(peer))
@@ -1102,12 +1117,11 @@ final class WindowOperatorPresenceTests: XCTestCase {
         defer { bridge.bookkeepingByReference = saved }
         let observer = UUID(), revoked = UUID(), closed = UUID()
         let authority = makeAuthority()
-        let index = try makeIndex(authority: authority)
-        index.start(in: .makeForTesting(windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
-        defer {
-            UserDefaults(suiteName: suite)?.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
-            index.preferencesChanged()
-        }
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        let index = try makeIndex(in: owner, authority: authority)
+        defer { index.stop() }
         let here = WindowOperatorPresence(index: index), lanes = [WindowOperatorPresence(index: index), .init(index: index)]
         here.install(windowID: 1, pane: pane(observer))
         lanes[0].install(windowID: 2, pane: pane(revoked))
@@ -1279,8 +1293,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         try await AsyncTestWait.waitUntil("the superseded reveal ends") { @MainActor in finished == 2 }
         await Task.yield()
         XCTAssertEqual(log, [])
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defaults.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+        index.stop()
         let disabled = await index.perform(.here).value
         XCTAssertTrue(disabled.wakes.isEmpty)
         presences.forEach { $0.clear() }
@@ -2299,8 +2312,78 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             XCTFail("Missing target window fixture")
         }
 
-        indexer.freezeForTermination()
+        // The feature switch: off leaves no entry, timer or observer, and on rebuilds the same index.
+        let indexed = Set(adapter.liveItems.keys)
+        adapter.resetLog()
+        await indexer.stop().value
+        XCTAssertEqual(adapter.operations, [.deleteDomain(["dev.minibrain.agent.open-windows"])])
+        XCTAssertTrue(adapter.liveItems.isEmpty)
+        XCTAssertEqual(scheduler.pendingTimerCount, 0)
+        XCTAssertNil(manager.spotlightObserver)
+        windows.forEach { $0.applyCoherentWindowTitle() }
+        await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
+        XCTAssertEqual(adapter.operations.count, 1, "Nothing is read or written while it is off")
+
+        let replacement = SpotlightWindowIndexer(
+            windowStatesManager: manager,
+            adapter: adapter,
+            scheduler: scheduler,
+            deletionRegistry: deletionRegistry,
+            notificationCenter: NotificationCenter(),
+            workspaceNotificationCenter: NotificationCenter(),
+            domainIdentifier: "dev.minibrain.agent.open-windows"
+        )
+        replacement.start()
+        await SpotlightTestHelpers.advanceAndDrain(indexer: replacement, scheduler: scheduler)
+        XCTAssertEqual(Set(adapter.liveItems.keys), indexed)
+
+        replacement.freezeForTermination()
         await SpotlightTestHelpers.tearDown(manager: manager, windows: windows)
+    }
+
+    func testSwitchingBackOnWaitsForTheOldRemoval() async {
+        let manager = SpotlightTestHelpers.makeManager()
+        manager.restoreCoordinator.disable()
+        let scheduler = ManualSpotlightWindowScheduler()
+        let adapter = RecordingSpotlightIndexAdapter()
+        let registered = SpotlightTestHelpers.registerEligibleWindow(
+            manager: manager, workspace: WorkspaceModel(name: "Core", repoPaths: [])
+        )
+        func makeIndexer() -> SpotlightWindowIndexer {
+            SpotlightWindowIndexer(
+                windowStatesManager: manager, adapter: adapter, scheduler: scheduler,
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+                notificationCenter: NotificationCenter(), workspaceNotificationCenter: NotificationCenter(),
+                domainIdentifier: "dev.minibrain.agent.open-windows"
+            )
+        }
+        let first = makeIndexer()
+        first.start()
+        await SpotlightTestHelpers.advanceAndDrain(indexer: first, scheduler: scheduler)
+        XCTAssertEqual(adapter.liveItems.count, 1)
+
+        adapter.resetLog()
+        adapter.holdAllOperations = true
+        let removal = first.stop()
+        let held = await adapter.waitForHeldOperation()
+        let second = makeIndexer()
+        second.start(after: removal)
+        await SpotlightTestHelpers.settleAsync()
+        XCTAssertEqual(adapter.operations.count, 1, "The new indexer must not write while the old removal is under way")
+
+        adapter.holdAllOperations = false
+        held.resume()
+        await SpotlightTestHelpers.advanceAndDrain(indexer: second, scheduler: scheduler)
+        XCTAssertEqual(adapter.liveItems.count, 1)
+        second.freezeForTermination()
+        await SpotlightTestHelpers.tearDown(manager: manager, windows: [registered.state])
+    }
+
+    func testOnlyThePackagedAppIndexes() {
+        let app = URL(fileURLWithPath: "/Applications/Minibrain.app"), tool = URL(fileURLWithPath: "/tmp/RepoPrompt")
+        XCTAssertTrue(SpotlightWindowIndexer.isAvailable(bundleURL: app, isUnitTest: false))
+        XCTAssertFalse(SpotlightWindowIndexer.isAvailable(bundleURL: tool, isUnitTest: false))
+        XCTAssertFalse(SpotlightWindowIndexer.isAvailable(bundleURL: app, isUnitTest: true))
     }
 
     func testLifecycleConflictsWritersRekeyAndDeletionRollbackCommit() async throws {

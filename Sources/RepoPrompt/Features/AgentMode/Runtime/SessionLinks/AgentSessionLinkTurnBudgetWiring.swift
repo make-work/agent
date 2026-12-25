@@ -10,23 +10,6 @@ import RepoPromptSettingsCore
 enum AgentSessionLinkTurnBudgetWiring {
     // MARK: - Direct Send / Steer / Compact Commit Boundary
 
-    final class DebitBox {
-        let dispatchID: String
-        private(set) var debit: AgentSessionLinkTurnBudgetDebit?
-
-        init(dispatchID: String) {
-            self.dispatchID = dispatchID
-        }
-
-        func record(_ value: AgentSessionLinkTurnBudgetDebit) {
-            debit = value
-        }
-
-        var hasDebit: Bool {
-            debit != nil
-        }
-    }
-
     static func directDispatchID(
         kind: DirectCauseKind,
         reservation: DomainAgentSessionLinkSendReservation,
@@ -42,16 +25,15 @@ enum AgentSessionLinkTurnBudgetWiring {
 
     static func commitSendAuthorization(
         bridge: AgentSessionLinkRuntimeBridge,
-        observerSessionID: UUID,
-        targetSessionID: UUID,
+        lease: DomainAgentSessionLinkLease,
         reservation: DomainAgentSessionLinkSendReservation,
         idempotencyKey: String,
         causeKind: DirectCauseKind,
         requiresManagement: Bool,
         commitFence: AgentSessionLinkRuntimeBridge.SendCommitFence?,
-        debitBox: DebitBox
+        dispatchID: String
     ) async -> AgentSessionLinkSendCommitOutcome {
-        let pair = DomainAgentSessionLinkPairKey(observerSessionID, targetSessionID)
+        let pair = DomainAgentSessionLinkPairKey(lease.observer.sessionID, lease.target.sessionID)
         // For queued `when_sendable` drains (`commitFence != nil`), check turn-budget capacity
         // BEFORE crossing the cancellation cutoff (`willCommit()`). That holds the same parked
         // entry visibly (still replaceable and cancellable) instead of terminating it.
@@ -78,6 +60,12 @@ enum AgentSessionLinkTurnBudgetWiring {
         guard authOutcome == .committed else {
             return authOutcome
         }
+        // The charge and the target's own preparation still suspend. Hold the link's proof so
+        // `directLocalReleaseFailure` can refuse a delivery whose link is removed meanwhile.
+        guard let linkProof = await bridge.authority.commitAuthorization(for: lease) else {
+            return .linkRevoked
+        }
+        linkProofs[dispatchID] = linkProof
         if let pair, bridge.turnBudget.effectiveLimit() > 0 {
             let cause: AgentSessionLinkTurnBudgetCause = switch causeKind {
             case .send: .directSend(idempotencyKey: idempotencyKey)
@@ -86,14 +74,13 @@ enum AgentSessionLinkTurnBudgetWiring {
             }
             switch await bridge.turnBudget.spendTurn(
                 pair: pair,
-                logicalDispatchID: debitBox.dispatchID,
+                logicalDispatchID: dispatchID,
                 cause: cause
             ) {
             case .unlimited:
                 break
-            case let .debited(debit):
-                debitBox.record(debit)
-                registerPaidDirectTransaction(debitBox.dispatchID)
+            case .debited:
+                registerPaidDirectTransaction(dispatchID)
             case .exhausted:
                 return .turnBudgetExhausted
             case .deletedSession:
@@ -113,12 +100,17 @@ enum AgentSessionLinkTurnBudgetWiring {
     }
 
     private static var paidDirectTransactionIDs: Set<String> = []
+    /// Held from the commit until the transaction returns, so a removal in between is seen.
+    private static var linkProofs: [String: DomainAgentSessionLinkCommitAuthorization] = [:]
 
     static func registerPaidDirectTransaction(_ dispatchID: String) {
         paidDirectTransactionIDs.insert(dispatchID)
     }
 
+    /// Forgets a finished transaction, paid or not. Call before its reservation is settled: after
+    /// that a retry may reuse the same dispatch ID.
     static func unregisterPaidDirectTransaction(_ dispatchID: String) {
+        linkProofs[dispatchID] = nil
         paidDirectTransactionIDs.remove(dispatchID)
     }
 
@@ -134,13 +126,20 @@ enum AgentSessionLinkTurnBudgetWiring {
         return paidDirectTransactionIDs.contains(dispatchID)
     }
 
-    /// Returns the accurate refusal reason when an unpaid direct transaction is blocked at local
-    /// release: distinguishes storage unavailability, known pair exhaustion, and a newly-enabled
-    /// policy (retryable `.targetBusy` so an unheld pair is never misreported as exhausted).
+    /// The last check before a direct transaction writes its row. Refuses one whose link was removed
+    /// after the commit. Otherwise returns the accurate refusal reason when an unpaid transaction is
+    /// blocked at local release: distinguishes storage unavailability, known pair exhaustion, and a
+    /// newly-enabled policy (retryable `.targetBusy` so an unheld pair is never misreported as
+    /// exhausted).
     static func directLocalReleaseFailure(
         dispatchID: String?,
         pair: DomainAgentSessionLinkPairKey? = nil
     ) -> AgentSessionLinkSendFailure? {
+        if let linkProof = dispatchID.flatMap({ linkProofs[$0] }),
+           (try? linkProof.withAuthorization { true }) != true
+        {
+            return .linkRevoked
+        }
         guard !permitsDirectLocalRelease(dispatchID: dispatchID) else { return nil }
         let budget = AgentSessionLinkRuntimeBridge.shared.turnBudget
         if budget.isStorageUnavailable {

@@ -7,6 +7,8 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+@testable import RepoPromptFoundation
+import RepoPromptHTTPProviders
 @testable import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import XCTest
@@ -215,9 +217,9 @@ final class ProviderFeatureSwitchTests: XCTestCase {
     func testAvailabilityChecksOnlyProvidersThatAreOn() {
         let devinChecks = Counter()
         let backendChecks = Counter()
-        func detect(_ evidence: [OptionalFeature: Bool]) -> AgentModelCatalog.AvailabilityContext {
+        func detect(_ on: Set<OptionalFeature>) -> AgentModelCatalog.AvailabilityContext {
             .detect(
-                features: OptionalFeatureSnapshot(evidence: evidence),
+                features: OptionalFeatureSnapshot(stored: everyProvider(false).merging(on.map { ($0, true) }) { $1 }),
                 isDevinInstalled: {
                     devinChecks.add()
                     return true
@@ -228,14 +230,14 @@ final class ProviderFeatureSwitchTests: XCTestCase {
                 }
             )
         }
-        let off = detect([:])
+        let off = detect([])
         XCTAssertFalse(off.openCodeAvailable || off.devinAvailable || off.zaiConfigured || off.kimiConfigured)
         XCTAssertFalse(off.customClaudeCompatibleConfigured)
         XCTAssertTrue(off.claudeCodeAvailable && off.codexAvailable)
         XCTAssertEqual(devinChecks.value, 0)
         XCTAssertEqual(backendChecks.value, 0)
 
-        let on = detect([.openCode: true, .devin: true, .compatibleBackends: true])
+        let on = detect([.openCode, .devin, .compatibleBackends])
         XCTAssertTrue(on.openCodeAvailable && on.devinAvailable && on.zaiConfigured && on.kimiConfigured)
         XCTAssertTrue(on.customClaudeCompatibleConfigured)
         XCTAssertEqual(devinChecks.value, 1)
@@ -246,10 +248,9 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         let everything = AgentProviderKind.allCases.reduce(AgentModelCatalog.AvailabilityContext.none) {
             $0.assumingAvailable($1)
         }
-        let everyProvider = Dictionary(uniqueKeysWithValues: OptionalFeature.allCases.map { ($0, true) })
-        XCTAssertEqual(everything.masked(by: OptionalFeatureSnapshot(evidence: everyProvider)), everything)
+        XCTAssertEqual(everything.masked(by: OptionalFeatureSnapshot(stored: everyProvider(true))), everything)
 
-        let masked = everything.masked(by: OptionalFeatureSnapshot())
+        let masked = everything.masked(by: OptionalFeatureSnapshot(stored: everyProvider(false)))
         for agent in AgentProviderKind.allCases {
             XCTAssertEqual(
                 AgentModelCatalog.isAgentAvailable(agent, availability: masked),
@@ -277,6 +278,32 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             availability: .none.assumingAvailable(.claudeCode)
         )
         XCTAssertEqual(replaced.agent, .claudeCode)
+    }
+
+    func testRolePinnedToAnOffProviderIsRefusedByName() throws {
+        let store = GlobalSettingsStore.shared
+        let role = AgentModelCatalog.TaskLabelKind.explore
+        let savedPins = store.mcpAgentRoleOverrides(scope: .global)
+        defer { store.updateMCPAgentRoleOverrides(savedPins, scope: .global, commit: true) }
+        MCPAgentRoleDefaultsService.setSelection(.init(agent: .cursor, modelRaw: "pinned-model"), for: role, scope: .global)
+        let pins = store.mcpAgentRoleOverrides(scope: .global)
+        turn(.cursor, on: false)
+        let message = try XCTUnwrap(AgentProviderKind.cursor.switchedOffMessage)
+
+        // With and without another agent that could serve as the recommended default.
+        for availability in [AgentModelCatalog.AvailabilityContext.none, .none.assumingAvailable(.claudeCode)] {
+            for modelID in [role.rawValue, "cursor:pinned-model"] {
+                XCTAssertThrowsError(try AgentMCPSelectionResolver.resolve(modelID: modelID, availability: availability)) { error in
+                    guard case let MCPError.invalidParams(detail) = error else { return XCTFail("\(error)") }
+                    XCTAssertEqual(detail, message)
+                }
+            }
+        }
+        let resolution = try XCTUnwrap(MCPAgentRoleDefaultsService.effectiveSelection(
+            for: role, availability: .none.assumingAvailable(.claudeCode)
+        ))
+        XCTAssertEqual(resolution.pinState.message, message, "Settings must not promise another provider")
+        XCTAssertEqual(store.mcpAgentRoleOverrides(scope: .global), pins)
     }
 
     // MARK: - Settings tool
@@ -329,47 +356,6 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
     }
 
-    func testLockedKeychainSavesNothingAndBehavesAsOn() async throws {
-        let features: Set<OptionalFeature> = [.openRouter, .azure, .otherHTTP]
-        let settings = try makeSettings(undecided: features)
-        for account in [.openRouterAPI, .azureAPI] + Self.otherHTTPAccounts {
-            settings.storage.getErrors[account] = .interactionNotAllowed
-        }
-        await settings.model.loadAllKeys()
-        for feature in features {
-            XCTAssertNil(settings.store.storedFeatureChoice(feature), "\(feature)")
-            XCTAssertTrue(settings.store.optionalFeatures().isOn(feature), "\(feature)")
-        }
-    }
-
-    func testOtherHTTPIsSavedOffOnlyWhenEveryKeyIsAbsent() async throws {
-        let oneUnreadable = try makeSettings(undecided: [.otherHTTP])
-        oneUnreadable.storage.getErrors[.groqAPI] = .interactionNotAllowed
-        await oneUnreadable.model.loadAllKeys()
-        XCTAssertNil(oneUnreadable.store.storedFeatureChoice(.otherHTTP))
-        XCTAssertTrue(oneUnreadable.store.optionalFeatures().isOn(.otherHTTP))
-
-        let allAbsent = try makeSettings(undecided: [.openRouter, .azure, .otherHTTP])
-        await allAbsent.model.loadAllKeys()
-        for feature in [OptionalFeature.openRouter, .azure, .otherHTTP] {
-            XCTAssertEqual(allAbsent.store.storedFeatureChoice(feature), false, "\(feature)")
-        }
-
-        let oneFound = try makeSettings(undecided: [.otherHTTP], values: [.ollamaURL: "http://ollama.test"])
-        await oneFound.model.loadAllKeys()
-        XCTAssertEqual(oneFound.store.storedFeatureChoice(.otherHTTP), true)
-        XCTAssertEqual(oneFound.model.ollamaURL, "http://ollama.test")
-        XCTAssertEqual(oneFound.reads().filter { $0 == .ollamaURL }.count, 1)
-    }
-
-    /// Applied directly, because loading a found OpenRouter key would fetch its models.
-    func testStoredKeyKeepsItsProviderOn() throws {
-        let settings = try makeSettings(undecided: [.openRouter])
-        settings.model.applyStoredCredentials([.openRouter: .found("key")])
-        XCTAssertEqual(settings.store.storedFeatureChoice(.openRouter), true)
-        XCTAssertEqual(settings.model.openRouterApiKey, "key")
-    }
-
     func testGLMKeepsWorkingWhileOtherHTTPIsOff() async throws {
         let settings = try makeSettings(on: [.compatibleBackends], values: [.zAIAPI: "zai-key"])
         ClaudeCodeGLMIntegration.setConfigured(false)
@@ -415,6 +401,27 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertEqual(settings.model.ollamaURL, "http://ollama.test")
     }
 
+    func testSwitchingAzureOffDropsARunningDeploymentLookup() async throws {
+        let configuration = try AzureOpenAIConfiguration(
+            baseURL: XCTUnwrap(URL(string: "https://azure.test")), apiKey: "key", apiVersion: "2025-04-01-preview"
+        )
+        let json = try XCTUnwrap(String(data: JSONEncoder().encode(configuration), encoding: .utf8))
+        let settings = try makeSettings(on: [.azure], values: [.azureAPI: json])
+        await settings.model.loadAllKeys()
+        XCTAssertTrue(settings.model.isAzureKeyValid)
+        let client = HeldAzureClient()
+        let lookup = Task { await settings.model.updateAzureModels(httpClient: client) }
+        settings.model.azureModelsTask = lookup
+        await fulfillment(of: [client.started], timeout: 5)
+
+        settings.store.setFeatures([.azure: false])
+        settings.model.applyProviderSwitches()
+        XCTAssertTrue(lookup.isCancelled)
+        client.answer.finish()
+        await lookup.value
+        XCTAssertEqual(settings.model.availableAzureModels, AzureOpenAIProvider.defaultModelDescriptors)
+    }
+
     func testSwitchingOffKeepsConnectedFlags() throws {
         let flags = ["OpenCodeCLIConnected", "CursorCLIConnected", "GrokBuildCLIConnected"]
         preserveDefaults(flags)
@@ -449,23 +456,93 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertFalse(settings.reads().contains(.groqAPI))
     }
 
-    func testDevinIsLookedForUnlessItWasSwitchedOff() throws {
+    func testTurningOnACompatibleBackendTurnsItsProviderOn() throws {
+        preserveDefaults([ClaudeCodeCompatibleBackendStore.configsDefaultsKey])
+        let settings = try makeSettings()
+        var backend = ClaudeCodeCompatibleBackendID.custom.defaultPreset
+        backend.isEnabled = false
+        settings.model.saveCompatibleBackendConfig(backend)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), false)
+
+        backend.isEnabled = true
+        settings.model.saveCompatibleBackendConfig(backend)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), true)
+
+        // Later edits must not undo a switch the user turned off in the list.
+        settings.store.setFeatures([.compatibleBackends: false])
+        backend.displayName = "Renamed"
+        settings.model.saveCompatibleBackendConfig(backend)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), false)
+    }
+
+    func testSetupOffersOnlyInstalledProviders() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("setup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for (name, permissions) in [("cursor-agent", 0o755), ("devin", 0o755), ("grok", 0o644)] {
+            let file = directory.appendingPathComponent(name)
+            try Data("#!/bin/sh\n".utf8).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: file.path)
+        }
+        XCTAssertEqual(
+            AgentOnboardingWizardViewModel.installedProviders(environment: ["PATH": directory.path], additionalPaths: []),
+            [.cursor, .devin]
+        )
+    }
+
+    func testDevinIsLookedForOnlyWhileOn() throws {
         let diskChecks = Counter()
         let installed: @MainActor () -> Bool = {
             diskChecks.add()
             return true
         }
-        let off = try makeSettings(devinInstalled: installed)
+        _ = try makeSettings(devinInstalled: installed)
         XCTAssertEqual(diskChecks.value, 0)
-        XCTAssertFalse(off.store.optionalFeatures().isOn(.devin))
-
-        let undecided = try makeSettings(undecided: [.devin], devinInstalled: installed)
+        _ = try makeSettings(on: [.devin], devinInstalled: installed)
         XCTAssertEqual(diskChecks.value, 1)
-        XCTAssertTrue(undecided.store.optionalFeatures().isOn(.devin))
-        XCTAssertNil(undecided.store.storedFeatureChoice(.devin))
+    }
+
+    func testEnablingACompatibleBackendTurnsTheFamilyOn() throws {
+        let configKey = ClaudeCodeCompatibleBackendStore.configsDefaultsKey
+        preserveDefaults([configKey])
+        UserDefaults.standard.removeObject(forKey: configKey)
+        let settings = try makeSettings()
+        var config = settings.model.compatibleBackendConfig(for: .custom)
+        XCTAssertFalse(config.isEnabled)
+
+        config.displayName = "Mine"
+        settings.model.saveCompatibleBackendConfig(config)
+        XCTAssertFalse(settings.store.optionalFeatures().isOn(.compatibleBackends), "Editing is not enabling")
+
+        config.isEnabled = true
+        settings.model.saveCompatibleBackendConfig(config)
+        XCTAssertTrue(settings.store.optionalFeatures().isOn(.compatibleBackends))
     }
 
     // MARK: - Fixtures
+
+    /// Answers with one deployment, even when the lookup was cancelled meanwhile.
+    private final class HeldAzureClient: RepoPromptFoundation.HTTPClient, @unchecked Sendable {
+        let started = XCTestExpectation(description: "lookup starts")
+        let answer: AsyncStream<Void>.Continuation
+        private let answered: AsyncStream<Void>
+
+        init() {
+            (answered, answer) = AsyncStream<Void>.makeStream()
+        }
+
+        func data(for request: URLRequest) async throws -> RepoPromptFoundation.HTTPResponse {
+            started.fulfill()
+            for await _ in answered {}
+            let url = try XCTUnwrap(request.url)
+            let http = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return RepoPromptFoundation.HTTPResponse(data: Data(#"{"data":[{"id":"late","model":"gpt-4o","status":"succeeded"}]}"#.utf8), http: http)
+        }
+
+        func bytes(for _: URLRequest) async throws -> (bytes: URLSession.AsyncBytes, http: HTTPURLResponse) {
+            throw CancellationError()
+        }
+    }
 
     private static let otherHTTPAccounts: [SecureStorageAccount] = [
         .ollamaURL, .deepSeekAPI, .fireworksAPI, .grokAPI, .groqAPI, .zAIAPI
@@ -481,10 +558,9 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
     }
 
-    /// Every provider is switched off unless it is listed. An undecided provider has no saved choice.
+    /// Every provider is switched off unless it is listed.
     private func makeSettings(
         on: Set<OptionalFeature> = [],
-        undecided: Set<OptionalFeature> = [],
         values: [SecureStorageAccount: String] = [:],
         devinInstalled: @escaping @MainActor () -> Bool = { false }
     ) throws -> Settings {
@@ -497,7 +573,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "CustomProviderConfig")
 
         let (store, cleanup) = try makeStore()
-        store.setFeatures(everyProvider(false).filter { !undecided.contains($0.key) }.merging(on.map { ($0, true) }) { $1 })
+        store.setFeatures(everyProvider(false).merging(on.map { ($0, true) }) { $1 })
         let storage = TestSecureStorageBackend(values: values)
         let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
         let model = APISettingsViewModel(

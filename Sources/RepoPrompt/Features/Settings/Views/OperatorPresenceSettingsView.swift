@@ -1,17 +1,22 @@
 import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptSettingsUI
 import SwiftUI
 
 /// Operator Presence settings. Agent Mode Overview shows only a summary row that links here.
 struct OperatorPresenceSettingsView: View {
-    @AppStorage(SettingKeys.agentModeOperatorPresenceEnabled) private(set) var enabled = false
+    @ObservedObject private var settings = GlobalSettingsStore.shared
     @AppStorage(SettingKeys.agentModeOperatorPresenceAutoHereOnFocus) private(set) var autoHereOnFocus = false
     @AppStorage(OperatorPresencePreferences.scopeKey) private(set) var scope = OperatorPresencePreferences.Scope.overseersAndOptedIn
     @AppStorage(OperatorPresencePreferences.inactivityKey) private(set) var storedMinutes = OperatorPresencePreferences.defaultInactivityMinutes
     @AppStorage(OperatorPresencePreferences.announcesAwayKey) private(set) var announcesAway = false
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
+
+    var enabled: Bool {
+        settings.optionalFeatures().isOn(.operatorPresence)
+    }
 
     var body: some View {
         ScrollView {
@@ -39,7 +44,9 @@ struct OperatorPresenceSettingsView: View {
 
     private var preferenceControls: some View {
         VStack(alignment: .leading, spacing: fontPreset.scaledClamped(10, max: 15)) {
-            Toggle("Enable Operator Presence", isOn: $enabled)
+            Toggle("Enable Operator Presence", isOn: Binding(
+                get: { enabled }, set: { settings.setFeatures([.operatorPresence: $0]) }
+            ))
             Group {
                 Picker("Presence-aware chats", selection: $scope) {
                     Text("Overseers + opted-in chats").tag(OperatorPresencePreferences.Scope.overseersAndOptedIn)

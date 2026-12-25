@@ -4445,7 +4445,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
 
     /// On an independent host, stopping the old process uses up its registration. If no new one can be
     /// installed, the turn is refused and handed back; a new one that could not be armed still sends.
-    /// A newer draft is never mixed with the refused message: that message keeps its row and files.
+    /// The refused message goes above a newer draft, and both keep their files.
     func testClaudeTurnIsHandedBackOnlyWhenAReplacementHasNoRegistrationLeft() async throws {
         #if DEBUG
             for (registrationRemains, hasNewerDraft) in [(false, false), (false, true), (true, false)] {
@@ -4542,20 +4542,16 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                         XCTAssertEqual(userRows, [row.id])
                     } else {
                         XCTAssertTrue(sent.isEmpty)
-                        if hasNewerDraft {
-                            let kept = try XCTUnwrap(session.items.first { $0.id == row.id })
-                            XCTAssertEqual(userRows, [row.id])
-                            XCTAssertEqual(kept.attachments, row.attachments, "the refused message keeps its own files")
-                            XCTAssertEqual(kept.taggedFileAttachments, row.taggedFileAttachments)
-                            XCTAssertEqual(session.draftText, "newer draft")
-                            XCTAssertEqual(session.pendingFileAttachments, [newerImage])
-                            XCTAssertEqual(session.pendingTaggedFileAttachments, [newerFile])
-                        } else {
-                            XCTAssertTrue(userRows.isEmpty, "a message that never went out is not shown as sent")
-                            XCTAssertEqual(session.draftText, row.text)
-                            XCTAssertEqual(session.pendingFileAttachments, row.attachments)
-                            XCTAssertEqual(session.pendingTaggedFileAttachments, row.taggedFileAttachments)
-                        }
+                        XCTAssertTrue(userRows.isEmpty, "a message that never went out is not shown as sent")
+                        XCTAssertEqual(session.draftText, hasNewerDraft ? "unsent turn\nnewer draft" : row.text)
+                        XCTAssertEqual(
+                            Set(session.pendingFileAttachments.map(\.id)),
+                            Set((row.attachments + (hasNewerDraft ? [newerImage] : [])).map(\.id))
+                        )
+                        XCTAssertEqual(
+                            Set(session.pendingTaggedFileAttachments.map(\.id)),
+                            Set((row.taggedFileAttachments + (hasNewerDraft ? [newerFile] : [])).map(\.id))
+                        )
                         XCTAssertEqual(session.runState, .failed)
                         XCTAssertTrue(session.items.contains { $0.kind == .error && $0.text.contains("[route:unavailable]") })
                     }
@@ -7424,7 +7420,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         let queueID = UUID()
         session.codexFallbackQueue.append(.init(
             id: queueID, providerText: "queued ordinary successor", attachments: [], taggedFileAttachments: [],
-            model: nil, reasoningEffort: nil, serviceTier: nil, autoEffortApplied: false,
+            model: nil, reasoningEffort: nil, serviceTier: nil,
             attachmentReservationID: nil, optimisticUserItemID: nil, draftText: "queued ordinary successor",
             origin: .manual, fallbackReason: .activeWithoutAuthoritativeIdentity,
             originThreadID: reference.conversationID, originControllerInstanceID: ObjectIdentifier(fixture.controller),
@@ -7482,7 +7478,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         let queueID = UUID()
         session.codexFallbackQueue.append(.init(
             id: queueID, providerText: queuedText, attachments: [], taggedFileAttachments: [taggedFile],
-            model: nil, reasoningEffort: nil, serviceTier: nil, autoEffortApplied: false,
+            model: nil, reasoningEffort: nil, serviceTier: nil,
             attachmentReservationID: nil, optimisticUserItemID: optimisticItem.id, draftText: queuedText,
             origin: .manual, fallbackReason: .activeWithoutAuthoritativeIdentity,
             originThreadID: reference.conversationID, originControllerInstanceID: ObjectIdentifier(fixture.controller),

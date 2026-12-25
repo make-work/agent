@@ -47,7 +47,7 @@ package struct MCPServerExecutionFailure {
             errorMetadata = [:]
         case MCPToolDispatchAdmissionError.windowTerminal:
             code = "tool_execution_window_terminal"
-            message = "The selected window is closing or no longer owns this tool catalog."
+            message = "The selected window is closing, no longer owns this tool catalog, or switched workspaces before the call ran."
             outcome = "windowTerminal"
             shouldForceDisconnect = false
             errorMetadata = [:]

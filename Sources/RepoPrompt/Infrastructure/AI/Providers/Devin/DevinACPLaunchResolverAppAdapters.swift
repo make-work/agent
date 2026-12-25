@@ -43,8 +43,7 @@ extension DevinACPLaunchResolver {
             supplementalPathProvider: {
                 CLILaunchProfiles.providerSpecificPathsSupplementedWithNativeDefaults($0)
             },
-            environmentFilter: ProviderEnvironmentFiltering.cliFilter(for: .devin),
-            failureRecorder: { _, _ in }
+            environmentFilter: ProviderEnvironmentFiltering.cliFilter(for: .devin)
         )
     }
 }

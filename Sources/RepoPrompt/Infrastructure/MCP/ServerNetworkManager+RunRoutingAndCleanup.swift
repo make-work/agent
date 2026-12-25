@@ -55,15 +55,7 @@ extension ServerNetworkManager {
             await debugSuspendConfirmOrFenceIfNeeded()
         #endif
 
-        let connectionID = await MainActor.run { () -> UUID? in
-            let bindings: MCPRunRouteBindings? = if let registration { registration.routeOwner?.runRouteBindings }
-            else { WindowStatesManager.shared.window(withID: windowID)?.mcpServer.runRouteBindings }
-            guard let bindings, let connectionID = bindings.connectionIDByRunID[runID],
-                  bindings.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID)
-            else { return nil }
-            return connectionID
-        }
-
+        let connectionID = currentRunConnectionID(runID: runID, windowID: windowID, tabID: tabID, registration: registration)
         guard registration.map(ownsRunRegistration) ?? true else { return .revocationFenced }
         if let connectionID,
            let actorSnapshot = authoritativeRunRouteActorSnapshot(
@@ -73,13 +65,7 @@ extension ServerNetworkManager {
                tabID: tabID
            )
         {
-            let mappingIsStillCurrent = await MainActor.run {
-                let bindings: MCPRunRouteBindings? = if let registration { registration.routeOwner?.runRouteBindings }
-                else { WindowStatesManager.shared.window(withID: windowID)?.mcpServer.runRouteBindings }
-                return bindings?.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID) == true
-            }
-            guard registration.map(ownsRunRegistration) ?? true else { return .revocationFenced }
-            if mappingIsStillCurrent,
+            if currentRunConnectionID(runID: runID, windowID: windowID, tabID: tabID, registration: registration) == connectionID,
                let revalidatedActorSnapshot = authoritativeRunRouteActorSnapshot(
                    runID: runID,
                    connectionID: connectionID,
@@ -379,11 +365,9 @@ extension ServerNetworkManager {
         if let receipt = runPolicyStateByRunID[runID]?.cleanupReceipt, let routeOwner = receipt.routeOwner {
             guard ownsRunRegistration(receipt), explicitWindowID == nil || explicitWindowID == receipt.routeID,
                   runCleanupOwnershipByConnectionID[connectionID]?.policyID == receipt.policyID else { return false }
-            let mapped = await MainActor.run {
-                routeOwner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
-                    && routeOwner.runRouteBindings.cleanupOwnership(for: connectionID)?.policyID == receipt.policyID
-            }
-            guard mapped, ownsRunRegistration(receipt) else { return false }
+            guard routeOwner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID),
+                  routeOwner.runRouteBindings.cleanupOwnership(for: connectionID)?.policyID == receipt.policyID
+            else { return false }
             if signalRouting, let generation = receipt.routingWaitGeneration {
                 await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
             }
@@ -405,15 +389,7 @@ extension ServerNetworkManager {
 
         // Fast path: if this connection is already mapped to this run in this window,
         // avoid re-registering and re-binding on every tool call.
-        let alreadyMapped = await MainActor.run { () -> Bool in
-            guard let window = WindowStatesManager.shared.window(withID: windowID) else {
-                return false
-            }
-            let mappedRun = window.mcpServer.runRouteBindings.connectionIDToRunID[connectionID]
-            let mappedConnection = window.mcpServer.runRouteBindings.connectionID(forRunID: runID)
-            return mappedRun == runID && mappedConnection == connectionID
-        }
-        if alreadyMapped {
+        if Self.runRouteBindings(windowID: windowID, registration: nil)?.connectionID(forRunID: runID) == connectionID {
             if signalRouting {
                 await MCPRoutingWaiter.notifyRouted(runID: runID)
             }

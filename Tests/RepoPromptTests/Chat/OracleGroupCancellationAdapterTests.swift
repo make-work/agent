@@ -824,7 +824,6 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         )
         let profile = AgentModelsSettingsProfile(planningModelRaw: AIModel.gpt54.rawValue)
         let snapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: [preset],
             modelPresetsExposed: true,
@@ -1267,7 +1266,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let preset = try ModelPreset(name: "Successor fence roster", modelStrings: [AIModel.gpt54Mini.rawValue, AIModel.gpt54.rawValue])
         let profile = AgentModelsSettingsProfile(planningModelRaw: AIModel.gpt54Mini.rawValue)
         let selection = OracleSelectionSnapshot(
-            origin: .mcp, agentModelsProfile: profile, modelPresets: [preset], modelPresetsExposed: true,
+            agentModelsProfile: profile, modelPresets: [preset], modelPresetsExposed: true,
             modelPresetsTemporarilyDisabled: false, chatPresets: ChatPreset.BuiltIn.all(),
             defaultChatPresets: [.chat: ChatPreset.BuiltIn.chat, .plan: ChatPreset.BuiltIn.plan, .review: ChatPreset.BuiltIn.review]
         )
@@ -1405,7 +1404,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let preset = try ModelPreset(name: "Catalog fence roster", modelStrings: [AIModel.gpt54Mini.rawValue, AIModel.gpt54.rawValue])
         let profile = AgentModelsSettingsProfile(planningModelRaw: AIModel.gpt54Mini.rawValue)
         let selection = OracleSelectionSnapshot(
-            origin: .mcp, agentModelsProfile: profile, modelPresets: [preset], modelPresetsExposed: true,
+            agentModelsProfile: profile, modelPresets: [preset], modelPresetsExposed: true,
             modelPresetsTemporarilyDisabled: false, chatPresets: ChatPreset.BuiltIn.all(),
             defaultChatPresets: [.chat: ChatPreset.BuiltIn.chat, .plan: ChatPreset.BuiltIn.plan, .review: ChatPreset.BuiltIn.review]
         )

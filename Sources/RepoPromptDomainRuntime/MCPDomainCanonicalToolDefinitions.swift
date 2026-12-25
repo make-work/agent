@@ -1479,10 +1479,6 @@ package enum MCPDomainCanonicalToolDefinitions {
         var description = definition.description
 
         if definition.name == MCPWindowToolName.agentRun {
-            let routerDescription = "When the app-global Model Router is enabled, new starts that omit `model_id` or use a role label are routed across the configured subagent targets. A compound `model_id` or explicit `model_parameters` remains an exact pin and bypasses routing."
-            if !description.contains(routerDescription) {
-                description += "\n\n\(routerDescription)"
-            }
             let residentDescription = " For resident app-owned top-level sessions, use steer with wait=false, poll, and agent_manage.get_log without capture. For an unrelated target under a Manage link, steer forwards only op, session_id, message, idempotency_key, and literal wait=false to agent_session_link steer; all other arguments are refused without delivery."
             if !description.contains(residentDescription) {
                 description += residentDescription
@@ -1503,10 +1499,6 @@ package enum MCPDomainCanonicalToolDefinitions {
         }
 
         if definition.name == MCPWindowToolName.agentExplore {
-            let routerDescription = "When the app-global Model Router is enabled, each new explore child is routed across the configured subagent targets."
-            if !description.contains(routerDescription) {
-                description += "\n\n\(routerDescription)"
-            }
             description = description.replacingOccurrences(
                 of: "- `wait`: Block until the first referenced explore run finishes or needs input. `timeout=0` behaves like poll.",
                 with: "- `wait`: Block until the first referenced explore run finishes or needs input. Omit `timeout` for the \(phrase); use shorter waits for closer supervision or longer waits for well-scoped independent work. `timeout=0` behaves like poll."

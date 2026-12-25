@@ -3,7 +3,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptWorkspaceCore
 
-package struct StoredSelection: Codable, Equatable, Hashable {
+package struct StoredSelection: Codable, Equatable, Hashable, Sendable {
     package let selectedPaths: [String]
     package let manualCodemapPaths: [String]
     package let slices: [String: [LineRange]]

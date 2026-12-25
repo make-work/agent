@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// An admitted send is visible immediately, while routing/worktree preparation runs.
+/// An admitted send is visible immediately, while session/worktree preparation runs.
 /// This is deliberately not a transcript item: it has not reached the agent yet.
 struct AgentPendingComposerSubmissionView: View {
     @ObservedObject var composerUI: AgentComposerUIStore
@@ -16,7 +16,7 @@ struct AgentPendingComposerSubmissionView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(pending.isChoosingWorkflow ? "Sending… Choosing workflow" : composerUI.props.isRoutingFreshTask ? "Sending… Choosing model and effort" : "Sending… Preparing agent")
+                    Text("Sending… Preparing agent")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()

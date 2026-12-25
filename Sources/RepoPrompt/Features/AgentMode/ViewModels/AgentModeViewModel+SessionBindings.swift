@@ -87,7 +87,7 @@ extension AgentModeViewModel {
             return
         }
 
-        guard let session = session(for: tabID, createIfNeeded: false) else {
+        guard let session = session(for: tabID, createIfNeeded: draftRuntime.hasUnshownText(for: tabID)) else {
             if workspaceSwitchInFlight,
                !allowDuringWorkspaceSwitch,
                workspaceManager?.composeTab(with: tabID) == nil
@@ -270,7 +270,9 @@ extension AgentModeViewModel {
                 agentKind: newSession.selectedAgent
             ).rawValue
         }
-        draftRuntime.movePendingDraft(to: newSession)
+        if let draft = tabDraftText.removeValue(forKey: tabID) {
+            newSession.draftText = draft
+        }
         return newSession
     }
 

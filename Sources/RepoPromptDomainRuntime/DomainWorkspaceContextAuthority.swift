@@ -498,6 +498,18 @@ actor DomainWorkspaceContextAuthority {
         func testSetAfterConflictRefreshRead(_ hook: (@Sendable (UUID) async -> Void)?) {
             testAfterConflictRefreshRead = hook
         }
+
+        private var testAfterCatalogReloadRead: (@Sendable () async -> Void)?
+
+        func testSetAfterCatalogReloadRead(_ hook: (@Sendable () async -> Void)?) {
+            testAfterCatalogReloadRead = hook
+        }
+
+        private var testAfterDeletePersistence: (@Sendable () async -> Void)?
+
+        func testSetAfterDeletePersistence(_ hook: (@Sendable () async -> Void)?) {
+            testAfterDeletePersistence = hook
+        }
     #endif
 
     private enum DirtyExternalRebaseResult {
@@ -1605,8 +1617,16 @@ actor DomainWorkspaceContextAuthority {
         let catalogChanged = observedCatalogRevision.map { $0 != loadedCatalogRevision }
             ?? (catalogRevision != 0)
         if catalogChanged || !health.acceptsMutations {
+            let revisionBeforeRead = catalogRevision
             let durableCatalog = await persistence.bootstrap()
+            #if DEBUG
+                await testAfterCatalogReloadRead?()
+            #endif
             guard !Task.isCancelled else { return .recoveryPending }
+            // Another reload or a commit here got past this read while it ran. Applying it could bring back
+            // a deleted workspace, so drop all of it; whatever is still missing makes the next reload read again.
+            guard catalogRevision == revisionBeforeRead || durableCatalog.catalogRevision >= catalogRevision
+            else { return .changed }
             let previousHealth = health
             health = durableCatalog.health
             catalogRevision = max(catalogRevision, durableCatalog.catalogRevision)
@@ -2535,8 +2555,8 @@ actor DomainWorkspaceContextAuthority {
                 operation: recorded,
                 now: recorded.recordedAt
             )
-            catalogRevision = persisted.catalogRevision
-            if catalogRevision == loadedCatalogRevision &+ 1 { loadedCatalogRevision = catalogRevision }
+            catalogRevision = max(catalogRevision, persisted.catalogRevision)
+            if persisted.catalogRevision == loadedCatalogRevision &+ 1 { loadedCatalogRevision = persisted.catalogRevision }
             let record = WorkspaceRecord(
                 document: document,
                 savedDigest: persisted.journal.savedDigest,
@@ -2657,10 +2677,14 @@ actor DomainWorkspaceContextAuthority {
                 operation: operation,
                 now: operation.recordedAt
             )
-            removeCanonicalRecord(workspaceID)
+            #if DEBUG
+                await testAfterDeletePersistence?()
+            #endif
+            // A reload may already have found this deletion on disk and announced it.
+            let isUnannounced = removeCanonicalRecord(workspaceID) != nil
             deletedWorkspaceIDs.insert(workspaceID)
-            catalogRevision = deleted.catalogRevision
-            if catalogRevision == loadedCatalogRevision &+ 1 { loadedCatalogRevision = catalogRevision }
+            catalogRevision = max(catalogRevision, deleted.catalogRevision)
+            if deleted.catalogRevision == loadedCatalogRevision &+ 1 { loadedCatalogRevision = deleted.catalogRevision }
             let cleanupDiagnostic = deleted.tombstone.operation.diagnostic
             let outcome = DomainCommandOutcome(
                 operationID: envelope.operationID,
@@ -2677,15 +2701,17 @@ actor DomainWorkspaceContextAuthority {
                 outcome: outcome,
                 resultingWorkspaceID: operation.resultingWorkspaceID
             ))
-            publish(
-                kind: .workspaceDeleted,
-                workspaceID: workspaceID,
-                contextID: nil,
-                operationID: envelope.operationID,
-                origin: envelope.origin,
-                revisions: nil,
-                diagnostic: cleanupDiagnostic
-            )
+            if isUnannounced {
+                publish(
+                    kind: .workspaceDeleted,
+                    workspaceID: workspaceID,
+                    contextID: nil,
+                    operationID: envelope.operationID,
+                    origin: envelope.origin,
+                    revisions: nil,
+                    diagnostic: cleanupDiagnostic
+                )
+            }
             recordMetric(envelope: envelope, outcome: outcome, byteCount: 0)
             return outcome
         } catch let error as DomainPersistenceError {

@@ -69,7 +69,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         try XCTUnwrap(window.scope.sessions[sent]).draftText = ""
         window.drafts.store(tabID: cleared, text: "")
         window.scope.removeSession(tabID: deleted)
-        window.drafts.discardDraft(tabID: deleted)
+        window.drafts.unsentTextStore.discard(deleted, in: workspaceID)
         await window.save()
         XCTAssertEqual(try saved(), [:])
     }
@@ -83,12 +83,26 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         window.drafts.pendingTabDrafts = [:]
         window.drafts.openUnsentText(in: nil, workflow: { _ in nil }, locate: { nil })
         await window.save()
-        XCTAssertEqual(try saved()[tabID]?.text, "Draft")
+        XCTAssertEqual(try saved()[tabID], ["Draft"])
 
         await open(window)?.value
-        let session = window.addSession(tabID)
+        let session = window.addSession(tabID, isBound: true, isLoaded: false)
         window.drafts.takeUnsentText(for: session)
-        XCTAssertEqual(session.draftText, "Draft")
+        window.drafts.store(tabID: tabID, text: "New")
+        await window.save()
+        XCTAssertEqual(try saved()[tabID], ["Draft", "New"], "Typing before the text is back must not replace it")
+        window.finishLoading(session)
+        XCTAssertEqual(session.draftText, "Draft\nNew")
+    }
+
+    func testRetryingAWorkspaceSwitchDoesNotDoubleItsText() async throws {
+        let tabID = UUID()
+        let window = Window(AgentUnsentTextStore())
+        await open(window)?.value
+        window.drafts.store(tabID: tabID, text: "Draft")
+        await open(window)?.value
+        await window.save()
+        XCTAssertEqual(try saved()[tabID], ["Draft"])
     }
 
     func testAWindowThatNeverOpensATabLeavesItsTextToTheOneThatDoes() async throws {
@@ -103,7 +117,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertEqual(session.draftText, "Draft")
     }
 
-    func testATabShownInAnotherWindowIsNeitherCopiedNorOverwritten() async throws {
+    func testTwoWindowsNeverReplaceEachOthersText() async throws {
         let tabID = UUID()
         try write([tabID: "Draft"])
         let store = AgentUnsentTextStore()
@@ -113,14 +127,18 @@ final class AgentUnsentTextStoreTests: XCTestCase {
             activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }
         ))
         await open(first)?.value
-        XCTAssertEqual(shown.draftText, "Draft")
-
         let other = second.addSession(tabID)
         await open(second)?.value
-        XCTAssertEqual(other.draftText, "")
-        second.drafts.store(tabID: tabID, text: "Other")
+        XCTAssertEqual([shown.draftText, other.draftText], ["Draft", ""], "Only one window shows it")
+
+        first.drafts.store(tabID: tabID, text: "")
+        second.drafts.store(tabID: tabID, text: "Second")
+        first.drafts.store(tabID: tabID, text: "First")
         await second.save()
-        XCTAssertEqual(try saved()[tabID]?.text, "Draft")
+        XCTAssertEqual(try saved()[tabID], ["Second", "First"])
+        first.drafts.store(tabID: tabID, text: "")
+        await second.save()
+        XCTAssertEqual(try saved()[tabID], ["Second"])
     }
 
     func testLoadingKeepsTextOfATabTheWorkspaceDoesNotListYet() async throws {
@@ -131,7 +149,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         await open(window)?.value
         window.drafts.store(tabID: other.tabID, text: "Other")
         await window.save()
-        XCTAssertEqual(try saved().mapValues(\.text), [tabID: "Draft", other.tabID: "Other"])
+        XCTAssertEqual(try saved(), [tabID: ["Draft"], other.tabID: ["Other"]])
     }
 
     func testTextTypedWhileAMessageIsQueuedIsSaved() async throws {
@@ -149,24 +167,26 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         window.drafts.store(tabID: session.tabID, text: "Meanwhile")
         await window.save()
         XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session)?.map(\.text), ["Queued"])
-        XCTAssertEqual(try saved()[session.tabID]?.text, "Meanwhile")
+        XCTAssertEqual(try saved()[session.tabID], ["Meanwhile"])
     }
 
-    func testASlowReadNeverReplacesNewerInput() async throws {
-        let typed = UUID(), cleared = UUID()
-        try write([typed: "Old", cleared: "Old"])
+    func testASlowReadKeepsBothTextsButNothingSentOrDeletedMeanwhile() async throws {
+        let typed = UUID(), cleared = UUID(), deleted = UUID()
+        try write([typed: "Old", cleared: "Old", deleted: "Old"])
         let window = Window(AgentUnsentTextStore())
         let typedSession = window.addSession(typed), clearedSession = window.addSession(cleared)
         // The read cannot finish before this test suspends.
+        window.drafts.unsentTextStore.open(workspaceID) { nil }
+        window.drafts.unsentTextStore.discard(deleted, in: workspaceID)
         let load = open(window)
         window.drafts.store(tabID: typed, text: "New")
-        window.drafts.store(tabID: cleared, text: "N")
+        window.drafts.store(tabID: cleared, text: "Sent")
         window.drafts.store(tabID: cleared, text: "")
         await load?.value
-        XCTAssertEqual(typedSession.draftText, "New")
-        XCTAssertEqual(clearedSession.draftText, "")
+        XCTAssertEqual(typedSession.draftText, "Old\nNew")
+        XCTAssertEqual(clearedSession.draftText, "Old", "Nobody has seen this text yet")
         await window.save()
-        XCTAssertEqual(try saved().mapValues(\.text), [typed: "New"])
+        XCTAssertEqual(try saved(), [typed: ["Old\nNew"], cleared: ["Old"]])
     }
 
     func testTheEntryStaysUntilTheChatIsSavedWithTheReturnedMessage() async throws {
@@ -177,12 +197,12 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         window.returnMessage("Queued", to: session)
         await window.save()
         XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["Queued\nTyped"])
-        XCTAssertEqual(try saved()[session.tabID]?.text, "Typed", "A force-quit now would lose it otherwise")
+        XCTAssertEqual(try saved()[session.tabID], ["Typed"], "A force-quit now would lose it otherwise")
 
         // A save that started before the message returned does not count.
         window.drafts.chatSaved(AgentSession(name: "Chat"), for: session)
         await window.save()
-        XCTAssertEqual(try saved()[session.tabID]?.text, "Typed")
+        XCTAssertEqual(try saved()[session.tabID], ["Typed"])
 
         window.drafts.chatSaved(payload(of: session), for: session)
         await window.save()
@@ -192,32 +212,32 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         window.drafts.store(tabID: session.tabID, text: "")
         window.drafts.store(tabID: session.tabID, text: "Next")
         await window.save()
-        XCTAssertEqual(try saved()[session.tabID]?.text, "Next")
+        XCTAssertEqual(try saved()[session.tabID], ["Next"])
     }
 
-    /// Each row is what a force-quit can leave in the two files around the return of a message.
-    func testTheChatFileAndTheEntryAreShownTogetherOnce() async throws {
-        for (chat, entry, expected) in [
-            ("Queued", "Queued", ["Queued"]),
-            ("Queued", "Typed", ["Queued", "Typed"]),
-            ("Queued\nTyped", "Typed", ["Queued", "Typed"])
-        ] {
-            let tabID = UUID()
-            try write([tabID: entry])
-            let window = Window(AgentUnsentTextStore())
-            let session = window.addSession(tabID, isBound: true, isLoaded: false)
-            await open(window)?.value
-            XCTAssertEqual(session.draftText, "", "The chat's own file comes first")
+    /// Equal text can be a second message, so only the order tells the two files apart.
+    func testRecoveredMessagesComeBeforeTheTextTypedAfterThem() async throws {
+        for (chat, entry) in [("Queued", "Typed"), ("yes", "yes"), ("One\nTwo", "Two")] {
+            for readsChatFirst in [true, false] {
+                let tabID = UUID()
+                try write([tabID: entry])
+                let window = Window(AgentUnsentTextStore())
+                let session = window.addSession(tabID, isBound: true, isLoaded: false)
+                if !readsChatFirst { await open(window)?.value }
+                let load = readsChatFirst ? open(window) : nil
+                XCTAssertEqual(session.draftText, "")
 
-            window.drafts.restore(tabID: tabID, text: chat, message: "", strategy: .prependAlways)
-            session.composerState.recoveredQueue = [.init(text: chat, tags: [], workflow: nil)]
-            window.finishLoading(session)
-            XCTAssertEqual(session.draftText.split(separator: "\n").map(String.init).sorted(), expected)
-            XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), [session.draftText])
+                window.drafts.restore(tabID: tabID, text: chat, message: "", strategy: .prependAlways)
+                session.composerState.recoveredQueue = [.init(text: chat, tags: [], workflow: nil)]
+                window.finishLoading(session)
+                await load?.value
+                XCTAssertEqual(session.draftText, chat + "\n" + entry)
+                XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), [session.draftText])
 
-            window.drafts.chatSaved(payload(of: session), for: session)
-            await window.save()
-            XCTAssertEqual(try saved(), [:])
+                window.drafts.chatSaved(payload(of: session), for: session)
+                await window.save()
+                XCTAssertEqual(try saved(), [:])
+            }
         }
     }
 
@@ -229,11 +249,11 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         await open(window)?.value
         window.drafts.store(tabID: tabID, text: "New")
         await window.save()
-        XCTAssertEqual(try saved()[tabID]?.text, "Saved")
+        XCTAssertEqual(try saved()[tabID], ["Saved", "New"], "A force-quit during a long load must not lose either")
         window.finishLoading(session)
         await window.save()
         XCTAssertEqual(session.draftText, "Saved\nNew")
-        XCTAssertEqual(try saved()[tabID]?.text, "Saved\nNew")
+        XCTAssertEqual(try saved()[tabID], ["Saved\nNew"])
     }
 
     func testPlainTextStaysWithItsTabWhenTheTabSwitchesChats() async throws {
@@ -244,7 +264,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: workspaceID))
         await window.save()
         XCTAssertEqual(session.draftText, "Draft")
-        XCTAssertEqual(try saved()[session.tabID]?.text, "Draft")
+        XCTAssertEqual(try saved()[session.tabID], ["Draft"])
     }
 
     func testAMovedWorkspaceIsSavedInItsNewFolder() async throws {
@@ -259,7 +279,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         try FileManager.default.moveItem(at: old, to: folder)
         window.drafts.store(tabID: second.tabID, text: "After")
         await window.save()
-        XCTAssertEqual(try saved().mapValues(\.text), [first.tabID: "Before", second.tabID: "After"])
+        XCTAssertEqual(try saved(), [first.tabID: ["Before"], second.tabID: ["After"]])
         XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
     }
 
@@ -277,6 +297,26 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertNotNil(session.attachmentNotice)
     }
 
+    /// The weekly cleanup skips files named by a marker, which must go once the text is sent.
+    func testAttachedFilesAreKeptFromTheCleanupWhileTheirTextIsUnsent() async throws {
+        let root = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let image = AgentFileAttachment(source: .localFile(path: root.appendingPathComponent("\(UUID()).png").path))
+        let marker = AgentSessionAttachmentStore.queuedFileMarker(for: fileURL, temporaryRoot: root)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let window = Window(AgentUnsentTextStore())
+        let session = window.addSession(UUID())
+        await open(window)?.value
+
+        session.pendingFileAttachments = [image]
+        await window.save()
+        let names = try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: marker))
+        XCTAssertEqual(names.count, 1)
+        session.pendingFileAttachments = []
+        await window.save()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     func testAnUnreadableFileIsSetAsideNotOverwritten() async throws {
         let unreadable = Data(#"{"version":2}"#.utf8)
         try unreadable.write(to: fileURL)
@@ -285,7 +325,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         await open(window)?.value
         window.drafts.store(tabID: session.tabID, text: "Draft")
         await window.save()
-        XCTAssertEqual(try saved()[session.tabID]?.text, "Draft")
+        XCTAssertEqual(try saved()[session.tabID], ["Draft"])
         let kept = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent.hasPrefix("UnsentText-unreadable-") }
         XCTAssertEqual(try kept.map { try Data(contentsOf: $0) }, [unreadable])
@@ -301,7 +341,7 @@ final class AgentUnsentTextStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
         isSaved = true
         await window.save()
-        XCTAssertEqual(try saved()[session.tabID]?.text, "Draft")
+        XCTAssertEqual(try saved()[session.tabID], ["Draft"])
     }
 
     // MARK: - Fixture
@@ -377,20 +417,20 @@ final class AgentUnsentTextStoreTests: XCTestCase {
     }
 
     private func write(_ drafts: [UUID: AgentQueuedDraft]) throws {
-        let entries = Dictionary(uniqueKeysWithValues: drafts.map { ($0.key.uuidString, $0.value) })
+        let entries = Dictionary(uniqueKeysWithValues: drafts.map { ($0.key.uuidString, [$0.value]) })
         try JSONEncoder().encode(entries).write(to: fileURL)
     }
 
-    private func saved() throws -> [UUID: AgentQueuedDraft] {
+    private func saved() throws -> [UUID: [String]] {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return [:] }
-        let entries = try JSONDecoder().decode([String: AgentQueuedDraft].self, from: Data(contentsOf: fileURL))
-        return try Dictionary(uniqueKeysWithValues: entries.map { try (XCTUnwrap(UUID(uuidString: $0.key)), $0.value) })
+        let entries = try JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: Data(contentsOf: fileURL))
+        return try Dictionary(uniqueKeysWithValues: entries.map { try (XCTUnwrap(UUID(uuidString: $0.key)), $0.value.map(\.text)) })
     }
 
     private func waitForSavedTabs(_ tabs: Set<UUID>) async {
         let saved = XCTNSPredicateExpectation(predicate: NSPredicate { [fileURL] _, _ in
             let data = try? Data(contentsOf: fileURL)
-            let entries = data.flatMap { try? JSONDecoder().decode([String: AgentQueuedDraft].self, from: $0) }
+            let entries = data.flatMap { try? JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: $0) }
             return Set(entries.map { Array($0.keys) } ?? []) == Set(tabs.map(\.uuidString))
         }, object: nil)
         await fulfillment(of: [saved], timeout: 10)

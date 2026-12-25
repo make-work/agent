@@ -29,11 +29,9 @@ extension AgentModeViewModel {
 
     private func canEditQueue(_ session: TabSession) -> Bool {
         guard !runtimeSessionStore.isRetiring, !runtimeSessionStore.hasReleasedWriterClaims else { return false }
-        let rewrite = repromptOperations[session.tabID]?.phase
         // A handover keeps its marker until the new provider accepts the first prompt. Input can wait behind it.
         let handover = session.pendingHandoff.providerSwitchDelivery
-        return rewrite?.isBusy != true && rewrite != .clarifying
-            && !session.isComposerSubmissionInFlight && !session.terminalCommitInProgress
+        return !session.isComposerSubmissionInFlight && !session.terminalCommitInProgress
             && !session.mcpFollowUpRunPending && !session.isPreparingInitialWorktree
             && !session.isChangingExecutionLocation && !session.bindingTransitionInProgress
             && !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity)
@@ -174,6 +172,10 @@ extension AgentModeViewModel {
             storeDraftText(for: tabID, "")
         }
         publishQueueChange(session)
+        if let workspaceID = persistenceRuntime.composition?.workspaceID {
+            // The unsent-text file just let go of this message, so the chat's file must not wait for a pause.
+            Task { [persistenceRuntime] in _ = await persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: workspaceID) }
+        }
         if isReturn {
             // The user just asked to steer, so this may interrupt.
             sendReadyMessages(in: session, mayInterrupt: true)

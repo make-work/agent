@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptHTTPProviders
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 
@@ -30,53 +31,14 @@ extension APISettingsViewModel {
         return Set(OptionalFeature.allCases.filter { $0.isProvider && features.isOn($0) })
     }
 
-    // MARK: - Which providers are in use
+    // MARK: - Stored keys
 
-    /// Keeps providers that an existing user already set up on. Reads only saved flags and configuration.
-    func recordProviderEvidence() {
-        let inUse: [OptionalFeature: Bool] = [
-            .openCode: isOpenCodeConnected,
-            .cursor: isCursorConnected,
-            .grokBuild: isGrokBuildConnected,
-            .customEndpoint: (try? CustomProviderConfiguration.load()) != nil,
-            .compatibleBackends: ClaudeCodeCompatibleBackendID.allCases.contains {
-                AgentModelCatalog.backendIsAvailable($0, store: compatibleBackendStore)
-            }
-        ]
-        featureSettings.recordEvidence(inUse.filter(\.value))
-    }
-
-    /// A key is read while its provider is on, or once to find out whether the provider is in use.
     func shouldReadStoredKey(for provider: AIProviderType) -> Bool {
-        guard let feature = provider.optionalFeature else { return true }
         // The Z.AI key also serves the GLM backend.
-        if provider == .zAI, isOn(.compatibleBackends) { return true }
-        // The custom endpoint's saved configuration decides, because its key is optional.
-        if feature == .customEndpoint { return isOn(feature) }
-        return featureSettings.storedFeatureChoice(feature) != false
+        isOn(provider.optionalFeature) || (provider == .zAI && isOn(.compatibleBackends))
     }
 
-    /// Settles the switches that follow a stored key, then publishes the keys that were read.
     func applyStoredCredentials(_ credentials: [AIProviderType: StoredCredential]) {
-        var choices: [OptionalFeature: Bool] = [:]
-        for feature in [OptionalFeature.openRouter, .azure, .otherHTTP]
-            where featureSettings.storedFeatureChoice(feature) == nil && !isOn(feature)
-        {
-            let results = Self.storedKeyProviders.filter { $0.optionalFeature == feature }
-                .map { credentials[$0] ?? .unreadable }
-            if results.contains(where: { $0 != .absent && $0 != .unreadable }) {
-                choices[feature] = true
-            } else if results.contains(.unreadable) {
-                // Not a definite answer. Behave as on for now and ask again at the next launch.
-                featureSettings.recordEvidence([feature: true])
-            } else {
-                choices[feature] = false
-            }
-        }
-        if !choices.isEmpty {
-            featureSettings.setFeatures(choices)
-        }
-
         for (provider, credential) in credentials {
             publish(credential, for: provider)
         }
@@ -185,7 +147,7 @@ extension APISettingsViewModel {
         case .customProvider where isCustomProviderValid:
             customModelsTask = Task { await self.fetchCustomModels() }
         case .azure where isAzureKeyValid:
-            Task { await self.updateAzureModels() }
+            azureModelsTask = Task { await self.updateAzureModels() }
         default:
             break
         }
@@ -298,6 +260,8 @@ extension APISettingsViewModel {
             customModelsTask = nil
             loadCustomProviderConfiguration()
         case .azure:
+            azureModelsTask?.cancel()
+            azureModelsTask = nil
             setAvailableAzureModels(AzureOpenAIProvider.defaultModelDescriptors)
         case .otherHTTP:
             for task in [deepSeekModelsTask, fireworksModelsTask, grokModelsTask, groqModelsTask] {

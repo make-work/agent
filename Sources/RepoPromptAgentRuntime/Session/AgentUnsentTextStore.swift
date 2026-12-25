@@ -10,15 +10,17 @@ package actor AgentUnsentTextStore {
     package typealias Locate = @Sendable () async -> WorkspaceSessionLocation?
     private static let log = Logger(subsystem: "com.repoprompt.agent", category: "unsent-text")
 
+    /// One composer's input. A tab can have several: another window's, or text no composer has shown yet.
     package struct Entry {
         package let draft: AgentQueuedDraft
         /// Attached files whose copies are gone. They are no longer part of `draft`.
         package var missingFiles = 0
+        package weak var owner: AgentSessionDraftRuntime?
     }
 
     private struct Workspace {
-        /// `nil` marks input that was sent, cleared or deleted, so a later read cannot bring it back.
-        var entries: [UUID: Entry?] = [:]
+        /// Oldest input first. An empty list marks a deleted tab, so a later read cannot bring it back.
+        var tabs: [UUID: [Entry]] = [:]
         var locate: Locate
         var isRead = false
         var isChanged = false
@@ -39,24 +41,57 @@ package actor AgentUnsentTextStore {
         workspaces.withLockUnchecked { $0[workspaceID, default: Workspace(locate: locate)].locate = locate }
     }
 
-    package nonisolated func entry(for tabID: UUID, in workspaceID: UUID) -> Entry? {
-        workspaces.withLockUnchecked { $0[workspaceID]?.entries[tabID] ?? nil }
+    /// Gives `owner` the tab's input that is free to take. The result still names the previous owners.
+    package nonisolated func claim(
+        _ tabID: UUID, in workspaceID: UUID, for owner: AgentSessionDraftRuntime?, where isFree: (Entry) -> Bool
+    ) -> [Entry] {
+        workspaces.withLockUnchecked { workspaces in
+            var claimed: [Entry] = []
+            guard let entries = workspaces[workspaceID]?.tabs[tabID] else { return [] }
+            workspaces[workspaceID]?.tabs[tabID] = entries.map { entry in
+                guard isFree(entry) else { return entry }
+                claimed.append(entry)
+                var entry = entry
+                entry.owner = owner
+                return entry
+            }
+            return claimed
+        }
     }
 
-    /// Takes the tab's newest input; `nil` removes the entry. Only the file write waits.
-    package nonisolated func record(_ draft: AgentQueuedDraft?, for tabID: UUID, in workspaceID: UUID) {
-        let isScheduled = workspaces.withLockUnchecked { workspaces in
-            workspaces[workspaceID]?.entries.updateValue(draft.map { Entry(draft: $0) }, forKey: tabID)
-            workspaces[workspaceID]?.isChanged = true
-            defer { workspaces[workspaceID]?.isWriteScheduled = true }
-            return workspaces[workspaceID]?.isWriteScheduled != false
+    /// Replaces what `owner` had in this tab, and nothing else; `nil` removes it. Only the file write waits.
+    package nonisolated func record(_ draft: AgentQueuedDraft?, for tabID: UUID, in workspaceID: UUID, by owner: AgentSessionDraftRuntime) {
+        let delay = workspaces.withLockUnchecked { workspaces -> Duration? in
+            guard var workspace = workspaces[workspaceID] else { return nil }
+            let entries = workspace.tabs[tabID] ?? []
+            var kept = entries.filter { $0.owner !== owner }
+            if let draft {
+                kept.append(Entry(draft: draft, owner: owner))
+            } else if kept.count == entries.count {
+                return nil
+            }
+            // Sent text must not wait: a force-quit would bring it back.
+            let delay: Duration? = draft == nil ? .zero : workspace.isWriteScheduled ? nil : writeDelay
+            workspace.tabs[tabID] = kept.isEmpty ? nil : kept
+            workspace.isChanged = true
+            workspace.isWriteScheduled = true
+            workspaces[workspaceID] = workspace
+            return delay
         }
-        // Sent text must not wait: a force-quit would bring it back.
-        guard !isScheduled || draft == nil else { return }
+        guard let delay else { return }
         Task(priority: .utility) {
-            if draft != nil { try? await Task.sleep(for: writeDelay) }
+            try? await Task.sleep(for: delay)
             await synchronize(workspaceID)
         }
+    }
+
+    /// For a deleted tab or chat.
+    package nonisolated func discard(_ tabID: UUID, in workspaceID: UUID) {
+        workspaces.withLockUnchecked {
+            $0[workspaceID]?.tabs[tabID] = []
+            $0[workspaceID]?.isChanged = true
+        }
+        Task(priority: .utility) { await synchronize(workspaceID) }
     }
 
     /// Before the app quits.
@@ -83,22 +118,25 @@ package actor AgentUnsentTextStore {
             if workspaces.withLockUnchecked({ $0[workspaceID]?.isRead == false }) {
                 let saved = try read(url)
                 workspaces.withLockUnchecked {
-                    $0[workspaceID]?.entries.merge(saved) { newer, _ in newer }
+                    $0[workspaceID]?.tabs.merge(saved) { newer, saved in newer.isEmpty ? [] : saved + newer }
                     $0[workspaceID]?.isRead = true
                 }
             }
-            let changed = workspaces.withLockUnchecked { workspaces -> [UUID: Entry?]? in
+            let changed = workspaces.withLockUnchecked { workspaces -> [UUID: [Entry]]? in
                 defer { workspaces[workspaceID]?.isChanged = false }
-                return workspaces[workspaceID]?.isChanged == true ? workspaces[workspaceID]?.entries : nil
+                return workspaces[workspaceID]?.isChanged == true ? workspaces[workspaceID]?.tabs : nil
             }
             guard let changed else { return }
-            let drafts = Dictionary(uniqueKeysWithValues: changed.compactMap { tabID, entry in
-                entry.map { (tabID.uuidString, $0.draft) }
+            let drafts = Dictionary(uniqueKeysWithValues: changed.filter { !$0.value.isEmpty }.map { tabID, entries in
+                (tabID.uuidString, entries.map(\.draft))
             })
-            if !drafts.isEmpty {
-                try JSONEncoder().encode(drafts).write(to: url, options: .atomic)
-            } else if FileManager.default.fileExists(atPath: url.path) {
-                try FileManager.default.removeItem(at: url)
+            // Also keeps the attached files out of the weekly cleanup.
+            try AgentSessionAttachmentStore.commitQueuedFiles(drafts.values.joined().flatMap(\.attachments), sessionURL: url) {
+                if !drafts.isEmpty {
+                    try JSONEncoder().encode(drafts).write(to: url, options: .atomic)
+                } else if FileManager.default.fileExists(atPath: url.path) {
+                    try FileManager.default.removeItem(at: url)
+                }
             }
         } catch {
             // Memory still has it. The next change or quitting tries again.
@@ -107,27 +145,29 @@ package actor AgentUnsentTextStore {
         }
     }
 
-    private func read(_ url: URL) throws -> [UUID: Entry?] {
+    private func read(_ url: URL) throws -> [UUID: [Entry]] {
         let data: Data
         do {
             data = try Data(contentsOf: url)
         } catch CocoaError.fileReadNoSuchFile {
             return [:]
         }
-        guard let saved = try? JSONDecoder().decode([String: AgentQueuedDraft].self, from: data) else {
+        guard let saved = try? JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: data) else {
             // Perhaps written by a newer version. Keep its bytes and start a new file.
             let kept = url.deletingLastPathComponent().appendingPathComponent("UnsentText-unreadable-\(UUID().uuidString).json")
             try FileManager.default.moveItem(at: url, to: kept)
             return [:]
         }
-        var entries: [UUID: Entry?] = [:]
-        for (key, saved) in saved {
+        var tabs: [UUID: [Entry]] = [:]
+        for (key, drafts) in saved {
             guard let tabID = UUID(uuidString: key) else { continue }
-            var draft = saved
-            let missing = AgentQueuedDraft.unavailableFiles(saved.attachments)
-            draft.removeUnavailableFiles(missing)
-            entries[tabID] = .some(Entry(draft: draft, missingFiles: missing.count))
+            tabs[tabID] = drafts.map { draft in
+                var draft = draft
+                let missing = AgentQueuedDraft.unavailableFiles(draft.attachments)
+                draft.removeUnavailableFiles(missing)
+                return Entry(draft: draft, missingFiles: missing.count)
+            }
         }
-        return entries
+        return tabs
     }
 }

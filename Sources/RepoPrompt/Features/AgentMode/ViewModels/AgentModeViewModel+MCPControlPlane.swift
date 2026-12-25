@@ -1152,8 +1152,6 @@ extension AgentModeViewModel {
         allowStartingRun: Bool,
         workflow: AgentWorkflowDefinition? = nil,
         nativePreparedTurn: NativeSlashPreparedUserTurn? = nil,
-        preserveRoutedInitialEffort: Bool = false,
-        preserveRequestedReasoningEffort: Bool = false,
         remoteAttachments: [AgentFileAttachment]? = nil,
         remoteInterviewFirst: Bool? = nil,
         validateInitialStart: (@MainActor () throws -> Void)? = nil,
@@ -1175,7 +1173,7 @@ extension AgentModeViewModel {
         }
         func requireOriginalDispatchWriter() throws {
             guard isOriginalDispatchWriterCurrent() else {
-                throw MCPError.invalidParams("The session changed while choosing effort. Retry the turn.")
+                throw MCPError.invalidParams("The session changed. Retry the turn.")
             }
         }
         if let message = session.operationAdmissionFailureMessage {
@@ -1184,9 +1182,6 @@ extension AgentModeViewModel {
         try validateInitialStart?()
         try requireOriginalDispatchWriter()
         let dispatchBindingToken = session.currentRestorationBindingToken
-        guard session.autoEffortJudgmentID == nil else {
-            throw MCPError.invalidParams("Auto effort is already choosing effort for this session. Retry after that turn starts.")
-        }
         try Task.checkCancellation()
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty || remoteAttachments?.isEmpty == false else {
@@ -1200,37 +1195,6 @@ extension AgentModeViewModel {
             )
         }
 
-        // Preserve Model Router's effort on a router-owned first start. Auto effort may
-        // judge other first starts and settled follow-ups; active steering keeps its effort.
-        let judgesUserTurn = AutoEffortModelPolicy.shouldJudgeMCPUserTurn(
-            isEnabled: !preserveRequestedReasoningEffort && modelRouterSettingsStore.autoEffortEnabled(),
-            startsNewRun: allowStartingRun && !session.runState.isActive
-                && !(session.runState == .waitingForUser && session.instructionContinuation != nil),
-            hasPriorUserTurn: session.hasSentFirstMessage,
-            isNativePreparedTurn: nativePreparedTurn != nil,
-            preserveRoutedInitialEffort: preserveRoutedInitialEffort
-        )
-        let autoEffortChoice = judgesUserTurn
-            ? await chooseAutoEffortForUserTurn(text: trimmedText, session: session, workflow: workflow, isCurrent: {
-                isOriginalDispatchWriterCurrent() && session.currentRestorationBindingToken == dispatchBindingToken
-            })
-            : nil
-        let autoEffortSelection = autoEffortChoice?.selection
-        try Task.checkCancellation()
-        try requireOriginalDispatchWriter()
-        guard session.currentRestorationBindingToken == dispatchBindingToken
-        else {
-            throw MCPError.invalidParams("The session changed while choosing effort. Retry the turn.")
-        }
-        if let message = session.operationAdmissionFailureMessage {
-            throw MCPError.invalidParams(message)
-        }
-        try validateInitialStart?()
-        try requireOriginalDispatchWriter()
-
-        // Classify after the async judgment: a composer turn may have started the run
-        // while Jev was deciding. In that case this MCP message is steering, not a
-        // second start, and the now-stale effort choice is not applied.
         var delivery: MCPInstructionDispatch
         let codexAttemptID: UUID?
         let signalsDeliveryAfterDispatch: Bool
@@ -1257,10 +1221,6 @@ extension AgentModeViewModel {
         if remoteInterviewFirst == true, delivery != .startedRun {
             throw MCPError.invalidParams("Interview first is only available when starting a new chat.")
         }
-        let submittedAutoEffortSelection = delivery == .startedRun ? autoEffortSelection : nil
-        let submittedAutoEffortAudit = delivery == .startedRun
-            ? autoEffortChoice?.audit
-            : autoEffortChoice?.audit.discardedAfterMCPReclassification()
 
         let activeDispatchWakeIdentity = delivery.isActiveRunDispatch
             ? mcpActiveDispatchWakeIdentity(for: session, sessionID: sessionID)
@@ -1280,7 +1240,7 @@ extension AgentModeViewModel {
                 if let codexAttemptID {
                     session.codexSteerAckTracker.cancel(attemptID: codexAttemptID)
                 }
-                throw MCPError.invalidParams("The session changed while choosing effort. Retry the turn.")
+                throw MCPError.invalidParams("The session changed. Retry the turn.")
             }
             var submission: UserTurnSubmissionResult
             var pendingSwitchSubmission: Task<UserTurnSubmissionResult, Never>?
@@ -1299,7 +1259,6 @@ extension AgentModeViewModel {
                         activeWorkflow: nativePreparedTurn.bubbleWorkflow,
                         nativePreparedTurn: nativePreparedTurn,
                         codexAttemptID: codexAttemptID,
-                        autoEffortAudit: submittedAutoEffortAudit,
                         isLocalComposerInput: false,
                         remoteInterviewFirst: remoteInterviewFirst,
                         scheduledProviderSwitchSubmission: { pendingSwitchSubmission = $0 }
@@ -1309,8 +1268,6 @@ extension AgentModeViewModel {
                     text: trimmedText,
                     tabID: session.tabID,
                     codexAttemptID: codexAttemptID,
-                    autoEffortSelection: submittedAutoEffortSelection,
-                    autoEffortAudit: submittedAutoEffortAudit,
                     isLocalComposerInput: false,
                     remoteAttachments: remoteAttachments,
                     remoteInterviewFirst: remoteInterviewFirst,
@@ -1323,9 +1280,6 @@ extension AgentModeViewModel {
             }
             switch submission {
             case .submitted:
-                if let submittedAutoEffortSelection {
-                    recordSubmittedAutoEffort(submittedAutoEffortSelection, for: session)
-                }
                 Self.steeringDebugLog("[AgentRunSteeringWake] mcpDispatch submitted sessionID=\(sessionID) delivery=\(delivery.rawValue) runState=\(session.runState.rawValue) isActiveDispatch=\(delivery.isActiveRunDispatch) runID=\(String(describing: session.runID))")
                 if let codexAttemptID {
                     try await startQueuedProviderSteeringForMCPDispatch(delivery: delivery, session: session, scope: originalScope)

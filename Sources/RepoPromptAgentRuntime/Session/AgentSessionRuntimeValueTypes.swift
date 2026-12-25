@@ -9,28 +9,6 @@ package enum AgentAttachmentTurnState: Equatable {
     case consumed(reservationID: UUID, attachments: [AgentFileAttachment])
 }
 
-package struct AgentFreshTaskRoutingOwnership<Result: Sendable> {
-    package let requestID: UUID
-    package let sourceTabID: UUID
-    package let destinationTabID: UUID
-    package let task: Task<Result, Never>
-    package var cancellationRequestID: UUID?
-
-    package init(
-        requestID: UUID,
-        sourceTabID: UUID,
-        destinationTabID: UUID,
-        task: Task<Result, Never>,
-        cancellationRequestID: UUID? = nil
-    ) {
-        self.requestID = requestID
-        self.sourceTabID = sourceTabID
-        self.destinationTabID = destinationTabID
-        self.task = task
-        self.cancellationRequestID = cancellationRequestID
-    }
-}
-
 package struct AgentExecutionWorktreeSelection: Equatable, Identifiable {
     package let repositoryID: String
     package let repoKey: String

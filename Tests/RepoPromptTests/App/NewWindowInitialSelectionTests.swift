@@ -8702,8 +8702,8 @@ import XCTest
                 let saved = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: document))
                 XCTAssertTrue(saved.composeTabs.contains { $0.id == draftID && $0.isForegroundAgentDraft })
                 let texts = document.deletingLastPathComponent().appendingPathComponent(AgentUnsentTextStore.filename)
-                let unsent = try JSONDecoder().decode([String: AgentQueuedDraft].self, from: Data(contentsOf: texts))
-                XCTAssertEqual(unsent[draftID.uuidString]?.text, "Never sent")
+                let unsent = try JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: Data(contentsOf: texts))
+                XCTAssertEqual(unsent[draftID.uuidString]?.map(\.text), ["Never sent"])
             }
         }
 

@@ -96,19 +96,6 @@ private struct SettingsNotificationHandler: ViewModifier {
                 guard notificationTargetsWindow(note, windowState: windowState) else { return }
                 SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .agentMode)
             }
-            .onReceive(NotificationCenter.default.publisher(for: .showModelRouterSettingsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                if let section = note.userInfo?["agentDecisionsSection"]
-                    as? SettingsWindowCoordinator.AgentDecisionsSection
-                {
-                    SettingsWindowCoordinator.shared.openAgentDecisions(
-                        windowState: windowState,
-                        section: section
-                    )
-                } else {
-                    SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .modelRouter)
-                }
-            }
             .onReceive(NotificationCenter.default.publisher(for: .showNotificationSettingsTab)) { note in
                 guard notificationTargetsWindow(note, windowState: windowState) else { return }
                 SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .notifications)

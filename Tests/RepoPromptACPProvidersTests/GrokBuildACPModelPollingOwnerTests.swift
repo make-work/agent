@@ -139,6 +139,29 @@ final class GrokBuildACPModelPollingOwnerTests: XCTestCase {
         await service.shutdown()
     }
 
+    func testSuspendStopsAConnectionTestAndDropsItsLateResult() async {
+        let gate = DiscoveryGate(isHeld: true)
+        let service = makePollingService(client: GatedDiscoveryClient(gate: gate))
+        let discovery = Task { try await service.discoverOnce(workspacePath: nil) }
+        await expectSoon("the test starts") { await gate.waitForStart() }
+
+        let suspending = Task { await service.suspend() }
+        await expectSoon("suspend cancels the test") { await gate.waitForCancellation() }
+        // Switched on again before the cancelled test has ended.
+        await service.resume()
+        await gate.release()
+        await expectSoon("suspend returns") { await suspending.value }
+        do {
+            _ = try await discovery.value
+            XCTFail("A result from before the switch-off must be dropped")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        let latest = await service.latestSnapshot()
+        XCTAssertNil(latest)
+        await service.shutdown()
+    }
+
     func testQuickResumeDuringSlowDiscoveryWaitsForTheCancelledOne() async {
         let gate = DiscoveryGate(isHeld: true)
         let service = makePollingService(client: GatedDiscoveryClient(gate: gate), isSuspended: false)

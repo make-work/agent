@@ -284,7 +284,7 @@ extension MCPServerViewModel {
             endAgentRunWait: { [self] token, completion in
                 endAgentRunWaitScope(token, completion: completion)
             },
-            startRun: { [self] target, message, metadata, agentModeVM, agentRaw, modelRaw, reasoningEffortRaw, taskLabelKind, workflow, expectedParentSessionID, oracleReviewSource, preserveRoutedInitialEffort, startExpiry in
+            startRun: { [self] target, message, metadata, agentModeVM, agentRaw, modelRaw, taskLabelKind, workflow, expectedParentSessionID, oracleReviewSource, startExpiry in
                 try await AgentExternalMCPRunStarter.startPreservingCallerBinding(
                     target: target,
                     message: message,
@@ -292,12 +292,10 @@ extension MCPServerViewModel {
                     agentModeVM: agentModeVM,
                     agentRaw: agentRaw,
                     modelRaw: modelRaw,
-                    reasoningEffortRaw: reasoningEffortRaw,
                     taskLabelKind: taskLabelKind,
                     workflow: workflow,
                     expectedParentSessionID: expectedParentSessionID,
                     oracleReviewSource: oracleReviewSource,
-                    preserveRoutedInitialEffort: preserveRoutedInitialEffort,
                     dispatchInstruction: {
                         #if DEBUG
                             self.agentRunDispatchOverrideForTesting
@@ -558,7 +556,7 @@ extension MCPServerViewModel {
             endAgentRunWait: { [self] token, completion in
                 endAgentRunWaitScope(token, completion: completion)
             },
-            startRun: { [self] target, message, metadata, agentModeVM, agentRaw, modelRaw, reasoningEffortRaw, taskLabelKind, workflow, _, _, preserveRoutedInitialEffort, startExpiry in
+            startRun: { [self] target, message, metadata, agentModeVM, agentRaw, modelRaw, taskLabelKind, workflow, _, _, startExpiry in
                 try await AgentExternalMCPRunStarter.startApplyingRequestBindingPolicy(
                     target: target,
                     message: message,
@@ -569,10 +567,8 @@ extension MCPServerViewModel {
                     agentModeVM: agentModeVM,
                     agentRaw: agentRaw,
                     modelRaw: modelRaw,
-                    reasoningEffortRaw: reasoningEffortRaw,
                     taskLabelKind: taskLabelKind,
                     workflow: workflow,
-                    preserveRoutedInitialEffort: preserveRoutedInitialEffort,
                     startExpiry: startExpiry
                 )
             }

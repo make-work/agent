@@ -1,0 +1,106 @@
+import Foundation
+@testable import RepoPromptApp
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
+import XCTest
+
+@MainActor
+final class ExperimentalSettingsNavigationTests: XCTestCase {
+    func testExperimentalIsInGeneralAndSearchableByButtonName() {
+        XCTAssertEqual(SettingsTab.experimental.title, "Experimental")
+        XCTAssertEqual(SettingsTab.experimental.section, .general)
+        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("interview"))
+        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("computer use"))
+    }
+
+    func testOperatorPresenceIsItsOwnAgentModePage() {
+        XCTAssertEqual(SettingsTab.operatorPresence.title, "Operator Presence")
+        XCTAssertEqual(SettingsTab.operatorPresence.section, .agentMode)
+        for term in ["operator presence", "here", "away", "inactivity", "i'm back", "i'm away", "presence-aware chats"] {
+            XCTAssertEqual(SettingsTab.allCases.filter { $0.searchTags.contains(term) }, [.operatorPresence], term)
+        }
+    }
+
+    func testSidebarListsEveryPageOnceInItsOwnSection() {
+        for section in SettingsView.sidebarSectionOrder {
+            for tab in SettingsView.tabs(in: section) {
+                XCTAssertEqual(tab.section, section, tab.rawValue)
+            }
+        }
+        let listed = SettingsView.sidebarSectionOrder.flatMap(SettingsView.tabs(in:))
+        XCTAssertEqual(listed.count, Set(listed).count)
+        XCTAssertEqual(Set(SettingsTab.allCases).subtracting(listed), [.copyPresets, .chatPresets])
+    }
+
+    func testOperatorPresenceOverviewSummaryFollowsStoredPreferences() {
+        let summary = OperatorPresenceSettingsView.summary
+        XCTAssertEqual(summary(false, 10), "Off")
+        XCTAssertEqual(summary(true, 10), "On · Away after 10 minutes of inactivity")
+        XCTAssertEqual(summary(true, 0), "On · Never set Away for inactivity")
+        XCTAssertEqual(summary(true, 7), "On · Away after 25 minutes of inactivity", "An unsupported value uses the default")
+    }
+
+    func testOperatorPresencePreferencesAreClosedAndNeverReplaceUnreadableChatModes() throws {
+        typealias Preferences = OperatorPresencePreferences
+        let suite = "OperatorPresencePreferencesTests"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(Preferences(defaults).inactivityMinutes, 25)
+        XCTAssertEqual(Preferences(defaults).scope, .overseersAndOptedIn)
+        XCTAssertFalse(Preferences(defaults).announcesAway)
+        for (stored, minutes) in [(5, 5), (10, 10), (15, 15), (25, 25), (45, 45), (60, 60), (0, nil), (7, 25), (-1, 25)] as [(Int, Int?)] {
+            defaults.set(stored, forKey: Preferences.inactivityKey)
+            XCTAssertEqual(Preferences(defaults).inactivityMinutes, minutes)
+        }
+        defaults.set("everyone", forKey: Preferences.scopeKey)
+        XCTAssertEqual(Preferences(defaults).scope, .overseersAndOptedIn)
+
+        let known = UUID(), unknown = UUID()
+        defaults.set([known.uuidString: "on", unknown.uuidString: "later"], forKey: Preferences.sessionModesKey)
+        let index = OperatorPresenceCoordinator(defaults: defaults)
+        XCTAssertEqual(index.mode(for: known), .on)
+        XCTAssertNil(index.mode(for: unknown))
+        XCTAssertEqual(index.mode(for: UUID()), .auto, "Another session never inherits On")
+        XCTAssertTrue(index.records.isEmpty)
+        defaults.set("damaged", forKey: Preferences.sessionModesKey)
+        let damaged = OperatorPresenceCoordinator(defaults: defaults)
+        XCTAssertNil(damaged.mode(for: known))
+        XCTAssertEqual(defaults.string(forKey: Preferences.sessionModesKey), "damaged")
+    }
+
+    func testSwitchingOperatorPresenceOffKeepsItsOtherPreferences() {
+        let defaults = UserDefaults.standard
+        let settings = GlobalSettingsStore.shared
+        let keys = [
+            "agentModeOperatorPresenceEnabled", "agentModeOperatorPresenceAutoHereOnFocus", "agentModeOperatorPresenceScope",
+            "agentModeOperatorPresenceInactivityMinutes", "agentModeOperatorPresenceAnnounceAutomaticAway"
+        ]
+        let previous = keys.map { ($0, defaults.object(forKey: $0)) }
+        let wasOn = settings.optionalFeatures().isOn(.operatorPresence)
+        defer {
+            settings.setFeatures([.operatorPresence: wasOn])
+            previous.forEach { defaults.set($1, forKey: $0) }
+        }
+
+        keys.forEach { defaults.removeObject(forKey: $0) }
+        let fresh = OperatorPresenceSettingsView()
+        XCTAssertFalse(fresh.autoHereOnFocus)
+        XCTAssertEqual(fresh.scope, .overseersAndOptedIn)
+        XCTAssertEqual(fresh.storedMinutes, 25)
+        XCTAssertFalse(fresh.announcesAway)
+
+        defaults.set(true, forKey: keys[1])
+        defaults.set("optedInOnly", forKey: keys[2])
+        defaults.set(10, forKey: keys[3])
+        defaults.set(true, forKey: keys[4])
+        for isOn in [false, true] {
+            settings.setFeatures([.operatorPresence: isOn])
+            let view = OperatorPresenceSettingsView()
+            XCTAssertEqual(view.enabled, isOn)
+            XCTAssertTrue(view.autoHereOnFocus)
+            XCTAssertEqual(view.scope, .optedInOnly)
+            XCTAssertEqual(view.storedMinutes, 10)
+            XCTAssertTrue(view.announcesAway)
+        }
+    }
+}

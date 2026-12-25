@@ -747,17 +747,56 @@ final class MainWindowSceneHostTests: XCTestCase {
     }
 
     #if DEBUG
-        func testUnrelatedWorkspacePublishLeavesSidebarAloneAndActiveWorkspaceChangesReachIt() async throws {
+        func testAFocusChangeRedrawsOnlyTheRunningTimer() {
+            struct Row: View, Equatable {
+                let onBody: () -> Void
+                let onTimer: () -> Void
+
+                nonisolated static func == (_: Row, _: Row) -> Bool {
+                    true
+                }
+
+                var body: some View {
+                    let _ = onBody()
+                    AgentLiveSecondsView { date in
+                        let _ = onTimer()
+                        Text(verbatim: "\(date)")
+                    }
+                }
+            }
+            var rows = 0
+            var timers = 0
+            func root(_ focus: ControlActiveState) -> some View {
+                Row(onBody: { rows += 1 }, onTimer: { timers += 1 })
+                    .equatable()
+                    .environment(\.controlActiveState, focus)
+            }
+            let view = NSHostingView(rootView: root(.inactive))
+            view.frame = NSRect(x: 0, y: 0, width: 200, height: 40)
+            view.layoutSubtreeIfNeeded()
+            let mounted = rows
+            XCTAssertGreaterThan(mounted, 0)
+            for focus in [ControlActiveState.key, .inactive] {
+                let before = timers
+                view.rootView = root(focus)
+                view.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThan(timers, before, "The timer must follow the window's focus")
+            }
+            XCTAssertEqual(rows, mounted, "A focus change must not redraw the row around the timer")
+        }
+
+        func testUnrelatedPublishesLeaveSidebarAndChatAloneAndTheirOwnChangesReachThem() async throws {
             let previousOverride = AgentModePerfDiagnostics.debugProcessOverrideEnabled
             AgentModePerfDiagnostics.setDebugProcessOverrideEnabled(true)
             defer { AgentModePerfDiagnostics.setDebugProcessOverrideEnabled(previousOverride) }
-            let scene = try agentDetailScene(in: manager())
+            let scene = try agentDetailScene(in: manager(), enabled: false)
             let state = scene.state
             let workspaces = state.workspaceManager
             let tab = ComposeTabState(name: "Chat")
+            let otherTab = ComposeTabState(name: "Other chat")
             // Same label, so only the ID tells the two workspaces apart.
-            let first = WorkspaceModel(name: "Same", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
-            let second = WorkspaceModel(name: "Same", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+            let first = WorkspaceModel(name: "Same", repoPaths: [], composeTabs: [tab, otherTab], activeComposeTabID: tab.id)
+            let second = WorkspaceModel(name: "Same", repoPaths: [], composeTabs: [tab, otherTab], activeComposeTabID: tab.id)
             await seedAgentDetailWorkspace(first, in: state)
             workspaces.workspaces.append(second)
             let view = NSHostingView(
@@ -771,9 +810,11 @@ final class MainWindowSceneHostTests: XCTestCase {
             scene.window.contentView = view
             defer { scene.window.contentView = nil }
 
-            func sidebarBodies() -> Int {
+            let sidebar = "agentSessionsSidebar"
+            let chat = "agentChatDetail"
+            func bodies(_ names: String...) -> Int {
                 let counters = AgentModePerfDiagnostics.debugStateSnapshot(lineLimit: 1)["counters"] as? [String: Int]
-                return counters?["ui.body.agentSessionsSidebar"] ?? 0
+                return names.reduce(0) { $0 + (counters?["ui.body.\($1)"] ?? 0) }
             }
             // This window is never on a display, so its redraws would wait for ever. Count it as
             // visible, which also stands in for one display refresh.
@@ -793,12 +834,12 @@ final class MainWindowSceneHostTests: XCTestCase {
             }
             func assertReachesSidebar(_ change: String, _ apply: () -> Void) async throws {
                 await settle()
-                let before = sidebarBodies()
+                let before = bodies(sidebar)
                 apply()
                 try await AsyncTestWait.waitUntil("\(change) reaches the sidebar") {
                     screenUpdates.setVisible(true)
                     view.layoutSubtreeIfNeeded()
-                    return sidebarBodies() > before
+                    return bodies(sidebar) > before
                 }
             }
 
@@ -816,47 +857,78 @@ final class MainWindowSceneHostTests: XCTestCase {
             watch("PromptViewModel", state.promptManager)
             watch("AgentWindowSessionStore", state.agentModeViewModel.ui.sharedSession)
             watch("AgentSessionSidebarUIStore", state.agentModeViewModel.ui.sessionSidebar)
+            watch("AgentTranscriptUIStore", state.agentModeViewModel.ui.transcript)
+            watch("AgentRunInteractionUIStore", state.agentModeViewModel.ui.runInteraction)
             watch("MainWindowSceneHost", scene.host)
             watch("FontScaleManager", FontScaleManager.shared)
             watch("WorkspaceManagerViewModel", workspaces)
 
-            /// Runs one period and returns its rebuilds, logging what was published before each.
+            /// Runs one period and returns its sidebar and chat rebuilds, logging what was published before each.
             func rebuilds(_ period: String, _ update: () -> Void) async -> Int {
-                let start = sidebarBodies()
+                let start = bodies(sidebar, chat)
                 for round in 1 ... 10 {
-                    let before = sidebarBodies()
+                    let before = (bodies(sidebar), bodies(chat))
                     triggers = []
                     update()
                     await settle()
-                    let count = sidebarBodies() - before
-                    guard count > 0 else { continue }
+                    let count = (bodies(sidebar) - before.0, bodies(chat) - before.1)
+                    guard count != (0, 0) else { continue }
                     let causes = triggers.isEmpty ? "nothing watched" : triggers.joined(separator: "\n  ")
-                    print("[SidebarRebuild] \(period), round \(round): \(count) after\n  \(causes)")
+                    print("[Rebuild] \(period), round \(round): sidebar \(count.0), chat \(count.1) after\n  \(causes)")
                 }
-                return sidebarBodies() - start
+                return bodies(sidebar, chat) - start
             }
 
-            try await AsyncTestWait.waitUntil("Sidebar mounted") {
+            try await AsyncTestWait.waitUntil("Sidebar and chat mounted") {
                 view.layoutSubtreeIfNeeded()
-                return sidebarBodies() > 0 && state.agentModeViewModel.isAgentModeActive
+                return [sidebar, chat, "composer"].allSatisfy { bodies($0) > 0 } && state.agentModeViewModel.isAgentModeActive
             }
 
-            // Work left over from opening the window also rebuilds the sidebar. Start only after a
-            // period without updates has had no rebuild, so the same period with them must have none.
+            // Work left over from opening the window also rebuilds them. Start only after a period
+            // without updates has had no rebuild, so the same period with them must have none.
             var control = 0
             var quiet = false
             while !quiet, control < 20 {
                 control += 1
                 quiet = await rebuilds("control \(control)") {} == 0
             }
-            XCTAssertTrue(quiet, "The sidebar keeps rebuilding without any update")
+            XCTAssertTrue(quiet, "The sidebar or the chat keeps rebuilding without any update")
 
             var publishes = 0
             workspaces.objectWillChange.sink { publishes += 1 }.store(in: &observations)
             let caused = await rebuilds("updates") { workspaces.activePresetIsDirty.toggle() }
             // Background work may publish too. More of it only makes the next check stricter.
             XCTAssertGreaterThanOrEqual(publishes, 10)
-            XCTAssertEqual(caused, 0, "An unrelated workspace publish must not rebuild the sidebar")
+            XCTAssertEqual(caused, 0, "An unrelated workspace publish must not rebuild the sidebar or the chat")
+
+            let prompt = state.promptManager
+            let promptCaused = await rebuilds("prompt updates") {
+                prompt.promptText += "x"
+                prompt.instructionsHeight += 1
+            }
+            XCTAssertEqual(promptCaused, 0, "A prompt value neither shows must not rebuild the sidebar or the chat")
+
+            // The window's root view and its toolbar observe the window state.
+            var windowPublishes = 0
+            state.objectWillChange.sink { windowPublishes += 1 }.store(in: &observations)
+            let focusCaused = await rebuilds("focus changes") {
+                let before = windowPublishes
+                state.isCurrentlyFocused.toggle()
+                XCTAssertEqual(windowPublishes, before, "A focus change must not redraw the window")
+            }
+            XCTAssertEqual(focusCaused, 0, "A focus change must not rebuild the sidebar or the chat")
+
+            let beforeChatRedraws = (chat: bodies(chat), composer: bodies("composer"))
+            _ = await rebuilds("chat redraws") { state.agentModeViewModel.ui.transcript.objectWillChange.send() }
+            XCTAssertGreaterThan(bodies(chat), beforeChatRedraws.chat)
+            XCTAssertEqual(bodies("composer"), beforeChatRedraws.composer, "A chat redraw must not rebuild the composer")
+
+            await prompt.switchComposeTab(otherTab.id)
+            try await AsyncTestWait.waitUntil("Switching chat reaches the sidebar and the chat") {
+                screenUpdates.setVisible(true)
+                view.layoutSubtreeIfNeeded()
+                return [sidebar, chat].allSatisfy { bodies("\($0).tab.\(otherTab.id.uuidString)") > 0 }
+            }
 
             try await assertReachesSidebar("Switching workspace") { workspaces.setActiveWorkspaceID(second.id) }
             try await assertReachesSidebar("Closing the workspace") { workspaces.setActiveWorkspaceID(nil) }
@@ -933,7 +1005,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             for state in owner.allWindows {
                 _ = await state.mcpServer.windowToolTransitionTail?.value
                 XCTAssertFalse(state.mcpServer.windowToolsAreRequested)
-                XCTAssertNil(owner.mcpEnabledWindow(withID: state.windowID))
+                XCTAssertNotEqual(owner.routingInventory.snapshot.window(withID: state.windowID)?.toolsEnabled, true)
             }
             await tearDown(owner, windows: windows)
         }

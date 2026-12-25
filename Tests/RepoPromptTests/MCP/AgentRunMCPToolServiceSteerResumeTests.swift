@@ -2704,7 +2704,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 try await beforeHeartbeatOperation?()
                 return try await operation()
             },
-            startRun: { _, _, _, _, _, _, _, _, _, _, _, _, _ in
+            startRun: { _, _, _, _, _, _, _, _, _, _, _ in
                 throw MCPError.internalError("startRun should not be used by steer resume tests")
             }
         )
@@ -3220,7 +3220,7 @@ final class AgentRunStartBudgetTests: XCTestCase {
             resolveSpawnSourceTabID: { _ in fixture.session.tabID },
             resolveSpawnParentSessionID: { _, _ in fixture.sessionID },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
-            startRun: { target, _, _, vm, agent, model, effort, _, _, _, _, _, expiry in
+            startRun: { target, _, _, vm, agent, model, _, _, _, _, expiry in
                 let id = try XCTUnwrap(target.sessionID)
                 calls.append(id)
                 try await vm.mcpActivateControlContext(
@@ -3228,7 +3228,7 @@ final class AgentRunStartBudgetTests: XCTestCase {
                     taskLabelKind: .explore, startPending: true, creationHandle: target.creationHandle
                 )
                 try expiry?.recordActivation(sessionID: id, tabID: target.tabID)
-                try await vm.mcpConfigureSession(tabID: target.tabID, agentRaw: agent, modelRaw: model, reasoningEffortRaw: effort, creationHandle: target.creationHandle)
+                try await vm.mcpConfigureSession(tabID: target.tabID, agentRaw: agent, modelRaw: model, reasoningEffortRaw: nil, creationHandle: target.creationHandle)
                 let held = calls.count == heldChild
                 if held { stage.fulfill()
                     await gate.hold()
@@ -3328,12 +3328,12 @@ final class AgentRunStartBudgetTests: XCTestCase {
             resolveSpawnParentSourceTabID: { _ in nil },
             resolveSpawnParentSessionID: { _, _ in nil },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
-            startRun: { target, message, metadata, vm, agent, model, effort, label, workflow, parent, source, preserve, expiry in
+            startRun: { target, message, metadata, vm, agent, model, label, workflow, parent, source, expiry in
                 try await AgentExternalMCPRunStarter.startPreservingCallerBinding(
                     target: target, message: message, metadata: metadata, agentModeVM: vm,
-                    agentRaw: agent, modelRaw: model, reasoningEffortRaw: effort,
+                    agentRaw: agent, modelRaw: model,
                     taskLabelKind: label, workflow: workflow, expectedParentSessionID: parent,
-                    oracleReviewSource: source, preserveRoutedInitialEffort: preserve,
+                    oracleReviewSource: source,
                     dispatchInstruction: { _, _, _, _, _ in .startedRun }, startExpiry: expiry
                 )
             }
@@ -3611,7 +3611,14 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         // MARK: - Delivery
 
+        /// The Agents Map is not optional: it still sends with the remote and Operator Presence off.
         func testLoadedProjectWithoutWindowAcceptsOneSendPerKey() async throws {
+            let features = GlobalSettingsStore.shared.optionalFeatures()
+            let optional: [OptionalFeature] = [.mobileRemote, .operatorPresence]
+            GlobalSettingsStore.shared.setFeatures(Dictionary(uniqueKeysWithValues: optional.map { ($0, false) }))
+            defer {
+                GlobalSettingsStore.shared.setFeatures(Dictionary(uniqueKeysWithValues: optional.map { ($0, features.isOn($0)) }))
+            }
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
             try installWaitingSession(fixture, in: window)
@@ -3681,16 +3688,15 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         func testOperatorPresenceFollowsTheRealWriterAcrossWindowsAndItsClosedWindow() async throws {
             let manager = WindowStatesManager.shared, index = manager.operatorPresenceIndex
-            let keys = [SettingKeys.agentModeOperatorPresenceEnabled, OperatorPresencePreferences.sessionModesKey]
-            let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+            let key = OperatorPresencePreferences.sessionModesKey
+            let saved = UserDefaults.standard.object(forKey: key)
             let fixture = try await makeFixture()
             defer {
-                zip(keys, saved).forEach { UserDefaults.standard.set($1, forKey: $0) }
-                index.preferencesChanged()
+                UserDefaults.standard.set(saved, forKey: key)
+                index.stop()
             }
-            UserDefaults.standard.set(true, forKey: keys[0])
-            UserDefaults.standard.set([fixture.sessionID.uuidString: "on"], forKey: keys[1])
-            index.preferencesChanged()
+            UserDefaults.standard.set([fixture.sessionID.uuidString: "on"], forKey: key)
+            index.start(in: manager)
 
             func show(_ window: WindowState) -> PresenceWindow {
                 let native = PresenceWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
@@ -3768,7 +3774,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             XCTAssertEqual(try self.writer(fixture).identity, identity, "The same writer survived")
             XCTAssertEqual(detached(), "away")
-            UserDefaults.standard.set([fixture.sessionID.uuidString: "off"], forKey: keys[1])
+            UserDefaults.standard.set([fixture.sessionID.uuidString: "off"], forKey: key)
             XCTAssertNil(detached(), "Reading applies a stored choice before its notification arrives")
             withExtendedLifetime(native) {}
         }
@@ -4170,7 +4176,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             enum Claim: CaseIterable { case never, duringToolWait, duringInterrupt }
             for claim in Claim.allCases {
                 let controller = MonitorFakeNativeController()
-                let interruptGate = AgentRepromptStartGate()
+                let interruptGate = AgentComposerTestGate()
                 defer { Task { await interruptGate.release() } }
                 await controller.setTurnInFlight(true)
                 await controller.setInterruptSuspension { _ = await interruptGate.wait() }

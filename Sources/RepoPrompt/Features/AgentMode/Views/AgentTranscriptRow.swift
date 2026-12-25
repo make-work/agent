@@ -7,8 +7,24 @@ import RepoPromptInstrumentation
 import SwiftUI
 
 extension EnvironmentValues {
-    @Entry var agentWindowIsFocused: Bool = true
     @Entry var navigateToLoadedAgentSession: @MainActor (UUID) async -> Void = { _ in }
+}
+
+// MARK: - Running Timers
+
+/// Redraws its content every second while the window is key. Reading the window's state here means a
+/// focus change redraws the running timers and nothing around them.
+struct AgentLiveSecondsView<Content: View>: View {
+    @Environment(\.controlActiveState) private var controlActiveState
+    @ViewBuilder let content: (Date) -> Content
+
+    var body: some View {
+        if controlActiveState == .key {
+            TimelineView(.periodic(from: .now, by: 1)) { content($0.date) }
+        } else {
+            content(Date())
+        }
+    }
 }
 
 // MARK: - Message Footer Strip
@@ -29,7 +45,6 @@ struct MessageFooterStrip: View {
     let isTrailing: Bool
     /// When non-nil, shows this message's frozen/live runtime marker beside the timestamp.
     var runtimeFooter: AgentMessageRuntimeFooter?
-    @Environment(\.agentWindowIsFocused) private var agentWindowIsFocused
     @State private var isHoveringCopy = false
     @State private var showCopied = false
     @ObservedObject private var fontScale = FontScaleManager.shared
@@ -74,23 +89,8 @@ struct MessageFooterStrip: View {
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
                     .foregroundColor(.secondary.opacity(0.7))
                     .monospacedDigit()
-            } else if agentWindowIsFocused {
-                TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                    #if DEBUG
-                        let _ = perfRecorder.increment("timeline.messageFooter.tick")
-                    #endif
-                    runtimeFooterText(runtimeFooter, now: timeline.date)
-                }
-                #if DEBUG
-                .onAppear {
-                        perfRecorder.increment("timeline.messageFooter.liveMount")
-                    }
-                #endif
             } else {
-                #if DEBUG
-                    let _ = perfRecorder.increment("timeline.messageFooter.unfocused")
-                #endif
-                runtimeFooterText(runtimeFooter, now: Date())
+                AgentLiveSecondsView { runtimeFooterText(runtimeFooter, now: $0) }
             }
         }
     }

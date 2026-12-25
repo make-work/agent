@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
+import RepoPromptFoundation
 import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
@@ -706,7 +707,7 @@ extension APISettingsViewModel {
     }
 
     @MainActor
-    func updateAzureModels() async {
+    func updateAzureModels(httpClient: (any RepoPromptFoundation.HTTPClient)? = nil) async {
         let trimmedKey = azureApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isOn(.azure),
               isAzureKeyValid,
@@ -722,10 +723,13 @@ extension APISettingsViewModel {
                 apiKey: trimmedKey,
                 apiVersions: discoveryVersions,
                 httpCredentialConsentEndpoint: azureHTTPConsentEndpoint,
-                host: AzureOpenAIAppHost()
+                host: AzureOpenAIAppHost(),
+                httpClient: httpClient
             )
+            guard !Task.isCancelled else { return }
             setAvailableAzureModels(AzureOpenAIProvider.mergedWithDefaultDescriptors(descriptors))
         } catch {
+            guard !Task.isCancelled else { return }
             AzureOpenAIProvider.debug("Azure deployment refresh failed: \(error)")
         }
         await updateAvailableModels()

@@ -310,9 +310,7 @@ extension ContextBuilderAgentViewModel {
             AgentLogEntry(
                 timestamp: Date(),
                 type: .system,
-                message: record.origin.isMCP
-                    ? "\(record.agentKind.displayName) connected via MCP, analyzing workspace..."
-                    : "\(record.agentKind.displayName) connected, analyzing workspace..."
+                message: "\(record.agentKind.displayName) connected via MCP, analyzing workspace..."
             )
         )
         updateRuntimeBindings(from: record.session)
@@ -414,7 +412,7 @@ extension ContextBuilderAgentViewModel {
             if let record = runRegistry.activeRecord(tabID: tabID) {
                 cancelRun(
                     record,
-                    waiterResolution: record.origin.isMCP ? .cancellationError : .snapshot,
+                    waiterResolution: .cancellationError,
                     saveHistory: true
                 )
             }
@@ -424,7 +422,7 @@ extension ContextBuilderAgentViewModel {
     /// Cancel a MCP-triggered discovery run by runID.
     @MainActor
     func cancelMCPContextBuilderRun(runID: UUID) async {
-        guard let record = runRegistry.record(runID: runID), record.origin.isMCP else {
+        guard let record = runRegistry.record(runID: runID) else {
             debugLog("cancelMCPContextBuilderRun: no active MCP record for runID \(runID)")
             return
         }
@@ -439,7 +437,7 @@ extension ContextBuilderAgentViewModel {
     /// Cancel a MCP-triggered discovery run by tab ID.
     @MainActor
     func cancelMCPContextBuilderRun(forTabID tabID: UUID) async {
-        guard let record = runRegistry.activeRecord(tabID: tabID), record.origin.isMCP else {
+        guard let record = runRegistry.activeRecord(tabID: tabID) else {
             debugLog("cancelMCPContextBuilderRun: no active MCP record for tabID \(tabID)")
             return
         }

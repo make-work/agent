@@ -32,7 +32,6 @@ extension AgentModeViewModel {
         taggedFileAttachments: [AgentTaggedFileAttachment] = [],
         codexFallbackContext: TabSession.CodexFallbackSubmissionContext? = nil,
         appliedWorkflow: AgentWorkflowDefinition? = nil,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         directStartOptions: AgentDirectRunStartOptions = .default,
         startOutcome: AgentRunStartOutcomeRecorder? = nil,
         providerSwitchPreparation: AgentProviderSwitchSendPreparation? = nil
@@ -51,7 +50,7 @@ extension AgentModeViewModel {
             }
             return await host.startCanonicalRequest(
                 command: command, message: initialMessage, attachments: attachments, taggedFileAttachments: taggedFileAttachments,
-                codexFallbackContext: codexFallbackContext, autoEffortSelection: autoEffortSelection,
+                codexFallbackContext: codexFallbackContext,
                 options: directStartOptions, outcome: startOutcome, providerSwitchPreparation: providerSwitchPreparation
             )
         }
@@ -74,7 +73,7 @@ extension AgentModeViewModel {
             return await runtimeSessionStore.startup.start(
                 session: session, initialMessage: initialMessage, attachments: attachments,
                 taggedFileAttachments: taggedFileAttachments, codexFallbackContext: codexFallbackContext,
-                appliedWorkflow: appliedWorkflow, autoEffortSelection: autoEffortSelection,
+                appliedWorkflow: appliedWorkflow,
                 directStartOptions: directStartOptions, startOutcome: startOutcome,
                 providerSwitchPreparation: providerSwitchPreparation,
                 claudeCoordinator: claudeCoordinator, links: linkExecutionRuntime, environment: makeRunStartEnvironment()
@@ -221,13 +220,6 @@ extension AgentModeViewModel {
             _ = await runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore).awaitOracleBackgroundDrain(for: session)
             return
         }
-        if let operation = repromptOperations[tabID] {
-            operation.invalidate(reason: "The run was stopped.")
-            if !session.runState.isActive {
-                if origin == .explicitStop { _ = await runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore).awaitOracleBackgroundDrain(for: session) }
-                return
-            }
-        }
         retireTimedOutManagedStopIfEligible(session)
         await runService.cancelRun(tabID: tabID, session: session, completion: completion, origin: origin)
     }
@@ -362,15 +354,9 @@ extension AgentModeViewModel {
         _ attempt: AgentComposerSubmitAttempt,
         requireActiveTabOwnership: Bool,
         awaitsExecutor: Bool = false,
-        adoptsLocalReprompt: Bool = false,
         allowsPendingStartWithdrawal: Bool = true
     ) -> AgentComposerSubmitClaimResult {
         let target = attempt.target
-        if requireActiveTabOwnership, let operation = repromptOperations[target.tabID],
-           operation.phase != .completed
-        {
-            return .rejected(.activeAttemptExists(activeAttemptID: operation.id))
-        }
         if requireActiveTabOwnership, currentTabID != target.tabID {
             let rejection = AgentComposerSubmitClaimRejection.targetRejected(reason: "inactive_composer_tab")
             logRejectedSubmitTarget(
@@ -402,9 +388,6 @@ extension AgentModeViewModel {
         )
         switch result {
         case let .claimed(claim):
-            if requireActiveTabOwnership || adoptsLocalReprompt { adoptRepromptPreparation(into: claim) }
-            // Transfer local preparation before publishing the rotated submission token. An
-            // earlier UI refresh would invalidate and discard that still-unadopted preparation.
             runtimeSessionStore.presentation.composerClaimChanged(claim.sourceSession)
             logComposerSubmitClaimAccepted(claim)
         case let .rejected(rejection):

@@ -225,6 +225,7 @@ extension AgentModeViewModel {
                     self.removePendingUIRefresh(for: tabID)
                     self.tabDraftText.removeValue(forKey: tabID)
                     self.draftRestorationLedger.remove(tabID: tabID)
+                    if !target.archiving { self.draftRuntime.unsentTextStore.discard(tabID, in: workspaceID) }
                 }
                 return self.sessions[tabID] !== session
             }

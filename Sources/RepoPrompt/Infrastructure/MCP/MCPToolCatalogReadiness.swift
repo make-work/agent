@@ -148,24 +148,18 @@ actor MCPToolCatalogReadiness {
             )
         }
         windowStateOperation = { windowID in
-            await { @MainActor () -> WindowRegistrationState? in
-                switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: windowID) {
-                case .unavailable:
-                    return nil
-                case let .available(owner):
-                    let active = await owner.hasActiveCatalog()
-                    guard !owner.isClosing else { return nil }
-                    return WindowRegistrationState(toolsEnabled: active, toolsRequested: true)
-                case .unregistered:
-                    guard let server = WindowStatesManager.shared.window(withID: windowID)?.mcpServer else {
-                        return nil
-                    }
-                    return WindowRegistrationState(
-                        toolsEnabled: server.windowToolsEnabled,
-                        toolsRequested: server.windowToolsAreRequested
-                    )
+            switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: windowID) {
+            case .unavailable:
+                return nil
+            case let .available(owner):
+                let active = await owner.hasActiveCatalog()
+                guard !owner.isClosing else { return nil }
+                return WindowRegistrationState(toolsEnabled: active, toolsRequested: true)
+            case .unregistered:
+                return MCPRoutingInventory.shared.snapshot.window(withID: windowID).map {
+                    WindowRegistrationState(toolsEnabled: $0.toolsEnabled, toolsRequested: $0.toolsRequested)
                 }
-            }()
+            }
         }
         sharedCheckRetirementDuration = Self.defaultSharedCheckRetirementDuration
         sharedCheckRetirementSleep = { duration in

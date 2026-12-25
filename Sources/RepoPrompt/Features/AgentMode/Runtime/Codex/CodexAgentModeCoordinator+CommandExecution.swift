@@ -213,7 +213,7 @@ extension CodexAgentModeCoordinator {
         if let normalizedProcessID, !normalizedProcessID.isEmpty {
             return session.items.lastIndex(where: { item in
                 guard Self.normalizedExternalToolName(item.toolName) == "bash" else { return false }
-                return Self.processIDsMatch(BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON).processID, normalizedProcessID)
+                return Self.processIDsMatch(BashToolResultParser.parseMetadata(raw: item.toolResultJSON).processID, normalizedProcessID)
             })
         }
         let fallbackSignature = Self.canonicalNativeToolFallbackSignature(toolName: toolName, argsJSON: argsJSON)
@@ -249,7 +249,7 @@ extension CodexAgentModeCoordinator {
             return false
         }
         let item = session.items[index]
-        let metadata = BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON)
+        let metadata = BashToolResultParser.parseMetadata(raw: item.toolResultJSON)
         if metadata.isRunning {
             return true
         }
@@ -307,7 +307,7 @@ extension CodexAgentModeCoordinator {
             session: session
         ) else { return nil }
         let item = session.items[index]
-        let metadata = BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON)
+        let metadata = BashToolResultParser.parseMetadata(raw: item.toolResultJSON)
         guard Self.isTerminalBashTranscriptItem(item, metadata: metadata) else { return nil }
         guard Self.shouldRetainLateRunningOutputForTerminalBashResult(item, metadata: metadata),
               let mergedJSON = Self.commandExecutionTerminalResultJSONByMergingLateOutput(
@@ -449,7 +449,7 @@ extension CodexAgentModeCoordinator {
             itemIndex = session.items.count - 1
         }
         let item = session.items[itemIndex]
-        let livenessMetadata = metadata ?? BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON)
+        let livenessMetadata = metadata ?? BashToolResultParser.parseMetadata(raw: item.toolResultJSON)
         guard let executionKey = desiredKey ?? Self.bashExecutionKey(invocationID: item.toolInvocationID, fallbackSignature: fallbackSignature, processID: livenessMetadata.processID) else {
             return nil
         }
@@ -562,10 +562,10 @@ extension CodexAgentModeCoordinator {
            !processID.isEmpty,
            let transcriptItem = session.items.last(where: { item in
                guard Self.normalizedExternalToolName(item.toolName) == "bash" else { return false }
-               return Self.processIDsMatch(BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON).processID, processID)
+               return Self.processIDsMatch(BashToolResultParser.parseMetadata(raw: item.toolResultJSON).processID, processID)
            })
         {
-            let parsed = BashToolResultParser.parseLivenessMetadata(raw: transcriptItem.toolResultJSON)
+            let parsed = BashToolResultParser.parseMetadata(raw: transcriptItem.toolResultJSON)
             if !parsed.isRunning,
                transcriptItem.toolIsError == false || parsed.exitCode == 0 || parsed.statusWord == "completed"
             {
@@ -649,7 +649,7 @@ extension CodexAgentModeCoordinator {
         observedAt: Date
     ) -> Bool {
         flushPendingCommandRunningUpdatesBeforeFinalization(session: session, observedAt: observedAt)
-        let metadata = BashToolResultParser.parseLivenessMetadata(raw: resultJSON)
+        let metadata = BashToolResultParser.parseMetadata(raw: resultJSON)
         let fallbackSignature = Self.canonicalNativeToolFallbackSignature(toolName: toolName, argsJSON: argsJSON)
         guard let liveState = existingBashExecutionLookup(
             invocationID: invocationID,
@@ -697,7 +697,7 @@ extension CodexAgentModeCoordinator {
         for item in session.items {
             guard item.kind == .toolResult else { continue }
             guard Self.normalizedExternalToolName(item.toolName) == "bash" else { continue }
-            let metadata = BashToolResultParser.parseLivenessMetadata(raw: item.toolResultJSON)
+            let metadata = BashToolResultParser.parseMetadata(raw: item.toolResultJSON)
             if metadata.isRunning {
                 _ = upsertLiveBashExecution(
                     toolName: item.toolName ?? "bash",

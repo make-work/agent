@@ -339,6 +339,9 @@ package final class AgentSessionPersistenceRuntime {
             perfRecorder.event("save.schedule", tabID: tabID, fields: ["replaced": String(replacedPendingSave), "dirty": String(session.isDirty)])
         #endif
         session.saveDebounceTask?.cancel()
+        // Constant agent output must not put a save off for good. Queued and returned messages wait for it.
+        let deadline = session.saveDeadline ?? ContinuousClock.now + .seconds(5)
+        session.saveDeadline = deadline
         let capturedScope = scope
         let binding = session.persistentSessionBindingIdentity
         let transition = session.bindingTransitionGeneration
@@ -351,9 +354,12 @@ package final class AgentSessionPersistenceRuntime {
                     session.saveDebounceTask = nil
                 }
             }
-            do { try await debounce() } catch { return }
+            do {
+                if ContinuousClock.now < deadline { try await debounce() }
+            } catch { return }
             guard !Task.isCancelled, capturedScope?.sessions[tabID] === session,
                   !session.isInstallingHandoffWorktreeBindings else { return }
+            session.saveDeadline = nil
             guard session.persistentSessionBindingIdentity == binding,
                   session.bindingTransitionGeneration == transition
             else {
@@ -712,6 +718,24 @@ package final class AgentSessionPersistenceRuntime {
         guard let session = sessions[tabID] else { return }
         session.saveDebounceTask?.cancel()
         _ = await saveSession(for: tabID)
+    }
+
+    /// Quit only. A chat's drain saves after its provider has exited, so a provider that hangs
+    /// would lose the chat's last messages. Write what each chat has without waiting for that.
+    package func finishSavesForQuit() async {
+        await withTaskGroup(of: Void.self) { group in
+            for session in sessions.values {
+                guard let sessionID = session.activeAgentSessionID else { continue }
+                group.addTask { @MainActor [self] in
+                    while queue.inFlightSessionIDs.contains(sessionID) {
+                        await waitForInFlightSave(sessionID: sessionID)
+                    }
+                    guard session.isDirty, sessions[session.tabID] === session,
+                          scope?.store.deletionStatus(sessionID) == .live else { return }
+                    await flushSave(for: session.tabID)
+                }
+            }
+        }
     }
 
     /// Internal rather than private because the cross-session send transaction uses required

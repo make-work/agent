@@ -369,7 +369,7 @@ extension AgentSessionRuntimeHost {
         let links = try installCanonicalLinkExecution(skillCatalog: skillCatalog, perfRecorder: perf, diagnostics: diagnostics)
         scope.mcp.installRunRoute(id: routeID, bindings: route.runRouteBindings)
         let enable: AgentRunExecutionContracts.MCPServerEnabler = { [route] in await route.ensureHostProviderTransport() }
-        installCodexRuntime(codexCoordinator, routeID: routeID, approvalStore: .shared, links: links, mcpServerEnabler: enable, modelRouterSettingsStore: settings)
+        installCodexRuntime(codexCoordinator, routeID: routeID, approvalStore: .shared, links: links, mcpServerEnabler: enable)
         let input = makeCanonicalInputEnvironment()
         claudeCoordinator.installHostCapabilities(
             makeClaudeCapabilities(links: links, inputEnvironmentForSession: input, sessionTitle: sessionTitle),

@@ -26,12 +26,6 @@ struct AgentComposerActions {
         case rejected(AgentSessionComposerSubmitClaimRejection)
     }
 
-    /// Only unbound human drafts use this. Existing sessions send through their writer.
-    var submitDraft: ((String) async -> AgentModeViewModel.UserTurnSubmissionResult)?
-    var sendTitle: String?
-    /// Retained closures must refresh when an unbound draft changes destination without changing ID.
-    var presentationIdentity: AnyHashable?
-    var prepareReprompt: (AgentComposerSubmitTarget, String) -> Bool = { _, _ in false }
     var queueMessage: (AgentComposerSubmitTarget, String, AgentQueuedComposerTurn.Delivery) -> AgentModeViewModel.QueueComposerMessageResult = { _, _, _ in .notEligible }
     var cancelQueuedMessage: (_ tabID: UUID, _ id: UUID) -> Bool = { _, _ in false }
     var promoteQueuedMessage: (_ tabID: UUID, _ id: UUID) -> AgentModeViewModel.UserTurnSubmissionResult = { _, _ in .blocked(message: "") }
@@ -41,7 +35,6 @@ struct AgentComposerActions {
     let send: (_ attempt: AgentComposerSubmitAttempt, _ text: String) -> Submission
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
-    let cancelRouting: (_ tabID: UUID) async -> Void
     var beginAttachmentPaste: (UUID) -> AnyCancellable? = { _ in nil }
     let prepareFileAttachment: (_ tabID: UUID) -> (([URL]) async -> Void)?
     var acknowledgeAttachmentNotice: (AgentImageAttachmentNoticeProps) -> Void = { _ in }
@@ -137,7 +130,6 @@ struct AgentInputBar: View {
     @Binding var transcriptBottomClearance: CGFloat
 
     @FocusState var isFocused: Bool
-    @StateObject private var detachedRepromptStore = AgentRepromptUIStore()
     @State private var providerSwitchBannerHeight: CGFloat = 0
     @State private var composerOnlyBottomInset: CGFloat = 0
     @State private var composerOnlyBottomClearance: CGFloat = 0
@@ -173,16 +165,15 @@ struct AgentInputBar: View {
         #if DEBUG
             let _ = perfRecorder.increment("ui.body.inputBar")
         #endif
-        let bannerViewModel = subject.isDraft ? nil : agentModeVM
         let geometry = AgentProviderSwitchComposerGeometry(
-            bannerHeight: bannerViewModel == nil ? 0 : providerSwitchBannerHeight,
+            bannerHeight: agentModeVM == nil ? 0 : providerSwitchBannerHeight,
             rawOverflow: composerBubbleTopOverflow,
             composerOnlyInset: composerOnlyBottomInset,
             composerOnlyClearance: composerOnlyBottomClearance,
             statusPillHeight: statusPillHeight
         )
         AgentProviderSwitchPresentation(
-            viewModel: bannerViewModel,
+            viewModel: agentModeVM,
             tabID: currentTabID,
             content: composer,
             bannerGap: geometry.bannerGap,
@@ -212,9 +203,8 @@ struct AgentInputBar: View {
             selectionCoordinator: selectionCoordinator,
             windowID: windowID,
             currentTabID: currentTabID,
-            repromptViewModel: subject.isDraft ? nil : agentModeVM,
+            viewModel: agentModeVM,
             subject: subject,
-            repromptStore: agentModeVM?.repromptUIStore ?? detachedRepromptStore,
             pendingSubmissionStore: composerUI,
             resetTextFieldTrigger: $resetTextFieldTrigger,
             composerBottomInset: $composerOnlyBottomInset,
@@ -241,12 +231,10 @@ struct AgentInputBar: View {
             computerUseTarget: composerUI.props.submitTarget,
             toggleComputerUse: composerActions.toggleComputerUse,
             oracleViewModel: oracleViewModel,
-            promptManager: promptManager,
             selectionCoordinator: selectionCoordinator,
             runtimeVM: runtimeVM,
             windowID: windowID,
             subject: subject, projectChip: projectChip,
-            setAutoEdit: composerActions.setAutoEditEnabled,
             selectWorkflow: { workflow in
                 if let selectWorkflowOverride { selectWorkflowOverride(workflow) }
                 else if subject.isCurrent { agentModeVM?.selectWorkflow(workflow) }

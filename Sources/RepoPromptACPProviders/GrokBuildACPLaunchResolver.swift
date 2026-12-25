@@ -67,12 +67,10 @@ package enum GrokBuildACPLaunchResolutionError: Error, Equatable, LocalizedError
 package final class GrokBuildACPLaunchResolver: @unchecked Sendable {
     package typealias EnvironmentProvider = @Sendable (_ enableDebugLogging: Bool) async -> ACPLaunchEnvironment
     package typealias SupplementalPathProvider = @Sendable (_ configuredPaths: [String]) -> [String]
-    package typealias FailureRecorder = @Sendable (_ source: ShellEnvironmentSource?, _ candidateCount: Int) -> Void
 
     private let environmentProvider: EnvironmentProvider
     private let supplementalPathProvider: SupplementalPathProvider
     private let environmentFilter: CLIProcessConfiguration.EnvironmentFilter
-    private let recordFailure: FailureRecorder
     private let probeMutex = AsyncMutex()
     private let lock = NSLock()
     private var cachedLaunchByKey: [String: GrokBuildACPResolvedLaunch] = [:]
@@ -80,13 +78,11 @@ package final class GrokBuildACPLaunchResolver: @unchecked Sendable {
     package init(
         launchEnvironmentProvider: @escaping EnvironmentProvider,
         supplementalPathProvider: @escaping SupplementalPathProvider,
-        environmentFilter: @escaping CLIProcessConfiguration.EnvironmentFilter,
-        failureRecorder: @escaping FailureRecorder
+        environmentFilter: @escaping CLIProcessConfiguration.EnvironmentFilter
     ) {
         environmentProvider = launchEnvironmentProvider
         self.supplementalPathProvider = supplementalPathProvider
         self.environmentFilter = environmentFilter
-        recordFailure = failureRecorder
     }
 
     package func resolvedLaunch(for config: GrokBuildAgentConfig) throws -> GrokBuildACPResolvedLaunch {
@@ -170,8 +166,7 @@ package final class GrokBuildACPLaunchResolver: @unchecked Sendable {
         if configuredCommand.contains("/") {
             return try resolveExplicitLaunch(
                 for: config,
-                environment: environment,
-                shellEnvironmentSource: launchEnvironment.shellEnvironmentSource
+                environment: environment
             )
         }
 
@@ -190,27 +185,21 @@ package final class GrokBuildACPLaunchResolver: @unchecked Sendable {
 
     private func resolveExplicitLaunch(
         for config: GrokBuildAgentConfig,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        shellEnvironmentSource: ShellEnvironmentSource? = nil
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> GrokBuildACPResolvedLaunch {
         let configuredCommand = try validatedConfiguredCommand(config)
         guard configuredCommand.contains("/") else {
             throw GrokBuildACPLaunchResolutionError.environmentDiscoveryRequired(configuredCommand)
         }
         let effectiveHints = supplementalPathProvider(config.additionalPathHints)
-        do {
-            return try validatedLaunch(
-                entryPath: CommandPathResolver.expandPath(configuredCommand, environment: environment),
-                configuredCommand: configuredCommand,
-                additionalPathHints: effectiveHints,
-                environment: environment
-            )
-        } catch {
-            // Explicit-path failures intentionally keep their specific errors and omit the
-            // fallback-PATH hint: an exact configured path does not depend on PATH discovery.
-            recordFailure(shellEnvironmentSource, 1)
-            throw error
-        }
+        // Explicit-path failures keep their specific errors and omit the fallback-PATH hint:
+        // an exact configured path does not depend on PATH discovery.
+        return try validatedLaunch(
+            entryPath: CommandPathResolver.expandPath(configuredCommand, environment: environment),
+            configuredCommand: configuredCommand,
+            additionalPathHints: effectiveHints,
+            environment: environment
+        )
     }
 
     private func validatedConfiguredCommand(_ config: GrokBuildAgentConfig) throws -> String {
@@ -325,7 +314,6 @@ package final class GrokBuildACPLaunchResolver: @unchecked Sendable {
         if failures.isEmpty {
             throw GrokBuildACPLaunchResolutionError.exactPathNotFound(configuredCommand)
         }
-        recordFailure(shellEnvironmentSource, candidates.count)
         throw GrokBuildACPLaunchResolutionError.noValidLaunchCandidate(configuredCommand, failures, shellEnvironmentSource)
     }
 

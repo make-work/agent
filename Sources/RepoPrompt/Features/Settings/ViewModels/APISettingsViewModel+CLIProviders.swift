@@ -299,6 +299,7 @@ extension APISettingsViewModel {
         compatibleBackendStore.saveConfig(config)
         let latest = compatibleBackendStore.config(for: config.id)
         compatibleBackendConfigs[config.id] = latest
+        if !previous.isEnabled, latest.isEnabled { turnOn(.compatibleBackends) }
         let isActive = compatibleBackendIsActive(config.id)
         // Only refresh availability when the material state changed: enable toggle,
         // validity of base URL / slot mapping, or switching between no-model and slot mapping.
@@ -1018,7 +1019,7 @@ extension APISettingsViewModel {
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
             // Switched off during the test. That must not change the saved connection.
-            guard isOn(.openCode) else { throw error }
+            guard isOn(.openCode), !(error is CancellationError) else { throw error }
             isOpenCodeConnected = false
             setContextBuilderProviderVerified(.openCode, verified: false)
             openCodeError = friendlyOpenCodeMessage(for: error)
@@ -1200,7 +1201,7 @@ extension APISettingsViewModel {
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
             // Switched off during the test. That must not change the saved connection.
-            guard isOn(.cursor) else { throw error }
+            guard isOn(.cursor), !(error is CancellationError) else { throw error }
             isCursorConnected = false
             setContextBuilderProviderVerified(.cursor, verified: false)
             cursorError = friendlyCursorMessage(for: error)
@@ -1359,7 +1360,7 @@ extension APISettingsViewModel {
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
             // Switched off during the test. That must not change the saved connection.
-            guard isOn(.grokBuild) else { throw error }
+            guard isOn(.grokBuild), !(error is CancellationError) else { throw error }
             isGrokBuildConnected = false
             setContextBuilderProviderVerified(.grokBuild, verified: false)
             grokBuildError = Self.friendlyGrokBuildMessage(for: error)

@@ -122,16 +122,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertEqual(everythingAged.freshness, .resetPassed, "the 5-hour reset has passed with nothing newer")
     }
 
-    func testCLIUsageWeeklyReadingInformsBalancingWithinSixHours() throws {
-        let date = Date(timeIntervalSince1970: 1_900_000_000)
-        let snapshot = try cliPlanUsageSnapshot(observedAt: date)
-        let recent = ProviderUsageBalancePolicy.reading(snapshot, now: date.addingTimeInterval(40 * 60))
-        XCTAssertTrue(recent.known)
-        XCTAssertNotNil(recent.weeklySparePace)
-        XCTAssertEqual(recent.weeklyHeadroom, 95)
-        XCTAssertFalse(ProviderUsageBalancePolicy.reading(snapshot, now: date.addingTimeInterval(6 * 3600 + 1)).known, "weekly routing evidence is capped at six hours")
-    }
-
     func testCLIUsageRejectsInvalidOrMissingNumbersRatherThanShowingZero() throws {
         for raw in [
             #"{"rate_limits":{"five_hour":{"used_percentage":true}}}"#,
@@ -662,8 +652,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             claudeControllerFactory: { _, _, _, _ in
                 creations += 1
                 return creations == 1 ? controller : (replacement ?? controller)
-            },
-            autoEffortConfigurationProvider: { .init(enabled: true, selectedBackendRawValue: nil, revision: 0) }
+            }
         )
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
@@ -783,45 +772,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertEqual(outcome, .sent)
         XCTAssertEqual(writes.count, 1)
         XCTAssertTrue(session.claudeController === replacement)
-        XCTAssertEqual(session.providerSessionID, "application-proof-session")
-    }
-
-    private actor EffortRequests {
-        private(set) var models: [String?] = []
-        private(set) var efforts: [String?] = []
-        func respond(_ request: [String: Any]) throws -> [String: Any] {
-            let settings = request["settings"] as? [String: Any]
-            models.append(settings?["model"] as? String)
-            efforts.append(settings?["effortLevel"] as? String)
-            if efforts.count == 1 { throw ResolverError.unsupportedModel }
-            return [:]
-        }
-    }
-
-    @MainActor
-    func testOptionalAutoFailureReestablishesSameModelManualProofBeforePrompt() async throws {
-        let controller = applicationController()
-        let requests = EffortRequests()
-        let writes = WrittenLines()
-        await controller.test_installConfigurationTransport(
-            initialized: true, controlRequest: { try await requests.respond($0) }, write: { writes.append($0) }
-        )
-        let (coordinator, session, intent) = try ordinaryTurnFixture(controller: controller)
-        let outcome = await coordinator.test_sendClaudeNativeMessage(
-            session: session, text: "ordinary", attachments: [], intent: intent,
-            allowsCatalogRouteControllerRecovery: false,
-            autoEffortSelection: .init(
-                provider: .claudeCode, selectedModelRaw: session.selectedModelRaw,
-                manualEffortRaw: "high", effortRaw: "low", backendID: .jev, autoEffortRevision: 0
-            )
-        )
-        XCTAssertEqual(outcome, .sent)
-        let models = await requests.models
-        let efforts = await requests.efforts
-        XCTAssertEqual(models, ["claude-opus-5-5:high", "claude-opus-5-5:high"])
-        XCTAssertEqual(efforts, ["low", "high"])
-        XCTAssertEqual(writes.count, 1)
-        XCTAssertFalse(session.isMCPOriginated)
         XCTAssertEqual(session.providerSessionID, "application-proof-session")
     }
 
@@ -948,50 +898,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
                 XCTAssertEqual(session.selfCompactState.latest?.outcome, .deliveryUnknown)
                 XCTAssertEqual(session.selfCompactState.latest?.recoveryNote, "keep this exact note")
             }
-        }
-    }
-
-    @MainActor
-    func testSupersededAutoErrorDoesNotFallbackForIdenticalOrABAConfiguration() async throws {
-        for interveningModels in [["claude-opus-5-5:high"], ["claude-sonnet-4-6:high", "claude-opus-5-5:high"]] {
-            let controller = applicationController()
-            let gate = ApplicationGate()
-            let controls = WrittenLines()
-            let writes = WrittenLines()
-            await controller.test_installConfigurationTransport(initialized: true, controlRequest: { request in
-                controls.append(Data())
-                if (request["settings"] as? [String: Any])?["effortLevel"] as? String == "low" {
-                    _ = await gate.respond()
-                    throw NativeAgentRuntimeControllerError.invalidControlResponse("late Auto rejection")
-                }
-                return [:]
-            }, write: { writes.append($0) })
-            let (coordinator, session, intent) = try ordinaryTurnFixture(controller: controller)
-            let send = Task {
-                await coordinator.test_sendClaudeNativeMessage(
-                    session: session, text: "ordinary", attachments: [], intent: intent,
-                    allowsCatalogRouteControllerRecovery: false,
-                    autoEffortSelection: .init(
-                        provider: .claudeCode,
-                        selectedModelRaw: session.selectedModelRaw,
-                        manualEffortRaw: "high",
-                        effortRaw: "low", backendID: .jev, autoEffortRevision: 0
-                    )
-                )
-            }
-            defer { send.cancel()
-                gate.resume()
-            }
-            try await gate.waitUntilEntered()
-            for model in interveningModels {
-                _ = try await controller.applyModelAndEffortWithProof(model: model, effortLevel: .high)
-            }
-            gate.resume()
-            let outcome = await send.value
-            guard case .failed = outcome else { return XCTFail("Stale Auto error must refuse, not fall back and send") }
-            XCTAssertEqual(controls.count, 1 + interveningModels.count, "No manual fallback from a superseded application")
-            XCTAssertEqual(writes.count, 0)
-            XCTAssertEqual(session.providerSessionID, "application-proof-session")
         }
     }
 
@@ -4795,39 +4701,61 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         return confirmation
     }
 
+    /// A composer message comes back with its files and one reason. A start that has no composer message,
+    /// or whose message can't be withdrawn because something follows it, keeps its row and shows an error.
     func testClaudeStartRefusedBeforeItsFirstTurnSaysWhyUnlessStopped() async throws {
         let cases: [(change: String, expected: AgentRunStartEndReason?)] = [
+            ("early", .hostResourcesChanged), ("answered", .hostResourcesChanged),
             ("workspace", .workspaceChanged), ("resources", .hostResourcesChanged),
             ("withdrawn", .sendWithdrawn), ("stop", nil)
         ]
         for (change, expected) in cases {
-            let (h, session, controller, _) = try await spyFixture(mcp: true)
-            // Everything is current until the last check before the send.
-            var reachedFinalCheck = false
-            let launch = try AgentProviderLaunchInput(
-                origin: h.startCommand(for: session), workspace: h.workspace, bindings: [],
-                resourcesAreCurrent: { !(reachedFinalCheck && change == "resources") },
-                validateResources: {
-                    reachedFinalCheck = true
-                    if change == "stop" { session.stopState.invalidateScheduledStarts() }
-                    return change != "workspace"
+            for fromComposer in [true, false] {
+                let label = "\(change), composer: \(fromComposer)"
+                let (h, session, controller, _) = try await spyFixture(mcp: true)
+                // Everything is current until the last check before the send, except in the early case.
+                var reachedFinalCheck = false
+                var endedEarly = false
+                let launch = try AgentProviderLaunchInput(
+                    origin: h.startCommand(for: session), workspace: h.workspace, bindings: [],
+                    resourcesAreCurrent: { !endedEarly && !(reachedFinalCheck && change == "resources") },
+                    validateResources: {
+                        reachedFinalCheck = true
+                        if change == "stop" { session.stopState.invalidateScheduledStarts() }
+                        return change != "workspace"
+                    }
+                ).retainingDispatchAuthority(AgentDispatchFence { !(reachedFinalCheck && change == "withdrawn") }, observation: nil)
+                let file = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+                let row = AgentChatItem.user("host A", attachments: [file], sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(row)
+                let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+                service.testAtClaudeStartupBoundary = {
+                    guard ["early", "answered"].contains(change), $0 == .toolTrackingCompleted, !endedEarly else { return }
+                    endedEarly = true
+                    if change == "answered" { session.appendItem(.assistant("Late note", sequenceIndex: session.nextSequenceIndex)) }
                 }
-            ).retainingDispatchAuthority(AgentDispatchFence { !(reachedFinalCheck && change == "withdrawn") }, observation: nil)
-            let row = AgentChatItem.user("host A", sequenceIndex: session.nextSequenceIndex)
-            session.appendItem(row)
-            let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
-            try await h.host.test_composeRunService(service).startRun(
-                tabID: session.tabID, session: session, origin: h.startCommand(for: session), providerLaunchInput: launch,
-                initialUserMessage: row.text, initialMessageForRun: row.text, attachments: [], initialUserItemID: row.id
-            )
-            await until("the refused start ends: \(change)") { session.runState == .cancelled && session.activeRunOwnership == nil }
+                try await h.host.test_composeRunService(service).startRun(
+                    tabID: session.tabID, session: session, origin: h.startCommand(for: session), providerLaunchInput: launch,
+                    initialUserMessage: row.text, initialMessageForRun: row.text, attachments: [file],
+                    initialUserItemID: fromComposer ? row.id : nil
+                )
+                await until("the refused start ends: \(label)") { session.runState == .cancelled && session.activeRunOwnership == nil }
+                await session.agentTask?.value
 
-            let sent = await controller.sentCount
-            XCTAssertEqual(sent, 0, change)
-            XCTAssertEqual(session.items.filter { $0.kind == .error }.map(\.text), expected.map { [$0.message] } ?? [], change)
-            let result = h.host.mcpRuntime.mcpSnapshot(for: session, canonicalTerminalState: .cancelled)
-            XCTAssertEqual(result?.statusText, expected?.message ?? "Run cancelled.", change)
-            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+                let returns = fromComposer && expected != nil && change != "answered"
+                let sent = await controller.sentCount
+                XCTAssertEqual(sent, 0, label)
+                XCTAssertEqual(session.items.contains { $0.id == row.id }, !returns, label)
+                XCTAssertEqual(h.host.draftRuntime.text(for: session.tabID), returns ? "host A" : "", label)
+                XCTAssertEqual(session.pendingFileAttachments, returns ? [file] : [], label)
+                XCTAssertEqual(h.host.draftRestorationEvent?.message, returns ? expected?.message : nil, label)
+                XCTAssertEqual(
+                    session.items.filter { $0.kind == .error }.map(\.text), returns ? [] : expected.map { [$0.message] } ?? [], label
+                )
+                let result = h.host.mcpRuntime.mcpSnapshot(for: session, canonicalTerminalState: .cancelled)
+                XCTAssertEqual(result?.statusText, returns ? "Run cancelled." : expected?.message ?? "Run cancelled.", label)
+                await h.host.claudeCoordinator.shutdownClaudeSession(session)
+            }
         }
     }
 

@@ -74,6 +74,31 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
     }
 
+    /// Output that never pauses must not keep a returned message out of the chat's file.
+    func testConstantOutputCannotPostponeASaveForever() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        var written: [AgentSession] = []
+        f.session.hasLoadedPersistedState = true
+        f.session.runState = .running
+        f.scope.observation.install(on: f.session)
+        f.scope.persistence.debounce = { try await Task.sleep(for: .seconds(60)) }
+        f.scope.persistence.saver = { payload, workspace, count in
+            written.append(payload)
+            return try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+        }
+        f.scope.drafts.restore(tabID: f.session.tabID, text: "Returned", message: "", strategy: .prependAlways)
+        let deadline = try XCTUnwrap(f.session.saveDeadline)
+        f.session.appendItem(.init(kind: .assistant, text: "More output", sequenceIndex: 2))
+        XCTAssertEqual(f.session.saveDeadline, deadline, "New output must not move the deadline")
+
+        f.session.saveDeadline = .now
+        f.session.appendItem(.init(kind: .assistant, text: "Even more output", sequenceIndex: 3))
+        await f.session.saveDebounceTask?.value
+        XCTAssertEqual(written.map { $0.pendingComposerQueueRecovery?.map(\.text) }, [["Returned"]])
+        XCTAssertNil(f.session.saveDeadline, "The next change starts a new wait")
+    }
+
     func testRunHookPersistsWithoutPresentationAndRetainsScopeUntilDebounceSettles() async throws {
         var fixture: Fixture? = try Fixture()
         let root = try XCTUnwrap(fixture?.root)
@@ -793,6 +818,46 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         XCTAssertEqual(drain.sessionOutcomes[cleanSibling.tabID]?.outcome, .released, "Recovery preserves the original exact sibling acknowledgement")
     }
 
+    func testQuitWaitsForASlowSaveButNotForAHangingProvider() async throws {
+        for hasUnsavedMessages in [true, false] {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            f.session.isDirty = hasUnsavedMessages
+            var writes = 0
+            f.scope.persistence.saver = { payload, workspace, count in
+                writes += 1
+                try await Task.sleep(for: .seconds(3))
+                return try await AgentSessionDataService.shared.saveAgentSession(
+                    payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                )
+            }
+            let provider = AgentSessionLinkStopSignal<Void>()
+            let drain = AgentSessionHostDrainRuntime.begin(scope: f.scope, owner: NSObject(), adapters: .init(
+                managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
+                finishProvider: { _ in await provider.value() }, probe: { _, current in current() }
+            ))
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: f.root.appendingPathComponent("windows.json"), agentRuntimeStore: f.store
+            )
+            let start = ContinuousClock.now
+
+            await manager.shutdownAllAgentSessions(oracleInvocations: OracleBackgroundInvocationRegistry())
+
+            let elapsed = start.duration(to: .now)
+            XCTAssertNil(drain.outcome, "The provider is still hanging")
+            XCTAssertEqual(writes, hasUnsavedMessages ? 1 : 0)
+            XCTAssertLessThan(elapsed, .seconds(hasUnsavedMessages ? 8 : 4))
+            if hasUnsavedMessages {
+                try await f.assertSaved(
+                    name: f.placement.tabName, messages: ["Persist me without a window", "A real saved response"]
+                )
+            }
+            provider.finish(())
+            let settled = await drain.wait(until: .now.advanced(by: .seconds(5)))
+            XCTAssertEqual(settled, .released)
+        }
+    }
+
     func testAdmissionRefusalLeavesDirtyWithoutStartingIO() async throws {
         let f = try Fixture(canonicalOnly: true)
         defer { f.cleanUp() }
@@ -1049,7 +1114,8 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         let creation: AgentSessionCreationHandle?
 
         /// Windows look up owners in the shared store; other tests keep a private one.
-        init(fresh: Bool = false, canonicalOnly: Bool = false, store: AgentSessionRuntimeStore = AgentSessionRuntimeStore()) throws {
+        init(fresh: Bool = false, canonicalOnly: Bool = false, store: AgentSessionRuntimeStore? = nil) throws {
+            let store = store ?? AgentSessionRuntimeStore()
             self.store = store
             root = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: directory)
             let workspace = WorkspaceModel(name: "Headless persistence", repoPaths: [], customStoragePath: root)

@@ -168,7 +168,7 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
         let provider = GatedHeadlessAgentProvider {
             await firstEvent.signal(.providerDisposalStarted)
         }
-        let record = makeRecord(origin: .mcp(controlToken: UUID()))
+        let record = makeRecord()
         XCTAssertTrue(record.installProvider(provider))
         // The strong binding must stay scoped to this block: once `window` is cleared, the
         // manager's termination retention is the only thing keeping the window alive, which is
@@ -368,8 +368,8 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
 
     func testSwitchingOffCancelsAndDrainsARunningRun() async {
         let settings = GlobalSettingsStore.shared
-        defer { settings.setFeatures([.contextBuilder: true, .history: true]) }
-        settings.setFeatures([.contextBuilder: true])
+        defer { settings.setFeatures([.contextBuilder: true, .history: false]) }
+        settings.setFeatures([.contextBuilder: true, .history: true])
         let window = makeWindow()
         let viewModel = window.contextBuilderAgentViewModel
         let provider = GatedHeadlessAgentProvider()
@@ -432,6 +432,26 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains(refusal), error.localizedDescription)
         }
         XCTAssertEqual(ended, 1, "The caller is answered only after the request has ended")
+
+        settings.setFeatures([.contextBuilder: true])
+        let finishing = ContextBuilderTestGate()
+        let release = ContextBuilderTestGate()
+        let ignoring = Task {
+            try await ContextBuilderExecutionService.whileSwitchedOn(settings: settings) {
+                await finishing.open()
+                await release.wait()
+                return "answer"
+            }
+        }
+        await finishing.wait()
+        settings.setFeatures([.contextBuilder: false])
+        await release.open()
+        do {
+            let answer = try await ignoring.value
+            XCTFail("A request that finishes after the switch-off must be refused, not answered: \(answer)")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(refusal), error.localizedDescription)
+        }
 
         do {
             try await ContextBuilderExecutionService.whileSwitchedOn(settings: settings) { calls += 1 }
@@ -543,8 +563,7 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
     }
 
     private func makeRecord(
-        continuation: CheckedContinuation<ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion, Error>? = nil,
-        origin: ContextBuilderRunOrigin = .ui
+        continuation: CheckedContinuation<ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion, Error>? = nil
     ) -> ContextBuilderRunRecord {
         let tabID = UUID()
         let session = ContextBuilderAgentViewModel.TabSession(tabID: tabID)
@@ -553,7 +572,7 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
             tabID: tabID,
             session: session,
             ownership: session.beginRunAttempt(source: "graceful-shutdown-test"),
-            origin: origin,
+            controlToken: UUID(),
             agentKind: .claudeCode,
             modelRaw: AgentModel.defaultModel.rawValue,
             continuation: continuation

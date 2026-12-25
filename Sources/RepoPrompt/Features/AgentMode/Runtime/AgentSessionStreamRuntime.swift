@@ -620,12 +620,7 @@ final class AgentSessionStreamRuntime {
     }
 
     func finalizeStreamingItems(in session: AgentTabSession) {
-        // This owner changes streaming flags only, never membership, keys or completed text.
-        session.mutateItemsBatch(touchActivity: false, preservesQuietRange: true) { items in
-            for index in items.indices where items[index].isStreaming {
-                items[index].isStreaming = false
-            }
-        }
+        session.finishStreamingItems(preservesQuietRange: true)
     }
 
     @discardableResult
@@ -768,12 +763,7 @@ final class AgentSessionStreamRuntime {
     }
 
     func endActiveAssistantSegment(_ session: AgentTabSession) {
-        // Only streaming flags change here; source identity, text and order remain complete.
-        session.mutateItemsBatch(touchActivity: false, preservesQuietRange: true) { items in
-            for index in items.indices where items[index].kind == .assistant && items[index].isStreaming {
-                items[index].isStreaming = false
-            }
-        }
+        session.finishStreamingItems(preservesQuietRange: true) { $0.kind == .assistant }
     }
 
     func applyReasoningDelta(_ delta: String, groupID: String?, session: AgentTabSession) {
@@ -805,16 +795,7 @@ final class AgentSessionStreamRuntime {
     func endActiveReasoningSegment(_ session: AgentTabSession) {
         let activeIDs = Set(session.reasoningItemIDsByGroupID.values)
         let allIDs = session.activeReasoningItemID.map { activeIDs.union([$0]) } ?? activeIDs
-        session.mutateItemsBatch(touchActivity: false) { items in
-            for itemID in allIDs {
-                if let index = items.firstIndex(where: { $0.id == itemID }),
-                   items[index].kind == .thinking,
-                   items[index].isStreaming
-                {
-                    items[index].isStreaming = false
-                }
-            }
-        }
+        session.finishStreamingItems { $0.kind == .thinking && allIDs.contains($0.id) }
         session.activeReasoningItemID = nil
         session.reasoningItemIDsByGroupID.removeAll()
     }

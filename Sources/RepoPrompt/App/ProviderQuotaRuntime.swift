@@ -6,15 +6,13 @@ import RepoPromptProviderQuota
 import RepoPromptSettingsCore
 
 /// One app-owned composition root. Construction performs no provider IO. Sources retain the
-/// sole account caches; Settings, the small status pill, and future advisory consumers share them.
+/// sole account caches; Settings and the small status pill share them.
 @MainActor
 final class ProviderQuotaRuntime {
     let codex: CodexProviderQuotaService
     let claude: ProviderAccountQuotaService
     let claudeTelemetry = ClaudeRunRateLimitTelemetryService()
     let data: ProviderUsageHub
-    let usageAdvisor = AgentUsageBalancer()
-    private var routingObservation: ProviderUsageRoutingObservation?
     let codexUI: ProviderQuotaUIStore
     let claudeUI: ProviderQuotaUIStore
     let antigravityUI: ProviderQuotaUIStore
@@ -64,7 +62,7 @@ final class ProviderQuotaRuntime {
         let claude = ProviderAccountQuotaService(periodicReads: false, cachedRead: { await source.cachedSnapshot() }, read: { context in try await source.read(context) })
         self.codex = codex
         self.claude = claude
-        // Display only; no advisor, model routing or background reads.
+        // Display only; no background reads.
         let antigravity = ProviderAccountQuotaService(manualOnly: true) { context in
             guard await settingsStore.antigravityUsageQuotaEnabled(), await settingsStore.usageLimitsDisplayEnabled() else {
                 throw ProviderQuotaReadError.needsConsent
@@ -100,7 +98,6 @@ final class ProviderQuotaRuntime {
         antigravityIndicator = ProviderQuotaIndicatorStore(store: antigravityUI)
         consentObservation = settingsStore.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.applyAcquisitionConsent() }
         applyAcquisitionConsent()
-        routingObservation = ProviderUsageRoutingObservation(settings: settingsStore, codex: codex, claude: claude, advisor: usageAdvisor, accountID: accountIDProvider)
         // The managed-auth authority, not each sign-in surface, reports credential transitions
         // in one ordered stream. The Codex usage process caches credentials at start, so an
         // established transition replaces it; a sign-out fences out earlier generations. The
@@ -151,16 +148,6 @@ final class ProviderQuotaRuntime {
             guard !Task.isCancelled else { return }
             await claudeTelemetry.setEnabled(settingsStore.claudeRunTelemetryRecordingEnabled(profileID: currentClaudeUsageProfileID))
         }
-    }
-
-    func applyUsageDisplayEnabled(_ enabled: Bool) {
-        if !enabled {
-            claudeConnectionGeneration &+= 1
-        }
-        codexUI.setPresentationEnabled(enabled)
-        claudeUI.setPresentationEnabled(enabled)
-        antigravityUI.setPresentationEnabled(enabled)
-        applyAcquisitionConsent()
     }
 
     func applyAntigravityUsageEnabled(_ enabled: Bool) {

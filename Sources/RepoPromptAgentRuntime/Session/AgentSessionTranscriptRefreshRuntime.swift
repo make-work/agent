@@ -227,7 +227,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let binding: AgentSessionRestorationBindingToken?
         let startedAt: CFAbsoluteTime
         /// Ends when the result is applied. A dropped rebuild records no interval.
-        let signpost: EditFlowPerf.IntervalState
+        let signpost: EditFlowPerf.IntervalState?
     }
 
     struct RebuildOutput: Sendable {

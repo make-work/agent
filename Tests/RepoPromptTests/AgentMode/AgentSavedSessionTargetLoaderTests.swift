@@ -1223,6 +1223,8 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         let previousAutoStart = preferences.mcpAutoStart()
         preferences.setMCPAutoStart(false, commit: false)
         defer { preferences.setMCPAutoStart(previousAutoStart, commit: false) }
+        preferences.setFeatures([.history: true])
+        defer { preferences.setFeatures([.history: false]) }
         let listener = SavedHostListenerProbe()
         let transport = MCPService(
             controller: ServerController(), hostBootstrapOperation: {},
@@ -1795,9 +1797,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let modelID = AgentModelSelectionID(agentRaw: "openCode", modelRaw: "model-a").rawValue
                     let beforeWorkflowRefusal = try await spawn.canonicalSnapshot()
                     let providerChecksBeforeRefusal = provider.supportCallCount
-                    var routingDecisions = 0
-                    AgentRunHostAdmission.test_didRequestStartRouting = { routingDecisions += 1 }
-                    defer { AgentRunHostAdmission.test_didRequestStartRouting = nil }
                     for targetTab in [nil, unparented.id] {
                         var args: [String: Value] = [
                             "op": .string("start"), "message": .string("Refactor"),
@@ -1823,7 +1822,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     } catch let MCPError.invalidRequest(message) {
                         XCTAssertTrue(message?.contains("prompt") == true)
                     }
-                    XCTAssertEqual(routingDecisions, 0)
                     XCTAssertEqual(provider.supportCallCount, providerChecksBeforeRefusal)
                     let worktreesAfterRefusal = try await invoke("manage_worktree", ["op": .string("list")])
                     XCTAssertEqual(worktreesAfterRefusal.objectValue?["total_count"], worktrees.objectValue?["total_count"])
@@ -2940,6 +2938,25 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         XCTAssertEqual(f.payloadReads, 1)
     }
 
+    func testChatOfASwitchedOffProviderLoadsAndSavesItsOwnAgentAndModel() async throws {
+        defer { GlobalSettingsStore.shared.setFeatures([.cursor: true, .devin: true, .compatibleBackends: true]) }
+        GlobalSettingsStore.shared.setFeatures([.cursor: false, .devin: false, .compatibleBackends: false])
+        for agent in [AgentProviderKind.cursor, .devin, .claudeCodeGLM] {
+            let f = Fixture()
+            defer { f.cleanUp() }
+            f.selection = { AgentSessionHydrationRuntime.selection(for: $0, availability: .current, codexDynamicModels: nil) }
+            try await f.save(agentKind: agent.rawValue, agentModel: "retired-model")
+
+            let session = try await f.load().get().writer.session
+            XCTAssertEqual(session.selectedAgent, agent)
+            XCTAssertEqual(session.selectedModelRaw, "retired-model", agent.rawValue)
+            var saved = AgentSession(name: "Saved again")
+            AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: saved.name, payload: &saved)
+            XCTAssertEqual(saved.agentKind, agent.rawValue)
+            XCTAssertEqual(saved.agentModel, "retired-model", agent.rawValue)
+        }
+    }
+
     func testStashedHistoricalCarrierLoadsWithoutChangingPresentation() async throws {
         let f = Fixture()
         defer { f.cleanUp() }
@@ -3237,6 +3254,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         var payloadReads = 0
         var beforePayload: ((AgentSessionHydrationRequest) async throws -> Void)?
         var afterPayload: (() -> Void)?
+        var selection: (AgentSessionHydrationPayload) -> AgentSessionHydrationRuntime.Selection = {
+            .init(agent: $0.normalizedSelection.agent, modelRaw: $0.normalizedSelection.modelRaw, explicitReasoningEffortRaw: nil)
+        }
 
         init() {
             var workspace = WorkspaceModel(name: "Canonical catalog", repoPaths: [], customStoragePath: root)
@@ -3277,7 +3297,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         target.carrier(in: placement.workspace) == target.tab
                     }, validateCanonicalTarget: validateCanonicalTarget
                 ), storage: storage,
-                selection: { .init(agent: $0.normalizedSelection.agent, modelRaw: $0.normalizedSelection.modelRaw, explicitReasoningEffortRaw: nil) },
+                selection: { [self] in selection($0) },
                 codexPolicy: { _ in .init(options: [], defaultEffort: nil, lastUsed: nil) },
                 isStillAuthorized: { [self] in authorized }, originalColdWriter: originalColdWriter,
                 readRecord: { [service] in try await service.metadataRecordForSessionID($0, for: $1) },

@@ -586,11 +586,14 @@ final class MCPServerViewModel: ObservableObject {
     /// The value becomes true only after domain registration succeeds.
     @Published private(set) var windowToolsEnabled: Bool = false {
         didSet {
+            onToolsSwitchChange?()
             updateDashboardSubscriptionIfNeeded()
             recomputeCloseSafetyState()
         }
     }
 
+    /// Called synchronously after `windowToolsEnabled` or `windowToolsRequested` changes.
+    var onToolsSwitchChange: (() -> Void)?
     @Published private(set) var windowToolRegistrationFailureDescription: String?
     /// A per-window operational warning owned by the structure-settlement lease.
     /// It is intentionally separate from tool-registration failures because the
@@ -599,7 +602,10 @@ final class MCPServerViewModel: ObservableObject {
     /// Retains the highest generation after dismissal, preventing an older
     /// main-actor presentation queued before recovery from reappearing later.
     private var codeStructureSettlementLimitNoticeGenerationTombstone: UInt64 = 0
-    var windowToolsRequested = false
+    var windowToolsRequested = false {
+        didSet { onToolsSwitchChange?() }
+    }
+
     var windowToolsAreRequested: Bool {
         windowToolsRequested
     }

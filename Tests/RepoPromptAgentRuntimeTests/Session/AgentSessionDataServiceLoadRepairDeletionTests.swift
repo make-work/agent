@@ -366,6 +366,37 @@ final class AgentSessionDataServiceLoadRepairDeletionTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: file)).name, "Second")
     }
 
+    func testRenamingAClosedChatBackBeforeTheFirstRenameIsSavedKeepsTheLastName() async throws {
+        let workspace = makeTemporaryWorkspace()
+        let root = try XCTUnwrap(workspace.customStoragePath)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = AgentSessionDataService()
+        let session = AgentSession(workspaceID: workspace.id, name: "Original")
+        let file = try await service.saveAgentSession(session, for: workspace)
+        let gate = Issue863TestAsyncGate()
+        let watchdog = makeGateWatchdog(for: gate)
+        defer { watchdog.cancel() }
+        await service.test_setBeforeLoadRepairWriteHook { _ in await gate.wait() }
+        let first = Task {
+            try await service.renameAgentSession(id: session.id, to: "Renamed", for: workspace, isWanted: { true })
+        }
+        guard await gate.waitUntilEntered() else { return XCTFail("The first rename did not reach its write") }
+        let second = Task {
+            try await service.renameAgentSession(id: session.id, to: "Original", for: workspace, isWanted: { true })
+        }
+        // Without turns the second rename reads the old file here and returns, so nothing ever waits.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while await service.renameWaitersBySessionID[session.id]?.count != 1, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        await gate.open()
+        try await first.value
+        try await second.value
+        XCTAssertEqual(try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: file)).name, "Original")
+        let waiting = await service.renameWaitersBySessionID
+        XCTAssertTrue(waiting.isEmpty)
+    }
+
     func testLoadReconciliationDoesNotResurrectAfterDeletion() async throws {
         let service = AgentSessionDataService()
         let workspace = makeTemporaryWorkspace()

@@ -1240,6 +1240,9 @@ extension WorkspaceFilesViewModel {
                     mode: .setPaths,
                     expectedCurrent: [relativePath: commit.expectedStoredSlices]
                 ) else {
+                    if await isSliceMoveAlreadySaved(
+                        commit, rootPath: rootKey, relativePath: relativePath, modificationTime: loadedSnapshot.modificationTime
+                    ) { continue }
                     persistenceSucceeded = false
                     break
                 }
@@ -1291,6 +1294,11 @@ extension WorkspaceFilesViewModel {
         let tabOldText = sourceSnapshot?.text ?? loadedSnapshot.text
         await workspaceManager?.rebaseSlicesForFileAcrossTabs(
             fullPath: fullPath,
+            change: .init(
+                filePath: fullPath,
+                source: sourceSnapshot?.modificationTime ?? loadedSnapshot.modificationTime,
+                loaded: loadedSnapshot.modificationTime
+            ),
             asyncTransform: { _, current in
                 await Task.detached(priority: .utility) {
                     let engineStartedMS = ProcessInfo.processInfo.systemUptime * 1000
@@ -1326,6 +1334,15 @@ extension WorkspaceFilesViewModel {
               )
         else { return }
         sliceRebaseSourceSnapshotByFullPath[fullPath] = loadedSnapshot
+    }
+
+    /// Another window handling the same file change may have saved this exact move first.
+    func isSliceMoveAlreadySaved(
+        _ commit: SlicePartitionRebaseCommit, rootPath: String, relativePath: String, modificationTime: Double
+    ) async -> Bool {
+        let stored = await selectionSliceCoordinator.loadSlices(forRootPath: rootPath, scope: commit.scope)[relativePath]
+        guard let stored, let storedTime = stored.fileModificationTime else { return false }
+        return stored.ranges == commit.ranges && abs(storedTime - modificationTime) <= Self.sliceTimestampTolerance
     }
 
     func stableSliceRebaseSnapshot(

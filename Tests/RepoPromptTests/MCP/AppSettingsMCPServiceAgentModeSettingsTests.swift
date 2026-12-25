@@ -67,34 +67,6 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         XCTAssertFalse(store.codexUsageQuotaEnabled(), "provider opt-ins are independent")
     }
 
-    func testUsageLimitsDisplayIsPresentationOnlyAndAppliesBothTransitions() async throws {
-        let (service, store, cleanup) = try makeQuotaService()
-        defer { cleanup() }
-        let original = UsageLimitsDisplayRuntimeBridge.applyEnabled
-        defer { UsageLimitsDisplayRuntimeBridge.applyEnabled = original }
-        var transitions: [Bool] = []
-        UsageLimitsDisplayRuntimeBridge.applyEnabled = { transitions.append($0) }
-        let key = "agent_mode.usage_limits_display_enabled"
-
-        let listed = try await service.handleForTesting([
-            "op": .string("list"), "group": .string("agent_mode"), "detailed": .bool(true)
-        ])
-        let settings = try XCTUnwrap(listed.objectValue?["settings"]?.arrayValue)
-        let entry = try XCTUnwrap(settings.first { $0.objectValue?["key"]?.stringValue == key })
-        XCTAssertEqual(entry.objectValue?["type"]?.stringValue, "boolean")
-        XCTAssertEqual(entry.objectValue?["value"]?.boolValue, false, "no legacy opt-in means hidden")
-
-        for enabled in [true, false] {
-            _ = try await service.handleForTesting([
-                "op": .string("set"), "key": .string(key), "value": .bool(enabled)
-            ])
-            XCTAssertEqual(store.usageLimitsDisplayEnabled(), enabled)
-        }
-        XCTAssertEqual(transitions, [true, false])
-        XCTAssertFalse(store.codexUsageQuotaEnabled(), "presentation never enables a source")
-        XCTAssertNil(store.claudeAccountUsageGrant(), "presentation never grants account consent")
-    }
-
     func testLegacyClaudeOptInNeverCreatesAccountConsentAndNoGrantKeyExists() async throws {
         let (service, store, cleanup) = try makeQuotaService()
         defer { cleanup() }

@@ -741,6 +741,61 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         XCTAssertEqual(remaining, [])
     }
 
+    #if DEBUG
+        func testOlderReloadFinishingLastDoesNotBringBackADeletedWorkspace() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            _ = try await fixture.makeDirty(authority)
+            let other = fixture.authority()
+            let removed = Fixture(sharing: fixture)
+            let removedCreate = try await other.execute(removed.command(.createWorkspace(removed.document("removed"))))
+            XCTAssertEqual(removedCreate.disposition, .applied)
+            _ = await authority.reloadExternalChanges()
+            let added = Fixture(sharing: fixture)
+            let addedCreate = try await other.execute(added.command(.createWorkspace(added.document("added"))))
+            XCTAssertEqual(addedCreate.disposition, .applied)
+
+            let subscription = await authority.readySubscription()
+            // The first reload has read the catalog. Before it applies that, a newer one runs to the end.
+            await authority.testSetAfterCatalogReloadRead {
+                await authority.testSetAfterCatalogReloadRead(nil)
+                let deleted = await other.execute(
+                    removed.command(.deleteWorkspace(workspaceID: removed.workspaceID))
+                )
+                XCTAssertEqual(deleted.disposition, .applied)
+                _ = await authority.reloadExternalChanges()
+            }
+            _ = await authority.reloadExternalChanges()
+
+            let restored = await authority.canonicalWorkspaceSnapshot(removed.workspaceID)
+            XCTAssertNil(restored)
+            let published = await Self.publishedEvents(subscription, by: authority)
+            XCTAssertEqual(published.map(\.kind), [.workspaceDeleted, .externalReloaded])
+            XCTAssertEqual(published.map(\.workspaceID), [removed.workspaceID, added.workspaceID])
+        }
+
+        func testOwnDeletionThatAReloadFindsFirstIsAnnouncedOnce() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            _ = try await fixture.makeDirty(authority)
+            let subscription = await authority.readySubscription()
+            await authority.testSetAfterDeletePersistence {
+                _ = await authority.reloadExternalChanges()
+            }
+            let deleted = await authority.execute(
+                fixture.command(.deleteWorkspace(workspaceID: fixture.workspaceID))
+            )
+            await authority.testSetAfterDeletePersistence(nil)
+            XCTAssertEqual(deleted.disposition, .applied)
+
+            let published = await Self.publishedEvents(subscription, by: authority)
+            XCTAssertEqual(published.map(\.kind), [.workspaceDeleted])
+            XCTAssertEqual(published.map(\.workspaceID), [fixture.workspaceID])
+        }
+    #endif
+
     /// Reads exactly the events published since `subscription`, so a missing one fails instead of hanging.
     private static func publishedEvents(
         _ subscription: DomainWorkspaceSnapshotSubscription,

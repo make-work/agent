@@ -254,8 +254,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var onLinkedWakeComposerChange: ((AgentTabSession) -> Void)?
     /// Input was typed, restored, sent or cleared. An empty composer that stays empty says nothing.
     package var onComposerInputChanged: ((AgentTabSession) -> Void)?
-    /// The composer shows the tab's saved unsent text, so its changes replace that text.
-    package var showsUnsentText = false
 
     /// Owned composer draft, workflow, and pending-attachment state (non-`@Published` so keystrokes
     /// never emit `objectWillChange`; attachment setters publish explicitly).
@@ -2117,6 +2115,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var saveDebounceTask: Task<Void, Never>?
     /// Identifies a pending timer independently of the payload/save revision.
     package var saveDebounceRequestID: UUID?
+    /// When the pending save stops waiting for a pause in the changes.
+    package var saveDeadline: ContinuousClock.Instant?
     package var isDirty: Bool = false {
         didSet {
             if isDirty {

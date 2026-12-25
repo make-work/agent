@@ -962,6 +962,20 @@ package actor AgentSessionOversightIntentStore {
         await saving?.value
     }
 
+    /// Waits for the save in progress, then answers whether every one of these links is linked
+    /// again or no longer saved. Starts no save, so a removal waiting for its retry answers `false`.
+    package func removalIsSaved(of pairs: [AgentSessionOversightIntent]) async -> Bool {
+        await saving?.value
+        return pairs.allSatisfy { pair in
+            if tokenByPair[pair] != nil { return true }
+            if pending.contains(where: { $0.transitions.contains { $0.pair == pair } }) { return false }
+            // A rejected removal leaves its pair conflicted. An accepted one may keep a live cached
+            // row, when a session deletion had already ended the saved link.
+            return savedRows[pair.continuityID]?.terminal == true
+                || pair.pairKey.map { !conflictedPairs.contains($0) } ?? true
+        }
+    }
+
     #if DEBUG
         /// Read-only test observation seam: the store's own task currently responsible for queued
         /// operations — the in-flight drain, or, while operations remain queued after a retryable

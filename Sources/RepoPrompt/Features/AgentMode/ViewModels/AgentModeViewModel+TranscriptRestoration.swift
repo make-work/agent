@@ -1337,6 +1337,12 @@ extension AgentModeViewModel {
         }
 
         let session = session(for: tabID)
+        if session.isDirty, !session.composerState.recoveredQueue.isEmpty {
+            // Returned text belongs to the chat this tab is about to leave, so it has to be in that chat's file first.
+            guard case .success = await persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: workspace.id),
+                  routeActivationIsCurrent(), visitIsCurrent(), sessions[tabID] === session
+            else { return .blockedByActiveDifferentSession }
+        }
         let previousReadiness = session.permitsBoundOperationAndSave ? session.qualifiedRestorationReadiness : nil
         let transitionGeneration = session.beginPersistentBindingTransition()
         let transitionToken = session.persistentBindingTransitionToken()

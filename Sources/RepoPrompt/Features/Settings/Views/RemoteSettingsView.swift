@@ -1,6 +1,8 @@
 import AppKit
 import CoreImage
+import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
+import RepoPromptSettingsCore
 import SwiftUI
 
 struct RemoteSettingsView: View {
@@ -60,7 +62,8 @@ struct RemoteSettingsView: View {
                 Toggle("Enable Remote", isOn: Binding(
                     get: { gateway.isEnabled },
                     set: { enabled in
-                        Task { await gateway.setEnabled(enabled) }
+                        gateway.objectWillChange.send()
+                        GlobalSettingsStore.shared.setFeatures([.mobileRemote: enabled])
                     }
                 ))
                 if gateway.isEnabled {
@@ -80,7 +83,7 @@ struct RemoteSettingsView: View {
                 }
                 if gateway.isEnabled, !gateway.isRunning {
                     Button("Retry starting Remote") {
-                        Task { await gateway.setEnabled(true) }
+                        Task { try? await gateway.start() }
                     }
                 }
 
