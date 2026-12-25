@@ -408,7 +408,7 @@ package enum ToolOutputFormatter {
             out.append(contentsOf: worktreeScopeLines(worktreeScope, operation: .fileTree))
         }
         if usesLegend {
-            out.append("\n(* denotes selected files)\n(+ denotes code-map available)")
+            out.append("\n(* denotes selected files)")
         }
         if !tree.isEmpty { out.append("\n" + tree) }
         return out.joined(separator: "\n")
