@@ -12,7 +12,7 @@ import RepoPromptDomainRuntime
 // request-scoped action by the managed observer.
 
 /// Why a pending interaction can be inspected but only answered by the target's own user.
-enum AgentSessionLinkInteractionManualOnlyReason: String, Equatable {
+enum AgentSessionLinkInteractionManualOnlyReason: String, Equatable, Sendable {
     /// Codex project-hook trust is persistent project state, not a one-request decision.
     case hookApproval = "hook_approval"
     /// App-owned worktree merge reviews mutate another worktree and stay with the local user.
@@ -151,7 +151,7 @@ struct AgentSessionLinkInteractionResponseRequest: Equatable {
 }
 
 /// Final authorization outcome for one managed interaction response.
-enum AgentSessionLinkInteractionAuthorizationOutcome: Equatable {
+enum AgentSessionLinkInteractionAuthorizationOutcome: Equatable, Sendable {
     case authorized
     case unavailable
     case interactionNoLongerCurrent

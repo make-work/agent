@@ -1,8 +1,12 @@
 import Foundation
 import RepoPromptDomainRuntime
 
+package typealias AgentSessionLinkMainPredicate = @MainActor () -> Bool
+package typealias AgentSessionLinkMainVoid = @MainActor () -> Void
+package typealias AgentSessionLinkDeadlineSleep = @MainActor (TimeInterval) async -> Void
+
+@MainActor
 package extension AgentSessionLinkDeliveryReadiness {
-    @MainActor
     static func providerSwitchHasOwnedCarryingAttempt(_ session: AgentTabSession) -> Bool {
         guard let delivery = session.pendingHandoff.providerSwitchDelivery,
               let proof = session.pendingHandoff.providerSwitchDispatch,
@@ -27,12 +31,10 @@ package extension AgentSessionLinkDeliveryReadiness {
         return false
     }
 
-    @MainActor
     static func providerSwitchUnconfirmed(_ session: AgentTabSession) -> Bool {
         session.pendingHandoff.providerSwitchDelivery == .sending && !providerSwitchHasOwnedCarryingAttempt(session)
     }
 
-    @MainActor
     static func providerSwitchNeedsReview(_ session: AgentTabSession, excluding inputID: UUID? = nil) -> Bool {
         guard session.pendingHandoff.providerSwitchDelivery != nil else { return false }
         // Once the carrying dispatch is physically bound, the handover is already en route to the
@@ -74,14 +76,12 @@ package extension AgentSessionLinkDeliveryReadiness {
         return inputs.values.contains { $0 > cutoff }
     }
 
-    @MainActor
     static func providerSwitchIsInFlightOnActiveRun(_ session: AgentTabSession) -> Bool {
         session.pendingHandoff.providerSwitchDelivery == .sending
             && session.runState.isActive && providerSwitchHasOwnedCarryingAttempt(session)
             && session.pendingHandoff.providerSwitchDispatch?.dispatchID != nil
     }
 
-    @MainActor
     static func snapshot(
         session: AgentTabSession,
         endpointMatchesGrant: Bool,
@@ -132,7 +132,6 @@ package extension AgentSessionLinkDeliveryReadiness {
         )
     }
 
-    @MainActor
     static func periodicWakeSessionIsIdle(_ session: AgentTabSession) -> Bool {
         evaluate(snapshot: snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false

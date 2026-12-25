@@ -73,6 +73,8 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    typealias CompactCommand = AgentSessionLinkCompactCommand
+
     /// Runs the whole overseer compaction transaction for one exact live endpoint.
     ///
     /// The ordering is `agentSessionLinkPerformSend`'s and is not rearrangeable:
@@ -89,14 +91,20 @@ extension AgentSessionLinkExecutionRuntime {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkCompactRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization: SendCommitAuthorization
     ) async -> AgentSessionLinkSendTransactionOutcome {
+        await perform(CompactCommand(candidate: candidate, request: request, liveness: liveness), commitAuthorization: commitAuthorization)
+    }
+
+    func perform(_ compactCommand: CompactCommand, commitAuthorization: SendCommitAuthorization) async -> AgentSessionLinkSendTransactionOutcome {
+        let (candidate, request, liveness) = (compactCommand.candidate, compactCommand.request, compactCommand.liveness)
         // 1. Exact endpoint incarnations.
-        guard let command = admit(candidate) else {
+        guard let verified = verifyTargetIdentity(candidate) else {
             return .blocked(.endpointInvalidated)
         }
+        let command = verified.command
         let writer = command.writer
-        let session = writer.session
+        let session = verified.session
         let admissionLiveness = liveness()
         guard admissionLiveness.permitsDelivery else {
             return .blocked(.endpointInvalidated)
@@ -127,10 +135,14 @@ extension AgentSessionLinkExecutionRuntime {
             break
         }
 
-        // 3. Local composer claim. Losing it means a local user Send won the race.
+        // 3. Re-verify target identity after the support hop before taking the local composer claim.
         guard command.isCurrent,
-              let claim = claimEmptyComposer(sessionID: candidate.sessionID, tabID: candidate.tabID, session: session)
+              verifyTargetIdentity(candidate, expectedSession: session) != nil,
+              liveness().permitsDelivery
         else {
+            return .blocked(.endpointInvalidated)
+        }
+        guard let claim = claimEmptyComposer(sessionID: candidate.sessionID, tabID: candidate.tabID, session: session) else {
             return .blocked(.targetNotIdle)
         }
 
@@ -144,9 +156,9 @@ extension AgentSessionLinkExecutionRuntime {
         // 5. Re-prove everything the commit await could have changed, including provider support: a
         //    provider switch during the hop must not dispatch a command the new runtime cannot honor.
         //    The support answer itself suspends on the controller actor, so it is fetched first;
-        //    liveness, identity, claim, readiness, and workspace are then proved in one MainActor
+        //    liveness, identity, claim, readiness, and workspace are then proved in one actor
         //    stretch with no suspension between them and the durable row.
-        guard command.isCurrent else {
+        guard command.isCurrent, verifyTargetIdentity(candidate, expectedSession: session) != nil else {
             releaseComposerSubmitClaim(claim)
             return .blocked(.endpointInvalidated)
         }
@@ -154,6 +166,7 @@ extension AgentSessionLinkExecutionRuntime {
         let postCommitSupport = await agentSessionLinkCompactSupport(for: liveSession)
         let postCommitLiveness = liveness()
         guard command.isCurrent,
+              verifyTargetIdentity(candidate, expectedSession: liveSession) != nil,
               postCommitLiveness.permitsDelivery,
               composerSubmitClaimIsCurrent(claim)
         else {
@@ -234,6 +247,7 @@ extension AgentSessionLinkExecutionRuntime {
         let dispatchLiveness = liveness()
         guard !Task.isCancelled,
               command.isCurrent,
+              verifyTargetIdentity(candidate, expectedSession: liveSession) != nil,
               dispatchLiveness.permitsDelivery,
               composerSubmitClaimIsCurrent(claim),
               dispatchSupport == support,

@@ -85,6 +85,8 @@ extension AgentSessionLinkExecutionRuntime {
         )
     }
 
+    typealias SteerCommand = AgentSessionLinkSteerCommand
+
     /// Runs one managed steer for one exact live endpoint.
     ///
     /// Ordering is the security contract:
@@ -100,9 +102,14 @@ extension AgentSessionLinkExecutionRuntime {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkSendRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization: SendCommitAuthorization
     ) async -> AgentSessionLinkSendTransactionOutcome {
-        var managedRequest = request
+        await perform(SteerCommand(candidate: candidate, request: request, liveness: liveness), commitAuthorization: commitAuthorization)
+    }
+
+    func perform(_ steerCommand: SteerCommand, commitAuthorization: SendCommitAuthorization) async -> AgentSessionLinkSendTransactionOutcome {
+        let (candidate, liveness) = (steerCommand.candidate, steerCommand.liveness)
+        var managedRequest = steerCommand.request
         managedRequest.framing = .management
 
         // 1. Exact endpoint incarnations.
@@ -113,13 +120,14 @@ extension AgentSessionLinkExecutionRuntime {
         guard admissionLiveness.permitsDelivery else {
             return .blocked(.invalidated(admissionLiveness))
         }
-        guard let command = admit(candidate),
+        guard let verified = verifyTargetIdentity(candidate, expectedSession: session),
               let environment = commands.managedInputEnvironment(session), environment.resourcesAreCurrent(),
               environment.workspaceID == candidate.workspaceID,
               commands.workspaceID(session) == candidate.workspaceID
         else {
             return .blocked(.endpointReadiness)
         }
+        let command = verified.command
 
         // Resource IO precedes the authority commit. Keep the original writer and turn across
         // this new suspension; the commit remains the last await before attributed-row mutation.
@@ -127,6 +135,7 @@ extension AgentSessionLinkExecutionRuntime {
         let originatingAttempt = session.activeRunOwnership
         let originatingRunID = session.runID
         guard await environment.validateResources(command), (try? command.requireCurrent()) != nil,
+              verifyTargetIdentity(candidate, expectedSession: session) != nil,
               environment.resourcesAreCurrent(), stopFence.permitsStart(of: session),
               session.activeRunOwnership == originatingAttempt, session.runID == originatingRunID, !Task.isCancelled
         else { return .blocked(.endpointReadiness) }
@@ -136,10 +145,8 @@ extension AgentSessionLinkExecutionRuntime {
         // 2. Pure admission using the original writer after resource validation.
         switch agentSessionLinkSteerAdmission(for: session, liveness: resourceLiveness) {
         case .idleTurn:
-            return await agentSessionLinkPerformSend(
-                to: candidate,
-                request: managedRequest,
-                liveness: liveness,
+            return await perform(
+                SendCommand(candidate: candidate, request: managedRequest, liveness: liveness),
                 commitAuthorization: commitAuthorization
             )
         case let .blocked(failure):

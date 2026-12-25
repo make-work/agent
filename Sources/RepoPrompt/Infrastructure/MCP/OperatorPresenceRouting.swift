@@ -10,11 +10,35 @@ enum OperatorPresenceRouting {
         return nil
     }
 
+    /// Lock-backed presence value readable from any thread without hopping to the main actor.
+    nonisolated static func presenceState(
+        for sessionID: UUID,
+        tabID: UUID? = nil,
+        at now: ContinuousClock.Instant = .now
+    ) -> OperatorPresenceState? {
+        OperatorPresenceCoordinator.sharedPresenceState(for: sessionID, tabID: tabID, at: now)
+    }
+
+    /// Lock-backed listed window presence readable from any thread without hopping to the main actor.
+    nonisolated static func listedState(
+        windowID: Int,
+        workspaceID: UUID?,
+        tabID: UUID?,
+        at now: ContinuousClock.Instant = .now
+    ) -> String? {
+        OperatorPresenceCoordinator.sharedListedState(
+            windowID: windowID, workspaceID: workspaceID, tabID: tabID, at: now
+        )
+    }
+
     nonisolated static func handleAdmitted(_ params: OperatorPresence.SocketParameters) async -> OperatorPresence.Response {
         // Bound the copy while retaining the overflow byte for decodeDocument's size check.
         let data = Data(params.document.utf8.prefix(OperatorPresence.maximumRequestBytes + 1))
         guard let request = try? OperatorPresence.Request.decodeDocument(data) else {
             return .init(requestID: nil, error: "invalid_request")
+        }
+        guard !Task.isCancelled else {
+            return .init(requestID: request.requestID, error: "unavailable")
         }
         return await request.isExtended ? applyExtended(request) : apply(request)
     }

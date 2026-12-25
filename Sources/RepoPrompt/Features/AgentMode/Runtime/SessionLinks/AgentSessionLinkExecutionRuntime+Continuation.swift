@@ -45,7 +45,7 @@ extension AgentSessionLinkExecutionRuntime {
             let message = (prompt?.isEmpty == false) ? prompt! : "What would you like me to do next?"
             session.appendItem(.assistantInline(message, sequenceIndex: session.nextSequenceIndex))
             if let timeout = timeoutSeconds {
-                wait.timeoutTask = Task { @MainActor [weak self, weak session] in
+                wait.timeoutTask = Task { [weak self, weak session] in
                     do { try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)) }
                     catch { return }
                     guard let self, let session else { return }

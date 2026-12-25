@@ -16,24 +16,28 @@ final class AgentSessionLinkExecutionRuntime {
     typealias TabSession = AgentTabSession
     typealias AgentComposerSubmitClaim = AgentSessionComposerSubmitClaim
     typealias ProviderSwitchSendPreparation = AgentProviderSwitchSendPreparation
+    typealias MainRead<Value> = @MainActor () -> Value
+    typealias MainSessionRead<Value> = @MainActor (AgentTabSession) -> Value
+    typealias MainAsyncVoid = @MainActor () async -> Void
+    typealias SendCommitAuthorization = @MainActor () async -> AgentSessionLinkSendCommitOutcome
 
     struct Commands {
         /// Command-owner lifetime, not link consent or endpoint currency. During the legacy
         /// adapter phase this preserves the old all-or-nothing late-hook behavior after VM loss.
         /// A nonvisual host supplies its own lifetime independently of presentation.
-        let isAvailable: @MainActor () -> Bool
-        let modelAvailability: @MainActor () -> AgentModelCatalog.AvailabilityContext?
-        let workspaceID: @MainActor (AgentTabSession) -> UUID?
+        let isAvailable: MainRead<Bool>
+        let modelAvailability: MainRead<AgentModelCatalog.AvailabilityContext?>
+        let workspaceID: MainSessionRead<UUID?>
         let input: AgentSessionProviderInputRuntime
-        let workspacePaths: @MainActor () -> [String]
+        let workspacePaths: MainRead<[String]>
         /// Nil command is reserved for the existing unbound local-draft recovery path.
         /// Canonical hosts require the supplied command and never elect a replacement writer.
         let inputWorkspace: @MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
         let initialThreadInput: @MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
-        let modelDisplayName: @MainActor (AgentTabSession) -> String
+        let modelDisplayName: MainSessionRead<String>
         let start: @MainActor (AgentSessionRuntimeStore.Command, String, [AgentFileAttachment], AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder?, AgentProviderSwitchSendPreparation?) async -> CodexAgentModeCoordinator.NativeSendOutcome?
         /// Capture resource currency from the writer's own host at managed Steer admission.
-        var managedInputEnvironment: @MainActor (AgentTabSession) -> ManagedInputEnvironment? = { _ in nil }
+        var managedInputEnvironment: MainSessionRead<ManagedInputEnvironment?> = { _ in nil }
         var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder = .afterSkillExpansion
     }
 
@@ -70,13 +74,11 @@ final class AgentSessionLinkExecutionRuntime {
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
         automaticWakePauseObservation = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
-            MainActor.assumeIsolated { self?.agentSessionLinkAutomaticWakePauseDidChange(paused) }
+            self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
         }
         automaticLinkTurnLimitObservation = GlobalSettingsStore.shared.automaticLinkTurnLimitChanges.sink { [weak self] limit in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
-            }
+            guard let self else { return }
+            AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
         }
     }
 
@@ -90,16 +92,27 @@ final class AgentSessionLinkExecutionRuntime {
     var agentSessionLinkNextPromptInventoryHoldToken: UInt64 = 0
     var agentSessionLinkPassiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
     let agentSessionLinkPromptClaimStore = AgentSessionLinkOutboundPromptClaimStore()
-    var operatorPresenceOwner: @MainActor () -> OperatorPresenceCoordinator? = { WindowStatesManager.shared.operatorPresenceIndex }
+    private(set) var customOperatorPresenceOwner: MainRead<OperatorPresenceCoordinator?>?
+    var operatorPresenceOwner: MainRead<OperatorPresenceCoordinator?> {
+        get { customOperatorPresenceOwner ?? { WindowStatesManager.shared.operatorPresenceIndex } }
+        set { customOperatorPresenceOwner = newValue }
+    }
+
+    /// Lock-backed off-main value reader for operator presence, avoiding main-actor hops when
+    /// composing prompts. Tests that override `operatorPresenceOwner` take precedence over this reader.
+    var operatorPresenceValue: @Sendable (UUID, UUID) -> OperatorPresenceState? = { sessionID, tabID in
+        OperatorPresenceCoordinator.sharedPresenceState(for: sessionID, tabID: tabID)
+    }
+
     var agentSessionLinkPeriodicObserverIsLive: (DomainAgentSessionLinkEndpointIdentity) -> Bool = {
         AgentSessionLinkRuntimeBridge.shared.isPeriodicWakeObserverLive(for: $0)
     }
 
     #if DEBUG
         /// Occupies the boundary between completed off-actor materialization and release.
-        var test_afterSessionLinkTranscriptPageMaterialized: (@MainActor () async -> Void)?
-        var test_endpointRead: (() -> Void)?
-        var test_selfCompactAfterSupport: (() async -> Void)?
+        var test_afterSessionLinkTranscriptPageMaterialized: MainAsyncVoid?
+        var test_endpointRead: MainRead<Void>?
+        var test_selfCompactAfterSupport: MainAsyncVoid?
         var test_beforeRoutineIdleFollowUpStart: ((AgentTabSession, UUID) -> Bool)?
         var test_agentSessionLinkAfterProviderInputRouteReadiness: (() async -> Void)?
         var test_agentSessionLinkHasActiveOutboundLink: ((DomainAgentSessionLinkEndpointIdentity) async -> Bool)?
@@ -109,8 +122,8 @@ final class AgentSessionLinkExecutionRuntime {
         var test_agentSessionLinkLocalInputDecoration: ((AgentSessionLinkPromptRenderResult) -> AgentSessionLinkLocalInputDecoration?)?
         var test_agentSessionLinkLocalInputReadProof: ((AgentSessionLinkLocalInputDecoration) async -> Bool)?
         var test_agentSessionLinkManagedMetadataProof: ((DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]?)?
-        var test_agentSessionLinkOverseerMessageProof: ((AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainOverseerMessageWithdrawal?)?
-        var test_agentSessionLinkMembershipProof: ((DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof?)?
+        var test_agentSessionLinkOverseerMessageProof: (@MainActor (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainOverseerMessageWithdrawal?)?
+        var test_agentSessionLinkMembershipProof: (@MainActor (DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof?)?
     #endif
 
     func agentSessionLinkObserverEndpoint(tabID: UUID) -> DomainAgentSessionLinkEndpointIdentity? {
@@ -142,6 +155,20 @@ final class AgentSessionLinkExecutionRuntime {
               case let .success(command) = writer.admitCommand()
         else { return nil }
         return command
+    }
+
+    /// Re-verifies that `candidate` still names this runtime's exact live writer and session
+    /// incarnation. Target commands call this before acting and after every suspension point.
+    func verifyTargetIdentity(
+        _ candidate: AgentSessionLinkEndpointCandidate,
+        expectedSession: TabSession? = nil
+    ) -> (command: AgentSessionRuntimeStore.Command, session: TabSession)? {
+        guard let command = admit(candidate),
+              let session = agentSessionLinkLiveSession(matching: candidate),
+              command.writer.session === session,
+              expectedSession == nil || session === expectedSession
+        else { return nil }
+        return (command, session)
     }
 
     func publishMonitorProjection(

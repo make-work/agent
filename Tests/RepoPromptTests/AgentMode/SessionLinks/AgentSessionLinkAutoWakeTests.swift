@@ -17548,4 +17548,130 @@ extension AgentSessionLinkAutoWakeTests {
             "Stripping the message on pending retry must release its prior ownership"
         )
     }
+
+    // MARK: - Operator presence lock-backed value & off-main wake command prep
+
+    func testOperatorPresenceLockBackedValueReadsWhileMainThreadIsBlocked() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.session.saveDebounceTask?.cancel() }
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let (index, presence) = try displayOperatorPresence(fixture.session, endpoint, runtime, in: self, mode: "on")
+        presence.setHere(true)
+
+        let invalidParams = OperatorPresence.SocketParameters(document: "not-valid-json")
+
+        let hereRead = await Task.detached(priority: .userInitiated) {
+            let releaseMain = DispatchSemaphore(value: 0)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                    releaseMain.wait()
+                }
+            }
+            defer { releaseMain.signal() }
+
+            let active = index.isActiveValue
+            let state = index.presenceState(for: endpoint.sessionID, tabID: endpoint.tabID)
+            let listed = index.listedState(
+                windowID: endpoint.windowID,
+                workspaceID: endpoint.workspaceID,
+                tabID: endpoint.tabID
+            )
+            // Verify nonisolated routing helpers also complete without hopping to main.
+            _ = OperatorPresenceRouting.presenceState(for: endpoint.sessionID, tabID: endpoint.tabID)
+            _ = OperatorPresenceRouting.listedState(
+                windowID: endpoint.windowID,
+                workspaceID: endpoint.workspaceID,
+                tabID: endpoint.tabID
+            )
+            let invalidReply = await OperatorPresenceRouting.handleAdmitted(invalidParams)
+            return (active, state, listed, invalidReply.error)
+        }.value
+
+        XCTAssertTrue(hereRead.0)
+        XCTAssertEqual(hereRead.1, .here)
+        XCTAssertEqual(hereRead.2, "here")
+        XCTAssertEqual(hereRead.3, "invalid_request")
+
+        // Flip to Away and re-verify off-main read while main is blocked.
+        presence.setHere(false)
+        let awayRead = await Task.detached(priority: .userInitiated) {
+            let releaseMain = DispatchSemaphore(value: 0)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                    releaseMain.wait()
+                }
+            }
+            defer { releaseMain.signal() }
+
+            return (
+                index.presenceState(for: endpoint.sessionID, tabID: endpoint.tabID),
+                index.listedState(
+                    windowID: endpoint.windowID,
+                    workspaceID: endpoint.workspaceID,
+                    tabID: endpoint.tabID
+                )
+            )
+        }.value
+
+        XCTAssertEqual(awayRead.0, .away)
+        XCTAssertEqual(awayRead.1, "away")
+
+        // Verify AgentSessionLinkPresentation carries scope revisions cleanly for OperatorPresence.
+        let presentation = AgentSessionLinkRuntimeBridge.shared.presentation
+        let originalSnapshot = presentation.scopeSnapshot
+        defer { presentation.update(scopeSnapshot: originalSnapshot) }
+        var bumped = originalSnapshot
+        bumped.revision &+= 1
+        presentation.update(scopeSnapshot: bumped)
+        XCTAssertEqual(presentation.scopeSnapshot.revision, originalSnapshot.revision &+ 1)
+    }
+
+    /// Prepared blocked-main test for M4 3B wake commands. Skipped until W4 switches sessions and
+    /// links from `@MainActor` to `@AgentSessionActor`.
+    func testOffMainWakeNamedCommandsWhileMainThreadIsBlocked() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Enabled at the W4 @AgentSessionActor switch commit"
+        )
+
+        let fixture = try makeFixture()
+        defer { fixture.session.saveDebounceTask?.cancel() }
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let session = fixture.session
+
+        let result = await Task.detached(priority: .userInitiated) {
+            let releaseMain = DispatchSemaphore(value: 0)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                    releaseMain.wait()
+                }
+            }
+            defer { releaseMain.signal() }
+
+            let policyApplied = await runtime.perform(
+                AgentSessionLinkExecutionRuntime.WakePolicyCommand(
+                    change: .periodicIdle(.enabled(true)),
+                    endpoint: endpoint
+                )
+            )
+            await runtime.perform(AgentSessionLinkExecutionRuntime.WakeCommand.reconcilePeriodic(endpoint: endpoint))
+            let wakeOutcome = await runtime.perform(
+                AgentSessionLinkExecutionRuntime.ManualWakeCommand(endpoint: endpoint)
+            )
+            await runtime.perform(
+                AgentSessionLinkExecutionRuntime.WakeCommand.cancel(endpoint: endpoint, reason: .userStop)
+            )
+            let periodicEnabled = await session.oversight.periodicIdleWakeEnabled
+            return (policyApplied, wakeOutcome, periodicEnabled)
+        }.value
+
+        XCTAssertTrue(result.0)
+        XCTAssertEqual(result.1, .refused(.noPendingUpdates))
+        XCTAssertTrue(result.2)
+    }
 }

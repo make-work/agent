@@ -15,6 +15,8 @@ import RepoPromptShared
 struct AgentSessionResidentInput {
     let runtime: AgentSessionLinkExecutionRuntime
 
+    typealias TargetCheck = @MainActor () -> Bool
+
     /// What the caller's surface owns. Everything else about a send is the same with or without a
     /// window. Closures may be kept by the session's follow-up queue, so they must not retain it.
     struct Context {
@@ -23,6 +25,36 @@ struct AgentSessionResidentInput {
         /// Re-reads ownership that the synchronous target check cannot see. Nil when that check
         /// is already complete.
         var revalidate: (@MainActor () async -> Bool)?
+    }
+
+    /// Named command for one Direct-Send submission carrying request identity and delivery timing.
+    struct DirectSendCommand {
+        let session: AgentTabSession
+        let endpoint: DomainAgentSessionLinkEndpointIdentity
+        let incarnation: AgentsMapDirectSend.Target
+        let requestID: UUID
+        let text: String
+        var when: AgentsMapDirectSend.SubmitWhen?
+        let writer: AgentSessionRuntimeStore.Command
+        let externalInputMetadata: AgentExternalInputMetadata
+        let context: Context
+        let targetIsCurrent: TargetCheck
+    }
+
+    /// Named command for one resident input submission against a verified target session.
+    struct SubmitCommand {
+        let session: AgentTabSession
+        let endpoint: DomainAgentSessionLinkEndpointIdentity
+        let displayText: String
+        let frame: String
+        let workflow: AgentWorkflowDefinition?
+        let attachments: [AgentFileAttachment]
+        let externalInputMetadata: AgentExternalInputMetadata?
+        let originatingCommand: AgentSessionRuntimeStore.Command?
+        let context: Context
+        var queuedMessageID: UUID?
+        var when: AgentsMapDirectSend.SubmitWhen?
+        let targetIsCurrent: TargetCheck
     }
 
     enum Outcome {
@@ -116,8 +148,26 @@ struct AgentSessionResidentInput {
         incarnation: AgentsMapDirectSend.Target, requestID: UUID, text: String,
         when: AgentsMapDirectSend.SubmitWhen? = nil,
         writer: AgentSessionRuntimeStore.Command, externalInputMetadata: AgentExternalInputMetadata,
-        context: Context, targetIsCurrent: @escaping @MainActor () -> Bool
+        context: Context, targetIsCurrent: @escaping TargetCheck
     ) async -> AgentsMapDirectSend.Response {
+        await perform(DirectSendCommand(
+            session: session, endpoint: endpoint, incarnation: incarnation, requestID: requestID,
+            text: text, when: when, writer: writer, externalInputMetadata: externalInputMetadata,
+            context: context, targetIsCurrent: targetIsCurrent
+        ))
+    }
+
+    func perform(_ command: DirectSendCommand) async -> AgentsMapDirectSend.Response {
+        let session = command.session
+        let endpoint = command.endpoint
+        let incarnation = command.incarnation
+        let requestID = command.requestID
+        let text = command.text
+        let when = command.when
+        let writer = command.writer
+        let externalInputMetadata = command.externalInputMetadata
+        let context = command.context
+        let targetIsCurrent = command.targetIsCurrent
         let frame = AgentModeViewModel.externalClientMessageFrame(
             text,
             context: externalInputMetadata.context,
@@ -128,7 +178,7 @@ struct AgentSessionResidentInput {
                 .submit(id: requestID, target: incarnation, text: text, when: when), status: .closedOrMissing, code: .targetChanged
             )
         }
-        let outcome = await submit(
+        let outcome = await perform(SubmitCommand(
             session: session, endpoint: endpoint, displayText: text, frame: frame,
             workflow: nil, attachments: [], externalInputMetadata: externalInputMetadata,
             originatingCommand: writer, context: context, when: when,
@@ -136,7 +186,7 @@ struct AgentSessionResidentInput {
                 guard let session else { return false }
                 return targetIsCurrent() && receipt.disposition(for: session) == .current
             }
-        )
+        ))
 
         func result(
             _ status: AgentsMapDirectSend.Status, reason: AgentsMapDirectSend.Reason? = nil,
@@ -206,14 +256,35 @@ struct AgentSessionResidentInput {
         context: Context,
         queuedMessageID: UUID? = nil,
         when: AgentsMapDirectSend.SubmitWhen? = nil,
-        targetIsCurrent: @escaping @MainActor () -> Bool
+        targetIsCurrent: @escaping TargetCheck
     ) async -> Outcome {
+        await perform(SubmitCommand(
+            session: session, endpoint: endpoint, displayText: displayText, frame: frame,
+            workflow: workflow, attachments: attachments, externalInputMetadata: externalInputMetadata,
+            originatingCommand: originatingCommand, context: context, queuedMessageID: queuedMessageID,
+            when: when, targetIsCurrent: targetIsCurrent
+        ))
+    }
+
+    func perform(_ command: SubmitCommand) async -> Outcome {
+        let session = command.session
+        let endpoint = command.endpoint
+        let displayText = command.displayText
+        let frame = command.frame
+        let workflow = command.workflow
+        let attachments = command.attachments
+        let externalInputMetadata = command.externalInputMetadata
+        let originatingCommand = command.originatingCommand
+        let context = command.context
+        let queuedMessageID = command.queuedMessageID
+        let when = command.when
+        let targetIsCurrent = command.targetIsCurrent
         let busy = Outcome.refused(.busy, .notSendable, legacy: AgentModeViewModel.mcpResidentBusyError)
         guard !session.isAwaitingWorkspaceAdoption else { return busy }
         if let failure = session.restorationAdmissionFailureMessage {
             return .refused(.closedOrMissing, .targetUnavailable, legacy: failure)
         }
-        guard targetIsCurrent() else {
+        guard targetIsCurrent(), runtime.sessions[session.tabID] === session else {
             return .refused(.closedOrMissing, .targetChanged, legacy: AgentModeViewModel.mcpResidentTargetError)
         }
         do {
@@ -240,12 +311,13 @@ struct AgentSessionResidentInput {
                 return .refused(.busy, .notSendable, legacy: "Wait for the current run to finish before sending attachments.")
             }
         }
-        let directSendFence: (@MainActor () -> Bool)? = if originatingCommand != nil {
-            { @MainActor [weak runtime = runtime, weak session] in
+        let directSendFence: TargetCheck? = if originatingCommand != nil {
+            { [weak runtime = runtime, weak session] in
                 guard let runtime, let session else { return false }
                 // A first-turn launch installs its own hook gate even when there is no review.
                 // Actual pending reviews are always protected, including this launch's own review.
                 return targetIsCurrent()
+                    && runtime.sessions[session.tabID] === session
                     && !Self(runtime: runtime).hasDirectSendProtectedPrompt(session, includesHookGateOperation: false)
             }
         } else {
@@ -263,7 +335,7 @@ struct AgentSessionResidentInput {
                 // A checkout switch cancels the run without replacing the writer or stopping its queue.
                 let checkout = session.worktreeBindings
                 let message = AgentChatItem.user(displayText, attachments: attachments, externalInputMetadata: externalInputMetadata)
-                let queued = session.enqueueDirectFollowUp(message) { @MainActor [weak runtime = runtime, weak session] in
+                let queued = session.enqueueDirectFollowUp(message) { [weak runtime = runtime, weak session] in
                     guard let runtime, let session, let owner = runtime.scope else { return }
                     // Shutdown joins this producer even if it has already handed the queue entry to the transcript.
                     await owner.retainMessageEffect(for: session) {

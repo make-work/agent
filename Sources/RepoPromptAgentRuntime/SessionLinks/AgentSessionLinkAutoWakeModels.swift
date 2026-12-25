@@ -286,3 +286,326 @@ package extension AgentSessionLinkWakeAdmissionDecision.Basis {
         }
     }
 }
+
+/// Named target-side commands for wake scheduling, cancellation, and policy reconciliation.
+package enum AgentSessionLinkWakeCommand {
+    case noteOpportunity(AgentSessionLinkPassiveStatusNotices.Snapshot, endpoint: DomainAgentSessionLinkEndpointIdentity)
+    case cancel(endpoint: DomainAgentSessionLinkEndpointIdentity, reason: AgentSessionLinkAutoWakeCancellationReason)
+    case clearSuppression(endpoint: DomainAgentSessionLinkEndpointIdentity)
+    case noteRoutineIntervalChanged(endpoint: DomainAgentSessionLinkEndpointIdentity)
+    case reconcilePeriodic(endpoint: DomainAgentSessionLinkEndpointIdentity)
+}
+
+/// Named target-side command for a user-initiated `Wake now` request.
+package struct AgentSessionLinkManualWakeCommand {
+    package let endpoint: DomainAgentSessionLinkEndpointIdentity
+
+    package init(endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        self.endpoint = endpoint
+    }
+}
+
+/// Named target-side command for an observer-local per-lane Auto-wake snooze mutation.
+package struct AgentSessionLinkWakeSnoozeCommand {
+    package let endpoint: DomainAgentSessionLinkEndpointIdentity
+    package let targetSessionID: UUID
+    package let expectedReference: DomainAgentSessionLinkReference
+    package let command: AgentSessionLinkAutoWakeSnoozeCommand
+    package let origin: AgentSessionLinkAutoWakeSnoozeOrigin
+
+    package init(
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        targetSessionID: UUID,
+        expectedReference: DomainAgentSessionLinkReference,
+        command: AgentSessionLinkAutoWakeSnoozeCommand,
+        origin: AgentSessionLinkAutoWakeSnoozeOrigin
+    ) {
+        self.endpoint = endpoint
+        self.targetSessionID = targetSessionID
+        self.expectedReference = expectedReference
+        self.command = command
+        self.origin = origin
+    }
+}
+
+/// Durable periodic-idle wake policy delta for one observer endpoint.
+package enum AgentSessionLinkPeriodicIdleWakeChange: Sendable {
+    case enabled(Bool)
+    case intervalSeconds(Int)
+}
+
+/// Durable wake policy delta for one observer endpoint.
+package enum AgentSessionLinkWakePolicyChange: Sendable {
+    case automaticUpdates(Bool)
+    case selectedTargets(Set<UUID>)
+    case routineInterval(enabled: Bool, seconds: Int)
+    case periodicIdle(AgentSessionLinkPeriodicIdleWakeChange)
+}
+
+/// Named target-side command for updating durable wake policy on one exact endpoint.
+package struct AgentSessionLinkWakePolicyCommand {
+    package let change: AgentSessionLinkWakePolicyChange
+    package let endpoint: DomainAgentSessionLinkEndpointIdentity
+
+    package init(change: AgentSessionLinkWakePolicyChange, endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        self.change = change
+        self.endpoint = endpoint
+    }
+}
+
+/// One value rather than five recomputations: reservation, absorption, selection fencing, snooze
+/// mutation, deadline expiry, readiness settlement, and the physical-acquisition fence all read
+/// this, so an attempt can never be admitted under a rule the fence does not share.
+package struct AgentSessionLinkAutoWakeAdmission {
+    /// The lanes that would admit routine status under selection and snooze alone — or, for a
+    /// manual attempt, every exact live lane. Every other live lane is a hitchhiker: its rows
+    /// still render in an admitted claim, but they are never the reason a turn starts.
+    ///
+    /// Deliberately *pre-interval*, because the timer and the countdown need the counterfactual.
+    package let routineLanesBeforeInterval:
+        [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane]
+    /// At least one pending entry belongs to a pre-interval routine-admitting lane.
+    package let hasConcreteEntryBeforeInterval: Bool
+    package let overflowAloneMayWakeBeforeInterval: Bool
+    /// Purposeful attention belongs to an exact live lane and deliberately ignores routine
+    /// Auto-wake selection, that lane's snooze, and the routine interval. The request remains
+    /// generation-qualified; it does not broaden status or overflow admission for that lane.
+    package let admittingAttentionOccurrences:
+        [AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity]
+    package let admittingOverseerMessageOccurrences:
+        [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity]
+    /// The strictly-future routine-interval deadline currently deferring routine admission, or
+    /// `nil` when limiting is off, elapsed, stamped by another incarnation, or bypassed.
+    package let routineDeferredUntil: ContinuousClock.Instant?
+    /// Whether this calculation was made for the user's own `Wake now`.
+    package let isManual: Bool
+    package var admittingRoutineStatusCauses: [(reference: DomainAgentSessionLinkReference, targetSessionID: UUID)]
+    package var turnBudgetBlockedReason: AgentSessionLinkWakeAdmissionDecision.SuppressionReason?
+
+    package init(
+        routineLanesBeforeInterval: [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane],
+        hasConcreteEntryBeforeInterval: Bool,
+        overflowAloneMayWakeBeforeInterval: Bool,
+        admittingAttentionOccurrences: [AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity],
+        admittingOverseerMessageOccurrences: [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity],
+        routineDeferredUntil: ContinuousClock.Instant?,
+        isManual: Bool,
+        admittingRoutineStatusCauses: [(reference: DomainAgentSessionLinkReference, targetSessionID: UUID)] = [],
+        turnBudgetBlockedReason: AgentSessionLinkWakeAdmissionDecision.SuppressionReason? = nil
+    ) {
+        self.routineLanesBeforeInterval = routineLanesBeforeInterval
+        self.hasConcreteEntryBeforeInterval = hasConcreteEntryBeforeInterval
+        self.overflowAloneMayWakeBeforeInterval = overflowAloneMayWakeBeforeInterval
+        self.admittingAttentionOccurrences = admittingAttentionOccurrences
+        self.admittingOverseerMessageOccurrences = admittingOverseerMessageOccurrences
+        self.routineDeferredUntil = routineDeferredUntil
+        self.isManual = isManual
+        self.admittingRoutineStatusCauses = admittingRoutineStatusCauses
+        self.turnBudgetBlockedReason = turnBudgetBlockedReason
+    }
+
+    /// The lanes that may admit routine status *right now*.
+    ///
+    /// Emptied rather than merely reported while the interval defers: `routineLaneAdmits` is what
+    /// the physical fence uses to tell a basis from a hitchhiker, so a boolean-only gate would
+    /// still let a deferred rendered row justify a provider call.
+    package var routineAdmittingLanes:
+        [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane]
+    {
+        routineDeferredUntil == nil ? routineLanesBeforeInterval : [:]
+    }
+
+    package var hasConcreteAdmittingEntry: Bool {
+        routineDeferredUntil == nil && hasConcreteEntryBeforeInterval
+    }
+
+    package var overflowAloneMayWake: Bool {
+        routineDeferredUntil == nil && overflowAloneMayWakeBeforeInterval
+    }
+
+    package var hasAdmissionBasis: Bool {
+        hasConcreteAdmittingEntry
+            || overflowAloneMayWake
+            || !admittingAttentionOccurrences.isEmpty
+            || !admittingOverseerMessageOccurrences.isEmpty
+    }
+
+    /// Whether a status row from this lane counts as a routine basis rather than a hitchhiker.
+    package func routineLaneAdmits(_ reference: DomainAgentSessionLinkReference) -> Bool {
+        routineAdmittingLanes[reference] != nil
+    }
+
+    /// The interval deadline that currently owes exactly one reevaluation, or `nil`.
+    ///
+    /// One truth behind both the armed deadline and the countdown: routine content would admit
+    /// but for the interval, is not the shape already parked in suppression, and the provider
+    /// context could carry it. Anything else would arm a timer for a wake that cannot happen.
+    package func routineDeferralOwingReevaluation(
+        fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
+        suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?,
+        promptEligible: () -> Bool
+    ) -> ContinuousClock.Instant? {
+        guard let routineDeferredUntil,
+              hasConcreteEntryBeforeInterval || overflowAloneMayWakeBeforeInterval
+        else {
+            return nil
+        }
+        if let suppressed,
+           !addsAdmissionContent(fingerprint, after: suppressed)
+        {
+            return nil
+        }
+        guard promptEligible() else { return nil }
+        return routineDeferredUntil
+    }
+
+    /// The full fresh-reservation verdict, in the fixed order the pipeline asks its questions.
+    ///
+    /// `promptEligible` is a closure so the provider-context read happens only once the cheaper
+    /// basis and suppression gates have passed, exactly as the inline guards it replaced did.
+    package func decision(
+        fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
+        suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?,
+        promptEligible: () -> Bool
+    ) -> AgentSessionLinkWakeAdmissionDecision {
+        guard hasAdmissionBasis else {
+            if let turnBudgetBlockedReason {
+                return .suppress(turnBudgetBlockedReason)
+            }
+            // Truthful only when the interval is the *sole* remaining delay; a suppressed or
+            // prompt-ineligible queue keeps reporting the gate that would have refused it anyway.
+            if routineDeferralOwingReevaluation(
+                fingerprint: fingerprint,
+                suppressed: suppressed,
+                promptEligible: promptEligible
+            ) != nil {
+                return .suppress(.routineIntervalDeferred)
+            }
+            return .suppress(.noAdmissionBasis)
+        }
+        guard hasUnsuppressedAdmissionBasis(fingerprint: fingerprint, suppressed: suppressed) else {
+            return .suppress(.failureSuppressed)
+        }
+        guard promptEligible() else { return .suppress(.promptIneligible) }
+        // The user asked for this one explicitly, so it is neither a routine nor an attention
+        // basis and must not be re-derived from queue state that deliberately did not admit it.
+        if isManual { return .admit(.manual) }
+        if let occurrence = requiredOverseerMessageOccurrence(
+            fingerprint: fingerprint,
+            suppressed: suppressed
+        ) {
+            return .admit(.purposefulOverseerMessage(occurrence))
+        }
+        if let occurrence = requiredAttentionOccurrence(
+            fingerprint: fingerprint,
+            suppressed: suppressed
+        ) {
+            return .admit(.purposefulAttention(occurrence))
+        }
+        return .admit(.routineStatusOrOverflow)
+    }
+
+    private var hasOrdinaryAdmissionBasis: Bool {
+        hasConcreteAdmittingEntry || overflowAloneMayWake
+    }
+
+    /// A receipt can shrink the queue without producing a new wake reason. Compare the
+    /// current occurrences against the failure, so settling edges cannot re-arm survivors.
+    private func addsRoutineContent(
+        _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
+        after suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
+    ) -> Bool {
+        if fingerprint.queueEpoch != suppressed.queueEpoch || fingerprint.overflowProduced > suppressed.overflowProduced {
+            return true
+        }
+        guard !fingerprint.edges.isEmpty, fingerprint.edges != suppressed.edges else { return false }
+        let previousEdges = Set(suppressed.edges)
+        return fingerprint.edges.contains { !previousEdges.contains($0) }
+    }
+
+    private func addsAdmissionContent(
+        _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
+        after suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
+    ) -> Bool {
+        addsRoutineContent(fingerprint, after: suppressed)
+            || !unsuppressedAdmittingAttentionOccurrences(suppressed: suppressed).isEmpty
+            || !admittingOverseerMessageOccurrences.isEmpty
+    }
+
+    package func unsuppressedAdmittingAttentionOccurrences(
+        suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
+    ) -> [AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity] {
+        guard !isManual, let suppressed else { return admittingAttentionOccurrences }
+        let suppressedOccurrences = Set(suppressed.attentionOccurrences)
+        return admittingAttentionOccurrences.filter {
+            !suppressedOccurrences.contains($0)
+        }
+    }
+
+    package func ordinaryAdmissionBasisIsSuppressed(
+        fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
+        suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
+    ) -> Bool {
+        guard hasOrdinaryAdmissionBasis, let suppressed else { return false }
+        return !addsRoutineContent(fingerprint, after: suppressed)
+    }
+
+    /// Whether the publication has a basis that is not the exact structural failure already
+    /// parked in suppression.
+    ///
+    /// An attention occurrence without matching exact live lane membership is deliberately absent
+    /// from `admittingAttentionOccurrences`, so stale authority cannot re-arm an otherwise
+    /// suppressed status shape merely by changing the queue's full fingerprint.
+    ///
+    /// A manual attempt ignores suppression for itself alone, and neither clears nor rewrites the
+    /// stored fingerprint, so a later automatic publication of the same shape stays suppressed.
+    package func hasUnsuppressedAdmissionBasis(
+        fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
+        suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
+    ) -> Bool {
+        guard hasAdmissionBasis else { return false }
+        if isManual { return true }
+        guard let suppressed else { return true }
+        return addsAdmissionContent(fingerprint, after: suppressed)
+    }
+
+    package func requiredOverseerMessageOccurrence(
+        fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
+        suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
+    ) -> AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? {
+        guard !hasOrdinaryAdmissionBasis || ordinaryAdmissionBasisIsSuppressed(
+            fingerprint: fingerprint,
+            suppressed: suppressed
+        ) else { return nil }
+        return admittingOverseerMessageOccurrences.first
+    }
+
+    /// Attention is required when no ordinary basis admits, or when attention is the only thing
+    /// that makes an otherwise failure-suppressed ordinary shape new.
+    package func requiredAttentionOccurrence(
+        fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
+        suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
+    ) ->
+        AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity?
+    {
+        guard let first = admittingAttentionOccurrences.first else { return nil }
+        let newlyAdmitting = unsuppressedAdmittingAttentionOccurrences(
+            suppressed: suppressed
+        )
+        if !hasOrdinaryAdmissionBasis {
+            if let newlyAdmitting = newlyAdmitting.first {
+                return newlyAdmitting
+            }
+            guard let suppressed else { return first }
+            // A newly produced status or overflow may still re-arm this occurrence. A receipt
+            // settling existing content cannot replace the attempt's required successor.
+            guard addsRoutineContent(fingerprint, after: suppressed) else { return nil }
+            return first
+        }
+        guard ordinaryAdmissionBasisIsSuppressed(
+            fingerprint: fingerprint,
+            suppressed: suppressed
+        ) else { return nil }
+        return newlyAdmitting.first
+    }
+}
