@@ -277,6 +277,7 @@ struct APISettingsView: View {
         .sheet(isPresented: $showSecureStorageRepair) {
             SecureStorageRepairView(viewModel: secureStorageRepairViewModel) {
                 Task {
+                    await viewModel.keyManager.forgetAll()
                     await viewModel.loadStoredData()
                     onAPIKeyUpdated?()
                 }

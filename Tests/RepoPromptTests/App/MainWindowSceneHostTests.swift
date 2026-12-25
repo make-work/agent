@@ -115,6 +115,15 @@ final class MainWindowSceneHostTests: XCTestCase {
         return NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
     }
 
+    func testEveryWindowUsesTheSameKeyManager() throws {
+        let owner = manager()
+        let first = try agentDetailScene(in: owner).state
+        let second = try agentDetailScene(in: owner).state
+
+        XCTAssertFalse(first === second)
+        XCTAssertTrue(first.keyManager === second.keyManager)
+    }
+
     func testResolutionPublishesOnceAndRetainsPresentationAcrossDetach() async throws {
         let owner = manager()
         let key = UUID()

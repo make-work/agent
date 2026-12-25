@@ -347,7 +347,7 @@ enum AppSavedAgentSessionExecution {
     }
 
     private static func makeProviderSettings() async throws -> APISettingsViewModel {
-        let keys = KeyManager()
+        let keys = WindowStatesManager.shared.keyManager
         let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys)
         // An approved delivery can dispatch as soon as the writer is published. Ready the app
         // settings before then; a stuck load must not hold the requester, route or writer.

@@ -132,6 +132,15 @@ class WindowStatesManager: ObservableObject {
     /// Default-off, app-scoped usage observers; construction starts no provider process.
     let providerQuotaRuntime = ProviderQuotaRuntime()
 
+    /// One key cache for every window. Weak, so keys leave memory with the last window.
+    private weak var sharedKeyManager: KeyManager?
+    var keyManager: KeyManager {
+        if let sharedKeyManager { return sharedKeyManager }
+        let created = KeyManager()
+        sharedKeyManager = created
+        return created
+    }
+
     /// Serializes workspace activation and deletion claims across every app window.
     let workspaceActivityCoordinator = WorkspaceActivityCoordinator()
 

@@ -11,7 +11,7 @@ import LocalAuthentication
 import Security
 
 /// Controls whether a Keychain operation may display macOS authentication/approval UI.
-package enum KeychainAccessMode: Equatable {
+package enum KeychainAccessMode: Hashable {
     case interactive
     case nonInteractive(reason: KeychainAccessReason)
 
@@ -24,7 +24,7 @@ package enum KeychainAccessMode: Equatable {
 }
 
 /// Sanitized reason metadata for noninteractive Keychain access.
-package enum KeychainAccessReason: Equatable {
+package enum KeychainAccessReason: Hashable {
     case launch
     case bulkSettingsLoad
     case permissionDecision
