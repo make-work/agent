@@ -898,8 +898,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             if activeWorkspace.isSystemWorkspace {
                 let observer = DomainWorkspaceProjectionObserver(bridge: presentation)
                 let checkpoint = await observer.waitForProjection(
-                    afterGeneration: beforeRetirement, through: catalog.publicationSequence,
-                    requireCatalogApplication: true
+                    afterGeneration: beforeRetirement, through: catalog.publicationSequence
                 )
                 _ = try XCTUnwrap(checkpoint, "The window must apply the canonical catalog after lane retirement")
             }
@@ -2014,8 +2013,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 throw CancellationError()
             }
             let dispatchOwner = try XCTUnwrap(session.activeRunOwnership)
-            XCTAssertEqual(session.quietLedger.baseline(owner: dispatchOwner) == nil, stale)
-            XCTAssertEqual(rebuilds, 0, "Currency is proved before the normal accepted-marker append")
+            XCTAssertNotNil(session.quietLedger.baseline(owner: dispatchOwner))
+            XCTAssertEqual(rebuilds, stale ? 1 : 0, "Only an old transcript is rebuilt, before the attempt takes its baseline")
             if lateMarker {
                 AgentTranscriptDebugInstrumentation.reset()
                 let actualTask = session.agentTask
@@ -2080,15 +2079,13 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let owner = try XCTUnwrap(session.activeRunOwnership)
             XCTAssertEqual(session.quietLedger.routineWakeID(owner: owner), wake)
             let baseline = session.quietLedger.baseline(owner: owner)
-            XCTAssertEqual(baseline == nil, stale)
-            if !stale {
-                XCTAssertEqual(baseline?.turnID, original.id)
-                XCTAssertEqual(baseline?.local.conclusionActivityID, original.conclusionActivityID)
-                XCTAssertEqual(baseline?.local.completedAt, original.completedAt)
-            }
+            XCTAssertNotNil(baseline)
+            XCTAssertEqual(baseline?.turnID, original.id)
+            XCTAssertEqual(baseline?.local.conclusionActivityID, original.conclusionActivityID)
+            XCTAssertEqual(baseline?.local.completedAt, original.completedAt)
             AgentTranscriptDebugInstrumentation.reset()
             print("W3_FULL_START stale=\(stale) owner=\(owner.attemptID) wake=\(wake) baseline=\(baseline != nil) rebuilds=\(rebuilds)")
-            try await w2TokenTerminal(window: window, session: session, connection: connection, runID: XCTUnwrap(session.runID), w3Owner: owner, expectOrdinary: stale, w3Provider: provider)
+            try await w2TokenTerminal(window: window, session: session, connection: connection, runID: XCTUnwrap(session.runID), w3Owner: owner, w3Provider: provider)
         }
 
         /// A reply through normal native ingress, optional real host tool requests, and the production

@@ -1,7 +1,6 @@
 import AppKit
 import KeyboardShortcuts
 @testable import RepoPromptApp
-import RepoPromptSettingsCore
 import SwiftUI
 import XCTest
 
@@ -141,181 +140,6 @@ final class ResizableTextFieldTests: XCTestCase {
         XCTAssertFalse(fixture.undoManager.canRedo)
     }
 
-    func testNativeEditTakesOverStreamingTransactionBeforeMutationAndRejectsQueuedChunks() throws {
-        let transaction = TextFieldExternalEditTransaction(id: UUID(), isComplete: false)
-        var takeoverTexts: [String] = []
-        let fixture = try ResizableTextFieldHostingFixture(
-            initialText: "Rewritten draft",
-            initialExternalEditTransaction: transaction,
-            onBeginUserEditing: { text, yieldedID in
-                guard yieldedID != transaction.id else { return nil }
-                takeoverTexts.append(text)
-                return .init(id: transaction.id, revision: 2)
-            }
-        )
-        defer { fixture.tearDown() }
-
-        fixture.insertNativeText("!")
-        XCTAssertEqual(takeoverTexts, ["Rewritten draft"])
-        XCTAssertEqual(fixture.textView.string, "Rewritten draft!")
-        let selection = fixture.textView.selectedRange()
-
-        try fixture.render(bindingText: "Queued model chunk", externalUpdateTick: 1, externalEditTransaction: transaction)
-        XCTAssertEqual(fixture.textView.string, "Rewritten draft!")
-        XCTAssertEqual(fixture.textView.selectedRange(), selection)
-        try fixture.render(
-            bindingText: "Queued final rewrite",
-            externalUpdateTick: 2,
-            externalEditTransaction: .init(id: transaction.id, isComplete: true)
-        )
-        XCTAssertEqual(fixture.textView.string, "Rewritten draft!")
-
-        fixture.insertNativeText("?")
-        XCTAssertEqual(takeoverTexts, ["Rewritten draft"], "Ownership is surrendered once per rewrite, before the first native edit")
-        XCTAssertEqual(fixture.textView.string, "Rewritten draft!?")
-        try fixture.render(bindingText: "Restored previous send", externalUpdateTick: 3, externalEditTransaction: .init(id: transaction.id, isComplete: true))
-        XCTAssertEqual(fixture.textView.string, "Restored previous send", "A later explicit restoration must not be mistaken for an already queued model chunk")
-        try fixture.render(bindingText: "Original restored", externalUpdateTick: 4, externalEditTransaction: .init(id: UUID(), isComplete: true))
-        XCTAssertEqual(fixture.textView.string, "Original restored", "An explicit new transaction must still restore or replace the draft")
-    }
-
-    func testMarkedTextTakesOverCompletedRewriteBeforeCompositionAndRejectsLatePublication() throws {
-        let transaction = TextFieldExternalEditTransaction(id: UUID(), isComplete: true)
-        var takeoverTexts: [String] = []
-        let fixture = try ResizableTextFieldHostingFixture(
-            initialText: "draft",
-            initialExternalEditTransaction: transaction,
-            onBeginUserEditing: { text, yieldedID in
-                guard yieldedID != transaction.id else { return nil }
-                takeoverTexts.append(text)
-                return .init(id: transaction.id, revision: 2)
-            }
-        )
-        defer { fixture.tearDown() }
-
-        fixture.coordinator.pendingExternalTextUpdate = (text: "Earlier pending rewrite", tick: 1, identity: nil)
-        fixture.beginMarkedText("かな")
-        XCTAssertEqual(takeoverTexts, ["draft"], "Auto-send and publishing must be fenced before IME composition mutates the native draft")
-        XCTAssertNil(fixture.coordinator.pendingExternalTextUpdate)
-        XCTAssertTrue(fixture.textView.hasMarkedText())
-        let composedText = fixture.textView.string
-        let selection = fixture.textView.selectedRange()
-
-        try fixture.render(bindingText: "Late generated rewrite", externalUpdateTick: 2, externalEditTransaction: transaction)
-        XCTAssertEqual(fixture.textView.string, composedText)
-        XCTAssertEqual(fixture.textView.selectedRange(), selection)
-        XCTAssertTrue(fixture.textView.hasMarkedText())
-        XCTAssertNil(fixture.coordinator.pendingExternalTextUpdate)
-
-        fixture.completeMarkedText()
-        XCTAssertFalse(fixture.textView.hasMarkedText())
-        XCTAssertEqual(fixture.textView.string, composedText)
-        XCTAssertEqual(fixture.publishedTexts.value.last, composedText)
-        XCTAssertEqual(takeoverTexts, ["draft"])
-        XCTAssertTrue(fixture.window.firstResponder === fixture.textView)
-    }
-
-    func testMarkedTextCanTakeOverBeforeTheNewRewritePresentationRenders() throws {
-        let operationID = UUID()
-        var takeoverTexts: [String] = []
-        let fixture = try ResizableTextFieldHostingFixture(
-            initialText: "Original",
-            onBeginUserEditing: { text, yieldedID in
-                guard yieldedID != operationID else { return nil }
-                takeoverTexts.append(text)
-                return .init(id: operationID, revision: 1)
-            }
-        )
-        defer { fixture.tearDown() }
-
-        fixture.beginMarkedText("かな")
-        let composedText = fixture.textView.string
-        XCTAssertEqual(takeoverTexts, ["Original"])
-        try fixture.render(
-            bindingText: "First model chunk",
-            externalUpdateTick: 1,
-            externalEditTransaction: .init(id: operationID, isComplete: true)
-        )
-        XCTAssertTrue(fixture.textView.hasMarkedText())
-        XCTAssertEqual(fixture.textView.string, composedText)
-        XCTAssertNil(fixture.coordinator.pendingExternalTextUpdate)
-        fixture.completeMarkedText()
-        XCTAssertEqual(fixture.publishedTexts.value.last, composedText)
-        XCTAssertEqual(fixture.textView.string, composedText)
-        XCTAssertTrue(fixture.undoManager.canUndo, "Rendering the already-yielded operation must preserve native composition undo")
-    }
-
-    func testMarkedTextCanTakeOverNewRewriteBeforePreviousPresentationUpdates() throws {
-        let oldTransaction = TextFieldExternalEditTransaction(id: UUID(), isComplete: true)
-        var liveOperationID = oldTransaction.id
-        var takeoverTexts: [String] = []
-        let fixture = try ResizableTextFieldHostingFixture(
-            initialText: "Rewrite",
-            initialExternalEditTransaction: oldTransaction,
-            onBeginUserEditing: { text, yieldedID in
-                guard yieldedID != liveOperationID else { return nil }
-                takeoverTexts.append(text)
-                return .init(id: liveOperationID, revision: 2)
-            }
-        )
-        defer { fixture.tearDown() }
-
-        fixture.insertNativeText("!")
-        liveOperationID = UUID()
-        fixture.beginMarkedText("かな")
-        let composedText = fixture.textView.string
-        XCTAssertEqual(takeoverTexts, ["Rewrite", "Rewrite!"])
-
-        try fixture.render(bindingText: "Stale old rewrite", externalUpdateTick: 1, externalEditTransaction: oldTransaction)
-        XCTAssertTrue(fixture.textView.hasMarkedText())
-        XCTAssertEqual(fixture.textView.string, composedText)
-        XCTAssertNil(fixture.coordinator.pendingExternalTextUpdate)
-        try fixture.render(
-            bindingText: "Queued new rewrite", externalUpdateTick: 2,
-            externalEditTransaction: .init(id: liveOperationID, isComplete: true)
-        )
-        XCTAssertTrue(fixture.textView.hasMarkedText())
-        XCTAssertEqual(fixture.textView.string, composedText)
-        XCTAssertNil(fixture.coordinator.pendingExternalTextUpdate)
-        fixture.completeMarkedText()
-        XCTAssertEqual(fixture.publishedTexts.value.last, composedText)
-        XCTAssertEqual(takeoverTexts, ["Rewrite", "Rewrite!"])
-    }
-
-    func testTakingOverStreamingKeepsTypedEditUndoSeparateFromRewriteUndo() throws {
-        for hasOpenEventGroup in [false, true] {
-            let transaction = TextFieldExternalEditTransaction(id: UUID(), isComplete: false)
-            var rewriteUndos = 0
-            let fixture = try ResizableTextFieldHostingFixture(
-                initialText: "Rewrite",
-                initialExternalEditTransaction: transaction,
-                onBeginUserEditing: { _, yieldedID in
-                    yieldedID == transaction.id ? nil : .init(id: transaction.id, revision: 0)
-                }
-            )
-            defer { fixture.tearDown() }
-            fixture.coordinator.parent.onUndoExternalEdit = { rewriteUndos += 1 }
-            fixture.undoManager.groupsByEvent = true
-            if hasOpenEventGroup {
-                fixture.undoManager.registerUndo(withTarget: fixture) { _ in }
-                XCTAssertEqual(fixture.undoManager.groupingLevel, 1)
-            }
-
-            fixture.textView.insertText("!", replacementRange: fixture.textView.selectedRange())
-            fixture.textView.breakUndoCoalescing()
-            while fixture.undoManager.groupingLevel > 0 {
-                fixture.undoManager.endUndoGrouping()
-            }
-            XCTAssertTrue(fixture.undoManager.groupsByEvent, "Native event grouping must be restored")
-            XCTAssertEqual(fixture.textView.string, "Rewrite!")
-            fixture.undoManager.undo()
-            XCTAssertEqual(fixture.textView.string, "Rewrite")
-            XCTAssertEqual(rewriteUndos, 0, "The first undo reverses the user's edit")
-            fixture.undoManager.undo()
-            XCTAssertEqual(rewriteUndos, 1, "The second undo reverses the prior external rewrite")
-        }
-    }
-
     func testReturnUsesDeliveredKeyEventInsteadOfNonKeyboardWindowEvent() throws {
         var returns = 0
         let fixture = try ResizableTextFieldHostingFixture(initialText: "draft", onReturn: { returns += 1 })
@@ -334,49 +158,16 @@ final class ResizableTextFieldTests: XCTestCase {
         XCTAssertNil(fixture.textView.currentKeyDownEvent, "Key-event ownership ends with native delivery")
 
         // Programmatic commands have no keyDown owner. The window fallback must not query
-        // key-only properties on a KitDefined event, whether the editor is editable or read-only.
+        // key-only properties on a KitDefined event.
         fixture.window.injectedEvent = windowEvent
         defer { fixture.window.injectedEvent = nil }
         XCTAssertTrue(fixture.coordinator.textView(fixture.textView, doCommandBy: #selector(NSResponder.insertNewline(_:))))
         XCTAssertEqual(returns, 2)
-        fixture.coordinator.parent.isReadOnly = true
-        fixture.coordinator.parent.onReadOnlyReturn = { returns += 1 }
-        XCTAssertTrue(fixture.coordinator.textView(fixture.textView, doCommandBy: #selector(NSResponder.insertNewline(_:))))
-        XCTAssertEqual(returns, 3)
     }
 
-    func testNativeDeletionSurrendersRewriteBeforeChangingText() throws {
-        let transaction = TextFieldExternalEditTransaction(id: UUID(), isComplete: false)
-        var takeoverTexts: [String] = []
-        let fixture = try ResizableTextFieldHostingFixture(
-            initialText: "draft!",
-            initialExternalEditTransaction: transaction,
-            onBeginUserEditing: { text, yieldedID in
-                guard yieldedID != transaction.id else { return nil }
-                takeoverTexts.append(text)
-                return .init(id: transaction.id, revision: 0)
-            }
-        )
-        defer { fixture.tearDown() }
-
-        fixture.undoManager.beginUndoGrouping()
-        fixture.textView.deleteBackward(nil)
-        fixture.undoManager.endUndoGrouping()
-        XCTAssertEqual(takeoverTexts, ["draft!"])
-        XCTAssertEqual(fixture.textView.string, "draft")
-        XCTAssertTrue(fixture.window.firstResponder === fixture.textView)
-    }
-
-    func testEditableReturnUsesExactModifiersAndNeverRepeatsSubmissionOrRewrite() throws {
+    func testReturnUsesExactModifiersAndNeverRepeatsSubmission() throws {
         var submits = 0
-        var rewrites = 0
-        let fixture = try ResizableTextFieldHostingFixture(
-            initialText: "draft",
-            onReturn: { submits += 1 },
-            onCommandReturn: { rewrites += 1
-                return true
-            }
-        )
+        let fixture = try ResizableTextFieldHostingFixture(initialText: "draft", onReturn: { submits += 1 })
         defer { fixture.tearDown() }
 
         try fixture.sendReturn()
@@ -386,49 +177,13 @@ final class ResizableTextFieldTests: XCTestCase {
         try fixture.sendReturn(modifiers: .shift)
         XCTAssertEqual(fixture.textView.string, "draft\n")
         XCTAssertEqual(submits, 1)
-        try fixture.sendReturn(modifiers: .command)
-        try fixture.sendReturn(modifiers: .command, repeatKey: true)
-        XCTAssertEqual(rewrites, 1)
 
-        let otherModifiers: [NSEvent.ModifierFlags] = [.option, .control, [.command, .shift], [.command, .option], [.command, .control], [.shift, .option]]
+        let otherModifiers: [NSEvent.ModifierFlags] = [.command, .option, .control, [.command, .shift], [.command, .option], [.command, .control], [.shift, .option]]
         for modifiers in otherModifiers {
             try fixture.sendReturn(modifiers: modifiers)
         }
         XCTAssertEqual(submits, 1, "Other modifier combinations retain native ownership and must not submit")
-        XCTAssertEqual(rewrites, 1)
         XCTAssertTrue(fixture.window.firstResponder === fixture.textView)
-    }
-
-    func testConfigurableRewriteKeyReplacesCommandReturnInEveryDispatchPath() throws {
-        var rewrites = 0
-        var submits = 0
-        var assigned: KeyboardShortcuts.Shortcut? = .init(.return, modifiers: [.command, .option])
-        let fixture = try ResizableTextFieldHostingFixture(
-            initialText: "draft",
-            onReturn: { submits += 1 },
-            onCommandReturn: { rewrites += 1
-                return true
-            },
-            commandReturnMatcher: { event in assigned.map { LocalKeyboardShortcut.matches(event, $0) } ?? false }
-        )
-        defer { fixture.tearDown() }
-
-        try fixture.sendReturn(modifiers: .command)
-        XCTAssertEqual(rewrites, 0, "The former fixed Command-Return must not rewrite once remapped")
-        try fixture.sendReturn(modifiers: [.command, .option])
-        try fixture.sendReturn(modifiers: [.command, .option], repeatKey: true)
-        XCTAssertEqual(rewrites, 1)
-
-        // Bindings without Command never reach performKeyEquivalent; keyDown must still honor them.
-        assigned = .init(.return, modifiers: .option)
-        try fixture.sendReturn(modifiers: .option)
-        XCTAssertEqual(rewrites, 2)
-
-        assigned = nil
-        try fixture.sendReturn(modifiers: .option)
-        try fixture.sendReturn(modifiers: .command)
-        XCTAssertEqual(rewrites, 2, "A cleared binding disables the rewrite key")
-        XCTAssertEqual(submits, 0)
     }
 
     func testQueueReturnShortcutRespectsActiveIdleOverlayIMEAndCommandRemap() throws {
@@ -485,58 +240,6 @@ final class ResizableTextFieldTests: XCTestCase {
             textBeforeIdleOptionReturn + "\n\n",
             "Idle Option+Return initial press and key repeat must both fall through to AppKit newline insertion"
         )
-
-        // Overlay gating applies only to Queue; existing Rewrite (onCommandReturn) remains unaffected.
-        var overlayRewriteCalls = 0
-        var overlayActiveForRewrite = true
-        let rewriteOverlayFixture = try ResizableTextFieldHostingFixture(
-            initialText: "overlay rewrite",
-            onCommandReturn: {
-                overlayRewriteCalls += 1
-                return true
-            },
-            commandReturnMatcher: { event in LocalKeyboardShortcut.matches(event, .init(.return, modifiers: .command)) }
-        )
-        defer { rewriteOverlayFixture.tearDown() }
-        rewriteOverlayFixture.textView.hasActiveOverlayProvider = { overlayActiveForRewrite }
-        try rewriteOverlayFixture.sendReturn(modifiers: .command)
-        XCTAssertEqual(overlayRewriteCalls, 1, "Overlay detection must not newly gate the existing Rewrite shortcut")
-        overlayActiveForRewrite = false
-
-        // Saved conflicting shortcut assignment: Rewrite (onCommandReturn) retains priority over Queue (onQueueReturn).
-        let originalRewrite = KeyboardShortcuts.getShortcut(for: .repromptDraft)
-        let originalQueue = KeyboardShortcuts.getShortcut(for: .queueMessage)
-        let originalMaster = GlobalSettingsStore.shared.enableKeyboardShortcuts()
-        defer {
-            KeyboardShortcuts.setShortcut(originalRewrite, for: .repromptDraft)
-            KeyboardShortcuts.setShortcut(originalQueue, for: .queueMessage)
-            GlobalSettingsStore.shared.setEnableKeyboardShortcuts(originalMaster)
-        }
-        GlobalSettingsStore.shared.setEnableKeyboardShortcuts(true)
-        let conflictingShortcut = KeyboardShortcuts.Shortcut(.return, modifiers: .command)
-        KeyboardShortcuts.setShortcut(conflictingShortcut, for: .repromptDraft)
-        KeyboardShortcuts.setShortcut(conflictingShortcut, for: .queueMessage)
-
-        var conflictRewriteCalls = 0
-        var conflictQueueCalls = 0
-        let conflictFixture = try ResizableTextFieldHostingFixture(
-            initialText: "conflict test",
-            onCommandReturn: {
-                conflictRewriteCalls += 1
-                return true
-            },
-            commandReturnMatcher: { event in LocalKeyboardShortcut.matches(event, .repromptDraft) },
-            onQueueReturn: {
-                conflictQueueCalls += 1
-                return true
-            },
-            queueReturnMatcher: { event in LocalKeyboardShortcut.matches(event, .queueMessage) }
-        )
-        defer { conflictFixture.tearDown() }
-
-        try conflictFixture.sendReturn(modifiers: .command)
-        XCTAssertEqual(conflictRewriteCalls, 1, "Rewrite must win when queueMessage is assigned the same shortcut")
-        XCTAssertEqual(conflictQueueCalls, 0)
     }
 
     func testNativeSnapshotTracksVisibleTextAndCompositionForTheRenderedIdentity() throws {
@@ -587,15 +290,8 @@ final class ResizableTextFieldTests: XCTestCase {
         let editor = TextFieldNativeEditor()
         let firstIdentity = AnyHashable(UUID())
         let nextIdentity = AnyHashable(UUID())
-        var liveOperationID: UUID?
-        var takeoverTexts: [String] = []
         let fixture = try ResizableTextFieldHostingFixture(
             initialText: "First tab",
-            onBeginUserEditing: { text, yieldedID in
-                guard let liveOperationID, liveOperationID != yieldedID else { return nil }
-                takeoverTexts.append(text)
-                return .init(id: liveOperationID, revision: 1)
-            },
             nativeEditor: editor,
             nativeEditorIdentity: firstIdentity
         )
@@ -603,28 +299,24 @@ final class ResizableTextFieldTests: XCTestCase {
 
         fixture.beginMarkedText("かな")
         let previousTabComposition = fixture.textView.string
-        liveOperationID = UUID()
         try fixture.render(
-            bindingText: "Next tab rewrite", externalUpdateTick: 1,
-            externalEditTransaction: .init(id: XCTUnwrap(liveOperationID), isComplete: false),
+            bindingText: "Next tab draft", externalUpdateTick: 1,
             nativeEditorIdentity: nextIdentity
         )
         XCTAssertEqual(editor.snapshot(matching: firstIdentity)?.text, previousTabComposition)
         XCTAssertNil(editor.snapshot(matching: nextIdentity), "The new tab must not expose the previous tab's native draft")
 
         fixture.beginMarkedText("続き")
-        XCTAssertTrue(takeoverTexts.isEmpty, "Continuing the old IME composition must not take over the new tab's rewrite")
-        XCTAssertEqual(fixture.coordinator.pendingExternalTextUpdate?.text, "Next tab rewrite")
+        XCTAssertEqual(fixture.coordinator.pendingExternalTextUpdate?.text, "Next tab draft")
         fixture.completeMarkedText()
-        XCTAssertTrue(fixture.publishedTexts.value.allSatisfy { $0 == "Next tab rewrite" }, "The previous composition must never be echoed into the new tab")
-        XCTAssertEqual(fixture.textView.string, "Next tab rewrite")
+        XCTAssertTrue(fixture.publishedTexts.value.allSatisfy { $0 == "Next tab draft" }, "The previous composition must never be echoed into the new tab")
+        XCTAssertEqual(fixture.textView.string, "Next tab draft")
         XCTAssertNil(editor.snapshot(matching: firstIdentity))
-        XCTAssertEqual(editor.snapshot(matching: nextIdentity)?.text, "Next tab rewrite")
+        XCTAssertEqual(editor.snapshot(matching: nextIdentity)?.text, "Next tab draft")
 
         fixture.textView.setSelectedRange(NSRange(location: (fixture.textView.string as NSString).length, length: 0))
         fixture.insertNativeText("!")
-        XCTAssertEqual(takeoverTexts, ["Next tab rewrite"])
-        XCTAssertEqual(fixture.publishedTexts.value.last, "Next tab rewrite!")
+        XCTAssertEqual(fixture.publishedTexts.value.last, "Next tab draft!")
     }
 }
 
@@ -648,10 +340,7 @@ private final class ResizableTextFieldHostingFixture {
     private let externalUpdateTick: ValueBox<Int>
     private let heightPresetIndex = ValueBox(0)
     private let hostingView: NSHostingView<CustomTextField>
-    private let onBeginUserEditing: ((String, UUID?) -> TextFieldExternalEditTakeover?)?
     private let onReturn: () -> Void
-    private let onCommandReturn: (() -> Bool)?
-    private let commandReturnMatcher: ((NSEvent) -> Bool)?
     private let onQueueReturn: (() -> Bool)?
     private let queueReturnMatcher: ((NSEvent) -> Bool)?
     private let nativeEditor: TextFieldNativeEditor?
@@ -665,11 +354,7 @@ private final class ResizableTextFieldHostingFixture {
     init(
         initialText: String,
         initialExternalUpdateTick: Int = 0,
-        initialExternalEditTransaction: TextFieldExternalEditTransaction? = nil,
-        onBeginUserEditing: ((String, UUID?) -> TextFieldExternalEditTakeover?)? = nil,
         onReturn: @escaping () -> Void = {},
-        onCommandReturn: (() -> Bool)? = nil,
-        commandReturnMatcher: ((NSEvent) -> Bool)? = nil,
         onQueueReturn: (() -> Bool)? = nil,
         queueReturnMatcher: ((NSEvent) -> Bool)? = nil,
         nativeEditor: TextFieldNativeEditor? = nil,
@@ -679,10 +364,7 @@ private final class ResizableTextFieldHostingFixture {
         let externalUpdateTick = ValueBox(initialExternalUpdateTick)
         self.boundText = boundText
         self.externalUpdateTick = externalUpdateTick
-        self.onBeginUserEditing = onBeginUserEditing
         self.onReturn = onReturn
-        self.onCommandReturn = onCommandReturn
-        self.commandReturnMatcher = commandReturnMatcher
         self.onQueueReturn = onQueueReturn
         self.queueReturnMatcher = queueReturnMatcher
         self.nativeEditor = nativeEditor
@@ -694,11 +376,7 @@ private final class ResizableTextFieldHostingFixture {
                 publishedTexts: publishedTexts,
                 heightPresetIndex: heightPresetIndex,
                 externalUpdateTick: externalUpdateTick,
-                externalEditTransaction: initialExternalEditTransaction,
-                onBeginUserEditing: onBeginUserEditing,
                 onReturn: onReturn,
-                onCommandReturn: onCommandReturn,
-                commandReturnMatcher: commandReturnMatcher,
                 onQueueReturn: onQueueReturn,
                 queueReturnMatcher: queueReturnMatcher,
                 nativeEditor: nativeEditor,
@@ -737,7 +415,6 @@ private final class ResizableTextFieldHostingFixture {
     func render(
         bindingText: String,
         externalUpdateTick: Int,
-        externalEditTransaction: TextFieldExternalEditTransaction? = nil,
         nativeEditorIdentity: AnyHashable? = nil
     ) throws {
         boundText.value = bindingText
@@ -748,11 +425,7 @@ private final class ResizableTextFieldHostingFixture {
             publishedTexts: publishedTexts,
             heightPresetIndex: heightPresetIndex,
             externalUpdateTick: self.externalUpdateTick,
-            externalEditTransaction: externalEditTransaction,
-            onBeginUserEditing: onBeginUserEditing,
             onReturn: onReturn,
-            onCommandReturn: onCommandReturn,
-            commandReturnMatcher: commandReturnMatcher,
             onQueueReturn: onQueueReturn,
             queueReturnMatcher: queueReturnMatcher,
             nativeEditor: nativeEditor,
@@ -821,10 +494,6 @@ private final class ResizableTextFieldHostingFixture {
     }
 
     private func performNativeMutation(_ operation: () -> Void) {
-        if onBeginUserEditing != nil {
-            operation()
-            return
-        }
         coordinator.internalUpdateInProgress = true
         operation()
         coordinator.internalUpdateInProgress = false
@@ -841,11 +510,7 @@ private final class ResizableTextFieldHostingFixture {
         publishedTexts: ValueBox<[String]>,
         heightPresetIndex: ValueBox<Int>,
         externalUpdateTick: ValueBox<Int>,
-        externalEditTransaction: TextFieldExternalEditTransaction?,
-        onBeginUserEditing: ((String, UUID?) -> TextFieldExternalEditTakeover?)?,
         onReturn: @escaping () -> Void,
-        onCommandReturn: (() -> Bool)?,
-        commandReturnMatcher: ((NSEvent) -> Bool)?,
         onQueueReturn: (() -> Bool)?,
         queueReturnMatcher: ((NSEvent) -> Bool)?,
         nativeEditor: TextFieldNativeEditor?,
@@ -861,10 +526,6 @@ private final class ResizableTextFieldHostingFixture {
             onAttachmentPaste: nil,
             features: .plain,
             externalUpdateTick: externalUpdateTick.value,
-            externalEditTransaction: externalEditTransaction,
-            onBeginUserEditing: onBeginUserEditing,
-            onCommandReturn: onCommandReturn,
-            commandReturnMatcher: commandReturnMatcher,
             onQueueReturn: onQueueReturn,
             queueReturnMatcher: queueReturnMatcher,
             nativeEditor: nativeEditor,

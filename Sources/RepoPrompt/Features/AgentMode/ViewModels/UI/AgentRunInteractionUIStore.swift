@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -27,7 +28,6 @@ struct AgentRunInteractionUISnapshot: Equatable {
     var activeAgentSessionID: UUID?
     var activeRunAttemptID: UUID?
     var latestUserSequenceIndex: Int?
-    var canForkCurrentSession: Bool
     var selectedAgent: AgentProviderKind
     var selectedModelRaw: String
     var selectedReasoningEffortRaw: String?
@@ -102,7 +102,6 @@ struct AgentRunInteractionUISnapshot: Equatable {
         activeAgentSessionID: nil,
         activeRunAttemptID: nil,
         latestUserSequenceIndex: nil,
-        canForkCurrentSession: false,
         selectedAgent: .codexExec,
         selectedModelRaw: AgentModel.defaultModel.rawValue,
         selectedReasoningEffortRaw: nil
@@ -130,6 +129,9 @@ enum AgentPendingInteractionFocusHandoff: Equatable {
 @MainActor
 final class AgentRunInteractionUIStore: ObservableObject {
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    var screenUpdates = AgentWindowScreenUpdates()
+    /// Declared here so that `@Published` doesn't redraw by itself; its own publishers stay immediate.
+    nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
     @Published private(set) var snapshot: AgentRunInteractionUISnapshot = .empty
 
     /// One-shot request for a tab's pending question to take focus. A card that merely appears
@@ -145,7 +147,10 @@ final class AgentRunInteractionUIStore: ObservableObject {
         }
     }
 
-    @Published private(set) var pendingCardFocusRequest: PendingCardFocusRequest?
+    @Published private(set) var pendingCardFocusRequest: PendingCardFocusRequest? {
+        willSet { objectWillChange.send() }
+    }
+
     /// Changes when a request is issued or withdrawn, which fences any delivery in flight.
     private(set) var pendingCardFocusGeneration = 0
 
@@ -196,6 +201,7 @@ final class AgentRunInteractionUIStore: ObservableObject {
                 ]
             )
         #endif
+        screenUpdates.redraw(objectWillChange)
         self.snapshot = snapshot
     }
 }

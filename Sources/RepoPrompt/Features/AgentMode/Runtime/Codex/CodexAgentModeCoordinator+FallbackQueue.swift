@@ -21,7 +21,6 @@ extension CodexAgentModeCoordinator {
         text: String,
         attachments: [AgentFileAttachment],
         selection: (model: String?, reasoningEffort: String?, serviceTier: String?),
-        autoEffortApplied: Bool,
         attachmentReservationID: UUID?,
         reason: CodexTurnFallbackDecision,
         controller: any CodexSessionControlling,
@@ -53,7 +52,7 @@ extension CodexAgentModeCoordinator {
             attempt.periodicProducerDispatchID = .codexFallback(queueID: submission.queueID)
             session.oversight.pendingAutoWake = attempt
         }
-        let entry = AgentTabSession.CodexFallbackQueueEntry(
+        var entry = AgentTabSession.CodexFallbackQueueEntry(
             id: submission.queueID,
             providerText: submission.providerText,
             attachments: submission.attachments,
@@ -61,7 +60,6 @@ extension CodexAgentModeCoordinator {
             model: selection.model,
             reasoningEffort: selection.reasoningEffort,
             serviceTier: selection.serviceTier,
-            autoEffortApplied: autoEffortApplied,
             attachmentReservationID: attachmentReservationID,
             optimisticUserItemID: submission.optimisticUserItemID,
             draftText: submission.draftText,
@@ -78,6 +76,7 @@ extension CodexAgentModeCoordinator {
             stopFence: submission.stopFence ?? stopFence,
             externalInputFence: externalInputFence
         )
+        entry.peerOrigin = submission.peerOrigin
         detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
         session.codexFallbackQueue.append(entry)
         if let auditTurnID = submission.optimisticUserItemID {
@@ -650,10 +649,7 @@ extension CodexAgentModeCoordinator {
             // path; the in-flight bookkeeping below is local state, not provider acceptance.
             if let auditTurnID = head.optimisticUserItemID {
                 session.updateAutomationAudit(turnID: auditTurnID) {
-                    $0.recordCodexStartAccepted(
-                        effortRaw: head.reasoningEffort,
-                        autoEffortApplied: head.autoEffortApplied
-                    )
+                    $0.recordCodexStartAccepted(effortRaw: head.reasoningEffort)
                 }
                 persistenceRuntime?.scheduleSave(for: session)
             }
@@ -750,7 +746,8 @@ extension CodexAgentModeCoordinator {
                 !pendingTaggedIDs.contains($0.id)
             })
             if case .manual = entry.origin,
-               !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+               !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               draftRecovery?.takeLocalDrafts(session, [(draft: entry.draftText, peer: entry.peerOrigin)]).isEmpty == false
             {
                 draftRecovery?.restoreDraftText(
                     session,
@@ -791,6 +788,8 @@ extension CodexAgentModeCoordinator {
     enum CodexFallbackAbandonmentMode: Equatable {
         case restoreInput
         case discardInput
+        /// The chat is closing and its unsent messages are already set aside.
+        case inputTaken
     }
 
     private func withdrawQueuedInput(
@@ -802,7 +801,8 @@ extension CodexAgentModeCoordinator {
               let index = session.items.firstIndex(where: { $0.id == id }) else { return }
         // Handoff context can augment the queued payload after the optimistic row was published.
         let item = session.items[index]
-        guard item.kind == .user, item.userInputOrigin == nil,
+        // Another client's entry must not remove a row that was typed in the composer.
+        guard item.kind == .user, item.userInputOrigin == nil || !entry.origin.isMCP,
               !session.items.dropFirst(index + 1).contains(where: { $0.id == id }),
               item.crossSessionAttribution == nil || item.externalInputMetadata == nil,
               !session.automationTurnAudit.contains(where: {
@@ -815,7 +815,10 @@ extension CodexAgentModeCoordinator {
         // positional merge can fill its slot with the next request and retain that request twice.
         let turns = session.transcript.turns
         if let slot = turns.firstIndex(where: { $0.request?.id == id }) {
-            guard turns[slot].retentionTier == .full, turns[slot].request == AgentTranscriptRequestAnchor(from: item),
+            // The composer's mark reaches the saved request only with the next refresh.
+            var request = turns[slot].request
+            request?.userInputOrigin = item.userInputOrigin
+            guard turns[slot].retentionTier == .full, request == AgentTranscriptRequestAnchor(from: item),
                   !turns.dropFirst(slot + 1).contains(where: { $0.request?.id == id }) else { return }
             if slot == turns.firstIndex(where: { $0.retentionTier == .full }),
                let reply = leadingResponse(in: session, excluding: id)
@@ -859,6 +862,7 @@ extension CodexAgentModeCoordinator {
         }
         let queued = session.codexFallbackQueue
         session.codexFallbackQueue.removeAll()
+        var unsent: [(draft: String, peer: AgentPeerInputOrigin?)] = []
         for entry in queued {
             if case let .mcp(attemptID) = entry.origin {
                 session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
@@ -876,9 +880,13 @@ extension CodexAgentModeCoordinator {
                 if case .manual = entry.origin,
                    !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 {
-                    draftRecovery?.restoreDraftText(session, entry.draftText, reason, .prependAlways)
+                    unsent.append((draft: entry.draftText, peer: entry.peerOrigin))
                 }
             }
+        }
+        // Restore together: each separate restore would land above the one before it.
+        if !unsent.isEmpty, let drafts = draftRecovery?.takeLocalDrafts(session, unsent), !drafts.isEmpty {
+            draftRecovery?.restoreDraftText(session, drafts.joined(separator: "\n"), reason, .prependAlways)
         }
         if let inFlight = session.codexFallbackDispatchInFlight {
             if case let .mcp(attemptID) = inFlight.origin {
@@ -890,7 +898,7 @@ extension CodexAgentModeCoordinator {
                 disposition: .keepFiles
             )
             session.codexFallbackDispatchInFlight = nil
-            if mode == .restoreInput {
+            if mode != .discardInput {
                 session.appendItem(.error(reason, sequenceIndex: session.nextSequenceIndex))
             }
         }

@@ -21,7 +21,6 @@ enum KeyboardShortcutCatalog {
             blurb: "Clear or change New Workspace Window to free ⌘N for New Agent chat or New Agent session tab.",
             bindings: [
                 .init(id: "new-window", title: "New workspace window", detail: nil, name: .newWorkspaceWindow),
-                .init(id: "command-center", title: "Command Center", detail: nil, name: .showCommandCenter),
                 .init(id: "settings", title: "Settings", detail: nil, name: .showAppSettings),
                 .init(id: "close-window", title: "Close window", detail: nil, name: .closeAppWindow),
                 .init(id: "updates", title: "Check for updates / install available update", detail: nil, name: .checkForUpdates)
@@ -55,14 +54,6 @@ enum KeyboardShortcutCatalog {
                 .init(id: "agent-new", title: "New Agent chat", detail: nil, name: .agentNewChat),
                 .init(id: "toggle-sidebar", title: "Toggle session sidebar", detail: "Show or hide the Agent sessions list.", name: .toggleNavigationSidebar),
                 .init(
-                    id: "toggle-context-composer",
-                    title: "Toggle Context Composer",
-                    detail: "Show or hide the Context Composer",
-                    name: .toggleContextComposer
-                ),
-                .init(id: "agent-nav-current", title: "Show Agent Session Switcher", detail: "Jump between Agent sessions in the focused window.", name: .showCurrentWindowAgentNavigationHUD),
-                .init(id: "agent-nav-all", title: "Search all Agent sessions", detail: "Jump to active or recent Agent sessions across windows.", name: .showAllAgentsNavigationHUD),
-                .init(
                     id: "agent-next-attention",
                     title: "Next session needing attention",
                     detail: "Cycle through sessions with an unseen completed, failed, or waiting badge in this window.",
@@ -79,15 +70,8 @@ enum KeyboardShortcutCatalog {
         KeyboardShortcutCatalogSection(
             id: "composer",
             title: "Composer",
-            blurb: "Not global: Re-prompt works while the message composer has focus, and Send original only while a Re-prompt is shown. A matching shortcut elsewhere in this list wins.",
+            blurb: "Not global: this works while the message composer has focus. A matching shortcut elsewhere in this list wins.",
             bindings: [
-                .init(id: "composer-reprompt", title: "Re-prompt draft again", detail: nil, name: .repromptDraft),
-                .init(
-                    id: "composer-send-original",
-                    title: "Send original (during Re-prompt)",
-                    detail: "Sends your original text instead of the rewrite.",
-                    name: .repromptSendOriginal
-                ),
                 .init(
                     id: "composer-queue-message",
                     title: "Queue message while running",
@@ -236,9 +220,7 @@ struct KeyboardShortcutsSettingsView: View {
 
                     SettingSection(title: section.title, description: section.blurb) {
                         VStack(alignment: .leading, spacing: 10) {
-                            ForEach(section.bindings.filter {
-                                $0.name != .showCommandCenter || globalSettings.experimentalCommandCenter()
-                            }) { binding in
+                            ForEach(section.bindings) { binding in
                                 ShortcutPreferenceRow(
                                     title: binding.title,
                                     subtitle: binding.detail,

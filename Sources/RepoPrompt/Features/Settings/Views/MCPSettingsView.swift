@@ -174,7 +174,7 @@ struct MCPSettingsView: View {
             Text("Feature")
                 .font(fontPreset.headlineFont)
 
-            Text("MCP Server integration is available in RepoPrompt CE")
+            Text("MCP Server integration is available in \(MCPFilesystemIdentity.current.productDisplayName)")
                 .font(fontPreset.captionFont)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -241,11 +241,7 @@ struct MCPSettingsView: View {
             HStack(spacing: 10) {
                 Button("Status Dashboard") {
                     closeAction?()
-                    NotificationCenter.default.post(
-                        name: .showMCPStatusWindow,
-                        object: nil,
-                        userInfo: ["windowID": windowID]
-                    )
+                    MCPBackgroundModeCoordinator.shared.showConnectionsDashboard(windowID: windowID)
                 }
                 .buttonStyle(CustomButtonStyle())
 
@@ -359,7 +355,7 @@ struct MCPSettingsView: View {
                                 Image(systemName: "info.circle.fill")
                                     .foregroundColor(.orange)
                                     .font(.system(size: 12))
-                                Text("Presets hidden by Setup Wizard.")
+                                Text("Presets hidden by an applied recommendation.")
                                     .font(fontPreset.captionFont)
                                     .foregroundColor(.secondary)
                                 Button("Show presets") {

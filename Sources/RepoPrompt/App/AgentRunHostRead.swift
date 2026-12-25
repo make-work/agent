@@ -523,6 +523,7 @@ extension AgentRunHostAdmission {
         let writer = target.command.writer
         return AgentModeViewModel.mcpResidentStatusSnapshot(
             writer.session,
+            observation: writer.scope.observation,
             sessionID: target.sessionID,
             title: writer.scope.persistence.composition?.displayName(writer.session.tabID) ?? "Agent Session"
         )
@@ -560,23 +561,6 @@ extension AgentRunHostAdmission {
         let stopFence = AgentRunStartStopFence(session: session)
         func deliver() async throws -> AgentMCPInstructionDispatch {
             try await requireAdmission()
-            guard session.autoEffortJudgmentID == nil else {
-                throw MCPError.invalidParams("Auto effort is already choosing effort for this session. Retry after that turn starts.")
-            }
-            let policy = autoEffortPolicy(for: targetHost, command: command)
-            let judgesEffort = AutoEffortModelPolicy.shouldJudgeMCPUserTurn(
-                isEnabled: targetHost.modelRouterSettingsStore.autoEffortEnabled(),
-                startsNewRun: !session.runState.isActive, hasPriorUserTurn: session.hasSentFirstMessage,
-                isNativePreparedTurn: false, preserveRoutedInitialEffort: false
-            )
-            let effort = judgesEffort ? await policy.chooseAutoEffortForUserTurn(
-                text: text, session: session, workflow: workflow,
-                isCurrent: {
-                    readTargetIsCurrent(target, operation: .runSteer) && stopFence.permitsStart(of: session)
-                        && !session.subscriptionAccountBinding.blocksProviderOperations
-                }
-            ) : nil
-            try await requireAdmission()
             guard stopFence.permitsStart(of: session), !session.runState.isActive,
                   let claim = executor.claimComposerSubmitAttempt(.init(
                       id: UUID(), target: programmatic, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
@@ -587,8 +571,7 @@ extension AgentRunHostAdmission {
             let outcome = await executor.persistAndStartNoncomposerTurn(
                 session: session, tabID: session.tabID, workspaceID: command.identity.workspaceID,
                 claim: claim, displayText: text, providerMessage: providerText, workflow: workflow,
-                attribution: nil, stopFence: stopFence, directStartOptions: .init(autoEffortSelection: effort?.selection),
-                audit: effort.map { choice in { policy.auditForSubmittedTurn($0, session: session, autoEffort: choice.audit) } },
+                attribution: nil, stopFence: stopFence,
                 revalidateBeforeDispatch: { try await requireAdmission() },
                 dispatchIsCurrent: {
                     readTargetIsCurrent(target, operation: .runSteer) && stopFence.permitsStart(of: session)
@@ -601,9 +584,6 @@ extension AgentRunHostAdmission {
             case let .delivered(delivery):
                 guard delivery.deliveryState == .runStarted || session.runState == .failed else {
                     throw MCPError.invalidParams("The instruction was saved, but the originating run did not start.")
-                }
-                if delivery.deliveryState == .runStarted, let selection = effort?.selection {
-                    policy.recordSubmittedAutoEffort(selection, for: session)
                 }
                 return .startedRun
             }
@@ -659,7 +639,7 @@ extension AgentRunHostAdmission {
             endAgentRunWait: { token, completion in
                 host.route.toolExecutionRuntime.endAgentRunWaitScope(token, completion: completion)
             },
-            startRun: { _, _, _, _, _, _, _, _, _, _, _, _, _ in
+            startRun: { _, _, _, _, _, _, _, _, _, _, _ in
                 throw MCPError.internalError("The presenter start adapter is not installed on this host")
             }
         )

@@ -216,9 +216,9 @@ import XCTest
             sandbox: URL
         ) async throws {
             try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
-            previousStoragePreference = UserDefaults.standard.object(forKey: "GlobalCustomStorageURL")
+            previousStoragePreference = UserDefaults.standard.object(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             changedStoragePreference = true
-            UserDefaults.standard.set(storage.path, forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.set(storage.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             let agentStorage = await AgentSessionDataService.shared.test_workspaceRootURL().resolvingSymlinksInPath()
             let chatStorage = ChatDataService.test_workspaceRootURL().resolvingSymlinksInPath()
             guard agentStorage.path.hasPrefix(sandbox.path + "/"), chatStorage.path.hasPrefix(sandbox.path + "/") else {
@@ -595,9 +595,9 @@ import XCTest
             runtime = nil
             if changedStoragePreference {
                 if let previousStoragePreference {
-                    UserDefaults.standard.set(previousStoragePreference, forKey: "GlobalCustomStorageURL")
+                    UserDefaults.standard.set(previousStoragePreference, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 } else {
-                    UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                    UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 }
             }
             do {
@@ -635,7 +635,9 @@ import XCTest
             self.bridge = bridge
         }
 
-        /// `requireCatalogApplication` skips self-echo baseline checkpoints, which never certify a catalog.
+        /// `requireCatalogApplication` accepts only a checkpoint with a `catalogReceipt`. Self-echo baselines
+        /// and one-row updates never certify a catalog, so after a save made elsewhere, wait without it
+        /// and assert what the window shows.
         func waitForProjection(
             afterGeneration: UInt64,
             through publicationSequence: UInt64 = 0,

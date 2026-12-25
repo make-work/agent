@@ -20,7 +20,7 @@ final class WorkspaceFileContextCatalogReconciliationBatchTests: XCTestCase {
             )
         }
 
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: rootURL.path)
         addTeardownBlock {
             await store.unloadRoot(id: root.id)
@@ -38,11 +38,79 @@ final class WorkspaceFileContextCatalogReconciliationBatchTests: XCTestCase {
         let cataloged = await store.file(rootID: root.id, relativePath: tailPath)
         XCTAssertNotNil(cataloged)
     }
+
+    /// The replacement is populated before it moves, so no per-file event describes its contents.
+    func testReplacedRootIsRescannedAndStaysWatchedWithoutCodeMaps() async throws {
+        let container = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReplacedRoot-\(UUID().uuidString)", isDirectory: true)
+        let rootURL = container.appendingPathComponent("root", isDirectory: true)
+        let replacementURL = container.appendingPathComponent("replacement", isDirectory: true)
+        func write(_ relativePath: String, in directory: URL) throws {
+            let url = directory.appendingPathComponent(relativePath)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "\(UUID())\n".write(to: url, atomically: false, encoding: .utf8)
+        }
+        try write("shared.swift", in: rootURL)
+        try write("old/retired.swift", in: rootURL)
+        try write("shared.swift", in: replacementURL)
+        try write("new/first.swift", in: replacementURL)
+        try write("new/nested/second.swift", in: replacementURL)
+
+        let store = WorkspaceFileContextStore()
+        let root = try await store.loadRoot(path: rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: root.id)
+            try? FileManager.default.removeItem(at: container)
+        }
+        try await store.startWatchingRoot(id: root.id)
+
+        // Prove the watcher is live first, so a later miss is about the replacement.
+        try write("probe.swift", in: rootURL)
+        let original: Set = ["shared.swift", "old/retired.swift", "probe.swift"]
+        let probed = await waitForCatalog(original, store: store, rootID: root.id)
+        guard probed == original else { return XCTFail("The watcher never became live: \(probed)") }
+
+        try FileManager.default.moveItem(at: rootURL, to: container.appendingPathComponent("retired"))
+        try FileManager.default.moveItem(at: replacementURL, to: rootURL)
+        let replaced: Set = ["shared.swift", "new/first.swift", "new/nested/second.swift"]
+        let afterReplacement = await waitForCatalog(replaced, store: store, rootID: root.id)
+        XCTAssertEqual(afterReplacement, replaced)
+
+        // Later changes inside the new directory must still arrive.
+        let editedPath = "new/nested/second.swift"
+        let edited = expectation(description: "Edit inside the replacement")
+        let events = await store.fileSystemDeltaEvents()
+        let observation = Task {
+            for await event in events where event.rootID == root.id {
+                if case .fileModified(editedPath, _) = event.delta { return edited.fulfill() }
+            }
+        }
+        defer { observation.cancel() }
+        try write(editedPath, in: rootURL)
+        await fulfillment(of: [edited], timeout: 10)
+        try write("new/third.swift", in: rootURL)
+        let afterAddition = await waitForCatalog(replaced.union(["new/third.swift"]), store: store, rootID: root.id)
+        XCTAssertTrue(afterAddition.contains("new/third.swift"))
+    }
+
+    /// Reads the catalog without asking for a rescan, until it matches or the wait gives up.
+    private func waitForCatalog(
+        _ expected: Set<String>,
+        store: WorkspaceFileContextStore,
+        rootID: UUID
+    ) async -> Set<String> {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while true {
+            let paths = await Set(store.files(inRoot: rootID).map(\.standardizedRelativePath))
+            if paths == expected || ContinuousClock.now >= deadline { return paths }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
 }
 
 @MainActor
 final class CatalogFileExtensionInventoryTests: XCTestCase {
-    func testHeavyRecountUsesAllLoadedLanguageInventoryWithoutEnumeratingFiles() async throws {
+    func testHeavyRecountAndExtensionInventoryDoNotEnumerateFiles() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let primaryURL = directory.appendingPathComponent("primary")
         let hiddenURL = directory.appendingPathComponent("hidden")
@@ -55,7 +123,7 @@ final class CatalogFileExtensionInventoryTests: XCTestCase {
         for name in ["app.ts", "more.py"] {
             try "fixture".write(to: hiddenURL.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let primary = try await store.loadRoot(path: primaryURL.path)
         let hidden = try await store.loadRoot(path: hiddenURL.path, kind: .sessionWorktree)
         addTeardownBlock {
@@ -63,13 +131,6 @@ final class CatalogFileExtensionInventoryTests: XCTestCase {
             await store.unloadRoot(id: hidden.id)
             try? FileManager.default.removeItem(at: directory)
         }
-        // Capture the previous implementation's result before resetting counters.
-        let primaryFiles = await store.files(inRoot: primary.id)
-        let hiddenFiles = await store.files(inRoot: hidden.id)
-        let expectedLanguages = Set((primaryFiles + hiddenFiles).compactMap {
-            SyntaxManager.shared.extensionToLanguage[($0.name as NSString).pathExtension.lowercased()]
-        })
-        XCTAssertFalse(expectedLanguages.isEmpty)
         let manager = WorkspaceFilesViewModel(workspaceFileContextStore: store)
         let git = GitViewModel(fileManager: manager, gitContextRefreshIntervalNanoseconds: 0)
         let counter = TokenCountingViewModel()
@@ -79,16 +140,15 @@ final class CatalogFileExtensionInventoryTests: XCTestCase {
             gitViewModel: git,
             getPromptText: { "" },
             getSelectedInstructionsText: { "" },
-            getSettings: { .init(fileTreeOption: .none, codeMapUsage: .none, filePathDisplayOption: .relative, includeFilesInClipboard: false, duplicateUserInstructionsAtTop: false, onlyIncludeRootsWithSelectedFiles: false, codeMapsGloballyDisabled: true) },
-            getCopyContext: { .init(includeFiles: false, includeUserPrompt: false, includeMetaPrompts: false, includeFileTree: false, fileTreeMode: .none, codeMapUsage: .none, gitInclusion: .none, duplicateUserInstructionsAtTop: false) },
+            getSettings: { .init(fileTreeOption: .none, filePathDisplayOption: .relative, includeFilesInClipboard: false, duplicateUserInstructionsAtTop: false, onlyIncludeRootsWithSelectedFiles: false) },
+            getCopyContext: { .init(includeFiles: false, includeUserPrompt: false, includeMetaPrompts: false, includeFileTree: false, fileTreeMode: .none, gitInclusion: .none, duplicateUserInstructionsAtTop: false) },
             getStoredSelection: { StoredSelection() }
         )
         await store.resetFilesInRootRequestCountForTesting()
         await counter.forceImmediateRecount()
-        XCTAssertEqual(counter.scannedLanguages, expectedLanguages)
+        let extensions = await store.allLoadedFileExtensions()
         let enumerations = await store.fileEnumerationRequestCountForTesting()
         XCTAssertEqual(enumerations, 0)
-        let extensions = await store.allLoadedFileExtensions()
         XCTAssertEqual(extensions, ["swift", "py", "ts", "", "zzz"])
     }
 
@@ -96,7 +156,7 @@ final class CatalogFileExtensionInventoryTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try "*.toml\n".write(to: directory.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: directory.path)
         addTeardownBlock {
             await store.unloadRoot(id: root.id)
@@ -126,7 +186,7 @@ final class CatalogFileExtensionInventoryTests: XCTestCase {
         for path in ["first.swift", "second.swift", "nested/script.py"] {
             try "fixture".write(to: directory.appendingPathComponent(path), atomically: true, encoding: .utf8)
         }
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: directory.path)
         addTeardownBlock {
             await store.unloadRoot(id: root.id)
@@ -149,7 +209,7 @@ final class CatalogBulkAddPerformanceTests: XCTestCase {
     func testOrderedFolderRecreationAndExistingAddsPreserveCanonicalEventShape() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: directory.path)
         addTeardownBlock {
             await store.unloadRoot(id: root.id)
@@ -192,7 +252,7 @@ final class CatalogBulkAddPerformanceTests: XCTestCase {
     private func measureBulkAddPublication(fileCount: Int) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let store = WorkspaceFileContextStore()
         let root = try await store.loadRoot(path: directory.path)
         addTeardownBlock {
             await store.unloadRoot(id: root.id)

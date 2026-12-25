@@ -806,7 +806,7 @@ final class ContentReadCancellationTests: XCTestCase {
         let before = await service.explicitlyManagedIgnoredRegistrationSnapshotForTesting(relativePath: "Ignored.swift")
         let reachedFence = AsyncSignal()
         let releaseFence = AsyncSignal()
-        await store.setExplicitMaterializationDidAcquireCodemapFenceHandlerForTesting { _ in
+        await store.setExplicitMaterializationDidAcquireRootMutationTokenHandlerForTesting { _ in
             await reachedFence.signal()
             await releaseFence.wait()
         }
@@ -814,7 +814,7 @@ final class ContentReadCancellationTests: XCTestCase {
         addTeardownBlock {
             await releaseFence.signal()
             task.cancel()
-            await store.setExplicitMaterializationDidAcquireCodemapFenceHandlerForTesting(nil)
+            await store.setExplicitMaterializationDidAcquireRootMutationTokenHandlerForTesting(nil)
         }
         guard await waitUntil({ await reachedFence.isSignaledSnapshot() }) else {
             return XCTFail("Materialization did not reach its post-registration fence")
@@ -849,7 +849,7 @@ final class ContentReadCancellationTests: XCTestCase {
         let service = try XCTUnwrap(loadedService)
         let before = await service.explicitlyManagedIgnoredRegistrationSnapshotForTesting(relativePath: "Ignored.swift")
         let physicalGate = SynchronousPhysicalReadGate()
-        await store.setExplicitMaterializationDidAcquireCodemapFenceHandlerForTesting { service in
+        await store.setExplicitMaterializationDidAcquireRootMutationTokenHandlerForTesting { service in
             await service.setContentPhysicalReadHandlerForTesting { physicalGate.blockUntilReleased() }
         }
         let task = Task { try await store.materializeExplicitlyRequestedFile(targetURL.path, rootRefs: roots) }
@@ -857,7 +857,7 @@ final class ContentReadCancellationTests: XCTestCase {
             physicalGate.release()
             task.cancel()
             await service.setContentPhysicalReadHandlerForTesting(nil)
-            await store.setExplicitMaterializationDidAcquireCodemapFenceHandlerForTesting(nil)
+            await store.setExplicitMaterializationDidAcquireRootMutationTokenHandlerForTesting(nil)
         }
         guard await waitUntil({ physicalGate.isBlockedSnapshot() }) else {
             return XCTFail("Final physical validation did not enter the controlled boundary")
@@ -979,13 +979,13 @@ final class ContentReadCancellationTests: XCTestCase {
         try await store.setContentPhysicalReadHandlerForTesting(rootID: root.id) {
             probeCount.recordInvocation()
         }
-        await store.setExplicitMaterializationDidAcquireCodemapFenceHandlerForTesting { service in
+        await store.setExplicitMaterializationDidAcquireRootMutationTokenHandlerForTesting { service in
             try? "".write(to: ignoreURL, atomically: true, encoding: .utf8)
             try? await service.refreshIgnoreRules()
         }
         addTeardownBlock {
             try? await store.setContentPhysicalReadHandlerForTesting(rootID: root.id, nil)
-            await store.setExplicitMaterializationDidAcquireCodemapFenceHandlerForTesting(nil)
+            await store.setExplicitMaterializationDidAcquireRootMutationTokenHandlerForTesting(nil)
         }
 
         let result = try await store.materializeExplicitlyRequestedFile(
@@ -1010,7 +1010,7 @@ final class ContentReadCancellationTests: XCTestCase {
         let root = try await store.loadRoot(path: rootURL.path)
         let roots = await store.rootRefs(scope: .visibleWorkspace)
         let physicalGate = SynchronousPhysicalReadGate()
-        await store.setExplicitMaterializationDidAcquireCodemapFenceHandlerForTesting { service in
+        await store.setExplicitMaterializationDidAcquireRootMutationTokenHandlerForTesting { service in
             await service.updateSkipSymlinks(false)
             await service.setContentPhysicalReadHandlerForTesting {
                 physicalGate.blockUntilReleased()
@@ -1018,7 +1018,7 @@ final class ContentReadCancellationTests: XCTestCase {
         }
         addTeardownBlock {
             physicalGate.release()
-            await store.setExplicitMaterializationDidAcquireCodemapFenceHandlerForTesting(nil)
+            await store.setExplicitMaterializationDidAcquireRootMutationTokenHandlerForTesting(nil)
         }
 
         let materializationTask = Task {

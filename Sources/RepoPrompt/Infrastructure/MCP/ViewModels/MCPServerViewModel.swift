@@ -118,7 +118,7 @@ final class MCPServerViewModel: ObservableObject {
         }
 
         var message: String {
-            "An earlier MCP request did not stop. Wait for it to finish, or restart RepoPrompt CE to restore these tools."
+            "An earlier MCP request did not stop. Wait for it to finish, or restart \(MCPFilesystemIdentity.current.productDisplayName) to restore these tools."
         }
     }
 
@@ -299,40 +299,6 @@ final class MCPServerViewModel: ObservableObject {
 
     // -----------------------------------------------------------------
 
-    #if DEBUG
-        struct CodeStructureAdmissionWorkCounts: Equatable {
-            let uniqueSeedCandidatesVisited: Int
-            let logicalPathComputations: Int
-            let coordinatorInvocations: Int
-        }
-
-        var codeStructureUniqueSeedCandidatesVisitedForTesting = 0
-        private var codeStructureLogicalPathComputationsForTesting = 0
-        var codeStructureCoordinatorInvocationsForTesting = 0
-        var lastCodeStructureRequestForTesting: WorkspaceCodemapStructureRequest?
-        func resetCodeStructureAdmissionWorkCountsForTesting() {
-            codeStructureUniqueSeedCandidatesVisitedForTesting = 0
-            codeStructureLogicalPathComputationsForTesting = 0
-            codeStructureCoordinatorInvocationsForTesting = 0
-        }
-
-        func codeStructureAdmissionWorkCountsForTesting() -> CodeStructureAdmissionWorkCounts {
-            CodeStructureAdmissionWorkCounts(
-                uniqueSeedCandidatesVisited: codeStructureUniqueSeedCandidatesVisitedForTesting,
-                logicalPathComputations: codeStructureLogicalPathComputationsForTesting,
-                coordinatorInvocations: codeStructureCoordinatorInvocationsForTesting
-            )
-        }
-
-        func resetLastCodeStructureRequestForTesting() {
-            lastCodeStructureRequestForTesting = nil
-        }
-
-        func capturedCodeStructureRequestForTesting() -> WorkspaceCodemapStructureRequest? {
-            lastCodeStructureRequestForTesting
-        }
-    #endif
-
     // ---------------------------------------------------------------------
 
     // MARK: External dependencies (weak/unowned to avoid retain cycles)
@@ -422,7 +388,6 @@ final class MCPServerViewModel: ObservableObject {
         let selection: StoredSelection
         let promptText: String
         let selectedMetaPromptIDs: [UUID]
-        let codeMapUsage: String
         let includeUserPrompt: Bool
         let includeMetaPrompts: Bool
         let rendersFileTree: Bool
@@ -539,7 +504,6 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     enum DashboardConsumer: Hashable {
-        case toolbarPopover
         case statusView
     }
 
@@ -622,11 +586,14 @@ final class MCPServerViewModel: ObservableObject {
     /// The value becomes true only after domain registration succeeds.
     @Published private(set) var windowToolsEnabled: Bool = false {
         didSet {
+            onToolsSwitchChange?()
             updateDashboardSubscriptionIfNeeded()
             recomputeCloseSafetyState()
         }
     }
 
+    /// Called synchronously after `windowToolsEnabled` or `windowToolsRequested` changes.
+    var onToolsSwitchChange: (() -> Void)?
     @Published private(set) var windowToolRegistrationFailureDescription: String?
     /// A per-window operational warning owned by the structure-settlement lease.
     /// It is intentionally separate from tool-registration failures because the
@@ -635,7 +602,10 @@ final class MCPServerViewModel: ObservableObject {
     /// Retains the highest generation after dismissal, preventing an older
     /// main-actor presentation queued before recovery from reappearing later.
     private var codeStructureSettlementLimitNoticeGenerationTombstone: UInt64 = 0
-    var windowToolsRequested = false
+    var windowToolsRequested = false {
+        didSet { onToolsSwitchChange?() }
+    }
+
     var windowToolsAreRequested: Bool {
         windowToolsRequested
     }

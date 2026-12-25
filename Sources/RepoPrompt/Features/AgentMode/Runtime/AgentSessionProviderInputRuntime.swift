@@ -103,6 +103,17 @@ final class AgentSessionProviderInputRuntime {
         }
     }
 
+    static func nativeCodexCommand(
+        in text: String, provider: AgentProviderKind
+    ) -> (command: CodexNativeSlashCommand, token: AgentSlashSkillToken)? {
+        guard provider == .codexExec,
+              let token = extractSlashSkillTokens(from: text).first,
+              !token.name.lowercased().hasPrefix("skill:"),
+              let command = CodexNativeSlashCommand(rawValue: token.name.lowercased())
+        else { return nil }
+        return (command, token)
+    }
+
     /// Extract a slash-skill token only when `/` is the first non-whitespace character in the text.
     /// This allows literal slashes deeper in the input (e.g. file paths) without triggering skill expansion.
     static func extractSlashSkillTokens(from text: String) -> [AgentSlashSkillToken] {
@@ -504,6 +515,7 @@ final class AgentSessionProviderInputRuntime {
             // therefore not true of this one, so the supplement is re-owed before the claim for this
             // turn is composed downstream.
             links.agentSessionLinkReoweSupplementForRebuiltProviderContext(for: session)
+            links.scope?.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
             let conversationHistory = buildConversationHistory(for: session)
             fullMessage = conversationHistory.isEmpty
                 ? initialMessageForRun
@@ -522,8 +534,7 @@ final class AgentSessionProviderInputRuntime {
         // Create agent message with system prompt for interactive assistance
         let systemPrompt = SystemPromptService.agentModePrompt(
             agentKind: session.selectedAgent,
-            taskLabelKind: session.mcpControlContext?.taskLabelKind,
-            codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
+            taskLabelKind: session.mcpControlContext?.taskLabelKind
         )
         return AgentMessage(systemPrompt: systemPrompt, userMessage: fullMessage, resumeSessionID: resumeSessionID)
     }

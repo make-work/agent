@@ -100,6 +100,8 @@ extension AgentSessionRuntimeHost {
         guard !route.contextBuilderRuns.values.contains(where: { $0.blocksSettlement(of: ObjectIdentifier(origin.command.writer.session)) }) else {
             throw MCPError.invalidRequest("Context Builder is already running for this Agent session")
         }
+        // Switching the feature off cancels this task, which validation above may not have noticed.
+        try Task.checkCancellation()
         let run = try AppHostContextBuilderRun(copyContext: origin.copyContext(workspace: workspace), host: self, origin: origin, workspaceContext: context, authority: authority)
         route.contextBuilderRuns[run.id] = run
         defer {
@@ -134,14 +136,11 @@ extension AgentSessionRuntimeHost.HostFileInvocation {
             preset,
             custom: workspace.copyCustomizations,
             fileTreeOption: (manual ? copy.manualFileTreeOption : nil) ?? copy.fileTreeOption,
-            codeMapUsage: (manual ? copy.manualCodeMapUsage : nil) ?? copy.codeMapUsage,
-            codeMapsGloballyDisabled: settings.globalCodeMapsDisabled(),
             gitMode: (manual ? copy.manualGitInclusion : nil) ?? copy.gitInclusion
         )
         let ids = Set(config.storedPromptIds?.isEmpty == false ? config.storedPromptIds! : config.includeMetaPrompts ? tab.selectedMetaPromptIDs : [])
         let prompts = try ids.isEmpty ? [] : OraclePromptPackaging.storedPrompts().filter { ids.contains($0.id) }
         return .init(
-            codeMapsGloballyDisabled: settings.globalCodeMapsDisabled(),
             config: config,
             metaText: prompts.map(\.content).joined(separator: "\n\n"),
             missingMeta: !ids.isSubset(of: Set(prompts.map(\.id))),

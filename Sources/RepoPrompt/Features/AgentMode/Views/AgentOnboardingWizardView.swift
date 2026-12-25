@@ -1,4 +1,5 @@
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptShared
 
@@ -138,7 +139,7 @@ struct AgentOnboardingWizardView: View {
                 case .mcpSetup:
                     MCPSetupStepView(viewModel: viewModel, windowID: windowID)
                 case .providers:
-                    ProvidersStepView(viewModel: viewModel, windowID: windowID)
+                    ProvidersStepView(viewModel: viewModel)
                 case .completion:
                     CompletionStepView(
                         viewModel: viewModel,
@@ -248,7 +249,7 @@ private struct WelcomeStepView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
-            Text("Welcome! RepoPrompt CE includes Agent Mode, Context Builder workflows, token-efficient MCP tools, and full context features.")
+            Text("Welcome! \(MCPFilesystemIdentity.current.productDisplayName) includes Agent Mode, Context Builder workflows, token-efficient MCP tools, and full context features.")
                 .font(.title3)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -257,7 +258,7 @@ private struct WelcomeStepView: View {
                 ModeCard(
                     icon: "doc.text.magnifyingglass",
                     title: "Context Builder",
-                    description: "Generate focused file selections, codemaps, and implementation prompts so reasoning models get the right codebase context.",
+                    description: "Generate focused file selections and implementation prompts so reasoning models get the right codebase context.",
                     accentColor: .blue,
                     badge: nil,
                     delay: 0.1
@@ -397,14 +398,14 @@ private struct FreeFeaturesStepView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
-            Text("RepoPrompt CE gives you powerful context management for AI coding. Here's what you can do right now:")
+            Text("\(MCPFilesystemIdentity.current.productDisplayName) gives you powerful context management for AI coding. Here's what you can do right now:")
                 .font(.title3)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(spacing: 12) {
                 HStack(spacing: 12) {
-                    FreeFeatureCard(icon: "doc.on.doc", title: "Smart File Selection", description: "Multi-root workspaces, regex filtering, and full/slice/codemap modes.")
+                    FreeFeatureCard(icon: "doc.on.doc", title: "Smart File Selection", description: "Multi-root workspaces, regex filtering, and full/slice modes.")
                     FreeFeatureCard(icon: "bubble.left.and.bubble.right", title: "AI Chat", description: "Chat with AI models using your own API keys with full file context.")
                 }
                 HStack(spacing: 12) {
@@ -505,7 +506,7 @@ private struct FeatureShowcaseStepView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
-            Text("RepoPrompt CE can be the backend for your AI coding agents. Here's what is available:")
+            Text("\(MCPFilesystemIdentity.current.productDisplayName) can be the backend for your AI coding agents. Here's what is available:")
                 .font(.title3)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -532,12 +533,6 @@ private struct FeatureShowcaseStepView: View {
                         title: "MCP Server",
                         description: "Token-efficient tools for any MCP client. ~80% fewer tokens than built-in CLI tools.",
                         color: .green
-                    )
-                    FeatureShowcaseRow(
-                        icon: "cube.transparent",
-                        title: "CodeMaps",
-                        description: "Tree-sitter API signatures. Maximum context, minimum tokens.",
-                        color: .orange
                     )
                 }
             }
@@ -614,7 +609,7 @@ private struct AgentModeIntroStepView: View {
                 AnimatedFeatureRow(
                     icon: "rectangle.stack",
                     title: "Per-Tab Sessions",
-                    description: "Each compose tab gets its own agent session. Run multiple agents in parallel across different tasks with isolated context.",
+                    description: "Each chat gets its own agent session. Run multiple agents in parallel across different tasks with isolated context.",
                     delay: 0.4,
                     appeared: $showRows[2]
                 )
@@ -622,7 +617,7 @@ private struct AgentModeIntroStepView: View {
                 AnimatedFeatureRow(
                     icon: "bolt.fill",
                     title: "Token-Efficient Tools",
-                    description: "Agents use RepoPrompt's MCP tools for file search, code structure, and editing — ~80% fewer tokens than built-in CLI equivalents.",
+                    description: "Agents use RepoPrompt's MCP tools for file search, reading, and editing — ~80% fewer tokens than built-in CLI equivalents.",
                     delay: 0.55,
                     appeared: $showRows[3]
                 )
@@ -962,7 +957,7 @@ private struct MCPSetupStepView: View {
                         .foregroundColor(.secondary)
 
                     Button(action: {
-                        viewModel.openMCPServerPopover(windowID: windowID)
+                        viewModel.openMCPSettings(windowID: windowID)
                     }) {
                         HStack(spacing: 4) {
                             Image(systemName: "server.rack")
@@ -986,7 +981,7 @@ private struct MCPSetupStepView: View {
                 MCPAdvantageRow(
                     icon: "bolt.fill",
                     title: "~80% Fewer Tokens",
-                    description: "Smart file search, code structure, and editing tools use a fraction of the tokens compared to built-in equivalents.",
+                    description: "Smart file search, reading, and editing tools use a fraction of the tokens compared to built-in equivalents.",
                     color: .yellow
                 )
 
@@ -1040,40 +1035,9 @@ private struct MCPAdvantageRow: View {
 
 private struct ProvidersStepView: View {
     @ObservedObject var viewModel: AgentOnboardingWizardViewModel
-    let windowID: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            // Recommendations banner at top
-            HStack(spacing: 10) {
-                Image(systemName: "lightbulb.fill")
-                    .foregroundColor(.yellow)
-                Text("Once your providers are configured, run the Setup Wizard to auto-configure models in the app.")
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Spacer()
-
-                Button(action: {
-                    var userInfo: [String: Any] = [:]
-                    if let id = windowID { userInfo["windowID"] = id }
-                    NotificationCenter.default.post(name: .showRecommendationWizard, object: nil, userInfo: userInfo)
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "lightbulb")
-                            .foregroundColor(.yellow)
-                        Text("Setup Wizard")
-                    }
-                }
-                .buttonStyle(CustomButtonStyle())
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.yellow.opacity(0.06))
-            )
-
             Text("Connect your CLI tools below — each one uses your existing provider account or local runtime. These providers power Agent Mode and Context Builder workflows.")
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1105,44 +1069,65 @@ private struct ProvidersStepView: View {
                     onTest: { viewModel.testClaudeCode() }
                 )
 
-                CompactProviderRow(
-                    name: "OpenCode",
-                    icon: "terminal",
-                    description: "Headless CLI via MCP — context tools and editing, session management",
-                    isConnected: viewModel.openCodeConnected,
-                    isLoading: viewModel.isLoadingOpenCode,
-                    errorText: viewModel.openCodeError,
-                    setupHint: "Run 'opencode' in terminal",
-                    isRecommended: false,
-                    requiresPro: false,
-                    onTest: { viewModel.testOpenCode() }
-                )
+                if viewModel.installedProviders.contains(.openCode) || viewModel.openCodeConnected {
+                    CompactProviderRow(
+                        name: "OpenCode",
+                        icon: "terminal",
+                        description: "Headless CLI via MCP — context tools and editing, session management",
+                        isConnected: viewModel.openCodeConnected,
+                        isLoading: viewModel.isLoadingOpenCode,
+                        errorText: viewModel.openCodeError,
+                        setupHint: "Run 'opencode' in terminal",
+                        isRecommended: false,
+                        requiresPro: false,
+                        onTest: { viewModel.testOpenCode() }
+                    )
+                }
 
-                CompactProviderRow(
-                    name: "Cursor",
-                    icon: "cursorarrow",
-                    description: "Cursor ACP runtime — Agent Mode, Context Builder, and chat via Cursor CLI",
-                    isConnected: viewModel.cursorConnected,
-                    isLoading: viewModel.isLoadingCursor,
-                    errorText: viewModel.cursorError,
-                    setupHint: "Install Cursor CLI and sign in",
-                    isRecommended: false,
-                    requiresPro: false,
-                    onTest: { viewModel.testCursor() }
-                )
+                if viewModel.installedProviders.contains(.cursor) || viewModel.cursorConnected {
+                    CompactProviderRow(
+                        name: "Cursor",
+                        icon: "cursorarrow",
+                        description: "Cursor ACP runtime — Agent Mode, Context Builder, and chat via Cursor CLI",
+                        isConnected: viewModel.cursorConnected,
+                        isLoading: viewModel.isLoadingCursor,
+                        errorText: viewModel.cursorError,
+                        setupHint: "Install Cursor CLI and sign in",
+                        isRecommended: false,
+                        requiresPro: false,
+                        onTest: { viewModel.testCursor() }
+                    )
+                }
 
-                CompactProviderRow(
-                    name: "Grok Build",
-                    icon: "bolt.circle.fill",
-                    description: "xAI Grok Build ACP runtime — Agent Mode and Context Builder via `grok agent stdio`",
-                    isConnected: viewModel.grokBuildConnected,
-                    isLoading: viewModel.isLoadingGrokBuild,
-                    errorText: viewModel.grokBuildError,
-                    setupHint: "Install Grok Build and run 'grok login'",
-                    isRecommended: false,
-                    requiresPro: false,
-                    onTest: { viewModel.testGrokBuild() }
-                )
+                if viewModel.installedProviders.contains(.grokBuild) || viewModel.grokBuildConnected {
+                    CompactProviderRow(
+                        name: "Grok Build",
+                        icon: "bolt.circle.fill",
+                        description: "xAI Grok Build ACP runtime — Agent Mode and Context Builder via `grok agent stdio`",
+                        isConnected: viewModel.grokBuildConnected,
+                        isLoading: viewModel.isLoadingGrokBuild,
+                        errorText: viewModel.grokBuildError,
+                        setupHint: "Install Grok Build and run 'grok login'",
+                        isRecommended: false,
+                        requiresPro: false,
+                        onTest: { viewModel.testGrokBuild() }
+                    )
+                }
+
+                if viewModel.installedProviders.contains(.devin) {
+                    CompactProviderRow(
+                        name: "Devin",
+                        icon: "terminal",
+                        description: "Devin CLI — Agent Mode with your existing Devin sign-in",
+                        isConnected: viewModel.devinConnected,
+                        isLoading: false,
+                        errorText: nil,
+                        setupHint: "Installed on this Mac",
+                        isRecommended: false,
+                        requiresPro: false,
+                        onTest: { viewModel.connectDevin() }
+                    )
+                }
 
                 CompactProviderRow(
                     name: "Google Antigravity",
@@ -1158,6 +1143,7 @@ private struct ProvidersStepView: View {
                 )
             }
         }
+        .task { await viewModel.findInstalledProviders() }
     }
 }
 

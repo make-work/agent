@@ -2,7 +2,6 @@ import Combine
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -373,7 +372,6 @@ extension WorkspaceFileContextStore {
         var replacementState = currentState
         replacementState.service = replacement
         rootStatesByID[rootID] = replacementState
-        publishCodemapRootStatusesIfChanged()
 
         do {
             #if DEBUG
@@ -1367,11 +1365,9 @@ extension WorkspaceFileContextStore {
             }
             guard currentDigest != observation.appliedDigest || observation.isBlocked else { return }
             setRepositoryExcludeBlocked(rootID: rootID, lifetimeID: lifetimeID, blocked: true)
-            guard let fence = await beginCodemapRootMutationFence(rootID: rootID, command: .repositoryAuthority),
-                  fence.rootEpoch.rootLifetimeID == lifetimeID
-            else { throw CancellationError() }
-            var committed = false
-            defer { finishCodemapRootMutationFence(fence, didCommitMutation: committed) }
+            guard let mutation = await beginRootMutation(rootID: rootID) else { throw CancellationError() }
+            defer { finishRootMutation(mutation) }
+            guard mutation.rootEpoch.rootLifetimeID == lifetimeID else { throw CancellationError() }
             for _ in 0 ..< 3 {
                 try Task.checkCancellation()
                 guard let current = rootStatesByID[rootID], current.lifetimeID == lifetimeID,
@@ -1424,12 +1420,10 @@ extension WorkspaceFileContextStore {
                       repositoryExcludeObservations[rootID]?.invalidationGeneration == captured.invalidationGeneration,
                       (appliedIndexGenerationsByRootID[rootID] ?? 0) == indexGeneration
                 else { continue }
-                // Already owns the root mutation fence: entering the ordinary path-fence
-                // route would wait for the fence held by this same operation.
+                // Applied directly: this operation already holds the root mutation.
                 repositoryExcludeObservations[rootID]?.appliedDigest = policy.digest
                 setRepositoryExcludeBlocked(rootID: rootID, lifetimeID: lifetimeID, blocked: false)
                 applyPreparedIndexDeltaMutations(rootID: rootID, deltas: applicable, requiresFullResync: true)
-                committed = true
                 for delta in deltas {
                     yieldFileSystemDeltaEvent(WorkspaceFileSystemDeltaEvent(
                         rootID: rootID,

@@ -1,3 +1,4 @@
+import MCP
 @testable import RepoPromptApp
 import RepoPromptFoundation
 import RepoPromptTestSupport
@@ -28,8 +29,7 @@ final class WorkspaceSelectionAutoCodemapInvariantTests: XCTestCase {
         let added = await service.addPaths(
             existing: initial,
             paths: [selectedB.path],
-            rawPaths: [selectedB.path],
-            mode: "full"
+            rawPaths: [selectedB.path]
         )
         XCTAssertEqual(added.selection.selectedPaths, [selectedA.path, selectedB.path])
         XCTAssertEqual(added.selection.manualCodemapPaths, [manual.path])
@@ -50,10 +50,18 @@ final class WorkspaceSelectionAutoCodemapInvariantTests: XCTestCase {
             [LineRange(start: 1, end: 1)]
         )
         XCTAssertEqual(sliced.selection.manualCodemapPaths, [manual.path])
+
+        let removed = await service.removePaths(
+            existing: sliced.selection,
+            paths: [selectedA.path],
+            rawPaths: [selectedA.path]
+        )
+        XCTAssertEqual(removed.selection.selectedPaths, [selectedB.path])
+        XCTAssertEqual(removed.selection.manualCodemapPaths, [manual.path])
         await store.unloadRoot(id: loaded.id)
     }
 
-    func testManualCodemapOnlyMutationsPersistAcrossAddPromoteDemoteAndRemove() async throws {
+    func testSetAndClearDropSavedCodeMapPathsAndRemovedRequestsAreRejected() async throws {
         let root = try makeRoot(named: #function)
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("Selected.swift")
@@ -62,54 +70,46 @@ final class WorkspaceSelectionAutoCodemapInvariantTests: XCTestCase {
         let store = WorkspaceFileContextStore()
         let loaded = try await store.loadRoot(path: root.path)
         let service = WorkspaceSelectionMutationService(store: store)
-        let initial = StoredSelection(selectedPaths: [file.path], codemapAutoEnabled: true)
-
-        let built = await service.buildSelection(
-            paths: [file.path],
-            mode: "codemap_only",
-            existing: initial
+        let legacy = StoredSelection(manualCodemapPaths: ["/workspace/Saved.swift"], codemapAutoEnabled: false)
+        XCTAssertTrue(legacy.isEmptyForSelectedFileTree)
+        XCTAssertEqual(
+            MCPSelectionArguments.ignoredCodeMapNotice(for: legacy),
+            ["1 saved code-map entry ignored; code maps were removed"]
         )
-        XCTAssertEqual(built.selection.selectedPaths, [])
-        XCTAssertEqual(built.selection.manualCodemapPaths, [file.path])
-        XCTAssertFalse(built.selection.codemapAutoEnabled)
-        XCTAssertTrue(built.invalidPaths.isEmpty)
+        XCTAssertTrue(MCPSelectionArguments.ignoredCodeMapNotice(for: StoredSelection()).isEmpty)
 
-        let added = await service.addPaths(
-            existing: initial,
-            paths: [file.path],
-            rawPaths: [file.path],
-            mode: "codemap_only"
-        )
-        XCTAssertEqual(added.selection.manualCodemapPaths, [file.path])
-        XCTAssertEqual(added.selection.selectedPaths, [])
-        XCTAssertFalse(added.selection.codemapAutoEnabled)
-        XCTAssertTrue(added.mutated)
+        func apply(_ op: String, mode: String = "full") async throws -> StoredSelection {
+            try await MCPSelectionArguments.applying(
+                op: op,
+                mode: mode,
+                strict: false,
+                to: legacy,
+                inputs: .init(paths: [file.path], sliceInputs: [], sliceErrors: [], hadExplicitSliceSpec: false),
+                artifacts: nil,
+                lookup: .visibleWorkspace,
+                service: service,
+                hint: { _, _ in "" }
+            ).selection
+        }
 
-        let promoted = await service.promotePaths(
-            existing: added.selection,
-            paths: [file.path],
-            rawPaths: [file.path]
-        )
-        XCTAssertEqual(promoted.selection.selectedPaths, [file.path])
-        XCTAssertTrue(promoted.selection.manualCodemapPaths.isEmpty)
+        let replaced = try await apply("set")
+        XCTAssertEqual(replaced.selectedPaths, [file.path])
+        XCTAssertTrue(replaced.manualCodemapPaths.isEmpty)
+        let cleared = try await apply("clear")
+        XCTAssertTrue(cleared.manualCodemapPaths.isEmpty)
+        let added = try await apply("add")
+        XCTAssertEqual(added.selectedPaths, [file.path])
+        XCTAssertEqual(added.manualCodemapPaths, legacy.manualCodemapPaths)
 
-        let demoted = await service.demotePaths(
-            existing: promoted.selection,
-            paths: [file.path],
-            rawPaths: [file.path]
-        )
-        XCTAssertTrue(demoted.selection.selectedPaths.isEmpty)
-        XCTAssertEqual(demoted.selection.manualCodemapPaths, [file.path])
-        XCTAssertFalse(demoted.selection.codemapAutoEnabled)
-
-        let removed = await service.removePaths(
-            existing: demoted.selection,
-            paths: [file.path],
-            rawPaths: [file.path],
-            mode: "codemap_only"
-        )
-        XCTAssertTrue(removed.selection.manualCodemapPaths.isEmpty)
-        XCTAssertTrue(removed.mutated)
+        for (op, mode) in [("set", "codemap_only"), ("add", "codemap_only"), ("promote", "full"), ("demote", "full")] {
+            do {
+                _ = try await apply(op, mode: mode)
+                XCTFail("Expected \(op) with mode \(mode) to be rejected")
+            } catch let MCPError.invalidParams(message) {
+                XCTAssertEqual(message, MCPSelectionArguments.codeMapsRemovedMCPMessage)
+            }
+        }
+        await store.unloadRoot(id: loaded.id)
     }
 
     func testStoredSelectionIgnoresLegacyInferredPathsAndWritesCompatibilityAlias() throws {
@@ -151,42 +151,6 @@ final class WorkspaceSelectionAutoCodemapInvariantTests: XCTestCase {
         let manualEncoded = try JSONEncoder().encode(currentManual)
         let legacyManual = try JSONDecoder().decode(LegacyStoredSelection.self, from: manualEncoded)
         XCTAssertTrue(legacyManual.autoCodemapPaths.isEmpty)
-    }
-
-    func testSelectionProductionPathContainsNoLegacyRelationshipCalls() throws {
-        let repoRoot = try RepoRoot.url()
-        let sourceDirectories = [
-            "Sources/RepoPromptWorkspaceContext/Selection",
-            "Sources/RepoPrompt/Features/WorkspaceFiles"
-        ]
-        let forbiddenCalls = [
-            "codemapFileAPIAggregate(",
-            "CodeMapExtractor.resolveReferencedFilePaths(",
-            "CodeMapExtractor.getAutoReferencedAPIs("
-        ]
-        var violations: [String] = []
-
-        for directory in sourceDirectories {
-            let directoryURL = repoRoot.appendingPathComponent(directory, isDirectory: true)
-            let enumerator = try XCTUnwrap(
-                FileManager.default.enumerator(
-                    at: directoryURL,
-                    includingPropertiesForKeys: [.isRegularFileKey],
-                    options: [.skipsHiddenFiles]
-                )
-            )
-            for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
-                let contents = try String(contentsOf: fileURL, encoding: .utf8)
-                for call in forbiddenCalls where contents.contains(call) {
-                    violations.append("\(RepoRoot.relativePath(for: fileURL, relativeTo: repoRoot)): \(call)")
-                }
-            }
-        }
-
-        XCTAssertTrue(
-            violations.isEmpty,
-            "Selection production paths must not call legacy codemap relationship APIs:\n\(violations.joined(separator: "\n"))"
-        )
     }
 
     private func makeRoot(named name: String) throws -> URL {

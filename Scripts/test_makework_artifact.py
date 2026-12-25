@@ -134,7 +134,7 @@ class DistributionNameTests(unittest.TestCase):
         self.assertIn('IDENTITY_EXECUTABLE=MinibrainAgent\n', chosen)
         for value in ('', 'minibrain', 'Minibrain-Agent', 'minibrain-agent '):
             for script in ('product_identity.py', 'ci_release_cache.py'):
-                arguments = ['release'] if script == 'product_identity.py' else ['--sentry', '0']
+                arguments = ['release'] if script == 'product_identity.py' else []
                 with self.subTest(value=value, script=script):
                     result = subprocess.run([sys.executable, '-I', '-B', mw.SCRIPTS / script, *arguments],
                                             env={**environment, 'MAKEWORK_PRODUCT': value}, capture_output=True, text=True)
@@ -209,7 +209,7 @@ class SigningTests(unittest.TestCase):
             env = dict(SIGN_IDENTITY=mw.LABEL, REPOPROMPT_PROVISIONING_PROFILE=str(profile))
             mw.context(env)
             for key in ('REPOPROMPT_CODEX_ARCH', 'REPOPROMPT_RELEASE_ARCHS', 'REPOPROMPT_EXPECTED_ARCHITECTURES',
-                        'SENTRY_DSN', 'LOCAL_SELF_SIGNED_RELEASE', 'REPOPROMPT_IDENTITY_MIGRATION_PHASE',
+                        'REPOPROMPT_GENERATE_DSYMS', 'LOCAL_SELF_SIGNED_RELEASE', 'REPOPROMPT_IDENTITY_MIGRATION_PHASE',
                         'REPOPROMPT_TIP_ARCHIVE_CONTRACT', 'REPOPROMPT_STABLE_RELEASE_CONTEXT', 'SIGN_IDENTITY',
                         'REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE', 'EXPECTED_SIGN_IDENTITY', 'BUNDLE_ID', 'MAKEWORK_PRODUCT'):
                 with self.assertRaises(SystemExit):
@@ -430,7 +430,7 @@ class SigningTests(unittest.TestCase):
                     self.assertEqual(umask, 0o022)
                     output = args[args.index('--output') + 1]
                     bundle = dict(identifier=mw.BUNDLE, build_number='51', marketing_version=mw.marketing(), signing_mode='makework-developer-id',
-                                  architecture_policy='host-native', architectures=['arm64'], telemetry_enabled=False)
+                                  architecture_policy='host-native', architectures=['arm64'])
                     output.write_text(json.dumps(dict(bundle=bundle)))
                     output.chmod(0o666 & ~umask)
                 elif tool == mw.SCRIPTS / 'smoke_packaged_mcp_roundtrip.sh':
@@ -461,7 +461,7 @@ class SigningTests(unittest.TestCase):
                 bundle = json.loads(original)['bundle']
                 for key in bundle:
                     with self.subTest(key=key), self.assertRaisesRegex(SystemExit, 'signed manifest'):
-                        manifest_path.write_text(json.dumps(dict(bundle={**bundle, key: 0 if key == 'telemetry_enabled' else None})))
+                        manifest_path.write_text(json.dumps(dict(bundle={**bundle, key: None})))
                         mw.verify_return(root, 'approved', 'stage', receipt)
                 manifest_path.write_bytes(original)
                 extra = root / 'unexpected.log'
@@ -752,7 +752,7 @@ esac''',
         self.assertEqual(restore['if'], '${{ !inputs.clean_cache }}')
         self.assertEqual(save['if'], "${{ !inputs.clean_cache && steps.swiftpm.outputs.cache-hit != 'true' }}")
         key = next(step for step in steps if step.get('id') == 'compatibility')
-        self.assertIn('Scripts/ci_release_cache.py --sentry 0', key['run'])
+        self.assertIn('Scripts/ci_release_cache.py)', key['run'])
         self.assertEqual(key['if'], restore['if'])
         build = next(step for step in steps if './conductor release artifact' in step.get('run', ''))
         self.assertEqual(build['env']['REPOPROMPT_RELEASE_ARCHS'], 'arm64')

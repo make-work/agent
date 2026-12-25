@@ -11,6 +11,7 @@ package enum AIProviderError: Error {
     case messageCreationFailed
     case invalidResponse(detail: String) // Add associated value 'detail'
     case invalidConfiguration(detail: String) // Added for configuration issues
+    case providerDisabled(detail: String) // The user turned this provider off in Settings
     case apiError(source: Error?) // Added for underlying API errors
     case unknown(source: Error?) // Added for other unexpected errors
 }
@@ -34,7 +35,7 @@ extension AIProviderError: LocalizedError {
             "Invalid system prompt."
         case .messageCreationFailed:
             "Failed to create provider message."
-        case let .invalidResponse(detail), let .invalidConfiguration(detail):
+        case let .invalidResponse(detail), let .invalidConfiguration(detail), let .providerDisabled(detail):
             detail
         case let .apiError(source), let .unknown(source):
             source?.localizedDescription ?? String(describing: self)

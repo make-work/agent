@@ -55,27 +55,14 @@ struct OracleBackgroundCancelTarget: Equatable {
     }
 }
 
-struct AgentRunCancelTarget: Equatable {
-    let tabID: UUID
-    let expectedRunID: UUID?
-    let expectedActiveAgentSessionID: UUID?
-    let expectedRunAttemptID: UUID?
-    let expectedPendingUserInputReceipt: CodexServerRequestReceipt?
-    var expectedPendingComposerAttemptID: UUID?
-    var expectedPendingComposerSession: ObjectIdentifier?
-}
-
-/// A locally admitted message waiting for routing/session preparation, not yet provider-dispatched.
-/// Kept out of chatItems so it cannot change fresh-task routing eligibility or be persisted as sent.
+/// A locally admitted message waiting for session preparation, not yet provider-dispatched.
+/// Kept out of chatItems so it cannot be persisted as sent.
 struct AgentComposerPendingSubmission: Equatable, Identifiable {
     let id: UUID
     let sourceTabID: UUID
     var destinationTabID: UUID
     let text: String
-    let repromptDraft: AgentRepromptUIStore.SubmittedDraft
-    let originalDraft: String?
     var manualPresenceGeneration: UInt64?
-    var isChoosingWorkflow = false
 }
 
 struct AgentComposerSubmissionLatch {
@@ -237,6 +224,7 @@ struct AgentQueuedComposerMessageProps: Equatable, Identifiable {
     let workflowName: String?
     let isReserved: Bool
     let canPromoteNow: Bool
+    let sendsWhenReady: Bool
 }
 
 struct AgentComposerProps: Equatable {
@@ -245,9 +233,8 @@ struct AgentComposerProps: Equatable {
         case claude
     }
 
-    /// Auto Effort status is informational; users can still choose the fallback effort.
     var manualEffortControl: ManualEffortControl? {
-        guard hasAvailableAgentProviders, !isGlobalModelRouterControllingFreshTask else { return nil }
+        guard hasAvailableAgentProviders else { return nil }
         if selectedAgent == .codexExec { return .codex }
         if selectedAgent.usesClaudeTooling, providerControls?.claudeTools != nil { return .claude }
         return nil
@@ -271,10 +258,6 @@ struct AgentComposerProps: Equatable {
     let isCodexRunActive: Bool
     let hasAvailableAgentProviders: Bool
     let canSendWithCurrentProvider: Bool
-    let isRoutingFreshTask: Bool
-    let isGlobalModelRouterControllingFreshTask: Bool
-    let automaticRouterServiceName: String?
-    let autoEffortServiceName: String?
     let unavailableSelectedAgentMessage: String?
     let selectedAgent: AgentProviderKind
     var selectedModelRaw: String
@@ -296,7 +279,7 @@ struct AgentComposerProps: Equatable {
     var queuedMessages: [AgentQueuedComposerMessageProps] = []
 
     func backgroundStopTarget(inputText: String) -> OracleBackgroundCancelTarget? {
-        guard cancelTarget == nil, !isRoutingFreshTask,
+        guard cancelTarget == nil,
               inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !attachments.hasAttachments, !attachments.hasTaggedFiles, stagedSlashCommand == nil
         else { return nil }
@@ -322,10 +305,6 @@ struct AgentComposerProps: Equatable {
         isCodexRunActive: false,
         hasAvailableAgentProviders: false,
         canSendWithCurrentProvider: false,
-        isRoutingFreshTask: false,
-        isGlobalModelRouterControllingFreshTask: false,
-        automaticRouterServiceName: nil,
-        autoEffortServiceName: nil,
         unavailableSelectedAgentMessage: nil,
         selectedAgent: .claudeCode,
         selectedModelRaw: AgentModel.defaultModel.rawValue,

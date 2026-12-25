@@ -1556,7 +1556,7 @@ enum AgentSessionLinkPairTransaction {
             return .failed(message: AgentSessionOversightPersistenceCopy.shutdownBeforeInsert)
         }
 
-        let liveAndDurable: StepOutcome<(committed: DomainAgentSessionLinkPairCommit?, mutatedStore: Bool)> =
+        let liveAndDurable: StepOutcome<(committed: DomainAgentSessionLinkPairCommit?, mutatedStore: Bool, removalRefused: Bool)> =
             await bridge.withPairRetirementLane(canonical) {
                 guard !bridge.isFrozenForTermination else {
                     return .done(.failed(message: AgentSessionOversightPersistenceCopy.shutdownBeforeInsert))
@@ -1610,6 +1610,7 @@ enum AgentSessionLinkPairTransaction {
                 }
 
                 var mutatedStore = false
+                var removalRefused = false
                 if let store = bridge.intentStore {
                     let receipt = await store.unlinkPair(canonical, reviewed: reviewedForStore)
                     switch receipt.outcome {
@@ -1627,6 +1628,7 @@ enum AgentSessionLinkPairTransaction {
                         break
                     case .tokenMismatch:
                         // Live grants were already withdrawn if present; surface honest unsaved state.
+                        removalRefused = true
                         bridge.persistencePresentation.availability = .blocked(
                             receipt.saveError ?? AgentSessionOversightPersistenceCopy.stopWriteFailed
                         )
@@ -1635,16 +1637,17 @@ enum AgentSessionLinkPairTransaction {
                         if committed == nil {
                             return .done(.failed(message: AgentSessionOversightPersistenceCopy.stopWriteFailed))
                         }
+                        removalRefused = true
                         bridge.persistencePresentation.availability = .blocked(
                             receipt.saveError ?? AgentSessionOversightPersistenceCopy.stopWriteFailed
                         )
                         bridge.publishPersistencePresentation()
                     }
                 }
-                return .ok((committed, mutatedStore))
+                return .ok((committed, mutatedStore, removalRefused))
             }
 
-        let result: (committed: DomainAgentSessionLinkPairCommit?, mutatedStore: Bool)
+        let result: (committed: DomainAgentSessionLinkPairCommit?, mutatedStore: Bool, removalRefused: Bool)
         switch liveAndDurable {
         case let .ok(value):
             result = value
@@ -1662,6 +1665,17 @@ enum AgentSessionLinkPairTransaction {
         await bridge.requestProjectionRefresh(.sessions([first.sessionID, second.sessionID]))
         await pruneMessagesEndpoints([first, second], bridge: bridge)
         await bridge.refreshCommunicationProjection(for: [first, second], invalidateCatalog: false)
+        // Access has ended and the lane is free: a slow save delays only this reply.
+        if let store = bridge.intentStore {
+            let saved = await store.removalIsSaved(of: [
+                AgentSessionOversightIntent(observerSessionID: first.sessionID, targetSessionID: second.sessionID),
+                AgentSessionOversightIntent(observerSessionID: second.sessionID, targetSessionID: first.sessionID),
+                canonical.messagesKey
+            ])
+            guard saved, !result.removalRefused else {
+                return .failed(message: AgentSessionOversightPersistenceCopy.stopWriteFailed)
+            }
+        }
         return (result.committed == nil && !result.mutatedStore) ? .unchanged : .applied
     }
 

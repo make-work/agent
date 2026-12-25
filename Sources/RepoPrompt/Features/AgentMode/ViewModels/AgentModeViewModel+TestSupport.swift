@@ -512,7 +512,7 @@ extension AgentModeViewModel {
         }
 
         func test_flushPendingUIRefresh() {
-            flushPendingUIRefresh(cancelScheduled: true)
+            flushPendingUIRefresh()
         }
 
         func test_pendingUIRefreshScopes(for tabID: UUID) -> Set<UIRefreshScope> {

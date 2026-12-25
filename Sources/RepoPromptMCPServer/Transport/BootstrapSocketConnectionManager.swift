@@ -79,7 +79,6 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
         observedKernelPeerPID: Int? = nil,
         clientName: String?,
         purpose: MCPRunPurpose,
-        codeMapsDisabled: Bool,
         connectedFD: Int32,
         parentManager: any MCPServerConnectionHost,
         receiveBufferCapacity: Int = 1024
@@ -105,7 +104,7 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
         server = MCP.Server(
             name: configuration.name,
             version: configuration.version,
-            instructions: RepoPromptMCPInstructions.text(for: purpose, codeMapsDisabled: codeMapsDisabled),
+            instructions: RepoPromptMCPInstructions.text(for: purpose),
             capabilities: MCP.Server.Capabilities(
                 prompts: .init(listChanged: false),
                 resources: .init(subscribe: false, listChanged: false),

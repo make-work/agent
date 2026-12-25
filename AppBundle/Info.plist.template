@@ -20,7 +20,6 @@
   <key>RepoPromptLocalSecureStorageGeneration</key><string>__LOCAL_SECURE_STORAGE_GENERATION__</string>
   <key>RepoPromptIdentityMigrationPhase</key><string>__IDENTITY_MIGRATION_PHASE__</string>
   <key>RepoPromptIdentityMigrationAnchorRelativePath</key><string>IdentityMigration/RepoPromptIdentityAnchor</string>
-  <key>RepoPromptSentryDSN</key><string></string>
   <key>LSEnvironment</key><dict><key>REPOPROMPT_LAUNCH_SOURCE</key><string>launchservices</string></dict>
   <key>CFBundleURLTypes</key><array><dict><key>CFBundleTypeRole</key><string>Viewer</string><key>CFBundleURLName</key><string>__URL_NAME__</string><key>CFBundleURLSchemes</key><array><string>__URL_SCHEME__</string></array><key>CFBundleURLIconFile</key><string>__ICON_NAME__</string></dict></array>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>

@@ -2,7 +2,7 @@
 //  MCPCommandParser.swift
 //  repoprompt-mcp
 //
-//  Extracted command grammar from InteractiveREPL.
+//  Command grammar for exec mode.
 //  Handles parsing of shell-like commands into structured operations.
 //
 
@@ -26,10 +26,6 @@ enum InteractiveCommand {
     case refresh
     case exit
     // Session management
-    case history
-    case showSettings
-    case setSetting(name: String, value: String?)
-    case clearScreen
     case status
     case pwd
     case cd(path: String)
@@ -114,7 +110,7 @@ struct CommandParseContext {
     }
 
     /// Passes workspace path through unchanged - the MCP server handles all resolution.
-    /// Use this for: manage_selection, apply_edits, read_file, file_actions, get_code_structure, etc.
+    /// Use this for: manage_selection, apply_edits, read_file, file_actions, etc.
     func resolveWorkspacePathArg(_ arg: String) -> String {
         arg
     }
@@ -378,8 +374,6 @@ enum MCPCommandParser {
             return "file_search"
         case "tree", "get_file_tree":
             return "get_file_tree"
-        case "structure", "struct", "map", "get_code_structure":
-            return "get_code_structure"
         case "context", "ctx", "workspace_context":
             return "workspace_context"
         case "builder", "context_builder":
@@ -429,14 +423,14 @@ enum MCPCommandParser {
     static let allCommands = [
         // Shell-like commands
         "help", "tools", "list", "describe", "desc", "call", "windows", "use", "window",
-        "snapshot", "refresh", "exit", "quit", "history", "set", "clear", "status",
-        "pwd", "cd", "read", "cat", "search", "grep", "find", "tree", "structure",
-        "struct", "map", "context", "ctx", "select", "sel", "state", "prompt",
+        "snapshot", "refresh", "exit", "quit", "status",
+        "pwd", "cd", "read", "cat", "search", "grep", "find", "tree",
+        "context", "ctx", "select", "sel", "state", "prompt",
         "chat", "newchat", "plan", "review", "oracle", "chats", "models", "workspace", "ws", "tabs", "builder", "git",
         "manage_worktree",
         // Raw MCP tool names (apply_edits and file_actions require JSON format via 'call')
         "manage_selection", "workspace_context", "read_file", "file_search",
-        "get_file_tree", "get_code_structure", "apply_edits", "oracle_send",
+        "get_file_tree", "apply_edits", "oracle_send",
         "oracle_utils", "manage_workspaces", "bind_context", "file_actions", "context_builder", "git",
         "manage_worktree", "app_settings", "agent_run", "agent_manage"
     ]
@@ -527,21 +521,6 @@ enum MCPCommandParser {
 
         case "exit", "quit", "q":
             return .exit
-
-        // History and settings
-        case "history", "hist":
-            return .history
-
-        case "set":
-            if parts.count < 2 {
-                return .showSettings
-            }
-            let setting = parts[1].lowercased()
-            let value = parts.count >= 3 ? parts[2].lowercased() : nil
-            return .setSetting(name: setting, value: value)
-
-        case "clear", "cls":
-            return .clearScreen
 
         case "status", "st":
             return .status
@@ -703,58 +682,11 @@ enum MCPCommandParser {
             args["mode"] = UncheckedSendableValue(mode)
             return .aliasCall(toolName: "get_file_tree", args: args)
 
-        // Code structure: structure [path ...] [--expand uses|used_by|both] [--depth 1...4] [--size small|medium|large]
-        // Omitting paths targets the current selection.
-        case "structure", "struct", "map":
-            let remaining = Array(parts.dropFirst())
-            let flags = parseFlagArgs(remaining)
-            let allowedFlags: Set = ["paths", "path", "p", "expand", "depth", "signatures", "size"]
-            if let unknown = flags.named.keys.first(where: {
-                !allowedFlags.contains($0.replacingOccurrences(of: "-", with: "_"))
-            }) {
-                throw CommandParseError.invalidArgument("unknown structure flag --\(unknown)")
-            }
-
-            var args: [String: UncheckedSendableValue] = [:]
-            var paths = flags.positional.map { ctx.resolveWorkspacePathArg($0) }
-            if let pathsArg = flags["paths"] ?? flags["path"] ?? flags["p"] {
-                paths.append(contentsOf: pathsArg.split(separator: ",").map {
-                    ctx.resolveWorkspacePathArg(String($0).trimmingCharacters(in: .whitespaces))
-                })
-            }
-            if !paths.isEmpty {
-                args["paths"] = UncheckedSendableValue(paths)
-            }
-
-            if let expand = flags["expand"] {
-                args["expand"] = UncheckedSendableValue(expand)
-            }
-            if let rawDepth = flags["depth"] {
-                guard let depth = Int(rawDepth), (1 ... 4).contains(depth) else {
-                    throw CommandParseError.invalidArgument("structure --depth must be an integer from 1 through 4")
-                }
-                args["depth"] = UncheckedSendableValue(depth)
-            }
-            if let rawSignatures = flags["signatures"] {
-                guard let signatures = parseBoolFlag(rawSignatures) else {
-                    throw CommandParseError.invalidArgument("structure --signatures must be true or false")
-                }
-                args["signatures"] = UncheckedSendableValue(signatures)
-            }
-            if let size = flags["size"] {
-                guard ["small", "medium", "large"].contains(size) else {
-                    throw CommandParseError.invalidArgument("structure --size must be small, medium, or large")
-                }
-                args["size"] = UncheckedSendableValue(size)
-            }
-
-            return .aliasCall(toolName: "get_code_structure", args: args)
-
         // Workspace context: context [--tree] [--files] [--all] [--path-display full|relative]
         case "context", "ctx":
             let remaining = Array(parts.dropFirst())
             let flags = parseFlagArgs(remaining)
-            var include: [String] = ["prompt", "selection", "code", "tokens"]
+            var include: [String] = ["prompt", "selection", "tokens"]
             var pathDisplay: String? = nil
 
             if let includeStr = flags["include"] ?? flags["includes"] {
@@ -763,7 +695,7 @@ enum MCPCommandParser {
                 }
             }
             if flags["all"] != nil || flags["a"] != nil {
-                include = ["prompt", "selection", "code", "files", "tree", "tokens"]
+                include = ["prompt", "selection", "files", "tree", "tokens"]
             }
             if flags["tree"] != nil || flags["t"] != nil {
                 include.append("tree")
@@ -835,7 +767,7 @@ enum MCPCommandParser {
 
             return .aliasCall(toolName: "context_builder", args: args)
 
-        // Selection management: select <op> [paths...] [--codemap|--full] [--strict] [--path-display full|relative]
+        // Selection management: select <op> [paths...] [--full] [--strict] [--path-display full|relative]
         case "select", "sel":
             guard parts.count >= 2 else {
                 throw CommandParseError.missingArgument("operation (add/remove/set/clear/get)")
@@ -973,9 +905,6 @@ enum MCPCommandParser {
                 if flags["summary"] != nil || flags["s"] != nil {
                     args["view"] = UncheckedSendableValue("summary")
                 }
-                if flags["codemaps"] != nil {
-                    args["view"] = UncheckedSendableValue("codemaps")
-                }
 
                 var pathDisplay: String? = nil
                 if flags["relative"] != nil {
@@ -996,21 +925,7 @@ enum MCPCommandParser {
                     args["mode"] = UncheckedSendableValue(mode)
                 }
             case "promote", "demote":
-                // promote/demote paths between full and codemap modes
-                if parts.count >= 3 {
-                    let flags = parseFlagArgs(Array(parts.dropFirst(2)))
-                    var paths = flags.positional.map { ctx.resolveWorkspacePathArg($0) }
-                    if let pathsArg = flags["paths"] ?? flags["path"] ?? flags["p"] {
-                        let rawPaths = pathsArg.split(separator: ",")
-                        let resolved = rawPaths.map {
-                            ctx.resolveWorkspacePathArg(String($0).trimmingCharacters(in: .whitespaces))
-                        }
-                        paths.append(contentsOf: resolved)
-                    }
-                    if !paths.isEmpty {
-                        args["paths"] = UncheckedSendableValue(paths)
-                    }
-                }
+                throw CommandParseError.invalidArgument("select \(op) was removed together with code maps")
             default:
                 // Assume it's a path for quick add
                 args["op"] = UncheckedSendableValue("add")
@@ -1731,13 +1646,6 @@ enum MCPCommandParser {
                 args["path"] = UncheckedSendableValue(ctx.resolveWorkspacePathArg(pathValue))
             }
             return .aliasCall(toolName: "get_file_tree", args: args)
-
-        case "get_code_structure":
-            let parsed = parseRawToolArgs(input, toolName: first)
-            if parsed.isJSON {
-                return .call(toolName: "get_code_structure", jsonPayload: parsed.jsonPayload)
-            }
-            return .aliasCall(toolName: "get_code_structure", args: parsed.args)
 
         case "apply_edits":
             let parsed = parseRawToolArgs(input, toolName: first)

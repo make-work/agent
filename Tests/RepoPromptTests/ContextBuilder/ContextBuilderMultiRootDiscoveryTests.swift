@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import MCP
 import RepoPromptAgentRuntime
@@ -27,11 +28,9 @@ import XCTest
                 snapshot.selection = selection
                 let vm = driver.window.promptManager
                 let includes: Set = ["selection", "tokens", "files"]
-                var withoutMaps = BuiltInCopyPresets.standard
-                withoutMaps.codeMapUsage = CodeMapUsage.none
-                for preset in [BuiltInCopyPresets.standard, BuiltInCopyPresets.diffFollowUp, withoutMaps] {
+                for preset in [BuiltInCopyPresets.standard, BuiltInCopyPresets.diffFollowUp] {
                     let config = vm.resolvePromptContext(preset, custom: .init())
-                    let capture = CapturedSelectionContext(codeMapsGloballyDisabled: vm.codeMapsGloballyDisabled, config: config, metaText: "", missingMeta: false, duplicatePrompt: vm.duplicateUserInstructionsAtTop, onlyIncludeSelectedRoots: true)
+                    let capture = CapturedSelectionContext(config: config, metaText: "", missingMeta: false, duplicatePrompt: vm.duplicateUserInstructionsAtTop, onlyIncludeSelectedRoots: true)
                     let host = try await capture.render(selection: selection, prompt: snapshot.promptText, tabID: driver.tabID, files: store, lookup: context.lookupContext, reviewGitContext: context.reviewGitContext, include: includes, display: .relative)
                     func physical() async throws -> ToolResultDTOs.PromptContextDTO {
                         try await driver.window.mcpServer.buildTabWorkspaceContext(context: snapshot, include: includes, display: .relative, copyPresetOverride: preset)
@@ -49,6 +48,15 @@ import XCTest
                     XCTAssertEqual(host.userTokenStats?.files, window.userTokenStats?.files)
                     XCTAssertEqual(host.selection?.copyPresetProjection, window.selection?.copyPresetProjection)
                 }
+
+                let saved = StoredSelection(manualCodemapPaths: [content], codemapAutoEnabled: false)
+                snapshot.selection = saved
+                let capture = CapturedSelectionContext(config: vm.resolvePromptContext(BuiltInCopyPresets.standard, custom: .init()), metaText: "", missingMeta: false, duplicatePrompt: false, onlyIncludeSelectedRoots: true)
+                let host = try await capture.render(selection: saved, prompt: "", tabID: driver.tabID, files: store, lookup: context.lookupContext, reviewGitContext: context.reviewGitContext, include: ["selection"], display: .relative)
+                let window = try await driver.window.mcpServer.buildTabWorkspaceContext(context: snapshot, include: ["selection"], display: .relative)
+                let notice = "1 saved code-map entry ignored; code maps were removed"
+                XCTAssertEqual(host.tokenStatsNote, notice)
+                XCTAssertEqual(window.tokenStatsNote, notice)
             }
         }
 
@@ -80,7 +88,7 @@ import XCTest
                 let vm = driver.window.promptManager
                 var config = vm.resolvePromptContext(BuiltInCopyPresets.standard, custom: .init())
                 config.gitInclusion = .complete
-                let capture = CapturedSelectionContext(codeMapsGloballyDisabled: true, config: config, metaText: "", missingMeta: false, duplicatePrompt: false, onlyIncludeSelectedRoots: true)
+                let capture = CapturedSelectionContext(config: config, metaText: "", missingMeta: false, duplicatePrompt: false, onlyIncludeSelectedRoots: true)
                 let result = try await capture.render(
                     selection: snapshot.selection, prompt: snapshot.promptText, tabID: driver.tabID, files: store, lookup: context.lookupContext,
                     reviewGitContext: context.reviewGitContext, include: ["tokens"], display: .relative
@@ -116,20 +124,6 @@ import XCTest
                 )
                 XCTAssertEqual(completeParentDiff, PromptContextGitDiffPolicy.unavailableCompleteGitDiffMessage)
             }
-        }
-
-        func testCodemapViewFiltersRowsSlicesAndTotalsOnMixedSelection() {
-            let rows = ["slice", "full", "codemap"].enumerated().map { index, mode in
-                ToolResultDTOs.SelectedFileInfo(path: mode, tokens: index + 1, renderMode: mode, ranges: nil, isAuto: false, codemapOrigin: nil, copyPreset: nil)
-            }
-            let reply = ToolResultDTOs.SelectionReply(files: rows, totalTokens: 6, status: "ok", blocks: ["body"], fileSlices: [.init(path: "slice", ranges: [])], tokenStats: .init(total: 16, files: 6))
-            let filtered = reply.filtered(view: "codemaps")
-            XCTAssertEqual(filtered.files, [rows[2]])
-            XCTAssertEqual(filtered.totalTokens, 3)
-            XCTAssertEqual(filtered.summary?.codemapCount, 1)
-            XCTAssertEqual(filtered.fileSlices, [])
-            XCTAssertNil(filtered.blocks)
-            XCTAssertEqual(filtered.tokenStats, reply.tokenStats)
         }
 
         func testContextOnlyDiscoveryWaitsForInitialDevinAvailability() async throws {
@@ -1031,12 +1025,14 @@ import XCTest
 
         // MARK: - Settings changes during active runs (#810)
 
+        // The stored UI question preference disagrees with the MCP one in both values, so a run
+        // that read it would capture the wrong permission.
         private static let desiredSettingsA = ContextBuilderBehaviorSettings(
             contextTokenBudget: 70000,
             analysisTokenBudget: 90000,
             enhancementMode: .augment,
             questionTimeoutSeconds: 120,
-            allowUIClarifyingQuestions: true,
+            allowUIClarifyingQuestions: false,
             allowMCPClarifyingQuestions: true,
             followUpAnalysisEnabled: false
         )
@@ -1046,46 +1042,24 @@ import XCTest
             analysisTokenBudget: 60000,
             enhancementMode: .preserve,
             questionTimeoutSeconds: 30,
-            allowUIClarifyingQuestions: false,
+            allowUIClarifyingQuestions: true,
             allowMCPClarifyingQuestions: false,
             followUpAnalysisEnabled: true
         )
 
         private static func desiredSettings(_ vm: ContextBuilderAgentViewModel) -> ContextBuilderBehaviorSettings {
-            ContextBuilderBehaviorSettings(
-                contextTokenBudget: vm.contextTokenBudget,
-                analysisTokenBudget: vm.analysisTokenBudget,
-                enhancementMode: vm.enhancementMode,
-                questionTimeoutSeconds: vm.questionTimeoutSeconds,
-                allowUIClarifyingQuestions: vm.allowUIClarifyingQuestions,
-                allowMCPClarifyingQuestions: vm.allowMCPClarifyingQuestions,
-                followUpAnalysisEnabled: vm.followUpAnalysisEnabled
-            )
+            vm.settingsManager.contextBuilderBehaviorSettings()
         }
 
-        /// The production projection fed exactly as `ContextBuilderAgentView` feeds it: real
-        /// active membership, the ownership-checked capture, and the desired preference getters.
-        private static func presentation(_ driver: ContextBuilderMultiRootDiscoveryDriver) -> ContextBuilderBehaviorPresentation {
-            let running = driver.vm.tabsWithActiveContextBuilderRun.contains(driver.tabID)
-            return ContextBuilderBehaviorPresentation.resolve(
-                isRunning: running,
-                activeRunBehavior: running ? driver.vm.activeRunBehavior(for: driver.tabID) : nil,
-                desiredSettings: desiredSettings(driver.vm),
-                selectedFollowUp: driver.vm.selectedFollowUpType
-            )
-        }
-
-        /// `liveBudgetTag` is the budget a live re-read of desired B would have produced for the
-        /// origin under test (UI B enables follow-up analysis: 60000 - 1500; MCP B: 50000 - 1500).
+        /// A's budget is 70000 - 1500; a live re-read of desired B would produce 50000 - 1500.
         private static func assertMessageBuiltFromA(
             _ message: AgentMessage?,
-            liveBudgetTag: String,
             file: StaticString = #filePath,
             line: UInt = #line
         ) {
             guard let message else { return XCTFail("provider did not receive a message", file: file, line: line) }
             XCTAssertTrue(message.userMessage.contains("<token_budget>68500</token_budget>"), "A budget missing", file: file, line: line)
-            XCTAssertFalse(message.userMessage.contains("<token_budget>\(liveBudgetTag)</token_budget>"), "live B budget present", file: file, line: line)
+            XCTAssertFalse(message.userMessage.contains("<token_budget>48500</token_budget>"), "live B budget present", file: file, line: line)
             XCTAssertTrue(message.systemPrompt.contains("ask_user"), "A question guidance missing", file: file, line: line)
             // Captured A is Augment; desired B is Preserve. The mode instructions must come from the capture.
             XCTAssertTrue(
@@ -1132,18 +1106,17 @@ import XCTest
         }
 
         /// Runs a journey inside the driver scope, then always clears the reconciliation hook,
-        /// cancels every admitted run, releases gates, joins each run's teardown with a bounded
-        /// fresh per-run expectation, and restores the tab's follow-up selection before rethrowing
-        /// the journey's error. A teardown that does not join within the bound is reported as its
-        /// own failure and is never treated as joined; the driver's shutdown that follows this
-        /// scope still cancels and joins fixture-owned work before settings are restored.
+        /// cancels every admitted run, releases gates, and joins each run's teardown with a bounded
+        /// fresh per-run expectation before rethrowing the journey's error. A teardown that does
+        /// not join within the bound is reported as its own failure and is never treated as joined;
+        /// the driver's shutdown that follows this scope still cancels and joins fixture-owned work
+        /// before settings are restored.
         private static func settlingAdmittedRuns(
             _ driver: ContextBuilderMultiRootDiscoveryDriver,
             original: OriginalBehaviorSettings,
             _ journey: @escaping @MainActor (AdmittedRuns) async throws -> Void
         ) async throws {
             original.value = GlobalSettingsStore.shared.contextBuilderBehaviorSettings()
-            let originalFollowUp = driver.vm.selectedFollowUpType
             let admitted = AdmittedRuns()
             var failure: Error?
             do { try await journey(admitted) } catch { failure = error }
@@ -1160,7 +1133,6 @@ import XCTest
                 let joined = await XCTWaiter.fulfillment(of: [driver.teardownExpectation(runID: runID)], timeout: 5)
                 XCTAssertEqual(joined, .completed, "teardown for run \(runID) did not join within the bound")
             }
-            driver.vm.selectedFollowUpType = originalFollowUp
             if let failure { throw failure }
         }
 
@@ -1181,12 +1153,19 @@ import XCTest
                     firstEntered.fulfill()
                     await firstHold.wait()
                 }
-                driver.vm.runContextBuilderAgent()
+                let firstContext = try await driver.resolve()
+                let firstAuthority = try await driver.authority(firstContext)
+                let firstSettled = XCTestExpectation(description: "run 1 caller settled")
+                driver.fixture.startOwnedTask {
+                    _ = try? await driver.run(firstContext, authority: firstAuthority)
+                    firstSettled.fulfill()
+                }
+                try await driver.fixture.awaitGateEvent(firstEntered)
                 let first = try XCTUnwrap(driver.vm.activeRunIDForTesting(tabID: driver.tabID))
                 firstRunID = first
-                try await driver.fixture.awaitGateEvent(firstEntered)
                 await driver.vm.cancelAgentRun()
                 firstHold.release()
+                try await driver.fixture.awaitGateEvent(firstSettled)
                 try await driver.fixture.awaitGateEvent(driver.teardownExpectation(runID: first))
                 XCTAssertEqual(driver.teardownIDs, [first])
                 XCTAssertTrue(driver.pendingTeardownRunIDs.isEmpty)
@@ -1198,11 +1177,15 @@ import XCTest
                     secondEntered.fulfill()
                     await secondHold.wait()
                 }
-                driver.vm.runContextBuilderAgent()
+                let secondContext = try await driver.resolve()
+                let secondAuthority = try await driver.authority(secondContext)
+                driver.fixture.startOwnedTask {
+                    _ = try? await driver.run(secondContext, authority: secondAuthority)
+                }
+                try await driver.fixture.awaitGateEvent(secondEntered)
                 let second = try XCTUnwrap(driver.vm.activeRunIDForTesting(tabID: driver.tabID))
                 secondRunID = second
                 XCTAssertNotEqual(second, first)
-                try await driver.fixture.awaitGateEvent(secondEntered)
                 XCTAssertEqual(driver.teardownIDs, [first])
                 XCTAssertEqual(driver.pendingTeardownRunIDs, [second])
             }
@@ -1215,110 +1198,85 @@ import XCTest
             XCTAssertEqual(driver.disposed, 2)
         }
 
-        /// A real UI admission captures A; desired settings become B on the same actor before the
-        /// queued execution builds its message. Execution and the production projection stay on A
-        /// while the run is active, idle presentation returns to B, and a second real admission
-        /// captures B. Runs are cancelled after execution is observed; no follow-up can start.
-        func testUIRunKeepsCapturedExecutionAndPresentationAfterGlobalMutation() async throws {
+        /// Admission publishes captured A before execution is queued; desired settings become B in
+        /// that same publication. Execution stays on A, and cancelling the run from the app
+        /// returns a cancelled completion to its caller.
+        func testRunKeepsCapturedExecutionWhenSettingsChangeAtAdmission() async throws {
             try await Self.withOriginalBehaviorSettings { original in
                 try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
                     try await Self.settlingAdmittedRuns(driver, original: original) { admitted in
-                        try await Self.uiJourney(driver, admitted: admitted)
+                        try await Self.admissionJourney(driver, admitted: admitted)
                     }
                 }
             }
         }
 
-        private static func uiJourney(_ driver: ContextBuilderMultiRootDiscoveryDriver, admitted: AdmittedRuns) async throws {
-            let selectedFollowUp = driver.vm.selectedFollowUpType
+        private static func admissionJourney(_ driver: ContextBuilderMultiRootDiscoveryDriver, admitted: AdmittedRuns) async throws {
             XCTAssertEqual(driver.vm.currentTabID, driver.tabID)
-            XCTAssertNil(driver.vm.activeRunIDForTesting(tabID: driver.tabID))
             GlobalSettingsStore.shared.setContextBuilderBehaviorSettings(desiredSettingsA, commit: false)
             XCTAssertEqual(desiredSettings(driver.vm), desiredSettingsA, "view model does not read the shared store")
-            let expectedA = ContextBuilderRunBehavior.ui(settings: desiredSettingsA, selectedFollowUp: selectedFollowUp)
-            XCTAssertEqual(expectedA.tokenBudget, 70000)
+            let expectedA = ContextBuilderRunBehavior.mcp(settings: desiredSettingsA, wantsResponse: false, targetIsActive: true)
+            let context = try await driver.resolve()
+            let authority = try await driver.authority(context)
+            XCTAssertEqual(authority.configuration.runBehavior, expectedA)
 
-            let streamEntered = XCTestExpectation(description: "UI run 1 provider stream entered")
+            let streamEntered = XCTestExpectation(description: "provider stream entered")
             let hold = driver.fixture.makeGate()
             driver.streamBody = { _ in
                 streamEntered.fulfill()
                 await hold.wait()
             }
+            let tabID = driver.tabID
+            let admission = driver.vm.$tabsWithActiveContextBuilderRun
+                .filter { $0.contains(tabID) }
+                .first()
+                .sink { _ in
+                    guard let active = driver.vm.activeRunIDForTesting(tabID: tabID) else {
+                        return XCTFail("tab published as active before its run was registered")
+                    }
+                    admitted.ids.append(active)
+                    XCTAssertEqual(driver.constructed, 0, "provider constructed before the queued execution ran")
+                    GlobalSettingsStore.shared.setContextBuilderBehaviorSettings(desiredSettingsB, commit: false)
+                    XCTAssertEqual(driver.vm.activeRunBehavior(for: tabID), expectedA)
+                }
+            defer { admission.cancel() }
 
-            // Admission captures and publishes A synchronously; execution is only queued.
-            driver.vm.runContextBuilderAgent()
-            let runID = try XCTUnwrap(driver.vm.activeRunIDForTesting(tabID: driver.tabID))
-            admitted.ids.append(runID)
-            XCTAssertTrue(driver.vm.tabsWithActiveContextBuilderRun.contains(driver.tabID))
-            XCTAssertEqual(driver.vm.activeRunBehavior(for: driver.tabID), expectedA)
-            XCTAssertEqual(driver.constructed, 0, "provider constructed before the queued execution ran")
-            // Desired settings become B on the same actor, with no suspension since admission.
-            GlobalSettingsStore.shared.setContextBuilderBehaviorSettings(desiredSettingsB, commit: false)
-            XCTAssertEqual(desiredSettings(driver.vm), desiredSettingsB)
-            XCTAssertEqual(driver.vm.activeRunBehavior(for: driver.tabID), expectedA)
+            let settled = XCTestExpectation(description: "caller settled")
+            var completion: ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion?
+            driver.fixture.startOwnedTask {
+                do { completion = try await driver.run(context, authority: authority) }
+                catch { XCTFail("Unexpected caller failure: \(error)") }
+                settled.fulfill()
+            }
 
-            // The provider holds its stream, so the run is still active while execution and
-            // presentation are inspected.
+            // The provider holds its stream, so the run is still active while it is inspected.
             try await driver.fixture.awaitGateEvent(streamEntered)
-            XCTAssertEqual(driver.vm.activeRunIDForTesting(tabID: driver.tabID), runID)
-            assertMessageBuiltFromA(driver.messagesByRunID[runID], liveBudgetTag: "58500")
-            XCTAssertEqual(driver.vm.capturedQuestionTimeoutSeconds(tabID: driver.tabID, runID: runID), 120)
-            let active = presentation(driver)
-            XCTAssertEqual(active, .active(expectedA))
-            XCTAssertEqual(active.tokenBudgetLabel, "70k")
-            XCTAssertEqual(active.modeLabel, "Augment")
-            XCTAssertEqual(active.allowsClarifyingQuestions, true)
-            XCTAssertEqual(active.automaticFollowUpPresentation, .off)
+            let runID = try XCTUnwrap(driver.vm.activeRunIDForTesting(tabID: tabID))
+            XCTAssertEqual(admitted.ids, [runID])
+            assertMessageBuiltFromA(driver.messagesByRunID[runID])
+            XCTAssertEqual(driver.vm.capturedQuestionTimeoutSeconds(tabID: tabID, runID: runID), 120)
+            XCTAssertEqual(driver.vm.activeRunBehavior(for: tabID), expectedA)
             XCTAssertEqual(desiredSettings(driver.vm), desiredSettingsB, "desired B was not retained")
 
-            // Settle by cancellation after execution was observed; idle presentation follows B.
             await driver.vm.cancelAgentRun()
             hold.release()
+            try await driver.fixture.awaitGateEvent(settled)
+            XCTAssertEqual(completion?.terminalDisposition, .cancelled)
+            XCTAssertNil(completion?.committedTab)
             try await driver.fixture.awaitGateEvent(driver.teardownExpectation(runID: runID))
-            XCTAssertNil(driver.vm.activeRunIDForTesting(tabID: driver.tabID))
-            XCTAssertFalse(driver.vm.tabsWithActiveContextBuilderRun.contains(driver.tabID))
-            XCTAssertFalse(driver.vm.isRunTeardownPendingForTesting(runID: runID))
-            let idle = presentation(driver)
-            XCTAssertEqual(idle, .idle(ContextBuilderRunBehavior.ui(settings: desiredSettingsB, selectedFollowUp: selectedFollowUp)))
-            XCTAssertEqual(idle.tokenBudgetLabel, "60k")
-            XCTAssertEqual(idle.modeLabel, "Preserve")
-            XCTAssertEqual(idle.allowsClarifyingQuestions, false)
-            XCTAssertEqual(idle.automaticFollowUpPresentation, .enabled(selectedFollowUp))
-
-            // A second real admission captures B. It is cancelled before any completion, so the
-            // captured automatic follow-up can never start a generated response.
-            let secondEntered = XCTestExpectation(description: "UI run 2 provider stream entered")
-            let secondHold = driver.fixture.makeGate()
-            driver.streamBody = { _ in
-                secondEntered.fulfill()
-                await secondHold.wait()
-            }
-            driver.vm.runContextBuilderAgent()
-            let secondRunID = try XCTUnwrap(driver.vm.activeRunIDForTesting(tabID: driver.tabID))
-            admitted.ids.append(secondRunID)
-            XCTAssertNotEqual(secondRunID, runID)
-            let expectedB = ContextBuilderRunBehavior.ui(settings: desiredSettingsB, selectedFollowUp: selectedFollowUp)
-            XCTAssertEqual(driver.vm.activeRunBehavior(for: driver.tabID), expectedB)
-            XCTAssertEqual(expectedB.tokenBudget, 60000)
-            XCTAssertEqual(expectedB.automaticFollowUp, selectedFollowUp)
-            try await driver.fixture.awaitGateEvent(secondEntered)
-            XCTAssertEqual(presentation(driver), .active(expectedB))
-            await driver.vm.cancelAgentRun()
-            secondHold.release()
-            try await driver.fixture.awaitGateEvent(driver.teardownExpectation(runID: secondRunID))
-            XCTAssertEqual(driver.teardownIDs, [runID, secondRunID])
-            XCTAssertNil(driver.vm.activeRunIDForTesting(tabID: driver.tabID))
-            XCTAssertEqual(driver.streamStarts, 2)
-            XCTAssertEqual(driver.constructed, 2)
-            XCTAssertEqual(driver.disposed, 2)
-            XCTAssertNil(driver.vm.pendingAskUser(for: driver.tabID))
+            XCTAssertEqual(driver.teardownIDs, [runID])
+            XCTAssertNil(driver.vm.activeRunIDForTesting(tabID: tabID))
+            XCTAssertFalse(driver.vm.tabsWithActiveContextBuilderRun.contains(tabID))
+            XCTAssertEqual(driver.streamStarts, 1)
+            XCTAssertEqual(driver.constructed, 1)
+            XCTAssertEqual(driver.disposed, 1)
         }
 
         /// A real MCP admission captures A; desired settings become B inside the first
         /// post-registration root-reconciliation callback for the owning run, before the MCP
-        /// message is built. The provider receives a message built from A, the projection stays on
-        /// A, idle presentation returns to B, and a second real admission captures B.
-        func testMCPRunKeepsCapturedExecutionAndPresentationAfterGlobalMutation() async throws {
+        /// message is built. The provider receives a message built from A, and a second real
+        /// admission captures B.
+        func testMCPRunKeepsCapturedExecutionAfterGlobalMutation() async throws {
             try await Self.withOriginalBehaviorSettings { original in
                 try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
                     try await Self.settlingAdmittedRuns(driver, original: original) { admitted in
@@ -1329,20 +1287,9 @@ import XCTest
         }
 
         private static func mcpJourney(_ driver: ContextBuilderMultiRootDiscoveryDriver, admitted: AdmittedRuns) async throws {
-            let selectedFollowUp = driver.vm.selectedFollowUpType
-            // Captured MCP permission derives from the desired MCP preference for an active
-            // target, never from the UI preference. In A the UI preference is off while MCP
-            // questions are allowed, so the capture is true although the live UI preference is
-            // false. B flips both preferences: the held run's capture stays true while the live
-            // MCP preference is false, and a later real admission of B captures false although
-            // the live UI preference is then true.
-            var settingsA = desiredSettingsA
-            settingsA.allowUIClarifyingQuestions = false
-            var settingsB = desiredSettingsB
-            settingsB.allowUIClarifyingQuestions = true
-            GlobalSettingsStore.shared.setContextBuilderBehaviorSettings(settingsA, commit: false)
-            XCTAssertEqual(desiredSettings(driver.vm), settingsA)
-            let expectedA = ContextBuilderRunBehavior.mcp(settings: settingsA, wantsResponse: false, targetIsActive: true)
+            GlobalSettingsStore.shared.setContextBuilderBehaviorSettings(desiredSettingsA, commit: false)
+            XCTAssertEqual(desiredSettings(driver.vm), desiredSettingsA)
+            let expectedA = ContextBuilderRunBehavior.mcp(settings: desiredSettingsA, wantsResponse: false, targetIsActive: true)
             XCTAssertTrue(expectedA.allowClarifyingQuestions)
             XCTAssertEqual(expectedA.tokenBudget, 70000)
 
@@ -1375,8 +1322,8 @@ import XCTest
                     pendingPolicies.contains { $0.runID == active && $0.purpose == .discoverRun },
                     "callback fired after the discover policy was installed, i.e. after message construction"
                 )
-                GlobalSettingsStore.shared.setContextBuilderBehaviorSettings(settingsB, commit: false)
-                XCTAssertEqual(desiredSettings(driver.vm), settingsB)
+                GlobalSettingsStore.shared.setContextBuilderBehaviorSettings(desiredSettingsB, commit: false)
+                XCTAssertEqual(desiredSettings(driver.vm), desiredSettingsB)
                 XCTAssertEqual(driver.vm.activeRunBehavior(for: driver.tabID), expectedA)
                 mutated.fulfill()
             }
@@ -1401,23 +1348,14 @@ import XCTest
             XCTAssertEqual(admitted.ids, [runID])
 
             // The provider receives a message built from A and holds its stream, so the run is
-            // still active while execution and presentation are inspected.
+            // still active while it is inspected.
             try await driver.fixture.awaitGateEvent(streamEntered)
             XCTAssertEqual(driver.vm.activeRunIDForTesting(tabID: driver.tabID), runID)
             XCTAssertEqual(observationRunIDs.first, runID)
-            assertMessageBuiltFromA(driver.messagesByRunID[runID], liveBudgetTag: "48500")
+            assertMessageBuiltFromA(driver.messagesByRunID[runID])
             XCTAssertEqual(driver.vm.capturedQuestionTimeoutSeconds(tabID: driver.tabID, runID: runID), 120)
-            let active = presentation(driver)
-            XCTAssertEqual(active, .active(expectedA))
-            XCTAssertEqual(active.tokenBudgetLabel, "70k")
-            XCTAssertEqual(active.allowsClarifyingQuestions, true)
-            XCTAssertNil(active.automaticFollowUp)
-            XCTAssertEqual(desiredSettings(driver.vm), settingsB, "desired B was not retained")
-            // The live MCP preference now disagrees with the captured permission. The live UI
-            // preference agrees with it, so this check alone cannot rule out a live UI read; the
-            // A capture above and the second admission below do.
-            XCTAssertTrue(driver.vm.allowUIClarifyingQuestions)
-            XCTAssertFalse(driver.vm.allowMCPClarifyingQuestions)
+            XCTAssertEqual(driver.vm.activeRunBehavior(for: driver.tabID), expectedA)
+            XCTAssertEqual(desiredSettings(driver.vm), desiredSettingsB, "desired B was not retained")
 
             // Settle by cancellation after execution was observed. Cancelling an MCP-controlled
             // run whose stream is still held resolves its caller with CancellationError.
@@ -1429,19 +1367,13 @@ import XCTest
             try await driver.fixture.awaitGateEvent(driver.teardownExpectation(runID: runID))
             XCTAssertNil(driver.vm.activeRunIDForTesting(tabID: driver.tabID))
             XCTAssertFalse(driver.vm.isRunTeardownPendingForTesting(runID: runID))
-            let idle = presentation(driver)
-            XCTAssertEqual(idle, .idle(ContextBuilderRunBehavior.ui(settings: settingsB, selectedFollowUp: selectedFollowUp)))
-            XCTAssertEqual(idle.tokenBudgetLabel, "60k")
-            XCTAssertEqual(idle.allowsClarifyingQuestions, true)
 
-            // A second real MCP admission captures B: MCP questions are now suppressed even though
-            // the live UI preference allows questions.
+            // A second real MCP admission captures B, which suppresses MCP questions.
             let secondContext = try await driver.resolve()
             let secondAuthority = try await driver.authority(secondContext)
-            let expectedB = ContextBuilderRunBehavior.mcp(settings: settingsB, wantsResponse: false, targetIsActive: true)
+            let expectedB = ContextBuilderRunBehavior.mcp(settings: desiredSettingsB, wantsResponse: false, targetIsActive: true)
             XCTAssertEqual(secondAuthority.configuration.runBehavior, expectedB)
             XCTAssertFalse(expectedB.allowClarifyingQuestions)
-            XCTAssertTrue(driver.vm.allowUIClarifyingQuestions)
             let secondEntered = XCTestExpectation(description: "MCP run 2 provider stream entered")
             let secondHold = driver.fixture.makeGate()
             driver.streamBody = { _ in
@@ -1464,7 +1396,6 @@ import XCTest
             XCTAssertNotEqual(secondRunID, runID)
             XCTAssertEqual(driver.vm.activeRunBehavior(for: driver.tabID), expectedB)
             XCTAssertEqual(driver.vm.activeRunBehavior(for: driver.tabID)?.allowClarifyingQuestions, false)
-            XCTAssertEqual(presentation(driver), .active(expectedB))
             let secondMessage = try XCTUnwrap(driver.messagesByRunID[secondRunID])
             XCTAssertTrue(secondMessage.userMessage.contains("<token_budget>48500</token_budget>"))
             XCTAssertFalse(secondMessage.systemPrompt.contains("ask_user"))

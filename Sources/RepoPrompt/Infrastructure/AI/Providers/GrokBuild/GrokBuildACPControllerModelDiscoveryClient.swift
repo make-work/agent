@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 /// Discovery client that reuses one verified Grok session in a neutral directory so
 /// 5-minute polling does not accumulate persistent sessions under `~/.grok/sessions`.
@@ -27,7 +28,7 @@ actor GrokBuildACPControllerModelDiscoveryClient: GrokBuildACPModelDiscoveryClie
                     modelString: config.modelString,
                     includeRepoPromptMCPServer: config.includeRepoPromptMCPServer,
                     alwaysApproveTools: config.alwaysApproveTools,
-                    apiKey: KeyManager().getAPIKey(for: .grok),
+                    apiKey: ACPAgentProviderFactory.storedGrokAPIKey(),
                     backgroundFeatureEnvironment: config.backgroundFeatureEnvironment
                 )
             )
@@ -41,6 +42,7 @@ actor GrokBuildACPControllerModelDiscoveryClient: GrokBuildACPModelDiscoveryClie
     }
 
     func discoverModels(workspacePath _: String?) async throws -> ACPDiscoveredSessionModels? {
+        try GlobalSettingsStore.sharedOptionalFeatures().require(.grokBuild)
         // Catalog discovery does not need the user's project. Keep project .mcp.json and
         // project-local Cursor imports out of polling, without changing HOME/GROK_HOME.
         let request = ACPRunRequest(

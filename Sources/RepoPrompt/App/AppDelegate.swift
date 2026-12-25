@@ -4,6 +4,7 @@ import CoreSpotlight
 import Darwin
 import Logging
 import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import RepoPromptProcess
 import RepoPromptSettingsCore
 import Sparkle
@@ -34,6 +35,20 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     )
     private var remoteGatewayController: RemoteGatewayController?
     private var spotlightWindowIndexer: SpotlightWindowIndexer?
+    private var spotlightRemoval: Task<Void, Never>?
+    private lazy var optionalFeatures = OptionalFeatureReconciler(settings: .shared, manager: .shared, workers: [
+        .mobileRemote: .init(start: { [unowned self] in startRemoteGateway() }, stop: { [unowned self] in
+            remoteGatewayController?.stop()
+        }),
+        .spotlight: .init(start: { [unowned self] in startSpotlight() }, stop: { [unowned self] in stopSpotlight() }),
+        .operatorPresence: .init(start: { [unowned self] in
+            WindowStatesManager.shared.operatorPresenceIndex.start(in: .shared)
+            operatorPresenceMenu.start()
+        }, stop: { [unowned self] in
+            operatorPresenceMenu.stop()
+            WindowStatesManager.shared.operatorPresenceIndex.stop()
+        })
+    ])
     private(set) lazy var backgroundProjects = BackgroundProjects(manager: .shared)
     private lazy var dockMenuController = DockMenuController(
         reopenBackgroundProject: { [unowned self] in backgroundProjects.reopen($0) }
@@ -216,6 +231,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // The notification delegate must be installed before launch finishes so a click that launched
         // the app is delivered. This does not prompt for authorization (that stays in didFinishLaunching).
         NotificationService.shared.installDelegate()
+        SettingsWindowCoordinator.shared.observePageRequests()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -239,22 +255,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Start the runtime and publish both application-scoped MCP services before
         // any connection can report a complete catalog. Readiness is observation-only.
         startGlobalMCPServiceRegistration()
-        let remoteGateway = WindowStatesManager.shared.remoteGatewayController
-        remoteGateway.configure(windowStatesManager: WindowStatesManager.shared)
-        remoteGatewayController = remoteGateway
-        operatorPresenceMenu.start()
-        let isPackagedApp = Bundle.main.bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame
-        if isPackagedApp,
-           !AppLaunchConfiguration.isUnitTestProcess,
-           !launchConfiguration.suppressesNonessentialLaunchSideEffects
-        {
-            let indexer = SpotlightWindowIndexer(windowStatesManager: WindowStatesManager.shared)
-            spotlightWindowIndexer = indexer
-            AppDeepLinkRouter.shared.onSpotlightStaleHit = { [weak indexer] itemID in
-                indexer?.reconcileStaleHit(itemID)
-            }
-            indexer.start()
-        }
+        optionalFeatures.start()
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
             // Request notification authorization
             Task {
@@ -286,6 +287,34 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
                 CLISymlinkManagerUserSpace.ensureLocalSymlink()
             }
         #endif
+    }
+
+    // MARK: - Optional features
+
+    private func startRemoteGateway() {
+        WindowStatesManager.shared.configureRemoteGateway()
+        let gateway = WindowStatesManager.shared.remoteGatewayController
+        // Kept while the feature is off: a request that is still finishing can call back into it.
+        remoteGatewayController = gateway
+        // A failure stays on the Remote pane until the user retries.
+        Task { try? await gateway.start() }
+    }
+
+    private func startSpotlight() {
+        guard SpotlightWindowIndexer.isAvailable() else { return }
+        let indexer = SpotlightWindowIndexer(windowStatesManager: .shared)
+        spotlightWindowIndexer = indexer
+        AppDeepLinkRouter.shared.onSpotlightStaleHit = { [weak indexer] itemID in
+            indexer?.reconcileStaleHit(itemID)
+        }
+        indexer.start(after: spotlightRemoval)
+    }
+
+    private func stopSpotlight() {
+        AppDeepLinkRouter.shared.onSpotlightStaleHit = nil
+        guard let indexer = spotlightWindowIndexer else { return }
+        spotlightWindowIndexer = nil
+        spotlightRemoval = indexer.stop()
     }
 
     // MARK: - Application Lifecycle
@@ -342,6 +371,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     private func freezeForTermination() {
+        // A switch changed from here on must not start a worker that the steps below have stopped.
+        optionalFeatures.freeze()
         // 1) Signal termination FIRST to prevent observation crashes.
         // This stops SwiftUI from trying to update views with deallocated objects
         // during the shutdown sequence (fixes EXC_BAD_ACCESS in ObservationRegistrar).
@@ -361,6 +392,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
 
     private func prepareForTermination() async {
         async let profileSaveSettlement: Void = GlobalSettingsStore.shared.settleDeferredProfileSavesForTermination()
+        async let unsentTextSettlement: Void = AgentUnsentTextStore.shared.flushAll()
         await WindowStatesManager.shared.persistFrozenWindowSession()
 
         // 2b) Bounded settlement of durable oversight transactions the user already started.
@@ -387,11 +419,13 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         guard !Task.isCancelled else { return }
         await NotificationService.shared.prepareForTermination()
         await profileSaveSettlement
+        await unsentTextSettlement
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         print("Application is terminating...")
 
+        optionalFeatures.freeze()
         // Repeat signals cannot recapture a session after teardown has begun.
         WindowStatesManager.shared.signalTermination()
         MCPBackgroundModeCoordinator.shared.resetForTermination()
@@ -425,7 +459,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
 final class OperatorPresenceMenuController: NSObject {
     private let index: OperatorPresenceCoordinator
     private var statusItem: NSStatusItem?
-    private var enabledChanges: AnyCancellable?
     private var lastResult: String?
     /// Only the newest choice reports. A choice can still be reading hidden tabs when the next one settles.
     private var lastChoice: UInt64 = 0
@@ -436,13 +469,10 @@ final class OperatorPresenceMenuController: NSObject {
     }
 
     func start() {
-        enabledChanges = index.$preferences.map(\.enabled).removeDuplicates().sink { [weak self] enabled in
-            MainActor.assumeIsolated { self?.setVisible(enabled) }
-        }
+        setVisible(true)
     }
 
     func stop() {
-        enabledChanges = nil
         setVisible(false)
     }
 
@@ -463,7 +493,7 @@ final class OperatorPresenceMenuController: NSObject {
     }
 
     func addSubmenu(to menu: NSMenu) {
-        guard index.preferences.enabled else { return }
+        guard index.isActive else { return }
         let parent = NSMenuItem(title: "Operator Presence", action: nil, keyEquivalent: "")
         parent.submenu = makeMenu()
         menu.addItem(parent)

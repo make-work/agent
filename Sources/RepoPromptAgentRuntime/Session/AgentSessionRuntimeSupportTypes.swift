@@ -65,13 +65,12 @@ package struct AgentComposerSubmitAttempt: Equatable {
     /// An external editor has its own draft even when its text happens to equal
     /// the session composer's. Only the originating editor can consume that input.
     package enum DraftOrigin: Equatable {
-        case session, commandCenter, peerWindow
+        case session, peerWindow
 
-        /// Command Center imports files into the destination before its first turn.
         /// The peer editor only supplies text and never owns the writer's staged files.
         package var usesSessionAttachments: Bool {
             switch self {
-            case .session, .commandCenter: true
+            case .session: true
             case .peerWindow: false
             }
         }
@@ -549,6 +548,21 @@ package struct AgentRunPresentationHooks {
     }
 }
 
+/// Where a run's refused first message came from, and what was waiting behind it.
+package struct AgentRefusedOpeningContext {
+    /// The other window that typed it, if any.
+    package var peer: AgentPeerInputOrigin?
+    /// Rows of the messages behind it that have already been returned.
+    package var returnedRows: Set<UUID>
+    package var typedText: String?
+
+    package init(peer: AgentPeerInputOrigin? = nil, returnedRows: Set<UUID> = [], typedText: String? = nil) {
+        self.peer = peer
+        self.returnedRows = returnedRows
+        self.typedText = typedText
+    }
+}
+
 /// Recovery of queued, undelivered user work when a run settles before
 /// delivery (restoring queued steering text back into the host composer).
 ///
@@ -559,28 +573,39 @@ package struct AgentQueuedWorkRecoveryHooks {
         fence.binding == session.persistentSessionBindingIdentity
     }
 
+    /// Returns text typed in other windows to them, and what is left for this session's own composer.
+    package var takeLocalDrafts: @MainActor (
+        _ session: AgentTabSession, _ queued: [(draft: String, peer: AgentPeerInputOrigin?)]
+    ) -> [String] = { _, queued in queued.map { $0.draft } }
+
     /// Withdraws a run's initial user row whose send was refused by route verification before
-    /// any provider dispatch, restoring its text to an empty composer (see
+    /// any provider dispatch, returning it to the window that typed it or above this composer's draft (see
     /// `AgentSessionDraftRuntime.restoreRouteRefusedUnsentTurn`). Recovery does not require a composer.
     package var restoreRouteRefusedUnsentTurn: @MainActor (
         _ session: AgentTabSession,
         _ userItemID: UUID,
-        _ message: String
-    ) -> Void = { _, _, _ in }
+        _ message: String,
+        _ context: AgentRefusedOpeningContext
+    ) -> Void = { _, _, _, _ in }
 
     package init(
         restoreDraftText: @escaping (_ session: AgentTabSession, _ text: String, _ message: String, _ strategy: AgentDraftRestorationStrategy) -> Void,
         isCurrentSessionBinding: @escaping @MainActor (AgentTabSession, AgentRunStartStopFence) -> Bool = { session, fence in
             fence.binding == session.persistentSessionBindingIdentity
         },
+        takeLocalDrafts: @escaping @MainActor (
+            _ session: AgentTabSession, _ queued: [(draft: String, peer: AgentPeerInputOrigin?)]
+        ) -> [String] = { _, queued in queued.map { $0.draft } },
         restoreRouteRefusedUnsentTurn: @escaping @MainActor (
             _ session: AgentTabSession,
             _ userItemID: UUID,
-            _ message: String
-        ) -> Void = { _, _, _ in }
+            _ message: String,
+            _ context: AgentRefusedOpeningContext
+        ) -> Void = { _, _, _, _ in }
     ) {
         self.restoreDraftText = restoreDraftText
         self.isCurrentSessionBinding = isCurrentSessionBinding
+        self.takeLocalDrafts = takeLocalDrafts
         self.restoreRouteRefusedUnsentTurn = restoreRouteRefusedUnsentTurn
     }
 }

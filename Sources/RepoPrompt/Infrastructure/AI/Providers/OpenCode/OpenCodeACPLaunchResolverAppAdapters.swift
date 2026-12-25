@@ -43,13 +43,6 @@ extension OpenCodeACPLaunchResolver {
                     timeout: 10,
                     cancelChildOnTaskCancellation: true
                 )
-            },
-            recordFailure: { source, candidateCount in
-                AgentCLILaunchDiagnostics.recordPathResolutionFailure(
-                    providerKind: .openCode,
-                    shellEnvironmentSource: source,
-                    candidateCount: candidateCount
-                )
             }
         )
     }

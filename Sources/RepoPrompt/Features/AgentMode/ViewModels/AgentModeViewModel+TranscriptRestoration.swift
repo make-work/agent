@@ -129,7 +129,7 @@ extension AgentModeViewModel {
     /// an attempt admitted for the complete current scope (owner, tab, object, binding incarnation,
     /// transition). Such a re-entry joins that work instead of abandoning it.
     func isDuplicateActivationOfLiveTarget(_ tabID: UUID) -> Bool {
-        guard isAgentModeActive,
+        guard isAgentModeActive || loadsOpenChatBeforeFirstShow,
               let continuation = liveActivationContinuation,
               continuation.tabID == tabID,
               continuation.generation == sessionActivationGeneration,
@@ -888,6 +888,15 @@ extension AgentModeViewModel {
             #if DEBUG
                 logPerform(outcome: "error", error: error)
             #endif
+        case let .payload(payload) where tabIDsOpeningFromLink.contains(session.tabID)
+            && (payload.persistedSession.composeTabID ?? session.tabID != session.tabID
+                || payload.persistedSession.workspaceID ?? workspace.id != workspace.id):
+            // The saved chat belongs to another tab or project. Refuse it before applying any content.
+            guard AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .loadFailed) else { return }
+            settlePersistedLoadAttempt(attempt, exit: .loadFailed)
+            #if DEBUG
+                logPerform(outcome: "linkedTabMismatch")
+            #endif
         case let .payload(payload):
             guard !session.hasLoadedPersistedState else {
                 Self.logCodexDebug("[AgentModeVM][PersistedLoad] skip already loaded tab=\(session.tabID)")
@@ -1328,6 +1337,12 @@ extension AgentModeViewModel {
         }
 
         let session = session(for: tabID)
+        if session.isDirty, !session.composerState.recoveredQueue.isEmpty {
+            // Returned text belongs to the chat this tab is about to leave, so it has to be in that chat's file first.
+            guard case .success = await persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: workspace.id),
+                  routeActivationIsCurrent(), visitIsCurrent(), sessions[tabID] === session
+            else { return .blockedByActiveDifferentSession }
+        }
         let previousReadiness = session.permitsBoundOperationAndSave ? session.qualifiedRestorationReadiness : nil
         let transitionGeneration = session.beginPersistentBindingTransition()
         let transitionToken = session.persistentBindingTransitionToken()

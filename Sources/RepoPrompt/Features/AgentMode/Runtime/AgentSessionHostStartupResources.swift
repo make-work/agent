@@ -165,7 +165,7 @@ final class AgentSessionHostStartupResources {
 
     func availabilityFailure(_ agent: AgentProviderKind) -> String? {
         guard AgentModelCatalog.isAgentAvailable(agent, availability: settings.settings.agentModeAvailabilityContext) else {
-            return "\(agent.displayName) is not connected. Connect it in Settings before starting a run."
+            return agent.switchedOffMessage ?? "\(agent.displayName) is not connected. Connect it in Settings before starting a run."
         }
         return nil
     }

@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -25,6 +27,7 @@ if __name__ == '__main__' and sys.flags.isolated:
 import conductor
 import makework_artifact
 import product_identity
+import write_app_artifact_manifest
 
 ROOT_DIR = SCRIPT_DIR.parent
 ROLLOUT_TOOL = SCRIPT_DIR / "stable_rollout.py"
@@ -153,7 +156,6 @@ case "$3" in --show-bin-path) echo "$2/bin" ;; --product) echo arm64 > "$2/bin/$
         prelude = '''set -euo pipefail
 fail() { echo "refused: $*"; exit 3; }
 truthy() { [[ "$1" == 1 ]]; }
-sentry_linking_enabled() { [[ "${REPOPROMPT_ENABLE_SENTRY:-}" == 1 ]]; }
 eval "$(python3 -B "$1" "$2")"
 IS_RELEASE=$([[ "$2" == release ]] && echo 1 || echo 0)
 BUNDLE_ID_OVERRIDE="${BUNDLE_ID:-}" SIGNING_TEAM_ID_OVERRIDE="${SIGNING_TEAM_ID:-}"
@@ -170,7 +172,7 @@ IDENTITY_MIGRATION_PHASE="${REPOPROMPT_IDENTITY_MIGRATION_PHASE:-disabled}"
                          'dev.minibrain.agent.debug|MinibrainAgentDebug|Minibrain Agent Debug|alternate-in-memory\n')
         for configuration, env in (
             ('release', {'SIGN_IDENTITY': 'Developer ID Application: Fixture'}), ('release', {'LOCAL_SELF_SIGNED_RELEASE': '1'}),
-            ('release', {'REPOPROMPT_ENABLE_SENTRY': '1'}), ('release', {'BUNDLE_ID': 'com.repoprompt.ce'}),
+            ('release', {'BUNDLE_ID': 'com.repoprompt.ce'}),
             ('release', {'SIGNING_TEAM_ID': 'FIXTURE'}), ('release', {'REPOPROMPT_IDENTITY_MIGRATION_PHASE': 'legacy-preparer'}),
             ('release', {'REPOPROMPT_STABLE_RELEASE_CONTEXT': 'stable-rollout-v1'}), ('debug', {'DEBUG_SECURE_STORAGE_BACKEND': 'keychain'}),
         ):
@@ -425,8 +427,29 @@ class PackagedSparkleLayoutTests(unittest.TestCase):
             self.assertIn("Autoupdate", bad_alias.stderr)
 
 
-class ReleaseSentrySparkleSymbolsTests(unittest.TestCase):
-    def test_sparkle_symbols_are_required_staged_uuid_checked_and_uploaded(self) -> None:
+class ArtifactManifestCompatibilityTests(unittest.TestCase):
+    def test_verify_accepts_the_retired_reporting_field_only(self) -> None:
+        actual = {"bundle": {"identifier": "fixture"}, "executables": []}
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.json"
+            arguments = ["write_app_artifact_manifest.py", "verify", "--app", directory, "--manifest", str(manifest)]
+            for extra, accepted in (({}, True), ({"telemetry_enabled": True}, True), ({"telemetry_enabled": False}, True),
+                                    *(({"telemetry_enabled": value}, False) for value in (None, 0, 1, "true", [], {})),
+                                    ({"unknown": True}, False), ({"identifier": "other"}, False)):
+                with self.subTest(extra=extra):
+                    manifest.write_text(json.dumps({**actual, "bundle": {**actual["bundle"], **extra}}))
+                    with mock.patch.object(sys, "argv", arguments), \
+                            mock.patch.object(write_app_artifact_manifest, "collect_manifest", return_value=actual), \
+                            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        if accepted:
+                            self.assertEqual(write_app_artifact_manifest.main(), 0)
+                        else:
+                            with self.assertRaises(SystemExit):
+                                write_app_artifact_manifest.main()
+
+
+class ReleaseSparkleDebugSymbolsTests(unittest.TestCase):
+    def test_sparkle_symbols_are_required_staged_and_uuid_checked(self) -> None:
         uuid = "ABCD1234-5678-1234-ABCD-0123456789AB"
         other_uuid = "01234567-89AB-CDEF-0123-456789ABCDEF"
         with tempfile.TemporaryDirectory() as directory:
@@ -439,7 +462,6 @@ class ReleaseSentrySparkleSymbolsTests(unittest.TestCase):
             for name, script in {
                 "ditto": 'cp -R "$1" "$2"',
                 "dwarfdump": 'while read -r uuid arch; do printf "UUID: %s (%s) %s\\n" "$uuid" "$arch" "$2"; done < "$2"',
-                "upload": 'test -f "$1/Sparkle.framework.dSYM/Contents/Resources/DWARF/Sparkle" && echo uploaded',
             }.items():
                 tool = tools / name
                 tool.write_text(f"#!/bin/bash\n{script}\n")
@@ -458,17 +480,16 @@ class ReleaseSentrySparkleSymbolsTests(unittest.TestCase):
 
             def run(body: str) -> subprocess.CompletedProcess[str]:
                 return subprocess.run(
-                    ["bash", "-c", f'source "$1"; configure_release_sentry_symbol_mappings RepoPrompt; {body}',
-                     "fixture", str(SCRIPT_DIR / "release_sentry_symbols.sh"),
-                     str(symbols), str(staged), str(app), str(tools / "upload")],
-                    env={"PATH": f"{tools}:{os.defpath}", "REPOPROMPT_ENABLE_SENTRY": "1",
+                    ["bash", "-c", f'source "$1"; configure_release_dsym_mappings RepoPrompt; {body}',
+                     "fixture", str(SCRIPT_DIR / "release_debug_symbols.sh"),
+                     str(symbols), str(staged), str(app)],
+                    env={"PATH": f"{tools}:{os.defpath}",
                          "REPOPROMPT_DWARFDUMP_BIN": str(tools / "dwarfdump")},
                     text=True, capture_output=True, timeout=10,
                 )
 
-            stage = 'stage_release_sentry_symbols "$2" "$3" "${RELEASE_SENTRY_SYMBOL_MAPPINGS[@]}"'
-            verify = 'verify_release_sentry_symbol_uuids_before_signing "$3" "$4" "${RELEASE_SENTRY_SYMBOL_MAPPINGS[@]}"'
-            upload = 'upload_release_sentry_symbols "$3" "$5" "${RELEASE_SENTRY_SYMBOL_MAPPINGS[@]}"'
+            stage = 'stage_release_dsyms "$2" "$3" "${RELEASE_DSYM_MAPPINGS[@]}"'
+            verify = 'verify_release_dsym_uuids_before_signing "$3" "$4" "${RELEASE_DSYM_MAPPINGS[@]}"'
             missing = run(stage)
             self.assertEqual(missing.returncode, 1)
             self.assertIn("missing required debug symbols", missing.stderr)
@@ -478,15 +499,69 @@ class ReleaseSentrySparkleSymbolsTests(unittest.TestCase):
             payload = symbols / relative_payload
             payload.parent.mkdir(parents=True)
             payload.write_text(f"{other_uuid} x86_64\n{uuid.lower()} arm64\n")
-            success = run(f"{stage} && {verify} && {upload}")
+            success = run(f"{stage} && {verify}")
             self.assertEqual(success.returncode, 0, success.stderr)
-            self.assertEqual(success.stdout.strip(), "uploaded")
+            self.assertTrue((staged / relative_payload).is_file())
 
             (staged / relative_payload).write_text(f"{uuid} arm64\n")
-            mismatch = run(f"{verify} && {upload}")
+            mismatch = run(verify)
             self.assertEqual(mismatch.returncode, 1)
-            self.assertIn("Sentry dSYM UUIDs do not match staged executable: Sparkle.framework.dSYM", mismatch.stderr)
-            self.assertEqual(mismatch.stdout, "")
+            self.assertIn("dSYM UUIDs do not match staged executable: Sparkle.framework.dSYM", mismatch.stderr)
+
+
+class DebugSymbolRequestTests(unittest.TestCase):
+    """Each lane asks package_app.sh for dSYMs explicitly; losing the request drops them silently."""
+
+    # Stop at the packaging call and print its arguments instead of building.
+    STUBS = ('record() { printf "%s\\n" "$@"; exit 0; }; RUN_WITHOUT_GITHUB_TOKENS=record; require_command() { :; }; '
+             'resolve_without_lockfile_drift() { :; }; run_preflight() { :; }; prepare_dist() { :; }; ')
+
+    def packaging_request(self, script: str, body: str, **env: str) -> tuple[list[str], list[str]]:
+        result = subprocess.run(
+            ["bash", "-c", f'set -euo pipefail; source "$1"; {self.STUBS}{body}', "test", str(SCRIPT_DIR / script)],
+            cwd=ROOT_DIR, env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], **env},
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = result.stdout.splitlines()
+        package = next(index for index, value in enumerate(arguments) if value.endswith("/package_app.sh"))
+        requested = [value for value in arguments[:package] if value.startswith("REPOPROMPT_GENERATE_DSYMS=")]
+        return requested, arguments[package + 1:]
+
+    def test_stable_and_tip_packaging_request_debug_symbols(self) -> None:
+        stable = self.packaging_request("release.sh", "stage_package", RELEASE_TAG="v0.0.0", RELEASE_COMMIT="0" * 40)
+        self.assertEqual(stable, (["REPOPROMPT_GENERATE_DSYMS=1"], ["release"]))
+        with tempfile.TemporaryDirectory() as directory:
+            preflight = Path(directory) / "release.sh"
+            preflight.write_text("#!/bin/bash\n[[ $1 == preflight-tip ]]\n")
+            preflight.chmod(0o755)
+            tip = self.packaging_request("main_tip_release.sh", 'CONTROL_PLANE_SCRIPTS_DIR="$FIXTURE_SCRIPTS"; stage_tip',
+                                         TIP_BUILD_NUMBER="1.0.0", FIXTURE_SCRIPTS=directory)
+        self.assertEqual(tip, (["REPOPROMPT_GENERATE_DSYMS=1"], ["release"]))
+
+    def test_only_the_arm64_candidate_skips_debug_symbols(self) -> None:
+        workflow = (ROOT_DIR / ".github/workflows/makework-qa.yml").read_text(encoding="utf-8")
+        self.assertIn("REPOPROMPT_RELEASE_ARCHS: arm64\n", workflow)
+        for architectures, flag in (("arm64", "0"), ("arm64,x86_64", "1")):
+            with self.subTest(architectures=architectures):
+                request = self.packaging_request("release.sh", "package_release_candidate", REPOPROMPT_RELEASE_ARCHS=architectures)
+                self.assertEqual(request, ([f"REPOPROMPT_GENERATE_DSYMS={flag}"], ["release", architectures]))
+
+    def test_packaging_creates_debug_symbols_only_on_request(self) -> None:
+        package = (SCRIPT_DIR / "package_app.sh").read_text(encoding="utf-8")
+        functions = "".join(f"{name}(){{" + package.split(f"{name}(){{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+                            for name in ("dsym_generation_enabled", "generate_debug_symbols"))
+        with tempfile.TemporaryDirectory() as directory:
+            for executable in ("RepoPrompt", "repoprompt-mcp"):
+                (Path(directory) / executable).touch()
+            body = (functions + 'phase() { :; }; xcrun() { :; }; run() { echo "$*"; }; fail() { echo "$*"; exit 3; }\n'
+                    'APP_NAME=RepoPrompt BUILD_DIR="$1" DEBUG_SYMBOLS_DIR="$1/symbols" PUBLIC_RELEASE=0\ngenerate_debug_symbols\n')
+            for flag, count in (("1", 2), ("0", 0), ("", 0)):
+                with self.subTest(flag=flag):
+                    result = subprocess.run(["bash", "-euc", body, "package", directory], text=True, capture_output=True,
+                                            env={"PATH": os.environ["PATH"], "REPOPROMPT_GENERATE_DSYMS": flag}, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.count("xcrun dsymutil"), count)
 
 
 class ReleaseStagePhaseTests(unittest.TestCase):
@@ -496,7 +571,7 @@ class ReleaseStagePhaseTests(unittest.TestCase):
 
     def source_release(self, body: str, **env: str) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
-        environment.update({"RELEASE_TAG": "v0.0.0", "RELEASE_COMMIT": "0" * 40, "REPOPROMPT_ENABLE_SENTRY": "1", **env})
+        environment.update({"RELEASE_TAG": "v0.0.0", "RELEASE_COMMIT": "0" * 40, **env})
         return subprocess.run(
             ["bash", "-c", f'set -euo pipefail; source "$1"; {body}', "test", str(SCRIPT_DIR / "release.sh")],
             cwd=ROOT_DIR, env=environment, text=True, capture_output=True, timeout=30,
@@ -524,7 +599,6 @@ class ReleaseStagePhaseTests(unittest.TestCase):
         self.assertEqual(with_token, ["Verify approved release tag"])
         for step in steps:
             if "run: ./trusted-control-plane/Scripts/release.sh stage-" in step:
-                self.assertIn('REPOPROMPT_ENABLE_SENTRY: "1"', step)
                 self.assertIn("REPOPROMPT_RELEASE_SOURCE_ROOT:", step)
                 self.assertIn("REPOPROMPT_CONTROL_PLANE_SCRIPTS_DIR:", step)
 
@@ -541,11 +615,6 @@ class ReleaseStagePhaseTests(unittest.TestCase):
         for function in ("stage_prepare", "stage_package", "stage_validate", "stage_archive"):
             body = source.split(f"{function}() {{", 1)[1].split("\n}", 1)[0]
             self.assertIn("unset GH_TOKEN GITHUB_TOKEN SOURCE_GH_TOKEN", body, function)
-
-    def test_phases_require_sentry_linking(self) -> None:
-        result = self.source_release("stage_prepare", REPOPROMPT_ENABLE_SENTRY="0")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("REPOPROMPT_ENABLE_SENTRY=1", result.stderr)
 
     def test_release_dispatch_accepts_each_phase(self) -> None:
         source = (SCRIPT_DIR / "release.sh").read_text(encoding="utf-8")

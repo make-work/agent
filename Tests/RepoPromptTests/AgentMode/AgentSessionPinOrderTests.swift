@@ -638,6 +638,41 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         XCTAssertTrue(harness.provider.promptedMessages.first?.userMessage.contains("First message while pinning") == true)
     }
 
+    func testPromptEditAfterTheAttemptBeginsSaysWhyTheRunEnded() async throws {
+        let harness = try await makeHarness(boundCanonicalCarrier: true)
+        let command = try harness.host.scope.admit(session: harness.session)
+        let resources = try await harness.host.captureStartupResources(for: command)
+        let gate = PinRaceGate()
+        resources.test_beforeValidation = {
+            if harness.session.activeRunOwnership != nil { await gate.pauseOnce() }
+        }
+        let environment = try harness.host.makeStartupEnvironment(resources: resources)
+        let runTask = Task {
+            _ = await harness.host.scope.startup.start(
+                session: harness.session,
+                initialMessage: "Never sent",
+                startOutcome: AgentRunStartOutcomeRecorder(),
+                claudeCoordinator: harness.host.claudeCoordinator,
+                links: harness.links,
+                environment: environment
+            )
+        }
+        await gate.waitUntilEntered()
+        try await mutateCanonicalWorkspace(in: harness) { workspace in
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex(where: { $0.id == harness.tabID }))
+            workspace.composeTabs[index].promptText = "Changed prompt during launch"
+        }
+        await gate.open()
+        await runTask.value
+        await harness.session.agentTask?.value
+
+        XCTAssertTrue(harness.provider.promptedMessages.isEmpty)
+        XCTAssertEqual(harness.session.runState, .cancelled)
+        XCTAssertEqual(
+            harness.session.items.filter { $0.kind == .error }.map(\.text), [AgentRunStartEndReason.workspaceChanged.message]
+        )
+    }
+
     func testProviderLaunchSharesOnlyTheExactStartupValidation() async throws {
         let harness = try await makeHarness(boundCanonicalCarrier: true)
         let command = try harness.host.scope.admit(session: harness.session)
@@ -831,7 +866,171 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         } catch AgentHostWorkspaceResources.Failure.contextUnavailable {}
     }
 
+    func testAnotherChatsEditDuringLaunchStillSends() async throws {
+        let harness = try await makeHarness(boundCanonicalCarrier: true)
+        let didStart = try await start(harness, whileEditing: [
+            { workspace, tabID in try Self.editAnotherChat(in: &workspace, besides: tabID) }
+        ])
+        XCTAssertTrue(didStart, "Another chat's file selection must not end this start")
+        try await routeScriptedHostProvider(harness.session)
+        await harness.session.agentTask?.value
+        XCTAssertEqual(harness.provider.promptedMessages.count, 1)
+    }
+
+    func testNamingAndPinningThisChatDoNotLetAnotherChatsEditEndTheStart() async throws {
+        let harness = try await makeHarness(boundCanonicalCarrier: true)
+        let didStart = try await start(harness, whileEditing: [
+            { workspace, tabID in
+                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == tabID })
+                workspace.composeTabs[index].name = "Named after its first message"
+                workspace.composeTabs[index].isPinned = true
+                workspace.composeTabs[index].pinnedOrder = 0
+                workspace.composeTabs[index].lastModified = Date().addingTimeInterval(5)
+            },
+            { workspace, tabID in try Self.editAnotherChat(in: &workspace, besides: tabID) }
+        ])
+        XCTAssertTrue(didStart)
+        try await routeScriptedHostProvider(harness.session)
+        await harness.session.agentTask?.value
+        XCTAssertEqual(harness.provider.promptedMessages.count, 1)
+    }
+
+    func testThisChatsOwnEditsDuringLaunchStillRefuseAfterAnotherChatsEdit() async throws {
+        typealias Edit = (inout WorkspaceModel, UUID) throws -> Void
+        func own(_ change: @escaping (inout ComposeTabState) -> Void) -> Edit {
+            { workspace, tabID in
+                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == tabID })
+                change(&workspace.composeTabs[index])
+            }
+        }
+        var removed: ComposeTabState?
+        let cases: [(String, [Edit])] = [
+            ("prompt", [own { $0.promptText = "Changed" }]),
+            ("selection", [own { $0.selection = StoredSelection(selectedPaths: ["/project/Own.swift"]) }]),
+            ("prompt changed and undone", [
+                own { XCTAssertEqual($0.promptText, "Initial prompt", "The undo must restore the real prompt")
+                    $0.promptText = "Changed"
+                },
+                own { $0.promptText = "Initial prompt" }
+            ]),
+            ("folders", [{ workspace, _ in workspace.repoPaths = ["/project/added"] }]),
+            // The chat's record is still at its first revision here, the one a restarted count would repeat.
+            ("removed and added back", [
+                { workspace, tabID in
+                    let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == tabID })
+                    removed = workspace.composeTabs.remove(at: index)
+                },
+                { workspace, _ in try workspace.composeTabs.append(XCTUnwrap(removed)) }
+            ])
+        ]
+        for (name, edits) in cases {
+            let harness = try await makeHarness(boundCanonicalCarrier: true)
+            let didStart = try await start(harness, whileEditing: [
+                { workspace, tabID in try Self.editAnotherChat(in: &workspace, besides: tabID) }
+            ] + edits)
+            XCTAssertFalse(didStart, name)
+            XCTAssertTrue(harness.provider.promptedMessages.isEmpty, name)
+        }
+    }
+
+    func testAnotherChatsEditDuringFreshCreationStillCompletesBinding() async throws {
+        let gate = PinRaceGate()
+        let harness = try await makeHarness(
+            boundCanonicalCarrier: false,
+            commandWillExecute: { envelope in
+                if case .replaceWorkingDocument = envelope.command { await gate.pauseOnce() }
+            }
+        )
+        let submission = try claimFreshSubmission(in: harness)
+        defer { _ = harness.host.scope.submissions.release(submission) }
+        // No draft carrier: a draft is matched on placement alone and would pass without the fix.
+        let pending = Task { try await harness.host.prepareFreshCreation(submission: submission, draftCarrier: nil) }
+        await gate.waitUntilEntered()
+        try await mutateCanonicalWorkspace(in: harness) { try Self.editAnotherChat(in: &$0, besides: harness.tabID) }
+        await gate.open()
+
+        let prepared = try await pending.value
+        XCTAssertTrue(prepared.command.isCurrent)
+        let latest = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(latest).document.documentBytes)
+        XCTAssertEqual(
+            workspace.composeTabs.first { $0.id != harness.tabID }?.selection.selectedPaths, ["/project/Other.swift"],
+            "The new chat's binding must keep the other chat's edit"
+        )
+    }
+
+    func testAnotherChatsEditDuringHostSetupKeepsTheFolderLease() async throws {
+        try await assertAnotherChatsEditKeepsTheLease { try await $0.retainHostFileResources(rootIDs: []) }
+    }
+
+    func testAnotherChatsEditWhileAWindowPreparesItsWorkspaceKeepsTheLease() async throws {
+        try await assertAnotherChatsEditKeepsTheLease {
+            try await $0.prepareVisibleWorkspace(fileSystemSettings: GlobalSettingsStore.shared.fileSystemSettingsSnapshot())
+        }
+    }
+
+    private func assertAnotherChatsEditKeepsTheLease(
+        _ prepare: (AgentSessionHostWorkspaceActivation) async throws -> AgentHostWorkspaceResources.Lease
+    ) async throws {
+        let harness = try await makeHarness(boundCanonicalCarrier: true)
+        var resources = AgentHostWorkspaceResources(files: harness.files, contexts: harness.domain.contextStore)
+        var edits = 0
+        resources.test_afterRetainRootsBeforeRecheck = {
+            do {
+                try await self.mutateCanonicalWorkspace(in: harness) {
+                    try Self.editAnotherChat(in: &$0, besides: harness.tabID)
+                }
+                edits += 1
+            } catch { XCTFail("\(error)") }
+        }
+        let activation = try AgentSessionHostWorkspaceActivation(
+            windowID: harness.host.routeID + 1,
+            authority: DomainWorkspaceAuthorityClient(store: harness.domain.workspaceStore, windowID: harness.host.routeID + 1),
+            activations: harness.activations, resources: resources,
+            settings: XCTUnwrap(APISettingsRuntimeLease.acquire(from: harness.settingsLease.settings))
+        )
+        addTeardownBlock { await activation.release() }
+
+        let lease = try await prepare(activation)
+        XCTAssertEqual(edits, 1)
+        XCTAssertTrue(lease.rootsAreCurrent)
+    }
+
     // MARK: - Helpers
+
+    private static func editAnotherChat(in workspace: inout WorkspaceModel, besides tabID: UUID) throws {
+        let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id != tabID })
+        workspace.composeTabs[index].selection = StoredSelection(selectedPaths: ["/project/Other.swift"])
+    }
+
+    /// Commits each edit separately while the start waits on its first validation.
+    private func start(
+        _ harness: Harness, whileEditing edits: [(inout WorkspaceModel, UUID) throws -> Void]
+    ) async throws -> Bool {
+        let command = try harness.host.scope.admit(session: harness.session)
+        let resources = try await harness.host.captureStartupResources(for: command)
+        let gate = PinRaceGate()
+        resources.test_beforeValidation = { await gate.pauseOnce() }
+        let environment = try harness.host.makeStartupEnvironment(resources: resources)
+        let outcome = AgentRunStartOutcomeRecorder()
+        let runTask = Task {
+            _ = await harness.host.scope.startup.start(
+                session: harness.session,
+                initialMessage: "First message",
+                startOutcome: outcome,
+                claudeCoordinator: harness.host.claudeCoordinator,
+                links: harness.links,
+                environment: environment
+            )
+        }
+        await gate.waitUntilEntered()
+        for edit in edits {
+            try await mutateCanonicalWorkspace(in: harness) { try edit(&$0, harness.tabID) }
+        }
+        await gate.open()
+        await runTask.value
+        return outcome.outcome.didStart
+    }
 
     private func routeScriptedHostProvider(_ session: AgentTabSession) async throws {
         let runID = try XCTUnwrap(session.runID)
@@ -975,7 +1174,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         let created = try await authority.create(workspace, fileURL: fileURL)
         XCTAssertTrue(created.disposition == .applied || created.disposition == .unchanged || created.disposition == .deduplicated)
 
-        let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let files = WorkspaceFileContextStore()
         let keys = KeyManager()
         let settings = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keys),

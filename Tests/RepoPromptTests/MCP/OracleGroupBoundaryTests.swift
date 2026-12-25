@@ -1172,7 +1172,7 @@ final class OracleAttachmentContractTests: XCTestCase {
     func testOracleSendToolArgumentsAreRedactedBeforePersistence() throws {
         let raw = #"{"message":"inspect","images":[{"path":"/Users/secret.png","title":"Secret"}]}"#
         let item = AgentChatItem.toolCall(
-            name: "mcp__RepoPromptCE__oracle_send",
+            name: "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__oracle_send",
             argsJSON: raw
         )
 
@@ -1188,7 +1188,7 @@ final class OracleAttachmentContractTests: XCTestCase {
 
     func testRejectedCallPersistsNoPathOrTitleFromEitherKey() throws {
         let raw = #"{"message":"inspect","attachments":[{"path":"/Users/secret-a.csv","title":"TitleA"}],"images":[{"path":"/Users/secret-b.png","title":"TitleB"}]}"#
-        for toolName in ["ask_oracle", "mcp__RepoPromptCE__oracle_send"] {
+        for toolName in ["ask_oracle", "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__oracle_send"] {
             let item = AgentChatItem.toolCall(name: toolName, argsJSON: raw)
             let persisted = try String(decoding: JSONEncoder().encode(item), as: UTF8.self)
             let stored = try XCTUnwrap(item.toolArgsJSON)
@@ -1252,16 +1252,16 @@ final class OracleAttachmentContractTests: XCTestCase {
         let raw = #"{"message":"inspect","images":[{"path":"/Users/secret.png"}]}"#
         let oracleNames = [
             "ask_oracle",
-            "mcp__RepoPromptCE__ask_oracle",
-            "RepoPromptCE__ask_oracle",
-            "RepoPromptCE_ask_oracle",
+            "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__ask_oracle",
+            "\(MCPIntegrationHelper.repoPromptMCPServerName)__ask_oracle",
+            "\(MCPIntegrationHelper.repoPromptMCPServerName)_ask_oracle",
             "functions.ask_oracle",
             "other_server:ask_oracle",
             "mcp__other__ask_oracle",
             "oracle_send",
-            "mcp__RepoPromptCE__oracle_send",
-            "RepoPromptCE__oracle_send",
-            "RepoPromptCE_oracle_send",
+            "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__oracle_send",
+            "\(MCPIntegrationHelper.repoPromptMCPServerName)__oracle_send",
+            "\(MCPIntegrationHelper.repoPromptMCPServerName)_oracle_send",
             "functions.oracle_send",
             "other_server:oracle_send",
             "mcp__other__oracle_send"
@@ -1300,7 +1300,7 @@ final class OracleAttachmentContractTests: XCTestCase {
 
         let source = AgentChatItem.toolCall(name: "read_file", argsJSON: raw)
         var persisted = AgentChatItemPersist(from: source, sanitizeToolResults: false)
-        persisted.toolName = "mcp__RepoPromptCE__ask_oracle"
+        persisted.toolName = "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__ask_oracle"
         let encoded = try JSONEncoder().encode(persisted)
         XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("secret.png"))
         let decoded = try JSONDecoder().decode(AgentChatItemPersist.self, from: encoded)
@@ -1432,6 +1432,16 @@ final class OracleGroupDeliveryContractTests: XCTestCase {
             )
             XCTAssertEqual(lane.isPartial, expected, "response: \(String(describing: response)), partial: \(String(describing: partial))")
         }
+    }
+
+    func testSingleReplyShowsThatSavedCodeMapsWereIgnored() {
+        let reply = MCPAgentOracleTool<Never>.addingCodeMapNotice(
+            to: ["chat_id": "single", "mode": "chat", "response": "answer"],
+            selection: StoredSelection(manualCodemapPaths: ["/workspace/Saved.swift"])
+        )
+        let text = joinedText(ToolOutputFormatter.formatAskOracle(args: [:], value: .object(reply), emitResources: false))
+        XCTAssertTrue(text.contains("1 saved code-map entry ignored; code maps were removed"), text)
+        XCTAssertNil(MCPAgentOracleTool<Never>.addingCodeMapNotice(to: [:], selection: StoredSelection())["warnings"])
     }
 
     func testInlineGroupPutsGuidanceBeforeLanesAndEndMarkerLast() throws {

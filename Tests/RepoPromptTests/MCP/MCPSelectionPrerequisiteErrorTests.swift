@@ -124,11 +124,6 @@ import XCTest
             )
         }
 
-        func testSocketInvalidatedCodeStructurePrerequisiteIsNotCancellation() async throws {
-            // Without `paths`, get_code_structure seeds from the canonical selection.
-            try await assertSocketInvalidatedCanonicalPrerequisite(MCPWindowToolName.getCodeStructure, [:])
-        }
-
         func testSocketInvalidatedManageSelectionGetPrerequisiteIsNotCancellation() async throws {
             // `op=get` waits only for the canonical selection, so it can be invalidated but never deferred.
             try await assertSocketInvalidatedCanonicalPrerequisite(MCPWindowToolName.manageSelection, ["op": .string("get")])

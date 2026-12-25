@@ -23,7 +23,6 @@ package final class CodexTurnRuntimeState {
         package var attachmentReservationID: UUID?
         package var expectedTurnID: String?
         package var auditTurnID: UUID?
-        package var autoEffortApplied: Bool
         package var retryAttempted: Bool
         /// Final monitoring identity composed for the original physical dispatch, if any.
         package var monitoringDispatchID: AgentSessionLinkPromptDispatchID?
@@ -42,7 +41,6 @@ package final class CodexTurnRuntimeState {
             attachmentReservationID: UUID?,
             expectedTurnID: String?,
             auditTurnID: UUID?,
-            autoEffortApplied: Bool = false,
             retryAttempted: Bool = false,
             monitoringDispatchID: AgentSessionLinkPromptDispatchID? = nil,
             monitoringDispatchContext: AgentSessionLinkDispatchContext? = nil,
@@ -57,7 +55,6 @@ package final class CodexTurnRuntimeState {
             self.attachmentReservationID = attachmentReservationID
             self.expectedTurnID = expectedTurnID
             self.auditTurnID = auditTurnID
-            self.autoEffortApplied = autoEffortApplied
             self.retryAttempted = retryAttempted
             self.monitoringDispatchID = monitoringDispatchID
             self.monitoringDispatchContext = monitoringDispatchContext
@@ -102,6 +99,7 @@ package final class CodexTurnRuntimeState {
         /// Explicit composer provenance; absent/internal contexts never inherit companion access.
         package var isLocalUserInput: Bool
         package var externalInputFence: AgentDispatchFence?
+        package var peerOrigin: AgentPeerInputOrigin?
 
         package init(
             queueID: UUID,
@@ -142,7 +140,6 @@ package final class CodexTurnRuntimeState {
         package let model: String?
         package let reasoningEffort: String?
         package let serviceTier: String?
-        package var autoEffortApplied: Bool
         package let attachmentReservationID: UUID?
         package let optimisticUserItemID: UUID?
         package let draftText: String
@@ -158,6 +155,7 @@ package final class CodexTurnRuntimeState {
         package var monitoringDispatchContext: AgentSessionLinkDispatchContext?
         package var stopFence: AgentRunStartStopFence?
         package var externalInputFence: AgentDispatchFence?
+        package var peerOrigin: AgentPeerInputOrigin?
 
         package init(
             id: UUID,
@@ -167,7 +165,6 @@ package final class CodexTurnRuntimeState {
             model: String?,
             reasoningEffort: String?,
             serviceTier: String?,
-            autoEffortApplied: Bool = false,
             attachmentReservationID: UUID?,
             optimisticUserItemID: UUID?,
             draftText: String,
@@ -191,7 +188,6 @@ package final class CodexTurnRuntimeState {
             self.model = model
             self.reasoningEffort = reasoningEffort
             self.serviceTier = serviceTier
-            self.autoEffortApplied = autoEffortApplied
             self.attachmentReservationID = attachmentReservationID
             self.optimisticUserItemID = optimisticUserItemID
             self.draftText = draftText
@@ -214,7 +210,7 @@ package final class CodexTurnRuntimeState {
             controllerGeneration: UUID,
             runID: UUID
         ) -> Self {
-            Self(
+            var copy = Self(
                 id: id,
                 providerText: providerText,
                 attachments: attachments,
@@ -222,7 +218,6 @@ package final class CodexTurnRuntimeState {
                 model: model,
                 reasoningEffort: reasoningEffort,
                 serviceTier: serviceTier,
-                autoEffortApplied: autoEffortApplied,
                 attachmentReservationID: attachmentReservationID,
                 optimisticUserItemID: optimisticUserItemID,
                 draftText: draftText,
@@ -239,6 +234,8 @@ package final class CodexTurnRuntimeState {
                 stopFence: stopFence,
                 externalInputFence: externalInputFence
             )
+            copy.peerOrigin = peerOrigin
+            return copy
         }
     }
 

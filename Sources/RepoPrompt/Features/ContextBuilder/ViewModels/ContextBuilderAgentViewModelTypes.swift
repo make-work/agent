@@ -58,58 +58,12 @@ struct ContextBuilderGeneratedAnswerRoute: Equatable {
     let chatID: String
 }
 
-/// Selected follow-up type for discovery auto-generate
-enum ContextBuilderFollowUpType: String, CaseIterable, Codable {
+/// Follow-up type saved with each tab. Nothing in the app changes it any more; it is kept so
+/// saved tabs round-trip unchanged.
+enum ContextBuilderFollowUpType: String, Codable {
     case plan
     case review
     case question
-
-    /// Convert to HeadlessMode for generation
-    var headlessMode: HeadlessMode {
-        switch self {
-        case .plan: .plan
-        case .review: .review
-        case .question: .chat
-        }
-    }
-
-    /// Response type string for discovery prompt
-    var responseTypeString: String {
-        rawValue
-    }
-
-    var displayName: String {
-        switch self {
-        case .plan: "Plan"
-        case .review: "Review"
-        case .question: "Question"
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .plan: "doc.text"
-        case .review: "magnifyingglass"
-        case .question: "questionmark.circle"
-        }
-    }
-
-    var description: String {
-        switch self {
-        case .plan: "Generate an implementation plan"
-        case .review: "Review code changes"
-        case .question: "Answer a question about the codebase"
-        }
-    }
-
-    /// Label for the Generate button ("Answer" instead of "Question")
-    var buttonLabel: String {
-        switch self {
-        case .plan: "Plan"
-        case .review: "Review"
-        case .question: "Answer"
-        }
-    }
 }
 
 enum ContextBuilderMCPRoutingError: LocalizedError {
@@ -219,9 +173,6 @@ extension ContextBuilderAgentViewModel {
         @Published var agentRunState: AgentRunState
         @Published var isAgentBusy: Bool
         @Published var isCancelling: Bool
-        /// Latches user cancel intent for the active discover run.
-        /// Used to suppress automatic follow-up generation even if the run exits as completed.
-        var didUserCancelActiveContextBuilderRun: Bool = false
         @Published var runHistory: [AgentRun]
         /// Agent/model selection is global and shared across workspaces and tabs.
         @Published var contextBuilderInstructions: String
@@ -304,10 +255,6 @@ extension ContextBuilderAgentViewModel {
 
         // MARK: - Background Plan Generation (per-tab tracking)
 
-        /// Task handle for this tab's background plan generation
-        var backgroundPlanTask: Task<Void, Never>?
-        var backgroundPlanGenerationID: UUID?
-
         /// Live single-Oracle chat session used by the exact N=1 follow-up path.
         var followUpOracleSessionID: UUID?
 
@@ -316,7 +263,7 @@ extension ContextBuilderAgentViewModel {
         var followUpOracleGroupTask: Task<OracleGroupRuntime.Completion, Error>?
         var followUpOracleGroupSupervision: ContextBuilderOracleGroupSupervision?
 
-        /// Per-tab selected follow-up type for automatic analysis
+        /// Follow-up type saved with this tab
         var selectedFollowUpType: ContextBuilderFollowUpType = .plan
 
         @discardableResult
@@ -381,7 +328,6 @@ extension ContextBuilderAgentViewModel {
             agentRunState = .idle
             isAgentBusy = false
             isCancelling = false
-            didUserCancelActiveContextBuilderRun = false
             runHistory = []
             contextBuilderInstructions = ""
             generatedAnswerRoute = nil
@@ -477,12 +423,6 @@ extension ContextBuilderAgentViewModel.TabSession {
         }
         return .idle
     }
-
-    @MainActor
-    var failedAnswerRoute: ContextBuilderGeneratedAnswerRoute? {
-        guard !isBackgroundPlanGenerating, backgroundPlanError != nil else { return nil }
-        return generatedAnswerRoute
-    }
 }
 
 // MARK: - Context Builder Plan Status
@@ -510,18 +450,12 @@ enum ContextBuilderPlanStatus: Equatable {
 // MARK: - Context Builder Generation Errors
 
 enum ContextBuilderGenerationError: LocalizedError {
-    case emptyPrompt
-    case missingTab
     case missingWorkspace
-    case oracleModelUnavailable(String)
     case askUserAlreadyPending
 
     var errorDescription: String? {
         switch self {
-        case .emptyPrompt: "Context Builder has no prompt to generate from."
-        case .missingTab: "Unable to locate the Context Builder tab."
         case .missingWorkspace: "Unable to locate the Context Builder workspace."
-        case let .oracleModelUnavailable(message): message
         case .askUserAlreadyPending: "ask_user is already waiting for a response in this Context Builder session."
         }
     }

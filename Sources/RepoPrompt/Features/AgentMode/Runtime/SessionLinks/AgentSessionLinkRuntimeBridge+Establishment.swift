@@ -1406,7 +1406,11 @@ extension AgentSessionLinkRuntimeBridge {
         let grant = await authority.activeGrant(for: reference)
         guard let observerEndpoint = grant?.observer ?? admitted?.observerEndpoint,
               let targetEndpoint = grant?.target ?? admitted?.targetEndpoint
-        else { return .alreadyStopped }
+        else {
+            return await stopReply(.alreadyStopped, for: AgentSessionOversightIntent(
+                observerSessionID: observerSessionID, targetSessionID: targetSessionID
+            ))
+        }
         guard observerEndpoint.sessionID == observerSessionID,
               targetEndpoint.sessionID == targetSessionID
         else {
@@ -1508,7 +1512,8 @@ extension AgentSessionLinkRuntimeBridge {
         #if DEBUG
             logPairLane(pair: pair, outcome: "retired")
         #endif
-        if outcome == .stopped,
+        let ended = outcome == .stopped || outcome == .stoppedNotSaved
+        if ended,
            let host,
            let observer = host.agentSessionLinkCandidate(for: observerEndpoint, includeLocation: false)
         {
@@ -1522,11 +1527,22 @@ extension AgentSessionLinkRuntimeBridge {
         }
         // Sweeping a stale reciprocal grant can itself require this unordered retirement
         // lane. Never await a sweep (including a coalesced refresh) while holding it.
-        if outcome == .stopped || outcome == .alreadyStopped {
+        if ended || outcome == .alreadyStopped {
             await sweepKnownEndpointsForMembershipRefresh()
             await requestProjectionRefresh(.sessions([observerEndpoint.sessionID, targetEndpoint.sessionID]))
         }
-        return outcome
+        return await stopReply(outcome, for: pair)
+    }
+
+    /// Reports a removal only once its first save attempt succeeded. Access has already ended and
+    /// the pair's lane is free, so a slow save delays nothing but this reply.
+    private func stopReply(
+        _ outcome: AgentMonitorStopOutcome,
+        for pair: AgentSessionOversightIntent
+    ) async -> AgentMonitorStopOutcome {
+        guard outcome.failureMessage == nil, let intentStore, await !intentStore.removalIsSaved(of: [pair])
+        else { return outcome }
+        return .stoppedNotSaved
     }
 
     private func performPairRetirement(
@@ -1615,10 +1631,12 @@ extension AgentSessionLinkRuntimeBridge {
             if bookkeepingByReference[reference] == mapped {
                 bookkeepingByReference.removeValue(forKey: reference)
             }
-            return await revoke(
+            guard await revoke(
                 reference: reference,
                 settlesDurableIntent: false, refreshingProjections: false
-            ) ? .stopped : .alreadyStopped
+            ) else { return .alreadyStopped }
+            // The newer saved link stays, so this removal must not read as finished.
+            return receipt.outcome == .tokenMismatch ? .stoppedNotSaved : .stopped
         case .applied, .unchanged:
             break
         }

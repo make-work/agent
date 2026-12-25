@@ -1,4 +1,50 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+
+/// A peer editor owns its own text. The writer keeps this receipt until queued input
+/// is handed off or withdrawn. No window or presenter is required for local input.
+@MainActor
+package protocol AgentPeerComposerInput: AnyObject {
+    var text: String { get }
+    func isCurrent(for session: AgentTabSession) -> Bool
+    func accepted()
+    /// False when the window that typed this is gone. The writer must then keep the text.
+    func restore() -> Bool
+}
+
+/// The other window that typed a queued message, kept with the message until it is sent.
+package struct AgentPeerInputOrigin: Equatable {
+    package let input: any AgentPeerComposerInput
+
+    package init(input: any AgentPeerComposerInput) {
+        self.input = input
+    }
+
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.input === rhs.input
+    }
+}
+
+package extension AgentTabSession {
+    /// Valid while the send that published this row is being handed to a queue.
+    func peerOrigin(ofRow id: UUID) -> AgentPeerInputOrigin? {
+        guard let start = composerStartCancellation, start.optimisticUserItemID == id else { return nil }
+        return start.peerInput.map { AgentPeerInputOrigin(input: $0) }
+    }
+
+    /// What was typed for this row. The row can show less or more than that. Valid as long as `peerOrigin`.
+    func typedText(ofRow id: UUID) -> String? {
+        guard let start = composerStartCancellation, start.optimisticUserItemID == id else { return nil }
+        return start.typedText
+    }
+
+    /// The approvals on screen when the send that published this row was claimed. Valid as long as `peerOrigin`.
+    func approvalsAtSend(ofRow id: UUID) -> Set<AgentApprovalRequestID>? {
+        guard let start = composerStartCancellation, start.optimisticUserItemID == id else { return nil }
+        return start.approvalsAtSend
+    }
+}
 
 /// A transient claim retains the source of the draft. Execution uses the existing source writer
 /// or the one exact destination writer installed by the first-send handoff.
@@ -30,8 +76,44 @@ package struct AgentSessionComposerSubmitClaim {
         self.foregroundDraftCarrierStorage = foregroundDraftCarrierStorage
     }
 
+    /// Only a local composer send records its selection, so other claims always pass.
+    package func keepsModelSelection(of session: AgentTabSession) -> Bool {
+        cancellation.modelAtSend.map { $0 == session.composerModelSelection } ?? true
+    }
+
     package func ownsInput(to session: AgentTabSession) -> Bool {
         scope.submissions.isCurrent(self) && cancellation.runTarget === session && scope.sessions[session.tabID] === session
+            && cancellation.peerInput?.isCurrent(for: session) != false
+    }
+}
+
+/// The agent, model and effort the composer showed when the user pressed send.
+package struct AgentComposerModelSelection: Equatable {
+    fileprivate let agent: AgentProviderKind
+    fileprivate let modelRaw: String
+    fileprivate let reasoningEffortRaw: String?
+    fileprivate let claudeEffortRaw: String?
+    fileprivate let acpModelParameters: [ACPModelParameterSelection]
+}
+
+package extension AgentTabSession {
+    var composerModelSelection: AgentComposerModelSelection {
+        AgentComposerModelSelection(
+            agent: selectedAgent,
+            modelRaw: selectedModelRaw,
+            reasoningEffortRaw: selectedReasoningEffortRaw,
+            claudeEffortRaw: selectedClaudeEffortRaw,
+            acpModelParameters: acpModelParameterSelections
+        )
+    }
+
+    /// Changing the agent or model resets the Claude effort, so the effort goes last.
+    func apply(_ selection: AgentComposerModelSelection) {
+        selectedAgent = selection.agent
+        selectedModelRaw = selection.modelRaw
+        selectedReasoningEffortRaw = selection.reasoningEffortRaw
+        acpModelParameterSelections = selection.acpModelParameters
+        selectedClaudeEffortRaw = selection.claudeEffortRaw
     }
 }
 
@@ -66,7 +148,6 @@ package enum AgentSessionComposerSubmitClaimResult {
 @MainActor
 package final class AgentSessionComposerSubmitRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
-    package var freshTaskRoutingStorageByTabID: [UUID: (requestID: UUID, payload: Any)] = [:]
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
@@ -103,9 +184,6 @@ package final class AgentSessionComposerSubmitRuntime {
         let target = attempt.target
         guard let scope, let session = scope.sessions[target.tabID] else { return .rejected(.missingSession) }
         guard ObjectIdentifier(session) == attempt.sourceTabSessionIdentity else { return .rejected(.sourceSessionIdentityMismatch) }
-        if let routing = freshTaskRoutingStorageByTabID[target.tabID] {
-            return .rejected(.activeAttemptExists(activeAttemptID: routing.requestID))
-        }
         if let pending = session.composerStartCancellation { return .rejected(.activeAttemptExists(activeAttemptID: pending.attemptID)) }
         if let active = session.activeComposerSubmitAttempt { return .rejected(.activeAttemptExists(activeAttemptID: active.id)) }
         guard !scope.isRetiring, !scope.hasReleasedWriterClaims else { return .rejected(.targetRejected(reason: "writer_retiring")) }
@@ -180,16 +258,13 @@ package final class AgentSessionComposerSubmitRuntime {
         clearSubmittedDraft(claim)
     }
 
-    /// Record this claim's own draft consumption before publishing the empty composer. Later
-    /// rejection can distinguish that mutation from unrelated user typing without a new ledger.
+    /// Record the text this claim owes back before publishing the empty composer.
     @discardableResult
     package func clearSubmittedDraft(_ claim: AgentSessionComposerSubmitClaim) -> Bool {
         guard claim.attempt.draftOrigin == .session, let scope, isCurrent(claim), claim.scope === scope,
               claim.sourceSession.draftMutationGeneration == claim.draftMutationGeneration,
               claim.sourceSession.draftText == claim.attempt.rawDraftSnapshot else { return false }
         claim.cancellation.oweDraftRestoration(claim.attempt.rawDraftSnapshot)
-        claim.cancellation.ownedDraftClearGeneration = claim.sourceSession.draftMutationGeneration
-            &+ (claim.sourceSession.draftText.isEmpty ? 0 : 1)
         scope.drafts.write(tabID: claim.sourceSession.tabID, text: "")
         return true
     }
@@ -257,7 +332,7 @@ package final class AgentSessionComposerSubmitRuntime {
     package func dispatchCommand(
         for claim: AgentSessionComposerSubmitClaim, on session: AgentTabSession
     ) -> AgentSessionRuntimeStore.Command? {
-        guard isCurrent(claim) else { return nil }
+        guard isCurrent(claim), claim.cancellation.peerInput?.isCurrent(for: session) != false else { return nil }
         let command = claim.command ?? firstSendWriter(for: claim).flatMap { try? $0.admitCommand().get() }
         guard let command, command.writer.session === session,
               session.composerStartCancellation === claim.cancellation, command.isCurrent else { return nil }
@@ -294,6 +369,14 @@ package final class AgentSessionComposerSubmitRuntime {
 
     fileprivate func restoreDraft(_ cancellation: AgentComposerStartCancellation, message: String = "Send cancelled. Your draft was restored.") {
         guard let scope else { return }
+        if let peer = cancellation.peerInput {
+            if let session = cancellation.runTarget {
+                scope.drafts.returnToPeer(peer, for: session)
+            } else {
+                _ = peer.restore()
+            }
+            return
+        }
         // Draft recovery is cleanup, not command admission. Preserve it after a rebind/retirement
         // on the originating object (or in pending-tab storage), never in a recycled tab object.
         if let current = scope.sessions[cancellation.sourceTabID], ObjectIdentifier(current) != cancellation.sourceObjectIdentity { return }
@@ -367,7 +450,7 @@ package final class AgentSessionComposerSubmitRuntime {
 /// One claim's pre-prologue cancellation receipt, not a second run-lifecycle owner. Sessions and
 /// producers share this identity; all back references are weak. Only the real producer's release
 /// acknowledges drain, even when Stop has already withdrawn its visible claim.
-@MainActor
+/// Inherit main actor isolation from AgentComposerStartCancelling.
 package final class AgentComposerStartCancellation: AgentComposerStartCancelling {
     package let attemptID: UUID
     package let sourceTabID: UUID
@@ -384,19 +467,22 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
     fileprivate let sourceWorkflow: AgentWorkflowDefinition?
     fileprivate let sourceWorkflowGeneration: UInt64
     private var owedDraft: String?
+    package var peerInput: (any AgentPeerComposerInput)?
+    package var modelAtSend: AgentComposerModelSelection?
     private var stopFence: AgentRunStartStopFence
     package private(set) var optimisticUserItemID: UUID?
+    fileprivate var typedText: String?
     private var executorEntered: Bool
     private var executionClaimed = false
     private var releaseRequested = false
     private var producerCount = 0
     package private(set) var isWithdrawn = false
     private let originatedOnActiveRun: Bool
+    fileprivate let approvalsAtSend: Set<AgentApprovalRequestID>
     private var transferredToActiveRunQueue = false
     package private(set) var didLaunch = false
     package private(set) var hasAdmittedProducer = false
     package private(set) var didRestoreDraft = false
-    package fileprivate(set) var ownedDraftClearGeneration: UInt64?
     package private(set) var isFinalized = false
     package let finalized = AgentSessionLinkStopSignal<Void>()
 
@@ -421,6 +507,7 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
         executorEntered = !awaitsExecutor
         stopFence = AgentRunStartStopFence(session: source)
         originatedOnActiveRun = source.runState.isActive || source.activeRunOwnership != nil
+        approvalsAtSend = Set(source.pendingApprovals.map(\.requestID))
     }
 
     package var allowsActiveRunStopClassification: Bool {
@@ -525,9 +612,10 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
         return stopFence
     }
 
-    package func recordOptimisticInput(_ itemID: UUID, on session: AgentTabSession) {
+    package func recordOptimisticInput(_ itemID: UUID, typedText: String? = nil, on session: AgentTabSession) {
         guard session === runTarget, !isWithdrawn else { return }
         optimisticUserItemID = itemID
+        self.typedText = typedText
     }
 
     package func ownsInitialPreparation(on session: AgentTabSession) {

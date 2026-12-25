@@ -1391,10 +1391,10 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
         let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: linkedWorktreeURL))
 
         let sidecarStorage = WorkspaceFixtureStorage(root: git.sandbox)
-        let previousStoragePreference = UserDefaults.standard.object(forKey: "GlobalCustomStorageURL")
+        let previousStoragePreference = UserDefaults.standard.object(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
         if !ephemeral {
             // Durable creation captures its document root: isolate it before building the manager.
-            UserDefaults.standard.set(git.sandbox.appendingPathComponent("workspace-storage").path, forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.set(git.sandbox.appendingPathComponent("workspace-storage").path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
         }
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
@@ -1684,9 +1684,9 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
     private func restoreStoragePreference(_ previous: Any?) async {
         await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
         if let previous {
-            UserDefaults.standard.set(previous, forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.set(previous, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
         } else {
-            UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
         }
     }
 }

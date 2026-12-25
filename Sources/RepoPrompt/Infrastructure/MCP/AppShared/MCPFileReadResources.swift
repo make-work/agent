@@ -12,7 +12,7 @@ import RepoPromptWorkspaceCore
 /// its own connection proof and borrows this activation's root retention.
 @MainActor
 struct MCPFileReadResources {
-    nonisolated static let toolNames: Set<String> = [MCPWindowToolName.getFileTree, MCPWindowToolName.getCodeStructure]
+    nonisolated static let toolNames: Set<String> = [MCPWindowToolName.getFileTree]
     nonisolated static let contentToolNames: Set<String> = [MCPWindowToolName.readFile, MCPWindowToolName.search]
 
     struct ReadResourceCheck {
@@ -61,15 +61,9 @@ struct MCPFileReadResources {
     }
 
     private func invoke(tool: String, route: MCPHostRouteResources, args: [String: Value]) async throws -> Value {
-        let readsSelection: Bool
-        if tool == MCPWindowToolName.getCodeStructure {
-            _ = try MCPFileToolProvider.codeStructureRequest(args)
-            readsSelection = args["paths"] == nil
-        } else {
-            readsSelection = (args["type"]?.stringValue ?? "files") == "files"
-                && args["mode"]?.stringValue?.lowercased() == "selected"
-                && (args["max_depth"] == nil || args["max_depth"]?.intValue != nil)
-        }
+        let readsSelection = (args["type"]?.stringValue ?? "files") == "files"
+            && args["mode"]?.stringValue?.lowercased() == "selected"
+            && (args["max_depth"] == nil || args["max_depth"]?.intValue != nil)
         // Defer reporting routing errors until the shared provider has checked parameters.
         let admission = Result {
             let request = try MCPInvocationContextBridge.require(toolName: tool, expectedWindowID: route.identity.routeID)
@@ -198,29 +192,7 @@ struct MCPFileReadResources {
                 }
             }
             let value: Value
-            if tool == MCPWindowToolName.getCodeStructure {
-                let codeMapsDisabled = settings.globalCodeMapsDisabled()
-                value = try await MCPFileToolProvider.executeGetCodeStructure(args: args, authority: .init(
-                    store: store, lookupContext: lookup, validate: validate,
-                    resolveExplicit: { paths, rootScope, limit in
-                        try await MCPCodeStructureRead.resolveFiles(
-                            paths: paths, store: store, lookupRootScope: rootScope, maximumSeedCount: limit
-                        )
-                    },
-                    resolveSelected: { lookup, limit in
-                        try await MCPCodeStructureRead.resolveSelectedFiles(
-                            selection: selection, store: store, lookupContext: lookup, maximumSeedCount: limit
-                        )
-                    },
-                    buildReply: { files, request, includeMissing, requestedPaths, lookup in
-                        try await MCPCodeStructureRead.buildReply(
-                            fromRecords: files, request: request, includePathNotFoundIssue: includeMissing,
-                            requestedPaths: requestedPaths, lookupContext: lookup,
-                            store: store, codeMapsDisabled: codeMapsDisabled
-                        )
-                    }
-                ))
-            } else if tool == MCPWindowToolName.getFileTree {
+            if tool == MCPWindowToolName.getFileTree {
                 value = try await executeTree(
                     args: args, store: store, lookup: lookup, selection: selection,
                     isRootless: lease.snapshot.document.metadata.canonicalLoadableRepoPaths.isEmpty, validate: validate
@@ -275,7 +247,6 @@ struct MCPFileReadResources {
         selection: StoredSelection, isRootless: Bool, validate: @escaping @MainActor () async throws -> Void
     ) async throws -> Value {
         let display = FilePathDisplay(rawValue: settings.filePathDisplayOptionRaw()) ?? .full
-        let markers = !settings.globalCodeMapsDisabled()
         return try await MCPFileToolProvider.executeDomainRead(args: args, tree: .init(
             store: store, lookupContext: lookup, filePathDisplay: display,
             isGenuinelyRootless: isRootless,
@@ -283,7 +254,7 @@ struct MCPFileReadResources {
             build: { mode, depth, path, lookup in
                 try await validate()
                 return try await Self.build(
-                    store: store, selection: selection, display: display, showCodeMapMarkers: markers,
+                    store: store, selection: selection, display: display,
                     mode: mode, maxDepth: depth, startPath: path, lookupContext: lookup
                 )
             }
@@ -294,7 +265,7 @@ struct MCPFileReadResources {
     /// schema is duplicated by the independent route composition.
     static func build(
         store: WorkspaceFileContextStore, selection logicalSelection: StoredSelection,
-        display: FilePathDisplay, showCodeMapMarkers: Bool,
+        display: FilePathDisplay,
         mode: String, maxDepth: Int?, startPath: String?, lookupContext: WorkspaceLookupContext,
         workspaceMessage: (@MainActor (String?) async -> String)? = nil
     ) async throws -> (result: FileTreeResult, rootCount: Int, emptyReason: MCPStoreBackedFileTreeEmptyReason?) {
@@ -308,18 +279,18 @@ struct MCPFileReadResources {
         }
         let selection = lookupContext.physicalizeSelection(logicalSelection)
         if presentationMode == .selected, selection.isEmptyForSelectedFileTree {
-            return (FileTreeResult(tree: "No files are selected.", usedSelectedMarker: false, usedCodeMapMarker: false, wasTruncated: false, note: "Selection is empty"), 0, .selectionEmpty)
+            return (FileTreeResult(tree: "No files are selected.", usedSelectedMarker: false, wasTruncated: false, note: "Selection is empty"), 0, .selectionEmpty)
         }
-        let fileTree = await store.makeCurrentSnapshotFileTreePresentation(
+        let fileTree = await store.makeFileTreePresentation(
             selection: selection,
             request: WorkspaceFileTreePresentationRequest(
                 mode: presentationMode, filePathDisplay: display,
                 onlyIncludeRootsWithSelectedFiles: presentationMode == .selected, includeLegend: false,
-                showCodeMapMarkers: showCodeMapMarkers, rootScope: lookupContext.rootScope,
+                rootScope: lookupContext.rootScope,
                 startPath: startPath.map { lookupContext.translateInputPath($0) }, maxDepth: maxDepth
             ), lookupContext: lookupContext, profile: .mcpRead
         )
-        let selectedProjectionIsEmpty = presentationMode == .selected && selection.manualCodemapPaths.isEmpty
+        let selectedProjectionIsEmpty = presentationMode == .selected
             && fileTree.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if fileTree.rootCount == 0 || selectedProjectionIsEmpty {
             let hasStartPath = startPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -332,9 +303,9 @@ struct MCPFileReadResources {
             } else { "The resolved workspace has no configured roots." }
             let reason: MCPStoreBackedFileTreeEmptyReason = hasStartPath ? .requestedPathOutsideLoadedRoots : (presentationMode == .selected ? .selectionEmpty : .rootProjectionEmpty)
             let note = selectedPathsUnavailable ? "Selected files are unavailable" : (hasStartPath ? "Requested path is outside the loaded roots" : "No roots configured")
-            return (FileTreeResult(tree: msg, usedSelectedMarker: false, usedCodeMapMarker: false, wasTruncated: false, note: note), 0, reason)
+            return (FileTreeResult(tree: msg, usedSelectedMarker: false, wasTruncated: false, note: note), 0, reason)
         }
-        return (FileTreeResult(tree: fileTree.content, usedSelectedMarker: fileTree.content.contains(" *"), usedCodeMapMarker: showCodeMapMarkers && fileTree.content.contains(" +"), wasTruncated: false, note: nil), fileTree.rootCount, nil)
+        return (FileTreeResult(tree: fileTree.content, usedSelectedMarker: fileTree.content.contains(" *"), wasTruncated: false, note: nil), fileTree.rootCount, nil)
     }
 
     private static func workspaceMessage(

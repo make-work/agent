@@ -284,7 +284,7 @@ extension MCPServerViewModel {
             endAgentRunWait: { [self] token, completion in
                 endAgentRunWaitScope(token, completion: completion)
             },
-            startRun: { [self] target, message, metadata, agentModeVM, agentRaw, modelRaw, reasoningEffortRaw, taskLabelKind, workflow, expectedParentSessionID, oracleReviewSource, preserveRoutedInitialEffort, startExpiry in
+            startRun: { [self] target, message, metadata, agentModeVM, agentRaw, modelRaw, taskLabelKind, workflow, expectedParentSessionID, oracleReviewSource, startExpiry in
                 try await AgentExternalMCPRunStarter.startPreservingCallerBinding(
                     target: target,
                     message: message,
@@ -292,12 +292,10 @@ extension MCPServerViewModel {
                     agentModeVM: agentModeVM,
                     agentRaw: agentRaw,
                     modelRaw: modelRaw,
-                    reasoningEffortRaw: reasoningEffortRaw,
                     taskLabelKind: taskLabelKind,
                     workflow: workflow,
                     expectedParentSessionID: expectedParentSessionID,
                     oracleReviewSource: oracleReviewSource,
-                    preserveRoutedInitialEffort: preserveRoutedInitialEffort,
                     dispatchInstruction: {
                         #if DEBUG
                             self.agentRunDispatchOverrideForTesting
@@ -558,7 +556,7 @@ extension MCPServerViewModel {
             endAgentRunWait: { [self] token, completion in
                 endAgentRunWaitScope(token, completion: completion)
             },
-            startRun: { [self] target, message, metadata, agentModeVM, agentRaw, modelRaw, reasoningEffortRaw, taskLabelKind, workflow, _, _, preserveRoutedInitialEffort, startExpiry in
+            startRun: { [self] target, message, metadata, agentModeVM, agentRaw, modelRaw, taskLabelKind, workflow, _, _, startExpiry in
                 try await AgentExternalMCPRunStarter.startApplyingRequestBindingPolicy(
                     target: target,
                     message: message,
@@ -569,10 +567,8 @@ extension MCPServerViewModel {
                     agentModeVM: agentModeVM,
                     agentRaw: agentRaw,
                     modelRaw: modelRaw,
-                    reasoningEffortRaw: reasoningEffortRaw,
                     taskLabelKind: taskLabelKind,
                     workflow: workflow,
-                    preserveRoutedInitialEffort: preserveRoutedInitialEffort,
                     startExpiry: startExpiry
                 )
             }
@@ -869,7 +865,7 @@ extension MCPServerViewModel {
                     windowID: windowID
                 )
             },
-            buildTabSelectionReply: { [weak self] resultTab, resultWorkspaceID, includeBlocks, display, codeMapUsageOverride, lookupContextOverride, reviewGitContextOverride in
+            buildTabSelectionReply: { [weak self] resultTab, resultWorkspaceID, includeBlocks, display, lookupContextOverride, reviewGitContextOverride in
                 guard let self else { throw MCPError.internalError("Window deallocated while building context_builder selection reply") }
                 // The window token counter describes only the active compose tab. Any other result tab is
                 // accounted from its own prompt, stored prompts, and selection. Lookup and review-git
@@ -891,14 +887,13 @@ extension MCPServerViewModel {
                     from: resultTab.selection,
                     includeBlocks: includeBlocks,
                     display: display,
-                    codeMapUsageOverride: codeMapUsageOverride,
                     virtualContext: accountingContext,
                     lookupContextOverride: lookupContextOverride,
                     // Context Builder owns the selection authority before rendering: a completed run has
                     // already validated the exact committed snapshot revision, while a cancelled or failed
                     // pre-commit run deliberately reports its immutable captured initial snapshot as
                     // informational context. Joining later filesystem ingress cannot improve either
-                    // snapshot's authority. Codemap/token freshness remains explicit in the reply metadata.
+                    // snapshot's authority. Token freshness remains explicit in the reply metadata.
                     ingressPolicy: .alreadyAwaited,
                     reviewGitContextOverride: reviewGitContextOverride
                 )
@@ -1031,15 +1026,6 @@ extension MCPServerViewModel {
                     lookupContextOverride: lookupContextOverride
                 )
             },
-            resolveSelectedFilesForCodeStructure: { [weak self] metadata, lookupContext, maximumSeedCount in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selected code structure files") }
-                return try await resolveSelectedFilesForCodeStructure(
-                    route: routeResources,
-                    metadata: metadata,
-                    lookupContext: lookupContext,
-                    maximumSeedCount: maximumSeedCount
-                )
-            },
             boundTabID: { [weak self] connectionID in
                 guard let self, let connectionID else { return nil }
                 return boundTabID(route: routeResources, forConnection: connectionID)
@@ -1143,7 +1129,7 @@ extension MCPServerViewModel {
                     lookupContext: lookupContext
                 )
             },
-            buildSelectionPreviewReply: { [weak self] selection, includeBlocks, display, extraInvalid, viewMode, codeMapUsageOverride, lookupContext, virtualContext, reviewGitContext in
+            buildSelectionPreviewReply: { [weak self] selection, includeBlocks, display, extraInvalid, viewMode, lookupContext, virtualContext, reviewGitContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while building selection preview") }
                 return await buildSelectionPreviewReply(
                     selection: selection,
@@ -1151,13 +1137,12 @@ extension MCPServerViewModel {
                     display: display,
                     extraInvalid: extraInvalid,
                     viewMode: viewMode,
-                    codeMapUsageOverride: codeMapUsageOverride,
                     lookupContext: lookupContext,
                     virtualContext: virtualContext,
                     reviewGitContext: reviewGitContext
                 )
             },
-            buildSelectionMutationReply: { [weak self] selection, includeBlocks, display, extraInvalid, viewMode, codeMapUsageOverride, virtualContext, lookupContext, reviewGitContext in
+            buildSelectionMutationReply: { [weak self] selection, includeBlocks, display, extraInvalid, viewMode, virtualContext, lookupContext, reviewGitContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while building selection mutation reply") }
                 return await buildSelectionMutationReply(
                     from: selection,
@@ -1165,7 +1150,6 @@ extension MCPServerViewModel {
                     display: display,
                     extraInvalid: extraInvalid,
                     viewMode: viewMode,
-                    codeMapUsageOverride: codeMapUsageOverride,
                     virtualContext: virtualContext,
                     lookupContext: lookupContext,
                     reviewGitContext: reviewGitContext
@@ -1231,24 +1215,6 @@ extension MCPServerViewModel {
             performFileAction: { [weak self] action, path, content, newPath, ifExists, operationID in
                 guard let self else { throw MCPError.internalError("Window deallocated while performing file action") }
                 return try await performFileAction(route: routeResources, action: action, path: path, content: content, newPath: newPath, ifExists: ifExists, operationID: operationID)
-            },
-            buildCodeStructureDTO: { [weak self] files, request, includePathNotFoundIssue, requestedPaths, lookupContext in
-                guard let self else { throw MCPError.internalError("Window deallocated while building code structure") }
-                return try await buildCodeStructureDTO(
-                    fromRecords: files,
-                    request: request,
-                    includePathNotFoundIssue: includePathNotFoundIssue,
-                    requestedPaths: requestedPaths,
-                    lookupContext: lookupContext
-                )
-            },
-            resolveFilesForCodeStructure: { [weak self] paths, lookupRootScope, maximumSeedCount in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving code structure files") }
-                return try await resolveFilesForCodeStructure(
-                    paths: paths,
-                    lookupRootScope: lookupRootScope,
-                    maximumSeedCount: maximumSeedCount
-                )
             },
             buildStoreBackedFileTreeResult: { [weak self] mode, maxDepth, startPath, lookupContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while building file tree") }
@@ -1475,7 +1441,7 @@ extension MCPServerViewModel {
                     executionServer = self
                 }
                 switch toolName {
-                case "get_code_structure", "get_file_tree", "read_file", "file_search":
+                case "get_file_tree", "read_file", "file_search":
                     return try await executionServer.fileToolProvider.executeDomainRead(
                         toolName: toolName,
                         context: context,

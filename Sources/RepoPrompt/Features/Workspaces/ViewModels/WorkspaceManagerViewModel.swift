@@ -23,6 +23,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             beginWorkspacePublication(newValue)
         }
         didSet {
+            onRoutingFactsChange?()
             finishWorkspacePublication(previous: oldValue)
         }
     }
@@ -90,6 +91,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     #if DEBUG
         var test_sessionCarrierRowsVisited = 0
         var test_sessionCarrierIndexRebuildCount = 0
+        var test_rootManifestCount = 0
         /// Actual carrier/position visits in each pass of full rebuilds and structural delta updates.
         var test_sessionCarrierIndexMaintenanceRowsVisited = 0
     #endif
@@ -134,8 +136,11 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// A new menu activation starts only on an ID change. Refreshing the same workspace
     /// invalidates root reconciliation, but must leave its displayed colour actions usable.
     private(set) var workspaceColorMenuGeneration: UInt64 = 0
+    /// Called synchronously after `workspaces` or `activeWorkspaceID` changes.
+    var onRoutingFactsChange: (() -> Void)?
     @Published private(set) var activeWorkspaceID: UUID? = nil {
         didSet {
+            if oldValue != activeWorkspaceID { onRoutingFactsChange?() }
             // Latched before the unchanged-ID return so a previously dangling ID that now
             // resolves still establishes history. Clearing never resets it.
             latchEstablishedWorkspaceSelectionIfValid()
@@ -704,7 +709,6 @@ class WorkspaceManagerViewModel: ObservableObject {
             let targetWorkspaceName: String
             let direction: String
             let operationID: UUID
-            let acceptedUptimeNanoseconds: UInt64?
             let switchStartMS: Double
             let expectedPrimaryRootCount: Int
 
@@ -723,7 +727,6 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         var currentWorkspaceOpenTrace: WorkspaceOpenTrace?
         var lastWorkspaceOpenTrace: WorkspaceOpenTrace?
-        var codemapFullLoadCorrelation: CodemapFullLoadCorrelation?
     #endif
 
     var workspaceDidSwitchListeners: [WorkspaceDidSwitchListener] = []

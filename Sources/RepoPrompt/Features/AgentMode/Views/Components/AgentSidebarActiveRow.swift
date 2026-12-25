@@ -54,6 +54,8 @@ struct AgentSidebarActiveRowModel: Equatable {
     /// Test probe for `AgentSessionRow` body evaluations, keyed by row title. Production never sets it.
     @MainActor
     enum AgentSidebarRowRenderProbe {
+        static var onTitlebarToolbarBody: (() -> Void)?
+        static var onCollapseAllButtonBody: ((AgentSidebarTab, AgentModeViewModel.SidebarCollapseAllState) -> Void)?
         static var onSessionRowBody: ((String) -> Void)?
         /// Reports the model each active row body renders.
         static var onActiveRowBody: ((AgentSidebarActiveRowModel) -> Void)?
@@ -200,9 +202,11 @@ final class AgentSidebarActiveRowActions {
         guard let agentModeVM, let promptManager else { return }
         Task {
             guard let workspace = agentModeVM.workspaceManager?.activeWorkspace, workspace.id == model.workspaceID else { return }
-            if agentModeVM.presentRunningSessionTranscript(
-                tabID: model.session.tabID, expectedSessionID: model.session.sessionID, in: workspace
-            ) { return }
+            if !AgentWindowSessionProjection.canPresent(agentModeVM, tabID: model.session.tabID, expectedSessionID: model.session.sessionID),
+               agentModeVM.presentRunningSessionTranscript(
+                   tabID: model.session.tabID, expectedSessionID: model.session.sessionID, in: workspace
+               )
+            { return }
             await promptManager.switchComposeTab(model.session.tabID)
         }
     }

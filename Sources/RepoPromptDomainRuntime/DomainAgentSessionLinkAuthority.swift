@@ -3687,7 +3687,7 @@ package actor DomainAgentSessionLinkAuthority {
 
         for linkID in linkIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
             guard let record = links[linkID] else { continue }
-            record.revocationFence.revoke()
+            record.revocationFence.revoke(removed: reason == .userRequested)
             links.removeValue(forKey: linkID)
             communication.remove(record.grant)
             let key = AuthorizationKey(observer: record.grant.observer, targetSessionID: record.grant.target.sessionID)

@@ -257,11 +257,6 @@ package struct MCPDomainReadToolProvider {
         arguments: [String: Value]
     ) throws {
         switch toolName {
-        case "get_code_structure":
-            let allowedKeys: Set = ["paths", "expand", "depth", "signatures", "size"]
-            guard Set(arguments.keys).isSubset(of: allowedKeys) else {
-                throw MCPError.invalidParams("unknown get_code_structure parameter")
-            }
         case "read_file":
             guard arguments["path"]?.stringValue != nil else {
                 throw MCPError.invalidParams("missing path")
@@ -282,8 +277,6 @@ package struct MCPDomainReadToolProvider {
         arguments: [String: Value]
     ) -> Bool {
         switch toolName {
-        case "get_code_structure":
-            arguments["paths"] == nil
         case "get_file_tree":
             arguments["mode"]?.stringValue?.lowercased() == "selected"
         case "workspace_context":

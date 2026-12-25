@@ -310,9 +310,7 @@ extension ContextBuilderAgentViewModel {
             AgentLogEntry(
                 timestamp: Date(),
                 type: .system,
-                message: record.origin.isMCP
-                    ? "\(record.agentKind.displayName) connected via MCP, analyzing workspace..."
-                    : "\(record.agentKind.displayName) connected, analyzing workspace..."
+                message: "\(record.agentKind.displayName) connected via MCP, analyzing workspace..."
             )
         )
         updateRuntimeBindings(from: record.session)
@@ -403,9 +401,6 @@ extension ContextBuilderAgentViewModel {
             guard let session = sessions[tabID] else { continue }
 
             if session.isBackgroundPlanGenerating {
-                session.backgroundPlanTask?.cancel()
-                session.backgroundPlanGenerationID = nil
-                session.backgroundPlanTask = nil
                 session.isBackgroundPlanGenerating = false
                 if let followUpSessionID = session.followUpOracleSessionID {
                     await oracleViewModel?.cancelStreaming(in: followUpSessionID)
@@ -417,7 +412,7 @@ extension ContextBuilderAgentViewModel {
             if let record = runRegistry.activeRecord(tabID: tabID) {
                 cancelRun(
                     record,
-                    waiterResolution: record.origin.isMCP ? .cancellationError : .snapshot,
+                    waiterResolution: .cancellationError,
                     saveHistory: true
                 )
             }
@@ -427,7 +422,7 @@ extension ContextBuilderAgentViewModel {
     /// Cancel a MCP-triggered discovery run by runID.
     @MainActor
     func cancelMCPContextBuilderRun(runID: UUID) async {
-        guard let record = runRegistry.record(runID: runID), record.origin.isMCP else {
+        guard let record = runRegistry.record(runID: runID) else {
             debugLog("cancelMCPContextBuilderRun: no active MCP record for runID \(runID)")
             return
         }
@@ -442,7 +437,7 @@ extension ContextBuilderAgentViewModel {
     /// Cancel a MCP-triggered discovery run by tab ID.
     @MainActor
     func cancelMCPContextBuilderRun(forTabID tabID: UUID) async {
-        guard let record = runRegistry.activeRecord(tabID: tabID), record.origin.isMCP else {
+        guard let record = runRegistry.activeRecord(tabID: tabID) else {
             debugLog("cancelMCPContextBuilderRun: no active MCP record for tabID \(tabID)")
             return
         }
@@ -505,7 +500,6 @@ extension ContextBuilderAgentViewModel {
         guard let session else { return false }
         if session.isCancelling { return false }
         session.isCancelling = true
-        session.didUserCancelActiveContextBuilderRun = true
         updateRuntimeBindings(from: session)
         return true
     }
@@ -954,7 +948,6 @@ extension ContextBuilderAgentViewModel {
         }
         let adjustedBudget = max(0, runBehavior.tokenBudget - 1500)
         let responseType = mcpConfiguration?.responseType
-            ?? runBehavior.automaticFollowUp?.responseTypeString
 
         debugLog(
             "buildAgentMessage: isMCPControlledRun=\(session.isMCPControlledRun), "
@@ -1077,7 +1070,6 @@ extension ContextBuilderAgentViewModel {
                 filePathDisplay: .relative,
                 onlyIncludeRootsWithSelectedFiles: false,
                 includeLegend: true,
-                showCodeMapMarkers: true,
                 rootScope: .allLoaded
             ),
             profile: .uiAssisted
@@ -1097,17 +1089,10 @@ extension ContextBuilderAgentViewModel {
     /// This prevents tab bleed when user switches tabs during a run.
     func captureRunStartState(
         for session: TabSession,
-        workspaceContext: ContextBuilderWorkspaceContext? = nil,
-        mcpConfiguration: ContextBuilderMCPRunConfiguration? = nil
+        workspaceContext: ContextBuilderWorkspaceContext?,
+        mcpConfiguration: ContextBuilderMCPRunConfiguration
     ) {
-        if let mcpConfiguration {
-            session.runStartBehavior = mcpConfiguration.runBehavior
-        } else {
-            session.runStartBehavior = ContextBuilderRunBehavior.ui(
-                settings: settingsManager.contextBuilderBehaviorSettings(),
-                selectedFollowUp: session.selectedFollowUpType
-            )
-        }
+        session.runStartBehavior = mcpConfiguration.runBehavior
 
         if let workspaceContext {
             session.runStartContextBuilderPromptIDs = Set(workspaceContext.frozenTabContext.selectedContextBuilderPromptIDs)
@@ -1117,42 +1102,11 @@ extension ContextBuilderAgentViewModel {
             return
         }
 
-        if let mcpConfiguration {
-            let snapshot = mcpConfiguration.nestedTabContext
-            session.runStartContextBuilderPromptIDs = Set(snapshot.selectedContextBuilderPromptIDs)
-            session.runStartPromptText = snapshot.promptText
-            session.runStartSelection = snapshot.selection
-            debugLog("Captured run-start state from frozen MCP context for tab=\(session.tabID)")
-            return
-        }
-
-        // Ordinary UI runs retain the current view-model prompt selection behavior.
-        session.runStartContextBuilderPromptIDs = selectedContextBuilderPromptIDs
-
-        // First try: workspace snapshot (most reliable source)
-        if session.tabID == currentTabID {
-            workspaceManager?.publishActiveComposeTabSnapshot(commitToMemory: true)
-        }
-        if let snapshot = workspaceManager?.composeTab(with: session.tabID) {
-            session.runStartPromptText = snapshot.promptText
-            session.runStartSelection = snapshot.selection
-            debugLog("Captured run-start state from workspace snapshot for tab=\(session.tabID)")
-            return
-        }
-
-        // Fallback: Only use live UI if this is still the active tab
-        // (safe because we haven't yielded yet, so no tab switch could have occurred)
-        guard session.tabID == currentTabID else {
-            debugLog("WARNING: No snapshot and tab not active; run may have stale context")
-            session.runStartPromptText = ""
-            session.runStartSelection = StoredSelection()
-            return
-        }
-
-        // Capture from live UI prompt text with an empty selection if no compose snapshot exists.
-        session.runStartPromptText = promptManager.promptText
-        session.runStartSelection = StoredSelection()
-        debugLog("Captured run-start prompt from live UI for tab=\(session.tabID); compose selection snapshot unavailable")
+        let snapshot = mcpConfiguration.nestedTabContext
+        session.runStartContextBuilderPromptIDs = Set(snapshot.selectedContextBuilderPromptIDs)
+        session.runStartPromptText = snapshot.promptText
+        session.runStartSelection = snapshot.selection
+        debugLog("Captured run-start state from frozen MCP context for tab=\(session.tabID)")
     }
 
     /// Clears the captured run-start state after a run completes or is cancelled.
@@ -1309,6 +1263,8 @@ extension ContextBuilderAgentViewModel {
         switch result.type {
         case "content", "final_content":
             return nil // Assistant output is aggregated by TabSession.
+        case AIStreamResult.transportActivityType:
+            return nil // Liveness only; it has nothing to report.
         case "event":
             let eventMessage = result.text ?? ""
             guard shouldDisplayCompactStatusMessage(eventMessage) else { return nil }
@@ -1426,9 +1382,4 @@ extension ContextBuilderAgentViewModel {
 
         return false
     }
-
-    // MARK: - Plan Generation from Discovery
-
-    // Returns the effective prompt text for a tab (considering overrides).
-    // Used by the view to send the prompt through normal chat flow.
 }

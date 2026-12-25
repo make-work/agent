@@ -406,12 +406,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         set { updateContextBuilderBehavior { $0.enhancementMode = newValue } }
     }
 
-    var followUpAnalysisEnabled: Bool {
-        get { settingsManager.contextBuilderBehaviorSettings().followUpAnalysisEnabled }
-        set { updateContextBuilderBehavior { $0.followUpAnalysisEnabled = newValue } }
-    }
-
-    /// Selected follow-up type for automatic analysis (plan/review/question)
+    /// Follow-up type saved with the current tab
     @Published var selectedFollowUpType: ContextBuilderFollowUpType = .plan {
         didSet {
             guard selectedFollowUpType != oldValue else { return }
@@ -419,18 +414,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             if let session = activeSession {
                 session.selectedFollowUpType = selectedFollowUpType
                 persistSessionConfig(session)
-            }
-        }
-    }
-
-    var allowUIClarifyingQuestions: Bool {
-        get { settingsManager.contextBuilderBehaviorSettings().allowUIClarifyingQuestions }
-        set {
-            updateContextBuilderBehavior { settings in
-                settings.allowUIClarifyingQuestions = newValue
-                if !newValue {
-                    settings.allowMCPClarifyingQuestions = false
-                }
             }
         }
     }
@@ -443,10 +426,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     var questionTimeoutSeconds: TimeInterval {
         get { settingsManager.contextBuilderBehaviorSettings().questionTimeoutSeconds }
         set { updateContextBuilderBehavior { $0.questionTimeoutSeconds = newValue } }
-    }
-
-    func resetContextBuilderBehaviorSettings() {
-        settingsManager.setContextBuilderBehaviorSettings(ContextBuilderDefaults.behaviorSettings, commit: true)
     }
 
     func updateContextBuilderBehavior(
@@ -471,8 +450,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     // MARK: - Background Plan Generation State
 
-    /// Note: backgroundPlanTask is tracked per-tab in TabSession to allow concurrent plan generation across different tabs.
-    /// The single global oracleViewModel is used for all tabs.
     /// True when a plan is being generated in the background (headless mode) - synced from active TabSession
     @Published private(set) var isBackgroundPlanGenerating: Bool = false
     /// Error message if background plan generation failed - synced from active TabSession
@@ -484,7 +461,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     // MARK: - MCP Control State
 
-    /// When true, MCP is controlling the current run and UI auto-generate should be suppressed
+    /// True while a caller holds the control token for the current tab's run
     @Published private(set) var isMCPControlledRun: Bool = false
     /// MCP response_type requested (plan/question/review/clarify) - synced from active TabSession
     @Published private(set) var mcpResponseType: String?
@@ -593,15 +570,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         backgroundPlanUIRefreshTask = nil
     }
 
-    var selectedModelDisplayName: String {
-        AgentModelCatalog.displayName(
-            for: selectedModelRaw,
-            agentKind: selectedAgent,
-            availability: agentAvailabilityContext,
-            codexDynamicModels: codexDynamicModels
-        )
-    }
-
     var runModelDisplayName: String {
         let rawModel = runModelRaw ?? selectedModelRaw
         let agent = runAgentKind ?? selectedAgent
@@ -613,25 +581,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         )
     }
 
-    func modelOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
-        AgentModelCatalog.options(
-            for: agentKind, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels, surface: .contextBuilder
-        )
-    }
-
-    func selectModel(rawModel: String) {
-        selectedModelRaw = rawModel
-        AgentModelCatalog.updateLastUsedEffortIfEncoded(
-            agentKind: selectedAgent,
-            rawModel: selectedModelRaw
-        )
-    }
-
     // MARK: - Dependencies
-
-    func cursorModelMenuItems() -> [StableMenuItem] {
-        promptManager.cursorContextBuilderMenuItems(options: modelOptions(for: .cursor), canApply: { [weak self] in self?.agentRunState.isRunning == false })
-    }
 
     let promptManager: PromptViewModel
     weak var workspaceManager: WorkspaceManagerViewModel?
@@ -660,16 +610,13 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         workspaceManager?.activeWorkspace?.repoPaths.first
     }
 
-    /// Execution root for the Context Builder effort chooser's demand-scoped probe.
-    /// Worktree-aware only during a run; the chooser edits future configuration, so the active
-    /// workspace root is the honest preview context (the composer's fallback tier).
-    var chooserProbeWorkspacePath: String? {
-        currentWorkspacePath
-    }
-
     /// Track which agents are running (for cleanup)
     var activeAgentRuns: Set<UUID> = []
 
+    /// Follows the feature switch for the lifetime of the window.
+    private var featureSubscription: AnyCancellable?
+    private var workspaceSwitchListenerToken: UUID?
+    private var beforeSaveListenerToken: UUID?
     /// Token for tab-close listener (to remove on deinit if needed)
     var tabCloseListenerToken: UUID?
     var codexModelsSubscriptionTask: Task<Void, Never>?
@@ -706,11 +653,41 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         self.automaticModelPollingEnabled = automaticModelPollingEnabled
         self.perfRecorder = perfRecorder
         self.providerFactory = providerFactory
+        // Projection-only removal leaves Context Builder state intact, so admit only idle tabs.
+        promptManager.hasActiveContextBuilderWorkForTab = { [weak self] tabID in
+            self?.hasActiveWork(forTabID: tabID) == true
+        }
+        featureSubscription = settingsManager.optionalFeatureChanges.sink { [weak self] features in
+            self?.applyFeatureSwitch(features)
+        }
+        applyFeatureSwitch(settingsManager.optionalFeatures())
+    }
+
+    /// Observers and model polling exist only while Context Builder is on.
+    private func applyFeatureSwitch(_ features: OptionalFeatureSnapshot) {
+        let isObserving = workspaceSwitchListenerToken != nil
+        guard features.isOn(.contextBuilder) != isObserving else { return }
+        guard isObserving else { return startObserving() }
+        persistCurrentSession()
+        stopObserving()
+        if let workspaceSwitchListenerToken {
+            workspaceManager?.removeWorkspaceDidSwitchListener(workspaceSwitchListenerToken)
+            self.workspaceSwitchListenerToken = nil
+        }
+        if let beforeSaveListenerToken {
+            workspaceManager?.removeBeforeSaveListener(beforeSaveListenerToken)
+            self.beforeSaveListenerToken = nil
+        }
+        Task { await cancelAllActiveRuns() }
+    }
+
+    private func startObserving() {
+        guard let workspaceManager else { return }
         refreshAvailableAgents()
 
         handleWorkspaceSwitch(workspaceManager.activeWorkspace)
 
-        workspaceManager.addWorkspaceDidSwitchListener(label: "discover") { [weak self] workspace in
+        workspaceSwitchListenerToken = workspaceManager.addWorkspaceDidSwitchListener(label: "discover") { [weak self] workspace in
             guard let self else { return }
             Task { @MainActor in
                 self.handleWorkspaceSwitch(workspace)
@@ -723,7 +700,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        workspaceManager.addBeforeSaveListener { [weak self] _ in
+        beforeSaveListenerToken = workspaceManager.addBeforeSaveListener { [weak self] _ in
             guard let self else { return }
             persistCurrentSession()
         }
@@ -785,11 +762,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Projection-only removal leaves Context Builder state intact, so admit only idle tabs.
-        promptManager.hasActiveContextBuilderWorkForTab = { [weak self] tabID in
-            self?.hasActiveWork(forTabID: tabID) == true
-        }
-
         // Register for tab-close events to cancel running tasks before tabs are removed
         tabCloseListenerToken = promptManager.addComposeTabsWillCloseListener { [weak self] tabIDs in
             guard let self else { return }
@@ -801,12 +773,19 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     func prepareForWindowClose() {
         guard !hasPreparedForWindowClose else { return }
         hasPreparedForWindowClose = true
+        featureSubscription = nil
+        // The workspace's final save still needs the before-save listener.
+        stopObserving()
+    }
+
+    private func stopObserving() {
         backgroundPlanUIRefreshTask?.cancel()
         backgroundPlanUIRefreshTask = nil
         pendingBackgroundPlanRefreshTabIDs.removeAll()
         stopCodexModelsSubscription()
         stopOpenCodeModelsSubscription()
         stopCursorModelsSubscription()
+        stopGrokBuildModelsSubscription()
         if let tabCloseListenerToken {
             promptManager.removeComposeTabsWillCloseListener(tabCloseListenerToken)
             self.tabCloseListenerToken = nil
@@ -820,7 +799,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         for record in records where !record.isTerminal {
             cancelRun(
                 record,
-                waiterResolution: record.origin.isMCP ? .cancellationError : .snapshot,
+                waiterResolution: .cancellationError,
                 deferredWaiterResolution: .snapshot,
                 saveHistory: true
             )
@@ -905,7 +884,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     func updateDynamicModelPolling(startCursorPolling: Bool = true) {
-        guard automaticModelPollingEnabled, !hasPreparedForWindowClose else { return }
+        guard automaticModelPollingEnabled, !hasPreparedForWindowClose,
+              settingsManager.optionalFeatures().isOn(.contextBuilder) else { return }
         updateCodexModelPolling()
         updateOpenCodeModelPolling()
         updateCursorModelPolling(startPolling: startCursorPolling)
@@ -1121,19 +1101,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         let session = session(for: id)
         loadConfigForSession(session)
         applySessionToBindings(session)
-    }
-
-    /// Force-refresh bindings for the active tab even if the tab ID has not changed.
-    @MainActor
-    func refreshActiveSessionBindings() {
-        guard let tabID = currentTabID else {
-            clearBindings()
-            applyEffectiveAgentModel()
-            return
-        }
-        // Reset guard to allow re-emit when view appears after being hidden.
-        lastProcessedTabID = nil
-        onTabChanged(tabID)
     }
 
     func session(for tabID: UUID) -> TabSession {

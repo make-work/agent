@@ -1,10 +1,9 @@
 import Foundation
 
 /// Canonical subset executed by the shared domain read provider.
-/// Schema ownership remains in `MCPDomainCanonicalToolDefinitions` for all 28 tools.
+/// Schema ownership remains in `MCPDomainCanonicalToolDefinitions` for every tool.
 package enum MCPDomainReadToolDefinitions {
     package static let toolNames: [String] = [
-        MCPWindowToolName.getCodeStructure,
         MCPWindowToolName.getFileTree,
         MCPWindowToolName.readFile,
         MCPWindowToolName.search,

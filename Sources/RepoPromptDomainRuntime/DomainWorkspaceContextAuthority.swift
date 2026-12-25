@@ -493,6 +493,23 @@ actor DomainWorkspaceContextAuthority {
         }
 
         private var testAfterWorkspaceMutationGateAcquired: (@Sendable (UUID) async -> Void)?
+        private var testAfterConflictRefreshRead: (@Sendable (UUID) async -> Void)?
+
+        func testSetAfterConflictRefreshRead(_ hook: (@Sendable (UUID) async -> Void)?) {
+            testAfterConflictRefreshRead = hook
+        }
+
+        private var testAfterCatalogReloadRead: (@Sendable () async -> Void)?
+
+        func testSetAfterCatalogReloadRead(_ hook: (@Sendable () async -> Void)?) {
+            testAfterCatalogReloadRead = hook
+        }
+
+        private var testAfterDeletePersistence: (@Sendable () async -> Void)?
+
+        func testSetAfterDeletePersistence(_ hook: (@Sendable () async -> Void)?) {
+            testAfterDeletePersistence = hook
+        }
     #endif
 
     private enum DirtyExternalRebaseResult {
@@ -549,6 +566,9 @@ actor DomainWorkspaceContextAuthority {
     private var globalOperations = BoundedDomainOperationIndex(capacity: maximumGlobalOperations)
     private var health: DomainAuthorityHealth = .writable
     private var catalogRevision: UInt64 = 0
+    /// The newest revision whose every member is loaded here. A save or a conflict read learns a newer
+    /// `catalogRevision` from one workspace, so the next reload must still look for the others.
+    private var loadedCatalogRevision: UInt64 = 0
     private(set) var publicationSequence: UInt64 = 0
     private var subscribers: [UUID: AsyncStream<DomainWorkspaceEvent>.Continuation] = [:]
     private var bootstrapTask: Task<DomainPersistenceBootstrap, Never>?
@@ -592,6 +612,7 @@ actor DomainWorkspaceContextAuthority {
         guard !didBootstrap else { return }
         health = loaded.health
         catalogRevision = loaded.catalogRevision
+        loadedCatalogRevision = loaded.catalogRevision
         let durableOperations = loaded.deletedOperations
             + loaded.workspaces.flatMap(\.operations)
         globalOperations.replace(with: durableOperations)
@@ -1593,14 +1614,23 @@ actor DomainWorkspaceContextAuthority {
             return .recoveryPending
         }
 
-        let catalogChanged = observedCatalogRevision.map { $0 != catalogRevision }
+        let catalogChanged = observedCatalogRevision.map { $0 != loadedCatalogRevision }
             ?? (catalogRevision != 0)
         if catalogChanged || !health.acceptsMutations {
+            let revisionBeforeRead = catalogRevision
             let durableCatalog = await persistence.bootstrap()
+            #if DEBUG
+                await testAfterCatalogReloadRead?()
+            #endif
             guard !Task.isCancelled else { return .recoveryPending }
+            // Another reload or a commit here got past this read while it ran. Applying it could bring back
+            // a deleted workspace, so drop all of it; whatever is still missing makes the next reload read again.
+            guard catalogRevision == revisionBeforeRead || durableCatalog.catalogRevision >= catalogRevision
+            else { return .changed }
             let previousHealth = health
             health = durableCatalog.health
             catalogRevision = max(catalogRevision, durableCatalog.catalogRevision)
+            loadedCatalogRevision = durableCatalog.catalogRevision
             deletedWorkspaceIDs = durableCatalog.deletedWorkspaceIDs
             for operation in durableCatalog.deletedOperations
                 + durableCatalog.workspaces.flatMap(\.operations)
@@ -1610,8 +1640,8 @@ actor DomainWorkspaceContextAuthority {
             for workspaceID in durableCatalog.deletedWorkspaceIDs.sorted(by: {
                 $0.uuidString < $1.uuidString
             }) {
-                unavailableWorkspaces.removeValue(forKey: workspaceID)
-                if removeCanonicalRecord(workspaceID) != nil {
+                let removedUnavailable = unavailableWorkspaces.removeValue(forKey: workspaceID) != nil
+                if removeCanonicalRecord(workspaceID) != nil || removedUnavailable {
                     readRegistrations.removeValue(forKey: workspaceID)
                     changed = true
                     publish(
@@ -1626,8 +1656,18 @@ actor DomainWorkspaceContextAuthority {
             }
             for unavailable in durableCatalog.unavailableWorkspaces {
                 guard records[unavailable.workspaceID] == nil else { continue }
-                unavailableWorkspaces[unavailable.workspaceID] = unavailable
+                let isNew = unavailableWorkspaces.updateValue(unavailable, forKey: unavailable.workspaceID) == nil
                 recoveryPending = true
+                guard isNew else { continue }
+                changed = true
+                publish(
+                    kind: .degraded,
+                    workspaceID: unavailable.workspaceID,
+                    contextID: nil,
+                    operationID: nil,
+                    revisions: nil,
+                    diagnostic: unavailable.reason
+                )
             }
             for workspace in durableCatalog.workspaces
                 where records[workspace.document.workspaceID] == nil
@@ -2515,7 +2555,8 @@ actor DomainWorkspaceContextAuthority {
                 operation: recorded,
                 now: recorded.recordedAt
             )
-            catalogRevision = persisted.catalogRevision
+            catalogRevision = max(catalogRevision, persisted.catalogRevision)
+            if persisted.catalogRevision == loadedCatalogRevision &+ 1 { loadedCatalogRevision = persisted.catalogRevision }
             let record = WorkspaceRecord(
                 document: document,
                 savedDigest: persisted.journal.savedDigest,
@@ -2636,9 +2677,14 @@ actor DomainWorkspaceContextAuthority {
                 operation: operation,
                 now: operation.recordedAt
             )
-            removeCanonicalRecord(workspaceID)
+            #if DEBUG
+                await testAfterDeletePersistence?()
+            #endif
+            // A reload may already have found this deletion on disk and announced it.
+            let isUnannounced = removeCanonicalRecord(workspaceID) != nil
             deletedWorkspaceIDs.insert(workspaceID)
-            catalogRevision = deleted.catalogRevision
+            catalogRevision = max(catalogRevision, deleted.catalogRevision)
+            if deleted.catalogRevision == loadedCatalogRevision &+ 1 { loadedCatalogRevision = deleted.catalogRevision }
             let cleanupDiagnostic = deleted.tombstone.operation.diagnostic
             let outcome = DomainCommandOutcome(
                 operationID: envelope.operationID,
@@ -2655,15 +2701,17 @@ actor DomainWorkspaceContextAuthority {
                 outcome: outcome,
                 resultingWorkspaceID: operation.resultingWorkspaceID
             ))
-            publish(
-                kind: .workspaceDeleted,
-                workspaceID: workspaceID,
-                contextID: nil,
-                operationID: envelope.operationID,
-                origin: envelope.origin,
-                revisions: nil,
-                diagnostic: cleanupDiagnostic
-            )
+            if isUnannounced {
+                publish(
+                    kind: .workspaceDeleted,
+                    workspaceID: workspaceID,
+                    contextID: nil,
+                    operationID: envelope.operationID,
+                    origin: envelope.origin,
+                    revisions: nil,
+                    diagnostic: cleanupDiagnostic
+                )
+            }
             recordMetric(envelope: envelope, outcome: outcome, byteCount: 0)
             return outcome
         } catch let error as DomainPersistenceError {
@@ -3700,24 +3748,64 @@ actor DomainWorkspaceContextAuthority {
         catalogMutationWaiters.removeFirst().resume()
     }
 
+    /// Loads what another process stored after a write lost its revision check. Subscribers follow
+    /// events, so every visible difference this installs is published; an unchanged refresh is silent.
     private func refreshAfterCASConflict(workspaceID: UUID, fileURL: URL) async {
         let previous = records[workspaceID]
         guard let refreshed = await persistence.refreshWorkspace(
             workspaceID: workspaceID,
             fallbackFileURL: fileURL
         ) else { return }
+        #if DEBUG
+            await testAfterConflictRefreshRead?(workspaceID)
+        #endif
+        // Another command may have published during the read. Its record is newer than what was read,
+        // so it stays, and the next reload finds the rest.
+        let published = records[workspaceID]
+        let isOvertaken = published?.revisions != previous?.revisions
+        let catalogHealthChanged = health != refreshed.health
         health = refreshed.health
         catalogRevision = max(catalogRevision, refreshed.catalogRevision)
+        if catalogHealthChanged {
+            publish(
+                kind: health.acceptsMutations ? .externalReloaded : .degraded,
+                workspaceID: nil,
+                contextID: nil,
+                operationID: nil,
+                revisions: nil,
+                diagnostic: health.acceptsMutations
+                    ? "workspace_catalog_recovered"
+                    : "workspace_catalog_degraded"
+            )
+        }
+        guard !isOvertaken else { return }
         if refreshed.workspaceIsDeleted {
-            removeCanonicalRecord(workspaceID)
-            unavailableWorkspaces.removeValue(forKey: workspaceID)
+            readRegistrations.removeValue(forKey: workspaceID)
+            let removedRecord = removeCanonicalRecord(workspaceID) != nil
+            let removedUnavailable = unavailableWorkspaces.removeValue(forKey: workspaceID) != nil
             deletedWorkspaceIDs.insert(workspaceID)
+            if removedRecord || removedUnavailable {
+                publish(
+                    kind: .workspaceDeleted,
+                    workspaceID: workspaceID,
+                    contextID: nil,
+                    operationID: nil,
+                    revisions: nil,
+                    diagnostic: "external_catalog_deletion"
+                )
+            }
             return
         }
         guard let workspace = refreshed.workspace else {
             if var previous {
                 previous.health = .degradedReadOnly(reason: "workspace_document_unavailable")
                 installRecordPreservingDiagnostics(previous)
+                publishRefreshedRecord(
+                    previous,
+                    replacing: published,
+                    kind: .degraded,
+                    diagnostic: "workspace_document_unavailable"
+                )
             }
             return
         }
@@ -3734,7 +3822,7 @@ actor DomainWorkspaceContextAuthority {
             nil
         }
         deletedWorkspaceIDs.remove(workspaceID)
-        installRecordPreservingDiagnostics(WorkspaceRecord(
+        let installed = WorkspaceRecord(
             document: workspace.document,
             savedDigest: workspace.savedDigest,
             revisions: workspace.revisions,
@@ -3748,9 +3836,37 @@ actor DomainWorkspaceContextAuthority {
             health: priorConflictDocument == nil ? workspace.health : previous?.health ?? workspace.health,
             externalDocument: priorConflictDocument,
             fileMetadata: workspace.fileMetadata
-        ))
+        )
+        installRecordPreservingDiagnostics(installed)
+        readRegistrations.removeValue(forKey: workspaceID)
         unavailableWorkspaces.removeValue(forKey: workspaceID)
         recordReconstruction(workspaceID)
+        publishRefreshedRecord(
+            installed,
+            replacing: published,
+            kind: .externalReloaded,
+            diagnostic: "workspace_reloaded_after_conflict"
+        )
+    }
+
+    private func publishRefreshedRecord(
+        _ installed: WorkspaceRecord,
+        replacing published: WorkspaceRecord?,
+        kind: DomainWorkspaceEventKind,
+        diagnostic: String
+    ) {
+        guard published?.document != installed.document
+            || published?.revisions != installed.revisions
+            || published?.health != installed.health
+        else { return }
+        publish(
+            kind: kind,
+            workspaceID: installed.document.workspaceID,
+            contextID: nil,
+            operationID: nil,
+            revisions: installed.revisions,
+            diagnostic: diagnostic
+        )
     }
 
     private func healthRejectionOutcome(
@@ -4058,22 +4174,25 @@ actor DomainWorkspaceContextAuthority {
         workspaceRevision: DomainRevisionState
     ) -> (revisions: [UUID: DomainRevisionState], tombstones: [UUID: UInt64]) {
         let old = Dictionary(uniqueKeysWithValues: previousDocument.metadata.contexts.map {
-            ($0.identity.contextID, $0.contentDigest)
+            ($0.identity.contextID, $0)
         })
         let new = Dictionary(uniqueKeysWithValues: nextDocument.metadata.contexts.map {
-            ($0.identity.contextID, $0.contentDigest)
+            ($0.identity.contextID, $0)
         })
         var revisions: [UUID: DomainRevisionState] = [:]
-        for (contextID, digest) in new {
-            if old[contextID] == digest, let existing = previousRevisions[contextID] {
+        for (contextID, metadata) in new {
+            let existing = previousRevisions[contextID]
+            if old[contextID]?.contentDigest == metadata.contentDigest, let existing {
                 revisions[contextID] = existing
             } else {
-                let previous = previousRevisions[contextID] ?? .initial
+                let previous = existing ?? .initial
                 let nextWorking = previous.workingRevision &+ 1
+                let keepsExecution = old[contextID]?.hasSameExecutionContent(as: metadata) == true
                 revisions[contextID] = DomainRevisionState(
                     workingRevision: nextWorking,
                     savedRevision: previous.savedRevision,
-                    dirtyRevision: nextWorking
+                    dirtyRevision: nextWorking,
+                    executionRevision: (keepsExecution ? existing?.executionRevision : nil) ?? workspaceRevision.workingRevision
                 )
             }
         }

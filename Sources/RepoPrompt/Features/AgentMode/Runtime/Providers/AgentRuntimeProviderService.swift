@@ -5,6 +5,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptProcess
 import RepoPromptSettingsCore
@@ -37,6 +38,11 @@ final class AgentRuntimeProviderService {
         discoveryRegistration: MCPRunRoutingCleanupReceipt? = nil,
         replacementRegistration: (@MainActor @Sendable () async throws -> MCPRunRoutingCleanupReceipt)? = nil
     ) -> HeadlessAgentProvider {
+        if let feature = agent.optionalFeature,
+           let refusal = GlobalSettingsStore.sharedOptionalFeatures().refusal(for: feature)
+        {
+            return UnsupportedHeadlessAgentProvider(reason: refusal)
+        }
         @Sendable func callbacks(_ receipt: MCPRunRoutingCleanupReceipt?) -> HeadlessExpectedPIDCallbacks {
             .init(
                 register: { await ServerNetworkManager.shared.registerExpectedAgentPID($0, for: $1, runID: $2, registration: receipt) },

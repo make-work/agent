@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -37,28 +36,12 @@ package enum WorkspaceFileTreePresentationMode: String {
 
 typealias WorkspaceFileTreeSnapshotMode = WorkspaceFileTreePresentationMode
 
-package struct WorkspaceBoundedFolderExpansionResult: Equatable {
-    package let files: [WorkspaceFileRecord]
-    package let handled: Bool
-    let displayPath: String?
-    let issue: PathResolutionIssue?
-    package let didExceedLimit: Bool
-    package let visitedUniqueFileCount: Int
-}
-
-package struct WorkspaceBoundedCodeStructureFileResolution: Equatable {
-    package let files: [WorkspaceFileRecord]
-    package let didExceedLimit: Bool
-    package let visitedUniqueFileCount: Int
-}
-
 package struct WorkspaceFileTreePresentationRequest {
     private let selectedFileIDs: Set<UUID>
     let mode: WorkspaceFileTreePresentationMode
     let filePathDisplay: FilePathDisplay
     let onlyIncludeRootsWithSelectedFiles: Bool
     let includeLegend: Bool
-    let showCodeMapMarkers: Bool
     let rootScope: WorkspaceLookupRootScope
     let startPath: String?
     let maxDepth: Int?
@@ -68,7 +51,6 @@ package struct WorkspaceFileTreePresentationRequest {
         filePathDisplay: FilePathDisplay,
         onlyIncludeRootsWithSelectedFiles: Bool,
         includeLegend: Bool,
-        showCodeMapMarkers: Bool = true,
         rootScope: WorkspaceLookupRootScope = .allLoaded,
         startPath: String? = nil,
         maxDepth: Int? = nil
@@ -78,7 +60,6 @@ package struct WorkspaceFileTreePresentationRequest {
         self.filePathDisplay = filePathDisplay
         self.onlyIncludeRootsWithSelectedFiles = onlyIncludeRootsWithSelectedFiles
         self.includeLegend = includeLegend
-        self.showCodeMapMarkers = showCodeMapMarkers
         self.rootScope = rootScope
         self.startPath = startPath
         self.maxDepth = maxDepth

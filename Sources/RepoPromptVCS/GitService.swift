@@ -69,9 +69,6 @@ package actor GitService {
 
     package static let gitProcessTimeout: Duration = .seconds(120)
     package static let gitProcessTerminationGrace: Duration = .seconds(5)
-    package static let gitCheckAttrOutputByteLimit = 4 * 1024 * 1024
-    package static let gitBlobSizeOutputByteLimit = 64
-    package static let gitBlobDiagnosticOutputByteLimit = 64 * 1024
     package static let worktreeListLogger = Logger(subsystem: "com.repoprompt.git", category: "worktree-list")
     /// Root/search startup snapshots and receipts are process-local. A process-local salt
     /// provides one path-free repository namespace shared by all GitService instances while

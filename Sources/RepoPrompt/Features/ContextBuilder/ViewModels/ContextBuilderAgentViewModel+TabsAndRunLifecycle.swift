@@ -24,20 +24,9 @@ extension ContextBuilderAgentViewModel {
         stopOpenCodeModelsSubscription()
         stopCursorModelsSubscription()
 
-        let activeRecords = sessions.keys.compactMap { runRegistry.activeRecord(tabID: $0) }
-        for record in activeRecords where !record.origin.isMCP {
-            cancelRun(
-                record,
-                waiterResolution: record.origin.isMCP ? .cancellationError : .snapshot,
-                saveHistory: false
-            )
-        }
-
+        let tabsWithRuns = Set(sessions.keys.filter { runRegistry.activeRecord(tabID: $0) != nil })
         for session in sessions.values where !session.isMCPControlledRun {
             cancelPendingQuestion(for: session)
-            session.backgroundPlanTask?.cancel()
-            session.backgroundPlanGenerationID = nil
-            session.backgroundPlanTask = nil
             if let oracleVM = oracleViewModel,
                let followUpSessionID = session.followUpOracleSessionID
             {
@@ -50,8 +39,7 @@ extension ContextBuilderAgentViewModel {
         setSessions(sessions.filter(\.value.isMCPControlledRun))
         lastProcessedTabID = nil
         clearBindings()
-        let retainedMCPRunTabs = Set(activeRecords.filter(\.origin.isMCP).map(\.tabID))
-        intersectActiveContextBuilderRunTabs(retainedMCPRunTabs)
+        intersectActiveContextBuilderRunTabs(tabsWithRuns)
 
         guard workspace != nil else { return }
         applyEffectiveAgentModel()
@@ -103,9 +91,6 @@ extension ContextBuilderAgentViewModel {
             // 2. Cancel background plan generation for this tab
             if session.isBackgroundPlanGenerating {
                 debugLog("handleComposeTabsWillClose: cancelling background plan for tab \(tabID)")
-                session.backgroundPlanTask?.cancel()
-                session.backgroundPlanGenerationID = nil
-                session.backgroundPlanTask = nil
                 session.isBackgroundPlanGenerating = false
                 let cleanupOwnerIsCurrent: (@MainActor () -> Bool)? = if PromptViewModel.hasExactPostStashCleanup {
                     { PromptViewModel.permitsPostStashCleanup(tabID: tabID) && self.sessions[tabID] === session }
@@ -129,7 +114,7 @@ extension ContextBuilderAgentViewModel {
                 debugLog("handleComposeTabsWillClose: cancelling run \(record.runID) for tab \(tabID)")
                 cancelRun(
                     record,
-                    waiterResolution: record.origin.isMCP ? .cancellationError : .snapshot,
+                    waiterResolution: .cancellationError,
                     saveHistory: false
                 )
             }
@@ -374,8 +359,7 @@ extension ContextBuilderAgentViewModel {
 
     /// MCP-specific entry point to run Context Builder and await completion.
     /// Returns a snapshot of the final tab state after the run completes.
-    /// Note: Sets `isMCPControlledRun = true` to suppress UI auto-generate.
-    /// Caller (executeContextBuilder) is responsible for clearing the flag after follow-up generation.
+    /// The caller owns the control token and clears it after any follow-up generation.
     @MainActor
     func runContextBuilderForMCP(
         authority: ContextBuilderResolvedRunAuthority,
@@ -468,13 +452,20 @@ extension ContextBuilderAgentViewModel {
                     return
                 }
 
+                // Validation above suspends, and switching off cannot see a run before it registers.
+                if let refusal = settingsManager.optionalFeatures().refusal(for: .contextBuilder) {
+                    restoreConfiguration()
+                    continuation.resume(throwing: MCPError.invalidRequest(refusal))
+                    return
+                }
+
                 let ownership = session.beginRunAttempt(source: "contextBuilder.mcp")
                 let record = ContextBuilderRunRecord(
                     runID: runID,
                     tabID: tabID,
                     session: session,
                     ownership: ownership,
-                    origin: .mcp(controlToken: mcpControlToken),
+                    controlToken: mcpControlToken,
                     agentKind: runAgent,
                     modelRaw: runModelRaw,
                     modelParameterSelections: authority.modelParameterSelections,
@@ -579,8 +570,7 @@ extension ContextBuilderAgentViewModel {
                 tokenBudget: tokenBudgetOverride ?? base.runBehavior.tokenBudget,
                 enhancementMode: enhancementModeOverride ?? base.runBehavior.enhancementMode,
                 questionTimeoutSeconds: base.runBehavior.questionTimeoutSeconds,
-                allowClarifyingQuestions: base.runBehavior.allowClarifyingQuestions,
-                automaticFollowUp: nil
+                allowClarifyingQuestions: base.runBehavior.allowClarifyingQuestions
             )
             let configuration = ContextBuilderMCPRunConfiguration(
                 identity: identity,
@@ -630,7 +620,6 @@ extension ContextBuilderAgentViewModel {
         insertActiveContextBuilderRunTab(record.tabID)
         session.agentRunState = .running(record.runID)
         session.isCancelling = false
-        session.didUserCancelActiveContextBuilderRun = false
         session.isAgentBusy = true
         session.appendLogEntry(
             AgentLogEntry(timestamp: Date(), type: .system, message: startMessage)
@@ -742,9 +731,6 @@ extension ContextBuilderAgentViewModel {
 
         switch outcome {
         case .completed:
-            if !record.origin.isMCP {
-                copyAgentOutputToPromptIfEmpty(session: session)
-            }
             session.appendLogEntry(
                 AgentLogEntry(
                     timestamp: Date(),
@@ -765,17 +751,10 @@ extension ContextBuilderAgentViewModel {
         session.agentRunState = outcome.runState
         session.isAgentBusy = false
         session.isCancelling = false
-        if outcome == .cancelled {
-            session.didUserCancelActiveContextBuilderRun = true
-        }
         cancelPendingQuestion(for: session, expectedRunID: record.runID)
-        let automaticFollowUp = session.runStartBehavior?.automaticFollowUp
         clearRunStartState(for: session)
         record.takeConfigurationRestoration()?()
-        if outcome != .completed,
-           case let .mcp(controlToken) = record.origin,
-           session.mcpControlToken == controlToken
-        {
+        if outcome != .completed, session.mcpControlToken == record.controlToken {
             session.mcpControlToken = nil
             session.mcpWorkspaceID = nil
             session.mcpResponseType = nil
@@ -787,10 +766,6 @@ extension ContextBuilderAgentViewModel {
 
         if saveHistory {
             saveRunToHistory(for: session)
-        }
-
-        if outcome == .completed, !session.usedAgentOutputAsPrompt, let automaticFollowUp {
-            maybeGenerateAutomaticFollowUp(automaticFollowUp, for: session)
         }
 
         updateRuntimeBindings(from: session)
@@ -903,139 +878,6 @@ extension ContextBuilderAgentViewModel {
         }
     }
 
-    /// If the main prompt area is empty but we have agent output,
-    /// copy the agent output to the prompt area so the user can see it.
-    /// Sets `session.usedAgentOutputAsPrompt` and returns the extracted agent output.
-    @discardableResult
-    func copyAgentOutputToPromptIfEmpty(session: TabSession) -> String? {
-        // Preserve the exact accumulated output for MCP/result semantics. The bounded preview
-        // is only a fallback for legacy providers that emitted no content chunks.
-        let exactOutput = session.lastAgentOutput
-        let logPreviewFallback = session.agentLog
-            .first { $0.type == .assistant }?
-            .message
-        let agentOutput = exactOutput ?? logPreviewFallback
-        let promptCandidate = exactOutput?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            ? exactOutput
-            : logPreviewFallback
-
-        debugLog("copyAgentOutputToPromptIfEmpty: logCount=\(session.agentLog.count), agentOutput length=\(agentOutput?.count ?? 0)")
-
-        // Store on session for MCP snapshot
-        session.lastAgentOutput = agentOutput
-
-        // Reset flag at start
-        session.usedAgentOutputAsPrompt = false
-
-        guard let manager = workspaceManager else {
-            debugLog("copyAgentOutputToPromptIfEmpty: workspaceManager is nil")
-            return agentOutput
-        }
-
-        guard var tab = manager.composeTab(with: session.tabID) else {
-            debugLog("copyAgentOutputToPromptIfEmpty: tab not found for \(session.tabID)")
-            return agentOutput
-        }
-
-        let promptEmpty = tab.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        debugLog("copyAgentOutputToPromptIfEmpty: promptText length=\(tab.promptText.count), empty=\(promptEmpty)")
-
-        guard promptEmpty else {
-            debugLog("copyAgentOutputToPromptIfEmpty: prompt not empty, skipping")
-            return agentOutput
-        }
-
-        guard let output = promptCandidate, !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            debugLog("copyAgentOutputToPromptIfEmpty: no agent output to copy")
-            return agentOutput
-        }
-
-        debugLog("copyAgentOutputToPromptIfEmpty: copying agent output to prompt (\(output.count) chars)")
-        tab.promptText = output
-        // Clear any override since we're putting content directly in the prompt
-        tab.contextOverrides.useOverridePrompt = false
-        tab.contextOverrides.overridePromptText = ""
-        manager.updateComposeTab(tab, markDirty: true)
-        session.usedAgentOutputAsPrompt = true
-
-        return agentOutput
-    }
-
-    func runContextBuilderAgent() {
-        guard !hasPreparedForWindowClose,
-              let tabID = currentTabID else { return }
-        let session = session(for: tabID)
-
-        guard session.mcpControlToken == nil,
-              runRegistry.activeRecord(tabID: tabID) == nil,
-              !session.agentRunState.isRunning,
-              !session.isAgentBusy
-        else {
-            debugLog("Run ignored (busy or already running)")
-            return
-        }
-
-        guard workspaceManager?.activeWorkspace != nil else {
-            debugLog("Run blocked: no active workspace")
-            session.appendLogEntry(
-                AgentLogEntry(
-                    timestamp: Date(),
-                    type: .system,
-                    message: "Open a workspace before running Context Builder."
-                )
-            )
-            session.agentRunState = .failed("No workspace open")
-            updateRuntimeBindings(from: session)
-            return
-        }
-
-        session.resetLog()
-        session.generatedAnswerRoute = nil
-        session.backgroundPlanError = nil
-        session.backgroundPlanResponseText = nil
-        session.backgroundPlanReasoningText = nil
-        applyPlanPreview(to: session)
-        clearBackgroundPlanState(forTabID: tabID)
-        captureRunStartState(for: session)
-
-        let runAgent = selectedAgent
-        let runModelRaw = selectedModelRaw
-        session.lastRunAgentKind = runAgent
-        session.lastRunModelRaw = runModelRaw
-
-        let runID = UUID()
-        let ownership = session.beginRunAttempt(source: "contextBuilder.ui")
-        let record = ContextBuilderRunRecord(
-            runID: runID,
-            tabID: tabID,
-            session: session,
-            ownership: ownership,
-            origin: .ui,
-            agentKind: runAgent,
-            modelRaw: runModelRaw,
-            modelParameterSelections: settingsManager
-                .effectiveAgentModelsProfile(workspaceID: currentWorkspaceID)
-                .contextBuilderModelParameterSelections(
-                    for: runAgent,
-                    modelRaw: runModelRaw
-                )
-        )
-
-        guard runRegistry.register(record) else {
-            session.endRunAttempt(ifCurrent: ownership, source: "contextBuilder.ui.registrationRejected")
-            clearRunStartState(for: session)
-            debugLog("Run registration rejected for tab \(tabID)")
-            return
-        }
-
-        configureSessionForRegisteredRun(
-            record,
-            startMessage: "Starting \(runAgent.displayName) agent..."
-        )
-        debugLog("Starting run with ID: \(runID)")
-        launchContextBuilderRun(record)
-    }
-
     func validateStartupContext(
         _ context: ContextBuilderWorkspaceContext?,
         phase: ContextBuilderWorkspaceReadinessDiagnosticEvent.Phase = .startupRevalidation
@@ -1085,24 +927,20 @@ extension ContextBuilderAgentViewModel {
             }
             guard acceptsEvents(from: record) else { return .cancelled }
 
-            let mcpPreparedMessage: AgentMessage?
-            if record.origin.isMCP {
-                debugLog("Building MCP-initiated agent message before acquiring the one-shot routing policy")
-                do {
-                    mcpPreparedMessage = try await buildAgentMessage(
-                        for: session,
-                        runID: runID,
-                        workspaceContext: record.workspaceContext,
-                        mcpConfiguration: record.mcpConfiguration,
-                        agentKind: record.agentKind
-                    )
-                } catch {
-                    return .failed(error.localizedDescription)
-                }
-                guard acceptsEvents(from: record) else { return .cancelled }
-            } else {
-                mcpPreparedMessage = nil
+            debugLog("Building the agent message before acquiring the one-shot routing policy")
+            let message: AgentMessage
+            do {
+                message = try await buildAgentMessage(
+                    for: session,
+                    runID: runID,
+                    workspaceContext: record.workspaceContext,
+                    mcpConfiguration: record.mcpConfiguration,
+                    agentKind: record.agentKind
+                )
+            } catch {
+                return .failed(error.localizedDescription)
             }
+            guard acceptsEvents(from: record) else { return .cancelled }
 
             debugLog("Acquiring headless run lease (gate + policy)...")
             guard let runBehavior = session.runStartBehavior else {
@@ -1200,23 +1038,6 @@ extension ContextBuilderAgentViewModel {
             }
 
             do {
-                let message: AgentMessage
-                if let mcpPreparedMessage {
-                    message = mcpPreparedMessage
-                } else {
-                    debugLog("Building agent message")
-                    message = try await buildAgentMessage(
-                        for: session,
-                        runID: runID,
-                        workspaceContext: record.workspaceContext,
-                        mcpConfiguration: record.mcpConfiguration,
-                        agentKind: record.agentKind
-                    )
-                    guard acceptsEvents(from: record) else {
-                        return .cancelled
-                    }
-                }
-
                 debugLog("System prompt length: \(message.systemPrompt.count)")
                 debugLog("User message length: \(message.userMessage.count)")
                 await record.reportProgress(.providerProcessStarting)

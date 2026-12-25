@@ -5,19 +5,6 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 package extension GitService {
-    func resolveGitBlobRepository(containing workspaceRoot: URL) async throws -> GitRepositoryLayout? {
-        guard let repositoryRoot = try await findGitRoot(from: workspaceRoot) else { return nil }
-        let standardizedRoot = repositoryRoot.standardizedFileURL
-        let key = standardizedRoot.path
-        let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: standardizedRoot)
-        if let layout {
-            cacheLayout(layout, forKey: key)
-        } else {
-            worktreeLayoutCache.removeValue(forKey: key)
-        }
-        return layout
-    }
-
     // MARK: - Bounded Worktree Initialization Authority
 
     func resolveTreeOID(

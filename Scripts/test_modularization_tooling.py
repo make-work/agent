@@ -392,7 +392,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(set(binary_keys)), 1)
         self.assertEqual(len(set(binary_paths)), 1)
 
-    def test_required_style_retains_core_and_sentry_without_release_builds(self) -> None:
+    def test_required_style_retains_core_and_native_app_without_release_builds(self) -> None:
         ci = (SCRIPT_DIR.parent / '.github/upstream-workflows/ci.yml').read_text()
         final = ci.split('  style:', 1)[1].split('  secret-scan:', 1)[0]
         self.assertIn('name: Style', final)
@@ -404,18 +404,14 @@ class CatalogTests(unittest.TestCase):
         self.assertIn('needs: [candidate, build-test-bundles, secret-scan]', integration)
         self.assertNotIn('build-and-test', integration)
         products = (SCRIPT_DIR.parent / '.github/upstream-workflows/ci-integration-products.yml').read_text()
-        self.assertEqual(products.count('runs-on: macos-26\n'), 1)  # Sentry/privacy only
-        self.assertIn('RepoPromptSentryTests', products)
+        self.assertEqual(products.count('runs-on: macos-26\n'), 1)  # native app build only
+        self.assertIn('--product RepoPrompt', products)
         self.assertIn('support-repositories-v2-', products)
         self.assertIn("if: github.event_name != 'workflow_dispatch'", products)
         self.assertNotIn("github.event_name == 'workflow_call'", products)
-        verify_sentry = products.split('id: verify-immutable-candidate', 1)[1].split('      - name:', 1)[0]
-        self.assertIn("if: github.event_name != 'workflow_dispatch'", verify_sentry)
-        self.assertIn('ci_admission.py verify', verify_sentry)
-        style_script = (SCRIPT_DIR / 'swift_style.sh').read_text()
-        swiftlint_config = (SCRIPT_DIR.parent / '.swiftlint.yml').read_text()
-        self.assertIn('Tests/RepoPromptSentryTests', style_script)
-        self.assertIn('Tests/RepoPromptSentryTests', swiftlint_config)
+        verify_candidate = products.split('id: verify-immutable-candidate', 1)[1].split('      - name:', 1)[0]
+        self.assertIn("if: github.event_name != 'workflow_dispatch'", verify_candidate)
+        self.assertIn('ci_admission.py verify', verify_candidate)
         self.assertNotIn('release artifact', products)
         self.assertNotIn('macos-compatibility.yml', products)
         self.assertNotIn('continue-on-error', products)
@@ -426,7 +422,7 @@ class CatalogTests(unittest.TestCase):
         self.assertIn('root-debug-build-v1-', ci)
         self.assertIn('ci_build_cache_mtimes.py', ci)
         self.assertIn('--changed-range "$ADMISSION_RANGE"', ci)
-        self.assertIn('sentry-swiftbuild-v1-', products)
+        self.assertIn('app-swiftbuild-v1-', products)
         self.assertIn('ci_build_cache_mtimes.py', products)
         self.assertNotIn('continue-on-error', ci)
         for line in ci.splitlines():
@@ -470,7 +466,7 @@ class CatalogTests(unittest.TestCase):
             job = re.split(r'\n  [a-z][\w-]*:\n', ci.split(f'\n  {name}:\n', 1)[1], maxsplit=1)[0]
             self.assertNotIn('concurrency:', job, name)
         for name, group in (('build-test-bundles', 'build'), ('build-and-test', 'tests'),
-                            ('integration-products', 'sentry')):
+                            ('integration-products', 'app')):
             job = re.split(r'\n  [a-z][\w-]*:\n', ci.split(f'\n  {name}:\n', 1)[1], maxsplit=1)[0]
             self.assertIn(f'group: ci-{group}-', job)
             self.assertIn("github.event_name == 'push'", job)
@@ -507,7 +503,7 @@ class CatalogTests(unittest.TestCase):
         self.assertIn('Scripts/test_modularization_index_graph.py LibraryBindingTests', native)
 
     def test_supplemental_product_workflows_are_manual_only(self) -> None:
-        # Sentry is already blocking (with optional manual dispatch); universal
+        # The native app build is already blocking (with optional manual dispatch); universal
         # qualification belongs to publication or an explicit diagnostic, not
         # another automatic copy per push.
         for name in ('release-candidate.yml',):
@@ -597,7 +593,7 @@ class CatalogTests(unittest.TestCase):
             'Sources/X.swift', '1', '2', "'f' is deprecated [#DeprecatedDeclaration]",
         ))
         for owned in ('/checkout/Tests/RepoPromptTests/T.swift', '/checkout/Packages/P/Sources/P/P.swift',
-                      '/checkout/Sources/TreeSitterScannerSupport/src/scanner.c'):
+                      '/checkout/Sources/RepoPromptC/src/wildmatch/wildmatch.c'):
             with self.subTest(owned=owned):
                 self.assertIsNotNone(ci_build.first_party_warning(f'{owned}:1:2: warning: w', root))
         for foreign in (

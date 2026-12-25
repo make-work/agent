@@ -33,8 +33,8 @@ final class MCPDomainStandaloneCompositionTests: XCTestCase {
         )
         let canonicalNames = MCPDomainCanonicalToolDefinitions.definitions.map(\.name)
         XCTAssertEqual(canonicalNames, MCPDomainToolCatalog.orderedToolNames)
-        XCTAssertEqual(canonicalNames.count, 32)
-        XCTAssertEqual(Set(canonicalNames).count, 32)
+        XCTAssertEqual(canonicalNames.count, 31)
+        XCTAssertEqual(Set(canonicalNames).count, 31)
 
         for name in MCPGlobalToolName.orderedToolNames {
             let resolution = await runtime.toolRegistry.resolve(toolName: name, scope: .application)
@@ -46,7 +46,7 @@ final class MCPDomainStandaloneCompositionTests: XCTestCase {
         }
 
         let snapshot = await runtime.toolRegistry.snapshot()
-        XCTAssertEqual(snapshot.fingerprintsByToolName.count, 32)
+        XCTAssertEqual(snapshot.fingerprintsByToolName.count, 31)
         XCTAssertEqual(Set(snapshot.fingerprintsByToolName.keys), Set(canonicalNames))
 
         // Delegation scopes are app-owned Agent-session authority: direct-headless keeps the canonical
@@ -337,7 +337,6 @@ private struct StandaloneCapabilityProbe: DomainGlobalControlBackend,
     func routeContext(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
     func manageWorkspaceLifecycle(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
     func mutateSelection(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func inspectCodeStructure(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
     func renderFileTree(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
     func readFile(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
     func searchFiles(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }

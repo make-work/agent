@@ -24,8 +24,8 @@ enum AgentSidebarCreatorNavigation {
         let candidates = WindowStatesManager.shared.allWindows
             .filter { !$0.isClosing }
             .flatMap { window -> [AgentSessionDeepLinkRoute] in
-                AgentNavigationHUDSnapshotBuilder.currentWindowSnapshot(windowState: window)
-                    .items.compactMap { item in
+                AgentNavigationHUDSnapshotBuilder.currentWindowItems(windowState: window)
+                    .compactMap { item in
                         guard item.sessionID == creatorSessionID else { return nil }
                         return AgentSessionDeepLinkRoute(
                             windowID: item.windowID,
@@ -45,12 +45,8 @@ struct AgentModeSessionsSidebarView: View {
     let rootsStore: AgentWorkspaceRootsSidebarStore
     let agentModeVM: AgentModeViewModel
     @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
-    @ObservedObject var promptManager: PromptViewModel
-    /// Plain `let` — this view only forwards the reference into the workspace
-    /// roots section; it does not read any published state. Observing would
-    /// invalidate the entire sessions sidebar on unrelated API settings
-    /// changes (model lists, connection state, etc.).
-    let apiSettingsVM: APISettingsViewModel
+    /// Only passed on; the list and the titlebar follow the values they show.
+    let promptManager: PromptViewModel
     let currentTabID: UUID?
     let onManageWorkspaces: () -> Void
     let onNewSession: () -> Void
@@ -93,8 +89,6 @@ struct AgentModeSessionsSidebarView: View {
             // Always-visible workspace roots section at bottom
             AgentWorkspaceRootsSectionView(
                 rootsStore: rootsStore,
-                promptManager: promptManager,
-                apiSettingsVM: apiSettingsVM,
                 onManageWorkspaces: onManageWorkspaces,
                 worktreeIndicatorsByLogicalRootPath: worktreeIndicatorsByLogicalRootPath,
                 worktreeMergeAttentionsByLogicalRootPath: worktreeMergeAttentionsByLogicalRootPath,
@@ -124,7 +118,12 @@ struct AgentModeSessionsSidebarView: View {
         }
         // The titlebar accessory owns the toggle, beside the traffic lights.
         .toolbar(removing: .sidebarToggle)
-        .toolbar { titlebarActions }
+        .background {
+            AgentSidebarTitlebarToolbar(
+                agentModeVM: agentModeVM, sidebarUI: sidebarUI, promptManager: promptManager, onNewSession: onNewSession
+            )
+            .equatable()
+        }
     }
 
     /// Tabs choose the dataset; search, directly above the results, narrows it.
@@ -152,56 +151,9 @@ struct AgentModeSessionsSidebarView: View {
         }
     }
 
-    @ToolbarContentBuilder
-    private var titlebarActions: some ToolbarContent {
-        if #available(macOS 26.0, *) {
-            titlebarActionsGroup.sharedBackgroundVisibility(.hidden)
-        } else {
-            titlebarActionsGroup
-        }
-    }
-
-    @ToolbarContentBuilder
-    private var titlebarActionsGroup: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
-            let searchText = sidebarUI.snapshot.searchText
-            AgentSidebarCollapseAllButton(
-                state: agentModeVM.sidebarCollapseAllState(
-                    for: promptManager.currentComposeTabs,
-                    currentTabID: currentTabID,
-                    searchText: searchText,
-                    diagnosticSource: "collapseAllButton.body"
-                ),
-                tab: sidebarUI.snapshot.sidebarTab,
-                isSearching: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                action: toggleAllThreads
-            )
-            AgentModeTitlebarNewSessionButton(action: onNewSession)
-        }
-    }
-
-    private func toggleAllThreads() {
-        let tabs = promptManager.currentComposeTabs
-        withAnimation(.easeInOut(duration: 0.15)) {
-            switch agentModeVM.sidebarCollapseAllState(
-                for: tabs,
-                currentTabID: currentTabID,
-                searchText: sidebarUI.snapshot.searchText,
-                diagnosticSource: "collapseAllButton.action"
-            ) {
-            case .canCollapse:
-                agentModeVM.collapseAllSidebarThreads(for: tabs, currentTabID: currentTabID)
-            case .canExpand:
-                agentModeVM.expandAllSidebarThreads(for: tabs, currentTabID: currentTabID)
-            case .unavailable:
-                break
-            }
-        }
-    }
-
     #if DEBUG
         private func recordBodyMetric() {
-            perfRecorder.increment("ui.body.agentSessionsSidebar")
+            perfRecorder.increment("ui.body.agentSessionsSidebar", tabID: currentTabID)
         }
     #endif
 }
@@ -619,7 +571,7 @@ struct AgentModeSessionsListView: View, Equatable {
 
                     if snapshot.hasMoreSessions {
                         Button {
-                            agentModeVM.showMoreSidebarSessions()
+                            agentModeVM.showMoreSidebarSessions(after: snapshot.pagedSessions)
                         } label: {
                             Text("Show more (\(snapshot.remainingSessionCount))")
                                 .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
@@ -1361,7 +1313,7 @@ struct ArchivedSessionsList: View {
     let creatorDisplayNames: [UUID: String]
     /// Day anchor for Today/Yesterday buckets; owned by the list and refreshed at midnight.
     let dateSectionNow: Date
-    @ObservedObject var promptManager: PromptViewModel
+    let promptManager: PromptViewModel
     @ObservedObject private var fontScale = FontScaleManager.shared
 
     private var fontPreset: FontScalePreset {

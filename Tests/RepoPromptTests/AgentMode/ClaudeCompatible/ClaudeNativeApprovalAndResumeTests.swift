@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
@@ -5,11 +6,14 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
 import XCTest
 
 final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
+    private let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
+
     func testCLIUsageConfigurationDoesNotDisableItsOwnStatusLine() throws {
         let data = try ClaudeCLIUsageSource.collectionSettings(collector: "/fixture/collector --private-output")
         let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -66,15 +70,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertEqual(stale.next(record: reading, elapsed: 1, now: date.addingTimeInterval(3)), .wait, "startup retained JSON is not a refreshed reading")
     }
 
-    func testOnlyFirstPartyAgentsHaveAUsageTarget() {
-        XCTAssertEqual(ProviderQuotaSettingsTarget(agent: .codexExec), .codex)
-        XCTAssertEqual(ProviderQuotaSettingsTarget(agent: .claudeCode), .claude)
-        XCTAssertEqual(ProviderQuotaSettingsTarget(agent: .antigravity), .antigravity)
-        for agent in AgentProviderKind.allCases where ![.codexExec, .claudeCode, .antigravity].contains(agent) {
-            XCTAssertNil(ProviderQuotaSettingsTarget(agent: agent), agent.rawValue)
-        }
-    }
-
     func testCLIUsageRequiresConsentBeforeCollection() async {
         let profile = ClaudeUsageCredentialProfile(directory: URL(fileURLWithPath: "/fixture/profile"), isDefault: false)
         let source = ClaudeCLIUsageSource(profileProvider: { profile }, collect: { _, _ in
@@ -127,16 +122,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertEqual(everythingAged.usedPercent, 5, "the aged weekly reading stays primary")
         XCTAssertEqual(everythingAged.shortWindowPercent, 6, "the aged 5-hour reading also stays visible")
         XCTAssertEqual(everythingAged.freshness, .resetPassed, "the 5-hour reset has passed with nothing newer")
-    }
-
-    func testCLIUsageWeeklyReadingInformsBalancingWithinSixHours() throws {
-        let date = Date(timeIntervalSince1970: 1_900_000_000)
-        let snapshot = try cliPlanUsageSnapshot(observedAt: date)
-        let recent = ProviderUsageBalancePolicy.reading(snapshot, now: date.addingTimeInterval(40 * 60))
-        XCTAssertTrue(recent.known)
-        XCTAssertNotNil(recent.weeklySparePace)
-        XCTAssertEqual(recent.weeklyHeadroom, 95)
-        XCTAssertFalse(ProviderUsageBalancePolicy.reading(snapshot, now: date.addingTimeInterval(6 * 3600 + 1)).known, "weekly routing evidence is capped at six hours")
     }
 
     func testCLIUsageRejectsInvalidOrMissingNumbersRatherThanShowingZero() throws {
@@ -203,17 +188,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         await restarted.clearCache()
         let cleared = await restarted.cachedSnapshot()
         XCTAssertNil(cleared)
-    }
-
-    func testCLIUsageDisclosureExplainsMethodAndUncertaintyWithoutCredentialAccess() {
-        let copy = ProviderUsageSectionConfiguration.claudeConsent.message
-        XCTAssertTrue(copy.contains("/usage"))
-        XCTAssertTrue(copy.contains("does not read login tokens"))
-        XCTAssertTrue(copy.contains("One-time setup opens Claude Code in Terminal"))
-        XCTAssertTrue(copy.contains("Check usage after setup"))
-        XCTAssertTrue(ProviderUsageSectionConfiguration.claudeConsent.confirmTitle.contains("open setup"))
-        XCTAssertTrue(copy.contains("has not explicitly approved automated usage monitoring"))
-        XCTAssertFalse(copy.lowercased().contains("ban"))
     }
 
     private final class UsageProfileFixture: @unchecked Sendable {
@@ -680,8 +654,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             claudeControllerFactory: { _, _, _, _ in
                 creations += 1
                 return creations == 1 ? controller : (replacement ?? controller)
-            },
-            autoEffortConfigurationProvider: { .init(enabled: true, selectedBackendRawValue: nil, revision: 0) }
+            }
         )
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
@@ -801,45 +774,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertEqual(outcome, .sent)
         XCTAssertEqual(writes.count, 1)
         XCTAssertTrue(session.claudeController === replacement)
-        XCTAssertEqual(session.providerSessionID, "application-proof-session")
-    }
-
-    private actor EffortRequests {
-        private(set) var models: [String?] = []
-        private(set) var efforts: [String?] = []
-        func respond(_ request: [String: Any]) throws -> [String: Any] {
-            let settings = request["settings"] as? [String: Any]
-            models.append(settings?["model"] as? String)
-            efforts.append(settings?["effortLevel"] as? String)
-            if efforts.count == 1 { throw ResolverError.unsupportedModel }
-            return [:]
-        }
-    }
-
-    @MainActor
-    func testOptionalAutoFailureReestablishesSameModelManualProofBeforePrompt() async throws {
-        let controller = applicationController()
-        let requests = EffortRequests()
-        let writes = WrittenLines()
-        await controller.test_installConfigurationTransport(
-            initialized: true, controlRequest: { try await requests.respond($0) }, write: { writes.append($0) }
-        )
-        let (coordinator, session, intent) = try ordinaryTurnFixture(controller: controller)
-        let outcome = await coordinator.test_sendClaudeNativeMessage(
-            session: session, text: "ordinary", attachments: [], intent: intent,
-            allowsCatalogRouteControllerRecovery: false,
-            autoEffortSelection: .init(
-                provider: .claudeCode, selectedModelRaw: session.selectedModelRaw,
-                manualEffortRaw: "high", effortRaw: "low", backendID: .jev, autoEffortRevision: 0
-            )
-        )
-        XCTAssertEqual(outcome, .sent)
-        let models = await requests.models
-        let efforts = await requests.efforts
-        XCTAssertEqual(models, ["claude-opus-5-5:high", "claude-opus-5-5:high"])
-        XCTAssertEqual(efforts, ["low", "high"])
-        XCTAssertEqual(writes.count, 1)
-        XCTAssertFalse(session.isMCPOriginated)
         XCTAssertEqual(session.providerSessionID, "application-proof-session")
     }
 
@@ -966,50 +900,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
                 XCTAssertEqual(session.selfCompactState.latest?.outcome, .deliveryUnknown)
                 XCTAssertEqual(session.selfCompactState.latest?.recoveryNote, "keep this exact note")
             }
-        }
-    }
-
-    @MainActor
-    func testSupersededAutoErrorDoesNotFallbackForIdenticalOrABAConfiguration() async throws {
-        for interveningModels in [["claude-opus-5-5:high"], ["claude-sonnet-4-6:high", "claude-opus-5-5:high"]] {
-            let controller = applicationController()
-            let gate = ApplicationGate()
-            let controls = WrittenLines()
-            let writes = WrittenLines()
-            await controller.test_installConfigurationTransport(initialized: true, controlRequest: { request in
-                controls.append(Data())
-                if (request["settings"] as? [String: Any])?["effortLevel"] as? String == "low" {
-                    _ = await gate.respond()
-                    throw NativeAgentRuntimeControllerError.invalidControlResponse("late Auto rejection")
-                }
-                return [:]
-            }, write: { writes.append($0) })
-            let (coordinator, session, intent) = try ordinaryTurnFixture(controller: controller)
-            let send = Task {
-                await coordinator.test_sendClaudeNativeMessage(
-                    session: session, text: "ordinary", attachments: [], intent: intent,
-                    allowsCatalogRouteControllerRecovery: false,
-                    autoEffortSelection: .init(
-                        provider: .claudeCode,
-                        selectedModelRaw: session.selectedModelRaw,
-                        manualEffortRaw: "high",
-                        effortRaw: "low", backendID: .jev, autoEffortRevision: 0
-                    )
-                )
-            }
-            defer { send.cancel()
-                gate.resume()
-            }
-            try await gate.waitUntilEntered()
-            for model in interveningModels {
-                _ = try await controller.applyModelAndEffortWithProof(model: model, effortLevel: .high)
-            }
-            gate.resume()
-            let outcome = await send.value
-            guard case .failed = outcome else { return XCTFail("Stale Auto error must refuse, not fall back and send") }
-            XCTAssertEqual(controls.count, 1 + interveningModels.count, "No manual fallback from a superseded application")
-            XCTAssertEqual(writes.count, 0)
-            XCTAssertEqual(session.providerSessionID, "application-proof-session")
         }
     }
 
@@ -1173,14 +1063,14 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
     func testRepoPromptPermissionAutoApprovalAndAllowPayloadPreserveToolUseID() throws {
         let repoPromptPayload: [String: Any] = [
-            "tool_name": "mcp__RepoPromptCE__read_file",
+            "tool_name": "mcp__\(ownServer)__read_file",
             "tool_use_id": "toolu_read_1",
             "input": ["path": "Sources/App.swift"],
-            "permission_suggestions": [["type": "tool", "name": "mcp__RepoPromptCE__read_file"]]
+            "permission_suggestions": [["type": "tool", "name": "mcp__\(ownServer)__read_file"]]
         ]
 
         let match = try XCTUnwrap(ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
-            toolName: "mcp__RepoPromptCE__read_file",
+            toolName: "mcp__\(ownServer)__read_file",
             requestPayload: repoPromptPayload
         ))
         XCTAssertEqual(match.source, MCPIntegrationHelper.RepoPromptPermissionAutoApprovalMatch.Source.topLevelToolName.rawValue)
@@ -1196,7 +1086,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertNil(ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
             toolName: "Bash",
             requestPayload: [
-                "permission_suggestions": [["rules": [["toolName": "mcp__RepoPromptCE__read_file"]]]]
+                "permission_suggestions": [["rules": [["toolName": "mcp__\(ownServer)__read_file"]]]]
             ]
         ))
 
@@ -1206,7 +1096,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             ("manage_worktree", "list")
         ] {
             let toolUseID = "toolu_\(tool)"
-            let qualifiedTool = "mcp__RepoPromptCE__\(tool)"
+            let qualifiedTool = "mcp__\(ownServer)__\(tool)"
             let payload: [String: Any] = [
                 "tool_name": qualifiedTool,
                 "tool_use_id": toolUseID,
@@ -1232,10 +1122,10 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
         let metadataMatch = ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
             toolName: "",
-            requestPayload: ["server_name": "RepoPromptCE"]
+            requestPayload: ["server_name": ownServer]
         )
         XCTAssertEqual(metadataMatch?.source, MCPIntegrationHelper.RepoPromptPermissionAutoApprovalMatch.Source.serverIdentifier.rawValue)
-        XCTAssertEqual(metadataMatch?.serverIdentifier, "RepoPromptCE")
+        XCTAssertEqual(metadataMatch?.serverIdentifier, ownServer)
         XCTAssertNil(metadataMatch?.normalizedToolName)
 
         XCTAssertNil(ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
@@ -1258,7 +1148,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
                 ["serverName": "OtherServer", "request": ["_meta": ["tool_title": tool]]],
                 ["server_name": "OtherServer", "name": tool],
                 ["request": ["_meta": ["connector_name": "OtherServer", "tool_title": tool]]],
-                ["serverName": "OtherServer", "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__\(tool)"]]],
+                ["serverName": "OtherServer", "request": ["_meta": ["tool_title": "mcp__\(ownServer)__\(tool)"]]],
                 ["serverName": "OtherServer", "tool_name": tool]
             ]
             for payload in foreignPayloads {
@@ -1280,37 +1170,37 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             // Free-text descriptions are not tool-name candidates.
             XCTAssertNil(MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["request": ["_meta": ["tool_description": "mcp__RepoPromptCE__\(tool)"]]]
+                requestPayload: ["request": ["_meta": ["tool_description": "mcp__\(ownServer)__\(tool)"]]]
             ), tool)
 
             // Positive controls: RepoPrompt server identifier or a server-prefixed name.
             let serverMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["serverName": "RepoPromptCE", "request": ["_meta": ["tool_title": tool]]]
+                requestPayload: ["serverName": ownServer, "request": ["_meta": ["tool_title": tool]]]
             )
             XCTAssertEqual(serverMatch?.source, .nestedToolName, tool)
             XCTAssertEqual(serverMatch?.normalizedToolName, tool, tool)
 
             let connectorMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["request": ["_meta": ["connector_name": "RepoPromptCE", "tool_title": tool]]]
+                requestPayload: ["request": ["_meta": ["connector_name": ownServer, "tool_title": tool]]]
             )
             XCTAssertEqual(connectorMatch?.normalizedToolName, tool, tool)
 
             let prefixedMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["request": ["_meta": ["tool_title": "mcp__RepoPromptCE__\(tool)"]]]
+                requestPayload: ["request": ["_meta": ["tool_title": "mcp__\(ownServer)__\(tool)"]]]
             )
             XCTAssertEqual(prefixedMatch?.source, .nestedToolName, tool)
 
             let grokMatch = MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                 requestToolName: nil,
-                requestPayload: ["serverName": "RepoPromptCEGrokRuntime", "name": tool]
+                requestPayload: ["serverName": RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName, "name": tool]
             )
             XCTAssertNotNil(grokMatch, tool)
 
             // Look-alike server names that merely contain the RepoPrompt server name are foreign.
-            for lookAlike in ["NotRepoPromptCE", "RepoPromptCE-evil", "evil.repopromptce", "RepoPromptCEX"] {
+            for lookAlike in ["Not\(ownServer)", "\(ownServer)-evil", "evil.\(ownServer.lowercased())", "\(ownServer)X"] {
                 XCTAssertNil(MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
                     requestToolName: nil,
                     requestPayload: ["serverName": lookAlike, "request": ["_meta": ["tool_title": tool]]]
@@ -1318,10 +1208,10 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             }
         }
 
-        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier(" repopromptce "))
-        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier("RepoPromptCEGrokRuntime"))
-        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("NotRepoPromptCE"))
-        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("RepoPromptCE MCP Server"))
+        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier(" \(ownServer.lowercased()) "))
+        XCTAssertTrue(MCPIntegrationHelper.isRepoPromptServerIdentifier(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName))
+        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("Not\(ownServer)"))
+        XCTAssertFalse(MCPIntegrationHelper.isRepoPromptServerIdentifier("\(ownServer) MCP Server"))
     }
 
     /// Issue #1243 review follow-ups: display labels, permission suggestions, foreign qualified
@@ -1333,38 +1223,38 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
         // Unanchored / look-alike labels.
         for title in [
-            "RepoPromptCE-evil: git",
-            "RepoPromptCE anything: manage_worktree",
-            "Other RepoPromptCE MCP Server: git",
-            "Unrelated operation (RepoPromptCE MCP Server)",
-            "printf '(RepoPromptCE MCP Server)'"
+            "\(ownServer)-evil: git",
+            "\(ownServer) anything: manage_worktree",
+            "Other \(ownServer) MCP Server: git",
+            "Unrelated operation (\(ownServer) MCP Server)",
+            "printf '(\(ownServer) MCP Server)'"
         ] {
             XCTAssertNil(match(title, ["toolCall": ["title": title, "kind": "execute"], "title": title]), title)
         }
 
         // Anchored labels naming a catalog tool still match.
-        XCTAssertEqual(match("read_file (RepoPromptCE MCP Server)", [:])?.normalizedToolName, "read_file")
-        XCTAssertEqual(match("RepoPromptCE: git", [:])?.normalizedToolName, "git")
-        XCTAssertEqual(match("RepoPromptCE MCP Server: git", [:])?.normalizedToolName, "git")
+        XCTAssertEqual(match("read_file (\(ownServer) MCP Server)", [:])?.normalizedToolName, "read_file")
+        XCTAssertEqual(match("\(ownServer): git", [:])?.normalizedToolName, "git")
+        XCTAssertEqual(match("\(ownServer) MCP Server: git", [:])?.normalizedToolName, "git")
 
         // Foreign qualified actual tool cannot borrow a RepoPrompt suggestion or nested name.
         XCTAssertNil(match("mcp__OtherServer__delete_files", [
             "tool_name": "mcp__OtherServer__delete_files",
-            "permission_suggestions": [["rules": [["toolName": "mcp__RepoPromptCE__git"]]]]
+            "permission_suggestions": [["rules": [["toolName": "mcp__\(ownServer)__git"]]]]
         ]))
         XCTAssertNil(match("mcp__OtherServer__delete_files", [
-            "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__git"]]
+            "request": ["_meta": ["tool_title": "mcp__\(ownServer)__git"]]
         ]))
         XCTAssertNil(match(nil, [
             "name": "mcp__OtherServer__git",
-            "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__git"]]
+            "request": ["_meta": ["tool_title": "mcp__\(ownServer)__git"]]
         ]))
 
         // Server-field aliases recognized by the Codex parser also veto.
         for key in ["mcpServerName", "mcp_server_name"] {
-            XCTAssertNil(match(nil, [key: "OtherServer", "request": ["_meta": ["tool_title": "mcp__RepoPromptCE__git"]]]), key)
-            XCTAssertNil(match(nil, ["request": [key: "OtherServer", "_meta": ["tool_title": "mcp__RepoPromptCE__git"]]]), key)
-            XCTAssertNotNil(match(nil, [key: "RepoPromptCE", "request": ["_meta": ["tool_title": "git"]]]), key)
+            XCTAssertNil(match(nil, [key: "OtherServer", "request": ["_meta": ["tool_title": "mcp__\(ownServer)__git"]]]), key)
+            XCTAssertNil(match(nil, ["request": [key: "OtherServer", "_meta": ["tool_title": "mcp__\(ownServer)__git"]]]), key)
+            XCTAssertNotNil(match(nil, [key: ownServer, "request": ["_meta": ["tool_title": "git"]]]), key)
         }
     }
 
@@ -1384,11 +1274,11 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         ]))
         // Genuine RepoPrompt elicitation still auto-accepts.
         XCTAssertTrue(CodexNativeSessionController.isRepoPromptMCPElicitationRequest(params: [
-            "serverName": "RepoPromptCE",
+            "serverName": ownServer,
             "request": ["_meta": ["tool_title": "manage_worktree"]]
         ]))
         XCTAssertTrue(CodexNativeSessionController.isRepoPromptMCPElicitationRequest(params: [
-            "serverName": "RepoPromptCE",
+            "serverName": ownServer,
             "message": "Approve?"
         ]))
     }
@@ -1396,7 +1286,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
 @MainActor
 final class ClaudeUsageSetupTests: XCTestCase {
-    func testProductionConnectAndSetupActionAcceptPendingConsentButCollectionDoesNot() async throws {
+    func testProductionConnectAndSetupAcceptPendingConsentButCollectionDoesNot() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let suite = "ClaudeUsageSetupTests.\(UUID())"
@@ -1416,20 +1306,14 @@ final class ClaudeUsageSetupTests: XCTestCase {
                 return value
             }
         )
-        let action = ClaudeUsageSetupAction()
-        // These are the production Connect confirmation and Open Terminal action, not a
-        // hand-built ready grant. Before this fix the latter failed with needsConsent.
+        // This is the production connect path, not a hand-built ready grant.
         runtime.connectClaudeUsage(startReading: false)
         let grant = try XCTUnwrap(settings.claudeCLIUsageGrant())
         XCTAssertFalse(grant.isReady)
-        var launched: URL?
-        await action.open(prepare: { try await runtime.prepareClaudeUsageSetup() }, launch: { launched = $0 })
-        XCTAssertNil(action.error)
-        let script = try XCTUnwrap(launched)
-        XCTAssertEqual(action.script, script)
+        let script = try await runtime.prepareClaudeUsageSetup()
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: script.path))
         XCTAssertTrue(try String(contentsOf: script, encoding: .utf8).contains("'--tools' ''"))
-        XCTAssertEqual(settings.claudeCLIUsageGrant(), grant, "Opening setup cannot mark consent ready")
+        XCTAssertEqual(settings.claudeCLIUsageGrant(), grant, "Preparing setup cannot mark consent ready")
         let connectedSource = try XCTUnwrap(source)
         do {
             _ = try await connectedSource.read(.init(userInitiated: true))
@@ -1441,29 +1325,10 @@ final class ClaudeUsageSetupTests: XCTestCase {
         let reading = try await connectedSource.read(.init(userInitiated: true))
         XCTAssertFalse(reading.buckets.isEmpty)
         runtime.disconnectClaudeUsage()
-        await action.open(prepare: { try await runtime.prepareClaudeUsageSetup() }, launch: { _ in XCTFail("Revoked consent opened Terminal") })
-        XCTAssertNotNil(action.error)
-        XCTAssertNil(action.manualCommand, "Do not retain a runnable command after revocation")
-    }
-
-    func testTerminalFailureRetainsCopyableQuotedManualCommandAndSuccessClearsError() async throws {
-        let action = ClaudeUsageSetupAction()
-        let script = URL(fileURLWithPath: "/fixture/helper's folder/Set up Claude usage.command")
-        await action.open(prepare: { script }, launch: { _ in throw NSError(domain: "Terminal", code: 42, userInfo: [NSLocalizedDescriptionKey: "Automation denied"]) })
-        XCTAssertTrue(try XCTUnwrap(action.error).contains("Automation denied"))
-        XCTAssertEqual(action.manualCommand, "/bin/zsh '/fixture/helper'\\''s folder/Set up Claude usage.command'")
-        await action.open(prepare: { script }, launch: { XCTAssertEqual($0, script) })
-        XCTAssertNil(action.error)
-        XCTAssertFalse(action.isOpening)
-    }
-
-    func testPreparationFailureNeverLaunchesOrOffersStaleCommand() async {
-        let action = ClaudeUsageSetupAction()
-        action.script = URL(fileURLWithPath: "/stale/setup.command")
-        await action.open(prepare: { throw ProviderQuotaReadError.needsConsent }, launch: { _ in XCTFail("No authorized setup script") })
-        XCTAssertNil(action.manualCommand)
-        XCTAssertEqual(action.error, ProviderQuotaReadError.needsConsent.message)
-        XCTAssertFalse(action.isOpening)
+        do {
+            _ = try await runtime.prepareClaudeUsageSetup()
+            XCTFail("Revoked consent prepared setup")
+        } catch { XCTAssertEqual(error as? ProviderQuotaReadError, .needsConsent) }
     }
 
     func testMissingCLIProvidesPreparationFailureWithoutLaunching() async {
@@ -1481,10 +1346,10 @@ final class ClaudeUsageSetupTests: XCTestCase {
         let profile = ClaudeUsageCredentialProfile.current()
         let consent = OneUseSetupConsent(profileID: profile.id)
         let source = ClaudeCLIUsageSource(root: root, consentProvider: { nil }, setupConsentProvider: { await consent.next() }, setupCommandProvider: { "/usr/bin/false" })
-        let action = ClaudeUsageSetupAction()
-        await action.open(prepare: { try await source.prepareSetup() }, launch: { _ in XCTFail("Revoked consent launched setup") })
-        XCTAssertEqual(action.error, ProviderQuotaReadError.needsConsent.message)
-        XCTAssertNil(action.manualCommand)
+        do {
+            _ = try await source.prepareSetup()
+            XCTFail("Revoked consent prepared setup")
+        } catch { XCTAssertEqual(error as? ProviderQuotaReadError, .needsConsent) }
     }
 
     private actor OneUseSetupConsent {
@@ -2202,6 +2067,13 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testQueuedSteerBeforeReplacementRegistrationCannotRestoreProviderCancellation() async throws {
+        for heldWhileQueued in [true, false] {
+            try await assertRefusedSteerReleasesOnlyItsReplacement(heldWhileQueued: heldWhileQueued)
+        }
+    }
+
+    /// C is refused by its route wait while still queued, or later at its send.
+    private func assertRefusedSteerReleasesOnlyItsReplacement(heldWhileQueued: Bool) async throws {
         let (h, session, controller, _) = try await spyFixture()
         let row = AgentChatItem.user("host A", sequenceIndex: session.nextSequenceIndex)
         session.appendItem(row)
@@ -2225,12 +2097,18 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertTrue(acceptedB)
         await until("B send is held before registration") { sendGate.isWaiting }
         let preparationGate = Gate()
-        h.host.test_beforeACPToolIdleWait = { await preparationGate.wait() }
+        if !heldWhileQueued { h.host.test_beforeACPToolIdleWait = { await preparationGate.wait() } }
         defer { h.host.test_beforeACPToolIdleWait = nil }
         h.host.claudeCoordinator.installHostCapabilities(.init(
             isSessionCurrent: { $0 === session }, requestUIRefresh: { _, _ in }, scheduleSave: { _ in },
             stageClaudeResumeRecoveryHandoff: { _ in true }, prependPendingHandoff: { text, _ in text },
-            qualifyAgentSessionLinkProviderInputRoute: { _, _ in .unavailable },
+            qualifyAgentSessionLinkProviderInputRoute: { _, routeWait in
+                // Only the queued step may wait for a route.
+                guard routeWait != nil else { return .unavailable }
+                guard heldWhileQueued else { return .notRequired }
+                await preparationGate.wait()
+                return .unavailable
+            },
             hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in false },
             decorateAgentSessionLinkPrompt: { text, _, _ in .init(text: text, claim: nil, mustAbortDispatch: false) },
             acquireAgentSessionLinkPhysicalDispatch: { _, _ in true }, recordAgentSessionLinkPhysicalDispatchNotAttempted: { _, _ in },
@@ -3361,15 +3239,216 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
+    /// The route of a live process, as the steering wait sees it: linked but not connected yet.
+    @MainActor
+    private final class SteerRoute {
+        var isLinked = true
+        var isConnected = false
+        var callerIsCurrent = true
+        private(set) var checks = 0
+
+        init(host: AgentModeViewModel, tabID: UUID) throws {
+            let endpoint = try XCTUnwrap(host.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
+            let connectionID = UUID()
+            host.test_agentSessionLinkHasActiveOutboundLink = { @MainActor _ in self.isLinked }
+            host.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { @MainActor runID, _, _ in
+                self.checks += 1
+                guard self.isConnected else { return nil }
+                return AgentSessionLinkRunCatalogRouteToken(
+                    runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
+                    routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+                )
+            }
+            host.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, _ in token.connectionID == connectionID }
+        }
+    }
+
+    private func unroutedSteerFixture() async throws -> (
+        AgentSessionLinkRunnerHarness, AgentTabSession, MonitorFakeNativeController, AgentModeRunService, SteerRoute
+    ) {
+        let (h, session, controller, _) = try await spyFixture()
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        await controller.emit(.providerTurnStarted(turnID: UUID()))
+        await until("the turn to steer is running") { session.runState == .running }
+        return try (h, session, controller, service, SteerRoute(host: h.host, tabID: session.tabID))
+    }
+
+    func testSteersWaitForALateRouteAndGoOutOnceInOrder() async throws {
+        let (h, session, controller, service, route) = try await unroutedSteerFixture()
+        try queueSteer("first steer", in: session, service: service)
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        await until("the first steer waits for its route") { route.checks >= 3 }
+        try queueSteer("second steer", in: session, service: service)
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        let early = await controller.sentCount
+        XCTAssertEqual(early, 0, "nothing is written without a route")
+
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+        route.isConnected = true
+        await flush.task.value
+
+        let sent = await controller.sentMessages
+        let shutdowns = await controller.shutdownCount
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertTrue(sent.first?.contains("first steer") == true)
+        XCTAssertTrue(sent.last?.contains("second steer") == true)
+        XCTAssertEqual(shutdowns, 0, "steering never replaces the process")
+        XCTAssertFalse(session.items.contains { $0.kind == .error })
+        XCTAssertEqual(session.draftText, "")
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testStopEndsASteersRouteWaitAndReturnsItOnce() async throws {
+        let (h, session, controller, service, route) = try await unroutedSteerFixture()
+        let held = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        try queueSteer("stopped steer", in: session, service: service, files: [held])
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        await until("the steer waits for its route") { route.checks >= 3 }
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+
+        let stopped = ContinuousClock.now
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await flush.task.value
+        XCTAssertLessThan(ContinuousClock.now - stopped, .seconds(5), "Stop does not sit out the 10 s wait")
+
+        route.isConnected = true
+        let sent = await controller.sentCount
+        XCTAssertEqual(sent, 0)
+        XCTAssertEqual(session.draftText, "stopped steer")
+        XCTAssertEqual(session.pendingFileAttachments, [held])
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testShutdownSavesASteerThatIsWaitingForItsRoute() async throws {
+        let (h, session, controller, service, route) = try await unroutedSteerFixture()
+        let held = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        try queueSteer("waiting steer", in: session, service: service, files: [held])
+        try queueSteer("next steer", in: session, service: service)
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        await until("the steer waits for its route") { route.checks >= 3 }
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+
+        await service.cancelRun(
+            tabID: session.tabID, session: session, intent: .runtimeShutdown, completion: .terminalTeardownCompleted
+        )
+        await flush.task.value
+
+        XCTAssertEqual(session.composerState.recoveredQueue, [
+            .init(text: "waiting steer", attachments: [held], tags: [], workflow: nil),
+            .init(text: "next steer", tags: [], workflow: nil)
+        ])
+        XCTAssertEqual(session.draftText, "", "it is saved in one place only")
+        let sent = await controller.sentCount
+        XCTAssertEqual(sent, 0)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testProcessExitReturnsAWaitingSteerOnceWithItsFiles() async throws {
+        for cooperative in [false, true] {
+            let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: cooperative)
+            let route = try SteerRoute(host: h.host, tabID: session.tabID)
+            try await assertProcessExitReturnsAWaitingSteer(h, session, controller, route)
+        }
+        // A turn the process began by itself ends on a path that also retires its controller.
+        let (h, session, controller, _, route) = try await unroutedSteerFixture()
+        try await assertProcessExitReturnsAWaitingSteer(h, session, controller, route)
+    }
+
+    private func assertProcessExitReturnsAWaitingSteer(
+        _ h: AgentSessionLinkRunnerHarness, _ session: AgentTabSession,
+        _ controller: MonitorFakeNativeController, _ route: SteerRoute
+    ) async throws {
+        let turnID = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
+        let sentBefore = await controller.sentCount
+        let held = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        XCTAssertTrue(queueProductionClaudeSteer("waiting steer", in: session, harness: h, files: [held]))
+        await until("the steer waits for its route") { route.checks >= 3 }
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+        session.draftText = "newer typing"
+
+        // What a dead process reports: the error, its failed turn, then the end of its events.
+        await controller.exitProcess()
+        await controller.emit(.error("Claude process exited unexpectedly."))
+        await controller.emit(.turnCompleted(turnID: turnID, status: .failed))
+        await controller.shutdown()
+        await until("the run fails") { session.runState == .failed && session.agentTask == nil }
+        await flush.task.value
+
+        XCTAssertEqual(session.draftText, "waiting steer\nnewer typing")
+        XCTAssertEqual(session.pendingFileAttachments, [held])
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "the next start has nothing left to send")
+        XCTAssertNil(session.claudeSteeringFlushTask)
+        let sentAfter = await controller.sentCount
+        XCTAssertEqual(sentAfter, sentBefore)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testSteerWhoseRouteNeverArrivesIsReturnedOnceWithItsFiles() async throws {
+        let (h, session, controller, service, route) = try await unroutedSteerFixture()
+        h.host.claudeCoordinator.test_setProviderInputRouteWaitBudget(perWaitSeconds: 0.3, totalSeconds: 0.3)
+        let held = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        let newer = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
+        try queueSteer("unrouted steer", in: session, service: service, files: [held])
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        await until("the steer waits for its route") { route.checks >= 3 }
+        session.draftText = "newer draft"
+        session.pendingFileAttachments = [newer]
+        await session.claudeSteeringFlushTask?.task.value
+
+        let sent = await controller.sentCount
+        let shutdowns = await controller.shutdownCount
+        XCTAssertEqual(sent, 0)
+        XCTAssertEqual(shutdowns, 0, "steering never replaces the process")
+        XCTAssertEqual(session.draftText, "unrouted steer\nnewer draft", "text and files come back together")
+        XCTAssertEqual(session.pendingFileAttachments, [held, newer])
+        XCTAssertEqual(session.items.count { $0.kind == .error && $0.text.contains("[route:unavailable]") }, 1)
+        XCTAssertEqual(session.runState, .running, "the turn being steered carries on")
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testRouteWaitEndsEarlyWhenTheLinkOrItsCallerIsGone() async throws {
+        let (h, session, _, service, route) = try await unroutedSteerFixture()
+        let started = ContinuousClock.now
+        let unlinked = Task { @MainActor in
+            await h.host.linkExecutionRuntime.qualifyProviderInputRoute(
+                for: session, routeWait: .init(timeout: 30, isSteering: true, isCurrent: { true })
+            )
+        }
+        await until("the wait starts") { route.checks >= 3 }
+        route.isLinked = false
+        let withoutLink = await unlinked.value
+        XCTAssertEqual(withoutLink, .notRequired, "a session with no link left needs no route")
+
+        route.isLinked = true
+        let checks = route.checks
+        let finished = Task { @MainActor in
+            await h.host.linkExecutionRuntime.qualifyProviderInputRoute(
+                for: session, routeWait: .init(timeout: 30, isSteering: true, isCurrent: { route.callerIsCurrent })
+            )
+        }
+        await until("the second wait starts") { route.checks >= checks + 3 }
+        route.callerIsCurrent = false
+        let withoutCaller = await finished.value
+        XCTAssertEqual(withoutCaller, .superseded)
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(10), "neither wait runs to its limit")
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     func testDefinitivelyUnsentSteerReleasesCompletedProviderWork() async throws {
-        try await assertUnsentSteerRecovery(superseded: false)
+        try await assertUnsentSteerRecovery(superseded: false, heldWhileQueued: true)
+        try await assertUnsentSteerRecovery(superseded: false, heldWhileQueued: false)
     }
 
     func testSupersededSteerRestoresDequeuedFileAndDraftExactlyOnce() async throws {
-        try await assertUnsentSteerRecovery(superseded: true)
+        try await assertUnsentSteerRecovery(superseded: true, heldWhileQueued: true)
+        try await assertUnsentSteerRecovery(superseded: true, heldWhileQueued: false)
     }
 
-    private func assertUnsentSteerRecovery(superseded: Bool) async throws {
+    /// The answer finishes while the steer waits for its route in the queue, or later at its send.
+    private func assertUnsentSteerRecovery(superseded: Bool, heldWhileQueued: Bool) async throws {
         let (h, session, controller, _) = try await spyFixture()
         let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
         let providerID = UUID()
@@ -3381,7 +3460,11 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         h.host.claudeCoordinator.installHostCapabilities(.init(
             isSessionCurrent: { $0 === session }, requestUIRefresh: { _, _ in }, scheduleSave: { _ in },
             stageClaudeResumeRecoveryHandoff: { _ in true }, prependPendingHandoff: { text, _ in text },
-            qualifyAgentSessionLinkProviderInputRoute: { _, _ in await gate.wait()
+            qualifyAgentSessionLinkProviderInputRoute: { _, routeWait in
+                // Only the queued step may wait for a route.
+                let isQueued = routeWait != nil
+                if isQueued == heldWhileQueued { await gate.wait() }
+                if isQueued, !heldWhileQueued { return .notRequired }
                 return superseded ? .superseded : .unavailable
             },
             hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in false },
@@ -3397,7 +3480,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await controller.emit(.turnsCompleted(turnIDs: [providerID], status: .completed))
         await until("protected answer is consumed") { session.claudeExpectedTurnIDs.isEmpty }
         XCTAssertEqual(session.runState, .running)
-        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+        XCTAssertEqual(session.pendingClaudeSteeringInstructions.map(\.draftText), heldWhileQueued ? ["never sent"] : [])
         session.draftText = "new typing"
         session.pendingFileAttachments = [newer]
         gate.open()
@@ -3406,6 +3489,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(count, 0)
         XCTAssertEqual(session.pendingFileAttachments, [held, newer])
         XCTAssertEqual(session.draftText, "never sent\nnew typing")
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
@@ -3708,6 +3792,44 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         if case .settlementRecheck = event {} else { XCTFail("Replacement event must reach the retained reservation") }
         f.listener.close(inbox, returningTail: false)
         await cleanup(f)
+    }
+
+    func testSentFileSteerIsRetainedWithItsTurn() async throws {
+        let (h, session, controller, _) = try await spyFixture()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ClaudeSteerFiles-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        h.host.sessionAttachmentsRootOverride = { root }
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        let providerID = UUID()
+        await controller.setTurnInFlight(true)
+        await controller.emit(.providerTurnStarted(turnID: providerID))
+        await until("provider starts") { session.runState == .running }
+
+        let directory = try XCTUnwrap(h.host.attachmentLocation(for: session)).workspaceDirectory
+        let managedRoot = AgentAttachmentStore.managedStorageRootURL(for: directory)
+        try FileManager.default.createDirectory(at: managedRoot, withIntermediateDirectories: true)
+        let url = managedRoot.appendingPathComponent("\(UUID().uuidString).png")
+        try Data("steered image".utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = AgentFileAttachment(source: .localFile(path: url.path))
+        try queueSteer("use this", in: session, service: service, files: [file])
+        let accepted = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        XCTAssertTrue(accepted)
+        await until("the running turn owns the file") { session.attachmentsPendingProviderConsumptionCleanup == [file] }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+
+        await controller.emit(.turnsCompleted(turnIDs: [providerID], status: .completed))
+        await controller.completeLastTurn(status: .completed)
+        await until("the steered turn completes") { session.runState == .completed && session.agentTask == nil }
+        await h.host.attachmentRuntime.waitForRetention()
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let kept = AgentSessionAttachmentStore(rootURL: root).sessionFolderURL(sessionID: sessionID)
+            .appendingPathComponent("\(file.id.uuidString).png").path
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: kept)), Data("steered image".utf8))
+        XCTAssertEqual(session.items.first { $0.text == "use this" }?.attachments.first?.source, .localFile(path: kept))
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
     func testUncertainSteerWriteCannotReplayProtectedProviderSuccess() async throws {
@@ -4438,6 +4560,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     ) -> Bool {
         let row = AgentChatItem.user(text, sequenceIndex: session.nextSequenceIndex)
         session.appendItem(row)
+        session.composerStartCancellation?.recordOptimisticInput(row.id, on: session)
         return harness.host.runtimeSessionStore.startup.queueClaudeSteering(
             session: session,
             service: harness.host.runService,
@@ -4452,8 +4575,10 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         )
     }
 
+    /// Holds a steer at its route wait while still queued, or later at its send.
     private func installCooperativePreparationGate(
         _ gate: Gate,
+        heldWhileQueued: Bool,
         for session: AgentTabSession,
         harness: AgentSessionLinkRunnerHarness
     ) {
@@ -4463,9 +4588,11 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             scheduleSave: { _ in },
             stageClaudeResumeRecoveryHandoff: { _ in true },
             prependPendingHandoff: { text, _ in text },
-            qualifyAgentSessionLinkProviderInputRoute: { _, _ in
-                await gate.wait()
-                return .notRequired
+            qualifyAgentSessionLinkProviderInputRoute: { _, routeWait in
+                // Only the queued step may wait for a route, and only for a steer that is still wanted.
+                guard routeWait?.isCurrent() != false else { return .superseded }
+                if heldWhileQueued == (routeWait != nil) { await gate.wait() }
+                return routeWait?.isCurrent() == false ? .superseded : .notRequired
             },
             hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in true },
             decorateAgentSessionLinkPrompt: { text, _, _ in .init(text: text, claim: nil, mustAbortDispatch: false) },
@@ -4641,6 +4768,106 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         return confirmation
     }
 
+    /// A composer message comes back with its files and one reason. A start that has no composer message,
+    /// or whose message can't be withdrawn because something follows it, keeps its row and shows an error.
+    func testClaudeStartRefusedBeforeItsFirstTurnSaysWhyUnlessStopped() async throws {
+        let cases: [(change: String, expected: AgentRunStartEndReason?)] = [
+            ("early", .hostResourcesChanged), ("answered", .hostResourcesChanged),
+            ("workspace", .workspaceChanged), ("resources", .hostResourcesChanged),
+            ("withdrawn", .sendWithdrawn), ("stop", nil)
+        ]
+        for (change, expected) in cases {
+            for fromComposer in [true, false] {
+                let label = "\(change), composer: \(fromComposer)"
+                let (h, session, controller, _) = try await spyFixture(mcp: true)
+                // Everything is current until the last check before the send, except in the early case.
+                var reachedFinalCheck = false
+                var endedEarly = false
+                let launch = try AgentProviderLaunchInput(
+                    origin: h.startCommand(for: session), workspace: h.workspace, bindings: [],
+                    resourcesAreCurrent: { !endedEarly && !(reachedFinalCheck && change == "resources") },
+                    validateResources: {
+                        reachedFinalCheck = true
+                        if change == "stop" { session.stopState.invalidateScheduledStarts() }
+                        return change != "workspace"
+                    }
+                ).retainingDispatchAuthority(AgentDispatchFence { !(reachedFinalCheck && change == "withdrawn") }, observation: nil)
+                let file = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+                let row = AgentChatItem.user("host A", attachments: [file], sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(row)
+                let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+                service.testAtClaudeStartupBoundary = {
+                    guard ["early", "answered"].contains(change), $0 == .toolTrackingCompleted, !endedEarly else { return }
+                    endedEarly = true
+                    if change == "answered" { session.appendItem(.assistant("Late note", sequenceIndex: session.nextSequenceIndex)) }
+                }
+                try await h.host.test_composeRunService(service).startRun(
+                    tabID: session.tabID, session: session, origin: h.startCommand(for: session), providerLaunchInput: launch,
+                    initialUserMessage: row.text, initialMessageForRun: row.text, attachments: [file],
+                    initialUserItemID: fromComposer ? row.id : nil
+                )
+                await until("the refused start ends: \(label)") { session.runState == .cancelled && session.activeRunOwnership == nil }
+                await session.agentTask?.value
+
+                let returns = fromComposer && expected != nil && change != "answered"
+                if expected != nil {
+                    // The message goes back, or its reason is added, just after the run has ended.
+                    await until("the refusal is shown: \(label)") {
+                        returns ? h.host.draftRestorationEvent != nil : session.items.contains { $0.kind == .error }
+                    }
+                }
+                let sent = await controller.sentCount
+                XCTAssertEqual(sent, 0, label)
+                XCTAssertEqual(session.items.contains { $0.id == row.id }, !returns, label)
+                XCTAssertEqual(h.host.draftRuntime.text(for: session.tabID), returns ? "host A" : "", label)
+                XCTAssertEqual(session.pendingFileAttachments, returns ? [file] : [], label)
+                XCTAssertEqual(h.host.draftRestorationEvent?.message, returns ? expected?.message : nil, label)
+                XCTAssertEqual(
+                    session.items.filter { $0.kind == .error }.map(\.text), returns ? [] : expected.map { [$0.message] } ?? [], label
+                )
+                let result = h.host.mcpRuntime.mcpSnapshot(for: session, canonicalTerminalState: .cancelled)
+                XCTAssertEqual(result?.statusText, returns ? "Run cancelled." : expected?.message ?? "Run cancelled.", label)
+                await h.host.claudeCoordinator.shutdownClaudeSession(session)
+            }
+        }
+    }
+
+    func testStopDuringAStartReturnsOnlyAMessageClaudeNeverGot() async throws {
+        for isSent in [false, true] {
+            let (h, session, controller, _) = try await spyFixture(mcp: true)
+            let file = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+            let row = AgentChatItem.user("host A", attachments: [file], sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(row)
+            let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+            var stop: Task<Void, Never>?
+            func pressStop() {
+                stop = Task { await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted) }
+            }
+            service.testAtClaudeStartupBoundary = { if !isSent, $0 == .toolTrackingCompleted { pressStop() } }
+            try await h.host.test_composeRunService(service).startRun(
+                tabID: session.tabID, session: session, origin: h.startCommand(for: session), initialUserMessage: row.text,
+                initialMessageForRun: row.text, attachments: [file], initialUserItemID: row.id
+            )
+            if isSent {
+                await until("Claude has the message") { !session.claudeExpectedTurnIDs.isEmpty }
+                pressStop()
+            }
+            await until("the run is stopped") { session.runState == .cancelled && session.activeRunOwnership == nil }
+            await stop?.value
+            await session.agentTask?.value
+            if !isSent {
+                await until("the message is back") { !session.items.contains { $0.id == row.id } }
+            }
+
+            let sent = await controller.sentCount
+            XCTAssertEqual(sent, isSent ? 1 : 0)
+            XCTAssertEqual(session.items.contains { $0.id == row.id }, isSent)
+            XCTAssertEqual(h.host.draftRuntime.text(for: session.tabID), isSent ? "" : "host A")
+            XCTAssertEqual(session.pendingFileAttachments, isSent ? [] : [file])
+            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        }
+    }
+
     func testStopReturnsMessagesHeldForAPermissionChange() async throws {
         let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
@@ -4712,11 +4939,11 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testCooperativeSteerRecoversDequeuedDraftOnlyForTheOwnerAfterPredecessorCompletes() async throws {
-        for ownsCleanup in [true, false] {
+        for (ownsCleanup, heldWhileQueued) in [(true, true), (true, false), (false, true), (false, false)] {
             let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
             await controller.setTurnInFlight(true)
             let gate = Gate()
-            installCooperativePreparationGate(gate, for: session, harness: h)
+            installCooperativePreparationGate(gate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
             let original = AgentFileAttachment(source: .url("https://example.invalid/original.png"))
             let newer = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
             var current = true
@@ -4724,8 +4951,8 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                 "never sent", in: session, harness: h, files: [original],
                 inputAdmission: .init(isCurrent: { current }, ownsCleanup: { ownsCleanup })
             ))
-            await until("B leaves the queue and suspends in route preparation") { gate.isWaiting }
-            XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+            await until("B suspends in route preparation") { gate.isWaiting }
+            XCTAssertEqual(session.pendingClaudeSteeringInstructions.map(\.draftText), heldWhileQueued ? ["never sent"] : [])
             await controller.emit(.turnsCompleted(turnIDs: [hostA], status: .completed))
             await until("A completes with B still held") { !session.claudeExpectedTurnIDs.contains(hostA) }
             XCTAssertTrue(session.hasActiveClaudeCooperativeSettlementHolds())
@@ -4746,10 +4973,15 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testCooperativeSteerDefersSettlementWhenACompletesDuringSuspendedBPreparation() async throws {
+        try await assertCooperativeSteerDefersSettlement(heldWhileQueued: true)
+        try await assertCooperativeSteerDefersSettlement(heldWhileQueued: false)
+    }
+
+    private func assertCooperativeSteerDefersSettlement(heldWhileQueued: Bool) async throws {
         let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
         let prepGate = Gate()
-        installCooperativePreparationGate(prepGate, for: session, harness: h)
+        installCooperativePreparationGate(prepGate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
 
         XCTAssertTrue(queueProductionClaudeSteer("coop B", in: session, harness: h))
         XCTAssertTrue(session.claudeSupersedingProtectedTurnIDs.isEmpty, "Cooperative steering must not claim superseding protection")
@@ -4780,10 +5012,15 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testCooperativeSteerPreservesPredecessorFailureWhenBSucceeds() async throws {
+        try await assertCooperativeSteerPreservesPredecessorFailure(heldWhileQueued: true)
+        try await assertCooperativeSteerPreservesPredecessorFailure(heldWhileQueued: false)
+    }
+
+    private func assertCooperativeSteerPreservesPredecessorFailure(heldWhileQueued: Bool) async throws {
         let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
         let prepGate = Gate()
-        installCooperativePreparationGate(prepGate, for: session, harness: h)
+        installCooperativePreparationGate(prepGate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
 
         XCTAssertTrue(queueProductionClaudeSteer("coop B", in: session, harness: h))
         // Suspended in preparation BEFORE beginInputHandoff, so A's failure is consumed immediately.
@@ -4803,15 +5040,22 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await until("aggregate outcome settles as failed") { session.runState == .failed && session.agentTask == nil }
 
         XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .failed)
+        let sent = await controller.sentMessages
+        XCTAssertEqual(sent.count { $0.contains("coop B") }, 1)
+        XCTAssertEqual(session.draftText, "", "a delivered steer is not also returned")
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
     func testCooperativeTwoHoldsWithdrawingOneKeepsRunActiveUntilSecondSettles() async throws {
-        for predecessorStatus in [NativeAgentRuntimeTurnStatus.completed, .failed] {
+        let cases: [(NativeAgentRuntimeTurnStatus, Bool)] = [
+            (.completed, true), (.completed, false), (.failed, true), (.failed, false)
+        ]
+        for (predecessorStatus, heldWhileQueued) in cases {
             let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
             await controller.setTurnInFlight(true)
             let prepGate = Gate()
-            installCooperativePreparationGate(prepGate, for: session, harness: h)
+            installCooperativePreparationGate(prepGate, heldWhileQueued: heldWhileQueued, for: session, harness: h)
 
             let b1Current = false
             var b2Current = true
@@ -4930,6 +5174,375 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertTrue(expectedIDs.contains(hostA))
         await controller.emit(.turnsCompleted(turnIDs: expectedIDs, status: .completed))
         await until("run completes after approval") { session.runState == .completed && session.agentTask == nil }
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testAnsweredApprovalSendsWaitingMessageCooperatively() async throws {
+        let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        let approval = AgentApprovalRequest(
+            requestID: .claudeControl("approval-before-steer"), method: "control/can_use_tool", kind: .commandExecution,
+            threadID: "monitor-native-session", turnID: "turn-1", itemID: "toolu_approval", command: "echo hi"
+        )
+        await controller.emit(.approvalRequest(approval))
+        await until("the approval is shown") { session.runState == .waitingForApproval && session.pendingApproval?.id == approval.id }
+
+        for text in ["message B", "message C"] {
+            XCTAssertEqual(
+                h.host.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: text, delivery: .steerWhenReady), .queued
+            )
+        }
+        XCTAssertEqual(session.userQueuedComposerMessages(canPromote: { _ in false }).map(\.sendsWhenReady), [true, true])
+        let sentBefore = await controller.sentCount
+        XCTAssertEqual(sentBefore, 1, "Nothing is sent over the approval")
+
+        let command = try XCTUnwrap(h.host.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+        XCTAssertTrue(h.host.interactionRuntime.submitApprovalDecision(command: command, requestID: approval.id, decision: .accept))
+        await until("both messages are sent") { session.claudeExpectedTurnIDs.count == 3 }
+        XCTAssertTrue(session.claudeExpectedTurnIDs.contains(hostA))
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        let deliveries = await controller.sentDeliveries
+        XCTAssertEqual(deliveries, [.standard, .cooperativeNext, .cooperativeNext])
+        let sent = await controller.sentMessages
+        XCTAssertEqual(sent.count, 3)
+        XCTAssertTrue(sent.dropFirst().first?.contains("message B") == true)
+        XCTAssertTrue(sent.last?.contains("message C") == true)
+        let calls = await controller.inputBoundaryCalls
+        XCTAssertFalse(calls.contains { $0.hasPrefix("interrupt:") })
+
+        await controller.emit(.turnsCompleted(turnIDs: Array(session.claudeExpectedTurnIDs), status: .completed))
+        await until("the run completes") { session.runState == .completed && session.agentTask == nil }
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    private func lateApproval(_ receipt: String) -> AgentApprovalRequest {
+        AgentApprovalRequest(
+            id: UUID(),
+            requestID: .claudeControl(receipt),
+            method: "control/can_use_tool",
+            kind: .commandExecution,
+            threadID: "monitor-native-session",
+            turnID: "turn-1",
+            itemID: receipt,
+            reason: "Run command",
+            command: "echo hi",
+            cwd: nil,
+            grantRoot: nil,
+            details: []
+        )
+    }
+
+    /// Starts a run and types "early steer" while its first message is still being written. The turn
+    /// is then in flight, and the steer stays queued until the caller starts its flush.
+    private func startRunWithAnEarlySteer() async throws -> (
+        AgentSessionLinkRunnerHarness, AgentTabSession, MonitorFakeNativeController, AgentModeRunService
+    ) {
+        let (h, session, controller, _) = try await spyFixture()
+        let opening = Gate()
+        await controller.setSendSuspension { await opening.wait() }
+        let row = AgentChatItem.user("host A", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        try await h.host.test_composeRunService(service).startRun(
+            tabID: session.tabID,
+            session: session,
+            origin: h.startCommand(for: session),
+            initialUserMessage: row.text,
+            initialMessageForRun: row.text,
+            attachments: [],
+            initialUserItemID: row.id
+        )
+        await until("the first message is being written") { opening.isWaiting }
+
+        // Keep the flush back until the approval is on screen.
+        session.isMCPInstructionDispatchInProgress = true
+        XCTAssertTrue(queueProductionClaudeSteer("early steer", in: session, harness: h))
+        XCTAssertEqual(session.pendingClaudeSteeringInstructions.first?.deliveryMode, .legacyInterrupt)
+        await controller.setSendSuspension {}
+        opening.open()
+        await until("host turn A is registered and claimed by the steer") {
+            session.claudeAcceptedHostTurnIDs.count == 1 && !session.claudeSupersedingProtectedTurnIDs.isEmpty
+        }
+        await controller.setTurnInFlight(true)
+        return (h, session, controller, service)
+    }
+
+    /// Returns once the steer has been taken from the queue and put back.
+    private func startFlushUntilTheSteerIsHeld(
+        session: AgentTabSession, service: AgentModeRunService
+    ) async throws -> AgentTabSession.ClaudeSteeringFlushTask {
+        var wasTaken = false
+        let changes = session.monitorObservationSignal.sink { _ in
+            if session.pendingClaudeSteeringInstructions.isEmpty { wasTaken = true }
+        }
+        defer { changes.cancel() }
+        let accepted = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        XCTAssertTrue(accepted)
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+        await until("the steer is held") { wasTaken && session.pendingClaudeSteeringInstructions.count == 1 }
+        return flush
+    }
+
+    /// Claude reports cooperative support only once its turn has begun. A steer queued before that
+    /// must not keep the interrupting delivery, which would cancel an approval that appeared since.
+    func testSteerQueuedDuringStartupKeepsAnApprovalWhenSupportIsKnownLate() async throws {
+        for sessionHasSeenSupport in [true, false] {
+            let (h, session, controller, service) = try await startRunWithAnEarlySteer()
+            await controller.setSupportsCooperativeSteering(true)
+            if sessionHasSeenSupport {
+                await controller.emit(.runtimeInit(.init(
+                    sessionID: "monitor-native-session",
+                    tools: [],
+                    mcpServerStatuses: [:],
+                    initializeResponse: nil,
+                    supportsCooperativeSteering: true
+                )))
+            }
+            let approval = lateApproval("late-support-receipt")
+            await controller.emit(.approvalRequest(approval))
+            await until("the approval is on screen") { session.pendingApproval?.id == approval.id }
+            XCTAssertEqual(session.supportsClaudeCooperativeSteeringForCurrentController, sessionHasSeenSupport)
+
+            session.isMCPInstructionDispatchInProgress = false
+            let accepted = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+            XCTAssertTrue(accepted)
+            await session.claudeSteeringFlushTask?.task.value
+
+            let label = "session has seen support: \(sessionHasSeenSupport)"
+            XCTAssertEqual(session.pendingApproval?.id, approval.id, label)
+            XCTAssertEqual(session.runState, .waitingForApproval, label)
+            let responses = await controller.permissionResponses
+            XCTAssertTrue(responses.isEmpty, label)
+            let calls = await controller.inputBoundaryCalls
+            XCTAssertFalse(calls.contains { $0.hasPrefix("interrupt:") }, label)
+            let deliveries = await controller.sentDeliveries
+            XCTAssertEqual(deliveries, [.standard, .cooperativeNext], label)
+            let sent = await controller.sentMessages
+            XCTAssertEqual(sent.count { $0.contains("early steer") }, 1, label)
+            XCTAssertEqual(session.draftText, "", label)
+            XCTAssertFalse(session.items.contains { $0.kind == .error }, label)
+            XCTAssertTrue(session.claudeSupersedingProtectedTurnIDs.isEmpty, "Turn A is no longer superseded; \(label)")
+            XCTAssertFalse(session.hasActiveClaudeCooperativeSettlementHolds(), label)
+
+            await controller.emit(.turnsCompleted(turnIDs: Array(session.claudeExpectedTurnIDs), status: .completed))
+            await until("the run completes") { session.runState == .completed && session.agentTask == nil }
+            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        }
+    }
+
+    /// Without cooperative support a steer interrupts, but never past an approval its sender had not seen.
+    func testSteerWaitsForAnApprovalThatAppearedAfterItWasTyped() async throws {
+        for decision in [AgentApprovalDecision.accept, .decline, .cancel] {
+            let label = "\(decision)"
+            let (h, session, controller, service) = try await startRunWithAnEarlySteer()
+            let first = lateApproval("first-receipt")
+            let second = lateApproval("second-receipt")
+            await controller.emit(.approvalRequest(first))
+            await controller.emit(.approvalRequest(second))
+            await until("both approvals are pending") { session.pendingApprovals.count == 2 }
+
+            session.isMCPInstructionDispatchInProgress = false
+            let flush = try await startFlushUntilTheSteerIsHeld(session: session, service: service)
+
+            let command = try XCTUnwrap(h.host.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+            // Answering the one that is not at the front must not release the steer early.
+            for (approval, remaining) in [(second, [first]), (first, [])] {
+                for _ in 0 ..< 50 {
+                    await Task.yield()
+                }
+                let calls = await controller.inputBoundaryCalls
+                XCTAssertFalse(calls.contains { $0.hasPrefix("interrupt:") }, label)
+                let sent = await controller.sentCount
+                XCTAssertEqual(sent, 1, "Only the first message has gone out; \(label)")
+                XCTAssertTrue(h.host.interactionRuntime.submitApprovalDecision(
+                    command: command, requestID: approval.id, decision: decision
+                ), label)
+                XCTAssertEqual(session.pendingApprovals, remaining, label)
+            }
+            await flush.task.value
+
+            let responses = await controller.permissionResponses
+            XCTAssertEqual(responses.map(\.id), ["second-receipt", "first-receipt"], "Only the user's answers; \(label)")
+            XCTAssertEqual(responses.map(\.decision), [decision, decision], label)
+            let deliveries = await controller.sentDeliveries
+            XCTAssertEqual(deliveries, [.standard, .standard], label)
+            let messages = await controller.sentMessages
+            XCTAssertEqual(messages.count { $0.contains("early steer") }, 1, label)
+            let calls = await controller.inputBoundaryCalls
+            XCTAssertEqual(calls.last { $0 != "send" }, "interrupt:interrupt", "It interrupts only after the answers; \(label)")
+            XCTAssertEqual(session.draftText, "", label)
+            XCTAssertFalse(session.items.contains { $0.kind == .error }, label)
+            await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        }
+    }
+
+    /// A send can wait on its workspace before it is queued. Its sender saw only what was on screen at Send.
+    func testSteerCountsOnlyApprovalsOnScreenWhenItWasSent() async throws {
+        let (h, session, controller, service) = try await startRunWithAnEarlySteer()
+        await controller.emit(.approvalRequest(lateApproval("seen-receipt")))
+        await until("the first approval is on screen") { session.pendingApprovals.count == 1 }
+        let submissions = h.host.runtimeSessionStore.submissions
+        let command = try XCTUnwrap(h.host.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+        let attempt = try AgentComposerSubmitAttempt(
+            id: UUID(), target: XCTUnwrap(submissions.programmaticTarget(command)),
+            inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "sent"
+        )
+        guard case let .claimed(claim) = submissions.claim(attempt, command: command) else {
+            return XCTFail("Expected claim")
+        }
+        await controller.emit(.approvalRequest(lateApproval("unseen-receipt")))
+        await until("the second approval is pending") { session.pendingApprovals.count == 2 }
+
+        XCTAssertTrue(queueProductionClaudeSteer("sent", in: session, harness: h))
+        XCTAssertEqual(
+            session.pendingClaudeSteeringInstructions.last?.approvalsWhenQueued, [.claudeControl("seen-receipt")]
+        )
+
+        _ = submissions.release(claim)
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    /// The run may not have read the approval yet. The steer must wait for it, not retry in a loop.
+    func testSteerWaitsWithoutRetryingForAnApprovalStillInTheStream() async throws {
+        for autoApproved in [false, true] {
+            let label = "auto-approved: \(autoApproved)"
+            let (h, session, controller, service) = try await startRunWithAnEarlySteer()
+            await controller.setAutoApproves(autoApproved)
+            let stream = try XCTUnwrap(h.host.claudeCoordinator.controllerListeners[session.tabID]?.subscription)
+            stream.beginInputHandoff()
+            let approval = lateApproval("unread-receipt")
+            await controller.emit(.approvalRequest(approval))
+            await until("the approval is in the stream") { stream.pendingApprovalIDs == ["unread-receipt"] }
+
+            session.isMCPInstructionDispatchInProgress = false
+            let flush = try await startFlushUntilTheSteerIsHeld(session: session, service: service)
+            var retries = 0
+            let changes = session.monitorObservationSignal.sink { _ in
+                if session.pendingClaudeSteeringInstructions.isEmpty { retries += 1 }
+            }
+            for _ in 0 ..< 500 {
+                await Task.yield()
+            }
+            changes.cancel()
+            XCTAssertEqual(retries, 0, label)
+            let sentWhileHeld = await controller.sentCount
+            XCTAssertEqual(sentWhileHeld, 1, "Only the first message has gone out; \(label)")
+
+            stream.endInputHandoff()
+            if !autoApproved {
+                await until("the approval is on screen") { session.pendingApproval?.id == approval.id }
+                let command = try XCTUnwrap(h.host.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+                XCTAssertTrue(h.host.interactionRuntime.submitApprovalDecision(
+                    command: command, requestID: approval.id, decision: .accept
+                ))
+            }
+            await flush.task.value
+
+            let messages = await controller.sentMessages
+            XCTAssertEqual(messages.count { $0.contains("early steer") }, 1, label)
+            await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        }
+    }
+
+    func testStartThatBecomesASteerKeepsAnApprovalThatAppearedDuringAdoption() async throws {
+        let (h, session, controller, _) = try await spyFixture(mcp: true)
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        let gate = Gate()
+        h.host.mcpRuntime.test_afterEpochBegan = { await gate.wait() }
+        await controller.setTurnInFlight(true)
+        await controller.emit(.providerTurnStarted(turnID: UUID()))
+        await until("adoption is held") { gate.isWaiting }
+        let row = AgentChatItem.user("typed while idle", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let candidate = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
+        let start = Task { @MainActor in
+            await h.host.startAgentRun(
+                tabID: session.tabID, initialMessage: row.text,
+                directStartOptions: .init(localComposerCandidate: candidate, initialUserItemID: row.id)
+            )
+        }
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        let approval = lateApproval("adoption-receipt")
+        session.enqueuePendingApproval(approval)
+        // Keep the flush back until the test starts it.
+        session.isMCPInstructionDispatchInProgress = true
+        gate.open()
+        _ = await start.value
+        XCTAssertEqual(session.pendingClaudeSteeringInstructions.map(\.draftText), [row.text])
+        XCTAssertEqual(session.pendingApprovals, [approval], "it is on screen when the start becomes a steer")
+
+        session.isMCPInstructionDispatchInProgress = false
+        let flush = try await startFlushUntilTheSteerIsHeld(session: session, service: service)
+        XCTAssertEqual(session.pendingApprovals, [approval])
+        let responses = await controller.permissionResponses
+        XCTAssertTrue(responses.isEmpty)
+        let calls = await controller.inputBoundaryCalls
+        XCTAssertFalse(calls.contains { $0.hasPrefix("interrupt:") })
+
+        h.host.mcpRuntime.test_afterEpochBegan = nil
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await flush.task.value
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        if let context = session.mcpControlContext { await AgentRunSessionStore.cleanup(registration: context.registration) }
+    }
+
+    func testStopReturnsASteerThatIsWaitingForAnApproval() async throws {
+        let (h, session, controller, service) = try await startRunWithAnEarlySteer()
+        await controller.emit(.approvalRequest(lateApproval("stopped-receipt")))
+        await until("the approval is on screen") { session.pendingApproval != nil }
+        session.isMCPInstructionDispatchInProgress = false
+        let flush = try await startFlushUntilTheSteerIsHeld(session: session, service: service)
+
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await flush.task.value
+
+        let sent = await controller.sentCount
+        XCTAssertEqual(sent, 1)
+        XCTAssertEqual(session.draftText, "early steer")
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testShutdownSavesASteerThatIsWaitingForAnApproval() async throws {
+        let (h, session, controller, service) = try await startRunWithAnEarlySteer()
+        await controller.emit(.approvalRequest(lateApproval("shutdown-receipt")))
+        await until("the approval is on screen") { session.pendingApproval != nil }
+        session.isMCPInstructionDispatchInProgress = false
+        let flush = try await startFlushUntilTheSteerIsHeld(session: session, service: service)
+
+        await service.cancelRun(
+            tabID: session.tabID, session: session, intent: .runtimeShutdown, completion: .terminalTeardownCompleted
+        )
+        await flush.task.value
+
+        XCTAssertEqual(session.composerState.recoveredQueue, [.init(text: "early steer", tags: [], workflow: nil)])
+        XCTAssertEqual(session.draftText, "", "it is saved in one place only")
+        let sent = await controller.sentCount
+        XCTAssertEqual(sent, 1, "Only the first message has gone out")
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    /// An approval already on screen when the steer is typed is a deliberate interrupt.
+    func testSteerTypedAfterAnApprovalStillCancelsIt() async throws {
+        let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: false)
+        await controller.setTurnInFlight(true)
+        await controller.emit(.approvalRequest(lateApproval("seen-receipt")))
+        await until("the approval is on screen") { session.pendingApproval != nil }
+
+        XCTAssertTrue(queueProductionClaudeSteer("deliberate steer", in: session, harness: h))
+        await until("the steer is sent") { session.claudeAcceptedHostTurnIDs.count == 2 }
+
+        XCTAssertNil(session.pendingApproval)
+        let responses = await controller.permissionResponses
+        XCTAssertEqual(responses.map(\.id), ["seen-receipt"])
+        XCTAssertEqual(responses.map(\.decision), [.cancel])
+        let calls = await controller.inputBoundaryCalls
+        XCTAssertTrue(calls.contains("interrupt:interrupt"))
+        await controller.completeLastTurn(status: .completed)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 

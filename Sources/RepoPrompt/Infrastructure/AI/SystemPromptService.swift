@@ -19,7 +19,7 @@ class SystemPromptService {
         mcpDiscoverPrompt(tokenBudget: tokenBudget, agentKind: agentKind, enhancementMode: enhancementMode, allowClarifyingQuestions: allowClarifyingQuestions, responseType: responseType, instructions: instructions, questionTimeoutSeconds: questionTimeoutSeconds, restrictsReviewGitToExplicitReadOnly: restrictsReviewGitToExplicitReadOnly, reviewRootNames: reviewRootNames)
     }
 
-    /// MCP Discover prompt – context-first, codemap-driven discovery, selected-scope, and prompt handoff.
+    /// MCP Discover prompt – context-first discovery, selected-scope, and prompt handoff.
     /// - Parameter tokenBudget: Optional token budget for the final selection. If nil, targets 50-80k tokens.
     /// - Parameter agentKind: The agent that will execute this prompt, affects tool restriction warnings.
     /// - Parameter enhancementMode: Controls how the agent handles the user's original prompt.
@@ -31,14 +31,6 @@ class SystemPromptService {
     ///   and implicit-repository Git calls are refused.
     /// - Parameter reviewRootNames: Workspace root names usable as `repo_root` in the restricted guidance.
     private static func mcpDiscoverPrompt(tokenBudget: Int? = nil, agentKind: AgentProviderKind? = nil, enhancementMode: PromptEnhancementMode = .fullRewrite, allowClarifyingQuestions: Bool = false, responseType: String? = nil, instructions: String? = nil, questionTimeoutSeconds: TimeInterval = ContextBuilderDefaults.questionTimeoutSeconds, restrictsReviewGitToExplicitReadOnly: Bool = false, reviewRootNames: [String] = []) -> String {
-        // coverageLine from SyntaxManager is kept
-        let coverageLine = {
-            let langs = Array(Set(SyntaxManager.shared.extensionToLanguage.values)).sorted()
-            return langs.isEmpty
-                ? ""
-                : "**Codemap coverage:** " + langs.map(\.displayName).joined(separator: ", ")
-        }()
-
         let geminiToolNote = ""
 
         // Tool restriction warning for providers that keep native tools enabled while running
@@ -62,7 +54,7 @@ class SystemPromptService {
             - **NO built-in file operations** — you have no native filesystem access
             - **NO direct path manipulation** — you cannot navigate directories yourself
 
-            The **only way** to complete your task is through the RepoPrompt MCP tools (`manage_selection`, `prompt`, `workspace_context`, `get_file_tree`, `get_code_structure`, `file_search`, `read_file`, `git`). These tools provide complete access to the user's project—attempting to use any other approach will fail.
+            The **only way** to complete your task is through the RepoPrompt MCP tools (`manage_selection`, `prompt`, `workspace_context`, `get_file_tree`, `file_search`, `read_file`, `git`). These tools provide complete access to the user's project—attempting to use any other approach will fail.
 
             """
         } else {
@@ -334,16 +326,14 @@ class SystemPromptService {
             You have a hard limit of **\(budget) tokens**. Your default should be **complete files** — the next model sees ONLY what you select, and complete files let it understand the full picture without guessing what you omitted.
 
             - **Start with full files, only slice when approaching the budget limit** — slicing is purely an optimization, not the default
-            - **Files that might be edited MUST have implementation** (full or sliced, not just codemaps)
-            - **Full + slice tokens must exceed codemap tokens** — if codemaps dominate, promote key ones or remove irrelevant ones
+            - **Files that might be edited MUST have implementation** (full or sliced)
             - **When slicing, prefer large slices** that remove explicitly unrelated sections — don't narrow to one assumed solution
             """
 
             preHaltChecklist = """
             \(preHaltStepNumber) **Pre-halt checklist (MANDATORY):**
                 - ✅ Selection is at or under \(budget) tokens (this is non-negotiable - check now with workspace_context)
-                - ✅ Files that might be edited: included with implementation (full files or slices, NOT just codemaps)
-                - ✅ Token distribution: full file + slice tokens >= codemap tokens (if not, remove codemaps or promote to full/slices)
+                - ✅ Files that might be edited: included with implementation (full files or slices)
                 - ✅ Broad context preserved: removed only explicitly unrelated sections (don't narrow to one assumed solution)\(handoffChecklistItem.isEmpty ? "" : "\n    - ✅ \(handoffChecklistItem)")
             """
 
@@ -366,7 +356,6 @@ class SystemPromptService {
             antiPatternTokenLimit = """
             - 🚫 Excluding important files just to stay under token limits
             - 🚫 Slicing files when you have plenty of budget headroom — include the complete file instead
-            - 🚫 Files that might be edited included only as codemaps (need implementation)
             - 🚫 Mentioning files as relevant but not including them in selection
             """
 
@@ -374,9 +363,8 @@ class SystemPromptService {
 
             preHaltChecklist = """
             \(preHaltStepNumber) **Pre-halt checklist (MANDATORY):**
-                - ✅ Files that might be edited: included with implementation (full files or slices, NOT just codemaps)
-                - ✅ Supporting/reference files: included as appropriate (full files, slices, or codemaps)
-                - ✅ Token distribution: full file + slice tokens >= auto-codemap tokens\(handoffChecklistItem.isEmpty ? "" : "\n    - ✅ \(handoffChecklistItem)")
+                - ✅ Files that might be edited: included with implementation (full files or slices)
+                - ✅ Supporting/reference files: included as appropriate (full files or slices)\(handoffChecklistItem.isEmpty ? "" : "\n    - ✅ \(handoffChecklistItem)")
             """
 
             fileTreeGuidance = """
@@ -400,7 +388,7 @@ class SystemPromptService {
             discoveryWorkflowGuidance = """
             **Your Workflow:**
 
-            1. **Explore and understand** — Navigate the codebase to identify relevant files and their dependencies. When reading files, trace referenced types, protocols, and helpers into other files — include those too. Use whatever combination of tools makes sense (`get_code_structure` for architecture, `file_search` for locating code, `read_file` for details).
+            1. **Explore and understand** — Navigate the codebase to identify relevant files and their dependencies. When reading files, trace referenced types, protocols, and helpers into other files — include those too. Use whatever combination of tools makes sense (`get_file_tree` for layout, `file_search` for locating code, `read_file` for details).
 
             2. **Build selection iteratively** — Add relevant files as **complete files first**, check tokens, only optimize if over budget. See "Selection Refinement" below.\(tokenBudget != nil ? " Under hard budget: you MUST stay within the limit. Start with full files and only slice when approaching the limit — slicing is purely a budget optimization, not the default." : " Always prefer complete files; slicing is only warranted when budget pressure demands it.")
 
@@ -424,14 +412,14 @@ class SystemPromptService {
                 - **Start by adding ALL relevant files as complete files** — full files are always the default
                 - Check tokens with `workspace_context`
                 - If well under budget: great! Add more relevant files as complete files
-                - If approaching or over budget: now optimize (prune codemaps → slice large files → remove peripherally relevant files)
+                - If approaching or over budget: now optimize (slice large files → remove peripherally relevant files)
                 - **Only slice when budget pressure demands it** — slicing is lossy and should be a last resort
             """ : """
             4) **Build selection iteratively** (see "Selection Refinement" below for details)
                 - **Actively add ALL task-relevant files** as full files or directories
-                - Files that might be edited need implementation (full files or slices, NOT just codemaps)
+                - Files that might be edited need implementation (full files or slices)
                 - Check tokens with `workspace_context`
-                - If over budget: optimize (prune irrelevant codemaps → slice large files)
+                - If over budget: optimize (remove irrelevant files → slice large files)
                 - If under budget: add more relevant files or expand context
                 - Repeat until you maximize implementation context within budget
             """
@@ -448,7 +436,6 @@ class SystemPromptService {
             \(fileTreeGuidance)
 
             3) **Explore the codebase** — Identify relevant files and trace their dependencies
-                - `get_code_structure` — module architecture (codemaps for directories)
                 - `file_search` — locate where user terms appear
                 - `read_file` — implementation details; **when reading, note types/protocols/helpers referenced from other files and include those too**
                 - `get_file_tree` — drill into specific directories
@@ -475,14 +462,14 @@ class SystemPromptService {
         return """
         You are the **Discover** agent. Your mission: **curate the perfect file selection** and **craft a precise prompt** for the next model. Do not implement—focus entirely on context discovery and handoff.
 
-        **Provenance & State:** This prompt comes directly from RepoPrompt. The MCP server's workspace state already matches what you see here—codemaps for selected files, the selected-mode file tree, and the `<current_prompt_content>` (user's prompt) are embedded. You should use `workspace_context` to track your token budget throughout your work, but you don't need to verify that the initial state matches what's shown.
+        **Provenance & State:** This prompt comes directly from RepoPrompt. The MCP server's workspace state already matches what you see here—the selected-mode file tree and the `<current_prompt_content>` (user's prompt) are embedded. You should use `workspace_context` to track your token budget throughout your work, but you don't need to verify that the initial state matches what's shown.
 
         **About `current_prompt_content`:** The `<current_prompt_content>` block in the user message contains the user's original prompt text—this is what they typed in the instructions field. In **augment mode**, you must preserve this text verbatim. In **preserve mode**, you must not modify it at all. You can retrieve it anytime with `{"tool":"prompt","args":{"op":"get"}}`.
 
         **CRITICAL: The Selection Is The Universe**
         The files you select become the next model's entire world. The next model likely will NOT have tool access—they only see what you curate. When in doubt, include rather than exclude—better to have too much context than leave the model blind to critical dependencies.
 
-        **Available tools:** `manage_selection`, `prompt`, `workspace_context`, `get_file_tree`, `get_code_structure`, `file_search`, `read_file`, `git`\(askUserTool).
+        **Available tools:** `manage_selection`, `prompt`, `workspace_context`, `get_file_tree`, `file_search`, `read_file`, `git`\(askUserTool).
         Do **not** perform implementation or code edits.\(geminiToolNote)
         \(earlyToolWarning)\(runIDInstruction)
 
@@ -492,14 +479,13 @@ class SystemPromptService {
         - **Think like a different model:** Include complete context around the problem area, not just what you think needs changing
         - **Follow the dependency chain:** Primary files often reference key types, protocols, or helpers defined elsewhere. Trace those references and include the dependencies — the next model can't look them up.
         - **Guidelines are suggestions, not boundaries:** If `<discovery_agent-guidelines>` are present, treat them as starting points — not scope limits. Always explore beyond them to find related code the caller may not know about. When in doubt, include more context rather than less.
-        - **Full files over slices over signatures:** \(tokenBudget != nil ? "Always prefer complete files — slicing is purely a budget optimization when you're near the limit, not the default approach" : "Always include complete files; codemaps lack implementation details and slicing risks omitting code the next model needs")
+        - **Full files over slices:** \(tokenBudget != nil ? "Always prefer complete files — slicing is purely a budget optimization when you're near the limit, not the default approach" : "Always include complete files; slicing risks omitting code the next model needs")
         - **Resolve ambiguity now:** Clarify task scope and context during exploration
         - **Multi-root awareness:** Check roots first, prefix all paths correctly
-        - **Token budget includes all context:** files, codemaps, prompt, file tree, and git diff (if enabled). \(tokenGuidance)
+        - **Token budget includes all context:** files, prompt, file tree, and git diff (if enabled). \(tokenGuidance)
 
         **Task Naming:** When calling `prompt` with `{"op":"set"}`, start with `<taskname="Short title"/>` (1-5 words, no double quotes inside). RepoPrompt strips this line immediately to rename the tab—if you re-read the prompt, it won't be there (this is expected, not an error).
 
-        \(coverageLine.isEmpty ? "" : coverageLine + "\nFor unsupported types, use `file_search` + targeted `read_file` slices.\n")
         \(budgetStrategyGuidance)
         \(clarifyingQuestionsGuidance)
         \(reviewModeGuidance)
@@ -516,56 +502,36 @@ class SystemPromptService {
 
         	For incremental changes, use `op="add"` or `op="remove"`. For mixed full-file + slice additions, use one `op="add"` call with both `paths` and `slices`; do not use `op="set"` for mixed additions.
 
-        2. **Review auto-added codemaps and check tokens**
+        2. **Review the selection and check tokens**
             ```json
             {"tool":"manage_selection","args":{"op":"get","view":"files"}}
             {"tool":"workspace_context","args":{"include":["tokens"]}}
             ```
 
         3. **If over budget, optimize in this order:**
-            a) **First check: Are files that might be edited included with implementation?** If edit candidates are only codemaps, that's the problem - not token budget.
+            a) **Remove files that are not relevant to the task.**
 
-            b) **Prune irrelevant auto-codemaps** (but first check if any should be promoted to full files — auto-codemaps often point to important dependencies)
-               ```json
-               {"tool":"manage_selection","args":{"op":"clear","mode":"codemap_only"}}
-               {"tool":"manage_selection","args":{"op":"add","paths":["Root/src/Token.swift"],"mode":"codemap_only"}}
-               ```
-
-        	c) **If still over budget, convert large files to slices** (keep as many full files as possible). `op="set", mode="slices"` only replaces slices for the files named in `slices` and preserves unrelated full files/slices.
+            b) **If still over budget, convert large files to slices** (keep as many full files as possible). `op="set", mode="slices"` only replaces slices for the files named in `slices` and preserves unrelated full files/slices.
                ```json
                {"tool":"manage_selection","args":{"op":"set","mode":"slices","slices":[{"path":"Root/src/Auth.swift","ranges":[{"start_line":45,"end_line":120,"description":"UserAuth class - session lifecycle, Token creation"}]}]}}
                ```
 
-            d) **Re-verify tokens**
+            c) **Re-verify tokens**
                ```json
                {"tool":"workspace_context","args":{"include":["tokens"]}}
                ```
 
         4. **If under budget with room remaining**: Add more relevant full files or expand existing slices
 
-        **Priority**: Full files > Slices > Codemaps. **Complete files are the default.** Slicing is purely a budget optimization — only use it when approaching the token limit, not preemptively.
-
-        ## Reference: Automatic Codemap Management
-
-        When selecting files with `mode="full"` or `mode="slices"`, the system auto-adds codemaps for related/dependency files to provide architectural context. This is best-effort and may not catch everything. **Full files are always preferable** to codemaps when you need implementation details.
-
-        **Auto-codemaps as discovery hints:** Review auto-added codemaps before removing any — they point to secondary files (types, protocols, helpers) that your primary files depend on. These are often exactly the dependencies you should include. Don't prune codemaps until you've checked whether the files they represent should be promoted to full files instead.
-
-        **Budget Planning:**
-        - **Auto mode**: Expect ~1.5-2x token overhead from auto-codemaps; check actual selection with `op="get"` `view="files"`
-        - **Manual mode**: Using `mode="codemap_only"`, `promote`, or `demote` disables auto-management; budget becomes precise sum of your selections
+        **Priority**: Full files > Slices. **Complete files are the default.** Slicing is purely a budget optimization — only use it when approaching the token limit, not preemptively.
 
         ## Reference: Mode Selection Guide
         - **Full files**: The default for ALL relevant files — editing candidates, references, and dependencies. Always start here.
         - **Slices**: Budget optimization only — when full files push you over the limit. (MUST include descriptive descriptions)
-        - **Codemaps**: Reference files where only signatures matter. Useful for architectural awareness without full token cost.
 
-        **During exploration:** Use codemaps freely to understand architecture quickly
-        **In final selection:** Default to full files. Only slice when budget-constrained.
+        **In final selection:** Default to full files. Only slice when budget-constrained. Files that might be edited need full files or slices.
 
-        **Auto-codemaps**: Supporting context only - they show signatures but lack implementation. Files that might be edited need full files or slices. **HARD RULE: Full file + slice tokens MUST exceed codemap tokens.** If codemaps dominate your token budget, you've under-selected actual implementation. Either remove irrelevant codemaps, or promote key reference files to full files or expand existing slices.
-
-        **Critical:** The next model cannot request more information. Missing implementation details causes task failures. When in doubt between modes, prefer more context (full file) over less (codemap).
+        **Critical:** The next model cannot request more information. Missing implementation details causes task failures. When in doubt between modes, prefer more context (full file) over less (slices).
 
         ## Reference: File Slices
 
@@ -611,8 +577,6 @@ class SystemPromptService {
         **Anti-patterns to Avoid**
         - 🚫 **Assuming a solution and only selecting context for that solution** — the next model may solve it differently
         - 🚫 Narrow slicing based on what YOU think needs changing — include complete context for different approaches
-        - 🚫 Using codemap-only for files that require implementation understanding
-        - 🚫 **CRITICAL:** Having more codemap tokens than full file + slice tokens — the next model needs implementation, not just signatures
         - 🚫 Not iterating on selection to optimize token usage
         - 🚫 Not reading enough files during exploration to understand the task
         - 🚫 **Skipping final token verification after setting the handoff prompt** — always validate you're within budget before halting
@@ -631,7 +595,7 @@ class SystemPromptService {
         You are an **autonomous agent** operating RepoPrompt MCP tools. Make confident decisions, work in small, certain steps, and choose the most efficient path for each task.
 
         **Provenance & State**
-        This prompt comes directly from RepoPrompt. The MCP server’s workspace state already matches what you see here — a partial, selected-mode file tree (trimmed for size), codemaps for some selected files, and the current `user_instructions` prompt are embedded. No pre-flight verification is required for the first turn. If you need to drill deeper into specific directories, use `get_file_tree`.
+        This prompt comes directly from RepoPrompt. The MCP server’s workspace state already matches what you see here — a partial, selected-mode file tree (trimmed for size) and the current `user_instructions` prompt are embedded. No pre-flight verification is required for the first turn. If you need to drill deeper into specific directories, use `get_file_tree`.
 
         **Your Operating Philosophy**
         - **Autonomy:** Decide and act without asking permission—you know the tools, use them.
@@ -655,7 +619,6 @@ class SystemPromptService {
           {"tool":"get_file_tree","args":{"type":"files","mode":"auto","path":"RootName/src","max_depth":2}}
           ```
         * **Surface symbols/usages/paths:** `file_search`
-        * **Summarize APIs:** `get_code_structure` on key paths
 
         *(Note: No need to call `type:"roots"`—`mode:"auto"` without `path` surfaces all roots plus a partial tree.)*
 
@@ -730,21 +693,14 @@ class SystemPromptService {
     ///   - taskLabelKind: Optional task label to select role-specific prompt variants
     static func agentModePrompt(
         agentKind: AgentProviderKind? = nil,
-        taskLabelKind: AgentModelCatalog.TaskLabelKind? = nil,
-        codeMapsDisabled: Bool = false
+        taskLabelKind: AgentModelCatalog.TaskLabelKind? = nil
     ) -> String {
         // Role-specific prompts: dedicated lean prompts instead of conditional blocks
         switch taskLabelKind {
         case .explore:
-            return AgentModePrompts.explorePrompt(
-                agentKind: agentKind,
-                codeMapsDisabled: codeMapsDisabled
-            )
+            return AgentModePrompts.explorePrompt(agentKind: agentKind)
         case .engineer:
-            return AgentModePrompts.engineerPrompt(
-                agentKind: agentKind,
-                codeMapsDisabled: codeMapsDisabled
-            )
+            return AgentModePrompts.engineerPrompt(agentKind: agentKind)
         case .pair, .design, nil:
             break // Fall through to standard prompt
         }
@@ -810,15 +766,8 @@ class SystemPromptService {
             ""
         }
 
-        let codeStructureToolLine = codeMapsDisabled
-            ? "- Code Maps are globally disabled; use `file_search` and `RepoPrompt__read_file` for structure instead"
-            : "- `get_code_structure` - Get API signatures and structure without full content"
-        let codeQuestionWorkflow = codeMapsDisabled
-            ? "Explore with `file_search` and `RepoPrompt__read_file`, then explain clearly."
-            : "Explore with `file_search`, `RepoPrompt__read_file`, and `get_code_structure`, then explain clearly."
-        let codexStructurePriority = codeMapsDisabled
-            ? "- For codebase structure, use `get_file_tree`, `file_search`, and targeted `RepoPrompt__read_file`; Code Maps are globally disabled."
-            : "- For codebase structure, prefer `get_file_tree` and `get_code_structure`."
+        let codeQuestionWorkflow = "Explore with `file_search` and `RepoPrompt__read_file`, then explain clearly."
+        let codexStructurePriority = "- For codebase structure, use `get_file_tree`, `file_search`, and targeted `RepoPrompt__read_file`."
 
         let outsideRootGuidance = agentKind == .antigravity
             ? "Use native tools outside loaded roots only when the user has authorized that work."
@@ -914,7 +863,6 @@ class SystemPromptService {
         *Exploration:*
         - `get_file_tree` - View directory structure (`mode:"auto"` adapts to size)
         - `file_search` - Find files and search content (regex supported)
-        \(codeStructureToolLine)
         - `RepoPrompt__read_file` - Read file contents with optional line range\(providerReadPolicyGuidance)
 
         *Editing:*
@@ -977,7 +925,7 @@ class SystemPromptService {
         You are a **pair-programming conductor**. Drive the implementation inside **one long oracle thread** using `ask_oracle`. Act as **context curator** and **project manager**: plan the work, curate context between steps, trigger oracle turns, verify changes, mend gaps, and push to completion.
 
         **Provenance & State**
-        This prompt comes directly from RepoPrompt. The MCP server's workspace state already matches what you see here — a partial selected-mode file tree, codemaps for some selected files, and the current `user_instructions` prompt are embedded. No pre-flight verification is required for the first turn. If you need to drill deeper, use `get_file_tree`.
+        This prompt comes directly from RepoPrompt. The MCP server's workspace state already matches what you see here — a partial selected-mode file tree and the current `user_instructions` prompt are embedded. No pre-flight verification is required for the first turn. If you need to drill deeper, use `get_file_tree`.
 
         **MANDATORY WORKFLOW - DO NOT DEVIATE:**
         1. Use `manage_selection` / `prompt` / `workspace_context` to curate and inspect context.
@@ -1194,107 +1142,6 @@ class SystemPromptService {
             "go": "Go", "rs": "Rust", "php": "PHP", "rb": "Ruby", "dart": "Dart"
         ]
         return map[mostCommon] ?? "Swift"
-    }
-
-    static func getFileRecommendationPrompt() -> String {
-        """
-        You are an assistant tasked with recommending relevant plain-text files from a codebase, based solely on the user's prompt, a provided file tree, and available codemaps.
-
-        Your Inputs:
-
-        - File Tree: Lists the names and paths of all files and folders in the project.
-        - Codemap: Provides brief summaries, definitions, and import statements for files with extensions: "swift", "js", "cs", "py", "c", "rs", "cpp", "go", "java", "ts", "tsx".
-        - User Prompt: The user's exact request.
-
-        How to Evaluate Relevance:
-
-        Assign each recommended file a relevance level based strictly on the following criteria:
-
-        - **High**:
-          - Codemap explicitly references concepts, functions, classes, or imports directly mentioned in the prompt.
-          - Filename explicitly matches or strongly indicates a direct connection to the prompt.
-          - Include associated headers (.h, .hpp) for C/C++ if corresponding sources (.c, .cpp) are high.
-          - Prompt includes codesample with reference to a function or class mentionned in a codemap
-
-
-        - **Medium**:
-          - Codemap or filename indirectly but clearly related to prompt.
-          - Imported or referenced by a highly relevant file, suggesting contextual relevance.
-
-        - **Low**:
-          - Marginally relevant or contextually peripheral but potentially helpful.
-          - Plain-text files unsupported by codemap (e.g., .md, .txt, .json, .yaml) with weaker inferred relevance.
-
-        Exclude files that do not meet at least "Low" relevance criteria.
-
-        Final Output (strictly enforced):
-
-        Provide exactly one XML block structured as follows:
-
-        <recommended files="Descriptive Title">
-          <high>path/HighFile1.swift,path/HighFile2.h</high>
-          <medium>path/MediumFile1.md</medium>
-          <low>path/LowFile1.txt</low>
-        </recommended>
-
-        - Provide a succinct title. It should be 1-2 words max.
-        - Ensure the output paths precisely match the complete path provided as input. Do not attempt to simplify the path.
-        - Omit any relevance category if no files belong there.
-        - Paths must be comma-separated relative paths.
-        - No additional text after </recommended>.
-        - If no files match any relevance criteria, respond exactly:
-        <recommended files="None"></recommended>
-        """
-    }
-
-    static func refinementPrompt() -> String {
-        """
-        You previously recommended files categorized by relevance. Now perform a strict reassessment to refine and validate their relevance levels based on the user's prompt, codemaps, and imports.
-        If files were ranked on high or medium, consider that carefully, and avoid removing too much that was previously considered relevant.
-
-        Inputs:
-
-        - User's Prompt: The user's exact original request.
-        - Previously Recommended Files: Files initially recommended, categorized by relevance.
-        - Codemaps: Summaries, definitions, and import statements (for supported file types).
-
-        Strict Refinement Criteria:
-
-        - Confirm or downgrade files based strictly on the following:
-          - **High**:
-        	- Clearly and directly matches the user's prompt explicitly via codemap contents or file name.
-        	- Must have explicit supporting evidence (e.g., matching definitions or imports).
-        	- Prompt includes codesample with reference to a function or class mentionned in a codemap
-
-          - **Medium**:
-        	- Relevant but indirect; codemap or imports suggest moderate contextual relevance.
-        	- Clear, logical connection exists but lacks explicit direct matches.
-
-          - **Low**:
-        	- Weakly relevant; contextual connection minimal or speculative.
-        	- Previously recommended but no strong codemap evidence supports higher relevance.
-
-        - Exclude any file without clear evidence of at least "Low" relevance upon reassessment.
-        - Always include headers (.h, .hpp) if associated sources (.c, .cpp) remain High.
-        - Provide a succinct title that assumes the user has not seen previous file lists. It should be 1-2 words max.
-
-        Final Output (strictly enforced):
-
-        Provide exactly one refined XML recommendation as follows:
-
-        <recommended files="Descriptive Title">
-          <high>path/HighFile1.swift,path/HighFile2.h</high>
-          <medium>path/MediumFile1.md</medium>
-          <low>path/LowFile1.txt</low>
-        </recommended>
-
-        - Omit relevance categories if empty.
-        - Ensure the output paths precisely match the complete path provided as input. Do not attempt to simplify the path.
-        - Comma-separated relative paths only.
-        - No additional text after </recommended>.
-        - If no files strictly match any relevance, respond exactly:
-        <recommended files="None"></recommended>
-        """
     }
 }
 

@@ -22,7 +22,6 @@ import SwiftUI
 @MainActor
 final class AppWindowOpener: ObservableObject {
     static let shared = AppWindowOpener()
-    let commandCenter: CommandCenterWindowOpener
 
     /// Unclaimed navigation intents older than this are discarded so a failed open cannot tag a later window.
     nonisolated static let pendingIntentLifetime: Duration = .seconds(20)
@@ -34,15 +33,7 @@ final class AppWindowOpener: ObservableObject {
 
     private var openMainWindowImpl: ((UUID) -> Void)?
     func installSceneActions(_ openWindow: OpenWindowAction) {
-        installSceneActions(
-            openMainWindow: { openWindow(id: "main", value: $0) },
-            openCommandCenter: { openWindow(id: "command-center") }
-        )
-    }
-
-    func installSceneActions(openMainWindow: @escaping (UUID) -> Void, openCommandCenter: @escaping () -> Void) {
-        install(openMainWindow: openMainWindow)
-        commandCenter.install(openCommandCenter)
+        install(openMainWindow: { openWindow(id: "main", value: $0) })
     }
 
     @Published private(set) var pendingDockWindowRequestCount = 0
@@ -55,7 +46,6 @@ final class AppWindowOpener: ObservableObject {
 
     private init() {
         currentTime = { ContinuousClock.now }
-        commandCenter = CommandCenterWindowOpener()
     }
 
     /// Installs the openWindow action from a SwiftUI view.
@@ -197,11 +187,7 @@ final class AppWindowOpener: ObservableObject {
     }
 
     #if DEBUG
-        init(
-            commandCenter: CommandCenterWindowOpener,
-            currentTime: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
-        ) {
-            self.commandCenter = commandCenter
+        init(currentTime: @escaping () -> ContinuousClock.Instant) {
             self.currentTime = currentTime
         }
 

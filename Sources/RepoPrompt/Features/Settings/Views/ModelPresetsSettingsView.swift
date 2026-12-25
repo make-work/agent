@@ -148,7 +148,7 @@ struct ModelPresetsSettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Presets Hidden")
                     .font(FontScalePreset.current.subHeadlineBoldFont)
-                Text("Model presets are temporarily hidden by the recommendation engine. Click to show them in the MCP toolbar.")
+                Text("Model presets are temporarily hidden by the recommendation engine. Show them to let MCP use them again.")
                     .font(FontScalePreset.current.captionFont)
                     .foregroundColor(.secondary)
             }

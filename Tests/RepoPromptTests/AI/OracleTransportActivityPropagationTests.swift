@@ -398,8 +398,7 @@ final class OracleImageSerializationTests: XCTestCase {
             supplementalPathProvider: { $0 },
             environmentFilter: { environment, overrides in
                 environment.merging(overrides) { _, runtime in runtime }
-            },
-            failureRecorder: { _, _ in XCTFail("Resolver must succeed") }
+            }
         )
 
         let provider = DevinCLIProvider(

@@ -1,6 +1,6 @@
 # Source Layout Ownership Map
 
-Current as of 2026-07-19 after the source-layout refactor, provider extraction, upstream Tree-sitter grammar migration, the thin-executable split, and the workspace, regex, and CodeMap core boundaries. This document is contributor-facing: use it to decide where new source, tests, fixtures, diagnostics, shared protocol code, and guardrail checks belong.
+Current as of 2026-07-19 after the source-layout refactor, provider extraction, the thin-executable split, the workspace and regex core boundaries, and the removal of code maps. This document is contributor-facing: use it to decide where new source, tests, fixtures, diagnostics, shared protocol code, and guardrail checks belong.
 
 ## Current source tree shape
 
@@ -16,11 +16,9 @@ Sources/
       Views/
     Features/
       AgentMode/                 # Agent Mode UI, models, view models, onboarding, recommendations, and shared agent runtime ownership
-        Views/ContextDrawer/     # Context Composer shell, tabs, selected-context rows, previews, and click-time export context
         Runtime/Providers/       # provider/runtime enum and provider factory shared by Context Builder, Agent Mode, MCP, and recommendations
         History/                 # cross-workspace session history scanner, MCP tool service (history.list_sessions / search / time / get_session)
       Chat/                      # chat/oracle models, services, diff state, view models, and views
-      CodeMap/                   # app CodeMap orchestration, persistence, provenance/decoding, presentation, and selection policy
       ContextBuilder/            # Context Builder product UI/runtime, view models, settings, prompts, budget defaults, and response-type mapping
       Diagnostics/               # app-integrated benchmark/debug/stress/diagnostic surfaces
       Prompt/                    # prompt UI, copy/prompt models, packaging, accounting, compact selected-files components, and view models
@@ -40,7 +38,6 @@ Sources/
       Process/                   # process/CLI launch substrate
       Regex/                     # reusable regex adapters/toolkit
       Security/                  # keychain, signing, and secure storage
-      SyntaxParsing/             # syntax parsing and tree-sitter query infrastructure
       UI/                        # app-coupled UI adapters/overlays still awaiting extraction; reusable primitives live in RepoPromptDesignSystem
       Utilities/                 # narrow generic utilities/extensions
       VCS/                       # git/VCS substrate
@@ -50,12 +47,11 @@ Sources/
   RepoPromptSettingsUI/          # standalone Settings SwiftUI panes, components, and view-state over narrow injected protocols (no RepoPromptApp dependency)
   RepoPromptFileSystem/       # filesystem/FSEvents/ignore matching and injected serialized disk writer
   RepoPromptVCS/              # repository/worktree query contracts and reusable VCS substrate
-  RepoPromptPersistence/      # CodeMap and durable artifact storage; presets remain app-owned
+  RepoPromptPersistence/      # durable artifact storage; presets remain app-owned
   RepoPromptSettingsCore/     # app-only persisted settings values/store and global-ignore facet
   RepoPromptProviderQuota/    # account quota values, injected acquisition coordination, cached consumer signals; no concrete IO
   RepoPromptAIContracts/      # Foundation-only model and provider vocabulary, ACP canonicalization; no catalog or storage authority
   RepoPromptACPProviders/    # app-free ACP registry, Devin catalog, Cursor probing and ACP polling
-  RepoPromptCodeMapCore/        # standalone deterministic parsing/query/extraction core exposed via the `RepoPromptCodeMap` library product (`Public/` facade over `package` internals)
   RepoPromptRegexCore/          # standalone PCRE2 wrapper/JIT runtime exposed via the `RepoPromptRegex` library product (`Public/` facade over `package` internals)
   RepoPromptWorkspaceCore/      # internal Foundation + Swift System workspace path values and deterministic policies
   RepoPromptDomainRuntime/      # internal AppKit-free MCP runtime, workspace/context persistence, routing, and diff application
@@ -66,12 +62,9 @@ Sources/
   RepoPromptMCPToolOutput/       # app-free MCP tool result DTOs, auto-slice selection, Oracle export markdown, and wire output formatters (no RepoPromptApp dependency)
   RepoPromptC/                   # C support target
   CSwiftPCRE2/                   # C PCRE2 target
-  TreeSitterScannerSupport/      # narrow exact-snapshot JavaScript/Python scanner ABI fallback
 Tests/
   RepoPromptDesignSystemTests/   # app-free design-system, markdown, tooltip, text-direction, and mention-overlay owner tests
   RepoPromptSettingsUITests/     # app-free Settings UI and view-model owner tests
-  RepoPromptCodeMapCoreTests/    # sole owner of pure CodeMap fixtures, goldens, and deterministic core tests
-  RepoPromptCodeMapPublicAPITests/ # public-API-only consumer verification for the `RepoPromptCodeMap` library product (no `@testable import`)
   RepoPromptRegexCoreTests/      # direct reusable regex runtime tests
   RepoPromptRegexPublicAPITests/ # public-API-only consumer verification for the `RepoPromptRegex` library product (no `@testable import`)
   RepoPromptWorkspaceCoreTests/  # direct deterministic tests owned by RepoPromptWorkspaceCore
@@ -84,7 +77,7 @@ Tests/
   RepoPromptTests/               # app integration, persistence, workspace, presentation, UI, and MCP tests
 ```
 
-The external target graph is intentionally stable at its boundary: the executable product and emitted binary remain `RepoPrompt`, while the `RepoPrompt` executable target contains only the process entry and delegates to the internal `RepoPromptApp` target. `RepoPromptApp` is not declared as a library product or separate Xcode convenience scheme. `RepoPromptCodeMapCore` is published as the standalone embeddable `.library(name: "RepoPromptCodeMap", targets: ["RepoPromptCodeMapCore"])` product via a small, stable `public` facade (`Sources/RepoPromptCodeMapCore/Public/`) layered over its `package` internals, with `RepoPromptCodeMapCoreTests` owning internal/golden coverage and `RepoPromptCodeMapPublicAPITests` verifying external public-only consumption (zero `@testable import`, zero app/UI/MCP dependencies). `RepoPromptRegexCore` follows the same pattern as `.library(name: "RepoPromptRegex", targets: ["RepoPromptRegexCore"])` (`Sources/RepoPromptRegexCore/Public/` facade, `RepoPromptRegexCoreTests` for internal PCRE2 coverage, and `RepoPromptRegexPublicAPITests` for public-only consumption with zero app/UI/MCP dependencies). `RepoPromptWorkspaceCore` and `RepoPromptDomainRuntime` remain internal dependencies of `RepoPromptApp`, are not exposed as package products, and have direct owning test targets. `RepoPromptDomainRuntime` owns the AppKit-free, Sendable MCP runtime identity/lifecycle values, the canonical 30-tool name/capability/admission/client-policy catalog, immutable definitions and fingerprints, and the actor registry. App registration is process composition over that registry; no app-local registry facade or second schema authority remains. `RepoPromptCodeMapCoreTests` is the sole resource owner for pure CodeMap parser fixtures and goldens. Root app tests import `RepoPromptApp`. The MCP CLI follows the same thin-entry pattern: `RepoPromptMCP` is a one-file `main.swift` executable over the internal `RepoPromptMCPCore` library, and CLI owner tests live in `RepoPromptMCPCoreTests` without depending on the app.
+The external target graph is intentionally stable at its boundary: the executable product and emitted binary remain `RepoPrompt`, while the `RepoPrompt` executable target contains only the process entry and delegates to the internal `RepoPromptApp` target. `RepoPromptApp` is not declared as a library product or separate Xcode convenience scheme. `RepoPromptRegexCore` is published as the standalone embeddable `.library(name: "RepoPromptRegex", targets: ["RepoPromptRegexCore"])` product (`Sources/RepoPromptRegexCore/Public/` facade, `RepoPromptRegexCoreTests` for internal PCRE2 coverage, and `RepoPromptRegexPublicAPITests` for public-only consumption with zero app/UI/MCP dependencies). `RepoPromptWorkspaceCore` and `RepoPromptDomainRuntime` remain internal dependencies of `RepoPromptApp`, are not exposed as package products, and have direct owning test targets. `RepoPromptDomainRuntime` owns the AppKit-free, Sendable MCP runtime identity/lifecycle values, the canonical 30-tool name/capability/admission/client-policy catalog, immutable definitions and fingerprints, and the actor registry. App registration is process composition over that registry; no app-local registry facade or second schema authority remains. Root app tests import `RepoPromptApp`. The MCP CLI follows the same thin-entry pattern: `RepoPromptMCP` is a one-file `main.swift` executable over the internal `RepoPromptMCPCore` library, and CLI owner tests live in `RepoPromptMCPCoreTests` without depending on the app.
 
 `RepoPromptDomainRuntime/ProviderContent` owns MCP server configuration values, wire serialization and tool-result retention policy; app composition retains the default CLI path, launch validation and tool-tracking lifecycle.
 
@@ -124,62 +117,19 @@ The legacy top-level layer buckets under `Sources/RepoPrompt` have been pruned a
 - `Features/SynthaxParsing`
 - `Features/Benchmark`
 
-## Using CodeMap from a Swift package
-
-Use Swift tools 6.2 and a macOS deployment target of 14 or later. Add RepoPrompt CE
-by Git revision, then select the `RepoPromptCodeMap` library in your target's
-dependencies. The root manifest uses revision-pinned dependencies, which
-SwiftPM rejects when it resolves RepoPrompt CE by semantic version.
-
-```swift
-// swift-tools-version: 6.2
-import PackageDescription
-
-let package = Package(
-    name: "CodeMapClient",
-    platforms: [.macOS(.v14)],
-    dependencies: [
-        .package(
-            url: "https://github.com/repoprompt/repoprompt-ce.git",
-            revision: "<commit containing the CodeMap product>"
-        )
-    ],
-    targets: [
-        .executableTarget(
-            name: "CodeMapClient",
-            dependencies: [.product(name: "RepoPromptCodeMap", package: "repoprompt-ce")]
-        )
-    ]
-)
-```
-
-Import `RepoPromptCodeMapCore` in your source and call the public engine.
-
-```swift
-import RepoPromptCodeMapCore
-
-let summary = try CodeMapEngine.shared.extract(
-    source: "struct Item { let id: Int }",
-    language: .swift
-)
-print(summary.apiDescription)
-```
-
 ## Post-native-tree terminology
 
 The old native file-tree visualization is no longer a live product surface. Do not add back `AgentFileTreeBottomPanelView`, `FileTreeViewWrapper`, `FileTreeViewController`, `NativeFileTree`, or `SearchFileTreeViewModel` source paths/symbols.
 
 “File tree” remains valid when it refers to compatibility or textual context contracts, including the MCP `get_file_tree` tool, tool result cards, API/persisted symbols such as `FileTreeOption`, historical plans, and prompt/context output such as `<file_map>` / project structure maps. Contributor-facing UI and docs should prefer “project structure map” when describing generated textual context so it is not confused with the removed native UI.
 
-The old IDE-era Prompt selected-files panel is also removed. Do not add back `PresetBottomBar`, `SelectedFilesContentView`, `SelectedFilesPanelViewModel`, or the Prompt-owned copy/chat preset picker helpers. The compact Prompt selected-files UI remains `SelectedFilesGrid` plus `FilePreviewPopover`. Agent Mode owns its current selected-context workflow in Context Composer under `Features/AgentMode/Views/ContextDrawer`; see [`context-composer.md`](context-composer.md). The Settings chat preset picker lives under `Features/Settings`. Textual file previews use the read-only `TextKitView`; app syntax queries remain a separate parsing and validation concern rather than a colored preview renderer.
+The old IDE-era Prompt selected-files panel is also removed. Do not add back `PresetBottomBar`, `SelectedFilesContentView`, `SelectedFilesPanelViewModel`, or the Prompt-owned copy/chat preset picker helpers. `SelectedFilesGrid` and `FilePreviewPopover` are removed too. Chat presets are managed in Workflow Presets under `Features/Settings`. Textual file previews use the read-only `TextKitView`; there is no syntax parser in the app.
 
 ## Placement rules for new files
 
 - `Sources/RepoPromptExecutable` is restricted to the shipped executable entry. Do not add lifecycle, feature, infrastructure, startup, or composition logic there.
 - Deterministic workspace path values and policies with no app, UI, persistence, filesystem, process, or mutable authority may go under `Sources/RepoPromptWorkspaceCore`; direct tests go under `Tests/RepoPromptWorkspaceCoreTests`. The target is not a general non-UI bucket. Its only package dependency is the existing pinned Swift System `SystemPackage` product for native path representation; imports are restricted to Foundation and SystemPackage.
 - AppKit-free MCP runtime identity/lifecycle configuration, canonical tool names, capability/admission/client classification, normalized schema fingerprints, Sendable tool definitions/bindings, the actor registry, workspace/context document and journal persistence, revision/CAS/event publication, connection/context routing, and run-launch-token authority belong under `Sources/RepoPromptDomainRuntime`; owner tests belong under `Tests/RepoPromptDomainRuntimeTests`. Application-scoped app-settings and routing registration is process-lifetime composition owned: AppDelegate startup explicitly registers canonical bindings and starts transport independently of window count, while catalog readiness only observes the canonical registry with a bounded fail-closed wait. App-side window and active-context values are presentation affinity, never domain identity or mutation authority. `RepoPromptDomainRuntime` must contain no `@MainActor`, AppKit, SwiftUI, Combine, window, or view-model dependency.
-- Deterministic synchronous CodeMap grammar descriptors, CodeMap-only queries, invocation-local parsing/extraction, provenance-free decoded source values, pipeline/key canonical encoding, artifact outcomes, and path-free canonical rendering belong under `Sources/RepoPromptCodeMapCore`; pure fixtures/goldens and owner tests belong only under `Tests/RepoPromptCodeMapCoreTests`.
-- Keep CodeMap decoding and raw-digest construction, validation/Git/worktree provenance, permits/cancellation, environment/performance aggregation, workspace authority, token/path/import presentation, syntax-query validation, UI/MCP, and selection-graph policy in `RepoPromptApp`. CodeMap artifact CAS/catalog/manifests/leases and durable artifact storage live in `RepoPromptPersistence`; app source/capability convenience adapters validate authority before handing persistence neutral values. App syntax parsing retains direct `SwiftTreeSitter` linkage; it may consume immutable core grammar descriptors but must not share parser/cursor state.
 - Reusable PCRE2 wrapper/JIT construction belongs under `Sources/RepoPromptRegexCore`; app search policy, limits, repair, and presentation remain app-owned.
 - New product-flow code goes under `Sources/RepoPrompt/Features/<FeatureName>`.
 - New app lifecycle, launch/configuration, command, root view/view-model, notification-name, and composition-root wiring goes under `Sources/RepoPrompt/App` in the `RepoPromptApp` target.
@@ -196,9 +146,8 @@ The old IDE-era Prompt selected-files panel is also removed. Do not add back `Pr
 - New app-local MCP/socket/routing helpers go under `Sources/RepoPrompt/Infrastructure/MCP`, not `Sources/RepoPrompt/Shared`. App tool providers receive only the typed physical capability families they require; `MCPAppPhysicalCapabilityAdapters` is a namespace, not an umbrella dependency bag or dynamic-member façade.
 - Reusable AppKit-free physical workspace operations used by direct MCP belong in `RepoPromptDomainRuntime`; `RepoPromptMCP` may adapt them but must not copy read/search/tree/selection implementations. App presentation adapters may add UI-specific policy without becoming domain identity authority.
 - New CLI-only implementation code goes under `Sources/RepoPromptMCPCore`; `Sources/RepoPromptMCP` holds only the `main.swift` entry. Tests of CLI behavior go in `Tests/RepoPromptMCPCoreTests` unless they also need the app. Direct backend selection and stdio composition stay in the CLI targets; canonical schemas, workspace state roots, and reusable physical workspace operations do not.
-- App-owned test doubles, integration fixtures, sample projects, benchmark-only data, and XCTest-only helpers go under `Tests/RepoPromptTests`, not the app target. Pure CodeMap parser fixtures/goldens are the documented exception and belong only to `RepoPromptCodeMapCoreTests`.
+- App-owned test doubles, integration fixtures, sample projects, benchmark-only data, and XCTest-only helpers go under `Tests/RepoPromptTests`, not the app target.
 - Do not create directories named `Tests`, `TestSupport`, or `Fixtures` under `Sources/RepoPrompt`.
-- Do not put parser fixtures or sample parser inputs under `Sources/RepoPrompt/Infrastructure/SyntaxParsing`; keep only production parser/query code there.
 - Keep `App/WindowState.swift` in `App` until there is a separate composition-root refactor; physical moves must preserve initialization order.
 
 ## Platform extraction boundaries
@@ -222,7 +171,6 @@ These files are intentionally compiled as app-integrated diagnostics and live un
 - `Features/Diagnostics/AgentMode/Stress`: debug-only Agent chat stress launch configuration, harness, overlay panel, and stress support extensions on `AgentModeViewModel`, launched with `-RP_AGENT_CHAT_STRESS` and `RP_AGENT_STRESS_*` environment variables.
 - `Features/Diagnostics/MCP`: hidden DEBUG MCP diagnostics, transport diagnostics, Sparkle diagnostics, and memory sampling exposed through `__repoprompt_debug_diagnostics` / legacy debug transport tools.
 - `Features/Diagnostics/Prompt`: DEBUG prompt/token recount event forwarding, selection signatures, and selected-path watchdog state surfaced through restore performance diagnostics.
-- `Features/Diagnostics/CodeMap`: DEBUG CodeMap graph-status payload models surfaced through `__repoprompt_debug_diagnostics` (`codemap_graph_status`).
 - `Features/Diagnostics/App`: app-wide font-scale metrics, workspace/window restore performance logging, and DEBUG root-load trace correlation (`WorkspaceRootLoadDiagnostics`) surfaced through restore/workspace loading diagnostics.
 
 ### Documented wiring exceptions outside Diagnostics
@@ -238,12 +186,6 @@ These files are intentionally compiled as app-integrated diagnostics and live un
 - `Infrastructure/Security/EphemeralSecureKeyValueStore.swift` remains with security storage code, not Diagnostics, because it is a required debug-app secure-storage backend rather than a fixture or visible diagnostic harness. It is `#if DEBUG`, in-memory only, and preserves existing debug behavior for ad-hoc/ephemeral secure storage.
 
 No top-level `Sources/RepoPrompt/Notifications` exception remains; app-wide notification-name extensions now live under `Sources/RepoPrompt/App/Notifications`.
-
-### Tree-sitter scanner linker compatibility target
-
-- `Sources/TreeSitterScannerSupport` is an internal C linker compatibility target, not a restored local grammar target. It contains byte-for-byte exact-snapshot copies of the pinned upstream JavaScript and Python `scanner.c` implementations plus their required `tree_sitter` helper headers. It does not contain parser copies, grammar definitions, queries, or CE-authored scanner code.
-- Although the upgraded grammar manifests list `scanner.c`, their `FileManager.default.fileExists` source probes evaluate false in this root package graph. A clean coordinated link without this target fails on the JavaScript/Python external-scanner ABI symbols, so `TreeSitterScannerSupport` remains necessary while CE continues linking the upstream grammar products directly.
-- [`ThirdPartyLicenses/tree-sitter/scanner-support.sha256`](../../ThirdPartyLicenses/tree-sitter/scanner-support.sha256) protects the exact snapshots from drift. Do not expand this target, restore retired local grammar directories, or mutate `.build/checkouts`. Remove the target, guardrails, checksums, and this exception together only after a future clean coordinated link proves the pinned upstream products compile their scanners.
 
 ## Generated IDE artifacts
 
@@ -266,14 +208,13 @@ make guardrails
 The guardrail script verifies:
 
 - the shipped `RepoPrompt` executable source root contains only its entry file, declares exactly one `@main`, and the `RepoPromptApp` implementation declares none;
-- `RepoPromptCodeMapCore` exposes the standalone `RepoPromptCodeMap` library product with UI-free imports, `RepoPromptCodeMapCoreTests` remains the sole owner of copied CodeMap fixtures/goldens, and `RepoPromptCodeMapPublicAPITests` depends only on `RepoPromptCodeMapCore` without `@testable import`; `RepoPromptRegexCore` exposes the standalone `RepoPromptRegex` library product with UI-free imports and `RepoPromptRegexPublicAPITests` depends only on `RepoPromptRegexCore` without `@testable import`; `RepoPromptWorkspaceCore`, `RepoPromptDomainRuntime`, and their owning test targets retain internal manifest topology and remain unexposed as products; the domain runtime remains AppKit/MainActor/provider/workspace-authority free, and app composition registers directly with its canonical registry without a compatibility facade; the CodeMap core owns grammar/scanner edges while the app retains direct `SwiftTreeSitter` syntax/query linkage;
+- `RepoPromptRegexCore` exposes the standalone `RepoPromptRegex` library product with UI-free imports and `RepoPromptRegexPublicAPITests` depends only on `RepoPromptRegexCore` without `@testable import`; `RepoPromptWorkspaceCore`, `RepoPromptDomainRuntime`, and their owning test targets retain internal manifest topology and remain unexposed as products; the domain runtime remains AppKit/MainActor/provider/workspace-authority free, and app composition registers directly with its canonical registry without a compatibility facade;
 - `Package.swift` keeps the `RepoPrompt` executable as a thin dependency on the internal `RepoPromptApp` target at `Sources/RepoPrompt`;
 - old top-level layer buckets are absent or contain no files;
 - no `Tests`, `TestSupport`, or `Fixtures` directories exist under `Sources/RepoPrompt`;
 - no target uses an Objective-C bridging header (`-import-objc-header`), and the retired `Sources/RepoPrompt/Support` directory stays absent;
 - `MCPControlMessages.swift` and `MCPFilesystemIdentity.swift` exist only under `Sources/RepoPromptShared/MCP`, and the `MCPExternalClientEvent` wire DTO is declared only there;
-- parser fixtures/sample inputs do not live under app syntax parsing source;
-- the RepoPrompt `SwiftTreeSitter` fork revision, exact runtime, and complete grammar requirement/resolved-revision set remain pinned in `Package.swift` and `Package.resolved`, `RepoPromptCodeMapCore` imports the grammar modules directly, `SyntaxManager` retains direct `SwiftTreeSitter` linkage for query compilation and validation, retired local grammar directories remain absent, and the narrow `TreeSitterScannerSupport` target contains only its approved exact-snapshot files with matching checksums;
+- the removed Tree-sitter and Neon packages and the retired local grammar directories stay absent;
 - Agent/MCP runtime code does not depend on `WorkspaceFilesViewModel`, `FileViewModel`, or `FolderViewModel`;
 - removed native-tree/search artifact paths are not tracked again;
 - removed native-tree/search/eager-loading symbols such as `AgentFileTreeBottomPanelView`, `FileTreeViewWrapper`, `FileTreeViewController`, `NativeFileTree`, `SearchFileTreeViewModel`, `RootDescendantMaterialization`, `legacyMaterializedRootKeys`, `legacyMaterializeDescendantsRecursively`, and `legacyEager` are not referenced from app source;

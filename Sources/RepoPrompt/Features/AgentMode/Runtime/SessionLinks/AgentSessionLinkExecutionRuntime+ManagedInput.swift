@@ -13,6 +13,7 @@ extension AgentSessionLinkExecutionRuntime {
             acpPromptAvailable: session.pendingAskUser == nil
                 && session.pendingUserInputRequest == nil && session.pendingPermissionsRequest == nil
                 && session.runID != nil && session.activeRunAttemptID != nil && session.acpController != nil
+                && (!hasImages || session.selectedAgent.acceptsFileAttachments)
         )
     }
 
@@ -60,7 +61,7 @@ extension AgentSessionLinkExecutionRuntime {
             // Claude native steering. The run service waits for MCP tools to go idle,
             // sends session/cancel, waits for the active ACP prompt to settle, then
             // submits the steering session/prompt. Do not prompt directly here.
-            let steering = TabSession.ACPSteeringInstruction(
+            var steering = TabSession.ACPSteeringInstruction(
                 id: UUID(),
                 targetRunID: session.runID,
                 targetRunAttemptID: session.activeRunAttemptID,
@@ -83,6 +84,7 @@ extension AgentSessionLinkExecutionRuntime {
                 providerTaggedFileAttachments: providerTaggedFiles,
                 runtimeInputAdmission: inputAdmission
             )
+            steering.peerOrigin = session.peerOrigin(ofRow: userItem.id)
             let command = originatingCommand ?? instructionCommand(for: session)
             #if DEBUG
                 let steeringAdmitted: @MainActor () -> Bool = { command?.isCurrent ?? (owner.executableHost?.workspaceActivation == nil) }
@@ -151,12 +153,9 @@ extension AgentSessionLinkExecutionRuntime {
         let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
         session.appendItem(row)
         turn.sink.noteAppended(itemID: row.id)
-        let router = environment.settings.modelRouterConfiguration().enabled
-        let effort = environment.settings.autoEffortEnabled()
         session.appendAutomationAudit(.init(
             turnID: row.id, createdAt: row.timestamp,
-            router: .init(configured: router, eligible: false, judgmentRequested: false, decision: router ? .ineligible : .disabled),
-            autoEffort: .init(configured: effort, eligible: false, judgmentRequested: false, decision: effort ? .ineligible : .disabled),
+            router: .disabled, autoEffort: .disabled,
             acceptedProviderRaw: session.selectedAgent.rawValue, acceptedModelRaw: session.selectedModelRaw,
             acceptedEffortRaw: session.selectedReasoningEffortRaw
         ))

@@ -176,7 +176,7 @@ final class CursorACPAgentProviderOwnerTests: XCTestCase {
             "sessionUpdate": "tool_call", "toolCallId": "call", "title": "alias (trusted)", "rawInput": ["path": "File.swift"]
         ], sessionID: "session")
         guard case let .stream(result) = events.first else { return XCTFail("Missing tool call") }
-        XCTAssertEqual(result.toolName, "mcp__RepoPromptCE__read_file")
+        XCTAssertEqual(result.toolName, "mcp__\(RepoPromptMCPServerConfiguration.defaultServerName)__read_file")
     }
 
     func testPlaceholderSuccessIsSuppressedButFailureRemainsDurable() throws {
@@ -200,7 +200,6 @@ final class CursorACPAgentProviderOwnerTests: XCTestCase {
             launchEnvironmentProvider: { _ in ACPLaunchEnvironment(environment: [:], shellEnvironmentSource: nil) },
             supplementalPathProvider: { $0 },
             probeRunner: { _, _, _, _ in throw NSError(domain: "UnexpectedCursorProbe", code: 1) },
-            failureRecorder: { _, _ in XCTFail("Unexpected Cursor discovery") },
             nowProvider: { ProcessInfo.processInfo.systemUptime },
             deadlineWaiter: { deadline in await CursorACPLaunchResolver.defaultDeadlineWaiter(deadline) },
             aggregateProbeTimeout: 10

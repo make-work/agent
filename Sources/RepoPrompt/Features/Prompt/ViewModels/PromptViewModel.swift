@@ -1,7 +1,6 @@
 import Combine
 import Foundation
 import RepoPromptAIContracts
-import RepoPromptCodeMapCore
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
@@ -392,10 +391,6 @@ class PromptViewModel: ObservableObject {
         )
     }
 
-    func contextBuilderModelOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
-        AgentModelCatalog.options(for: agentKind, availability: agentAvailabilityContext, surface: .contextBuilder)
-    }
-
     var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {
         apiSettingsViewModel?.agentModeAvailabilityContext ?? .none
     }
@@ -721,7 +716,6 @@ class PromptViewModel: ObservableObject {
 
     var isSyncingSettings = false
     var suppressPromptPackagingSettingInvalidation = false
-    @Published private(set) var codeMapsGloballyDisabled: Bool = false
 
     // MARK: - Copy Context Settings (used by Agent copy/export operations)
 
@@ -753,9 +747,6 @@ class PromptViewModel: ObservableObject {
     @Published var codeMapUsage: CodeMapUsage = .auto {
         didSet {
             guard oldValue != codeMapUsage else { return }
-
-            // Recompute code-map blobs/tokens regardless of sync state
-            tokenCountingViewModel.markDirty(.codeMap)
 
             if currentCopyPreset().builtInKind == .manual,
                workingCopyCustomizations.codeMapUsage != nil
@@ -834,9 +825,6 @@ class PromptViewModel: ObservableObject {
     @Published var codeMapUsageForChat: CodeMapUsage = .auto {
         didSet {
             guard oldValue != codeMapUsageForChat else { return }
-
-            // Always refresh codemap tokens when chat usage changes
-            tokenCountingViewModel.markDirty(.codeMap)
 
             if isSyncingSettings {
                 return
@@ -1024,20 +1012,6 @@ class PromptViewModel: ObservableObject {
         fileTreeOption = newValue
     }
 
-    /// Updates codeMapUsage and auto-switches to Manual mode if needed
-    func updateCodeMapUsage(_ newValue: CodeMapUsage) {
-        // Check if we're in a non-manual preset
-        if let currentID = selectedCopyPresetID,
-           currentID != BuiltInCopyPresets.manual.id
-        {
-            // Switch to Manual without restoring prior manual overrides
-            selectCopyPreset(BuiltInCopyPresets.manual.id, applySettings: false, restoreManualSnapshot: false)
-        }
-
-        // Now update the setting
-        codeMapUsage = newValue
-    }
-
     /// Updates gitDiffInclusionModeForCopy and auto-switches to Manual mode if needed
     func updateGitInclusion(_ newValue: GitDiffInclusionMode) {
         // Check if we're in a non-manual preset
@@ -1057,13 +1031,6 @@ class PromptViewModel: ObservableObject {
         ensureManualPresetFor(context: .chat)
 
         fileTreeOptionForChat = newValue
-    }
-
-    /// Updates chat codeMapUsage and auto-switches to Manual mode if needed
-    func updateCodeMapUsageForChat(_ newValue: CodeMapUsage) {
-        ensureManualPresetFor(context: .chat)
-
-        codeMapUsageForChat = newValue
     }
 
     /// Updates chat gitDiffInclusionMode and auto-switches to Manual mode if needed
@@ -1127,11 +1094,8 @@ class PromptViewModel: ObservableObject {
     @Published var isApplyingPresetOverrides = false
     var isApplyingChatPreset = false
 
-    var chatPromptEntriesCache: (key: ChatPromptEntriesCacheKey, entries: [PromptFileEntry])?
     var chatSelectionVersion: UInt64 = 0
     var chatSlicesVersion: UInt64 = 0
-    var chatAutoCodemapVersion: UInt64 = 0
-    var chatCodemapAuthorityVersion: UInt64 = 0
     var chatFileSystemDeltaVersion: UInt64 = 0
     var chatContextTokenBaselineCache: ChatContextTokenBaselineCache?
 
@@ -1208,7 +1172,6 @@ class PromptViewModel: ObservableObject {
         self.storedPromptPersistence = storedPromptPersistence ?? StoredPromptPersistenceService()
         self.promptClipboardPasteboard = promptClipboardPasteboard
         self.perfRecorder = perfRecorder
-        codeMapsGloballyDisabled = GlobalSettingsStore.shared.globalCodeMapsDisabled()
 
         // Removed usage of workspaceManager to load an initial prompt
         // self.promptText = workspaceManager.activeWorkspace?.currentPromptText ?? ""
@@ -1296,45 +1259,6 @@ class PromptViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        fileManager.$autoCodemapFiles
-            // Root/selection reconciliation can republish an unchanged list while a save is
-            // being prepared; only a real change may invalidate it. Dedupe before dropFirst
-            // so the initial value is the comparison baseline.
-            .map { $0.map(\.fullPath) }
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.workspaceManager?.markWorkspaceDirty()
-                self?.updateActiveTabDirtyState()
-                self?.bumpChatPromptEntriesAutoCodemapVersion()
-            }
-            .store(in: &cancellables)
-
-        fileManager.$manualCodemapFiles
-            // Root/selection reconciliation can republish an unchanged list while a save is
-            // being prepared; only a real change may invalidate it. Dedupe before dropFirst
-            // so the initial value is the comparison baseline.
-            .map { $0.map(\.fullPath) }
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.workspaceManager?.markWorkspaceDirty()
-                self?.updateActiveTabDirtyState()
-                self?.bumpChatPromptEntriesAutoCodemapVersion()
-            }
-            .store(in: &cancellables)
-
-        GlobalSettingsStore.shared.$codeMapsGloballyDisabled
-            .dropFirst()
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] disabled in
-                self?.handleCodeMapsGloballyDisabledChanged(disabled)
-            }
-            .store(in: &cancellables)
-
         fileManager.$selectionSlicesByFileID
             .dropFirst()
             .receive(on: DispatchQueue.main)
@@ -1342,15 +1266,6 @@ class PromptViewModel: ObservableObject {
                 self?.bumpChatPromptEntriesSlicesVersion()
             }
             .store(in: &cancellables)
-
-        tokenCountingViewModel.tokenCalculationCompletedPublisher
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] in
-                self?.bumpChatPromptEntriesCodemapAuthorityVersion()
-            }
-            .store(in: &cancellables)
-
-        bumpChatPromptEntriesCodemapAuthorityVersion()
 
         fileManager.fileSystemDeltasAppliedPublisher
             .receive(on: DispatchQueue.main)
@@ -1435,7 +1350,6 @@ class PromptViewModel: ObservableObject {
     }
 
     func invalidateChatPromptEntriesCache() {
-        chatPromptEntriesCache = nil
         chatContextTokenBaselineCache = nil
     }
 
@@ -1446,16 +1360,6 @@ class PromptViewModel: ObservableObject {
 
     func bumpChatPromptEntriesSlicesVersion() {
         chatSlicesVersion &+= 1
-        invalidateChatPromptEntriesCache()
-    }
-
-    func bumpChatPromptEntriesAutoCodemapVersion() {
-        chatAutoCodemapVersion &+= 1
-        invalidateChatPromptEntriesCache()
-    }
-
-    func bumpChatPromptEntriesCodemapAuthorityVersion() {
-        chatCodemapAuthorityVersion &+= 1
         invalidateChatPromptEntriesCache()
     }
 
@@ -1524,10 +1428,6 @@ class PromptViewModel: ObservableObject {
 
     func setIsCancellable(_ cancellable: Bool) {
         isCancellable = cancellable
-    }
-
-    func setCodeMapsGloballyDisabled(_ disabled: Bool) {
-        codeMapsGloballyDisabled = disabled
     }
 
     func setHasManualCopyPromptSelection(_ value: Bool) {

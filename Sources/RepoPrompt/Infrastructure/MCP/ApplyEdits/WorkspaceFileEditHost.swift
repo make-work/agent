@@ -127,7 +127,6 @@ struct WorkspaceFileEditHost: FileEditHost {
             if selectCreatedFiles, let selectionCoordinator, let created = writeResult.materializedFile {
                 _ = await selectionCoordinator.addPathsToActiveSelection(
                     paths: [created.standardizedFullPath],
-                    mode: "full",
                     rootScope: lookupRootScope
                 )
             }

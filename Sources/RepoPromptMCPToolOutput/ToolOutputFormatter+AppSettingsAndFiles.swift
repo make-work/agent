@@ -1485,8 +1485,16 @@ package extension ToolOutputFormatter {
             break
         }
 
-        let text = formatOracleGroup(value: value, heading: "## Ask Oracle ✅", oracleModelID: oracleModelID)
-            ?? askOracle(chatId: shortId, mode: mode, response: response, diffs: diffs)
+        let groupText = formatOracleGroup(value: value, heading: "## Ask Oracle ✅", oracleModelID: oracleModelID)
+        var text = groupText ?? askOracle(chatId: shortId, mode: mode, response: response, diffs: diffs)
+        if groupText == nil {
+            for warning in value.objectValue?["warnings"]?.arrayValue ?? [] {
+                guard let code = warning.objectValue?["code"]?.stringValue,
+                      let message = warning.objectValue?["message"]?.stringValue
+                else { continue }
+                text += "\n\nWarning [\(code)]: \(message)"
+            }
+        }
         var blocks: [MCP.Tool.Content] = [.text(text: text, annotations: nil, _meta: nil)]
         if let handoffBlock = oracleExportBlock(path: oracleExportPath, instruction: oracleExportInstruction) {
             blocks.append(.text(text: handoffBlock, annotations: nil, _meta: nil))
@@ -1552,18 +1560,12 @@ package extension ToolOutputFormatter {
                 }
                 out.append("")
 
-                // Selection section (files + codemaps)
-                let hasFilesBreakdown = (ts.filesContent != nil && ts.filesContent! > 0) || (ts.codemaps != nil && ts.codemaps! > 0)
+                // Selection section
                 if selectionPending {
                     out.append("- **Selection**: pending")
-                } else if hasFilesBreakdown {
+                } else if let filesContent = ts.filesContent, filesContent > 0 {
                     out.append("- **Selection**: \(formatTokenCount(ts.files))")
-                    if let filesContent = ts.filesContent, filesContent > 0 {
-                        out.append("  - Files: \(formatTokenCount(filesContent))")
-                    }
-                    if let codemaps = ts.codemaps, codemaps > 0 {
-                        out.append("  - Codemaps: \(formatTokenCount(codemaps))")
-                    }
+                    out.append("  - Files: \(formatTokenCount(filesContent))")
                 } else if ts.files > 0 {
                     out.append("- **Selection**: \(formatTokenCount(ts.files))")
                 }
@@ -1588,7 +1590,7 @@ package extension ToolOutputFormatter {
             }
             if let sel = ctx.selection {
                 if let summary = sel.summary {
-                    let totalCount = summary.fullCount + summary.sliceCount + summary.codemapCount
+                    let totalCount = summary.fullCount + summary.sliceCount
                     let countBreakdown = selectionCountBreakdownText(summary)
                     if totalCount > 0 {
                         if countBreakdown.isEmpty {
@@ -1628,27 +1630,6 @@ package extension ToolOutputFormatter {
                 out.append("### Selection")
                 out.append("\(sel.files.count) files \u{2022} \(formatTokenCount(sel.totalTokens)) tokens (Auto view)")
 
-                // Copy preset effect (only if it differs from auto)
-                if let copyMode = sel.userCopyCodeMapUsage, copyMode != "auto" {
-                    out.append("")
-                    // Count files that would be included in copy preset (not hidden)
-                    let copyFileCount = sel.files.count(where: { file in
-                        if let cp = file.copyPreset, cp.renderMode == "hidden" {
-                            return false
-                        }
-                        return true
-                    })
-
-                    if let copyTokens = sel.userCopyTokens {
-                        let delta = copyTokens - sel.totalTokens
-                        let deltaText = delta < 0 ? "down ~\(formatTokenCount(-delta))" : "up ~\(formatTokenCount(delta))"
-                        out.append("Copy preset: \(copyMode) \u{2022} \(copyFileCount) files \u{2022} ~\(formatTokenCount(copyTokens)) tokens (\(deltaText))")
-                    } else {
-                        out.append("Copy preset: \(copyMode) \u{2022} \(copyFileCount) files")
-                    }
-                    out.append(copyPresetExplanation(mode: copyMode))
-                }
-
                 out.append("")
                 out.append(contentsOf: selectionFolderGroupedLines(files: sel.files))
             } else if let slices = ctx.selection?.fileSlices, !slices.isEmpty {
@@ -1662,28 +1643,6 @@ package extension ToolOutputFormatter {
                 out.append("")
                 out.append("### Selected File Tree")
                 out.append(tree.tree)
-            }
-
-            // Selected code structure (codemaps, default)
-            if let cs = ctx.codeStructure {
-                out.append("")
-                out.append("### Code Maps")
-                out.append("- **Files with codemap**: \(cs.fileCount)")
-                out.append(contentsOf: selectedCodeStructureDiagnosticLines(
-                    cs,
-                    summaryPrefix: "- **",
-                    summarySuffix: "**",
-                    bulletIndent: "  "
-                ))
-                // Keep output efficient: only emit full codemap content for small selections
-                let showContent = cs.fileCount <= 10 && !cs.content.isEmpty
-                if showContent {
-                    out.append("")
-                    out.append("```text\n\(cs.content)\n```")
-                } else if cs.fileCount > 10 {
-                    out.append("")
-                    out.append("_Codemap details omitted for large selections. Use `get_code_structure` for a full listing._")
-                }
             }
 
             // Optional raw file content blocks

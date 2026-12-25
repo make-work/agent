@@ -237,7 +237,7 @@ extension AgentSessionLinkExecutionRuntime {
               dispatchLiveness.permitsDelivery,
               composerSubmitClaimIsCurrent(claim),
               dispatchSupport == support,
-              AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: request.turnBudgetDispatchID)
+              AgentSessionLinkTurnBudgetWiring.directLocalReleaseFailure(dispatchID: request.turnBudgetDispatchID) == nil
         else {
             releaseComposerSubmitClaim(claim)
             return .delivered(persistedOnly)
@@ -275,7 +275,8 @@ extension AgentSessionLinkExecutionRuntime {
                       command.isCurrent,
                       current.permitsDelivery,
                       composerSubmitClaimIsCurrent(claim),
-                      immutableBudgetGuard()
+                      immutableBudgetGuard(),
+                      AgentSessionLinkTurnBudgetWiring.linkIsHeld(dispatchID: request.turnBudgetDispatchID)
                 else { return false }
                 return AgentSessionLinkDeliveryReadiness.evaluate(
                     snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(

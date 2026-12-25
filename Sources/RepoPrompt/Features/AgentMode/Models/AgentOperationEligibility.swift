@@ -28,23 +28,4 @@ enum AgentOperationEligibility: Equatable {
             return available() ? .eligible : .unavailableModel
         }
     }
-
-    enum AIOperation {
-        case oracle
-        case reprompt
-
-        func supports(_ model: AIModel) -> Bool {
-            switch self {
-            case .oracle:
-                true
-            case .reprompt:
-                AgentRepromptModelPolicy.supportsSideCall(model) && model.canStream
-            }
-        }
-
-        func eligibility(for model: AIModel, available: @autoclosure () -> Bool) -> AgentOperationEligibility {
-            guard supports(model) else { return .unsupportedOperation }
-            return available() ? .eligible : .unavailableModel
-        }
-    }
 }

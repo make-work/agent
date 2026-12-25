@@ -17,14 +17,14 @@ import XCTest
             try await assertCreatedFileUsesLatestBoundSelection(toolName: MCPWindowToolName.applyEdits)
         }
 
-        func testApplyEditsDisconnectReleasesPrepublicationCodemapFence() async throws {
+        func testApplyEditsDisconnectLeavesTheRootMutationQueue() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(
                     lease: lease,
                     domainRuntime: AppDomainRuntimeComposition.shared.runtime
                 )
                 let context = fixture.contextA
-                let cleanupGate = TestReleaseFence(name: "store-owned CodeMap cleanup during edit resolution")
+                let rootGate = TestReleaseFence(name: "root mutation during edit resolution")
                 let target = context.rootURL.appendingPathComponent("Uncatalogued.swift")
                 var endpoints: [PersistentMCPTestEndpoint] = []
                 do {
@@ -56,11 +56,10 @@ import XCTest
                     )
                     let before = await store.file(rootID: rootID, relativePath: target.lastPathComponent)
                     XCTAssertNil(before)
-                    let installed = await store.installCodemapCleanupFlightForTesting(rootID: rootID) {
-                        await cleanupGate.enterAndWait()
+                    let holder = Task {
+                        await store.withRootMutationTokenForTesting(rootID: rootID) { await rootGate.enterAndWait() }
                     }
-                    XCTAssertTrue(installed)
-                    guard await cleanupGate.waitUntilEntered() else {
+                    guard await rootGate.waitUntilEntered() else {
                         throw CocoaError(.fileReadUnknown)
                     }
 
@@ -85,29 +84,26 @@ import XCTest
                         )
                     }
                     defer { pending.cancel() }
-                    try await AsyncTestWait.waitUntil("exact materialization joins the gated cleanup", timeout: 10) {
-                        await store.codemapCleanupWaiterCountForTesting(rootID: rootID) == 1
+                    try await AsyncTestWait.waitUntil("exact materialization queues behind the root mutation", timeout: 10) {
+                        await store.rootMutationWaiterCountForTesting(rootID: rootID) == 1
                     }
-                    let fenceHeld = await store.codemapRootMutationFenceIsHeldForTesting(rootID: rootID)
-                    XCTAssertTrue(fenceHeld)
                     let recordDuringWait = await store.file(rootID: rootID, relativePath: target.lastPathComponent)
                     XCTAssertNil(recordDuringWait)
                     XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "let target = 1\n")
                     caller.client.close()
-                    try await AsyncTestWait.waitUntil("disconnect releases the root fence before cleanup ends", timeout: 10) {
-                        await !store.codemapRootMutationFenceIsHeldForTesting(rootID: rootID)
+                    try await AsyncTestWait.waitUntil("disconnect leaves the queue while the root stays held", timeout: 10) {
+                        await store.rootMutationWaiterCountForTesting(rootID: rootID) == 0
                     }
-                    let cleanupStillPending = await store.codemapCleanupIsPendingForTesting(rootID: rootID)
-                    XCTAssertTrue(cleanupStillPending)
+                    let rootIsStillHeld = await store.rootMutationTokenIsHeldForTesting(rootID: rootID)
+                    XCTAssertTrue(rootIsStillHeld)
                     let recordAfterDisconnect = await store.file(rootID: rootID, relativePath: target.lastPathComponent)
                     XCTAssertNil(recordAfterDisconnect)
                     XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "let target = 1\n")
 
-                    cleanupGate.release()
+                    rootGate.release()
                     _ = try? await pending.value
-                    try await AsyncTestWait.waitUntil("store-owned CodeMap cleanup drains", timeout: 10) {
-                        await !store.codemapCleanupIsPendingForTesting(rootID: rootID)
-                    }
+                    let holderRan = await holder.value
+                    XCTAssertTrue(holderRan)
                     let retry = try await survivor.callTool(
                         name: MCPWindowToolName.applyEdits,
                         arguments: ["path": target.path, "search": "target = 1", "replace": "target = 2"]
@@ -120,7 +116,7 @@ import XCTest
                     await fixture.cleanup()
                     try await fixture.assertCleanedUp()
                 } catch {
-                    cleanupGate.release()
+                    rootGate.release()
                     for endpoint in endpoints {
                         await Self.cleanupEndpoint(endpoint, manager: fixture.networkManager)
                     }
@@ -130,7 +126,7 @@ import XCTest
             }
         }
 
-        func testApplyEditsTimeoutWithoutDisconnectReleasesPrepublicationCodemapFenceAndReturnsRetryableFailure() async throws {
+        func testApplyEditsTimeoutLeavesTheRootMutationQueueAndReturnsRetryableFailure() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(
                     lease: lease,
@@ -138,7 +134,7 @@ import XCTest
                 )
                 let context = fixture.contextA
                 let clock = MCPExportWatchdogManualClock()
-                let cleanupGate = TestReleaseFence(name: "store-owned CodeMap cleanup during edit timeout")
+                let rootGate = TestReleaseFence(name: "root mutation during edit timeout")
                 let target = context.rootURL.appendingPathComponent("UncataloguedTimeout.swift")
                 var endpoints: [PersistentMCPTestEndpoint] = []
                 do {
@@ -176,11 +172,10 @@ import XCTest
                     )
                     let before = await store.file(rootID: rootID, relativePath: target.lastPathComponent)
                     XCTAssertNil(before)
-                    let installed = await store.installCodemapCleanupFlightForTesting(rootID: rootID) {
-                        await cleanupGate.enterAndWait()
+                    let holder = Task {
+                        await store.withRootMutationTokenForTesting(rootID: rootID) { await rootGate.enterAndWait() }
                     }
-                    XCTAssertTrue(installed)
-                    guard await cleanupGate.waitUntilEntered() else {
+                    guard await rootGate.waitUntilEntered() else {
                         throw CocoaError(.fileReadUnknown)
                     }
 
@@ -197,12 +192,10 @@ import XCTest
                     }
                     defer { pending.cancel() }
 
-                    try await AsyncTestWait.waitUntil("exact materialization joins the gated cleanup", timeout: 10) {
-                        await store.codemapCleanupWaiterCountForTesting(rootID: rootID) == 1
+                    try await AsyncTestWait.waitUntil("exact materialization queues behind the root mutation", timeout: 10) {
+                        await store.rootMutationWaiterCountForTesting(rootID: rootID) == 1
                     }
                     try await clock.waitForSleeper(expected: MCPTimeoutPolicy.workspaceFreshnessWaitTimeout)
-                    let fenceHeldBeforeTimeout = await store.codemapRootMutationFenceIsHeldForTesting(rootID: rootID)
-                    XCTAssertTrue(fenceHeldBeforeTimeout)
                     XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "let target = 1\n")
 
                     // Advance the deadline without disconnecting the caller.
@@ -214,15 +207,13 @@ import XCTest
                     XCTAssertTrue(text.contains("\"mutation_state\":\"not_applied\""), text)
                     XCTAssertTrue(text.contains("\"retryable\":true"), text)
 
-                    let fenceHeldAfterTimeout = await store.codemapRootMutationFenceIsHeldForTesting(rootID: rootID)
-                    XCTAssertFalse(fenceHeldAfterTimeout)
-                    let waiterCountAfterTimeout = await store.codemapCleanupWaiterCountForTesting(rootID: rootID)
+                    let waiterCountAfterTimeout = await store.rootMutationWaiterCountForTesting(rootID: rootID)
                     XCTAssertEqual(waiterCountAfterTimeout, 0)
-                    let cleanupStillPending = await store.codemapCleanupIsPendingForTesting(rootID: rootID)
-                    XCTAssertTrue(cleanupStillPending)
+                    let rootIsStillHeld = await store.rootMutationTokenIsHeldForTesting(rootID: rootID)
+                    XCTAssertTrue(rootIsStillHeld)
                     XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "let target = 1\n")
 
-                    // A survivor edit on an already-catalogued file in the same root succeeds while cleanup is still gated.
+                    // A survivor edit on an already-catalogued file in the same root succeeds while the root is still held.
                     let survivorResult = try await survivor.callTool(
                         name: MCPWindowToolName.applyEdits,
                         arguments: [
@@ -237,10 +228,9 @@ import XCTest
                         "\(context.sentinel)-survivor\n"
                     )
 
-                    cleanupGate.release()
-                    try await AsyncTestWait.waitUntil("store-owned CodeMap cleanup drains", timeout: 10) {
-                        await !store.codemapCleanupIsPendingForTesting(rootID: rootID)
-                    }
+                    rootGate.release()
+                    let holderRan = await holder.value
+                    XCTAssertTrue(holderRan)
                     let retry = try await survivor.callTool(
                         name: MCPWindowToolName.applyEdits,
                         arguments: ["path": target.path, "search": "target = 1", "replace": "target = 2"]
@@ -255,7 +245,7 @@ import XCTest
                     await fixture.cleanup()
                     try await fixture.assertCleanedUp()
                 } catch {
-                    cleanupGate.release()
+                    rootGate.release()
                     await fixture.networkManager.debugResetToolExecutionWatchdogEnvironment()
                     for endpoint in endpoints {
                         await Self.cleanupEndpoint(endpoint, manager: fixture.networkManager)

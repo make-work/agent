@@ -252,6 +252,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     package var onLinkedWakeComposerChange: ((AgentTabSession) -> Void)?
+    /// Input was typed, restored, sent or cleared. An empty composer that stays empty says nothing.
+    package var onComposerInputChanged: ((AgentTabSession) -> Void)?
 
     /// Owned composer draft, workflow, and pending-attachment state (non-`@Published` so keystrokes
     /// never emit `objectWillChange`; attachment setters publish explicitly).
@@ -260,6 +262,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             if oldValue.hasDraft != composerState.hasDraft, !hasDraftIntake {
                 noteDraftOccupancyChanged()
             }
+            if oldValue.hasDraft || composerState.hasDraft { onComposerInputChanged?(self) }
         }
     }
 
@@ -290,6 +293,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var onQuietDisplayMaskChanged: ((AgentTabSession) -> Void)?
     package var liveItemIDs: Set<UUID> = []
     package var toolCorrelationIndexes = ToolCorrelationIndexes()
+    /// What a command search needs from each item it has read. An entry lasts until its item changes
+    /// or goes. It keeps no output, which can be megabytes long.
+    package var commandFactsByItemID: [UUID: AgentCommandItemFacts] = [:]
     package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
     var writerRunStateDidChange: (() -> Void)?
     var withdrawStartupCatalog: (() -> Void)?
@@ -304,6 +310,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     #if DEBUG
         package var test_incrementalRetentionCompactionCount = 0
         package var test_fullRetentionPayloadMapScannedItemCount = 0
+        package var test_commandFactsReadCount = 0
     #endif
 
     /// Run state
@@ -405,6 +412,11 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Only legacy superseding inputs reset accumulated predecessor outcomes and live provider successors.
     package var claudeLegacyHostTurnIDs: Set<UUID> = []
     package func acceptClaudeHostTurn(_ turnID: UUID, isCooperative: Bool = false) {
+        if let openingAttemptID = claudeOpeningInputAttemptID {
+            claudeOpeningInputAttemptID = nil
+            // Steers queued during startup chose a delivery before this turn's process was known.
+            if openingAttemptID == activeRunAttemptID { refreshClaudeSteeringDelivery(includingCooperative: true) }
+        }
         claudeExpectedTurnIDs.insert(turnID)
         claudeAcceptedHostTurnIDs.insert(turnID)
         guard !isCooperative else { return }
@@ -650,7 +662,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     private func syncPendingApproval() {
         let head = pendingApprovals.first
-        guard pendingApproval != head else { return }
+        // A held steer can be waiting for one that is not at the front.
+        guard pendingApproval != head else { return noteMonitorObservationInputsChanged() }
         pendingApproval = head
     }
 
@@ -752,6 +765,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         invalidatePeriodicIdleSpanIfLocallyBlocked()
         monitorObservationSignal.send(())
         if !directFollowUps.isEmpty { scheduleDirectFollowUps() }
+        scheduleReadyMessageCheck()
     }
 
     package func invalidatePeriodicIdleSpanIfLocallyBlocked() {
@@ -933,6 +947,37 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
+    /// Asks the presenter to send waiting composer messages. It decides whether the moment is safe.
+    package var onSteerWhenReady: ((AgentTabSession) -> Void)?
+    private var readyMessageCheckScheduled = false
+
+    private var hasMessageToSteer: Bool {
+        !pendingInstructions.isEmpty && runState.isActive
+            && pendingInstructions.contains { $0.queuedTurn?.delivery == .steerWhenReady }
+    }
+
+    /// One check per burst of changes, after the change that caused it has settled.
+    private func scheduleReadyMessageCheck() {
+        guard !readyMessageCheckScheduled, hasMessageToSteer else { return }
+        readyMessageCheckScheduled = true
+        Task { [weak self] in
+            guard let self else { return }
+            readyMessageCheckScheduled = false
+            if hasMessageToSteer { onSteerWhenReady?(self) }
+        }
+    }
+
+    /// A message may depend on the refused one before it, so the rest wait for the turn to end.
+    @discardableResult
+    package func holdWaitingMessages() -> Bool {
+        var held = false
+        for index in pendingInstructions.indices where pendingInstructions[index].queuedTurn?.delivery == .steerWhenReady {
+            pendingInstructions[index].queuedTurn?.delivery = .afterTurn
+            held = true
+        }
+        return held
+    }
+
     package let codexSteerAckTracker = CodexSteerAckTracker()
 
     package enum ClaudeSteeringDeliveryMode: Equatable {
@@ -947,7 +992,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         package let targetRunID: UUID?
         /// The Claude runner attempt this steering message was queued against.
         package let targetRunAttemptID: UUID?
-        package let deliveryMode: ClaudeSteeringDeliveryMode
+        package fileprivate(set) var deliveryMode: ClaudeSteeringDeliveryMode
+        /// Approvals on screen when this was typed: the only ones it may cancel. Nil sets no limit.
+        package var approvalsWhenQueued: Set<AgentApprovalRequestID>?
         /// The text we actually send to the provider (may include workflow wrapping, etc.)
         package let providerText: String
         package let attachments: [AgentFileAttachment]
@@ -964,6 +1011,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         package var providerTaggedFileAttachments: [AgentTaggedFileAttachment]?
         /// Managed input keeps the exact admitted writer/resource generation until its write.
         package var runtimeInputAdmission: AgentProviderInputAdmission?
+        package var peerOrigin: AgentPeerInputOrigin?
 
         package init(
             id: UUID,
@@ -1053,6 +1101,44 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         return !current.holdIDs.isEmpty
     }
 
+    /// How a steer for the active turn would be delivered right now.
+    package var currentClaudeSteeringDeliveryMode: ClaudeSteeringDeliveryMode {
+        guard selectedAgent.usesClaudeNativeRuntime,
+              runState == .running || runState == .waitingForApproval,
+              runID != nil, activeRunAttemptID != nil,
+              let claudeController, supportsClaudeCooperativeSteeringForCurrentController
+        else { return .legacyInterrupt }
+        return .cooperativeNext(controllerID: ObjectIdentifier(claudeController as AnyObject))
+    }
+
+    /// Chooses again for steers still queued for the active attempt. Claude can report cooperative
+    /// support after a steer was queued, and that steer must then not interrupt the turn.
+    /// A steer already chosen as cooperative keeps its exact process unless `includingCooperative`.
+    /// Returns the steers, as they were, whose turn protection the caller must now release.
+    @discardableResult
+    package func refreshClaudeSteeringDelivery(includingCooperative: Bool) -> [ClaudeSteeringInstruction] {
+        guard let attemptID = activeRunAttemptID else { return [] }
+        let mode = currentClaudeSteeringDeliveryMode
+        var releasing: [ClaudeSteeringInstruction] = []
+        for index in pendingClaudeSteeringInstructions.indices {
+            let steering = pendingClaudeSteeringInstructions[index]
+            guard steering.targetRunID == runID, steering.targetRunAttemptID == attemptID,
+                  steering.deliveryMode != mode, includingCooperative || !steering.isCooperative
+            else { continue }
+            pendingClaudeSteeringInstructions[index].deliveryMode = mode
+            if mode == .legacyInterrupt {
+                releaseClaudeCooperativeSettlementHold(id: steering.id, attemptID: attemptID)
+            } else {
+                acquireClaudeCooperativeSettlementHold(id: steering.id, attemptID: attemptID)
+                if !steering.supersedingProtectedTurnIDs.isEmpty {
+                    pendingClaudeSteeringInstructions[index].supersedingProtectedTurnIDs.removeAll()
+                    releasing.append(steering)
+                }
+            }
+        }
+        return releasing
+    }
+
     package var pendingClaudeSteeringInstructions: [ClaudeSteeringInstruction] = [] {
         didSet {
             if oldValue.count != pendingClaudeSteeringInstructions.count {
@@ -1069,6 +1155,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// Task that drains `pendingClaudeSteeringInstructions` one-by-one, waiting for MCP tool idle between each.
     package var claudeSteeringFlushTask: ClaudeSteeringFlushTask?
+
+    /// The attempt whose own first message has not reached Claude yet. Steering for it stays queued.
+    package var claudeOpeningInputAttemptID: UUID?
 
     /// ACP steering queue — carries text accepted for serialized live steering.
     package typealias ACPSteeringManagedContext = AgentACPSteeringManagedContext
@@ -1094,6 +1183,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         package var providerTaggedFileAttachments: [AgentTaggedFileAttachment]?
         /// Managed input keeps the exact admitted writer/resource generation until its write.
         package var runtimeInputAdmission: AgentProviderInputAdmission?
+        package var peerOrigin: AgentPeerInputOrigin?
 
         package init(
             id: UUID,
@@ -1799,6 +1889,19 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         return claudeCooperativeSteeringControllerID == ObjectIdentifier(controller as AnyObject)
     }
 
+    /// The other providers cancel their live prompt, including a tool the user just approved.
+    package var steersWithoutInterrupting: Bool {
+        selectedAgent.usesClaudeNativeRuntime
+            ? supportsClaudeCooperativeSteeringForCurrentController
+            : acpController?.steersWithoutCancellingPrompt == true
+    }
+
+    /// An attempt takes one steer at a time, and a rolled-over steer goes before newer input.
+    package var acpSteerSlotIsTaken: Bool {
+        acpSteeringAttemptLedger?.inFlight != nil || acpSteeringAttemptLedger?.phase == .awaitingTerminal
+            || pendingInstructions.contains { $0.acpManagedContext != nil }
+    }
+
     package var claudeController: (any NativeAgentRuntimeControlling)? {
         didSet {
             if oldValue.map({ ObjectIdentifier($0 as AnyObject) }) != claudeController.map({ ObjectIdentifier($0 as AnyObject) }) {
@@ -1810,7 +1913,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package var acpController: ACPAgentSessionController? {
         didSet {
-            if oldValue !== acpController, let owner = activeRunOwnership { quietLedger.invalidateACPInput(owner: owner) }
+            guard oldValue !== acpController else { return }
+            if let owner = activeRunOwnership { quietLedger.invalidateACPInput(owner: owner) }
+            // Input typed during startup waits for a controller. The hop lets its ledger install first.
+            if acpController != nil { scheduleReadyMessageCheck() }
         }
     }
 
@@ -2013,6 +2119,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var saveDebounceTask: Task<Void, Never>?
     /// Identifies a pending timer independently of the payload/save revision.
     package var saveDebounceRequestID: UUID?
+    /// When the pending save stops waiting for a pause in the changes.
+    package var saveDeadline: ContinuousClock.Instant?
+    /// A periodic save was put off because more than output was missing. The next one may not be.
+    package var nextSaveMustBeComplete = false
     package var isDirty: Bool = false {
         didSet {
             if isDirty {

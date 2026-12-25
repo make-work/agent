@@ -70,7 +70,6 @@ final class MCPStartupCatalog {
         roles = MCPCatalogRoleInputs(endpoint: endpoint, runID: receipt.runID)
     }
 
-    @MainActor
     func matches(_ bindings: MCPRunRouteBindings, connectionID: UUID) -> Bool {
         let endpoint = route.observerEndpoint
         guard bindings.hasCurrentMapping(runID: route.runID, connectionID: connectionID, expectedTabID: endpoint.tabID),

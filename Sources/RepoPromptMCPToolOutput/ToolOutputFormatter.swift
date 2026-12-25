@@ -41,7 +41,6 @@ package enum ToolOutputFormatter {
     }
 
     package enum WorktreeScopeOperation {
-        case codeStructure
         case fileTree
         case search
         case readFile
@@ -54,8 +53,6 @@ package enum ToolOutputFormatter {
     ) -> [String] {
         guard let scope, !scope.rootMappings.isEmpty else { return [] }
         let scopeDescription = switch operation {
-        case .codeStructure:
-            "codemap scans use that bound checkout"
         case .fileTree:
             "filesystem reads use that bound checkout"
         case .search:
@@ -411,23 +408,9 @@ package enum ToolOutputFormatter {
             out.append(contentsOf: worktreeScopeLines(worktreeScope, operation: .fileTree))
         }
         if usesLegend {
-            out.append("\n(* denotes selected files)\n(+ denotes code-map available)")
+            out.append("\n(* denotes selected files)")
         }
         if !tree.isEmpty { out.append("\n" + tree) }
-        return out.joined(separator: "\n")
-    }
-
-    // MARK: - Selected Code Structure
-
-    package static func selectedCodeStructure(fileCount: Int, content: String) -> String {
-        var out: [String] = []
-        out.reserveCapacity(6 + (content.isEmpty ? 0 : content.split(separator: "\n").count + 4))
-        out.append("## Selected Code Structure \(statusIcon(success: fileCount > 0))")
-        out.append("- **Files**: \(fileCount)")
-        if !content.isEmpty {
-            out.append("")
-            out.append("```text\n\(content)\n```")
-        }
         return out.joined(separator: "\n")
     }
 
@@ -460,7 +443,6 @@ package enum ToolOutputFormatter {
         total: Int,
         files: Int,
         filesContent: Int? = nil,
-        codemaps: Int? = nil,
         prompt: Int? = nil,
         fileTree: Int? = nil,
         meta: Int? = nil,
@@ -470,15 +452,8 @@ package enum ToolOutputFormatter {
         var out: [String] = []
         out.append("## Token Statistics \(statusIcon(success: true))")
         out.append("- **Total tokens**: \(total)")
-        // Show files and codemaps separately if either is present
-        let hasBreakdown = (filesContent != nil && filesContent! > 0) || (codemaps != nil && codemaps! > 0)
-        if hasBreakdown {
-            if let filesContent, filesContent > 0 {
-                out.append("- Files tokens: \(filesContent)")
-            }
-            if let codemaps, codemaps > 0 {
-                out.append("- Codemaps tokens: \(codemaps)")
-            }
+        if let filesContent, filesContent > 0 {
+            out.append("- Files tokens: \(filesContent)")
         } else {
             out.append("- Files tokens: \(files)")
         }
@@ -977,8 +952,6 @@ package extension ToolOutputFormatter {
             return formatSearch(value: result)
         case "get_file_tree":
             return formatFileTree(value: result)
-        case "get_code_structure":
-            return formatCodeStructure(value: result)
         case "list_models":
             return formatListModels(value: result)
         case "file_actions":

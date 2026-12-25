@@ -178,25 +178,6 @@ final class OracleExecutionResolverTests: XCTestCase {
         }
     }
 
-    func testContextBuilderUISelectionIgnoresMCPExposure() throws {
-        let snapshot = OracleSelectionSnapshot(
-            origin: .contextBuilderUI,
-            agentModelsProfile: AgentModelsSettingsProfile(),
-            modelPresets: [],
-            modelPresetsExposed: false,
-            modelPresetsTemporarilyDisabled: true,
-            chatPresets: ChatPreset.BuiltIn.all(),
-            defaultChatPresets: defaults,
-            contextBuilderUIModelStrings: [AIModel.gpt54Mini.rawValue],
-            contextBuilderUIChatPreset: ChatPreset.BuiltIn.plan
-        )
-
-        let execution = try makeResolver().resolve(choice: .automatic, mode: "plan", snapshot: snapshot)
-
-        XCTAssertEqual(execution.models, [.gpt54Mini])
-        XCTAssertEqual(execution.selection, .contextBuilderUI)
-    }
-
     func testPresetMatchingAndAutomaticPriorityAreDeterministic() throws {
         let first = try ModelPreset(name: "Alpha Review", model: .gpt54)
         let second = try ModelPreset(name: "Beta Review", model: .gpt54Mini)
@@ -385,6 +366,27 @@ final class OracleExecutionResolverTests: XCTestCase {
         ]
     }
 
+    func testModelOfASwitchedOffProviderIsRefusedByName() throws {
+        defer { GlobalSettingsStore.shared.setFeatures([.otherHTTP: true]) }
+        let model = AIModel.deepseekChat
+        let resolver = makeResolver(available: [.gpt54])
+        let snapshot = makeSnapshot(presets: [], profile: AgentModelsSettingsProfile(planningModelRaw: model.rawValue))
+        func refusal() -> String? {
+            do {
+                _ = try resolver.resolve(choice: .automatic, mode: "chat", snapshot: snapshot)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        GlobalSettingsStore.shared.setFeatures([.otherHTTP: false])
+        let message = try XCTUnwrap(GlobalSettingsStore.sharedOptionalFeatures().refusal(for: .otherHTTP))
+        XCTAssertTrue(try XCTUnwrap(refusal()).hasSuffix(message))
+
+        GlobalSettingsStore.shared.setFeatures([.otherHTTP: true])
+        XCTAssertFalse(try XCTUnwrap(refusal()).contains("turned off"))
+    }
+
     private func makeSnapshot(
         presets: [ModelPreset],
         profile: AgentModelsSettingsProfile = AgentModelsSettingsProfile(
@@ -394,7 +396,6 @@ final class OracleExecutionResolverTests: XCTestCase {
         exposed: Bool = true
     ) -> OracleSelectionSnapshot {
         OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: profile,
             modelPresets: presets,
             modelPresetsExposed: exposed,
@@ -420,7 +421,6 @@ final class OracleExecutionResolverTests: XCTestCase {
                         includeMetaPrompts: true,
                         includeFileTree: true,
                         fileTreeMode: .auto,
-                        codeMapUsage: .auto,
                         gitInclusion: GitInclusion.none,
                         storedPromptIds: preset.storedPromptIds
                     ),

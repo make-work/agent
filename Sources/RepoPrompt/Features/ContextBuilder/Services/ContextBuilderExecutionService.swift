@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
@@ -11,6 +12,33 @@ import RepoPromptWorkspaceCore
 enum ContextBuilderExecutionService {
     nonisolated static let missingConfiguredOracleModelMessage =
         "Context Builder requires an Oracle model for plan, question, or review responses. Select an Oracle model in Agent Models or use an exposed compatible Model Preset. To gather context and continue planning or review yourself, omit response_type, oracle_preset, and export_response."
+
+    /// Runs one request while Context Builder is on. Switching it off cancels the whole request,
+    /// including a follow-up answer, waits for it to end and tells the caller why, even if the
+    /// request ignored the cancellation and finished.
+    static func whileSwitchedOn<T: Sendable>(
+        settings: GlobalSettingsStore = .shared,
+        operation: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        if let refusal = settings.optionalFeatures().refusal(for: .contextBuilder) {
+            throw MCPError.invalidRequest(refusal)
+        }
+        let request = Task { try await operation() }
+        var switchedOff: String?
+        let switchOff = settings.optionalFeatureChanges.sink { features in
+            guard let refusal = features.refusal(for: .contextBuilder) else { return }
+            switchedOff = refusal
+            request.cancel()
+        }
+        defer { switchOff.cancel() }
+        let result = await withTaskCancellationHandler {
+            await request.result
+        } onCancel: {
+            request.cancel()
+        }
+        if let switchedOff { throw MCPError.invalidRequest(switchedOff) }
+        return try result.get()
+    }
 
     static func startDiscovery(
         runID: UUID, agent: AgentProviderKind, routeID: Int, tabID: UUID?, behavior: ContextBuilderRunBehavior,
@@ -188,9 +216,6 @@ enum ContextBuilderExecutionService {
         Make a best effort to ensure the complete prompt (including all selected files and context) fits within the prescribed token budget of \(adjustedBudget) tokens.
 
         Context Optimization Strategy:
-        - For MCP modes (like the current context_builder mode), selected files are automatically compressed to show only their codemaps (API signatures) instead of full content, dramatically reducing token usage
-        - Codemaps provide type definitions, function signatures, and structure without full implementation details
-        - Additional codemaps may be automatically included for types referenced by selected files (in 'auto' mode)
         - Use the MCP tools to check current token counts and adjust selection as needed to stay within budget
 
         Prioritize including files most relevant to the user's task while staying within the token budget.

@@ -755,8 +755,8 @@ extension AgentModeViewModel {
     /// Synchronize both presentation consumers after the host committed its projection.
     /// The status-pill snapshot is ready before the sidebar observes the notification.
     ///
-    /// The snapshot's only storage-derived field is `monitor`. The full snapshot (Model Router
-    /// availability, execution location, ...) is rebuilt only when the published `monitor` differs
+    /// The snapshot's only storage-derived field is `monitor`. The full snapshot (workflow,
+    /// execution location, ...) is rebuilt only when the published `monitor` differs
     /// from its live derivation or belongs to another tab — which covers a change to the current
     /// tab's entry, a rebind whose new incarnation has no entry yet, and any current-tab presentation
     /// change still waiting on its own coalesced UI refresh. Otherwise the published snapshot is
@@ -821,7 +821,7 @@ extension AgentModeViewModel {
         )
     }
 
-    /// Bulk equivalent of the scalar accessor for the HUD. Resolve the first exact
+    /// Bulk equivalent of the scalar accessor for the sidebar. Resolve the first exact
     /// owning workspace (as `agentSessionLifecycleIdentity` does) in one membership
     /// pass, rather than scanning every workspace's tabs once for each sidebar row.
     /// This is a transient read-only projection, not a second identity cache.
@@ -832,8 +832,6 @@ extension AgentModeViewModel {
         return agentSessionLinkOversightRoles(expectedSessionIDs: expectedSessionIDs)
     }
 
-    /// Also serves role-only HUD invalidation, using identities from the existing
-    /// snapshot rather than reconstructing sidebar rows on activity notifications.
     func agentSessionLinkOversightRoles(expectedSessionIDs: [UUID: UUID]) -> [UUID: (overseeingCount: Int, isOverseen: Bool)] {
         guard !expectedSessionIDs.isEmpty, !monitorPillPropsByEndpoint.isEmpty else { return [:] }
         var resolvedTabIDs: Set<UUID> = []
@@ -1009,6 +1007,8 @@ extension AgentModeViewModel {
             .changed
         case .alreadyStopped:
             .alreadyInRequestedState
+        case .stoppedNotSaved:
+            .failed(message: AgentSessionOversightPersistenceCopy.stopWriteFailed)
         case let .failed(message):
             .failed(message: message)
         }

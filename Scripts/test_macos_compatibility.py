@@ -105,7 +105,6 @@ class CompatibilitySmokeTests(unittest.TestCase):
             commands.append(command)
             self.assertEqual(Path(command[-1]), self.manifest)
             self.assertNotIn("GH_TOKEN", environment)
-            self.assertNotIn("SENTRY_AUTH_TOKEN", environment)
             self.assertEqual(environment["REPOPROMPT_PACKAGED_SMOKE_TIMEOUT"], "240")
             if fail:
                 raise subprocess.CalledProcessError(1, command)
@@ -114,7 +113,7 @@ class CompatibilitySmokeTests(unittest.TestCase):
                 patch.object(smoke.platform, "machine", return_value="arm64"), \
                 patch.object(smoke.subprocess, "run", side_effect=execute), \
                 patch.object(smoke, "smoke_process", side_effect=roundtrip), \
-                patch.dict(os.environ, GH_TOKEN="fixture-not-forwarded", SENTRY_AUTH_TOKEN="fixture-not-forwarded"):
+                patch.dict(os.environ, GH_TOKEN="fixture-not-forwarded"):
             smoke.check_artifact(self.root, 15, "arm64", report, self.root / "diagnostics")
         self.assertEqual(report["artifact"]["sha256"], smoke.digest(self.archive))
         self.assertEqual(report["host"], {"macos": "15.8.2", "architecture": "arm64"})
@@ -171,7 +170,7 @@ class CompatibilityWorkflowTests(unittest.TestCase):
         style = self.job("ci.yml", "style")
         self.assertIn("integration-products", style)
         self.assertIn('ci_job_diagnostics.py prerequisites', style)
-        # Every non-success Sentry result is exercised through this actual
+        # Every non-success integration result is exercised through this actual
         # command by test_style_command_rejects_each_failed_cancelled_or_skipped_obligation.
 
     def test_publication_waits_for_older_runtime_compatibility(self):
@@ -190,11 +189,6 @@ class CompatibilityWorkflowTests(unittest.TestCase):
         self.assertIn("working-directory: tooling", source)
         self.assertNotIn("continue-on-error:", source)
         self.assertNotIn("secrets: inherit", source)
-
-    def test_packaged_test_process_does_not_emit_production_telemetry(self):
-        source = (ROOT / "Scripts/smoke_packaged_mcp_roundtrip.sh").read_text()
-        launch = source.split('log_phase "$SMOKE_LABEL launching packaged app"', 1)[1].split("APP_PID=$!", 1)[0]
-        self.assertIn("REPOPROMPT_TELEMETRY_DISABLED=1", launch)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 import RepoPromptProcess
 import RepoPromptSettingsCore
 
@@ -46,6 +47,7 @@ actor DevinModelDiscoveryService {
     }
 
     func discoverIfNeeded(force: Bool = false) async -> Outcome {
+        guard GlobalSettingsStore.sharedOptionalFeatures().isOn(.devin) else { return .cancelled }
         if !force, inFlight == nil, let lastAttempt, lastAttempt.isReusable {
             return lastAttempt
         }
@@ -98,6 +100,11 @@ actor DevinModelDiscoveryService {
             lastAttempt = outcome
         }
         return outcome
+    }
+
+    /// Ends a running discovery for every caller, because Devin was switched off.
+    func cancelDiscovery() {
+        inFlight?.cancel()
     }
 
     private func cancelSharedDiscovery(id: Int) {

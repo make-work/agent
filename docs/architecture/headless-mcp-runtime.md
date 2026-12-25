@@ -52,7 +52,7 @@ When every `REPOPROMPT_MCP_WORKING_DIRS` entry is an existing Git worktree of ex
 
 - Backend-selection tests own the app default, explicit selection, one-shot auto probing, unavailable-app fallback, parser rejection, and no-protocol-bytes probe contract.
 - Domain host tests own admission/drain/generation/watchdog/delivery invariants.
-- Canonical catalog tests own all 28 fingerprints, single execution envelopes, fail-closed materialization, and headless `bind_context` semantics.
+- Canonical catalog tests own all 27 fingerprints, single execution envelopes, fail-closed materialization, and headless `bind_context` semantics.
 - Routing tests own exact presentation-to-context capture and rejection when no authoritative context exists.
 - Standalone composition tests construct the real runtime without app composition and resolve every canonical tool.
 - Direct process tests launch the built executable with no app, exercise canonical state roots and the advertised policy surface, verify denied mutations do not execute, and validate EOF drain.

@@ -3,14 +3,14 @@
 //  repoprompt-mcp
 //
 //  Reusable command execution engine.
-//  Handles parsing and executing commands without REPL UI.
+//  Handles parsing and executing commands.
 //
 
 import Foundation
 import MCP
 import RepoPromptShared
 
-/// Reusable command execution engine that works with both REPL and exec mode.
+/// Command execution engine for exec mode and one-shot flags.
 actor MCPCommandRunner {
     private let session: InteractiveMCPClientSession
     private var parseContext: CommandParseContext
@@ -190,22 +190,8 @@ actor MCPCommandRunner {
             await output("Refreshed: \(tools.count) tools available", isError: false)
 
         case .exit:
-            // Exit is handled by the caller (REPL or ExecService)
+            // Exit is handled by the caller
             throw ExitCommandException()
-
-        case .history:
-            // History is REPL-only, no-op in exec mode
-            await output("History command only available in interactive mode.", isError: false)
-
-        case .showSettings:
-            await printSettings()
-
-        case .setSetting:
-            // Settings changes are REPL-only in this abstraction
-            await output("Settings command only available in interactive mode.", isError: false)
-
-        case .clearScreen:
-            await output("\u{001B}[2J\u{001B}[H", isError: false)
 
         case .status:
             await printStatus()
@@ -469,7 +455,7 @@ actor MCPCommandRunner {
         for content in result.content {
             switch content {
             case let .text(text, _, _):
-                await output(text, isError: result.isError == true)
+                await output(text, isError: result.isError == true && !settings.printsFailedResultsToStdout)
             case let .image(data, mimeType, _, _):
                 await output("[Image: \(mimeType), \(data.count) bytes]", isError: false)
             case let .audio(data, mimeType, _, _):
@@ -533,13 +519,6 @@ actor MCPCommandRunner {
         await output("──────────────", isError: false)
     }
 
-    private func printSettings() async {
-        await output("\nCurrent Settings:", isError: false)
-        await output("  pretty   = \(settings.prettyJSON ? "on" : "off")    (JSON formatting)", isError: false)
-        await output("  colors   = \(settings.colors ? "on" : "off")    (ANSI colors)", isError: false)
-        await output("  verbose  = \(settings.verbose ? "on" : "off")    (Extra output)", isError: false)
-    }
-
     private func printHelp() async {
         let help = """
 
@@ -570,7 +549,6 @@ actor MCPCommandRunner {
           read_file       (read, cat)     Read file contents
           file_search     (search, grep)  Search files by pattern
           get_file_tree   (tree)          Show file/folder tree
-          get_code_structure (structure)  Show code signatures
 
         Selection & Context:
           manage_selection (select)       Curate file selection
@@ -625,7 +603,7 @@ actor MCPCommandRunner {
         App Settings:
           app_settings                   Read/update allowlisted app-wide preferences
             op=list|get|set|options      Catalog, read, write one key, list candidate values
-            group                        ui|prompt_packaging|editing|models|context_builder|mcp|code_maps
+            group                        ui|prompt_packaging|editing|models|context_builder|mcp
             Examples:
               app_settings op=list [group=<g>]
               app_settings op=get key=<k>|group=<g>
@@ -899,7 +877,7 @@ struct ToolsSchemaEnvelope: Codable {
     let tools: [ToolSnapshot.ToolEntry]
 }
 
-// MARK: - Tool Snapshot (shared with REPL)
+// MARK: - Tool Snapshot
 
 struct ToolSnapshot: Codable {
     let generatedAt: Date

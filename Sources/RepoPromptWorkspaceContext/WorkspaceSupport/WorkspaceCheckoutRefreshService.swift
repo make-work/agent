@@ -38,7 +38,7 @@ package struct WorkspaceCheckoutRefreshResult: Equatable {
     }
 }
 
-/// Coordinates workspace catalog, search, path, and codemap authority after an in-app checkout mutation.
+/// Coordinates workspace catalog, search and path authority after an in-app checkout mutation.
 ///
 /// This intentionally lives in the workspace layer. Git status code mutates Git and refreshes branch
 /// summaries; Agent Mode only asks for this seam after a successful in-app checkout switch.
@@ -66,7 +66,6 @@ package struct WorkspaceCheckoutRefreshService {
 
         let rootScope = await narrowRootScope(for: loadedRoots)
         let loadedRootIDs = loadedRoots.map(\.id)
-        await store.fenceCodemapAuthorityForCheckoutMutation(rootIDs: loadedRootIDs)
         _ = await store.awaitAppliedIngress(rootScope: rootScope)
         for rootID in loadedRootIDs {
             await store.reconcileLoadedRootCatalogWithDisk(rootID: rootID)

@@ -611,12 +611,12 @@ import XCTest
             try await super.setUp()
             originalMCPAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-            originalStoragePath = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
+            originalStoragePath = UserDefaults.standard.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             storageRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("AgentAdmissionRecoveryTests-\(UUID().uuidString)", isDirectory: true)
                 .appendingPathComponent(MCPFilesystemIdentity.current.applicationStateDirectoryName, isDirectory: true)
             try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
-            UserDefaults.standard.set(storageRoot.path, forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.set(storageRoot.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
         }
 
@@ -630,9 +630,9 @@ import XCTest
             await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
             try? FileManager.default.removeItem(at: storageRoot)
             if let originalStoragePath {
-                UserDefaults.standard.set(originalStoragePath, forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.set(originalStoragePath, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
             GlobalSettingsStore.shared.setMCPAutoStart(originalMCPAutoStart, commit: false)
             try await super.tearDown()
@@ -4688,7 +4688,7 @@ import XCTest
                 resolveSpawnParentSourceTabID: { _ in nil },
                 resolveSpawnParentSessionID: { _, _ in nil },
                 withHeartbeat: { _, _, _, _, operation in try await operation() },
-                startRun: { _, _, _, _, _, _, _, _, _, _, _, _, _ in
+                startRun: { _, _, _, _, _, _, _, _, _, _, _ in
                     throw MCPError.internalError("Unexpected run dispatch")
                 }
             )

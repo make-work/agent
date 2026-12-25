@@ -4,6 +4,7 @@ import RepoPromptCodexProvider
 import RepoPromptInstrumentation
 import RepoPromptProcess
 import RepoPromptSecureStorage
+import RepoPromptShared
 import XCTest
 
 final class CodexRuntimeAuthorityTests: XCTestCase {
@@ -164,7 +165,7 @@ final class CodexRuntimeAuthorityTests: XCTestCase {
         )
         XCTAssertTrue(
             FileManager.default.fileExists(
-                atPath: runtime.statePaths.codexHome.appendingPathComponent(".repoprompt-agents-projection.json").path
+                atPath: runtime.statePaths.codexHome.appendingPathComponent(MCPFilesystemIdentity.current.codexProjectionManifestFileName).path
             )
         )
     }
@@ -420,11 +421,6 @@ final class CodexRuntimeAuthorityTests: XCTestCase {
                 provisionsRepoPromptMCPOnStart: false
             )
         }
-
-        XCTAssertEqual(SentryTelemetryValue.formatShellEnvironmentSource(.capturedLoginShell), "captured_login_shell")
-        XCTAssertEqual(SentryTelemetryValue.formatShellEnvironmentSource(.enrichedFallback), "enriched_fallback")
-        XCTAssertEqual(SentryTelemetryValue.formatShellEnvironmentSource(.inheritedRichEnvironment), "inherited_rich_environment")
-        XCTAssertEqual(SentryTelemetryValue.formatShellEnvironmentSource(.previousCapturedFallback), "previous_captured_fallback")
 
         let first = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await makeClient().prepareRuntimeForLaunch() }
         let newlyPrepared = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await makeClient().prepareRuntimeForLaunch() }

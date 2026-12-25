@@ -6,11 +6,20 @@ import Foundation
 package final class DomainAgentSessionLinkRevocationFence: @unchecked Sendable {
     private let lock = NSLock()
     private var live = true
+    private var removed = false
 
     package init() {}
 
-    package func revoke() {
-        lock.withLock { live = false }
+    /// `removed` marks a link somebody took away, as opposed to one that ended with its window.
+    package func revoke(removed: Bool = false) {
+        lock.withLock {
+            live = false
+            self.removed = removed
+        }
+    }
+
+    fileprivate var wasRemoved: Bool {
+        lock.withLock { removed }
     }
 
     fileprivate func withLiveLink<T>(_ body: () throws -> T) throws -> T {
@@ -561,6 +570,11 @@ package struct DomainAgentSessionLinkCommitAuthorization {
         self.consent = consent
         self.elevation = elevation
         self.now = now
+    }
+
+    /// Whether the link was explicitly removed. Stays `false` when its window merely closed.
+    package var linkWasRemoved: Bool {
+        fence.wasRemoved
     }
 
     /// The body must be bounded, synchronous, and must not call back into link authority.

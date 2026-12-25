@@ -2,7 +2,6 @@ import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
-import RepoPromptCodeMapCore
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
@@ -12,38 +11,9 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 
 extension PromptViewModel {
-    nonisolated static func resolveCopyCodeMapUsage(
-        isManualPreset: Bool,
-        customCodeMapUsage: CodeMapUsage?,
-        presetCodeMapUsage: CodeMapUsage?,
-        uiCodeMapUsage: CodeMapUsage,
-        globallyDisabled: Bool = false
-    ) -> CodeMapUsage {
-        guard !globallyDisabled else { return .none }
-        if isManualPreset {
-            return uiCodeMapUsage
-        }
-        return presetCodeMapUsage ?? uiCodeMapUsage
-    }
-
     func resolvePromptContext() -> PromptContextResolved {
         let preset = currentCopyPreset()
         return resolvePromptContext(preset, custom: workingCopyCustomizations)
-    }
-
-    /// Returns the effective codeMapUsage after resolving presets, customizations, and CE availability.
-    /// Use this instead of reading `codeMapUsage` directly to ensure UI and token pipeline stay in sync.
-    func effectiveCopyCodeMapUsage() -> CodeMapUsage {
-        resolvePromptContext().codeMapUsage
-    }
-
-    /// Returns the effective codeMapUsage for chat context.
-    func effectiveChatCodeMapUsage() -> CodeMapUsage {
-        // Mirror the copy resolver pattern for chat.
-        if codeMapsGloballyDisabled {
-            return .none
-        }
-        return codeMapUsageForChat
     }
 
     /// Internal resolver that merges a preset with working customizations and current UI defaults.
@@ -52,8 +22,6 @@ extension PromptViewModel {
             preset,
             custom: custom,
             fileTreeOption: fileTreeOption,
-            codeMapUsage: codeMapUsage,
-            codeMapsGloballyDisabled: codeMapsGloballyDisabled,
             gitMode: gitViewModel.gitDiffInclusionMode
         )
     }
@@ -62,8 +30,6 @@ extension PromptViewModel {
         _ preset: CopyPreset,
         custom: CopyCustomizations?,
         fileTreeOption: FileTreeOption,
-        codeMapUsage: CodeMapUsage,
-        codeMapsGloballyDisabled: Bool,
         gitMode: GitDiffInclusionMode
     ) -> PromptContextResolved {
         // Manual preset is the only place where per-workspace overrides apply
@@ -76,16 +42,8 @@ extension PromptViewModel {
         let includeMetaPrompts = (effectiveCustom?.includeMetaPrompts ?? preset.includeMetaPrompts) ?? true
         let includeFileTree = (effectiveCustom?.includeFileTree ?? preset.includeFileTree) ?? true
 
-        // File-tree and code-map behaviour (fallback to current UI)
+        // File-tree behaviour (fallback to current UI)
         let desiredFileTreeMode = effectiveCustom?.fileTreeMode ?? preset.fileTreeMode ?? fileTreeOption
-
-        let desiredCodeMapUsage = PromptViewModel.resolveCopyCodeMapUsage(
-            isManualPreset: isManualPreset,
-            customCodeMapUsage: effectiveCustom?.codeMapUsage,
-            presetCodeMapUsage: preset.codeMapUsage,
-            uiCodeMapUsage: codeMapUsage,
-            globallyDisabled: codeMapsGloballyDisabled
-        )
 
         let desiredGitInclusion = PromptViewModel.mapGitInclusion(
             custom: effectiveCustom?.gitInclusion,
@@ -100,34 +58,9 @@ extension PromptViewModel {
             includeMetaPrompts: includeMetaPrompts,
             includeFileTree: includeFileTree,
             fileTreeMode: desiredFileTreeMode,
-            codeMapUsage: desiredCodeMapUsage,
             gitInclusion: desiredGitInclusion,
             storedPromptIds: preset.storedPromptIds
         )
-    }
-
-    func applyingGlobalCodeMapOverride(_ cfg: PromptContextResolved) -> PromptContextResolved {
-        guard codeMapsGloballyDisabled else { return cfg }
-        var copy = cfg
-        copy.codeMapUsage = .none
-        return copy
-    }
-
-    /// Returns a copy of `cfg` with `codeMapUsage` overridden when provided.
-    /// Does not mutate any @Published/AppStorage state.
-    /// Used by context builder to normalize selection to `.auto` mode without affecting user's preset.
-    func contextWithCodeMapUsageOverride(
-        _ cfg: PromptContextResolved,
-        override: CodeMapUsage?
-    ) -> PromptContextResolved {
-        var copy = cfg
-        if codeMapsGloballyDisabled {
-            copy.codeMapUsage = .none
-            return copy
-        }
-        guard let override else { return copy }
-        copy.codeMapUsage = override
-        return copy
     }
 }
 
@@ -269,7 +202,6 @@ extension PromptViewModel {
             lookupContext: lookupContext,
             filePathDisplay: filePathDisplayOption,
             onlyIncludeRootsWithSelectedFiles: onlyIncludeRootsWithSelectedFiles,
-            showCodeMapMarkers: !codeMapsGloballyDisabled,
             selectedGitDiffFolderPolicy: .expandFolders,
             selectedGitDiffLookupProfile: .uiAssisted,
             includeLocalDefinitionsInFileTree: includeLocalDefinitionsInFileTree,
@@ -319,7 +251,6 @@ extension PromptViewModel {
                 lookupContext: lookupContext,
                 filePathDisplay: filePathDisplayOption,
                 onlyIncludeRootsWithSelectedFiles: onlyIncludeRootsWithSelectedFiles,
-                showCodeMapMarkers: !codeMapsGloballyDisabled,
                 selectedGitDiffFolderPolicy: .expandFolders,
                 selectedGitDiffLookupProfile: .uiAssisted,
                 reviewGitContext: reviewGitContext,
@@ -389,12 +320,11 @@ extension PromptViewModel {
 
     /// Builds clipboard content using a resolved configuration without mutating any AppStorage/UI state.
     func buildClipboard(
-        for inputConfig: PromptContextResolved,
+        for cfg: PromptContextResolved,
         promptTextOverride: String? = nil,
         selectionOverride: StoredSelection? = nil,
         includeLocalDefinitionsInFileTree: Bool = false
     ) async -> String {
-        let cfg = applyingGlobalCodeMapOverride(inputConfig)
         let promptText = promptTextOverride ?? promptText
         let effectiveSelection = selectionOverride ?? activeComposeTabStoredSelectionForPromptPackaging()
         let combinedMeta = metaInstructions(for: cfg)
@@ -416,7 +346,6 @@ extension PromptViewModel {
                     includeFiles: cfg.includeFiles,
                     includeUserPrompt: cfg.includeUserPrompt,
                     filePathDisplay: self.filePathDisplayOption,
-                    codemapPresentation: preAssembly.codemapPresentation,
                     includeDatetimeInUserInstructions: self.includeDatetimeInUserInstructions,
                     promptSectionsOrder: self.promptSectionsOrder,
                     disabledPromptSections: self.disabledPromptSections,
@@ -447,7 +376,6 @@ extension PromptViewModel {
             mode: preset.mode,
             modelPresetName: preset.modelPresetName,
             fileTreeMode: preset.fileTreeMode,
-            codeMapUsage: preset.codeMapUsage,
             gitInclusion: preset.gitInclusion,
             storedPromptIds: preset.storedPromptIds ?? [],
             useStoredPromptsAsSystem: preset.useStoredPromptsAsSystem ?? false
@@ -461,7 +389,6 @@ extension PromptViewModel {
             includeMetaPrompts: cfg.includeMetaPrompts,
             includeFileTree: cfg.includeFileTree,
             fileTreeMode: cfg.fileTreeMode,
-            codeMapUsage: cfg.codeMapUsage,
             gitInclusion: cfg.gitInclusion,
             storedPromptIds: cfg.storedPromptIds ?? []
         )
@@ -496,9 +423,7 @@ extension PromptViewModel {
             chatPreset: chatPresetTokenBaselineKey(chatPreset),
             resolvedContext: promptContextTokenBaselineKey(cfg),
             fileTreeOptionForChat: fileTreeOptionForChat,
-            codeMapUsageForChat: codeMapUsageForChat,
             gitDiffInclusionModeForChat: gitDiffInclusionModeForChat,
-            codeMapsGloballyDisabled: codeMapsGloballyDisabled,
             filePathDisplayOption: filePathDisplayOption,
             selectedFilesSortMethod: selectedFilesSortMethod,
             fileTreeSortMethod: fileManager.currentSortMethod,
@@ -514,8 +439,6 @@ extension PromptViewModel {
             rootOrder: rootOrder,
             selectionVersion: chatSelectionVersion,
             slicesVersion: chatSlicesVersion,
-            autoCodemapVersion: chatAutoCodemapVersion,
-            codemapAuthorityVersion: chatCodemapAuthorityVersion,
             fileSystemDeltaVersion: chatFileSystemDeltaVersion
         )
     }
@@ -719,8 +642,6 @@ extension PromptViewModel {
         return OraclePromptPackaging.resolvedContext(
             preset: chatPreset,
             tree: fileTreeOptionForChat,
-            codeMaps: codeMapUsageForChat,
-            codeMapsDisabled: codeMapsGloballyDisabled,
             git: git
         )
     }

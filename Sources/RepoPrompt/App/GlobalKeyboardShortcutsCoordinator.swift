@@ -1,6 +1,4 @@
 import AppKit
-import Carbon.HIToolbox
-import Combine
 import Foundation
 import KeyboardShortcuts
 import RepoPromptDesignSystem
@@ -16,12 +14,8 @@ final class GlobalKeyboardShortcutsCoordinator {
 
     private var didRegisterHandlers = false
     private var localBindingObserver: NSObjectProtocol?
-    private var commandCenterPreferenceObserver: AnyCancellable?
 
     private init() {
-        commandCenterPreferenceObserver = GlobalSettingsStore.shared.objectWillChange.sink { [weak self] _ in
-            MainActor.assumeIsolated { self?.reconcileCommandCenterShortcut() }
-        }
         // The library registers a hot key whenever an assignment is saved (recorder, reset, or a
         // first-launch default). Drop local bindings synchronously, before AppKit can deliver another
         // key event; the app-wide registration update arrives a run-loop turn later. Initializing the
@@ -72,19 +66,6 @@ final class GlobalKeyboardShortcutsCoordinator {
         if KeyboardShortcuts.isEnabled {
             KeyboardShortcuts.enable(catalog.filter { applicationNames.contains($0) })
         }
-        reconcileCommandCenterShortcut()
-    }
-
-    private func reconcileCommandCenterShortcut() {
-        guard didRegisterHandlers else { return }
-        if NSApplication.shared.isActive, KeyboardShortcuts.isEnabled,
-           GlobalSettingsStore.shared.enableKeyboardShortcuts(),
-           GlobalSettingsStore.shared.experimentalCommandCenter()
-        {
-            KeyboardShortcuts.enable([.showCommandCenter])
-        } else {
-            KeyboardShortcuts.disable([.showCommandCenter])
-        }
     }
 
     // MARK: - Registration helpers
@@ -122,18 +103,6 @@ final class GlobalKeyboardShortcutsCoordinator {
         return win
     }
 
-    /// On the first HUD shortcut after app activation, the Carbon handler can fire
-    /// before our SwiftUI focus flag has updated. Route to the front/latest
-    /// RepoPrompt window so the first press still opens the HUD.
-    private func guardedHUDWindowState() -> WindowState? {
-        guard NSApplication.shared.isActive,
-              GlobalSettingsStore.shared.enableKeyboardShortcuts(),
-              NSApplication.shared.modalWindow == nil
-        else { return nil }
-        if NSApplication.shared.keyWindow != nil { return guardedFocusedWindowState() }
-        return focusedOrLatestWindowState()
-    }
-
     // MARK: - Application
 
     private var updateAction: (@MainActor () -> Void)?
@@ -149,8 +118,6 @@ final class GlobalKeyboardShortcutsCoordinator {
 
     private func registerApplicationShortcuts() {
         register(.newWorkspaceWindow) { AppWindowOpener.shared.requestMainWindowFromDock() }
-        register(.showCommandCenter) { AppWindowOpener.shared.commandCenter.show() }
-        reconcileCommandCenterShortcut()
         register(.showAppSettings) { [weak self] in self?.openSettings() }
         register(.closeAppWindow) { NSApplication.shared.keyWindow?.performClose(nil) }
         register(.checkForUpdates) { [weak self] in self?.updateAction?() }
@@ -274,10 +241,6 @@ final class GlobalKeyboardShortcutsCoordinator {
 
     private func switchToComposeTab(_ index: Int) {
         guard let win = guardedFocusedWindowState() else { return }
-        if selectAgentNavigationHUDResultIfPresented(index, in: win) {
-            return
-        }
-
         let tabs = win.promptManager.currentComposeTabs
         guard index < tabs.count else { return }
 
@@ -290,20 +253,6 @@ final class GlobalKeyboardShortcutsCoordinator {
             return
         }
         Task { await win.promptManager.switchComposeTab(tabID) }
-    }
-
-    private func selectAgentNavigationHUDResultIfPresented(_ index: Int, in win: WindowState) -> Bool {
-        let request = AgentNavigationHUDHandledRequest()
-        NotificationCenter.default.post(
-            name: .selectAgentNavigationHUDResult,
-            object: nil,
-            userInfo: [
-                AgentNavigationHUDNotificationUserInfoKey.windowID: win.windowID,
-                AgentNavigationHUDNotificationUserInfoKey.resultIndex: index,
-                AgentNavigationHUDNotificationUserInfoKey.handledRequest: request
-            ]
-        )
-        return request.handled
     }
 
     // MARK: - Font scale
@@ -340,7 +289,7 @@ final class GlobalKeyboardShortcutsCoordinator {
         guard let win = guardedFocusedWindowState() else { return }
         if win.stopAgentRunFromShortcut() { return }
         // Carbon cannot yield the press back to AppKit. With nothing to stop, give the default ⌘.
-        // its native meaning (cancelOperation:, the Escape equivalent) so editors and Re-prompt keep it.
+        // its native meaning (cancelOperation:, the Escape equivalent) so editors keep it.
         guard Self.shouldForwardNativeCancel(stopShortcut: KeyboardShortcuts.getShortcut(for: .stopAgentRun)) else { return }
         let cancel = #selector(NSResponder.cancelOperation(_:))
         if let textView = NSApplication.shared.keyWindow?.firstResponder as? NSTextView {
@@ -366,11 +315,8 @@ final class GlobalKeyboardShortcutsCoordinator {
         }
         register(.agentNewChat) { [weak self] in self?.startNewAgentSessionFromShortcut() }
         register(.toggleNavigationSidebar) { [weak self] in self?.toggleNavigationSidebarFromShortcut() }
-        register(.toggleContextComposer) { [weak self] in self?.toggleContextComposerFromShortcut() }
         register(.previousParentAgentSession) { [weak self] in self?.focusAdjacentParentAgentSession(forward: false) }
         register(.nextParentAgentSession) { [weak self] in self?.focusAdjacentParentAgentSession(forward: true) }
-        registerHUDShortcut(.showCurrentWindowAgentNavigationHUD, mode: .currentWindow)
-        registerHUDShortcut(.showAllAgentsNavigationHUD, mode: .allAgents)
     }
 
     private func startNewAgentSessionFromShortcut() {
@@ -387,15 +333,6 @@ final class GlobalKeyboardShortcutsCoordinator {
         )
     }
 
-    private func toggleContextComposerFromShortcut() {
-        guard let win = guardedFocusedWindowState() else { return }
-        toggleContextComposer(in: win)
-    }
-
-    private func toggleContextComposer(in win: WindowState) {
-        win.agentModeViewModel.toggleContextComposerIfActive()
-    }
-
     private func focusAdjacentParentAgentSession(forward: Bool) {
         guard let win = guardedFocusedWindowState() else { return }
         let tabs = win.promptManager.currentComposeTabs
@@ -408,52 +345,5 @@ final class GlobalKeyboardShortcutsCoordinator {
             return
         }
         Task { await win.promptManager.switchComposeTab(targetTabID) }
-    }
-
-    private func registerHUDShortcut(_ name: KeyboardShortcuts.Name, mode: AgentNavigationHUDMode) {
-        KeyboardShortcuts.onKeyDown(for: name) { [weak self] in
-            // Carbon's physical event timestamp must be captured in the callback,
-            // not after a potentially delayed main-actor Task hop.
-            let eventTimestamp: TimeInterval? = if let event = GetCurrentEvent(),
-                                                   GetEventClass(event) == UInt32(kEventClassKeyboard),
-                                                   [UInt32(kEventHotKeyPressed), UInt32(kEventRawKeyDown)].contains(GetEventKind(event))
-            {
-                GetEventTime(event)
-            } else {
-                // The library's menu-tracking monitor may have no current Carbon
-                // key event. Never use an unrelated event to suppress a real press.
-                nil
-            }
-            let callbackAt = ProcessInfo.processInfo.systemUptime
-            Task { @MainActor [weak self] in
-                self?.showAgentNavigationHUD(mode: mode, eventTimestamp: eventTimestamp, callbackAt: callbackAt)
-            }
-        }
-    }
-
-    private func showAgentNavigationHUD(mode: AgentNavigationHUDMode, eventTimestamp: TimeInterval?, callbackAt: TimeInterval) {
-        guard let win = guardedHUDWindowState() else {
-            #if DEBUG
-                focusedOrLatestWindowState()?.agentModeViewModel.perfRecorder.event("hud.command.ignored", fields: ["reason": "inactiveOrNoWindow"])
-            #endif
-            return
-        }
-        #if DEBUG
-            win.agentModeViewModel.perfRecorder.event("hud.command.dispatched", fields: [
-                "mode": mode.rawValue,
-                "taskHopMS": String(format: "%.3f", (ProcessInfo.processInfo.systemUptime - callbackAt) * 1000),
-                "hasEventTimestamp": String(eventTimestamp != nil)
-            ])
-        #endif
-        var userInfo: [String: Any] = [
-            AgentNavigationHUDNotificationUserInfoKey.windowID: win.windowID,
-            AgentNavigationHUDNotificationUserInfoKey.mode: mode.rawValue
-        ]
-        if let eventTimestamp { userInfo[AgentNavigationHUDNotificationUserInfoKey.eventTimestamp] = eventTimestamp }
-        NotificationCenter.default.post(
-            name: .showAgentNavigationHUD,
-            object: nil,
-            userInfo: userInfo
-        )
     }
 }

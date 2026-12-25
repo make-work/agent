@@ -59,6 +59,7 @@ extension AgentModeViewModel {
         text: String,
         target: AgentComposerSubmitTarget,
         draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session,
+        peerInput: (any AgentPeerComposerInput)? = nil,
         createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
         let attempt = AgentComposerSubmitAttempt(
@@ -70,6 +71,7 @@ extension AgentModeViewModel {
         )
         switch claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) {
         case let .claimed(claim):
+            if draftOrigin == .peerWindow { claim.cancellation.peerInput = peerInput }
             return await executeComposerSubmitAttempt(
                 text: text,
                 claim: claim,
@@ -86,35 +88,12 @@ extension AgentModeViewModel {
         claim: AgentComposerSubmitClaim,
         createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
-        // The reviewed composer is the fresh claim snapshot; command/workflow classification
-        // still belongs to the original pre-rewrite message, never to generated slash-like text.
-        let text = repromptDispatchOriginals[claim.attempt.id] ?? text
         let target = claim.attempt.target
         let claimedSourceSession = claim.sourceSession
-        let repromptRecoveryID = repromptUIStore.recoveries[target.tabID]?.id
-        // A presented handoff owns restoration even if it is cancelled while this executor awaits.
-        let presentedHandoffOwnsRecovery = ui.composer.pendingSubmissions[claim.attempt.id] != nil
-        var approvedBriefForRecovery: String?
-        var submittedApprovedBrief = false
         // Even a late, already-withdrawn executor must acknowledge its original producer.
         defer { releaseComposerSubmitClaim(claim) }
         guard claim.cancellation.beginExecution(), claim.scope.submissions.isCurrent(claim) else {
-            clearRepromptSubmissionState(claimID: claim.attempt.id)
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
-        }
-        defer {
-            if !presentedHandoffOwnsRecovery, let approvedBriefForRecovery, !submittedApprovedBrief {
-                repromptUIStore.recoveries[target.tabID] = .init(
-                    text: approvedBriefForRecovery, originalDraft: repromptDispatchOriginals[claim.attempt.id] ?? claim.attempt.rawDraftSnapshot,
-                    reason: "The approved turn could not be submitted.",
-                    draftAtInvalidation: draftRuntime.text(for: target.tabID), requiresDecision: true
-                )
-            }
-            if submittedApprovedBrief, repromptUIStore.recoveries[target.tabID]?.id == repromptRecoveryID {
-                repromptUIStore.recoveries[target.tabID]?.requiresDecision = false
-                repromptUIStore.recoveries[target.tabID]?.bypassesPreparation = false
-            }
-            clearRepromptSubmissionState(claimID: claim.attempt.id)
         }
 
         switch target.route {
@@ -130,6 +109,8 @@ extension AgentModeViewModel {
             else {
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
+            // Recorded once the session is restored, so restoring it is not taken for a change.
+            claim.cancellation.modelAtSend = composerModelSelection(of: preparedSession, claim: claim)
             if let host = claim.canonicalHost {
                 do {
                     try await host.requireComposerWorkspace(claim)
@@ -137,6 +118,9 @@ extension AgentModeViewModel {
                     if claim.cancellation.isWithdrawn { return .blocked(message: "") }
                     return .blocked(message: (error as? LocalizedError)?.errorDescription ?? Self.staleComposerSubmitTargetMessage)
                 }
+            }
+            guard claim.cancellation.peerInput?.isCurrent(for: preparedSession) != false else {
+                return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             if let message = preparedSession.operationAdmissionFailureMessage {
                 return .blocked(message: message)
@@ -150,11 +134,6 @@ extension AgentModeViewModel {
                 resyncAfterRejectedSubmitTarget(target)
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
-            if repromptDispatchTexts[claim.attempt.id] != nil, let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin) {
-                return blocked
-            }
-            let repromptedText = repromptDispatchTexts[claim.attempt.id]
-            approvedBriefForRecovery = repromptedText
             let pendingState = Self.pendingUserTurnState(from: preparedSession)
             guard let initialLocation = target.expectedInitialStartLocation,
                   initialLocation != .local,
@@ -164,22 +143,14 @@ extension AgentModeViewModel {
                     text: text,
                     claim: claim,
                     session: preparedSession,
-                    destinationTabID: target.tabID,
-                    repromptedText: repromptedText
+                    destinationTabID: target.tabID
                 )
                 if result == .submitted {
-                    submittedApprovedBrief = true
                     clearComposerDraftIfUnchanged(for: claim)
                 }
                 return result
             }
-            let sourceSnapshot = FirstSendSourceSnapshot(
-                session: preparedSession,
-                fallbackSelectedAgent: selectedAgent,
-                fallbackSelectedModelRaw: selectedModelRaw,
-                fallbackSelectedReasoningEffortRaw: selectedReasoningEffortRaw,
-                fallbackAutoEditEnabled: autoEditEnabled
-            )
+            let sourceSnapshot = FirstSendSourceSnapshot(session: preparedSession)
             claim.cancellation.ownsInitialPreparation(on: preparedSession)
             preparedSession.isPreparingInitialWorktree = true
             syncComposerUIState(tabID: target.tabID)
@@ -235,36 +206,23 @@ extension AgentModeViewModel {
                 text: text,
                 claim: claim,
                 session: preparedSession,
-                destinationTabID: target.tabID,
-                repromptedText: repromptedText
+                destinationTabID: target.tabID
             )
             if result == .submitted {
-                submittedApprovedBrief = true
                 clearComposerDraftIfUnchanged(for: claim)
             }
             return result
         case .createAgentSessionFromSourceTab:
             let sourceSession = claimedSourceSession
-            if repromptDispatchTexts[claim.attempt.id] != nil, let blocked = preflightInitialUserTurn(text: text, session: sourceSession) {
-                return blocked
-            }
-            let repromptedText = repromptDispatchTexts[claim.attempt.id]
-            approvedBriefForRecovery = repromptedText
+            claim.cancellation.modelAtSend = composerModelSelection(of: sourceSession, claim: claim)
             if createAndActivateSessionTab == nil, let draft = claim.foregroundDraftCarrier, let host = claim.canonicalHost {
-                let result = await sendFromForegroundDraft(text, repromptedText: repromptedText, claim: claim, host: host, draft: draft)
+                let result = await sendFromForegroundDraft(text, claim: claim, host: host, draft: draft)
                 if result == .submitted {
-                    submittedApprovedBrief = true
                     clearComposerDraftIfUnchanged(for: claim)
                 }
                 return result
             }
-            let sourceSnapshot = FirstSendSourceSnapshot(
-                session: sourceSession,
-                fallbackSelectedAgent: selectedAgent,
-                fallbackSelectedModelRaw: selectedModelRaw,
-                fallbackSelectedReasoningEffortRaw: selectedReasoningEffortRaw,
-                fallbackAutoEditEnabled: autoEditEnabled
-            )
+            let sourceSnapshot = FirstSendSourceSnapshot(session: sourceSession)
             let pendingState = Self.pendingUserTurnState(from: sourceSession)
             let preparesExecutionLocation = pendingState.initialStartLocation != .local
             if preparesExecutionLocation {
@@ -399,8 +357,7 @@ extension AgentModeViewModel {
                 text: text,
                 claim: claim,
                 session: destinationSession,
-                destinationTabID: destinationTabID,
-                repromptedText: repromptedText
+                destinationTabID: destinationTabID
             )
             guard result == .submitted else {
                 clearPendingUserTurnState(on: destinationSession)
@@ -409,11 +366,42 @@ extension AgentModeViewModel {
                 )
                 return result
             }
-            submittedApprovedBrief = true
             clearPendingUserTurnState(on: sourceSession)
             clearComposerDraftIfUnchanged(for: claim)
             return result
         }
+    }
+
+    func sendFromForegroundDraft(
+        _ text: String, claim: AgentComposerSubmitClaim, host: AgentSessionRuntimeHost, draft: ComposeTabState
+    ) async -> UserTurnSubmissionResult {
+        let session = claim.sourceSession
+        guard let workspaceID = host.workspaceActivation?.key.owner.workspaceID else {
+            return .blocked(message: "This draft’s workspace is unavailable.")
+        }
+        if let blocked = preflightInitialUserTurn(text: text, session: session) { return blocked }
+        func projectSavedBinding() {
+            guard session.permitsBoundOperationAndSave, let binding = session.persistentSessionBindingIdentity,
+                  binding.workspaceID == workspaceID, claim.cancellation.sourceWriterIdentity?.sessionID == binding.sessionID
+            else { return }
+            _ = workspaceManager?.compareAndSetActiveAgentSessionID(
+                expected: nil, replacement: binding.sessionID, forTabID: binding.tabID, inWorkspaceID: workspaceID
+            )
+            if currentTabID == session.tabID, sessions[session.tabID] === session {
+                updateBindingsFromSession(session)
+            }
+        }
+        do {
+            _ = try await host.prepareFreshCreation(submission: claim, draftCarrier: draft)
+        } catch {
+            projectSavedBinding()
+            if claim.cancellation.isWithdrawn { return .blocked(message: "") }
+            return .blocked(message: (error as? LocalizedError)?.errorDescription ?? "Couldn’t send this message. Your draft was kept.")
+        }
+        projectSavedBinding()
+        return await submitClaimedComposerUserTurn(
+            text: text, claim: claim, session: session, destinationTabID: session.tabID
+        )
     }
 
     /// Local consent belongs to the validated destination, not the source tab that
@@ -422,8 +410,7 @@ extension AgentModeViewModel {
         text: String,
         claim: AgentComposerSubmitClaim,
         session: TabSession,
-        destinationTabID: UUID,
-        repromptedText: String? = nil
+        destinationTabID: UUID
     ) async -> UserTurnSubmissionResult {
         movePendingComposerSubmission(claim, to: destinationTabID)
         guard claim.ownsInput(to: session) else {
@@ -440,59 +427,41 @@ extension AgentModeViewModel {
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
         }
-        if session.pendingHandoff.providerSwitchDelivery != nil {
-            // Routing already excludes pending handoffs. Keep ordinary effort policy, then await
-            // pending-switch composition while the existing composer owner retains its draft.
-            let judgingText = Self.automationJudgingText(original: text, reprompted: repromptedText)
-            let effortPolicy = autoEffortTurnPolicy(for: claim.canonicalHost)
-            let choice = modelRouterSettingsStore.autoEffortEnabled()
-                ? await effortPolicy.chooseAutoEffortForUserTurn(text: judgingText, session: session, workflow: session.selectedWorkflow, isRepromptReplacement: repromptedText != nil, isCurrent: {
-                    claim.ownsInput(to: session)
-                }) : nil
-            guard claim.ownsInput(to: session) else {
-                return .blocked(message: Self.staleComposerSubmitTargetMessage)
-            }
-            var pending: Task<UserTurnSubmissionResult, Never>?
-            let immediate = submitUserTurn(
-                text: text, tabID: destinationTabID, rawDraftText: claim.attempt.rawDraftSnapshot,
-                composerOrigin: .localComposer, autoEffortSelection: choice?.selection, autoEffortAudit: choice?.audit,
-                repromptedText: repromptedText,
-                repromptAudit: repromptAuditForClaim(
-                    claim,
-                    judgedText: choice?.audit.judgmentRequested == true
-                        ? (repromptedText.map { $0.count <= 4000 } == true ? .approved : .originalFallback) : nil
-                ),
-                providerSwitchClaim: claim, scheduledProviderSwitchSubmission: { pending = $0 }
-            )
-            let result: UserTurnSubmissionResult = if let pending {
-                await withTaskCancellationHandler { await pending.value } onCancel: { pending.cancel() }
-            } else {
-                immediate
-            }
-            if result == .submitted, let selection = choice?.selection {
-                effortPolicy.recordSubmittedAutoEffort(selection, for: session)
-            }
-            return result
-        }
-        let original = repromptDispatchOriginals[claim.attempt.id] ?? claim.attempt.rawDraftSnapshot
-        let autoWorkflow = original.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
-            ? nil
-            : await chooseAutoWorkflow(
-                text: Self.automationJudgingText(original: original, reprompted: repromptedText),
-                claim: claim, session: session
-            )
         guard !Task.isCancelled, claim.ownsInput(to: session) else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
-        return await submitUserTurnAfterFreshTaskRouting(
-            text: text,
-            claim: claim,
-            session: session,
-            destinationTabID: destinationTabID,
-            autoWorkflow: autoWorkflow,
-            repromptedText: repromptedText,
-            precomputedRouting: repromptSpeculations[claim.attempt.id]
+        return await submitClaimedOrdinaryUserTurn(
+            text: text, tabID: destinationTabID, session: session, claim: claim,
+            rawDraftText: claim.attempt.rawDraftSnapshot, composerOrigin: .localComposer
         )
+    }
+
+    /// Scheduled attachment admission must remain joined to the composer claim, just like
+    /// provider-switch admission; `.submitted` from the synchronous ingress is only scheduling.
+    private func submitClaimedOrdinaryUserTurn(
+        text: String, tabID: UUID, session: TabSession, claim: AgentComposerSubmitClaim, rawDraftText: String,
+        composerOrigin: AgentUserInputOrigin
+    ) async -> UserTurnSubmissionResult {
+        guard claim.keepsModelSelection(of: session) else {
+            return .blocked(message: Self.staleComposerSubmitTargetMessage)
+        }
+        var pending: Task<UserTurnSubmissionResult, Never>?
+        let immediate = submitUserTurn(
+            text: text, tabID: tabID, rawDraftText: rawDraftText, composerOrigin: composerOrigin,
+            providerSwitchClaim: claim, scheduledProviderSwitchSubmission: { pending = $0 }
+        )
+        if let pending {
+            return await withTaskCancellationHandler { await pending.value } onCancel: { pending.cancel() }
+        }
+        return immediate
+    }
+
+    /// A Claude effort the session has not stored yet is resolved first, as its first reader would do.
+    private func composerModelSelection(of session: TabSession, claim: AgentComposerSubmitClaim) -> AgentComposerModelSelection {
+        if session.selectedAgent.usesClaudeTooling {
+            _ = (claim.canonicalHost?.claudeCoordinator ?? claudeCoordinator).currentClaudeEffortLevel(for: session)
+        }
+        return session.composerModelSelection
     }
 
     @discardableResult
@@ -513,43 +482,25 @@ extension AgentModeViewModel {
 
     @MainActor
     private struct FirstSendSourceSnapshot {
-        let sourceSessionExisted: Bool
-        let selectedAgent: AgentProviderKind
-        let selectedModelRaw: String
-        let selectedReasoningEffortRaw: String?
-        let acpModelParameterSelections: [ACPModelParameterSelection]
+        let model: AgentComposerModelSelection
         let autoEditEnabled: Bool
         let selectedWorkflow: AgentWorkflowDefinition?
         let attachments: [AgentFileAttachment]
         let taggedFileAttachments: [AgentTaggedFileAttachment]
         let initialStartLocation: InitialStartLocation
 
-        init(
-            session: TabSession?,
-            fallbackSelectedAgent: AgentProviderKind,
-            fallbackSelectedModelRaw: String,
-            fallbackSelectedReasoningEffortRaw: String?,
-            fallbackAutoEditEnabled: Bool
-        ) {
-            sourceSessionExisted = session != nil
-            selectedAgent = session?.selectedAgent ?? fallbackSelectedAgent
-            selectedModelRaw = session?.selectedModelRaw ?? fallbackSelectedModelRaw
-            selectedReasoningEffortRaw = session?.selectedReasoningEffortRaw ?? fallbackSelectedReasoningEffortRaw
-            acpModelParameterSelections = session?.acpModelParameterSelections ?? []
-            autoEditEnabled = session?.autoEditEnabled ?? fallbackAutoEditEnabled
-            selectedWorkflow = session?.selectedWorkflow
-            attachments = session?.pendingFileAttachments ?? []
-            taggedFileAttachments = session?.pendingTaggedFileAttachments ?? []
-            initialStartLocation = session?.pendingInitialStartLocation ?? .local
+        init(session: TabSession) {
+            model = session.composerModelSelection
+            autoEditEnabled = session.autoEditEnabled
+            selectedWorkflow = session.selectedWorkflow
+            attachments = session.pendingFileAttachments
+            taggedFileAttachments = session.pendingTaggedFileAttachments
+            initialStartLocation = session.pendingInitialStartLocation
         }
 
         func matches(_ session: TabSession?) -> Bool {
-            guard let session else { return !sourceSessionExisted }
-            guard sourceSessionExisted else { return false }
-            return selectedAgent == session.selectedAgent
-                && selectedModelRaw == session.selectedModelRaw
-                && selectedReasoningEffortRaw == session.selectedReasoningEffortRaw
-                && acpModelParameterSelections == session.acpModelParameterSelections
+            guard let session else { return false }
+            return model == session.composerModelSelection
                 && autoEditEnabled == session.autoEditEnabled
                 && selectedWorkflow == session.selectedWorkflow
                 && attachments == session.pendingFileAttachments
@@ -558,10 +509,7 @@ extension AgentModeViewModel {
         }
 
         func applySessionSettings(to session: TabSession) {
-            session.selectedAgent = selectedAgent
-            session.selectedModelRaw = selectedModelRaw
-            session.selectedReasoningEffortRaw = selectedReasoningEffortRaw
-            session.acpModelParameterSelections = acpModelParameterSelections
+            session.apply(model)
             session.autoEditEnabled = autoEditEnabled
         }
     }
@@ -693,12 +641,6 @@ extension AgentModeViewModel {
         codexAttemptID: UUID? = nil,
         rawDraftText: String? = nil,
         composerOrigin: AgentUserInputOrigin? = nil,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
-        autoEffortAudit: AgentAutomationTurnAudit.Feature? = nil,
-        routerAudit: AgentAutomationTurnAudit.Feature? = nil,
-        autoWorkflow: AutoWorkflowTurnSelection? = nil,
-        repromptedText: String? = nil,
-        repromptAudit: AgentAutomationTurnAudit.Reprompt? = nil,
         isLocalComposerInput: Bool = true,
         providerSwitchClaim: AgentComposerSubmitClaim? = nil,
         remoteAttachments: [AgentFileAttachment]? = nil,
@@ -720,7 +662,6 @@ extension AgentModeViewModel {
             availability = agentAvailabilityContext
         }
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard repromptedText == nil || isLocalComposerInput else { return .blocked(message: "Re-prompt is local composer input only.") }
         let draftOrigin = providerSwitchClaim?.attempt.draftOrigin ?? .session
         let usesSessionAttachments = isLocalComposerInput && codexAttemptID == nil && remoteAttachments == nil && draftOrigin.usesSessionAttachments
         let attachmentsToSend = usesSessionAttachments ? session.pendingFileAttachments : (remoteAttachments ?? [])
@@ -781,7 +722,7 @@ extension AgentModeViewModel {
         }
 
         let restorationSelectedWorkflow = session.selectedWorkflow
-        let activeWorkflow = effectiveWorkflow(session: session, autoWorkflow: autoWorkflow)
+        let activeWorkflow = session.selectedWorkflow
         let restorationSelectedWorkflowMutationGeneration = session.userWorkflowSelectionMutationGeneration
         let nativePreparedTurn: NativeSlashPreparedUserTurn?
         if let nativeSlashCommand {
@@ -909,11 +850,6 @@ extension AgentModeViewModel {
                     codexAttemptID: codexAttemptID,
                     rawDraftText: rawDraftText,
                     composerOrigin: composerOrigin,
-                    autoEffortSelection: autoEffortSelection,
-                    autoEffortAudit: autoEffortAudit,
-                    routerAudit: routerAudit,
-                    repromptedText: repromptedText,
-                    repromptAudit: repromptAudit,
                     restorationSelectedWorkflow: restorationSelectedWorkflow,
                     restorationSelectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
                     stopFence: stopFence,
@@ -937,11 +873,6 @@ extension AgentModeViewModel {
             codexAttemptID: codexAttemptID,
             rawDraftText: rawDraftText,
             composerOrigin: composerOrigin,
-            autoEffortSelection: autoEffortSelection,
-            autoEffortAudit: autoEffortAudit,
-            routerAudit: routerAudit,
-            repromptedText: repromptedText,
-            repromptAudit: repromptAudit,
             restorationSelectedWorkflow: restorationSelectedWorkflow,
             restorationSelectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
             isLocalComposerInput: isLocalComposerInput,
@@ -971,11 +902,6 @@ extension AgentModeViewModel {
         codexAttemptID: UUID? = nil,
         rawDraftText: String? = nil,
         composerOrigin: AgentUserInputOrigin? = nil,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
-        autoEffortAudit: AgentAutomationTurnAudit.Feature? = nil,
-        routerAudit: AgentAutomationTurnAudit.Feature? = nil,
-        repromptedText: String? = nil,
-        repromptAudit: AgentAutomationTurnAudit.Reprompt? = nil,
         restorationSelectedWorkflow: AgentWorkflowDefinition? = nil,
         restorationSelectedWorkflowMutationGeneration: UInt64? = nil,
         stopFence: AgentRunStartStopFence,
@@ -991,7 +917,6 @@ extension AgentModeViewModel {
             if isLocalComposerInput, originalWriter.ownsPersistentClaim {
                 let submittedDraft = rawDraftText ?? trimmedText
                 restoreRejectedManualSubmissionComposerState(
-                    repromptedText: repromptedText,
                     tabID: tabID, session: session,
                     draftText: draftRuntime.text(for: tabID) == submittedDraft ? "" : submittedDraft,
                     attachments: attachmentsToSend, taggedFiles: taggedFilesToSend,
@@ -1035,11 +960,6 @@ extension AgentModeViewModel {
             codexAttemptID: codexAttemptID,
             rawDraftText: rawDraftText,
             composerOrigin: composerOrigin,
-            autoEffortSelection: autoEffortSelection,
-            autoEffortAudit: autoEffortAudit,
-            routerAudit: routerAudit,
-            repromptedText: repromptedText,
-            repromptAudit: repromptAudit,
             restorationSelectedWorkflow: restorationSelectedWorkflow,
             restorationSelectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
             stopFence: stopFence,

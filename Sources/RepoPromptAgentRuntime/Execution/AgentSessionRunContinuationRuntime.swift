@@ -48,7 +48,7 @@ package final class AgentSessionRunContinuationRuntime {
                     guard let owner = scope else { return }
                     let originalMembership = owner.membership(of: session)
                     let launch = prepareSessionLaunch(session)
-                    enqueue(owner: owner, session: session, turn: instruction.queuedTurn) { [self] in
+                    enqueue(owner: owner, session: session, queued: instruction.queuedTurn == nil ? nil : instruction) { [self] in
                         guard instruction.queuedTurn == nil || originalMembership?.isCurrent == true else { return }
                         await performFollowUp(session: session, instruction: instruction, launch: launch)
                     }
@@ -82,14 +82,14 @@ package final class AgentSessionRunContinuationRuntime {
     @discardableResult
     private func enqueue(
         owner: AgentSessionRuntimeStore.Scope, session: AgentTabSession,
-        turn: AgentQueuedComposerTurn? = nil, operation: @escaping () async -> Void
+        queued: AgentRunPendingInstruction? = nil, operation: @escaping () async -> Void
     ) -> Task<Void, Never> {
-        if let turn, !turn.attachments.isEmpty { session.composerState.dispatchingFiles[turn.id] = turn.attachments }
+        if let queued { session.composerState.dispatching.append(queued) }
         let identity = ObjectIdentifier(session)
         let id = UUID()
         let task = Task { [self, owner] in
             defer {
-                if let turn { session.composerState.dispatchingFiles[turn.id] = nil }
+                if let turn = queued?.queuedTurn { session.composerState.endDispatch(turn.id) }
                 pendingStarts[identity]?.removeValue(forKey: id)
                 if pendingStarts[identity]?.isEmpty == true { pendingStarts.removeValue(forKey: identity) }
                 owner.noteSettlementChanged()
@@ -157,6 +157,7 @@ package final class AgentSessionRunContinuationRuntime {
                 allowsPostStartDispatch: postStartIsCurrent
             )
             var revoked = false
+            var settleFiles: ((Bool) -> Void)?
             if outcome.allowsStartup() {
                 if let current = recomposeACPManagedFollowUpIfNeeded(instruction, session: session, owner: owner) {
                     postStartInputChecks = (current.acpManagedContext?.segments ?? []).compactMap { segment in
@@ -168,8 +169,14 @@ package final class AgentSessionRunContinuationRuntime {
                                 && admission?.isCurrent() != false
                         }
                     }
+                    if !current.followUpAttachments.isEmpty {
+                        outcome.onQueuedFileReservation = { id in
+                            settleFiles = owner.appHooks.protectQueuedFiles(session, id)
+                        }
+                    }
                     if current.acpManagedContext != nil {
                         let delivery = AgentACPSteeringAttemptLedger.InitialDelivery { [weak self, weak session, weak owner] sent in
+                            settleFiles?(sent)
                             guard !sent, let self, let session, let owner, !owner.hasReleasedWriterClaims,
                                   owner.membership(of: session)?.identity == membership,
                                   session.persistentSessionBindingIdentity == stopFence.binding else { return }
@@ -183,6 +190,7 @@ package final class AgentSessionRunContinuationRuntime {
                         .init(
                             sourceID: $0.optimisticUserItemID ?? $0.id,
                             providerText: $0.providerText,
+                            attachments: $0.attachments,
                             managed: $0.managed,
                             runtimeInputAdmission: $0.runtimeInputAdmission
                         )
@@ -190,6 +198,7 @@ package final class AgentSessionRunContinuationRuntime {
                     if outcome.allowsStartup() {
                         await launch?.start(session, current.retainingStopFence(stopFence), outcome)
                     }
+                    if outcome.acpInitialDelivery?.installed != true { settleFiles?(outcome.outcome.didStart) }
                 } else {
                     revoked = true
                 }
@@ -222,8 +231,10 @@ package final class AgentSessionRunContinuationRuntime {
                           owner.sessions[session.tabID] === session, !owner.isRetiring, !owner.hasReleasedWriterClaims
                     {
                         let next = session.pendingInstructions.removeFirst()
-                        if next.queuedTurn != nil {
+                        if let turn = next.queuedTurn {
+                            session.composerState.dispatching.append(next)
                             await performFollowUp(session: session, instruction: next, launch: launch)
+                            session.composerState.endDispatch(turn.id)
                             break
                         }
                         scheduleTypedACPFollowUp(session: session, instruction: next, launch: launch)
@@ -325,7 +336,7 @@ package final class AgentSessionRunContinuationRuntime {
         if !revokedManaged.isEmpty {
             withdrawACPManagedEntries(revokedManaged, session: session, owner: owner)
         }
-        return steeringTexts.isEmpty ? nil : current
+        return current.hasProviderInput ? current : nil
     }
 
     private func withdrawACPManagedFollowUpRows(
@@ -381,7 +392,7 @@ package final class AgentSessionRunContinuationRuntime {
         guard let owner = scope else { return }
         let instruction = instruction.retainingStopFence(instruction.stopFence ?? AgentRunStartStopFence(session: session))
         let originalMembership = owner.membership(of: session)
-        await enqueue(owner: owner, session: session, turn: instruction.queuedTurn) { [self] in
+        await enqueue(owner: owner, session: session, queued: instruction.queuedTurn == nil ? nil : instruction) { [self] in
             guard instruction.queuedTurn == nil || originalMembership?.isCurrent == true else { return }
             await performFollowUp(session: session, instruction: instruction, launch: launch)
         }.value
@@ -443,6 +454,7 @@ package final class AgentSessionRunContinuationRuntime {
             membership?.isCurrent == true && session.persistentSessionBindingIdentity == fence.binding
         }
         func recover(_ reason: String? = nil, clearReservation: Bool = true) {
+            session.composerState.endDispatch(turn.id)
             guard isCurrent() else { return }
             if clearReservation { session.mcpFollowUpRunPending = false }
             if owner.drafts.recoverRetiringTurn(instruction, for: session) {
@@ -461,13 +473,13 @@ package final class AgentSessionRunContinuationRuntime {
             )
             owner.appHooks.onObservedMCPStateChange(session)
         }
-        defer { session.composerState.dispatchingFiles[turn.id] = nil }
         if !turn.attachments.isEmpty {
-            guard session.selectedAgent.usesClaudeNativeRuntime || session.selectedAgent.acpProviderID != nil else {
+            guard session.selectedAgent.usesClaudeNativeRuntime || session.selectedAgent.acpProviderID != nil
+                || session.selectedAgent == .codexExec
+            else {
                 recover("This provider cannot start the queued file turn.")
                 return
             }
-            session.composerState.dispatchingFiles[turn.id] = turn.attachments
             let missing = await Task.detached(priority: .userInitiated) { [files = turn.attachments] in
                 AgentQueuedDraft.unavailableFiles(files)
             }.value
@@ -496,11 +508,12 @@ package final class AgentSessionRunContinuationRuntime {
             allowsStartup: { !Task.isCancelled && postStartIsCurrent() },
             allowsPostStartDispatch: postStartIsCurrent
         )
+        outcome.refusedInputOwner = .callerUntilStarted
         var settleFiles: ((Bool) -> Void)?
         if !turn.attachments.isEmpty {
             outcome.onQueuedFileReservation = { id in
                 settleFiles = owner.appHooks.protectQueuedFiles(session, id)
-                session.composerState.dispatchingFiles[turn.id] = nil
+                session.composerState.endDispatch(turn.id)
             }
         }
         func settleRow(sent: Bool, reason: String? = nil, producerInstalled: Bool) {
@@ -523,10 +536,12 @@ package final class AgentSessionRunContinuationRuntime {
             owner.persistence.scheduleSave(for: session)
         }
         if session.selectedAgent.acpProviderID != nil {
+            outcome.refusedInputOwner = .caller
             outcome.acpInitialDelivery = .init { sent in
                 settleRow(sent: sent, producerInstalled: true)
             }
         } else if session.selectedAgent.usesClaudeNativeRuntime {
+            outcome.refusedInputOwner = .caller
             outcome.queuedClaudeDelivery = { sent in
                 settleRow(sent: sent, producerInstalled: true)
             }
@@ -549,8 +564,13 @@ package final class AgentSessionRunContinuationRuntime {
         _ instructions: [AgentRunPendingInstruction], session: AgentTabSession,
         owner: AgentSessionRuntimeStore.Scope, reason: String
     ) {
-        let drafts = instructions.compactMap(\.restorableDraftText)
-        let local = instructions.flatMap(\.localACPSegments)
+        let drafts = owner.drafts.takeLocalDrafts(instructions.flatMap(\.restorableDrafts), for: session)
+        let local = instructions.flatMap(\.localACPSegments).filter { $0.peerOrigin == nil }
+        let rows = instructions.compactMap(\.rowID) + instructions.flatMap(\.localACPSegments).compactMap(\.optimisticUserItemID)
+        if session.withdrawUnsentRows(Set(rows)) {
+            owner.presentation.bindingChanged(session)
+            owner.persistence.scheduleSave(for: session)
+        }
         guard !drafts.isEmpty || !local.isEmpty else { return }
         owner.drafts.restoreRejectedSubmission(
             session: session, draftText: drafts.joined(separator: "\n"),

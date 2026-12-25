@@ -279,17 +279,60 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
         let outcome = await stop(fixture, linkID: reference.linkID, generation: reference.generation)
 
         let tokenAfterStop = await fixture.store.token(for: fixture.pair)
-        XCTAssertEqual(outcome, .stopped)
+        XCTAssertEqual(outcome, .stoppedNotSaved)
         XCTAssertNil(tokenAfterStop)
+        let unsaved = await fixture.store.unsavedRemovals(touching: fixture.target.sessionID)
+        XCTAssertEqual(unsaved, [fixture.pair])
         let inventory = await fixture.authority.links(forObserver: fixture.observer.sessionID)
         XCTAssertTrue(inventory.items.isEmpty, "Saving cannot undo a live revocation.")
-        await fixture.store.serializationBarrier()
         let failedState = await fixture.store.saveState
         XCTAssertEqual(failedState, "failed")
+
+        // Asking again, by either entry point, must not turn an unsaved removal into a success.
+        let repeated = await stop(fixture, linkID: reference.linkID, generation: reference.generation)
+        XCTAssertEqual(repeated, outcome)
+        let repeatedBySession = await fixture.bridge.stopMonitorLink(
+            observerSessionID: fixture.observer.sessionID, targetSessionID: fixture.target.sessionID,
+            linkID: reference.linkID, generation: reference.generation
+        )
+        XCTAssertEqual(repeatedBySession, outcome)
+
         fixture.gate.failsNextWrites = false
         await fixture.store.retrySaving()
         let savedState = await fixture.store.saveState
         XCTAssertEqual(savedState, "saved")
+        let afterSave = await stop(fixture, linkID: reference.linkID, generation: reference.generation)
+        XCTAssertEqual(afterSave, .alreadyStopped)
+        let unsavedAfterRetry = await fixture.store.unsavedRemovals(touching: fixture.target.sessionID)
+        XCTAssertTrue(unsavedAfterRetry.isEmpty)
+    }
+
+    /// A slow save delays only the reply: access ends, and the pair can be linked again, meanwhile.
+    func testSlowRemovalSaveDelaysOnlyTheReply() async throws {
+        let fixture = makeFixture()
+        guard case .added = await add(fixture) else { return XCTFail("Expected the link to be added") }
+        let live = await liveReference(fixture)
+        let reference = try XCTUnwrap(live)
+        await fixture.store.serializationBarrier()
+        fixture.gate.holdWrites()
+        defer { fixture.gate.releaseWrites() }
+
+        @MainActor final class Reply { var outcome: AgentMonitorStopOutcome? }
+        let reply = Reply()
+        let stopping = Task { @MainActor in
+            reply.outcome = await self.stop(fixture, linkID: reference.linkID, generation: reference.generation)
+        }
+        try await AsyncTestWait.waitUntil("access ends while the save is held") {
+            await fixture.authority.activeGrant(for: reference) == nil
+        }
+        // The Add waits for the pair's retirement, so its success proves the save is not inside it.
+        guard case .added = await add(fixture) else { return XCTFail("A held save must not block a new Add") }
+        XCTAssertNil(reply.outcome, "The reply must wait for the first save attempt")
+
+        fixture.gate.releaseWrites()
+        await stopping.value
+        XCTAssertEqual(reply.outcome, .stopped)
+        await fixture.store.serializationBarrier()
     }
 
     func testExactStopEndpointMismatchLeavesTheDurableTokenAndGrantIntact() async throws {
@@ -386,7 +429,7 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
             generation: reference.generation
         )
 
-        XCTAssertEqual(outcome, .stopped)
+        XCTAssertEqual(outcome, .stoppedNotSaved, "The newer saved link stays, so this must not read as finished.")
         let tokenAfter = await fixture.store.token(for: fixture.pair)
         let activeGrant = await fixture.authority.activeGrant(for: reference)
         XCTAssertEqual(tokenAfter, tokenB, "The stale reference must not delete the newer durable token.")
@@ -1022,6 +1065,28 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
         XCTAssertEqual(currentToken, tokenB, "A stale reference must never delete a newer token.")
         let inventory = await fixture.authority.links(forObserver: fixture.observer.sessionID)
         XCTAssertEqual(inventory.items.count, 1, "The newer grant must survive a stale Stop.")
+    }
+
+    /// The live link ends, but a newer saved link remains and could return at the next launch.
+    func testStoppingALiveLinkWhoseSavedLinkIsNewerDoesNotReportItRemoved() async throws {
+        let fixture = makeFixture()
+        guard case .added = await add(fixture) else { return XCTFail("Expected the link to be added") }
+        let live = await liveReference(fixture)
+        let reference = try XCTUnwrap(live)
+        let firstToken = await fixture.store.token(for: fixture.pair)
+        _ = try await fixture.store.remove(fixture.pair, ifCurrent: XCTUnwrap(firstToken))
+        _ = await fixture.store.insert(fixture.pair)
+        let newerToken = await fixture.store.token(for: fixture.pair)
+        XCTAssertNotEqual(newerToken, firstToken)
+
+        let outcome = await stop(fixture, linkID: reference.linkID, generation: reference.generation)
+
+        XCTAssertEqual(outcome, .stoppedNotSaved)
+        let remaining = await liveReference(fixture)
+        XCTAssertNil(remaining)
+        let savedToken = await fixture.store.token(for: fixture.pair)
+        XCTAssertEqual(savedToken, newerToken)
+        await fixture.store.serializationBarrier()
     }
 
     /// Lifecycle invalidation captures assertion generation before its authority hop. The gate parks

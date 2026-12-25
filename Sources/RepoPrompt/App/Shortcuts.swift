@@ -14,7 +14,6 @@ extension KeyboardShortcuts.Name {
 
     // Application commands: preserve the defaults formerly owned by native menus.
     static let newWorkspaceWindow = Self("newWorkspaceWindow", default: .init(.n, modifiers: [.command]))
-    static let showCommandCenter = Self("showCommandCenter")
     static let showAppSettings = Self("showAppSettings", default: .init(.comma, modifiers: [.command]))
     static let closeAppWindow = Self("closeAppWindow", default: .init(.w, modifiers: [.command, .shift]))
     static let checkForUpdates = Self("checkForUpdates", default: .init(.u, modifiers: [.command, .option]))
@@ -43,10 +42,6 @@ extension KeyboardShortcuts.Name {
     // These were fixed keys before becoming configurable, so they keep their defaults unconditionally.
     // They are matched by the focused view, never registered with Carbon; see `LocalKeyboardShortcut`.
 
-    /// Re-prompt the composer draft again (formerly fixed ⌘↩).
-    static let repromptDraft = Self("repromptDraft", default: .init(.return, modifiers: [.command]))
-    /// Send the original text while a Re-prompt is shown (formerly fixed ⇧⌘O).
-    static let repromptSendOriginal = Self("repromptSendOriginal", default: .init(.o, modifiers: [.command, .shift]))
     /// Queue the composer draft while a run is active instead of interrupting (default ⌥↩).
     static let queueMessage = sessionAction("queueMessage", default: .init(.return, modifiers: [.option]))
 
@@ -96,13 +91,6 @@ extension KeyboardShortcuts.Name {
     static let agentNewChat = Self("agentNewChat", default: .init(.n, modifiers: [.command, .option]))
     /// Toggle the Agent session sidebar.
     static let toggleNavigationSidebar = Self("toggleNavigationSidebar", default: .init(.b, modifiers: [.command, .option]))
-    /// Toggle Context Composer.
-    /// The raw key remains stable so existing custom bindings continue to resolve.
-    static let toggleContextComposer = Self("toggleComposeInspector", default: .init(.p, modifiers: [.command]))
-    /// Show the current-window Agent navigation HUD.
-    static let showCurrentWindowAgentNavigationHUD = Self("showCurrentWindowAgentNavigationHUD", default: .init(.k, modifiers: [.command]))
-    /// Show the all-active/recent Agents navigation HUD.
-    static let showAllAgentsNavigationHUD = Self("showAllAgentsNavigationHUD", default: .init(.k, modifiers: [.command, .shift]))
     /// Cycle to the previous root Agent session row.
     static let previousParentAgentSession = Self("previousParentAgentSession", default: .init(.leftBracket, modifiers: [.command, .option]))
     /// Cycle to the next root Agent session row.

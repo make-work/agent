@@ -181,6 +181,11 @@ final class WorkspaceChooserPublication {
     private let publications: CurrentValueSubject<WorkspaceChooserPresentation, Never>
     private var writeGeneration: UInt64 = 0
 
+    #if DEBUG
+        /// Full row comparisons made while deciding whether a write is a UI change.
+        static var test_rowComparisonCount = 0
+    #endif
+
     init(wrappedValue: WorkspaceChooserPresentation) {
         value = wrappedValue
         publications = CurrentValueSubject(wrappedValue)
@@ -230,6 +235,7 @@ final class WorkspaceChooserPublication {
     }
 }
 
+@MainActor
 private extension WorkspaceChooserPresentation {
     /// This narrows only the broad manager notification, never subject delivery or authority storage.
     func hasOnlyCompleteAuthorityStampChange(to other: Self) -> Bool {
@@ -239,6 +245,9 @@ private extension WorkspaceChooserPresentation {
               case let .authority(rhsStamp) = rhs.source,
               lhsStamp.isComplete, rhsStamp.isComplete
         else { return false }
+        #if DEBUG
+            WorkspaceChooserPublication.test_rowComparisonCount += 1
+        #endif
         return lhs.workspaces == rhs.workspaces
             && lhs.openingTargets == rhs.openingTargets
             && lhs.openingEvidence == rhs.openingEvidence
@@ -254,6 +263,11 @@ private extension WorkspaceChooserPresentation {
         case (.loading, .loading): return true
         case let (.failed(lhs), .failed(rhs)): return equivalent(lhs, rhs)
         case let (.ready(lhs, lhsRefresh), .ready(rhs, rhsRefresh)):
+            // Every accepted catalog has a new stamp; settle that before comparing every row.
+            guard lhs.source == rhs.source else { return false }
+            #if DEBUG
+                WorkspaceChooserPublication.test_rowComparisonCount += 1
+            #endif
             guard lhs == rhs else { return false }
             switch (lhsRefresh, rhsRefresh) {
             case (.current, .current): return true

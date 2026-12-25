@@ -1,6 +1,4 @@
-import Combine
 import Foundation
-import KeyboardShortcuts
 import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptInstrumentation
@@ -10,22 +8,17 @@ import SwiftUI
 
 // MARK: - Context Pill
 
-/// Always-visible pill showing context usage wheel + file/token info.
+/// Always-visible, read-only pill showing context usage wheel + file/token info.
 struct AgentContextPill: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @ObservedObject var promptManager: PromptViewModel
-    let openContextDrawerFiles: () -> Void
     let selectionCoordinator: WorkspaceSelectionCoordinator
     @ObservedObject var runtimeVM: AgentRuntimeSidebarViewModel
     let currentTabID: UUID?
-    let activeAgentSessionID: UUID?
     let codexWindow: AgentCodexWindowProps?
     let setCodexWindow: (CodexContextWindowPreferences.Selection?, AgentCodexWindowProps) -> Void
-    let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]
 
     @ObservedObject private var fontScale = FontScaleManager.shared
     @ObservedObject private var settings = GlobalSettingsStore.shared
-    @State private var contextComposerShortcut = KeyboardShortcuts.getShortcut(for: .toggleContextComposer)
 
     private var fontPreset: FontScalePreset {
         fontScale.preset
@@ -46,38 +39,14 @@ struct AgentContextPill: View {
         if let count = runtimeVM.snapshot.selectionFileCount {
             return .filesOnly(count)
         }
-        return AgentContextExportResolver.selectionSummary(for: currentExportSourceSelection)
-    }
-
-    private var selectionDisplayText: AgentContextSelectionDisplayText {
-        AgentContextFileCodemapCountSummary.selectionDisplayText(from: selectionSummary)
-    }
-
-    private var currentExportSourceSelection: StoredSelection {
-        let requestedTabID = currentTabID ?? promptManager.activeComposeTabID
-        let selectionSnapshot = requestedTabID.flatMap {
+        let selection = (currentTabID ?? selectionCoordinator.activeTabID()).flatMap {
             selectionCoordinator.selectionSnapshot(for: $0, flushPendingUIIfActive: false)
-        }
-        return AgentContextExportSourceBuilder.makeSource(
-            AgentContextExportSourceBuildRequest(
-                requestedTabID: requestedTabID,
-                activeComposeTabID: promptManager.activeComposeTabID,
-                activePromptText: promptManager.promptText,
-                selectionSnapshot: selectionSnapshot,
-                composeTabs: promptManager.currentComposeTabs,
-                explicitActiveAgentSessionID: activeAgentSessionID,
-                worktreeBindingsProvider: worktreeBindingsProvider
-            )
-        ).selection
+        }?.selection ?? StoredSelection()
+        return AgentContextExportResolver.selectionSummary(for: selection)
     }
 
     private var selectionTokens: Int? {
         runtimeVM.snapshot.selectionTokens
-    }
-
-    private var contextComposerActionText: String {
-        guard let contextComposerShortcut else { return "Click to review and edit" }
-        return "Click to review and edit · \(contextComposerShortcut)"
     }
 
     private var claudePressureNotice: String? {
@@ -119,7 +88,6 @@ struct AgentContextPill: View {
         if let selectionTokens {
             lines.append("Selection: \(AgentContextIndicator.formatTokens(selectionTokens)) tokens")
         }
-        lines.append(contextComposerActionText)
 
         return lines.joined(separator: "\n")
     }
@@ -129,7 +97,7 @@ struct AgentContextPill: View {
             let _ = perfRecorder.increment("ui.body.statusPills.context")
         #endif
         HStack(spacing: 0) {
-            contextButton
+            contextStatus
             if let codexWindow {
                 Rectangle()
                     .fill(Color.secondary.opacity(0.2))
@@ -147,51 +115,42 @@ struct AgentContextPill: View {
         .agentPillSurface(cornerRadius: AgentPillMetrics.cornerRadius(), strokeColor: Color.secondary.opacity(0.15), lineWidth: 0.5)
     }
 
-    private var contextButton: some View {
-        let displayText = selectionDisplayText
-        let compactFileSummaryText = displayText.compact
-        let detailedFileSummaryText = displayText.detailed
+    private var contextStatus: some View {
+        let summary = selectionSummary
+        let usageText = contextUsageTooltip(detailedFileSummaryText: summary.headlineText)
 
-        return Button {
-            openContextDrawerFiles()
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "square.stack.3d.up")
+        return HStack(spacing: 6) {
+            Image(systemName: "square.stack.3d.up")
+                .imageScale(.small)
+                .foregroundStyle(.secondary)
+
+            Text(summary.compactText)
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+
+            if claudePressureNotice != nil {
+                Image(systemName: "exclamationmark.triangle.fill")
                     .imageScale(.small)
-                    .foregroundStyle(.secondary)
-
-                Text(compactFileSummaryText)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-
-                if claudePressureNotice != nil {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .imageScale(.small)
-                        .foregroundStyle(.orange)
-                        .accessibilityHidden(true)
-                }
-                AgentContextIndicator(
-                    contextWindowTokens: contextWindowTokens,
-                    usedTokens: estimatedUsedTokens,
-                    sourceLabel: runtimeVM.snapshot.displayUsageLabel,
-                    awaitingPostCompactionUsage: runtimeVM.snapshot.awaitingPostCompactionUsage,
-                    style: .compact,
-                    showTooltip: false
-                )
+                    .foregroundStyle(.orange)
             }
-            .padding(.horizontal, AgentPillMetrics.horizontalPadding())
-            .frame(height: AgentPillMetrics.height())
-            .contentShape(Rectangle())
+            AgentContextIndicator(
+                contextWindowTokens: contextWindowTokens,
+                usedTokens: estimatedUsedTokens,
+                sourceLabel: runtimeVM.snapshot.displayUsageLabel,
+                awaitingPostCompactionUsage: runtimeVM.snapshot.awaitingPostCompactionUsage,
+                style: .compact,
+                showTooltip: false
+            )
         }
-        .buttonStyle(.plain)
-        .hoverTooltip(contextUsageTooltip(detailedFileSummaryText: detailedFileSummaryText), .top)
-        .accessibilityLabel("Agent context: \(detailedFileSummaryText)")
-        .accessibilityHint(claudePressureNotice ?? "Review and edit selected context")
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
-            contextComposerShortcut = KeyboardShortcuts.getShortcut(for: .toggleContextComposer)
-        }
+        .padding(.horizontal, AgentPillMetrics.horizontalPadding())
+        .frame(height: AgentPillMetrics.height())
+        .contentShape(Rectangle())
+        .hoverTooltip(usageText, .top)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Agent context: \(summary.headlineText)")
+        .accessibilityValue(usageText)
     }
 }
 

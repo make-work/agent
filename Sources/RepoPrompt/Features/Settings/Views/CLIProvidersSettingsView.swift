@@ -30,7 +30,6 @@ struct CLIProvidersSettingsView: View {
     let windowID: Int
     let codexRuntimeActiveSelection: CodexRuntimePreferences.Selection
     var onAPIKeyUpdated: (() -> Void)?
-    var closeAction: (() -> Void)?
     /// Optional navigation callback so provider cards can deep-link into Agent Permissions
     /// (or any other settings tab). When absent the link row is hidden.
     ///
@@ -45,7 +44,6 @@ struct CLIProvidersSettingsView: View {
         windowID: Int,
         providerPermissionsViewModel: @MainActor @escaping () -> AgentProviderPermissionsSettingsViewModel,
         onAPIKeyUpdated: (() -> Void)? = nil,
-        closeAction: (() -> Void)? = nil,
         onNavigate: ((SettingsTab) -> Void)? = nil
     ) {
         self.viewModel = viewModel
@@ -53,7 +51,6 @@ struct CLIProvidersSettingsView: View {
         self.windowID = windowID
         codexRuntimeActiveSelection = CodexRuntimePreferences.activeSelection
         self.onAPIKeyUpdated = onAPIKeyUpdated
-        self.closeAction = closeAction
         self.onNavigate = onNavigate
         _providerPermissionsVM = StateObject(wrappedValue: providerPermissionsViewModel())
     }
@@ -117,10 +114,6 @@ struct CLIProvidersSettingsView: View {
     @State var isGLMAdvancedExpanded: Bool = false
     @State var isKimiAdvancedExpanded: Bool = false
 
-    var shouldShowStatusBanner: Bool {
-        !viewModel.directConnectedCLIProviders.isEmpty
-    }
-
     var codexStatusText: String? {
         switch viewModel.codexConnectionPhase {
         case .resolvingExecutable:
@@ -157,15 +150,6 @@ struct CLIProvidersSettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.bottom, 4)
-
-                // Recommendation banner
-                if shouldShowStatusBanner {
-                    RecommendationSetupBanner(
-                        windowID: windowID,
-                        message: "CLI providers connected. Check recommendations to optimize your setup.",
-                        closeAction: closeAction
-                    )
-                }
 
                 AgentPermissionSecureStorageDegradedBanner(diagnostics: providerPermissionsVM.diagnostics)
 
@@ -484,8 +468,6 @@ struct CLIProvidersSettingsView: View {
                     }
 
                     directProviderInlineControls(for: .claude)
-
-                    ProviderUsageQuotaSection(provider: .claude)
 
                     Text("Routing GLM models through claude? See CC Zai below.")
                         .font(.caption)

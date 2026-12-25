@@ -6,6 +6,30 @@ import RepoPromptDomainRuntime
 import UniformTypeIdentifiers
 import XCTest
 
+/// Another window's composer: an open one takes its text back, a closed one refuses it.
+@MainActor
+final class StubPeerComposerInput: AgentPeerComposerInput {
+    let text: String
+    private let isOpen: Bool
+    private(set) var returned = 0
+
+    init(_ text: String, isOpen: Bool = true) {
+        self.text = text
+        self.isOpen = isOpen
+    }
+
+    func isCurrent(for _: AgentTabSession) -> Bool {
+        isOpen
+    }
+
+    func accepted() {}
+
+    func restore() -> Bool {
+        returned += 1
+        return isOpen
+    }
+}
+
 @MainActor
 final class AgentComposerDraftRestorationTests: XCTestCase {
     func testCoalescedManualAndQueuedRecoveriesRestoreEachFragmentOnce() throws {
@@ -327,7 +351,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
             XCTAssertNil(host.sessions[tabID])
         }
 
-        func testDuplicateLiveDraftSkipsSlashProjectionButPreservesCancellationAndTransitions() {
+        func testDuplicateLiveDraftSkipsSlashProjectionButPreservesTransitions() {
             CodexGoalSupport.setEnabledForTesting(true)
             defer { CodexGoalSupport.setEnabledForTesting(nil) }
             let host = makeViewModel()
@@ -341,12 +365,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
 
             let calls = host.test_stagedSlashCommandPropsCallCount
             let syncs = host.test_syncComposerCallCount
-            host.repromptUIStore.rememberCancelledDraft(tabID: tabID, text: goal)
             host.storeDraftText(for: tabID, goal)
-            XCTAssertTrue(host.repromptUIStore.hasCancelledDraft(tabID: tabID, text: goal))
-            host.repromptUIStore.rememberCancelledDraft(tabID: tabID, text: "stale")
-            host.storeDraftText(for: tabID, goal)
-            XCTAssertFalse(host.repromptUIStore.hasCancelledDraft(tabID: tabID, text: "stale"))
             XCTAssertEqual(host.test_stagedSlashCommandPropsCallCount, calls)
             XCTAssertEqual(host.test_syncComposerCallCount, syncs)
 
@@ -356,31 +375,147 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         }
     #endif
 
-    func testRuntimeRouteRefusalRestoresOnlyLosslessOriginatingUserTurnWithoutUI() {
+    func testClosedWindowTextKeepsItsPlaceAmongReturnedMessages() {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
-        let user = AgentChatItem(kind: .user, text: "unsent")
+        scope.replaceSessions([session.tabID: session])
+        session.draftText = "newer draft"
+        let closed = StubPeerComposerInput("A", isOpen: false)
+        let open = StubPeerComposerInput("C")
+        let hooks = scope.drafts.makeRunHooks()
+
+        let drafts = hooks.takeLocalDrafts(session, [
+            (draft: "A", peer: .init(input: closed)), (draft: "B", peer: nil), (draft: "C", peer: .init(input: open))
+        ])
+        XCTAssertEqual(drafts, ["A", "B"])
+        hooks.restoreDraftText(session, drafts.joined(separator: "\n"), "Restored", .prependAlways)
+
+        XCTAssertEqual(session.draftText, "A\nB\nnewer draft")
+        XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["A\nB\nnewer draft"], "the closed window's text is saved")
+        XCTAssertEqual([closed.returned, open.returned], [1, 1])
+    }
+
+    func testRefusedSlashSkillMessageReturnsToItsSenderOnce() {
+        let skill = AgentWorkflowDefinition(customID: UUID(), displayName: "Review", template: "$ARGUMENTS")
+        for isOpen in [true, false] {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let session = AgentTabSession(tabID: UUID())
+            let window = StubPeerComposerInput("/review this change", isOpen: isOpen)
+            let row = AgentChatItem.user(window.text, workflow: skill)
+            session.items = [row, AgentChatItem(kind: .error, text: "route refused")]
+            scope.replaceSessions([session.tabID: session])
+            let hooks = scope.drafts.makeRunHooks()
+            withExtendedLifetime(scope) {
+                for _ in 0 ..< 2 {
+                    hooks.restoreRouteRefusedUnsentTurn(session, row.id, "Restored", .init(peer: .init(input: window)))
+                }
+            }
+            XCTAssertEqual(window.returned, 1)
+            XCTAssertEqual(session.items.map(\.kind), [.error], "the unsent row leaves the history")
+            XCTAssertEqual(session.draftText, isOpen ? "" : window.text, "a closed window's text comes back here, as typed")
+        }
+    }
+
+    func testRuntimeRouteRefusalRestoresOnlyTheOriginatingUserTurnOnceWithoutUI() {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let session = AgentTabSession(tabID: UUID())
+        let user = AgentChatItem.user(
+            "unsent",
+            attachments: [AgentFileAttachment(source: .url("https://example.invalid/unsent.png"), title: "unsent")],
+            taggedFileAttachments: [AgentTaggedFileAttachment(relativePath: "unsent.txt", displayName: "unsent.txt")]
+        )
         session.items = [user, AgentChatItem(kind: .error, text: "route refused")]
         scope.replaceSessions([session.tabID: session])
         let hooks = scope.drafts.makeRunHooks()
-        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Restored")
+        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Restored", .init())
         XCTAssertEqual(session.draftText, "unsent")
+        XCTAssertEqual(session.pendingFileAttachments, user.attachments)
+        XCTAssertEqual(session.pendingTaggedFileAttachments, user.taggedFileAttachments)
         XCTAssertEqual(session.items.map(\.kind), [.error])
         XCTAssertTrue(session.isDirty)
-        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Duplicate refusal")
+        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Duplicate refusal", .init())
         XCTAssertEqual(session.draftText, "unsent")
         XCTAssertEqual(scope.drafts.ledger.tabs[session.tabID]?.storedDraftSequence, 1)
 
         let successor = AgentTabSession(tabID: session.tabID)
         successor.items = [user]
         scope.replaceSessions([successor.tabID: successor])
-        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Stale refusal")
+        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Stale refusal", .init())
         XCTAssertEqual(successor.items.count, 1)
         XCTAssertTrue(successor.draftText.isEmpty)
-        successor.draftText = "new typing"
-        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not displace newer typing")
-        XCTAssertEqual(successor.items.count, 1)
-        XCTAssertEqual(successor.draftText, "new typing")
+        XCTAssertTrue(successor.pendingFileAttachments.isEmpty)
+    }
+
+    /// The row leaves out a skill's command, and stands in for files sent without text.
+    func testRefusedMessageReturnsWhatWasTypedNotWhatItsRowShows() throws {
+        let skill = AgentWorkflowDefinition(customID: UUID(), displayName: "/review")
+        let image = AgentFileAttachment(source: .url("https://example.invalid/unsent.png"))
+        for (shown, files, workflow, typed) in [
+            ("this change", [], skill, "/review this change"), ("Sent 1 attachment", [image], nil, "")
+        ] as [(String, [AgentFileAttachment], AgentWorkflowDefinition?, String)] {
+            let fixture = try AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            try fixture.installPersistentWriter()
+            let session = fixture.session
+            session.hasLoadedPersistedState = true
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            let claim = try fixture.claim(text: typed)
+            let row = AgentChatItem.user(shown, attachments: files, workflow: workflow)
+            session.appendItem(row)
+            claim.cancellation.recordOptimisticInput(row.id, typedText: typed, on: session)
+            let opening = try XCTUnwrap(AgentRunOpeningInput(rowID: row.id, session: session, startOutcome: nil))
+            // The send lets go of its claim long before a slow start is refused.
+            fixture.viewModel.releaseComposerSubmitClaim(claim)
+
+            fixture.viewModel.draftRuntime.makeRunHooks().restoreRouteRefusedUnsentTurn(
+                session, opening.rowID, "Restored", .init(typedText: opening.typedText)
+            )
+            XCTAssertEqual(session.draftText, typed)
+            XCTAssertEqual(session.pendingFileAttachments, files)
+            XCTAssertFalse(session.items.contains { $0.id == row.id })
+        }
+    }
+
+    /// A refused message left in the history would look sent, so newer input never keeps it there.
+    func testRefusedTurnReturnsAboveNewerInput() {
+        let review = AgentWorkflowDefinition(customID: UUID(), displayName: "Review", template: "$ARGUMENTS")
+        let slashSkill = AgentWorkflowDefinition(customID: UUID(), displayName: "/review")
+        let unsentImage = AgentFileAttachment(source: .url("https://example.invalid/unsent.png"))
+        let unsentFile = AgentTaggedFileAttachment(relativePath: "unsent.txt", displayName: "unsent.txt")
+        let newerImage = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
+        let newerFile = AgentTaggedFileAttachment(relativePath: "newer.txt", displayName: "newer.txt")
+        for (text, workflow, returned) in [
+            ("unsent", nil, "unsent\n"), ("", nil, ""), ("unsent", review, "Workflow “Review”\nunsent\n"),
+            ("/review unsent", slashSkill, "/review unsent\n")
+        ] as [(String, AgentWorkflowDefinition?, String)] {
+            for hasNewerInput in [true, false] {
+                let label = "\(returned) newer input: \(hasNewerInput)"
+                let scope = AgentSessionRuntimeStore().makeScope()
+                let session = AgentTabSession(tabID: UUID())
+                let row = AgentChatItem.user(
+                    text, attachments: [unsentImage], taggedFileAttachments: [unsentFile], workflow: workflow
+                )
+                session.items = [row, AgentChatItem(kind: .error, text: "route refused")]
+                scope.replaceSessions([session.tabID: session])
+                if hasNewerInput {
+                    session.draftText = "newer draft"
+                    session.pendingFileAttachments = [newerImage]
+                    session.pendingTaggedFileAttachments = [newerFile]
+                }
+                let intake = hasNewerInput ? session.beginDraftAttachmentIntake() : nil
+                withExtendedLifetime((scope, intake)) {
+                    scope.drafts.makeRunHooks().restoreRouteRefusedUnsentTurn(session, row.id, "Restored", .init())
+                }
+
+                XCTAssertEqual(session.items.map(\.kind), [.error], label)
+                XCTAssertEqual(
+                    session.draftText,
+                    hasNewerInput ? returned + "newer draft" : returned.trimmingCharacters(in: .newlines), label
+                )
+                XCTAssertEqual(session.pendingFileAttachments, hasNewerInput ? [unsentImage, newerImage] : [unsentImage], label)
+                XCTAssertEqual(session.pendingTaggedFileAttachments, hasNewerInput ? [unsentFile, newerFile] : [unsentFile], label)
+            }
+        }
     }
 
     private func makeViewModel() -> AgentModeViewModel {
@@ -503,14 +638,13 @@ final class AgentAttachmentIntakeTests: XCTestCase {
     }
 
     func testDelayedIntakeRechecksComposerAdmissionBeforePublishingAndCleansRejectedCopies() async throws {
-        for change in ["unchanged", "reprompt", "cleared selection", "different selection", "replaced session", "rebound session", "cycled binding"] {
+        for change in ["unchanged", "cleared selection", "different selection", "replaced session", "rebound session", "cycled binding"] {
             let file = root.appendingPathComponent("delayed.txt")
             let data = Data("attachment content".utf8)
             try data.write(to: file)
             let viewModel = makeViewModel()
             let tabID = UUID()
             let session = viewModel.session(for: tabID)
-            let store = AgentRepromptUIStore()
             let gate = AttachmentIntakePublicationGate()
             gate.selectedTabID = tabID
             let storageRoot = AgentAttachmentStore.managedStorageRootURL(for: workspaceDirectory)
@@ -520,7 +654,7 @@ final class AgentAttachmentIntakeTests: XCTestCase {
                 await gate.wait()
             }
             let task = viewModel.attachFiles(tabID: tabID, urls: [file, root], admission: {
-                store.allowsAttachmentMutation(tabID: tabID, currentTabID: gate.selectedTabID)
+                gate.selectedTabID == tabID
             })
             addTeardownBlock { @MainActor in
                 gate.release()
@@ -535,9 +669,6 @@ final class AgentAttachmentIntakeTests: XCTestCase {
             XCTAssertTrue(session.items.isEmpty, change)
 
             switch change {
-            case "reprompt":
-                store.presentation = .init(id: UUID(), sourceTabID: tabID, original: "Draft", modelName: "Model")
-                store.presentation?.phase = .generating
             case "cleared selection": gate.selectedTabID = nil
             case "different selection": gate.selectedTabID = UUID()
             case "replaced session":

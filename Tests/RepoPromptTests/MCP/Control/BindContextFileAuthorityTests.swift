@@ -837,11 +837,11 @@ import XCTest
                     maxPaths: 100, paths: [], rootScope: context.rootScope, store: store, workspaceManager: nil
                 )
                 XCTAssertEqual(Set(search.paths ?? []), Set(expectedPaths))
-                let tree = await store.makeCurrentSnapshotFileTreePresentation(
+                let tree = await store.makeFileTreePresentation(
                     selection: StoredSelection(),
                     request: WorkspaceFileTreePresentationRequest(
                         mode: .full, filePathDisplay: .relative, onlyIncludeRootsWithSelectedFiles: false,
-                        includeLegend: false, showCodeMapMarkers: false, rootScope: context.rootScope
+                        includeLegend: false, rootScope: context.rootScope
                     ),
                     lookupContext: context
                 )
@@ -1107,18 +1107,6 @@ import XCTest
             XCTAssertEqual(reply.retryable, true)
         }
 
-        func testCodeStructureReadinessFailurePrecedesProjection() throws {
-            let value = try failureValue(
-                tool: MCPWindowToolName.getCodeStructure,
-                args: ["paths": .array([.string("Sources")])]
-            )
-            let reply = try XCTUnwrap(value.decode(ToolResultDTOs.CodeStructureReplyDTO.self))
-            XCTAssertEqual(reply.status, .unavailable)
-            XCTAssertEqual(reply.issues.map(\.code), ["workspace_authority_timeout"])
-            XCTAssertEqual(reply.issues.map(\.retryable), [true])
-            XCTAssertEqual(reply.files, [])
-        }
-
         @MainActor
         func testStartExpiryDuringSourceBindingAwaitSkipsRebindWithoutWithdrawingChild() async throws {
             let childTabID = UUID()
@@ -1256,7 +1244,6 @@ import XCTest
                 observedKernelPeerPID: Int(getpid()),
                 clientName: clientName,
                 purpose: .unknown,
-                codeMapsDisabled: true,
                 connectedFD: descriptors[0],
                 parentManager: networkManager
             )

@@ -13,7 +13,6 @@ struct AgentWorkflowPill: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
     @ObservedObject var workflowStore: AgentWorkflowStore = .shared
-    @ObservedObject var settingsStore: GlobalSettingsStore = .shared
     let windowID: Int
     let availability: (AgentWorkflowDefinition) -> AgentWorkflowAvailability
     let selectWorkflow: (AgentWorkflowDefinition?) -> Void
@@ -92,7 +91,6 @@ struct AgentWorkflowPill: View {
             AgentWorkflowsPopoverView(
                 statusPillsUI: statusPillsUI,
                 workflowStore: workflowStore,
-                settingsStore: settingsStore,
                 isPresented: $showPopover,
                 showConfigureSheet: $showConfigureSheet,
                 availability: availability,

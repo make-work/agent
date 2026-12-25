@@ -73,7 +73,8 @@ extension ClaudeAgentModeCoordinator {
         intent: ClaudeNativeSessionIntent,
         allowsCatalogRouteControllerRecovery: Bool,
         cooperativeSteering: CooperativeSteeringContext? = nil,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
+        interruptingSteer: AgentTabSession.ClaudeSteeringInstruction? = nil,
+        steerDidYield: (@MainActor () -> Void)? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         reinstallRunRoutingPolicy: (@MainActor () async -> Bool)? = nil,
@@ -98,7 +99,7 @@ extension ClaudeAgentModeCoordinator {
         let announcing = providerLaunchInput?.dispatchFence?.isOperatorAnnouncement == true
         let auditTurnID = announcing ? nil : session.pendingTurnRuntimeAnchors.first?.userItemID
         var handler = toolHandler(for: session)
-        if !isCooperativeSteering {
+        if !isCooperativeSteering, interruptingSteer == nil {
             handler.resetTurnState(for: session)
         }
 
@@ -161,13 +162,6 @@ extension ClaudeAgentModeCoordinator {
             }
             return nil
         }
-        /// The same refusal is reachable from three predicates that fail for different reasons and
-        /// are indistinguishable in the UI, which cost a full diagnostic cycle. The bracketed code
-        /// names the branch; it carries no identifiers or user content.
-        func routeVerificationFailure(_ code: String) -> String {
-            "\(session.selectedAgent.displayName) could not verify the exact RepoPrompt MCP route required for active oversight. No provider message was sent. Retry the run. \(ClaudeCoordinatorPolicy.routeVerificationFailureMarkerPrefix)\(code)]"
-        }
-
         @MainActor func prepareClearTurn(_ controller: any NativeAgentRuntimeControlling) async -> ClaudeNativeSendOutcome? {
             if let providerControlCommand,
                let refusal = await controlCommandRefusal(providerControlCommand, controller: controller)
@@ -184,13 +178,20 @@ extension ClaudeAgentModeCoordinator {
                     session: session,
                     intent: intent,
                     controller: controller,
-                    handler: handler
+                    handler: handler,
+                    steering: interruptingSteer
                 )
             }
             guard turnIsClear else {
                 guard intentIsCurrent(intent, for: session),
                       sessionOwnsClaudeController(controller, for: session)
                 else {
+                    return .superseded
+                }
+                if let interruptingSteer, session.supportsClaudeCooperativeSteeringForCurrentController
+                    || hasApproval(newerThan: interruptingSteer, session: session)
+                {
+                    steerDidYield?()
                     return .superseded
                 }
                 return recordSendFailure(
@@ -204,6 +205,8 @@ extension ClaudeAgentModeCoordinator {
             else {
                 return .superseded
             }
+            // A steer that yields leaves the turn running, so its tools stay tracked until here.
+            if interruptingSteer != nil { handler.resetTurnState(for: session) }
             return nil
         }
 
@@ -256,11 +259,14 @@ extension ClaudeAgentModeCoordinator {
 
         // A controller this send launched (fresh start, or a replacement after a recycle) has a
         // RepoPrompt MCP child that may not have connected and committed its route yet, so its route
-        // qualification may wait, boundedly, for the server-owned route token. A reused controller
-        // never waits: a missing route there is a lost route and recycles at once, as before.
+        // qualification may wait, boundedly, for the server-owned route token. An ordinary turn on a
+        // reused controller never waits: a missing route there is a lost route and recycles at once.
         var controllersLaunchedBySend: Set<ObjectIdentifier> = []
         var routeWaitSecondsSpent: TimeInterval = 0
         var hasRecycledAfterRouteWait = false
+        // Only an ordinary turn that can re-arm its connection policy may replace a kept process.
+        let mayReplaceReusedProcess = !isMaintenance && !announcing
+            && allowsCatalogRouteControllerRecovery && reinstallRunRoutingPolicy != nil
 
         for attempt in 0 ..< (announcing ? 1 : 3) {
             let controllerBeforeEnsure = session.claudeController.map { ObjectIdentifier($0 as AnyObject) }
@@ -277,6 +283,10 @@ extension ClaudeAgentModeCoordinator {
             if isCooperativeSteering {
                 guard await awaitPermissionUpdates(for: session, while: { intentIsCurrent(intent, for: session) }) else { return .superseded }
             }
+            // A controller can restart an exited process, whose MCP child is then still connecting.
+            let processWasActive = mayReplaceReusedProcess
+                ? await session.claudeController?.hasActiveSession == true
+                : false
             switch usesExistingControllerOnly ? .ready : await ensureClaudeNativeSession(session: session, intent: intent, providerLaunchInput: providerLaunchInput, routingLease: routingLease, controlCommand: providerControlCommand?.isClaudeOverflowRecovery == true ? providerControlCommand : nil) {
             case .ready:
                 break
@@ -354,7 +364,8 @@ extension ClaudeAgentModeCoordinator {
 
             // A control command carries no oversight supplement, so its ordinary native route
             // and conversation fences suffice without the additional oversight route proof.
-            // Steering (recovery disallowed) never waits: it must keep failing closed at once.
+            // Steering (recovery disallowed) never waits here: it already waited while still queued
+            // (`steeringRouteIsRefused`), so it fails closed at once.
             let mayWaitForRoute = !isMaintenance
                 && allowsCatalogRouteControllerRecovery
                 && controllersLaunchedBySend.contains(ensuredControllerID)
@@ -364,10 +375,11 @@ extension ClaudeAgentModeCoordinator {
                 providerInputRouteTotalWaitBudgetSeconds - routeWaitSecondsSpent
             )
             if mayWaitForRoute, routeWaitBudget > 0 {
-                routeWait = .init(timeout: routeWaitBudget) { [weak self] in
+                routeWait = .init(timeout: routeWaitBudget, isSteering: false) { [weak self] in
                     guard let self else { return false }
                     return intentIsCurrent(intent, for: session)
                         && sessionOwnsClaudeController(controller, for: session)
+                        && inputResourcesAreCurrent() && allowsDispatch?() != false
                 }
             }
             let routeWaitStartedAt = Date()
@@ -377,11 +389,32 @@ extension ClaudeAgentModeCoordinator {
             if routeWait != nil {
                 routeWaitSecondsSpent += Date().timeIntervalSince(routeWaitStartedAt)
             }
+            // Without links no route is required, but a kept process that lost its connection would
+            // run the whole turn without tools. Replace it once; the new process follows today's rule.
+            let replacesReusedProcess = routeReadiness == .notRequired && processWasActive && attempt < 2
+                && !controllersLaunchedBySend.contains(ensuredControllerID)
+                ? await hostCapabilities.reusedProcessLostRoute(session)
+                : false
             guard intentIsCurrent(intent, for: session),
                   sessionOwnsClaudeController(controller, for: session)
             else {
                 hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                 return .superseded
+            }
+            if replacesReusedProcess {
+                let rearmed = await recycleClaudeControllerForCatalogRouteRecovery(
+                    session: session,
+                    existingController: controller,
+                    reinstallRunRoutingPolicy: reinstallRunRoutingPolicy
+                )
+                // A refused policy only means the new process also starts without tools, unless an
+                // owned lease has no registration left: that process could never start.
+                if !rearmed, let receipts = await routingLease?.originatingRoutingCleanupReceipts(), receipts.isEmpty {
+                    hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
+                    return recordSendFailure(routeVerificationFailure("unavailable", for: session), session: session, intent: intent)
+                }
+                guard await refreshTrackingAfterRouteRetry() else { return .superseded }
+                continue
             }
             let requiresFinalRouteFence = !isMaintenance
             switch routeReadiness {
@@ -412,7 +445,7 @@ extension ClaudeAgentModeCoordinator {
                 }
                 hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                 return recordSendFailure(
-                    routeVerificationFailure("unavailable"),
+                    routeVerificationFailure("unavailable", for: session),
                     session: session,
                     intent: intent
                 )
@@ -445,20 +478,16 @@ extension ClaudeAgentModeCoordinator {
                 }
                 hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                 return recordSendFailure(
-                    routeVerificationFailure("fence"),
+                    routeVerificationFailure("fence", for: session),
                     session: session,
                     intent: intent
                 )
             }
 
-            let controllerID = ObjectIdentifier(controller)
-            if appliedAutoEffortByTabID[session.tabID]?.controllerID != controllerID {
-                appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
-            }
             let selectedProvider = session.selectedAgent
             let selectedModelRaw = session.selectedModelRaw
             let selectedModel = effectiveClaudeModel(for: session)
-            let manualEffort = currentClaudeEffortLevel(for: session)
+            let effort = currentClaudeEffortLevel(for: session)
             func configurationIsCurrent() -> Bool {
                 !Task.isCancelled
                     && intentIsCurrent(intent, for: session)
@@ -466,48 +495,17 @@ extension ClaudeAgentModeCoordinator {
                     && session.selectedAgent == selectedProvider
                     && session.selectedModelRaw == selectedModelRaw
                     && effectiveClaudeModel(for: session) == selectedModel
-                    && currentClaudeEffortLevel(for: session) == manualEffort
-            }
-            let autoEffort: ClaudeCodeEffortLevel? = {
-                guard let autoEffortSelection,
-                      autoEffortSelection.isCurrent(
-                          provider: session.selectedAgent,
-                          selectedModelRaw: session.selectedModelRaw,
-                          manualEffortRaw: manualEffort.rawValue,
-                          configuration: autoEffortConfigurationProvider()
-                      ),
-                      AutoEffortModelPolicy.claudeEfforts(
-                          modelRaw: session.selectedModelRaw,
-                          advertised: AgentModelCatalog.supportedClaudeEfforts(
-                              forSelectedModelRaw: session.selectedModelRaw,
-                              agentKind: session.selectedAgent
-                          )
-                      ).contains(autoEffortSelection.effortRaw)
-                else { return nil }
-                return ClaudeCodeEffortLevel.parse(autoEffortSelection.effortRaw)
-            }()
-            if !isMaintenance,
-               autoEffortSelection != nil, autoEffort == nil, let auditTurnID
-            {
-                session.updateAutomationAudit(turnID: auditTurnID) {
-                    if $0.autoEffort.decision == .selected {
-                        $0.autoEffort.application = .fallbackToManual
-                        $0.autoEffort.fallbackApplied = true
-                    }
-                }
-                hostCapabilities.scheduleSave(session)
+                    && currentClaudeEffortLevel(for: session) == effort
             }
             var configurationProof: NativeAgentRuntimeConfigurationProof?
             if !isMaintenance {
-                var appliedAutoEffort = autoEffort
                 let application: NativeAgentRuntimeConfigurationApplication
                 do {
                     application = try await controller.applyModelAndEffortWithProof(
                         model: selectedModel,
-                        effortLevel: autoEffort ?? manualEffort
+                        effortLevel: effort
                     )
                 } catch {
-                    // Only optional Auto may fall back, and only for the same still-current model.
                     // Application failure is not a missing conversation or fresh-start recovery.
                     guard configurationIsCurrent() else { return .superseded }
                     let applicationError = (error as? NativeAgentRuntimeConfigurationFailure)?.underlyingError ?? error
@@ -524,49 +522,13 @@ extension ClaudeAgentModeCoordinator {
                         handler = toolHandler(for: session)
                         continue
                     }
-                    guard autoEffort != nil, let failure = error as? NativeAgentRuntimeConfigurationFailure else {
-                        return recordSendFailure(
-                            "Claude could not apply model and effort before sending: \(error.localizedDescription)",
-                            session: session,
-                            intent: intent
-                        )
-                    }
-                    do {
-                        application = try await controller.applyModelAndEffortWithProof(
-                            model: selectedModel,
-                            effortLevel: manualEffort,
-                            replacingFailure: failure
-                        )
-                        appliedAutoEffort = nil
-                    } catch {
-                        guard configurationIsCurrent() else { return .superseded }
-                        return recordSendFailure(
-                            "Claude could not restore manual effort before sending: \(error.localizedDescription)",
-                            session: session,
-                            intent: intent
-                        )
-                    }
-                }
-                // A landed Auto write still needs restoration, even when it cannot authorize a turn.
-                if application == .appliedButSuperseded, let appliedAutoEffort,
-                   sessionOwnsClaudeController(controller, for: session), appliedAutoEffortByTabID[session.tabID] == nil
-                {
-                    appliedAutoEffortByTabID[session.tabID] = (controllerID, appliedAutoEffort)
-                }
-                guard configurationIsCurrent() else { return .superseded }
-                guard autoEffort == nil || autoEffortSelection?.isCurrent(
-                    provider: session.selectedAgent,
-                    selectedModelRaw: session.selectedModelRaw,
-                    manualEffortRaw: manualEffort.rawValue,
-                    configuration: autoEffortConfigurationProvider()
-                ) == true
-                else {
                     return recordSendFailure(
-                        "Claude effort selection changed while applying configuration. No message was sent; retry the turn.",
+                        "Claude could not apply model and effort before sending: \(error.localizedDescription)",
                         session: session,
                         intent: intent
                     )
                 }
+                guard configurationIsCurrent() else { return .superseded }
                 switch application {
                 case let .applied(proof):
                     configurationProof = proof
@@ -590,22 +552,10 @@ extension ClaudeAgentModeCoordinator {
                    !hostCapabilities.hasCurrentAgentSessionLinkProviderInputRoute(session, routeReadiness)
                 {
                     return recordSendFailure(
-                        routeVerificationFailure("configuration-fence"),
+                        routeVerificationFailure("configuration-fence", for: session),
                         session: session,
                         intent: intent
                     )
-                }
-                if let appliedAutoEffort {
-                    appliedAutoEffortByTabID[session.tabID] = (controllerID, appliedAutoEffort)
-                } else {
-                    appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
-                }
-                if let auditTurnID, autoEffort != nil {
-                    session.updateAutomationAudit(turnID: auditTurnID) {
-                        $0.autoEffort.application = appliedAutoEffort == nil ? .fallbackToManual : .controlAccepted
-                        $0.autoEffort.fallbackApplied = appliedAutoEffort == nil
-                    }
-                    hostCapabilities.scheduleSave(session)
                 }
             }
 
@@ -842,15 +792,8 @@ extension ClaudeAgentModeCoordinator {
                     hostCapabilities.scheduleSave(session)
                 }
                 if let auditTurnID {
-                    let acceptedAutoEffortRaw = appliedAutoEffortByTabID[session.tabID].flatMap { applied in
-                        applied.controllerID == controllerID && applied.effort == autoEffort
-                            ? applied.effort.rawValue : nil
-                    }
                     session.updateAutomationAudit(turnID: auditTurnID) {
-                        $0.recordClaudeTurnAccepted(
-                            autoEffortRaw: acceptedAutoEffortRaw,
-                            manualEffortRaw: manualEffort.rawValue
-                        )
+                        $0.recordClaudeTurnAccepted(effortRaw: effort.rawValue)
                     }
                     hostCapabilities.scheduleSave(session)
                 }
@@ -963,6 +906,33 @@ extension ClaudeAgentModeCoordinator {
         return true
     }
 
+    /// Waits, boundedly, for the route of the live process a steer is about to join: its MCP child may
+    /// still be connecting. The steer stays queued meanwhile, so Stop and the shutdown save still see
+    /// it, and nothing has been interrupted for it. True once the refusal has been recorded.
+    func steeringRouteIsRefused(
+        session: AgentTabSession, intent: ClaudeNativeSessionIntent, isCurrent: @escaping @MainActor () -> Bool
+    ) async -> Bool {
+        guard let controller = session.claudeController else { return false }
+        let timeout = min(providerInputRouteWaitTimeoutSeconds, providerInputRouteTotalWaitBudgetSeconds)
+        let mayContinue: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return intentIsCurrent(intent, for: session) && sessionOwnsClaudeController(controller, for: session) && isCurrent()
+        }
+        let readiness = await hostCapabilities.qualifyAgentSessionLinkProviderInputRoute(
+            session, .init(timeout: timeout, isSteering: true, isCurrent: mayContinue)
+        )
+        guard readiness == .unavailable, mayContinue() else { return false }
+        _ = recordSendFailure(routeVerificationFailure("unavailable", for: session), session: session, intent: intent)
+        return true
+    }
+
+    /// The same refusal is reachable from three predicates that fail for different reasons and
+    /// are indistinguishable in the UI, which cost a full diagnostic cycle. The bracketed code
+    /// names the branch; it carries no identifiers or user content.
+    private func routeVerificationFailure(_ code: String, for session: AgentTabSession) -> String {
+        "\(session.selectedAgent.displayName) could not verify the exact RepoPrompt MCP route required for active oversight. No provider message was sent. Retry the run. \(ClaudeCoordinatorPolicy.routeVerificationFailureMarkerPrefix)\(code)]"
+    }
+
     private func recordSendFailure(
         _ message: String,
         session: AgentTabSession,
@@ -1020,11 +990,19 @@ extension ClaudeAgentModeCoordinator {
         return isCurrent()
     }
 
+    /// Whether an approval the sender had not seen is waiting, on screen or still in the event stream.
+    func hasApproval(newerThan steering: AgentTabSession.ClaudeSteeringInstruction?, session: AgentTabSession) -> Bool {
+        guard let seen = steering?.approvalsWhenQueued else { return false }
+        let arriving = controllerListeners[session.tabID]?.pendingApprovalIDs ?? []
+        return !seen.isSuperset(of: session.pendingApprovals.map(\.requestID) + arriving.map(AgentApprovalRequestID.claudeControl))
+    }
+
     private func interruptClaudeTurnIfNeeded(
         session: AgentTabSession,
         intent: ClaudeNativeSessionIntent,
         controller: any NativeAgentRuntimeControlling,
-        handler: ClaudeAgentToolTrackingHandler
+        handler: ClaudeAgentToolTrackingHandler,
+        steering: AgentTabSession.ClaudeSteeringInstruction?
     ) async -> Bool {
         let listener = controllerListeners[session.tabID]
         let installation = listener?.installationWitness
@@ -1056,13 +1034,24 @@ extension ClaudeAgentModeCoordinator {
             }
         }
 
+        // Claude reports support only once its turn has begun, so ask it again before cancelling
+        // anything: its report may still be waiting in the event stream.
+        if steering != nil, await controller.supportsCooperativeSteering {
+            if ownsInterrupt() {
+                session.claudeCooperativeSteeringControllerID = ObjectIdentifier(controller as AnyObject)
+            }
+            return false
+        }
+        // A message must never cancel an approval that appeared after it was typed.
+        guard !hasApproval(newerThan: steering, session: session) else { return false }
+
         guard await Self.cancelApprovalsForInterrupt(
             session: session,
             listener: listener,
             isCurrent: ownsInterrupt,
             changed: { hostCapabilities.requestUIRefresh(session, true) },
             cancel: { await controller.respondToPermissionRequest(id: $0, decision: .cancel) }
-        ) else { return false }
+        ), !hasApproval(newerThan: steering, session: session) else { return false }
         let interruptOutcome = await controller.interruptTurn(reason: "interrupt")
         switch interruptOutcome {
         case .acknowledged, .noTurnInFlight:
@@ -1578,8 +1567,7 @@ extension ClaudeAgentModeCoordinator {
     private func agentModeInstructionInjection(for session: AgentTabSession) -> String {
         SystemPromptService.agentModePrompt(
             agentKind: session.selectedAgent,
-            taskLabelKind: session.mcpControlContext?.taskLabelKind,
-            codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
+            taskLabelKind: session.mcpControlContext?.taskLabelKind
         )
     }
 

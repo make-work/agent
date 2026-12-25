@@ -187,9 +187,7 @@ extension WorkspaceFilesViewModel {
     @MainActor
     private func finalizeSelectionClear(persistWorkspace: Bool) {
         selectionClearedPublisher.send()
-        autoCodemapSyncTask?.cancel()
-        resetAutoCodemapFiles([])
-        resetManualCodemapFiles([])
+        savedCodemapPaths = []
         codemapAutoEnabled = true
 
         guard persistWorkspace else { return }

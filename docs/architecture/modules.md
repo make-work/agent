@@ -9,19 +9,19 @@ The app target (`RepoPromptApp`) is the composition and product-flow owner, not 
 | `RepoPrompt`, `RepoPromptMCP` | Thin executable entries | App or MCP core respectively |
 | `RepoPromptApp` | Product flow, UI, composition | May depend on lower app-free targets |
 | `RepoPromptMCPCore`, `RepoPromptDomainRuntime` | Headless CLI and domain runtime | Never depend on app |
-| `RepoPromptAgentRuntime` | Session incarnations, input routing, attempt identity, liveness, terminal settlement, core chat/transcript/session models, tab-session value types, session disk writer and sidecar migration, transcript/handover builders, session-link transactions/sanitizers, decision/routing engine, self-compact coordinators, delegation continuity stores, codex hook trust/steering primitives, and reprompt core | AIContracts, DomainRuntime, Instrumentation, Persistence, SettingsCore, Shared and VCS |
+| `RepoPromptAgentRuntime` | Session incarnations, input routing, attempt identity, liveness, terminal settlement, core chat/transcript/session models, tab-session value types, session disk writer and sidecar migration, transcript/handover builders, session-link transactions/sanitizers, self-compact coordinators, delegation continuity stores, codex hook trust/steering primitives, and reprompt core | AIContracts, DomainRuntime, Instrumentation, Persistence, SettingsCore, Shared and VCS |
 | `RepoPromptMCPServer` | Unix/bootstrap transport, captured invocation dispatch, execution supervision and publication gates | DomainRuntime, Shared and Instrumentation; no app/UI/settings owner |
 | `RepoPromptMCPToolOutput` | App-free MCP tool result DTOs, auto-slice selection, Oracle export markdown, and wire output formatters | ACPProviders, AIContracts, DomainRuntime, FileSystem, Foundation, SettingsCore, Shared, WorkspaceContext and MCP; never depends on app |
-| `RepoPromptCodeMapCore`, `RepoPromptRegexCore`, `RepoPromptWorkspaceCore`, `RepoPromptShared` | Narrow reusable cores (`RepoPromptCodeMapCore` published as `RepoPromptCodeMap`, `RepoPromptRegexCore` published as `RepoPromptRegex`) | Never depend on app |
+| `RepoPromptRegexCore`, `RepoPromptWorkspaceCore`, `RepoPromptShared` | Narrow reusable cores (`RepoPromptRegexCore` published as `RepoPromptRegex`) | Never depend on app |
 | `RepoPromptFoundation`, `RepoPromptInstrumentation` | Reusable substrate and diagnostic sink contracts | Never depend on app |
 | `RepoPromptAIContracts` | Foundation-only model/effort values, record mapping and string interpretation | No first-party dependencies; lookup injected by app |
 | `RepoPromptProcess` | Headless process and CLI mechanics (no `Bundle.main` or `UserDefaults.standard`) | Foundation and Shared only |
 | `RepoPromptSecureStorage` | App-only secure storage | Never linked into MCP CLI |
 | `RepoPromptFileSystem` | File reads, FSEvents, ignore matching/compiler, catalog values, injected disk writer | No VCS or app dependency; repository authority and app defaults are supplied by adapters |
 | `RepoPromptVCS` | Repository/worktree query values and resolution, GitDiff core, process/clone substrate | FileSystem and lower substrate; intact GitService and app authority orchestration remain app-owned |
-| `RepoPromptPersistence` | CodeMap artifacts/catalog/manifests/leases and durable artifact storage | FileSystem, VCS values, CodeMapCore, Shared; no workspace capability or app source-provenance dependency |
+| `RepoPromptPersistence` | Durable artifact storage and the session catalog | FileSystem, VCS values, Shared; no workspace capability or app source-provenance dependency |
 | `RepoPromptSettingsCore` | Persisted settings values/document/file store, settings store and global-ignore facet | App-only deployment, with typed events; app policy and notifications remain composition-owned |
-| `RepoPromptC`, `CSwiftPCRE2`, `TreeSitterScannerSupport`, `Sparkle` | C/binary support | Leaf support targets |
+| `RepoPromptC`, `CSwiftPCRE2`, `Sparkle` | C/binary support | Leaf support targets |
 | `RepoPromptRemoteProtocol` | Standalone Remote wire values, replay, coalescing, and notification crypto; from the pinned RepoPrompt Remote package | App-free leaf; App, Shared, and their tests declare direct imports |
 | `RepoPromptIrohSpikeMac` | Isolated Iroh transport diagnostic executable | External transport package only |
 | `<Module>Tests` | Tests of their corresponding module | Production target plus explicitly cataloged test support |

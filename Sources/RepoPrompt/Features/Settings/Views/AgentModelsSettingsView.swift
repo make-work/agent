@@ -48,8 +48,7 @@ struct AgentModelsSettingsView: View {
         workspaceName: String? = nil,
         settingsManager: (any SettingsManaging)? = nil,
         onNavigate: ((SettingsTab) -> Void)? = nil,
-        viewModel: AgentModelsSettingsViewModel? = nil,
-        repromptCurrentProvider: @escaping () -> AgentProviderKind? = { nil }
+        viewModel: AgentModelsSettingsViewModel? = nil
     ) {
         self.promptVM = promptVM
         self.apiSettingsVM = apiSettingsVM
@@ -61,8 +60,7 @@ struct AgentModelsSettingsView: View {
             apiSettingsVM: apiSettingsVM,
             workspaceID: workspaceID,
             workspaceName: workspaceName,
-            settingsManager: settingsManager,
-            repromptCurrentProvider: repromptCurrentProvider
+            settingsManager: settingsManager
         ))
     }
 
@@ -119,7 +117,7 @@ struct AgentModelsSettingsView: View {
                 Text("Agent Models")
                     .font(.title2).bold()
             }
-            Text("Pick the models and CLI agents used by Oracle, Context Builder, and MCP-launched agent roles. Recommendations come from the same engine as the setup wizard.")
+            Text("Pick the models and CLI agents used by Oracle, Context Builder, and MCP-launched agent roles. Recommendations follow the providers you have connected.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -382,8 +380,6 @@ struct AgentModelsSettingsView: View {
 
                 Divider()
                 oracleReconciliationGuidanceEditor
-                Divider()
-                AgentRepromptSettingsEditor(viewModel: viewModel)
             }
         }
     }

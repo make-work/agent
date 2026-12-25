@@ -7,6 +7,7 @@ import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptShared
 import SwiftUI
 
 extension APISettingsViewModel {
@@ -30,8 +31,10 @@ extension APISettingsViewModel {
             configs[id] = store.config(for: id)
             if id == .glmZAI {
                 presence[id] = hasStoredZAIKey
-            } else {
+            } else if isOn(.compatibleBackends) {
                 presence[id] = await store.hasSecret(for: id, accessMode: accessMode)
+            } else {
+                presence[id] = false
             }
         }
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
@@ -297,6 +300,7 @@ extension APISettingsViewModel {
         compatibleBackendStore.saveConfig(config)
         let latest = compatibleBackendStore.config(for: config.id)
         compatibleBackendConfigs[config.id] = latest
+        if !previous.isEnabled, latest.isEnabled { turnOn(.compatibleBackends) }
         let isActive = compatibleBackendIsActive(config.id)
         // Only refresh availability when the material state changed: enable toggle,
         // validity of base URL / slot mapping, or switching between no-model and slot mapping.
@@ -330,15 +334,13 @@ extension APISettingsViewModel {
         if id == .glmZAI {
             // Share the existing Z.ai API Provider key.
             try await keyManager.saveAPIKey(trimmed, for: .zAI)
-            zaiApiKey = trimmed
-            hasStoredZAIKey = !trimmed.isEmpty
-            isZaiKeyValid = hasStoredZAIKey
-            availableZAIModels = hasStoredZAIKey ? defaultZAIModels : []
-            refreshClaudeCodeGLMAvailability()
+            publish(trimmed.isEmpty ? .absent : .found(trimmed), for: .zAI)
+            if !trimmed.isEmpty { turnOn(.compatibleBackends) }
             await updateAvailableModels()
         } else {
             try await compatibleBackendStore.saveSecret(trimmed, for: id)
             compatibleBackendSecretPresence[id] = !trimmed.isEmpty
+            if !trimmed.isEmpty { turnOn(.compatibleBackends) }
             refreshAgentAvailability()
             await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
         }
@@ -392,7 +394,7 @@ extension APISettingsViewModel {
     ///
     /// Active = enabled, valid config, secret present (or shared Z.ai key), and configured mirror flag set.
     func compatibleBackendIsActive(_ id: ClaudeCodeCompatibleBackendID) -> Bool {
-        guard !claudeCodeCLIStatus.isKnownMissing else { return false }
+        guard isOn(.compatibleBackends), !claudeCodeCLIStatus.isKnownMissing else { return false }
         let config = compatibleBackendConfig(for: id)
         guard config.isEnabled, config.isValid else { return false }
         guard compatibleBackendHasSecret(id) else { return false }
@@ -916,7 +918,7 @@ extension APISettingsViewModel {
 
         let lowered = message.lowercased()
         if lowered.contains("not installed") || lowered.contains("no such file") || lowered.contains("command not found") {
-            return "The selected Codex runtime is unavailable. Reinstall RepoPrompt CE or configure a valid explicit override."
+            return "The selected Codex runtime is unavailable. Reinstall \(MCPFilesystemIdentity.current.productDisplayName) or configure a valid explicit override."
         }
         if lowered.contains("permission denied") {
             return "Permission denied. Ensure the 'codex' executable is accessible."
@@ -984,6 +986,8 @@ extension APISettingsViewModel {
     // MARK: - OpenCode CLI / ACP
 
     func testOpenCodeConnection() async throws -> Bool {
+        turnOn(.openCode)
+        await OpenCodeACPModelPollingService.shared.resume()
         let collector = CLIProcessLogCollector()
         collector.append("OpenCode CLI connection test started")
         openCodeLogCollector = collector
@@ -1015,6 +1019,8 @@ extension APISettingsViewModel {
             return true
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
+            // Switched off during the test. That must not change the saved connection.
+            guard isOn(.openCode), !(error is CancellationError) else { throw error }
             isOpenCodeConnected = false
             setContextBuilderProviderVerified(.openCode, verified: false)
             openCodeError = friendlyOpenCodeMessage(for: error)
@@ -1094,7 +1100,7 @@ extension APISettingsViewModel {
     }
 
     func startOpenCodeModelsSubscriptionIfNeeded(workspacePath: String?) {
-        guard !hasPreparedForWindowClose else { return }
+        guard !hasPreparedForWindowClose, isOn(.openCode) else { return }
         guard openCodeModelsTask == nil else { return }
         openCodeModelsTask = Task { [weak self, workspacePath] in
             let stream = await OpenCodeACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
@@ -1129,7 +1135,7 @@ extension APISettingsViewModel {
     #endif
 
     func refreshCursorModels() {
-        guard !hasPreparedForWindowClose, isCursorConnected, cursorModelsRefreshTask == nil else { return }
+        guard !hasPreparedForWindowClose, contextBuilderProviderIsConnected(.cursor), cursorModelsRefreshTask == nil else { return }
         setIsDiscoveringCursorModels(true)
         setCursorModelDiscoveryMessage(nil)
         cursorModelsRefreshTask = Task { [weak self] in
@@ -1146,6 +1152,8 @@ extension APISettingsViewModel {
     }
 
     func testCursorConnection() async throws -> Bool {
+        turnOn(.cursor)
+        await cursorModelPollingService.resume()
         let collector = CLIProcessLogCollector()
         collector.append("Cursor Agent CLI connection test started")
         collector.append("Preferred Cursor model fallback: \(AgentModel.cursorAuto.rawValue)")
@@ -1193,6 +1201,8 @@ extension APISettingsViewModel {
             return true
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
+            // Switched off during the test. That must not change the saved connection.
+            guard isOn(.cursor), !(error is CancellationError) else { throw error }
             isCursorConnected = false
             setContextBuilderProviderVerified(.cursor, verified: false)
             cursorError = friendlyCursorMessage(for: error)
@@ -1275,7 +1285,7 @@ extension APISettingsViewModel {
     }
 
     func startCursorModelsSubscriptionIfNeeded(workspacePath: String?) {
-        guard !hasPreparedForWindowClose else { return }
+        guard !hasPreparedForWindowClose, isOn(.cursor) else { return }
         guard cursorModelsTask == nil else { return }
         cursorModelsTask = Task { [weak self, workspacePath] in
             let stream = await cursorModelPollingService.subscribe(workspacePath: workspacePath)
@@ -1311,6 +1321,8 @@ extension APISettingsViewModel {
     // MARK: - Grok Build CLI / ACP
 
     func testGrokBuildConnection() async throws -> Bool {
+        turnOn(.grokBuild)
+        await GrokBuildACPModelPollingService.shared.resume()
         let collector = CLIProcessLogCollector()
         collector.append("Grok Build CLI connection test started")
         grokBuildLogCollector = collector
@@ -1348,6 +1360,8 @@ extension APISettingsViewModel {
             return true
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
+            // Switched off during the test. That must not change the saved connection.
+            guard isOn(.grokBuild), !(error is CancellationError) else { throw error }
             isGrokBuildConnected = false
             setContextBuilderProviderVerified(.grokBuild, verified: false)
             grokBuildError = Self.friendlyGrokBuildMessage(for: error)
@@ -1432,7 +1446,7 @@ extension APISettingsViewModel {
     }
 
     func startGrokBuildModelsSubscriptionIfNeeded(workspacePath: String?) {
-        guard !hasPreparedForWindowClose else { return }
+        guard !hasPreparedForWindowClose, isOn(.grokBuild) else { return }
         guard grokBuildModelsTask == nil else { return }
         grokBuildModelsTask = Task { [weak self, workspacePath] in
             let stream = await GrokBuildACPModelPollingService.shared.subscribe(workspacePath: workspacePath)

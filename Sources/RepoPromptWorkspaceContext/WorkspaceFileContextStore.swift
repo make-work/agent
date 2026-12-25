@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -35,12 +34,11 @@ package actor WorkspaceFileContextStore {
         var sessionWorktreeDrainLoadFlightWaiterCount = 0
         var rootLoadDidJoinInFlightHandler: (@Sendable (String) async -> Void)?
         var rootUnloadDidDetachHandler: (@Sendable ([String]) async -> Void)?
-        var ensureIndexedFilesEligibilityDidResolveHandler: (@Sendable (UUID, String) async -> Void)?
         var contextBuilderSelectionCandidateEligibilityDidResolveHandler: (@Sendable (UUID) async -> Void)?
         var contextBuilderSelectionCandidateDidRegisterHandler: (@Sendable (UUID, String) async -> Void)?
         var publishedGitArtifactIngressDidRegisterHandler: (@Sendable (UUID, String) async -> Void)?
         var interactiveReadFingerprintDidResolveHandler: (@Sendable () async -> Void)?
-        var explicitMaterializationDidAcquireCodemapFenceHandler: (@Sendable (FileSystemService) async -> Void)?
+        var explicitMaterializationDidAcquireRootMutationTokenHandler: (@Sendable (FileSystemService) async -> Void)?
         var postWriteCatalogRegistrationDidBeginHandler: (@Sendable (UUID, String) async -> Void)?
         var watcherSinkWillApplyHandler: (@Sendable (UUID) async -> Void)?
         var storeEditDeferredPublicationDidRegisterHandler: (@Sendable (UUID, String) async -> Void)?
@@ -71,9 +69,6 @@ package actor WorkspaceFileContextStore {
         }
 
         var exactFileGateForTesting: ExactFileGateForTesting?
-        var codemapPresentationRenderHookForTesting: (
-            @Sendable (WorkspaceCodemapFrozenPresentationBundleID) async -> Void
-        )?
         var watcherActivationFailurePointForNewServicesForTesting: FileSystemService.WatcherActivationFailurePoint?
         var seededShardPreparationShouldFailForTesting = false
         var pendingSeededRootDidBecomeReadyHandler: (@Sendable (String) async -> Void)?
@@ -205,7 +200,6 @@ package actor WorkspaceFileContextStore {
     var searchCatalogSnapshotsByScope: [WorkspaceLookupRootScope: SearchCatalogSnapshotCacheEntry] = [:]
     var nextSearchCatalogSnapshotAccessSequence: UInt64 = 0
     var publishedRootCatalogShardsByRootID: [UUID: RootCatalogShard] = [:]
-    var inFlightCodemapGraphIndexCatalogShardBuilds: [CodemapGraphIndexCatalogShardFlightKey: CodemapGraphIndexCatalogShardFlight] = [:]
     struct RootSeedSearchShadow {
         let scope: WorkspaceRootSeedShadowScope
         let control: WorkspaceProjectedPathSearchShadowControl
@@ -248,85 +242,7 @@ package actor WorkspaceFileContextStore {
     // every broader batch until measured evidence supports increasing this deliberately conservative cap.
     static let maxRootCatalogShardPatchLogicalMutationCount = 1
     let pathMatchWorker = PathMatchWorker()
-    let codemapRuntimeProvider: CodeMapArtifactRuntimeProvider.Factory
-    let codemapLocalGitClassificationProbe: WorkspaceCodemapLocalGitClassificationProbe
-    let codemapGitEligibilityProbe: WorkspaceCodemapGitEligibilityProbe
-    let codemapGraphIndexBuildRetryPolicy: CodemapGraphIndexBuildRetryPolicy
-    package var nonGitCodeMapsEnabled: Bool
-    package var codeMapsGloballyDisabled: Bool
-    var codeMapsGlobalSettingRevision: UInt64 = 0
-    var nonGitSettingRevision: UInt64 = 0
-    var codeMapsGlobalTransitionID = UUID()
-    let selectionGraphFactory: WorkspaceCodemapSelectionGraphFactory
-    let selectionGraphQueryBudgetPolicy: WorkspaceCodemapAutomaticSelectionBudgetPolicy
-    let automaticSelectionAccountingMaximum: Int
-    let codemapDemandRequestHook: @Sendable (WorkspaceCodemapArtifactDemandTicket) async -> Void
-    let codemapCancellationCleanupHook: @Sendable (WorkspaceCodemapArtifactDemandTicket) async -> Void
-    let codemapReadyPublicationHook: @Sendable (WorkspaceCodemapArtifactDemandTicket) async -> Void
-    let codemapGraphPublicationWaiter: @Sendable (WorkspaceCodemapRootEpoch) async -> Void
-    let codemapDemandResultHook: @Sendable (
-        WorkspaceCodemapArtifactDemandTicket,
-        WorkspaceCodemapBindingDemandResult
-    ) async -> WorkspaceCodemapBindingDemandResult
-    let codemapAutomaticSelectionQueryHook: @Sendable (WorkspaceCodemapRootEpoch) async -> Void
-    /// Positive filesystem admission evidence for one root epoch. It is revalidated before use,
-    /// including for ready sessions, so a cached proof never bypasses root currentness.
-    struct FilesystemCodemapEvidenceCacheEntry {
-        let standardizedRootPath: String
-        let proof: WorkspaceCodemapNonGitFilesystemProof
-    }
-
-    var codemapSessionsByRootEpoch: [WorkspaceCodemapRootEpoch: CodemapRootSession] = [:]
-    var codemapEligibilityFlightsByRootEpoch: [
-        WorkspaceCodemapRootEpoch: CodemapEligibilityFlight
-    ] = [:]
-    var codemapCompletedEligibilityByRootEpoch: [
-        WorkspaceCodemapRootEpoch: CodemapCompletedEligibility
-    ] = [:]
-    var codemapGraphIndexBuildLaunchesByRootEpoch: [
-        WorkspaceCodemapRootEpoch: CodemapGraphIndexBuildLaunch
-    ] = [:]
-    var codemapGraphIndexBuildRetriesByRootEpoch: [
-        WorkspaceCodemapRootEpoch: CodemapGraphIndexBuildRetry
-    ] = [:]
-    var codemapGraphIndexRetryExhaustionByRootEpoch: [
-        WorkspaceCodemapRootEpoch: CodemapGraphIndexRetryExhaustion
-    ] = [:]
-    var codemapRootAuthorityRecoveryFlightsByRootEpoch: [
-        WorkspaceCodemapRootEpoch: CodemapRootAuthorityRecoveryFlight
-    ] = [:]
-    var codemapCatalogRecoveryRequirementsByRootEpoch: [
-        WorkspaceCodemapRootEpoch: CodemapCatalogRecoveryRequirement
-    ] = [:]
-    /// Written when a detach takes an epoch's engine handle out of the live records without
-    /// terminalizing it, read back by the unload that discharges it, and retired when a live
-    /// session takes the epoch again. Not an admission fence: it records a handle the store still
-    /// owes a release for, not outstanding work, so it must never gate setup, demand or builds.
-    var codemapRetainedTerminalReleasesByRootEpoch: [
-        WorkspaceCodemapRootEpoch: CodemapRetainedTerminalRelease
-    ] = [:]
-    var filesystemCodemapEvidenceByRootEpoch: [
-        WorkspaceCodemapRootEpoch: FilesystemCodemapEvidenceCacheEntry
-    ] = [:]
     #if DEBUG
-        let codemapGraphIndexBuildLaunchPolicyForTesting: CodemapGraphIndexBuildLaunchPolicyForTesting
-        var debugCodemapGraphIndexHoldOwners: [
-            UUID: (rootEpoch: WorkspaceCodemapRootEpoch, engine: WorkspaceCodemapBindingEngine)
-        ] = [:]
-        var debugCodemapGraphIndexHoldExpiryTasks: [UUID: Task<Void, Never>] = [:]
-        var codemapGraphIndexBuildStoreEvents: [CodemapGraphIndexBuildStoreEvent] = []
-        var nextCodemapGraphIndexBuildStoreEventOrdinal: UInt64 = 0
-        var codemapGraphIndexBuildStartHandler: (@Sendable (WorkspaceCodemapRootEpoch) async -> Void)?
-        var codemapGraphIndexCatalogBuildHandler: (@Sendable (WorkspaceCodemapRootEpoch) async -> Void)?
-        var codemapGraphIndexCatalogBuildSnapshotCountForTesting = 0
-        var codeStructureSelectedMetadataResolutionRequestCountForTesting = 0
-        var codemapPresentationCandidateRequestCountForTesting = 0
-        var codemapArtifactDemandRequestCountForTesting = 0
-        var codemapPresentationFreezeRequestCountForTesting = 0
-        var codemapSetupTaskCreationCountForTesting = 0
-        var codemapDemandTaskCreationCountForTesting = 0
-        var codemapTargetedReadyFreezeCountForTesting = 0
-        var codemapFullRootGraphFreezeCountForTesting = 0
         var filesInRootRequestCountForTesting = 0
         var fileTreeFolderSnapshotVisitCountForTesting = 0
         var indexDeltaPathsExistForTesting = false
@@ -342,57 +258,14 @@ package actor WorkspaceFileContextStore {
         var appliedIndexRecordLookupRequestCountForTesting = 0
         var appliedIndexRecordLookupRequestedRecordCountForTesting = 0
         var appliedIndexRootSnapshotRequestCountForTesting = 0
-        var codemapPathInvalidationStageHandlerForTesting:
-            (@Sendable (WorkspaceCodemapRootEpoch, UUID, CodemapPathInvalidationStage) async -> Void)?
-        var discardedCodemapPathFenceReleaseCounterForTesting = 0
     #endif
-    var codemapCleanupFlightsByRootID: [UUID: CodemapCleanupFlight] = [:]
-    var codemapCleanupWaitersByCleanupID: [
-        UUID: [UUID: CheckedContinuation<Void, Error>]
-    ] = [:]
-    var codemapPathInvalidationFlightsByRootEpoch: [
-        WorkspaceCodemapRootEpoch: CodemapPathInvalidationFlight
-    ] = [:]
-    var activeCodemapPathInvalidationFlightIDs: Set<UUID> = []
-    var codemapPathInvalidationWaitersByFlightID: [
-        UUID: [UUID: CheckedContinuation<Void, Error>]
-    ] = [:]
-    var codemapPathFenceTokensByID: [UUID: CodemapPathFenceToken] = [:]
-    var codemapRootMutationFenceTokensByRootEpoch: [
-        WorkspaceCodemapRootEpoch: CodemapRootMutationFenceToken
-    ] = [:]
-    var codemapRootMutationFenceWaitersByRootEpoch: [
+    var pathMutationTokensByID: [UUID: PathMutationToken] = [:]
+    var rootMutationTokensByRootEpoch: [WorkspaceCodemapRootEpoch: RootMutationToken] = [:]
+    var rootMutationWaitersByRootEpoch: [
         WorkspaceCodemapRootEpoch: [UUID: CheckedContinuation<Void, Never>]
     ] = [:]
-    var codemapPathQuiescenceWaitersByRootEpoch: [
+    var pathMutationWaitersByRootEpoch: [
         WorkspaceCodemapRootEpoch: [UUID: CheckedContinuation<Void, Never>]
-    ] = [:]
-    var codemapGraphIndexBuildReschedulePendingRootEpochs: Set<WorkspaceCodemapRootEpoch> = []
-    let codemapRootPausePolicy: WorkspaceCodemapRootPausePolicy
-    var codemapSuspendedRootEpochs: Set<WorkspaceCodemapRootEpoch> = []
-    var codemapPauseRestoredRootEpochs: Set<WorkspaceCodemapRootEpoch> = []
-    var codemapResumeTransitionIDsByRootEpoch: [WorkspaceCodemapRootEpoch: UUID] = [:]
-    var codemapGraphAccountingByRootEpoch: [
-        WorkspaceCodemapRootEpoch: WorkspaceCodemapGraphIncrementalAccounting
-    ] = [:]
-    var codemapGraphIndexExecutionStatesByRootEpoch: [
-        WorkspaceCodemapRootEpoch: WorkspaceCodemapGraphIndexExecutionState
-    ] = [:]
-    var codemapRootStatusCoverageBaselinesByRootEpoch: [
-        WorkspaceCodemapRootEpoch: CodemapRootStatusCoverageBaseline
-    ] = [:]
-    var codemapRootStatusContinuations: [
-        UUID: AsyncStream<WorkspaceCodemapRootStatusUpdate>.Continuation
-    ] = [:]
-    var codemapRootStatusRevision: UInt64 = 0
-    var lastPublishedCodemapRootStatuses: [WorkspaceCodemapRootStatusSnapshot] = []
-    var codemapPathLocalCatalogMutationDepthByRootID: [UUID: Int] = [:]
-    var codemapAuthorityGenerationsByRootEpoch: [WorkspaceCodemapRootEpoch: UInt64] = [:]
-    var codemapGraphIndexInvalidationGenerationsByRootEpoch: [
-        WorkspaceCodemapRootEpoch: UInt64
-    ] = [:]
-    var codemapMarkerReadinessContinuations: [
-        UUID: AsyncStream<WorkspaceCodemapMarkerReadinessEvent>.Continuation
     ] = [:]
     var fileSystemDeltaContinuations: [UUID: AsyncStream<WorkspaceFileSystemDeltaEvent>.Continuation] = [:]
     var appliedIndexContinuations: [UUID: AsyncStream<WorkspaceAppliedIndexBatchEvent>.Continuation] = [:]
@@ -488,40 +361,6 @@ package actor WorkspaceFileContextStore {
             startupFeatureFlags: WorktreeStartupFeatureFlags = .standaloneOperationalDefault(),
             enableCatalogShardShadowValidation: Bool = true,
             pathSearchCompactionPolicyForTesting: WorkspacePathSearchCompactionPolicy = .production,
-            codemapRuntimeProvider: @escaping CodeMapArtifactRuntimeProvider.Factory,
-            codemapLocalGitClassificationProbe: WorkspaceCodemapLocalGitClassificationProbe = .production,
-            codemapGitEligibilityProbe: WorkspaceCodemapGitEligibilityProbe,
-            codemapGraphIndexBuildRetryPolicy: CodemapGraphIndexBuildRetryPolicy = .production,
-            nonGitCodeMapsEnabled: Bool = true,
-            codeMapsGloballyDisabled: Bool = false,
-            nonGitSettingRevision: UInt64 = 0,
-            codeMapsGlobalSettingRevision: UInt64 = 0,
-            codemapRootPausePolicy: WorkspaceCodemapRootPausePolicy = WorkspaceCodemapRootPausePolicy(),
-            codemapGraphIndexBuildLaunchPolicyForTesting: CodemapGraphIndexBuildLaunchPolicyForTesting = .enabled,
-            selectionGraphFactory: WorkspaceCodemapSelectionGraphFactory = .production,
-            selectionGraphQueryBudgetPolicy: WorkspaceCodemapAutomaticSelectionBudgetPolicy = .initial,
-            automaticSelectionAccountingMaximum: Int = .max,
-            codemapDemandRequestHook: @escaping @Sendable (
-                WorkspaceCodemapArtifactDemandTicket
-            ) async -> Void = { _ in },
-            codemapCancellationCleanupHook: @escaping @Sendable (
-                WorkspaceCodemapArtifactDemandTicket
-            ) async -> Void = { _ in },
-            codemapReadyPublicationHook: @escaping @Sendable (
-                WorkspaceCodemapArtifactDemandTicket
-            ) async -> Void = { _ in },
-            codemapGraphPublicationWaiter: @escaping @Sendable (
-                WorkspaceCodemapRootEpoch
-            ) async -> Void = { _ in
-                try? await Task.sleep(for: .milliseconds(10))
-            },
-            codemapDemandResultHook: @escaping @Sendable (
-                WorkspaceCodemapArtifactDemandTicket,
-                WorkspaceCodemapBindingDemandResult
-            ) async -> WorkspaceCodemapBindingDemandResult = { _, result in result },
-            codemapAutomaticSelectionQueryHook: @escaping @Sendable (
-                WorkspaceCodemapRootEpoch
-            ) async -> Void = { _ in },
             restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
             perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
         ) {
@@ -535,26 +374,6 @@ package actor WorkspaceFileContextStore {
             self.debugNowNanoseconds = debugNowNanoseconds
             self.unloadTerminationPolicy = unloadTerminationPolicy
             self.startupFeatureFlags = startupFeatureFlags
-            self.codemapRuntimeProvider = codemapRuntimeProvider
-            self.codemapLocalGitClassificationProbe = codemapLocalGitClassificationProbe
-            self.codemapGitEligibilityProbe = codemapGitEligibilityProbe
-            self.codemapGraphIndexBuildRetryPolicy = codemapGraphIndexBuildRetryPolicy
-            self.nonGitCodeMapsEnabled = nonGitCodeMapsEnabled
-            self.codeMapsGloballyDisabled = codeMapsGloballyDisabled
-            self.nonGitSettingRevision = nonGitSettingRevision
-            self.codeMapsGlobalSettingRevision = codeMapsGlobalSettingRevision
-            self.codemapRootPausePolicy = codemapRootPausePolicy
-            self.codemapGraphIndexBuildLaunchPolicyForTesting = codemapGraphIndexBuildLaunchPolicyForTesting
-            self.selectionGraphFactory = selectionGraphFactory
-            self.selectionGraphQueryBudgetPolicy = selectionGraphQueryBudgetPolicy
-            precondition(automaticSelectionAccountingMaximum >= 0)
-            self.automaticSelectionAccountingMaximum = automaticSelectionAccountingMaximum
-            self.codemapDemandRequestHook = codemapDemandRequestHook
-            self.codemapCancellationCleanupHook = codemapCancellationCleanupHook
-            self.codemapReadyPublicationHook = codemapReadyPublicationHook
-            self.codemapGraphPublicationWaiter = codemapGraphPublicationWaiter
-            self.codemapDemandResultHook = codemapDemandResultHook
-            self.codemapAutomaticSelectionQueryHook = codemapAutomaticSelectionQueryHook
             self.restorePerfRecorder = restorePerfRecorder
             self.perfRecorder = perfRecorder
             isCatalogShardShadowValidationEnabled = enableCatalogShardShadowValidation
@@ -578,39 +397,6 @@ package actor WorkspaceFileContextStore {
             searchLaneConfiguration: StoreBackedWorkspaceSearchLane.Configuration = .production,
             unloadTerminationPolicy: WorkspaceRootUnloadTerminationPolicy = .production,
             startupFeatureFlags: WorktreeStartupFeatureFlags = .standaloneOperationalDefault(),
-            codemapRuntimeProvider: @escaping CodeMapArtifactRuntimeProvider.Factory,
-            codemapLocalGitClassificationProbe: WorkspaceCodemapLocalGitClassificationProbe = .production,
-            codemapGitEligibilityProbe: WorkspaceCodemapGitEligibilityProbe,
-            codemapGraphIndexBuildRetryPolicy: CodemapGraphIndexBuildRetryPolicy = .production,
-            nonGitCodeMapsEnabled: Bool = false,
-            codeMapsGloballyDisabled: Bool = false,
-            nonGitSettingRevision: UInt64 = 0,
-            codeMapsGlobalSettingRevision: UInt64 = 0,
-            codemapRootPausePolicy: WorkspaceCodemapRootPausePolicy = WorkspaceCodemapRootPausePolicy(),
-            selectionGraphFactory: WorkspaceCodemapSelectionGraphFactory = .production,
-            selectionGraphQueryBudgetPolicy: WorkspaceCodemapAutomaticSelectionBudgetPolicy = .initial,
-            automaticSelectionAccountingMaximum: Int = .max,
-            codemapDemandRequestHook: @escaping @Sendable (
-                WorkspaceCodemapArtifactDemandTicket
-            ) async -> Void = { _ in },
-            codemapCancellationCleanupHook: @escaping @Sendable (
-                WorkspaceCodemapArtifactDemandTicket
-            ) async -> Void = { _ in },
-            codemapReadyPublicationHook: @escaping @Sendable (
-                WorkspaceCodemapArtifactDemandTicket
-            ) async -> Void = { _ in },
-            codemapGraphPublicationWaiter: @escaping @Sendable (
-                WorkspaceCodemapRootEpoch
-            ) async -> Void = { _ in
-                try? await Task.sleep(for: .milliseconds(10))
-            },
-            codemapDemandResultHook: @escaping @Sendable (
-                WorkspaceCodemapArtifactDemandTicket,
-                WorkspaceCodemapBindingDemandResult
-            ) async -> WorkspaceCodemapBindingDemandResult = { _, result in result },
-            codemapAutomaticSelectionQueryHook: @escaping @Sendable (
-                WorkspaceCodemapRootEpoch
-            ) async -> Void = { _ in },
             restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
             perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
         ) {
@@ -623,25 +409,6 @@ package actor WorkspaceFileContextStore {
             storeBackedSearchLane = StoreBackedWorkspaceSearchLane(configuration: searchLaneConfiguration)
             self.unloadTerminationPolicy = unloadTerminationPolicy
             self.startupFeatureFlags = startupFeatureFlags
-            self.codemapRuntimeProvider = codemapRuntimeProvider
-            self.codemapLocalGitClassificationProbe = codemapLocalGitClassificationProbe
-            self.codemapGitEligibilityProbe = codemapGitEligibilityProbe
-            self.codemapGraphIndexBuildRetryPolicy = codemapGraphIndexBuildRetryPolicy
-            self.nonGitCodeMapsEnabled = nonGitCodeMapsEnabled
-            self.codeMapsGloballyDisabled = codeMapsGloballyDisabled
-            self.nonGitSettingRevision = nonGitSettingRevision
-            self.codeMapsGlobalSettingRevision = codeMapsGlobalSettingRevision
-            self.codemapRootPausePolicy = codemapRootPausePolicy
-            self.selectionGraphFactory = selectionGraphFactory
-            self.selectionGraphQueryBudgetPolicy = selectionGraphQueryBudgetPolicy
-            precondition(automaticSelectionAccountingMaximum >= 0)
-            self.automaticSelectionAccountingMaximum = automaticSelectionAccountingMaximum
-            self.codemapDemandRequestHook = codemapDemandRequestHook
-            self.codemapCancellationCleanupHook = codemapCancellationCleanupHook
-            self.codemapReadyPublicationHook = codemapReadyPublicationHook
-            self.codemapGraphPublicationWaiter = codemapGraphPublicationWaiter
-            self.codemapDemandResultHook = codemapDemandResultHook
-            self.codemapAutomaticSelectionQueryHook = codemapAutomaticSelectionQueryHook
             self.restorePerfRecorder = restorePerfRecorder
             self.perfRecorder = perfRecorder
             publisherIngressCoordinator = WorkspaceFileSystemIngressCoordinator()
@@ -675,34 +442,11 @@ package actor WorkspaceFileContextStore {
         #if os(macOS)
             searchContentMemoryPressureSource.cancel()
         #endif
-        for session in codemapSessionsByRootEpoch.values {
-            session.setupTask?.cancel()
-            for demand in session.demandsByFileID.values {
-                demand.task?.cancel()
-            }
-            session.graphStatusTask?.cancel()
-            session.graphExecutionStatusTask?.cancel()
-            for bundle in session.bundlesByRequestID.values {
-                bundle.close()
-            }
-        }
-        for flight in codemapCleanupFlightsByRootID.values {
-            flight.task.cancel()
-        }
-        for flight in codemapPathInvalidationFlightsByRootEpoch.values {
-            flight.task.cancel()
-        }
         for attachment in watcherPublisherAttachmentsByKey.values {
             attachment.cancel()
         }
         for flight in watcherInfrastructureFlightsByKey.values {
             flight.task.cancel()
-        }
-        for continuation in codemapMarkerReadinessContinuations.values {
-            continuation.finish()
-        }
-        for continuation in codemapRootStatusContinuations.values {
-            continuation.finish()
         }
         for continuation in fileSystemDeltaContinuations.values {
             continuation.finish()

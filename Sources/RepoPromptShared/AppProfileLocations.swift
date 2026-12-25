@@ -121,20 +121,26 @@ public struct AppProfileLocations: Sendable {
     public func validateMetadataURL(_ url: URL, within root: URL) throws {
         guard identity.isolatesState else { return }
         guard root.isFileURL, root.path.hasPrefix("/") else { throw ProfileLocationError.invalidRoot(root.path) }
-        try validateDirectory(root)
         // The containment parent is not itself the mutation target. A safe sibling
         // file/directory can share an ancestor with production (for example temp HOME).
         let protected = try protectedPathIdentities(additionalReleaseRoots: protectedCustomRoots)
-        let rootIdentity = try ProfilePathIdentity(root)
-        let targetIdentity = try ProfilePathIdentity(url)
+        try validateMetadataURL(url, within: root, rootIdentity: ProfilePathIdentity(root), protected: protected)
+    }
+
+    /// The target's identity comes from the root's. Resolving both from disk refuses a valid
+    /// target when another task creates the root in between.
+    func validateMetadataURL(_ url: URL, within root: URL, rootIdentity: ProfilePathIdentity, protected: [ProfilePathIdentity]) throws {
+        try validateDirectory(root)
         try validateProtectedPath(root, rootIdentity, protected: protected, rejectAncestors: false)
-        try validateProtectedPath(url, targetIdentity, protected: protected, rejectAncestors: true)
         let target = url.standardizedFileURL
-        guard target.pathComponents.starts(with: root.standardizedFileURL.pathComponents), rootIdentity.contains(targetIdentity) else {
-            throw ProfileLocationError.outsideOwnedRoot(url.path)
-        }
+        let base = root.standardizedFileURL
+        guard target.pathComponents.starts(with: base.pathComponents) else { throw ProfileLocationError.outsideOwnedRoot(url.path) }
+        let relativePath = target.pathComponents.dropFirst(base.pathComponents.count).joined(separator: "/")
+        let targetIdentity = try rootIdentity.appending(relativePath)
+        try validateProtectedPath(url, targetIdentity, protected: protected, rejectAncestors: true)
+        guard rootIdentity.contains(targetIdentity) else { throw ProfileLocationError.outsideOwnedRoot(url.path) }
         var component = target
-        while component.path != root.standardizedFileURL.path {
+        while component.path != base.path {
             var status = stat()
             if lstat(component.path, &status) == 0 {
                 if status.st_mode & S_IFMT == S_IFLNK { throw ProfileLocationError.symlink(url.path) }

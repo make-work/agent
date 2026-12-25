@@ -11,6 +11,7 @@ import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptPersistence
 import RepoPromptSettingsCore
+import RepoPromptShared
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SwiftUI
@@ -289,7 +290,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         XCTAssertEqual(bindRequest.matchKind, .contextID)
 
         let expectedDebug = """
-        Use RepoPrompt CE to continue this exact Agent Mode session.
+        Use \(MCPFilesystemIdentity.current.productDisplayName) to continue this exact Agent Mode session.
 
         Session title: "Captured"
         Window ID: 7
@@ -306,7 +307,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         `rpce-cli-debug -w 7 --context-id 22222222-2222-2222-2222-222222222222 -c agent_manage -j '{"op":"extract_handoff","session_id":"33333333-3333-3333-3333-333333333333"}'`
         """
         let expectedRelease = """
-        Use RepoPrompt CE to continue this exact Agent Mode session.
+        Use \(MCPFilesystemIdentity.current.productDisplayName) to continue this exact Agent Mode session.
 
         Session title: "Captured"
         Window ID: 7
@@ -2223,9 +2224,7 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
         XCTAssertTrue(Set(KeyboardShortcutCatalog.applicationNames).isDisjoint(with: LocalKeyboardShortcut.names))
     }
 
-    func testFormerlyFixedComposerKeysKeepTheirDefaultsAndNewWorkflowDefaultsFollowConventions() {
-        XCTAssertEqual(KeyboardShortcuts.Name.repromptDraft.defaultShortcut, .init(.return, modifiers: .command))
-        XCTAssertEqual(KeyboardShortcuts.Name.repromptSendOriginal.defaultShortcut, .init(.o, modifiers: [.command, .shift]))
+    func testWorkflowShortcutDefaultsFollowConventions() {
         XCTAssertEqual(KeyboardShortcuts.Name.stopAgentRun.defaultShortcut, .init(.period, modifiers: .command))
         XCTAssertEqual(KeyboardShortcuts.Name.focusAgentComposer.defaultShortcut, .init(.l, modifiers: .command))
         XCTAssertEqual(KeyboardShortcuts.Name.reopenStashedAgentSession.defaultShortcut, .init(.t, modifiers: [.command, .shift]))
@@ -2235,40 +2234,32 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
         XCTAssertEqual(KeyboardShortcuts.Name.decreaseFontScale.defaultShortcut, .init(.minus, modifiers: .command))
     }
 
-    func testLocalShortcutMatchesCurrentAssignmentAndConvertsForSwiftUI() throws {
+    func testLocalShortcutMatchesCurrentAssignment() throws {
         func key(_ code: Int, _ flags: NSEvent.ModifierFlags, _ characters: String = "\r") throws -> NSEvent {
             try XCTUnwrap(NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
                 characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: UInt16(code)
             ))
         }
-        let original = KeyboardShortcuts.getShortcut(for: .repromptDraft)
-        defer { KeyboardShortcuts.setShortcut(original, for: .repromptDraft) }
+        let original = KeyboardShortcuts.getShortcut(for: .queueMessage)
+        defer { KeyboardShortcuts.setShortcut(original, for: .queueMessage) }
 
-        KeyboardShortcuts.reset(.repromptDraft)
-        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_Return, .command), .repromptDraft))
-        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_ANSI_KeypadEnter, .command), .repromptDraft), "Keypad Enter keeps working")
-        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, [.command, .shift]), .repromptDraft))
-        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, []), .repromptDraft))
+        KeyboardShortcuts.reset(.queueMessage)
+        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_Return, .option), .queueMessage))
+        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_ANSI_KeypadEnter, .option), .queueMessage), "Keypad Enter keeps working")
+        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, [.option, .shift]), .queueMessage))
+        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, []), .queueMessage))
 
-        KeyboardShortcuts.setShortcut(.init(.r, modifiers: [.command, .option]), for: .repromptDraft)
-        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, .command), .repromptDraft))
-        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_ANSI_R, [.command, .option], "r"), .repromptDraft))
+        KeyboardShortcuts.setShortcut(.init(.r, modifiers: [.command, .option]), for: .queueMessage)
+        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, .option), .queueMessage))
+        XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_ANSI_R, [.command, .option], "r"), .queueMessage))
 
         let recordedKeypadEnter = KeyboardShortcuts.Shortcut(carbonKeyCode: kVK_ANSI_KeypadEnter, carbonModifiers: cmdKey)
         XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_ANSI_KeypadEnter, .command), recordedKeypadEnter))
         XCTAssertTrue(try LocalKeyboardShortcut.matches(key(kVK_Return, .command), recordedKeypadEnter))
 
-        KeyboardShortcuts.setShortcut(nil, for: .repromptDraft)
-        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, .command), .repromptDraft))
-        XCTAssertNil(LocalKeyboardShortcut.swiftUIShortcut(for: .repromptDraft))
-
-        let originalSend = KeyboardShortcuts.getShortcut(for: .repromptSendOriginal)
-        defer { KeyboardShortcuts.setShortcut(originalSend, for: .repromptSendOriginal) }
-        KeyboardShortcuts.reset(.repromptSendOriginal)
-        let send = try XCTUnwrap(LocalKeyboardShortcut.swiftUIShortcut(for: .repromptSendOriginal))
-        XCTAssertEqual(send.key, KeyEquivalent("o"))
-        XCTAssertEqual(send.modifiers, [.command, .shift])
+        KeyboardShortcuts.setShortcut(nil, for: .queueMessage)
+        XCTAssertFalse(try LocalKeyboardShortcut.matches(key(kVK_Return, .option), .queueMessage))
     }
 
     func testNextAttentionSessionWrapsInSidebarOrderAndSkipsTheActiveSession() {

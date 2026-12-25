@@ -94,7 +94,7 @@ extension AgentModeViewModel {
     /// Human creation shares durable admission and first-save fencing, but receives no MCP control,
     /// delegation admission, creator stamp, or auto-join. It never activates the new tab.
     func createHumanSessionWithoutActivation(
-        sessionName: String?, selection: AgentSessionLanePolicy.RoleSelection, expectedWorkspaceID: UUID, humanDraft: AgentComposerDraftState? = nil
+        sessionName: String?, selection: AgentSessionLanePolicy.RoleSelection, expectedWorkspaceID: UUID
     ) async throws -> MCPOversightLaneCreationOutcome {
         guard workspaceManager?.activeWorkspaceID == expectedWorkspaceID,
               workspaceManager?.activeWorkspace?.id == expectedWorkspaceID
@@ -104,7 +104,7 @@ extension AgentModeViewModel {
         do {
             return try await createTopLevelSessionWithoutActivation(
                 creatorSessionID: nil, sessionName: sessionName, selection: selection,
-                expectedWorkspaceID: expectedWorkspaceID, creationKind: .human, spawnAdmission: nil, humanDraft: humanDraft
+                expectedWorkspaceID: expectedWorkspaceID, creationKind: .human, spawnAdmission: nil
             )
         } catch let AgentSessionLaneDestinationFailure.admissionRejected(failure) {
             // A partial binding save may already have spent this identity even when no usable
@@ -119,7 +119,7 @@ extension AgentModeViewModel {
     private func createTopLevelSessionWithoutActivation(
         creatorSessionID: UUID?, sessionName: String?, selection: AgentSessionLanePolicy.RoleSelection,
         expectedWorkspaceID: UUID, creationKind: MCPSessionCreationKind,
-        spawnAdmission: DelegationSpawnAdmission.Admission?, humanDraft: AgentComposerDraftState? = nil
+        spawnAdmission: DelegationSpawnAdmission.Admission?
     ) async throws -> MCPOversightLaneCreationOutcome {
         let target: MCPSessionTarget
         do {
@@ -196,11 +196,6 @@ extension AgentModeViewModel {
             // stamp, it never overwrites an existing placement or scope.
             session.organizationalParentID = creatorSessionID
             session.delegationScopeID = scopeID
-        }
-        if case .human = creationKind, let humanDraft {
-            // The caller applies an explicit edit choice through the approval store after the first save.
-            // Setting it here disagrees with that store, which reverts it mid-save and fails creation.
-            session.selectedWorkflow = humanDraft.workflow
         }
         // Provenance was installed by the fresh-session seam before this first dirty marking.
         session.isDirty = true

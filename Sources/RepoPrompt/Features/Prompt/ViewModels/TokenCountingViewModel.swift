@@ -1,6 +1,5 @@
 import Combine
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptSettingsCore
@@ -20,33 +19,9 @@ class TokenCountingViewModel: ObservableObject {
     @Published private(set) var gitDiffTokenCountString: String = "0.00k"
     @Published private(set) var folderTokenInfo: [String: TokenInfo] = [:]
     @Published private(set) var fileTokenInfo: [UUID: TokenInfo] = [:]
-    @Published private(set) var codeMapFileCount: Int = 0
-    @Published private(set) var codeMapTokenCount: Int = 0
     @Published private(set) var fileTreeContent: String = ""
-    @Published private(set) var codeMapContent: String = ""
-    @Published private(set) var codemapPresentation: WorkspaceCodemapUIPresentationSnapshot = .empty
-    @Published private(set) var scannedLanguages: Set<LanguageType> = []
     @Published private(set) var copyContextTotalTokens: Int = 0
     @Published private(set) var copyContextTokenCountString: String = "0.00k"
-
-    /// Combined property preserving legacy behaviour
-    var combinedTreeAndCodeMapContent: String {
-        [fileTreeContent, codeMapContent]
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n\n")
-    }
-
-    /// Total display tokens for files in the current mode.
-    /// In .selected mode, this combines non-API file tokens + codemap tokens.
-    /// Use this for consistent file token display across UI surfaces.
-    var totalFileTokensDisplay: Int {
-        totalTokenCountFilesOnly + codeMapTokenCount
-    }
-
-    /// Formatted string for total file tokens display.
-    var fileTokensDisplayString: String {
-        String(format: "%.2fk", Double(totalFileTokensDisplay) / 1000.0)
-    }
 
     let tokenCalculationCompletedPublisher = PassthroughSubject<Void, Never>()
 
@@ -56,14 +31,13 @@ class TokenCountingViewModel: ObservableObject {
         let rawValue: Int
         static let selection = DirtyKind(rawValue: 1 << 0) // selected files changed
         static let fileTree = DirtyKind(rawValue: 1 << 1) // tree needs rebuild
-        static let codeMap = DirtyKind(rawValue: 1 << 2) // code-map cache changed
         static let settings = DirtyKind(rawValue: 1 << 3) // settings affecting baseline
         static let gitDiff = DirtyKind(rawValue: 1 << 4) // just diff tokens changed
         static let promptText = DirtyKind(rawValue: 1 << 5) // user instructions text changed
         static let instructions = DirtyKind(rawValue: 1 << 6) // stored/meta instructions changed
     }
 
-    private let heavyDirtyKinds: DirtyKind = [.selection, .fileTree, .codeMap, .settings]
+    private let heavyDirtyKinds: DirtyKind = [.selection, .fileTree, .settings]
     private var pendingDirty: DirtyKind = []
 
     /// Cached components to support light, incremental recomputation.
@@ -92,7 +66,6 @@ class TokenCountingViewModel: ObservableObject {
     private var lastPredominantLanguage: String = "Swift"
     private var automaticRecountSuspendDepth: Int = 0
     private var lastPublishedSelection: StoredSelection?
-    private var lastPublishedCodeMapUsage: CodeMapUsage?
     private var lastPublishedFilePathDisplay: FilePathDisplay?
     private var lastPublishedEntryMetricsSnapshot: PromptContextEntryMetricsSnapshot = .empty
 
@@ -110,12 +83,10 @@ class TokenCountingViewModel: ObservableObject {
 
     struct TokenCalculationSettings {
         let fileTreeOption: FileTreeOption
-        let codeMapUsage: CodeMapUsage
         let filePathDisplayOption: FilePathDisplay
         let includeFilesInClipboard: Bool
         let duplicateUserInstructionsAtTop: Bool
         let onlyIncludeRootsWithSelectedFiles: Bool
-        let codeMapsGloballyDisabled: Bool
     }
 
     struct CopyContextSnapshot {
@@ -124,7 +95,6 @@ class TokenCountingViewModel: ObservableObject {
         let includeMetaPrompts: Bool
         let includeFileTree: Bool
         let fileTreeMode: FileTreeOption
-        let codeMapUsage: CodeMapUsage
         let gitInclusion: GitInclusion
         let duplicateUserInstructionsAtTop: Bool
 
@@ -135,7 +105,6 @@ class TokenCountingViewModel: ObservableObject {
                 includeMetaPrompts: true,
                 includeFileTree: true,
                 fileTreeMode: .auto,
-                codeMapUsage: .none,
                 gitInclusion: .none,
                 duplicateUserInstructionsAtTop: false
             )
@@ -185,20 +154,6 @@ class TokenCountingViewModel: ObservableObject {
             .dropFirst()
             .sink { [weak self] _ in
                 self?.recordSelectionProjectionChanged()
-            }
-            .store(in: &cancellables)
-
-        fileManager.$autoCodemapFiles
-            .dropFirst()
-            .sink { [weak self] _ in
-                self?.markDirty(.codeMap)
-            }
-            .store(in: &cancellables)
-
-        fileManager.$manualCodemapFiles
-            .dropFirst()
-            .sink { [weak self] _ in
-                self?.markDirty(.codeMap)
             }
             .store(in: &cancellables)
 
@@ -332,7 +287,7 @@ class TokenCountingViewModel: ObservableObject {
 
     /// Backwards-compatible "everything changed" flag (used by existing callers).
     func markDirty() {
-        markDirty(.selection.union(.fileTree).union(.codeMap).union(.settings))
+        markDirty(.selection.union(.fileTree).union(.settings))
     }
 
     func markDirty(_ kind: DirtyKind) {
@@ -381,9 +336,7 @@ class TokenCountingViewModel: ObservableObject {
     struct PublishedTokenSnapshot {
         let breakdown: TokenBreakdown
         let filesContentTokens: Int
-        let codeMapTokens: Int
         let entryMetricsSnapshot: PromptContextEntryMetricsSnapshot
-        let codeMapUsage: CodeMapUsage?
         let filePathDisplay: FilePathDisplay?
         let isComplete: Bool
         let isStale: Bool
@@ -408,9 +361,7 @@ class TokenCountingViewModel: ObservableObject {
         return PublishedTokenSnapshot(
             breakdown: latestTokenBreakdown(),
             filesContentTokens: totalTokenCountFilesOnly,
-            codeMapTokens: codeMapTokenCount,
             entryMetricsSnapshot: lastPublishedEntryMetricsSnapshot,
-            codeMapUsage: lastPublishedCodeMapUsage,
             filePathDisplay: lastPublishedFilePathDisplay,
             isComplete: isComplete,
             isStale: isStale,
@@ -435,9 +386,7 @@ class TokenCountingViewModel: ObservableObject {
                 "didComputeBaseline": "\(didComputeBaseline)",
                 "totalTokens": "\(totalTokenCount)",
                 "fileTokens": "\(totalTokenCountFilesOnly)",
-                "codeMapTokens": "\(codeMapTokenCount)",
-                "fileTreeTokens": "\(lastFileTreeTokens)",
-                "codemapAuthority": "operationPresentation"
+                "fileTreeTokens": "\(lastFileTreeTokens)"
             ]
         }
 
@@ -514,19 +463,10 @@ class TokenCountingViewModel: ObservableObject {
 
     private func predominantLanguage(
         from entries: [ResolvedPromptFileEntry],
-        includeFiles: Bool,
-        codeMapUsage: CodeMapUsage
+        includeFiles: Bool
     ) -> String {
         guard includeFiles else { return "Swift" }
-        let languageFiles: [WorkspaceFileRecord] = if codeMapUsage == .selected {
-            // `.selected` renders explicitly selected files as codemap entries, so they
-            // should still participate in language inference like live selectedFiles did.
-            deduplicatedFilesPreservingOrder(entries.map(\.file))
-        } else {
-            // For `.auto` and `.complete`, codemap entries can include unselected files;
-            // prefer full/sliced selected files to avoid workspace-wide language bias.
-            deduplicatedFilesPreservingOrder(entries.filter { !$0.isCodemap }.map(\.file))
-        }
+        let languageFiles = deduplicatedFilesPreservingOrder(entries.map(\.file))
         guard !languageFiles.isEmpty else { return "Swift" }
         return SystemPromptService.predominantLanguage(from: languageFiles)
     }
@@ -588,32 +528,6 @@ class TokenCountingViewModel: ObservableObject {
         let duplicatePromptAtTop = includeUserPrompt ? copySnapshot.duplicateUserInstructionsAtTop : false
 
         let store = fileManager.workspaceFileContextStore
-        #if DEBUG
-            let fileExtensionsStartMS = PromptTokenRecountDiagnostics.start()
-            PromptTokenRecountDiagnostics.event("tokenRecount.calculate.fileExtensions.begin")
-        #endif
-        let detectedExts = await store.allLoadedFileExtensions()
-        #if DEBUG
-            PromptTokenRecountDiagnostics.event(
-                "tokenRecount.calculate.fileExtensions.end",
-                fields: [
-                    "extensions": "\(detectedExts.count)",
-                    "duration": fileExtensionsStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"
-                ]
-            )
-        #endif
-        guard !Task.isCancelled else {
-            #if DEBUG
-                PromptTokenRecountDiagnostics.event("tokenRecount.calculate.cancelled", fields: ["phase": "fileExtensions", "duration": calculateStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"])
-            #endif
-            return
-        }
-        // Preserve all-loaded language scope without enumerating file records.
-        let detectedLangs = detectedExts.compactMap { SyntaxManager.shared.extensionToLanguage[$0] }
-        scannedLanguages = Set(detectedLangs)
-
-        let effectiveCodeMapUsage = copySnapshot.codeMapUsage
-        let accountingCodeMapUsage: CodeMapUsage = includeFiles ? effectiveCodeMapUsage : .none
         let accountingSelection = includeFiles ? selectionAtStart : StoredSelection()
 
         let effectiveFileTreeOption: FileTreeOption = includeFileTree ? copySnapshot.fileTreeMode : .none
@@ -624,7 +538,6 @@ class TokenCountingViewModel: ObservableObject {
                     "includeFiles": "\(includeFiles)",
                     "includeFileTree": "\(includeFileTree)",
                     "fileTreeMode": "\(effectiveFileTreeOption)",
-                    "codeMapUsage": "\(accountingCodeMapUsage)",
                     "gitInclusion": "\(copySnapshot.gitInclusion)"
                 ]
             )
@@ -635,7 +548,6 @@ class TokenCountingViewModel: ObservableObject {
                 filePathDisplay: settings.filePathDisplayOption,
                 onlyIncludeRootsWithSelectedFiles: settings.onlyIncludeRootsWithSelectedFiles,
                 includeLegend: true,
-                showCodeMapMarkers: !settings.codeMapsGloballyDisabled,
                 rootScope: .allLoaded
             )
         } else {
@@ -653,7 +565,6 @@ class TokenCountingViewModel: ObservableObject {
             selectedInstructionsText: selectedInstructionsText,
             duplicateUserInstructionsAtTop: duplicatePromptAtTop,
             fileTree: .none,
-            codeMapUsage: accountingCodeMapUsage,
             filePathDisplay: settings.filePathDisplayOption,
             rootScope: .allLoaded,
             pathLocateProfile: .uiAssisted
@@ -662,28 +573,12 @@ class TokenCountingViewModel: ObservableObject {
             let accountingStartMS = PromptTokenRecountDiagnostics.start()
             PromptTokenRecountDiagnostics.event("tokenRecount.calculate.accounting.begin")
         #endif
-        let accountingResult: PromptContextAccountingResult
-        do {
-            accountingResult = try await promptContextAccountingService.withPromptStats(
-                request: accountingRequest,
-                store: store,
-                lookupContext: WorkspaceLookupContext(rootScope: .allLoaded, bindingProjection: nil),
-                fileTreePresentationRequest: fileTreePresentationRequest
-            ) { $0 }
-        } catch {
-            #if DEBUG
-                PromptTokenRecountDiagnostics.event(
-                    "tokenRecount.calculate.cancelled",
-                    fields: [
-                        "phase": error is CancellationError ? "coordination_cancelled" : "coordination_unavailable",
-                        "duration": calculateStartMS.map {
-                            PromptTokenRecountDiagnostics.formatElapsedMS(since: $0)
-                        } ?? "notMeasured"
-                    ]
-                )
-            #endif
-            return
-        }
+        let accountingResult = await promptContextAccountingService.calculatePromptStats(
+            request: accountingRequest,
+            store: store,
+            lookupContext: WorkspaceLookupContext(rootScope: .allLoaded, bindingProjection: nil),
+            fileTreePresentationRequest: fileTreePresentationRequest
+        )
         #if DEBUG
             PromptTokenRecountDiagnostics.event(
                 "tokenRecount.calculate.accounting.end",
@@ -692,7 +587,6 @@ class TokenCountingViewModel: ObservableObject {
                     "promptEntries": "\(accountingResult.promptFileEntrySnapshots.count)",
                     "missingPaths": "\(accountingResult.missingPaths.count)",
                     "invalidPaths": "\(accountingResult.invalidPaths.count)",
-                    "codemapsUsed": "\(accountingResult.codemapFileIDsUsed.count)",
                     "duration": accountingStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"
                 ]
             )
@@ -706,8 +600,7 @@ class TokenCountingViewModel: ObservableObject {
 
         let predominantLanguage = predominantLanguage(
             from: accountingResult.resolvedEntries,
-            includeFiles: includeFiles,
-            codeMapUsage: accountingCodeMapUsage
+            includeFiles: includeFiles
         )
         let result = accountingResult.tokenResult
 
@@ -793,7 +686,6 @@ class TokenCountingViewModel: ObservableObject {
                     "folderTokenInfos": "\(result.folderTokenInfo.count)",
                     "totalTokens": "\(copyTotal)",
                     "fileTokens": "\(result.totalTokenCountFilesOnly)",
-                    "codeMapTokens": "\(result.codeMapTokenCount)",
                     "fileTreeTokens": "\(result.fileTreeTokenCountRaw)"
                 ]
             )
@@ -805,16 +697,12 @@ class TokenCountingViewModel: ObservableObject {
         )
         folderTokenInfo = result.folderTokenInfo
         fileTreeContent = result.fileTreeContent
-        codeMapContent = result.codeMapContent
-        codemapPresentation = WorkspaceCodemapUIPresentationSnapshot(accountingResult.codemapPresentation)
         lastFileTreeTokens = result.fileTreeTokenCountRaw
         charCount = result.charCount
         totalTokenCount = copyTotal
         tokenCount = copyTokenString
         tokenCountFilesOnly = result.tokenCountFilesOnlyString
         totalTokenCountFilesOnly = result.totalTokenCountFilesOnly
-        codeMapFileCount = result.codeMapFileCount
-        codeMapTokenCount = result.codeMapTokenCount
         lastPredominantLanguage = predominantLanguage
 
         gitDiffTokenCount = gitDiffTokens
@@ -833,7 +721,6 @@ class TokenCountingViewModel: ObservableObject {
         lastInstructionsTokens = instructionsTokensLocal
         lastGitDiffTokens = gitDiffTokens
         lastPublishedSelection = selectionAtStart
-        lastPublishedCodeMapUsage = accountingCodeMapUsage
         lastPublishedFilePathDisplay = settings.filePathDisplayOption
         lastPublishedEntryMetricsSnapshot = accountingResult.entryMetricsSnapshot
         copyContextTotalTokens = copyTotal
@@ -913,8 +800,7 @@ class TokenCountingViewModel: ObservableObject {
                             selection: selection,
                             store: store,
                             rootScope: .allLoaded,
-                            profile: .uiAssisted,
-                            codeMapUsage: copySnapshot.codeMapUsage
+                            profile: .uiAssisted
                         )
                         let (diffEntries, _) = PromptPackagingService.partitionPromptEntriesForGitDiff(resolution.entries)
                         hasSelectedArtifacts = !diffEntries.isEmpty
@@ -1029,10 +915,6 @@ class TokenCountingViewModel: ObservableObject {
             parts.append("• Files: \(tokenCountFilesOnly)")
         }
 
-        if codeMapTokenCount > 0 {
-            parts.append("• Code Maps: \(String(format: "%.2fk", Double(codeMapTokenCount) / 1000.0))")
-        }
-
         if gitDiffTokenCount > 0 {
             parts.append("• Git Diff: \(gitDiffTokenCountString)")
         }
@@ -1043,7 +925,7 @@ class TokenCountingViewModel: ObservableObject {
         }
 
         // Add other components like prompt text, instructions, etc.
-        let otherTokens = totalTokenCount - totalTokenCountFilesOnly - codeMapTokenCount - gitDiffTokenCount - treeTokens
+        let otherTokens = totalTokenCount - totalTokenCountFilesOnly - gitDiffTokenCount - treeTokens
         if otherTokens > 0 {
             parts.append("• Other: \(String(format: "%.2fk", Double(otherTokens) / 1000.0))")
         }
@@ -1065,19 +947,13 @@ class TokenCountingViewModel: ObservableObject {
 
     private func handleFileSystemTopologyChanged() {
         // Immediately clear caches used by UI previews so we don't show stale data
-        scannedLanguages = []
-        codeMapContent = ""
-        codemapPresentation = .empty
         lastPublishedEntryMetricsSnapshot = .empty
-        lastPublishedCodeMapUsage = nil
         lastPublishedFilePathDisplay = nil
         fileTreeContent = ""
-        codeMapFileCount = 0
-        codeMapTokenCount = 0
         lastFileTreeTokens = 0
 
         // Mark heavy recomputation so totals and tree are rebuilt by the dirty debounce scheduler.
-        let heavy: DirtyKind = [.selection, .fileTree, .codeMap, .settings]
+        let heavy: DirtyKind = [.selection, .fileTree, .settings]
         markDirty(heavy)
     }
 }

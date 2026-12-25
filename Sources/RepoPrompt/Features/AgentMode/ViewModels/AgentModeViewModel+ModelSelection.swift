@@ -450,6 +450,9 @@ extension AgentModeViewModel {
                     guard let self, sessions[session.tabID] === session else { return }
                     finishWithdrawnComposerSubmission(session: session, attemptID: attemptID)
                 },
+                steerReady: { [weak self] session in
+                    self?.sendReadyMessages(in: session, mayInterrupt: false)
+                },
                 binding: { [weak self] session in
                     guard let self, sessions[session.tabID] === session else { return }
                     updateBindingsFromSession(session)
@@ -645,10 +648,6 @@ extension AgentModeViewModel {
         promptManager?.apiSettingsViewModel?.agentModeAvailabilityContext ?? .current
     }
 
-    var modelRouterAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        promptManager?.apiSettingsViewModel?.modelRouterAvailabilityContext ?? .current
-    }
-
     var hasAvailableAgentProviders: Bool {
         !availableAgents.isEmpty
     }
@@ -668,6 +667,7 @@ extension AgentModeViewModel {
     }
 
     func unavailableAgentMessage(for agent: AgentProviderKind) -> String {
+        if let message = agent.switchedOffMessage { return message }
         if hasAvailableAgentProviders {
             return "\(agent.displayName) is not connected. Fork or start a new chat to switch providers, or connect it in Settings."
         }

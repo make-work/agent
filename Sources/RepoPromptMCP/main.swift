@@ -19,6 +19,11 @@ signal(SIGPIPE, SIG_IGN)
 /// Parse CLI mode
 let mode = parseCLIMode()
 
+if case .missingCommand = mode {
+    reportMissingCommand()
+    exit(2)
+}
+
 /// Held until the process exits.
 let profileAdmission = admitMCPCLIProcess()
 
@@ -65,7 +70,6 @@ if case .proxy = mode {
         Quick start:
           __RPCE_CLI__ -l                    # List available tools
           __RPCE_CLI__ -e 'tree'             # Execute a command
-          __RPCE_CLI__ -i                    # Interactive REPL
           __RPCE_CLI__ --help                # Full help
 
         """.replacingOccurrences(of: "__RPCE_CLI__", with: cliDisplayCommand())
@@ -137,11 +141,7 @@ case .proxy:
         fatalError("Headless direct service exits before app service composition")
     }
     service = MCPService()
-case let .interactive(options):
-    service = InteractiveMCPService(options: options, logger: log)
-case let .exec(options):
-    service = ExecMCPService(options: options, logger: log)
-case .policyAdministration, .agentsMapSend, .externalClientSend, .operatorPresence:
+case .exec, .missingCommand, .policyAdministration, .agentsMapSend, .externalClientSend, .operatorPresence:
     fatalError("Dedicated commands exit before service composition")
 }
 
@@ -163,29 +163,15 @@ do {
 } catch let err as CLIRuntimeError {
     handleRuntimeError(err)
 } catch let err as InteractiveSessionError {
-    // Handle interactive mode errors
     fputs("RepoPrompt MCP: \(err.description)\n", stderr)
     exit(MCPCLIExitCode.connectionFailed.rawValue)
-} catch let err as ExecError {
-    // Handle exec mode errors
-    switch err {
-    case .commandFailed:
-        exit(ExecExitCode.commandFailed.rawValue)
-    case let .scriptNotFound(path):
-        fputs("RepoPrompt MCP: Script not found: \(path)\n", stderr)
-        exit(ExecExitCode.scriptNotFound.rawValue)
-    case let .scriptReadError(underlying):
-        fputs("RepoPrompt MCP: Failed to read script: \(underlying)\n", stderr)
-        exit(ExecExitCode.scriptNotFound.rawValue)
-    }
 } catch {
     // ServiceLifecycle throws "A service has finished unexpectedly" when a service
-    // completes normally (e.g., --list-tools). Treat this as success for interactive mode.
+    // completes normally. Treat this as success.
     let errorDesc = String(describing: error)
     if errorDesc.contains("service has finished unexpectedly") ||
         errorDesc.contains("ServiceGroupError")
     {
-        // Service completed normally - this is expected for single-shot commands
         exit(MCPCLIExitCode.ok.rawValue)
     }
 

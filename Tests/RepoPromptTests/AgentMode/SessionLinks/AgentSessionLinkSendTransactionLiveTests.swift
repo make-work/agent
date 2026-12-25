@@ -1218,7 +1218,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         acpProvider: AgentSessionLinkCapturingACPProvider? = nil,
         claudeSendFailure: NativeAgentRuntimeControllerError? = nil,
         claudeSupportsPhysicalSend: Bool = false,
-        claudeOnStartOrResume: @escaping @Sendable () async -> Void = {}
+        claudeOnStartOrResume: @escaping @Sendable () async -> Void = {},
+        windowID: Int = 1
     ) throws -> Fixture {
         let events = LiveSendEventLog()
         let codexEvents = LifecycleRecorder()
@@ -1256,7 +1257,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         manager.activeWorkspace = workspace
 
         let viewModel = AgentModeViewModel(
-            testWindowID: 1,
+            testWindowID: windowID,
             testWorkspacePath: FileManager.default.currentDirectoryPath,
             codexControllerFactory: { _, _, _, _, _, _ in
                 events.record(.providerControllerCreated)
@@ -1493,10 +1494,12 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             return XCTFail("Expected first turn to dispatch cleanly, got \(firstReply)")
         }
         XCTAssertEqual(firstStatus, .sent)
+        // Run ownership clears before terminal publication finishes. A second send is still busy during that gap.
         try await AsyncTestWait.waitUntil("First Antigravity turn completed and released run ownership", timeout: 4) {
             fixture.session.runState == .completed
                 && fixture.session.activeRunOwnership == nil
                 && fixture.session.agentTask == nil
+                && !fixture.session.terminalCommitInProgress
         }
         let reusedController = try XCTUnwrap(fixture.session.acpController)
 
@@ -1523,6 +1526,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             fixture.session.runState == .completed
                 && fixture.session.activeRunOwnership == nil
                 && fixture.session.agentTask == nil
+                && !fixture.session.terminalCommitInProgress
         }
         await model.runService.cancelRun(tabID: fixture.tabID, session: fixture.session, completion: .terminalTeardownCompleted)
         await reusedController.shutdown()
@@ -2594,6 +2598,76 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertTrue(fixture2.session.items.isEmpty)
     }
 
+    /// Holds a run at its routing lease when `hold` is given; otherwise it is routed at once.
+    private func installRoutedClaudeRunService(_ fixture: Fixture, hold: TestReleaseFence? = nil) {
+        fixture.viewModel.test_initializeRunService(
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+                await hold?.enterAndWait()
+                if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+            },
+            expectedPIDPolicyArmer: { _ in true }
+        )
+        let connectionID = UUID()
+        let endpoint = fixture.candidate.domainEndpoint
+        fixture.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
+            guard windowID == endpoint.windowID, tabID == endpoint.tabID else { return nil }
+            return .init(
+                runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
+                routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+            )
+        }
+        fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, tabID in
+            token.connectionID == connectionID && tabID == endpoint.tabID
+        }
+    }
+
+    /// A compaction that has started but still waits for its routing lease goes no further once its
+    /// link is removed.
+    func testRemovingLinkWhileAStartedClaudeCompactionWaitsSendsNothing() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        defer { settings.setAutomaticLinkTurnLimit(previousLimit, commit: false) }
+
+        for removesLink in [false, true] {
+            let observer = try makeFixture(windowID: 2)
+            observer.session.runState = .running
+            let fixture = try makeFixture(claudeSupportsPhysicalSend: true)
+            let session = fixture.session
+            let hold = TestReleaseFence(name: "Claude routing lease")
+            defer { hold.release() }
+            installRoutedClaudeRunService(fixture, hold: hold)
+            session.providerSessionID = "live-send-stub"
+            let linked = try await LiveWindowEndpointHost.link(
+                observer: (observer.viewModel, observer.tabID),
+                target: (fixture.viewModel, fixture.tabID),
+                operation: .monitorCompact
+            )
+            let outcome = await linked.bridge.compact(target: linked.target, idempotencyKey: "waiting")
+            guard case let .receipt(receipt) = outcome else { return XCTFail("Compaction must start: \(outcome)") }
+            XCTAssertEqual(receipt.deliveryState, .runStarted)
+            let run = try XCTUnwrap(session.agentTask)
+            let waiting = await hold.waitUntilEntered()
+            XCTAssertTrue(waiting)
+
+            if removesLink { await linked.removeLink() }
+            hold.release()
+
+            if removesLink {
+                await run.value
+                XCTAssertFalse(fixture.events.contains(.providerMessageSent))
+                XCTAssertFalse(session.runState.isActive, "The chat is free again")
+            } else {
+                try await AsyncTestWait.waitUntil("linked compaction reaches the provider") {
+                    fixture.events.contains(.providerMessageSent)
+                }
+                await fixture.viewModel.runService.cancelRun(
+                    tabID: fixture.tabID, session: session, completion: .terminalTeardownCompleted
+                )
+            }
+        }
+    }
+
     func testRealCompactPropagatesTurnBudgetRefusalsAndWithholdsUncheckedStartup() async throws {
         let settings = GlobalSettingsStore.shared
         let previousLimit = settings.automaticLinkTurnLimit()
@@ -2625,29 +2699,6 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             XCTAssertEqual(outcome, .blocked(expected.refusal))
             XCTAssertTrue(fixture.session.items.isEmpty)
             XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
-        }
-
-        /// 2. Enabling turn limit POST-flush inside Claude's async startup task (after recorder acceptance
-        ///    and lease acquire, at `.providerInitializationStarted`) withholds the `/compact` write cleanly.
-        func installRoutedClaudeRunService(_ fixture: Fixture) {
-            fixture.viewModel.test_initializeRunService(
-                connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
-                    if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
-                },
-                expectedPIDPolicyArmer: { _ in true }
-            )
-            let connectionID = UUID()
-            let endpoint = fixture.candidate.domainEndpoint
-            fixture.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
-                guard windowID == endpoint.windowID, tabID == endpoint.tabID else { return nil }
-                return .init(
-                    runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
-                    routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
-                )
-            }
-            fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, tabID in
-                token.connectionID == connectionID && tabID == endpoint.tabID
-            }
         }
 
         // 2. Enabling turn limit POST-flush inside `sendClaudeNativeMessage` during controller

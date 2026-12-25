@@ -58,10 +58,6 @@ package enum ClaudeCoordinatorPolicy {
         "RepoPrompt MCP failed to initialize for Claude (session \(sessionID ?? "unknown"))."
     }
 
-    package static func isRouteVerificationFailure(_ message: String) -> Bool {
-        message.contains(routeVerificationFailureMarkerPrefix)
-    }
-
     package static func shouldRetryFreshStartWithoutResume(
         after error: Error,
         existingSessionID: String?

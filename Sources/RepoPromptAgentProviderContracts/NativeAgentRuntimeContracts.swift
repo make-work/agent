@@ -57,10 +57,6 @@ package protocol NativeAgentRuntimeControlling: Actor {
     func applyModelAndEffort(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?) async throws
     /// Unlike the legacy live-update helper, this proves the complete requested configuration.
     func applyModelAndEffortWithProof(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?) async throws -> NativeAgentRuntimeConfigurationApplication
-    /// Begins fallback only if the failed application is still current, consuming its intent.
-    func applyModelAndEffortWithProof(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?, replacingFailure: NativeAgentRuntimeConfigurationFailure) async throws -> NativeAgentRuntimeConfigurationApplication
-    /// Turn-scoped Auto application; fallback consumes only a still-current failure token.
-    func applyModelAndEffortForTurn(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?, replacingFailure: NativeAgentRuntimeConfigurationFailure?) async throws -> NativeAgentRuntimeTurnConfigurationOutcome
     func sendUserMessage(_ text: String, configuration: NativeAgentRuntimeConfigurationProof) async throws -> UUID
     func sendUserMessage(
         _ text: String,
@@ -136,19 +132,6 @@ package extension NativeAgentRuntimeControlling {
     /// an old no-op fake must not accidentally certify provider application.
     func applyModelAndEffortWithProof(model _: String?, effortLevel _: NativeAgentRuntimeEffortLevel?) async throws -> NativeAgentRuntimeConfigurationApplication {
         .notReady
-    }
-
-    /// A runtime without atomic failure-token validation must not recertify an older turn.
-    func applyModelAndEffortWithProof(model _: String?, effortLevel _: NativeAgentRuntimeEffortLevel?, replacingFailure _: NativeAgentRuntimeConfigurationFailure) async throws -> NativeAgentRuntimeConfigurationApplication {
-        .superseded
-    }
-
-    /// Runtimes must implement failure-token ownership to support conditional fallback.
-    /// A legacy Void update alone cannot authorize restoring a failed turn's configuration.
-    func applyModelAndEffortForTurn(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?, replacingFailure: NativeAgentRuntimeConfigurationFailure?) async throws -> NativeAgentRuntimeTurnConfigurationOutcome {
-        guard replacingFailure == nil else { return .superseded }
-        try await applyModelAndEffort(model: model, effortLevel: effortLevel)
-        return .applied
     }
 
     var supportsCooperativeSteering: Bool {

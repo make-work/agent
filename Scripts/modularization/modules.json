@@ -40,7 +40,6 @@
         "Cuchardet",
         "UniversalCharsetDetection",
         "RepoPromptC",
-        "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
         "RepoPromptAgentRuntime",
         "RepoPromptFoundation",
@@ -67,27 +66,6 @@
     "RepoPromptC": {
       "source_root": "Sources/RepoPromptC",
       "allowed_dependencies": []
-    },
-    "RepoPromptCodeMapCore": {
-      "source_root": "Sources/RepoPromptCodeMapCore",
-      "allowed_dependencies": [
-        "RepoPromptRegexCore",
-        "TreeSitterScannerSupport"
-      ],
-      "test_target": "RepoPromptCodeMapCoreTests",
-      "app_free_tests": true
-    },
-    "RepoPromptCodeMapCoreTests": {
-      "source_root": "Tests/RepoPromptCodeMapCoreTests",
-      "allowed_dependencies": [
-        "RepoPromptCodeMapCore"
-      ]
-    },
-    "RepoPromptCodeMapPublicAPITests": {
-      "source_root": "Tests/RepoPromptCodeMapPublicAPITests",
-      "allowed_dependencies": [
-        "RepoPromptCodeMapCore"
-      ]
     },
     "RepoPromptClaudeCompatibleProvider": {
       "source_root": "Packages/RepoPromptAgentProviders/Sources/RepoPromptClaudeCompatibleProvider",
@@ -204,7 +182,6 @@
       "allowed_dependencies": [
         "RepoPromptAIContracts",
         "RepoPromptC",
-        "RepoPromptCodeMapCore",
         "RepoPromptShared",
         "RepoPromptWorkspaceCore"
       ],
@@ -221,7 +198,6 @@
     "RepoPromptFoundation": {
       "source_root": "Sources/RepoPromptFoundation",
       "allowed_dependencies": [
-        "RepoPromptCodeMapCore",
         "RepoPromptWorkspaceCore"
       ],
       "test_target": "RepoPromptFoundationTests",
@@ -261,7 +237,6 @@
       "source_root": "Sources/RepoPromptMCPCore",
       "allowed_dependencies": [
         "RepoPromptC",
-        "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
         "RepoPromptProcess",
         "RepoPromptShared",
@@ -348,7 +323,6 @@
       "source_root": "Sources/RepoPromptPersistence",
       "allowed_dependencies": [
         "RepoPromptC",
-        "RepoPromptCodeMapCore",
         "RepoPromptFileSystem",
         "RepoPromptVCS",
         "RepoPromptShared"
@@ -360,7 +334,6 @@
       "source_root": "Tests/RepoPromptPersistenceTests",
       "allowed_dependencies": [
         "RepoPromptPersistence",
-        "RepoPromptCodeMapCore",
         "RepoPromptFoundation",
         "RepoPromptFileSystem",
         "RepoPromptVCS"
@@ -403,12 +376,6 @@
       "source_root": "Tests/RepoPromptTestSupport",
       "allowed_dependencies": []
     },
-    "RepoPromptSentryTests": {
-      "source_root": "Tests/RepoPromptSentryTests",
-      "allowed_dependencies": [
-        "RepoPromptApp"
-      ]
-    },
     "RepoPromptTests": {
       "source_root": "Tests/RepoPromptTests",
       "allowed_dependencies": [
@@ -419,7 +386,6 @@
         "RepoPromptCodexProvider",
         "RepoPromptAIContracts",
         "RepoPromptApp",
-        "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
         "RepoPromptAgentRuntime",
         "RepoPromptFoundation",
@@ -460,10 +426,6 @@
       "source_root": "Vendor/Sparkle/Sparkle.xcframework",
       "allowed_dependencies": []
     },
-    "TreeSitterScannerSupport": {
-      "source_root": "Sources/TreeSitterScannerSupport",
-      "allowed_dependencies": []
-    },
     "RepoPromptFileSystemTests": {
       "source_root": "Tests/RepoPromptFileSystemTests",
       "allowed_dependencies": [
@@ -493,7 +455,6 @@
       "source_root": "Sources/RepoPromptWorkspaceContext",
       "allowed_dependencies": [
         "RepoPromptC",
-        "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
         "RepoPromptFileSystem",
         "RepoPromptFoundation",
@@ -512,7 +473,6 @@
       "source_root": "Tests/RepoPromptWorkspaceContextTestSupport",
       "allowed_dependencies": [
         "RepoPromptWorkspaceContext",
-        "RepoPromptCodeMapCore",
         "RepoPromptFileSystem",
         "RepoPromptFoundation",
         "RepoPromptPersistence",
@@ -524,7 +484,6 @@
       "allowed_dependencies": [
         "RepoPromptWorkspaceContext",
         "RepoPromptWorkspaceContextTestSupport",
-        "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
         "RepoPromptFileSystem",
         "RepoPromptFoundation",
@@ -905,12 +864,6 @@
         "Sources/RepoPrompt/Infrastructure/Utilities"
       ]
     },
-    "InstrumentationTelemetryModel": {
-      "owner": "RepoPromptInstrumentation",
-      "former_app_files": [
-        "Sources/RepoPrompt/Infrastructure/Telemetry/SentryTelemetryModel.swift"
-      ]
-    },
     "Process": {
       "owner": "RepoPromptProcess",
       "former_app_roots": [
@@ -1037,11 +990,6 @@
         "Sources/RepoPrompt/Infrastructure/Persistence/CodeMapArtifacts/CodeMapV6CacheDeletionScheduler.swift",
         "Sources/RepoPrompt/Infrastructure/Persistence/CodeMapArtifacts/GitBlobCodeMapLocatorModels.swift",
         "Sources/RepoPrompt/Infrastructure/Persistence/CodeMapArtifacts/GitBlobCodeMapLocatorStore.swift",
-        "Sources/RepoPrompt/Infrastructure/Persistence/DurableArtifacts/DurableArtifactGarbageCollector.swift",
-        "Sources/RepoPrompt/Infrastructure/Persistence/DurableArtifacts/DurableArtifactInstallationIdentity.swift",
-        "Sources/RepoPrompt/Infrastructure/Persistence/DurableArtifacts/DurableArtifactLease.swift",
-        "Sources/RepoPrompt/Infrastructure/Persistence/DurableArtifacts/DurableArtifactSecureIO.swift",
-        "Sources/RepoPrompt/Infrastructure/Persistence/DurableArtifacts/DurableArtifactStore.swift",
         "Sources/RepoPrompt/Features/CodeMap/Models/CodeMapSelectionGraphContribution.swift"
       ]
     },

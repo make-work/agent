@@ -3168,7 +3168,7 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
                 workspaceManager: state.workspaceManager, windowID: state.windowID
             ),
             agentModeVM: state.agentModeViewModel, sidebarUI: state.agentModeViewModel.ui.sessionSidebar,
-            promptManager: state.promptManager, apiSettingsVM: state.apiSettingsViewModel,
+            promptManager: state.promptManager,
             currentTabID: tabID, onManageWorkspaces: {}, onNewSession: {}
         )
     }
@@ -3284,7 +3284,7 @@ final class StableMenuDeferredPresentationTests: XCTestCase {
     }
 
     /// Posts a main-queue block that sets the returned flag — the same path MainActor
-    /// jobs and Sentry's hang probe take.
+    /// jobs take.
     private func postMainQueueSentinel() -> Flag {
         let flag = Flag()
         DispatchQueue.main.async {

@@ -1,6 +1,7 @@
 import Foundation
 import Logging
 import MCP
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -68,7 +69,7 @@ final class MCPHostRouteResources {
         let policyID: UUID?
     }
 
-    let identity: MCPHostRouteIdentity
+    nonisolated let identity: MCPHostRouteIdentity
     let coordinator: DomainRoutingCoordinator?
     private let domainRuntime: MCPDomainRuntime
     private let logger = Logger(label: "com.repoprompt.mcp.host-route")
@@ -77,15 +78,30 @@ final class MCPHostRouteResources {
     let toolExecutionRuntime = MCPToolExecutionRuntime()
     var readFileAutoSelectionCoordinator: MCPReadFileAutoSelectionCoordinator?
     private var ownerLifetime: MCPRunRouteBindings.OwnerLifetime?
-    private(set) var isClosing = false {
-        willSet { if newValue { runRouteBindings.withdrawStartupCatalog() } }
+    /// What every tool call checks before it runs. Written on the main actor, read from any thread.
+    private struct Admission {
+        var isClosing = false
+        var descriptor: DomainWindowDescriptor?
+        var catalogHandle: MCPDomainToolRegistrationHandle?
     }
 
-    var descriptor: DomainWindowDescriptor? {
-        willSet {
+    private nonisolated let admission = OSAllocatedUnfairLock(initialState: Admission())
+
+    private(set) nonisolated var isClosing: Bool {
+        get { admission.withLock { $0.isClosing } }
+        set {
+            if newValue { runRouteBindings.withdrawStartupCatalog() }
+            admission.withLock { $0.isClosing = newValue }
+        }
+    }
+
+    nonisolated var descriptor: DomainWindowDescriptor? {
+        get { admission.withLock { $0.descriptor } }
+        set {
             if newValue?.generation != descriptor?.generation || newValue?.isClosing == true {
                 runRouteBindings.withdrawStartupCatalog()
             }
+            admission.withLock { $0.descriptor = newValue }
         }
     }
 
@@ -122,8 +138,12 @@ final class MCPHostRouteResources {
     private var registrationTask: Task<DomainWindowDescriptor?, Never>?
     private var closeTask: Task<Void, Never>?
     private var catalogTransitionTail: Task<Void, Never>?
-    private(set) var catalogHandle: MCPDomainToolRegistrationHandle? {
-        willSet { runRouteBindings.withdrawStartupCatalog() }
+    private(set) nonisolated var catalogHandle: MCPDomainToolRegistrationHandle? {
+        get { admission.withLock { $0.catalogHandle } }
+        set {
+            runRouteBindings.withdrawStartupCatalog()
+            admission.withLock { $0.catalogHandle = newValue }
+        }
     }
 
     private var catalog: MCPAppToolCatalogRegistration?
@@ -271,6 +291,9 @@ final class MCPHostRouteResources {
     var historyWorkspaceLocations: HistoryWorkspaceLocationResolver {
         .init(workspaceStore: { [domainRuntime] in domainRuntime.workspaceStore })
     }
+
+    /// Built on the first `history` call, then kept because its scanner caches.
+    private(set) lazy var historyProvider = MCPHistoryToolProvider(workspaceLocations: historyWorkspaceLocations)
 
     func retainContextCleanupOwner(_ owner: AnyObject) -> Bool {
         guard contextCleanupOwner == nil || contextCleanupOwner === owner else { return false }
@@ -662,7 +685,7 @@ final class MCPHostRouteResources {
         return catalogRouteToolSupport ?? .none
     }
 
-    func hasActiveCatalog() async -> Bool {
+    nonisolated func hasActiveCatalog() async -> Bool {
         guard let handle = catalogHandle else { return false }
         return await domainRuntime.toolRegistry.isActive(handle)
     }

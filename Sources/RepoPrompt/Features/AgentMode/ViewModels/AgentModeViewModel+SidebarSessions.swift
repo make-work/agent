@@ -31,13 +31,6 @@ extension AgentModeViewModel {
         let sessionIDByStashedTabID: [UUID: UUID]
     }
 
-    struct ArchivedHUDSessionDescriptor {
-        let stashedTab: StashedTab
-        let entry: AgentSessionIndexEntry?
-        let dateInfo: SidebarSessionDateInfo
-        let searchFields: AgentSessionSearchFields
-    }
-
     private struct ArchivedSidebarSessionMetadata {
         let dateInfoByStashedTabID: [UUID: SidebarSessionDateInfo]
         let sessionIDByStashedTabID: [UUID: UUID]
@@ -148,31 +141,6 @@ extension AgentModeViewModel {
 
     func archivedSessionDateInfo(for stashedTab: StashedTab) -> SidebarSessionDateInfo {
         archivedSessionDateInfo(for: stashedTab, lookup: archivedSidebarSessionLookup())
-    }
-
-    func archivedHUDSessionDescriptors(_ stashedTabs: [StashedTab]) -> [ArchivedHUDSessionDescriptor] {
-        let lookup = archivedSidebarSessionLookup()
-        let filteredTabs = filteredArchivedSessionTabs(
-            stashedTabs,
-            searchText: nil,
-            lookup: lookup
-        )
-        let dateInfoByID = archivedSessionDateInfoByID(for: filteredTabs, lookup: lookup)
-        let sortedTabs = sortedFilteredArchivedSessionTabs(
-            filteredTabs,
-            diagnosticInputStashedCount: stashedTabs.count,
-            diagnosticSearchActive: false,
-            dateInfoByID: dateInfoByID
-        )
-        return sortedTabs.map { stashedTab in
-            let entry = archivedSidebarEntry(for: stashedTab, lookup: lookup)
-            return ArchivedHUDSessionDescriptor(
-                stashedTab: stashedTab,
-                entry: entry,
-                dateInfo: dateInfoByID[stashedTab.id] ?? archivedSessionDateInfo(for: stashedTab, lookup: lookup),
-                searchFields: archivedSidebarSearchFields(for: stashedTab, entry: entry)
-            )
-        }
     }
 
     private func archivedSessionDateInfo(
@@ -414,8 +382,11 @@ extension AgentModeViewModel {
 
     /// Session-linked sidebar data source for runtime behavior and navigation.
     /// Include foreground Agent drafts alongside bound sessions, keeping ordinary compose tabs hidden.
-    func sidebarSessions(for tabs: [ComposeTabState]) -> [SidebarSession] {
-        buildSidebarSessions(
+    /// A view body passes `whileDrawing: true`, because finishing the comparison publishes. It shows
+    /// the rows compared last, and the comparison redraws it.
+    func sidebarSessions(for tabs: [ComposeTabState], whileDrawing: Bool = false) -> [SidebarSession] {
+        if !whileDrawing { ui.screenUpdates.finish(.sidebarRows) }
+        return buildSidebarSessions(
             for: tabs,
             workspaceID: workspaceManager?.activeWorkspaceID,
             includeComposeTabsWithoutAgentSessions: false
@@ -424,7 +395,8 @@ extension AgentModeViewModel {
 
     /// Presentation data source for the active Agent Chats list.
     func agentChatsSidebarSessions(for tabs: [ComposeTabState]) -> [SidebarSession] {
-        buildSidebarSessions(
+        ui.screenUpdates.finish(.sidebarRows)
+        return buildSidebarSessions(
             for: tabs,
             workspaceID: workspaceManager?.activeWorkspaceID,
             includeComposeTabsWithoutAgentSessions: true
@@ -563,7 +535,7 @@ extension AgentModeViewModel {
         diagnosticSource _: String? = nil
     ) -> [AgentSidebarThreadKey] {
         guard searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
-        let canonicalRows = sidebarSessions(for: tabs)
+        let canonicalRows = sidebarSessions(for: tabs, whileDrawing: true)
         guard !canonicalRows.isEmpty else { return [] }
         let tab = ui.sessionSidebar.snapshot.sidebarTab
         if tab == .overseers {
@@ -1249,12 +1221,12 @@ extension AgentModeViewModel {
         let requestedUnpinnedCount = max(0, visibleSessionCount ?? sessionSidebarVisibleSessionCount)
         // Pins and their required visible ancestors are exempt from the ordinary-row page cap.
         #if DEBUG
-            let requestedVisibleCount = Self.sidebarPageRows(
+            let requestedVisibleCount = AgentSidebarSessionPaging.pageRows(
                 containingUnpinned: requestedUnpinnedCount, in: filteredSessions
             ).count
         #endif
         let activeIndex = currentTabID.flatMap { tabID in filteredSessions.firstIndex { $0.tabID == tabID } }
-        let result = Self.sidebarPageRows(
+        let result = AgentSidebarSessionPaging.pageRows(
             containingUnpinned: requestedUnpinnedCount, in: filteredSessions, throughIndex: activeIndex
         ).count
         #if DEBUG
@@ -1272,40 +1244,6 @@ extension AgentModeViewModel {
             )
         #endif
         return result
-    }
-
-    /// Page ordinary rows independently from pins and their required visible ancestors. A prefix
-    /// cannot do this: ordinary siblings can exhaust it before the next pin-bearing thread.
-    /// Flattened depths already account for missing parents and cycles promoted to roots.
-    private static func sidebarPageRows(
-        containingUnpinned unpinnedLimit: Int,
-        in rows: [SidebarSession],
-        throughIndex: Int? = nil
-    ) -> [SidebarSession] {
-        var parentIndexByIndex = [Int?](repeating: nil, count: rows.count)
-        var stack: [Int] = []
-        for index in rows.indices {
-            while let parent = stack.last, rows[parent].depth >= rows[index].depth {
-                stack.removeLast()
-            }
-            parentIndexByIndex[index] = stack.last
-            stack.append(index)
-        }
-        var pinBearing = rows.map(\.isPinned)
-        for index in rows.indices.reversed() where pinBearing[index] {
-            if let parent = parentIndexByIndex[index] {
-                pinBearing[parent] = true
-            }
-        }
-
-        var unpinnedSeen = 0
-        return rows.indices.compactMap { index in
-            if !pinBearing[index] {
-                guard unpinnedSeen < unpinnedLimit || index <= (throughIndex ?? -1) else { return nil }
-                unpinnedSeen += 1
-            }
-            return rows[index]
-        }
     }
 
     func effectiveSidebarVisibleSessionCount(
@@ -1334,7 +1272,7 @@ extension AgentModeViewModel {
         // The Overseers tab is small and grouped; paging would split children from their overseer.
         guard ui.sessionSidebar.snapshot.sidebarTab != .overseers else { return filteredSessions }
         let activeIndex = currentTabID.flatMap { tabID in filteredSessions.firstIndex { $0.tabID == tabID } }
-        return Self.sidebarPageRows(
+        return AgentSidebarSessionPaging.pageRows(
             containingUnpinned: max(0, visibleSessionCount ?? sessionSidebarVisibleSessionCount),
             in: filteredSessions, throughIndex: activeIndex
         )

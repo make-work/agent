@@ -137,7 +137,6 @@ package struct AgentDirectRunStartOptions: Equatable {
     package var externalInputFence: AgentDispatchFence?
     /// Positive, exact retained-row candidate; absent for every non-composer producer.
     package var localComposerCandidate: UUID?
-    package var autoEffortSelection: AutoEffortTurnSelection?
     /// Exact row appended by this submission, never inferred from transcript history.
     /// Auto-wake and maintenance producers append no user row and leave this absent.
     package var initialUserItemID: UUID?
@@ -156,7 +155,6 @@ package struct AgentDirectRunStartOptions: Equatable {
         stopFence: AgentRunStartStopFence? = nil,
         externalInputFence: AgentDispatchFence? = nil,
         localComposerCandidate: UUID? = nil,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         initialUserItemID: UUID? = nil,
         restorationDraftText: String? = nil,
         requiresCompleteTaggedFiles: Bool = false
@@ -170,7 +168,6 @@ package struct AgentDirectRunStartOptions: Equatable {
         self.stopFence = stopFence
         self.externalInputFence = externalInputFence
         self.localComposerCandidate = localComposerCandidate
-        self.autoEffortSelection = autoEffortSelection
         self.initialUserItemID = initialUserItemID
         self.restorationDraftText = restorationDraftText
         self.requiresCompleteTaggedFiles = requiresCompleteTaggedFiles
@@ -325,6 +322,31 @@ package final class AgentRunDispatchObservation {
     }
 }
 
+/// Who gives a run's first message back when nothing was written to the provider.
+package enum AgentRefusedInputOwner {
+    case run
+    /// The caller, if the run is refused before it starts. The run itself after that.
+    case callerUntilStarted
+    case caller
+}
+
+/// A run's first message, until something is written to the provider.
+@MainActor
+package struct AgentRunOpeningInput {
+    package let rowID: UUID
+    package let peer: AgentPeerInputOrigin?
+    package let typedText: String?
+
+    /// Create it while the send that typed the message still holds its claim.
+    package init?(rowID: UUID?, session: AgentTabSession, startOutcome: AgentRunStartOutcomeRecorder?) {
+        guard let rowID, startOutcome?.refusedInputOwner != .caller,
+              session.items.last(where: { $0.id == rowID })?.hasNonLocalProvenance == false else { return nil }
+        self.rowID = rowID
+        peer = session.peerOrigin(ofRow: rowID)
+        typedText = session.typedText(ofRow: rowID)
+    }
+}
+
 /// Provider-neutral record of whether a run reached its provider pipeline.
 ///
 /// Defaults to `.startFailed` on purpose: a path that returns without recording is a path nobody
@@ -370,11 +392,19 @@ package final class AgentRunStartOutcomeRecorder {
     package var acpInitialDelivery: AgentACPSteeringAttemptLedger.InitialDelivery?
     package var dispatchObservation: AgentRunDispatchObservation?
 
+    package var refusedInputOwner = AgentRefusedInputOwner.run
+    /// The refused start already gave the message back, so the caller must not do it again.
+    package var returnedInput = false
+
     package private(set) var hasRecordedOutcome = false
     package private(set) var outcome: Outcome = .startFailed(message: nil) {
         didSet { hasRecordedOutcome = true }
     }
 
+    /// The composer takes this message back if it is refused before sending, and shows the reason.
+    /// The runner then reports the reason here instead of adding an error row to the chat. It also leaves
+    /// marking the row as composer input to the composer, which can only remove an unchanged row.
+    package var returnsUnsentMessage = false
     package var recoverUnwrittenProviderSwitch: (@MainActor (AgentSessionLinkPromptDispatchID) async -> Void)?
     package var recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)?
 

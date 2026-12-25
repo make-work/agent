@@ -80,6 +80,11 @@ struct AgentQueuedComposerStrip: View, Equatable {
                     .background(Color.secondary.opacity(0.12), in: Capsule())
             }
 
+            Text(item.sendsWhenReady ? "Sends when ready" : "After this turn")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+
             Button {
                 onPromoteNow(item.id)
             } label: {

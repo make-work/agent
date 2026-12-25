@@ -129,11 +129,17 @@ class WindowStatesManager: ObservableObject {
     /// credentials and availability services out of ordinary window/test setup.
     lazy var remoteGatewayController = RemoteGatewayController()
 
-    /// App-global bundled router registry plus shared backend credential/readiness authorities.
-    let modelRouterRuntime = AgentTaskRouterRuntime()
-
     /// Default-off, app-scoped usage observers; construction starts no provider process.
     let providerQuotaRuntime = ProviderQuotaRuntime()
+
+    /// One key cache for every window. Weak, so keys leave memory with the last window.
+    private weak var sharedKeyManager: KeyManager?
+    var keyManager: KeyManager {
+        if let sharedKeyManager { return sharedKeyManager }
+        let created = KeyManager()
+        sharedKeyManager = created
+        return created
+    }
 
     /// Serializes workspace activation and deletion claims across every app window.
     let workspaceActivityCoordinator = WorkspaceActivityCoordinator()
@@ -141,7 +147,9 @@ class WindowStatesManager: ObservableObject {
     /// Flag indicating the app is terminating. When true, observation-triggering
     /// operations should be skipped to prevent EXC_BAD_ACCESS crashes during shutdown.
     /// This is checked by views and view models before triggering updates.
-    private(set) var isTerminating = false
+    private(set) var isTerminating = false {
+        didSet { publishRoutingInventory() }
+    }
 
     /// Prevent accidental secondary instances
     let agentRuntimeStore: AgentSessionRuntimeStore
@@ -163,13 +171,13 @@ class WindowStatesManager: ObservableObject {
     ) {
         self.agentRuntimeStore = agentRuntimeStore ?? .shared
         self.touchesProcessWideState = touchesProcessWideState
+        routingInventory = touchesProcessWideState ? .shared : MCPRoutingInventory()
         customOpenMainWindow = openMainWindow
         customDiscardPendingIntent = discardPendingIntent
         customIsOpenerAvailable = isOpenerAvailable
         self.openMainWindowTimeout = openMainWindowTimeout
         windowSessionWriter = WindowSessionDiskWriter(fileURL: windowSessionFileURL, readBytes: windowSessionReadBytes)
         restoreCoordinator = WindowRestoreCoordinator(configuration: restoreConfiguration)
-        modelRouterRuntime.usageBalancer = providerQuotaRuntime.usageAdvisor
         self.launchMigration = launchMigration
         // Until the load starts, nothing else keeps a save from replacing the saved windows.
         if launchMigration.isProtectedChooser { suppressSessionWritesForRun = true }
@@ -182,6 +190,8 @@ class WindowStatesManager: ObservableObject {
         isSyncingRestorePreference = false
 
         configureRestoreCoordinator()
+        restoreCoordinator.onDispatchStateChange = { [weak self] in self?.publishRoutingInventory() }
+        publishRoutingInventory()
 
         if touchesProcessWideState {
             GlobalSettingsStore.shared.objectWillChange
@@ -212,7 +222,6 @@ class WindowStatesManager: ObservableObject {
                     .sink { [weak self] _ in self?.scheduleMCPApprovalHostUpdate() }
                     .store(in: &focusCancellables)
             }
-            operatorPresenceIndex.start(in: self)
             updateKeyboardShortcutsState()
         }
     }
@@ -222,7 +231,9 @@ class WindowStatesManager: ObservableObject {
     // ──────────────────────────────────────────────────────────────
 
     /// Native scenes retain their registration order even when activated out of order.
-    private(set) var sceneHosts: [MainWindowSceneHost] = []
+    private(set) var sceneHosts: [MainWindowSceneHost] = [] {
+        didSet { publishRoutingInventory() }
+    }
 
     var attachedSceneCount: Int {
         sceneHosts.count { !$0.isClosing && $0.placementOwner.nsWindow != nil }
@@ -248,6 +259,7 @@ class WindowStatesManager: ObservableObject {
                 materializedWindows.enumerated().map { ($1.windowID, $0) },
                 uniquingKeysWith: { _, _ in -1 }
             )
+            publishRoutingInventory()
             scheduleMCPApprovalHostUpdate()
         }
     }
@@ -480,6 +492,7 @@ class WindowStatesManager: ObservableObject {
     private let windowSessionWriter: WindowSessionDiskWriter
     let restoreCoordinator: WindowRestoreCoordinator
     private let touchesProcessWideState: Bool
+    let routingInventory: MCPRoutingInventory
     private let customOpenMainWindow: ((MainWindowOpenIntent) throws -> Void)?
     private let customDiscardPendingIntent: ((MainWindowOpenIntent) -> Void)?
     private let customIsOpenerAvailable: (() -> Bool)?
@@ -1442,30 +1455,35 @@ class WindowStatesManager: ObservableObject {
         allWindows.contains { $0.windowID == id }
     }
 
-    /// Check if a window exists and has MCP tools enabled.
-    func hasWindowWithMCPEnabled(_ id: Int) -> Bool {
-        allWindows.contains { $0.windowID == id && $0.mcpServer.windowToolsEnabled }
-    }
-
-    /// Get a window only if it exists and has MCP tools enabled.
-    func mcpEnabledWindow(withID id: Int) -> WindowState? {
-        allWindows.first { $0.windowID == id && $0.mcpServer.windowToolsEnabled }
-    }
-
-    /// Get the first window that has MCP tools enabled.
-    func firstMCPEnabledWindow() -> WindowState? {
-        allWindows.first { $0.mcpServer.windowToolsEnabled }
-    }
-
     /// Get all window IDs that have MCP tools enabled.
     func mcpEnabledWindowIDs() -> [Int] {
         allWindows.filter(\.mcpServer.windowToolsEnabled).map(\.windowID)
     }
 
-    /// Returns window count and multi-window mode status in a single call.
-    func windowCountAndMode() -> (count: Int, isMultiWindowActive: Bool) {
-        let count = routingSceneCount
-        return (count, !routingInventoryComplete || count > 1)
+    /// What tool calls route by. Every change to one of these facts must republish before its
+    /// main-actor turn ends: scenes, closing, focus, restore progress, workspaces and the tools switch.
+    func publishRoutingInventory() {
+        routingInventory.publish(.init(
+            windows: materializedWindows.map { window in
+                let workspaceID = window.workspaceManager.activeWorkspaceID
+                return .init(
+                    windowID: window.windowID,
+                    windowIdentity: ObjectIdentifier(window),
+                    serverIdentity: ObjectIdentifier(window.mcpServer),
+                    workspaces: window.workspaceManager.workspaces,
+                    workspaceID: workspaceID,
+                    workspaceInstanceNumber: workspaceID.flatMap { window.workspaceInstanceNumber(for: $0) },
+                    toolsEnabled: window.mcpServer.windowToolsEnabled,
+                    toolsRequested: window.mcpServer.windowToolsRequested,
+                    isClosing: window.isClosing,
+                    isFocused: window.isCurrentlyFocused,
+                    route: window.mcpServer.routeResources
+                )
+            },
+            sceneCount: routingSceneCount,
+            isComplete: routingInventoryComplete,
+            isTerminating: isTerminating
+        ))
     }
 
     // MARK: - App Termination
@@ -1501,7 +1519,6 @@ class WindowStatesManager: ObservableObject {
             self.resumeWorkspaceLinkRestoreWaitersIfReady()
             _ = (oracleInvocations ?? .shared).beginShutdown()
             self.preparedOversightCleanupTask?.cancel()
-            self.modelRouterRuntime.cancelAll()
             // Cancel any pending focus/workspace change notifications that might trigger updates
             self.cancellablesDuringTermination()
         }
@@ -1722,6 +1739,11 @@ class WindowStatesManager: ObservableObject {
         // One shared two-second host deadline, not a fresh budget for each controller/window.
         // Timed-out producers and their original hosts remain retained by the canonical store.
         _ = await hostShutdown.value
+        // Providers get no longer than that. Unfinished saves do, up to the quit deadline.
+        let saves = store.retainedDrains.map { drain in Task { await drain.scope.persistence.finishSavesForQuit() } }
+        for save in saves {
+            await save.value
+        }
         closingWindowReferences.removeAll { reference in
             guard let window = reference.value else { return true }
             return participatingWindowIdentities.contains(ObjectIdentifier(window))
@@ -1935,10 +1957,6 @@ extension WindowStatesManager: SettingsProviderRuntimeHost {
 
     func applyCodexUsageEnabled(_ enabled: Bool) {
         providerQuotaRuntime.applyCodexUsageEnabled(enabled)
-    }
-
-    func applyUsageDisplayEnabled(_ enabled: Bool) {
-        providerQuotaRuntime.applyUsageDisplayEnabled(enabled)
     }
 
     func applyAntigravityUsageEnabled(_ enabled: Bool) {

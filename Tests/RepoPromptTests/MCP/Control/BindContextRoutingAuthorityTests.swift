@@ -522,7 +522,7 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
     #endif
 
     @MainActor
-    func testDeferredAgentDetailsKeepLiveInventoryAndPassiveBindingWithoutFronting() async throws {
+    func testUndrawnWindowsKeepLiveInventoryAndPassiveBindingWithoutFronting() async throws {
         let owner = WindowStatesManager.makeForTesting(
             windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         )
@@ -570,14 +570,14 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
             XCTAssertEqual(row.tabs.first?.repoPaths, workspace.repoPaths)
             XCTAssertEqual(row.tabs.first?.isActive, true)
             XCTAssertEqual(row.tabs.first?.isBound, scene.state === a.state)
-            XCTAssertTrue(scene.host.presented === scene.state)
-            XCTAssertTrue(scene.host.isAgentDetailDeferred)
+            XCTAssertNil(scene.host.presented)
+            XCTAssertTrue(scene.host.awaitsFirstShow)
             XCTAssertEqual(scene.host.materializationCount, 1)
             XCTAssertEqual(scene.window.fronts + scene.window.restores, 0)
         }
-        a.host.requestAgentDetail()
-        XCTAssertFalse(a.host.isAgentDetailDeferred)
-        XCTAssertTrue(b.host.isAgentDetailDeferred)
+        a.host.requestContent()
+        XCTAssertFalse(a.host.awaitsFirstShow)
+        XCTAssertTrue(b.host.awaitsFirstShow)
         XCTAssertEqual(try inventory(), rows)
         XCTAssertEqual(owner.mcpEnabledWindowIDs(), [a.host.windowID])
     }
@@ -830,7 +830,6 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
                 observedKernelPeerPID: Int(getpid()),
                 clientName: clientName,
                 purpose: .unknown,
-                codeMapsDisabled: true,
                 connectedFD: descriptors[0],
                 parentManager: networkManager
             )

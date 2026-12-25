@@ -27,24 +27,7 @@ enum DevinRuntimeLocator {
         environment: [String: String],
         additionalPathHints: [String] = CLILaunchProfiles.devin.supplementalSearchPaths
     ) -> String? {
-        let resolved = CommandPathResolver.resolve(
-            CLILaunchProfiles.devin.commandName,
-            environment: environment,
-            additionalPaths: additionalPathHints,
-            preferredBasenames: CLILaunchProfiles.devin.preferredBasenames,
-            // Never query the user's shell here; a subprocess is far too expensive for a
-            // property that UI reads during layout.
-            shellLookupMode: .disabled
-        )
-        // `resolve` echoes the bare command back when the search misses.
-        guard resolved.hasPrefix("/"),
-              (resolved as NSString).lastPathComponent
-              .caseInsensitiveCompare(CLILaunchProfiles.devin.commandName) == .orderedSame,
-              CommandPathResolver.launchability(of: resolved) == .launchable
-        else {
-            return nil
-        }
-        return resolved
+        CLILaunchProfiles.devin.installedCommand(environment: environment, additionalPaths: additionalPathHints)
     }
 
     /// Cached process-environment probe used by availability and connection surfaces.

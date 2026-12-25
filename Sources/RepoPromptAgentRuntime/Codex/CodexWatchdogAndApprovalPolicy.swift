@@ -141,7 +141,7 @@ package enum CodexWatchdogPolicy {
             .replacingOccurrences(of: "_", with: "")
             .replacingOccurrences(of: "-", with: "")
         guard normalizedType == "commandexecution" else { return false }
-        return BashToolResultParser.parseLivenessMetadata(raw: raw).isRunning
+        return BashToolResultParser.parseMetadata(raw: raw).isRunning
     }
 
     package static func withCommandExecutionTerminalStatus(raw: String?, status: String) -> String {

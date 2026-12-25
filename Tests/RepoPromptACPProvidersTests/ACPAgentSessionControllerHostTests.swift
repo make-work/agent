@@ -8,6 +8,8 @@ import RepoPromptDomainRuntime
 import RepoPromptProcess
 import XCTest
 
+private let ownServer = RepoPromptMCPServerConfiguration.defaultServerName
+
 private func collectACPEvents(
     _ stream: AsyncStream<NormalizedAgentRuntimeEvent>,
     firstEvent: XCTestExpectation,
@@ -110,9 +112,9 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                     executablePath: "/dev/null", harnessPath: nil, installedRuntime: { nil },
                     prepareSessionHome: { URL(fileURLWithPath: "/dev/null") },
                     toolNames: ACPToolNameResolution(
-                        isRepoPromptServerIdentifier: { $0 == "RepoPromptCE" },
-                        canonicalRepoPromptToolName: { $0 == "mcp__RepoPromptCE__read_file" ? "read_file" : nil },
-                        isRepoPromptToolNameWithServerPrefix: { $0.hasPrefix("mcp__RepoPromptCE__") }
+                        isRepoPromptServerIdentifier: { $0 == ownServer },
+                        canonicalRepoPromptToolName: { $0 == "mcp__\(ownServer)__read_file" ? "read_file" : nil },
+                        isRepoPromptToolNameWithServerPrefix: { $0.hasPrefix("mcp__\(ownServer)__") }
                     )
                 )
             }
@@ -142,7 +144,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         }
 
         private var toolCall: [String: Any] {
-            ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "mcp_RepoPromptCE_read_file", "status": "in_progress"]
+            ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "mcp_\(ownServer)_read_file", "status": "in_progress"]
         }
 
         private func toolUpdate(_ status: String, id: String = "one") -> [String: Any] {
@@ -709,7 +711,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         }
 
         func testHeadlessAntigravityRejectsNativeCallsEvenWithoutApprovalOrVisibleResults() async throws {
-            let call = ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "run_command", "title": "read_file (RepoPromptCE)", "rawInput": "private-input"]
+            let call = ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "run_command", "title": "read_file (\(ownServer))", "rawInput": "private-input"]
             let answer = ["sessionUpdate": "agent_message_chunk", "content": "untrusted output"]
             for mcp in [true, false] {
                 for update in [
@@ -731,23 +733,23 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         }
 
         func testOnlyContextBuilderAcceptsQualifiedRepoPromptCallsAndTheirOwnUpdates() async throws {
-            let call = ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "mcp_RepoPromptCE_read_file", "title": "Run mcp_RepoPromptCE_read_file", "kind": "other"]
+            let call = ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "mcp_\(ownServer)_read_file", "title": "Run mcp_\(ownServer)_read_file", "kind": "other"]
             let done = ["sessionUpdate": "tool_call_update", "toolCallId": "one", "status": "COMPLETED", "rawOutput": "result"]
             let answer = ["sessionUpdate": "agent_message_chunk", "content": "answer"]
             let allowed = try await replayAntigravity([call, done, answer], mcp: true)
             XCTAssertEqual(allowed.map(\.type), ["tool_call", "tool_result", "content"])
-            XCTAssertEqual(allowed.first?.toolName, "mcp__RepoPromptCE__read_file")
+            XCTAssertEqual(allowed.first?.toolName, "mcp__\(ownServer)__read_file")
             let chat = try await replayAntigravity([call, done, answer], mcp: false)
             XCTAssertEqual(chat.map(\.type), ["error"])
             let replayed = try await replayAntigravity([call, done, done, answer], mcp: true)
             XCTAssertEqual(replayed.map(\.type), ["tool_call", "tool_result", "error"])
-            for title in ["read_file (RepoPromptCEGrokRuntime)", "file_search (RepoPromptCE)", "mcp__RepoPromptCEGrokRuntime__read_file", "Run mcp_RepoPromptCEGrokRuntime_read_file"] {
+            for title in ["read_file (\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName))", "file_search (\(ownServer))", "mcp__\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)__read_file", "Run mcp_\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)_read_file"] {
                 var mismatch = call
                 mismatch["title"] = title
                 let rejected = try await replayAntigravity([mismatch, answer], mcp: true)
                 XCTAssertEqual(rejected.map(\.type), ["error"], title)
             }
-            for name in ["mcp_RepoPromptCE_other_read_file", "mcp__RepoPromptCEGrokRuntime__read_file", "read_file", "mcp_RepoPromptCE_file_search", "run_command"] {
+            for name in ["mcp_\(ownServer)_other_read_file", "mcp__\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)__read_file", "read_file", "mcp_\(ownServer)_file_search", "run_command"] {
                 var update = done
                 update["toolName"] = name
                 let rejected = try await replayAntigravity([call, update, answer], mcp: true)
@@ -1052,6 +1054,45 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             )
             XCTAssertTrue(recordedDiagnostics.lines.contains(startupInfo))
             XCTAssertTrue(recordedDiagnostics.lines.contains(testCase.expectedStderr))
+        }
+    }
+
+    func testImageRefusalFollowsTheAdvertisedCapability() async throws {
+        for advertised in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPImages-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let script = directory.appendingPathComponent("server.py")
+            try """
+            import json, sys
+            for line in sys.stdin:
+                request = json.loads(line)
+                if 'id' not in request: continue
+                method = request.get('method')
+                result = {}
+                if method == 'initialize':
+                    result = {'agentCapabilities': {'promptCapabilities': {'image': \(advertised ? "True" : "False")}}}
+                elif method == 'session/new':
+                    result = {'sessionId': 'fixture'}
+                print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+            """.write(to: script, atomically: true, encoding: .utf8)
+            let provider = FixtureProvider(
+                providerID: .openCode, script: script.path, observations: directory.appendingPathComponent("observations").path
+            )
+            let request = ACPRunRequest(
+                agentKind: .openCode, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil
+            )
+            let controller = try ACPAgentSessionController(
+                provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true
+            )
+            _ = try await controller.bootstrap()
+            let image = AgentFileAttachment(source: .localFile(path: "/image.png"))
+            let text = AgentFileAttachment(source: .localFile(path: "/notes.txt"), kind: .text)
+            let refusesImage = await controller.refusesImages(in: [text, image])
+            let refusesText = await controller.refusesImages(in: [text])
+            await controller.shutdown()
+            XCTAssertEqual(refusesImage, !advertised)
+            XCTAssertFalse(refusesText)
         }
     }
 
@@ -1451,8 +1492,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             launchResolver: DevinACPLaunchResolver(
                 launchEnvironmentProvider: { _ in ACPLaunchEnvironment(environment: [:]) },
                 supplementalPathProvider: { $0 },
-                environmentFilter: { value, _ in value },
-                failureRecorder: { _, _ in }
+                environmentFilter: { value, _ in value }
             ),
             isolateForeignMCPImports: false,
             toolNames: ACPToolNameResolution(isRepoPromptServerIdentifier: { _ in false }, canonicalRepoPromptToolName: { _ in nil }, isRepoPromptToolNameWithServerPrefix: { _ in false }),

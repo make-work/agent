@@ -40,12 +40,13 @@ enum MCPPhysicalContextBuilderToolService {
     static func handler(_ dependencies: Dependencies) -> MCPContextBuilderToolProvider.Execute {
         { request, args, invocationContext in
             do {
-                let result = try await Self.executeContextBuilder(
-                    request: request, args: args,
-                    invocationContext: invocationContext,
-                    dependencies: dependencies
-                )
-                return result.toMCPValue()
+                return try await ContextBuilderExecutionService.whileSwitchedOn {
+                    try await Self.executeContextBuilder(
+                        request: request, args: args,
+                        invocationContext: invocationContext,
+                        dependencies: dependencies
+                    ).toMCPValue()
+                }
             } catch let error as ContextBuilderWorkspaceContextError {
                 throw MCPError.invalidParams(error.localizedDescription)
             } catch let reason as ContextBuilderReviewTargetUnavailableReason {
@@ -352,7 +353,6 @@ enum MCPPhysicalContextBuilderToolService {
                             resolvedIdentity.workspaceID,
                             false,
                             .relative,
-                            .auto,
                             lookupContext,
                             tabResolution.reviewGitContext
                         )
@@ -571,18 +571,6 @@ enum MCPPhysicalContextBuilderToolService {
                 )
 
                 let normalizedTokens = selectionReply.totalTokens ?? 0
-                let userTokens = selectionReply.userCopyTokens
-                let userTotalTokens: Int?
-                let tokenNote: String?
-                if let ut = userTokens, ut != normalizedTokens {
-                    userTotalTokens = ut
-                    let codemapDelta = normalizedTokens - ut
-                    tokenNote = "Difference: \(codemapDelta) codemap tokens (API signatures). Your preset excludes these, so exports use \(ut) file tokens, not \(normalizedTokens)."
-                } else {
-                    userTotalTokens = nil
-                    tokenNote = nil
-                }
-
                 func makeResult(oracleExportPath: String?, oracleExportInstruction: String? = nil) -> ContextBuilderToolResult {
                     ContextBuilderToolResult(
                         tabID: resultTab.id.uuidString,
@@ -590,8 +578,8 @@ enum MCPPhysicalContextBuilderToolService {
                         prompt: resultPrompt,
                         fileCount: fileCount,
                         totalTokens: normalizedTokens,
-                        userTotalTokens: userTotalTokens,
-                        tokenNote: tokenNote,
+                        userTotalTokens: nil,
+                        tokenNote: nil,
                         tokenBudget: contextBuilderTokenBudget,
                         promptMode: "rewrite",
                         agent: snapshot.agentKind?.rawValue ?? runAuthority.agentKind.rawValue,
@@ -631,6 +619,7 @@ enum MCPPhysicalContextBuilderToolService {
                         chatID,
                         capturedOracleExportDestination
                     )
+                    try Task.checkCancellation()
                     let resolvedPath = try await dependencies.execution.writeGeneratedOracleExportFile(
                         exportPath,
                         markdown,

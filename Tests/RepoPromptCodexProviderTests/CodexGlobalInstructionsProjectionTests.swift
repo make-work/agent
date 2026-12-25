@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import RepoPromptCodexProvider
+import RepoPromptShared
 import XCTest
 
 final class CodexGlobalInstructionsProjectionTests: XCTestCase {
@@ -248,7 +249,7 @@ final class CodexGlobalInstructionsProjectionTests: XCTestCase {
     }
 
     private var manifestURL: URL {
-        managed(".repoprompt-agents-projection.json")
+        managed(MCPFilesystemIdentity.current.codexProjectionManifestFileName)
     }
 
     private func ordinary(_ name: String) -> URL {

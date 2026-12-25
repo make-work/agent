@@ -540,7 +540,6 @@ final class OversightLinkConfirmationSuppressionTests: XCTestCase {
 
         // Unrelated state to prove the write path preserves it.
         store.setShowBuiltInWorkflowCleanupGuidance(false, commit: false)
-        store.setAutoEffortEnabled(true, commit: false)
 
         XCTAssertFalse(store.suppressOversightLinkConfirmation())
 
@@ -548,7 +547,6 @@ final class OversightLinkConfirmationSuppressionTests: XCTestCase {
         XCTAssertTrue(store.suppressOversightLinkConfirmation())
         let written = try fileStore.load()
         XCTAssertEqual(written.scalarPreferences?.agentMode?.suppressOversightLinkConfirmation, true)
-        XCTAssertEqual(written.scalarPreferences?.agentMode?.autoEffortEnabled, true)
         XCTAssertEqual(
             written.scalarPreferences?.agentMode?.showBuiltInWorkflowCleanupGuidance,
             false
@@ -571,7 +569,7 @@ final class OversightLinkConfirmationSuppressionTests: XCTestCase {
         XCTAssertFalse(reloaded.suppressOversightLinkConfirmation())
         XCTAssertNil(try fileStore.load().scalarPreferences?.agentMode?.suppressOversightLinkConfirmation)
         // Unrelated settings survived every write.
-        XCTAssertEqual(try fileStore.load().scalarPreferences?.agentMode?.autoEffortEnabled, true)
+        XCTAssertEqual(try fileStore.load().scalarPreferences?.agentMode?.showBuiltInWorkflowCleanupGuidance, false)
     }
 
     /// Cancel, dismissal, and a checked box that was never accepted must not persist anything.

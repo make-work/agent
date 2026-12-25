@@ -35,7 +35,7 @@ enum SettingKeys {
     static let showTooltips = "showTooltips"
 
     /// Whether the MCP Oracle UI exposes the Model Presets affordance.
-    /// Referenced by ChatSettingsView, MCPSettingsView, and the inline MCP toggle.
+    /// Referenced by MCPSettingsView.
     static let mcpShowModelPresets = "mcpShowModelPresets"
 
     /// App-wide UI font scale preset body size.
@@ -44,7 +44,6 @@ enum SettingKeys {
     /// Whether Agent Chats includes open Compose tabs without Agent sessions.
     /// Referenced by Agent Mode Overview and the Agent Chats list.
     static let agentModeShowComposeTabsWithoutAgentSessions = "agentModeShowComposeTabsWithoutAgentSessions"
-    static let agentModeOperatorPresenceEnabled = "agentModeOperatorPresenceEnabled"
     static let agentModeOperatorPresenceAutoHereOnFocus = "agentModeOperatorPresenceAutoHereOnFocus"
 }
 
@@ -64,7 +63,6 @@ enum AgentModelsSettingsNotification {
     static let scopeKey = "scope"
     static let workspaceIDKey = "workspaceID"
     static let sourceWorkspaceIDKey = "sourceWorkspaceID"
-    static let deliveredStoreKey = "agentModelsSettingsDeliveredStore"
 
     enum Scope: String {
         case global
@@ -218,186 +216,6 @@ extension GlobalSettingsStore {
         }
     }
 
-    func autoWorkflowConfiguration() -> AutoWorkflowConfiguration {
-        .init(
-            enabled: autoWorkflowEnabled(),
-            selectedBackendRawValue: scalarPreferences.modelRouter?.selectedBackendRawValue,
-            revision: autoWorkflowSettingsRevision
-        )
-    }
-
-    func autoEffortConfiguration() -> AutoEffortConfiguration {
-        .init(
-            enabled: scalarPreferences.agentMode?.autoEffortEnabled == true,
-            selectedBackendRawValue: scalarPreferences.agentMode?.autoEffortBackendRawValue,
-            revision: autoEffortSettingsRevision
-        )
-    }
-
-    func setAutoEffortBackend(_ id: DecisionServiceID, commit: Bool = true) {
-        setAutoEffortBackendRaw(id.rawValue, commit: commit)
-    }
-
-    func materializeModelRouterDefaultIfAbsent(_ id: DecisionServiceID) {
-        guard persistenceBlockReason == nil,
-              scalarPreferences.modelRouter?.selectedBackendRawValue == nil
-        else { return }
-        setModelRouterBackend(id)
-    }
-
-    func modelRouterConfiguration() -> AgentTaskRouterConfiguration {
-        let stored = scalarPreferences.modelRouter
-        let backendRaw = stored?.selectedBackendRawValue
-        let backendID = backendRaw.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : DecisionServiceID(rawValue: $0) }
-
-        let rolesMaterialized = stored?.candidateRoleRawValues != nil
-        let rawRoles = stored?.candidateRoleRawValues ?? []
-        let knownRoles = AgentModelCatalog.TaskLabelKind.allCases.filter { rawRoles.contains($0.rawValue) }
-        let unknownRoles = rawRoles.filter { raw in
-            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && AgentModelCatalog.TaskLabelKind(rawValue: raw) == nil
-        }
-
-        let providersMaterialized = stored?.allowedProviderRawValues != nil
-        let rawProviders = stored?.allowedProviderRawValues ?? []
-        let knownProviders = Set(rawProviders.compactMap(AgentProviderKind.init(rawValue:)))
-        let unknownProviders = rawProviders.filter { raw in
-            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && AgentProviderKind(rawValue: raw) == nil
-        }
-
-        let enabled = stored?.enabled ?? false
-        let primaryProvider = stored?.primaryProviderRawValue.flatMap(AgentProviderKind.init(rawValue:))
-        let subagentProvider = stored?.subagentProviderRawValue.flatMap(AgentProviderKind.init(rawValue:))
-        let storedCustomInstructions = stored?.customInstructions?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let customInstructions = storedCustomInstructions.count <= 1000
-            && storedCustomInstructions.utf8.count <= 4096
-            ? storedCustomInstructions
-            : ""
-        let validity: AgentTaskRouterConfiguration.Validity = if !enabled {
-            .disabled
-        } else if backendID == nil {
-            .backendMissing
-        } else {
-            .valid
-        }
-        return AgentTaskRouterConfiguration(
-            enabled: enabled,
-            selectedBackendID: backendID,
-            selectedBackendRawValue: backendRaw,
-            candidateRoles: knownRoles,
-            allowedProviders: knownProviders,
-            candidateRolesMaterialized: rolesMaterialized,
-            allowedProvidersMaterialized: providersMaterialized,
-            unknownRoleRawValues: unknownRoles,
-            unknownProviderRawValues: unknownProviders,
-            primaryProvider: primaryProvider,
-            subagentProvider: subagentProvider,
-            customInstructions: customInstructions,
-            validity: validity,
-            revision: modelRouterSettingsRevision,
-            usageBalancing: AgentUsageBalancingConfiguration(
-                enabled: stored?.usageBalancingEnabled == true && AgentUsageBalancingPreset.stored(stored?.usageBalancingPreset) != nil,
-                preset: AgentUsageBalancingPreset.stored(stored?.usageBalancingPreset) ?? .evenPace,
-                overrideRouter: stored?.usageBalancingOverride == true
-            ),
-            allowPaidFastRouting: stored?.allowPaidFastRouting == true
-        )
-    }
-
-    func setUsageBalancingEnabled(_ enabled: Bool) {
-        updateModelRouterScalar(commit: true) { $0.usageBalancingEnabled = enabled }
-    }
-
-    func setUsageBalancingPreset(_ preset: AgentUsageBalancingPreset) {
-        updateModelRouterScalar(commit: true) { $0.usageBalancingPreset = preset.rawValue }
-    }
-
-    func setUsageBalancingOverride(_ enabled: Bool) {
-        updateModelRouterScalar(commit: true) { $0.usageBalancingOverride = enabled }
-    }
-
-    func setAllowPaidFastRouting(_ enabled: Bool) {
-        updateModelRouterScalar(commit: true) { $0.allowPaidFastRouting = enabled }
-    }
-
-    func setModelRouterBackend(_ backendID: DecisionServiceID, commit: Bool = true) {
-        updateModelRouterScalar(commit: commit) { $0.selectedBackendRawValue = backendID.rawValue }
-    }
-
-    private func canonicalModelRouterCandidateRoleRawValues(
-        selectedRoles: Set<AgentModelCatalog.TaskLabelKind>,
-        preserving existingRawValues: [String]?
-    ) -> [String] {
-        AgentModelCatalog.TaskLabelKind.allCases
-            .filter(selectedRoles.contains)
-            .map(\.rawValue) + (existingRawValues ?? []).filter {
-                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && AgentModelCatalog.TaskLabelKind(rawValue: $0) == nil
-            }
-    }
-
-    private func canonicalModelRouterAllowedProviderRawValues(
-        selectedProviders: Set<AgentProviderKind>,
-        preserving existingRawValues: [String]?
-    ) -> [String] {
-        AgentProviderKind.allCases
-            .filter(selectedProviders.contains)
-            .map(\.rawValue) + (existingRawValues ?? []).filter {
-                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && AgentProviderKind(rawValue: $0) == nil
-            }
-    }
-
-    func setModelRouterCandidateRoles(_ roles: Set<AgentModelCatalog.TaskLabelKind>, commit: Bool = true) {
-        updateModelRouterScalar(commit: commit) { settings in
-            settings.candidateRoleRawValues = canonicalModelRouterCandidateRoleRawValues(
-                selectedRoles: roles,
-                preserving: settings.candidateRoleRawValues
-            )
-        }
-    }
-
-    func setModelRouterAllowedProviders(_ providers: Set<AgentProviderKind>, commit: Bool = true) {
-        updateModelRouterScalar(commit: commit) { settings in
-            settings.allowedProviderRawValues = canonicalModelRouterAllowedProviderRawValues(
-                selectedProviders: providers,
-                preserving: settings.allowedProviderRawValues
-            )
-        }
-    }
-
-    func setModelRouterProvider(_ provider: AgentProviderKind?, scope: AgentTaskRoutingScope, commit: Bool = true) {
-        updateModelRouterScalar(commit: commit) { settings in
-            switch scope {
-            case .primarySession: settings.primaryProviderRawValue = provider?.rawValue
-            case .subagent: settings.subagentProviderRawValue = provider?.rawValue
-            }
-        }
-    }
-
-    /// Materializes the currently visible policy on first enable; subsequent provider additions
-    /// remain opt-in because these arrays are thereafter explicit.
-    func enableModelRouterWithCurrentPolicy(
-        backendID: DecisionServiceID,
-        roles: Set<AgentModelCatalog.TaskLabelKind>,
-        providers: Set<AgentProviderKind>,
-        commit: Bool = true
-    ) {
-        updateModelRouterScalar(commit: commit) { settings in
-            settings.selectedBackendRawValue = backendID.rawValue
-            settings.candidateRoleRawValues = canonicalModelRouterCandidateRoleRawValues(
-                selectedRoles: roles,
-                preserving: settings.candidateRoleRawValues
-            )
-            settings.allowedProviderRawValues = canonicalModelRouterAllowedProviderRawValues(
-                selectedProviders: providers,
-                preserving: settings.allowedProviderRawValues
-            )
-            settings.enabled = true
-        }
-    }
-
     @discardableResult
     func setAgentSessionHandoffInstructions(_ instructions: String, commit: Bool = true) -> Bool {
         guard case .valid = AgentSessionHandoffInstructionsPolicy.validation(of: instructions) else {
@@ -426,32 +244,6 @@ extension GlobalSettingsStore {
             defaults.set(enabled, forKey: WorktreeStartupBenchmarkDiagnostics.enabledDefaultsKey)
         }
     #endif
-
-    func setTelemetryEnabled(_ enabled: Bool, commit: Bool = true) {
-        defaults.set(enabled, forKey: Self.telemetryEnabledDefaultsKey)
-        updateTelemetryScalar(commit: commit) { settings in
-            settings.enabled = enabled
-        }
-        if enabled {
-            SentryTelemetryBootstrap.start()
-        } else {
-            SentryTelemetryBootstrap.disableAndClose()
-        }
-    }
-
-    func setTelemetryAppHangReportsEnabled(_ enabled: Bool, commit: Bool = true) {
-        updateTelemetryScalar(commit: commit) { settings in
-            settings.appHangReportsEnabled = enabled
-        }
-        SentryTelemetryBootstrap.restartIfStarted()
-    }
-
-    func setTelemetryPerformanceTracingEnabled(_ enabled: Bool, commit: Bool = true) {
-        updateTelemetryScalar(commit: commit) { settings in
-            settings.performanceTracingEnabled = enabled
-        }
-        SentryTelemetryBootstrap.restartIfStarted()
-    }
 
     func notificationPreferences() -> NotificationPreferences {
         (scalarPreferences.notifications ?? GlobalScalarPreferences.NotificationSettings()).resolved()
@@ -621,19 +413,6 @@ extension GlobalSettingsStore {
             return Set(RecommendationProviderKind.allCases)
         }
         return normalized
-    }
-
-    /// Updates the global provider filter. Passing all providers clears the override.
-    func setGlobalRecommendationProviderFilter(_ providers: Set<RecommendationProviderKind>, commit: Bool = true) {
-        let globalDefaultsBeforeMutation = globalDefaults
-        if providers == Set(RecommendationProviderKind.allCases) {
-            globalDefaults.recommendationProviderFilterRaw = nil
-        } else {
-            globalDefaults.recommendationProviderFilterRaw = RecommendationProviderKind.allCases
-                .filter { providers.contains($0) }
-                .map(\.rawValue)
-        }
-        persistGlobalDefaultsChange(before: globalDefaultsBeforeMutation, commit: commit)
     }
 
     func normalizeDisabledOpenAIServiceTierVariants() {

@@ -35,7 +35,12 @@ extension APISettingsViewModel {
         isCodexConnected = UserDefaults.standard.bool(forKey: "CodexCLIConnected")
         isOpenCodeConnected = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected")
 
-        if let customConfig = try? CustomProviderConfiguration.load() {
+        loadCustomProviderConfiguration()
+    }
+
+    /// Fills in the saved endpoint, or clears the fields when there is none or the endpoint is switched off.
+    func loadCustomProviderConfiguration() {
+        if isOn(.customEndpoint), let customConfig = try? CustomProviderConfiguration.load() {
             if let version = customConfig.apiVersion, !version.isEmpty {
                 customProviderURL = "\(customConfig.url)/\(version)"
             } else {
@@ -127,9 +132,9 @@ extension APISettingsViewModel {
         let shouldValidateClaudeBinary = hasActiveClaudeCompatibleBackend
         let shouldValidateCodex = isCodexConnected
         let codexPublicationToken = codexSessionFence.capturePublicationToken()
-        let shouldValidateOpenCode = isOpenCodeConnected
-        let shouldValidateCursor = isCursorConnected
-        let shouldValidateGrokBuild = isGrokBuildConnected
+        let shouldValidateOpenCode = contextBuilderProviderIsConnected(.openCode)
+        let shouldValidateCursor = contextBuilderProviderIsConnected(.cursor)
+        let shouldValidateGrokBuild = contextBuilderProviderIsConnected(.grokBuild)
 
         let task = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, !hasPreparedForWindowClose else { return }
@@ -306,16 +311,16 @@ extension APISettingsViewModel {
     @MainActor
     func loadStoredAPIKey(
         for provider: AIProviderType,
-        accessMode: KeychainAccessMode,
-        currentValue: String = "",
-        preserveExistingValueOnFailure: Bool = true
-    ) async -> String {
+        accessMode: KeychainAccessMode
+    ) async -> StoredCredential {
         do {
-            return try await keyManager.getAPIKey(for: provider, accessMode: accessMode) ?? ""
+            guard let key = try await keyManager.getAPIKey(for: provider, accessMode: accessMode), !key.isEmpty else {
+                return .absent
+            }
+            return .found(key)
         } catch {
             recordKeychainAccessDiagnostic(provider: provider, error: error)
-            guard preserveExistingValueOnFailure, !currentValue.isEmpty else { return "" }
-            return currentValue
+            return .unreadable
         }
     }
 
@@ -343,6 +348,8 @@ extension APISettingsViewModel {
         openCodeModelsTask?.cancel()
         openCodeModelsTask = nil
         stopCursorModelsSubscription()
+        azureModelsTask?.cancel()
+        azureModelsTask = nil
         openRouterModelsTask?.cancel()
         openRouterModelsTask = nil
         customModelsTask?.cancel()
@@ -357,164 +364,49 @@ extension APISettingsViewModel {
         // 1. Fetch tokens independently so one denied provider does not abort
         //    the rest of the bulk settings load.
         // ----------------------------------------------------------------
-        let storedAnthropicKey = await loadStoredAPIKey(
-            for: .anthropic,
-            accessMode: accessMode,
-            currentValue: anthropicApiKey
-        )
-        let storedOpenAIKey = await loadStoredAPIKey(
-            for: .openAI,
-            accessMode: accessMode,
-            currentValue: openAIApiKey
-        )
-        let storedOllamaURL = await loadStoredAPIKey(
-            for: .ollama,
-            accessMode: accessMode,
-            currentValue: ollamaURL,
-            preserveExistingValueOnFailure: isOllamaURLValid
-        )
-        let storedOpenRouterKey = await loadStoredAPIKey(
-            for: .openRouter,
-            accessMode: accessMode,
-            currentValue: openRouterApiKey
-        )
-        let storedGeminiKey = await loadStoredAPIKey(
-            for: .gemini,
-            accessMode: accessMode,
-            currentValue: geminiApiKey
-        )
-        let storedDeepSeekKey = await loadStoredAPIKey(
-            for: .deepseek,
-            accessMode: accessMode,
-            currentValue: deepSeekApiKey
-        )
-        let storedFireworksKey = await loadStoredAPIKey(
-            for: .fireworks,
-            accessMode: accessMode,
-            currentValue: fireworksApiKey
-        )
-        let storedGrokKey = await loadStoredAPIKey(
-            for: .grok,
-            accessMode: accessMode,
-            currentValue: grokApiKey
-        )
-        let storedGroqKey = await loadStoredAPIKey(
-            for: .groq,
-            accessMode: accessMode,
-            currentValue: groqApiKey
-        )
-        let storedZAIKey = await loadStoredAPIKey(
-            for: .zAI,
-            accessMode: accessMode,
-            currentValue: zaiApiKey
-        )
-        let storedCustomProviderKey = await loadStoredAPIKey(
-            for: .customProvider,
-            accessMode: accessMode,
-            currentValue: customProviderApiKey
-        )
-        let storedAzureConfigJSON = await loadStoredAPIKey(
-            for: .azure,
-            accessMode: accessMode,
-            preserveExistingValueOnFailure: false
-        )
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
-
-        // ----------------------------------------------------------------
-        // 2. Restore Azure configuration if it was readable. Denied/noninteractive
-        //    reads leave any in-memory Azure fields untouched.
-        // ----------------------------------------------------------------
-        if !storedAzureConfigJSON.isEmpty,
-           let data = storedAzureConfigJSON.data(using: .utf8),
-           let config = try? JSONDecoder().decode(AzureOpenAIConfiguration.self, from: data)
-        {
-            azureBaseURL = config.baseURL.absoluteString
-            azureHTTPConsentEndpoint = config.httpCredentialConsentEndpoint
-            azureApiKey = config.apiKey
-            azureApiVersion = config.apiVersion
-            setAvailableAzureModels(AzureOpenAIProvider.mergedWithDefaultDescriptors(config.models))
-            isAzureKeyValid = !config.apiKey.isEmpty
-            if !config.models.isEmpty {
-                let selectionExists = config.models.contains { $0.id == azureCustomModel }
-                if !selectionExists {
-                    azureCustomModel = ""
-                    UserDefaults.standard.removeObject(forKey: "customModelAzure")
-                }
-            }
-            Task {
-                await self.updateAzureModels()
-            }
+        isLoadingStoredKeys = true
+        defer { isLoadingStoredKeys = false }
+        var credentials: [AIProviderType: StoredCredential] = [:]
+        for provider in Self.storedKeyProviders where shouldReadStoredKey(for: provider) {
+            credentials[provider] = await loadStoredAPIKey(for: provider, accessMode: accessMode)
         }
-
-        // ----------------------------------------------------------------
-        // 3. Push fetched values into @Published state
-        // ----------------------------------------------------------------
-        anthropicApiKey = storedAnthropicKey
-        isAnthropicKeyValid = !storedAnthropicKey.isEmpty
-
-        openAIApiKey = storedOpenAIKey
-        isOpenAIKeyValid = !storedOpenAIKey.isEmpty
-
-        ollamaURL = storedOllamaURL.isEmpty ? "http://localhost:11434" : storedOllamaURL
-        isOllamaURLValid = !storedOllamaURL.isEmpty
-
-        openRouterApiKey = storedOpenRouterKey
-        isOpenRouterKeyValid = !storedOpenRouterKey.isEmpty
-
-        geminiApiKey = storedGeminiKey
-        isGeminiKeyValid = !storedGeminiKey.isEmpty
-
-        deepSeekApiKey = storedDeepSeekKey
-        isDeepSeekKeyValid = !storedDeepSeekKey.isEmpty
-
-        fireworksApiKey = storedFireworksKey
-        isFireworksKeyValid = !storedFireworksKey.isEmpty
-
-        grokApiKey = storedGrokKey
-        isGrokKeyValid = !storedGrokKey.isEmpty
-
-        groqApiKey = storedGroqKey
-        isGroqKeyValid = !storedGroqKey.isEmpty
-
-        hasStoredZAIKey = !storedZAIKey.isEmpty
-        zaiApiKey = storedZAIKey
-        isZaiKeyValid = hasStoredZAIKey
-        availableZAIModels = isZaiKeyValid ? defaultZAIModels : []
-        refreshClaudeCodeGLMAvailability()
-
-        customProviderApiKey = storedCustomProviderKey
-
-        // ----------------------------------------------------------------
-        // 4. Fire-and-forget model-catalogue fetches (always refresh)
-        // ----------------------------------------------------------------
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
-        if isOpenAIKeyValid { openAIModelsTask = Task { await self.updateOpenAIModels() } }
-        if isDeepSeekKeyValid { deepSeekModelsTask = Task { await self.updateDeepSeekModels() } }
-        if isFireworksKeyValid { fireworksModelsTask = Task { await self.updateFireworksModels() } }
-        if isGrokKeyValid { grokModelsTask = Task { await self.updateGrokModels() } }
-        if isGroqKeyValid { groqModelsTask = Task { await self.updateGroqModels() } }
+
+        // ----------------------------------------------------------------
+        // 2. Settle which providers are on, then push the keys into @Published state
+        // ----------------------------------------------------------------
+        applyStoredCredentials(credentials)
+
+        // ----------------------------------------------------------------
+        // 3. Fire-and-forget model-catalogue fetches (always refresh)
+        // ----------------------------------------------------------------
+        for provider in Self.storedKeyProviders {
+            startModelFetchIfNeeded(for: provider)
+        }
         if isCodexConnected, isVerifiedContextBuilderProvider(.codexExec) {
             startCodexModelsSubscriptionIfNeeded()
         } else {
             stopCodexModelsSubscription()
         }
-        if isOpenCodeConnected { startOpenCodeModelsSubscriptionIfNeeded(workspacePath: nil) } else { stopOpenCodeModelsSubscription(clearModels: true) }
-        if isCursorConnected { startCursorModelsSubscriptionIfNeeded(workspacePath: nil) } else { stopCursorModelsSubscription(clearModels: true) }
-        if isGrokBuildConnected { startGrokBuildModelsSubscriptionIfNeeded(workspacePath: nil) } else { stopGrokBuildModelsSubscription(clearModels: true) }
+        if contextBuilderProviderIsConnected(.openCode) { startOpenCodeModelsSubscriptionIfNeeded(workspacePath: nil) } else { stopOpenCodeModelsSubscription(clearModels: true) }
+        if contextBuilderProviderIsConnected(.cursor) { startCursorModelsSubscriptionIfNeeded(workspacePath: nil) } else { stopCursorModelsSubscription(clearModels: true) }
+        if contextBuilderProviderIsConnected(.grokBuild) { startGrokBuildModelsSubscriptionIfNeeded(workspacePath: nil) } else { stopGrokBuildModelsSubscription(clearModels: true) }
         startAntigravityModelsSubscriptionIfNeeded()
-        if isOpenRouterKeyValid { openRouterModelsTask = Task { await self.fetchOpenRouterModels() } }
-        if isCustomProviderValid { customModelsTask = Task { await self.fetchCustomModels() } }
 
         // ----------------------------------------------------------------
-        // 5. Build initial UI list from whatever caches we already have
+        // 4. Build initial UI list from whatever caches we already have
         // ----------------------------------------------------------------
         await updateAvailableModels()
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
 
         // ----------------------------------------------------------------
-        // 6. Load Claude Code-compatible backend state (GLM/Kimi/Custom)
+        // 5. Load Claude Code-compatible backend state (GLM/Kimi/Custom)
         // ----------------------------------------------------------------
         await loadCompatibleBackendState(accessMode: .nonInteractive(reason: .backgroundAvailabilityCheck))
+
+        // A switch flipped during the load was left for now.
+        isLoadingStoredKeys = false
+        applyProviderSwitches()
     }
 
     /// Methods to save custom models explicitly
@@ -716,7 +608,7 @@ extension APISettingsViewModel {
     }
 
     func refreshDevinModels(force: Bool = false) {
-        guard !hasPreparedForWindowClose, devinModelsTask == nil else { return }
+        guard !hasPreparedForWindowClose, isOn(.devin), devinModelsTask == nil else { return }
         setIsDiscoveringDevinModels(true)
         setDevinModelDiscoveryMessage(nil)
         devinModelsTask = Task { [weak self] in
@@ -865,7 +757,7 @@ extension APISettingsViewModel {
         }
 
         // ── Custom provider (OpenAI compatible) ────────────────────────────────
-        if isCustomProviderValid,
+        if isCustomProviderValid, isOn(.customEndpoint),
            let config = try? CustomProviderConfiguration.load()
         {
             modelSet.formUnion(config.enabledModels.map {
@@ -881,8 +773,12 @@ extension APISettingsViewModel {
             modelSet.formUnion(AIModel.modelsForProvider(.ollama))
         }
 
-        let projection = isCodexConnected || isOpenCodeConnected || isGrokBuildConnected
-            ? CLIPickerProjection.capture(codex: isCodexConnected, openCode: isOpenCodeConnected, grokBuild: isGrokBuildConnected)
+        modelSet = modelSet.filter { isOn($0.providerType.optionalFeature) }
+
+        let openCode = contextBuilderProviderIsConnected(.openCode)
+        let grokBuild = contextBuilderProviderIsConnected(.grokBuild)
+        let projection = isCodexConnected || openCode || grokBuild
+            ? CLIPickerProjection.capture(codex: isCodexConnected, openCode: openCode, grokBuild: grokBuild)
             : nil
         let standard = codexModelPollingService === CodexModelPollingService.shared && codexSessionFence === CodexManagedSessionFence.shared
         let groups = projection?.orderedGroups(reusing: standard ? Self.pickerOrder : nil, fence: codexSessionFence) ?? [:]
@@ -963,6 +859,7 @@ extension APISettingsViewModel {
         validationFunc: @escaping () async throws -> Bool
     ) async throws -> Bool {
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        turnOn(provider.optionalFeature, connecting: provider)
         let isValid = try await validationFunc()
         if isValid {
             try await keyManager.saveAPIKey(trimmedKey, for: provider)

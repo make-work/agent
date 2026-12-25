@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptShared
 
 package struct MCPServerExecutionFailure {
     package let code: String
@@ -47,7 +48,7 @@ package struct MCPServerExecutionFailure {
             errorMetadata = [:]
         case MCPToolDispatchAdmissionError.windowTerminal:
             code = "tool_execution_window_terminal"
-            message = "The selected window is closing or no longer owns this tool catalog."
+            message = "The selected window is closing, no longer owns this tool catalog, or switched workspaces before the call ran."
             outcome = "windowTerminal"
             shouldForceDisconnect = false
             errorMetadata = [:]
@@ -63,7 +64,7 @@ package struct MCPServerExecutionFailure {
             let abandoned = busyContext.reason == .abandoned
             if limitReached {
                 limitReachedWindowID = windowID
-                message = "Window \(windowID) reached its limit of one released cancellation-ignoring structure provider. Wait for it to settle or restart RepoPrompt CE."
+                message = "Window \(windowID) reached its limit of one released operation that ignored cancellation. Wait for it to settle or restart \(MCPFilesystemIdentity.current.productDisplayName)."
             } else if abandoned {
                 message = "A prior canceled MCP operation for window \(windowID) is still settling. Retry after the bounded recovery wait."
             } else {

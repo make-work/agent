@@ -8,7 +8,7 @@ extension AgentHostSessionCreation {
     /// Drive the shared external-start sequence from the exact provisional writer. The
     /// requesting connection stays on the parent route; the child installs its own MCP policy.
     func start(
-        from source: AgentRunHostAdmission, message: String, selection: AgentRunMCPToolService.StartSelection,
+        from source: AgentRunHostAdmission, message: String, selection: AgentMCPSelectionResolver.ResolvedSelection,
         parameters: [ACPModelParameterSelection], workflow: AgentWorkflowDefinition?,
         reviewSource: AgentRunOracleReviewSource, expiry: AgentRunStartExpiry,
         didActivate: @escaping @MainActor (AgentMCPControlContext) -> Void
@@ -34,7 +34,7 @@ enum AgentRunHostStartTransaction {
     static func start(
         host: AgentSessionRuntimeHost, command: AgentSessionRuntimeStore.Command,
         stopFence: AgentRunStartStopFence, expectedParent: @escaping @MainActor () -> UUID?,
-        from source: AgentRunHostAdmission, message: String, selection: AgentRunMCPToolService.StartSelection,
+        from source: AgentRunHostAdmission, message: String, selection: AgentMCPSelectionResolver.ResolvedSelection,
         parameters: [ACPModelParameterSelection], workflow: AgentWorkflowDefinition?,
         reviewSource: AgentRunOracleReviewSource, expiry: AgentRunStartExpiry,
         validateCarrier: @escaping @MainActor (DomainWorkspaceSnapshot) -> Bool = { _ in true },
@@ -61,7 +61,7 @@ enum AgentRunHostStartTransaction {
             try requireWorkflow(
                 workflow,
                 on: host.effectiveWorkflowRouteToolSupport,
-                sessionPolicy: .init(taskLabelKind: selection.resolved.taskLabelKind, isParented: true, isMCPControlled: true)
+                sessionPolicy: .init(taskLabelKind: selection.taskLabelKind, isParented: true, isMCPControlled: true)
             )
         }
         func requireCarrier() async throws {
@@ -75,7 +75,7 @@ enum AgentRunHostStartTransaction {
         try await requireCarrier()
         let context = try await scope.mcp.activateControlContext(
             command: command, activationID: UUID(), originatingConnectionID: source.connection.connectionID,
-            taskLabelKind: selection.resolved.taskLabelKind, startPending: true, markSessionAsMCPOriginated: true,
+            taskLabelKind: selection.taskLabelKind, startPending: true, markSessionAsMCPOriginated: true,
             requireInactiveRunState: true, resources: .init(
                 approvalStore: interactions.approvalStore, approvalScope: interactions.approvalScope(for: session),
                 providerBindings: host.providerBindingService, perfRecorder: session.perfRecorder
@@ -88,12 +88,11 @@ enum AgentRunHostStartTransaction {
                 originalStopFence: stopFence, expiry: expiry, actions: .init(
                     ownerIsCurrent: { (try? requireOrigin()) != nil }, configure: {
                         let normalized = AgentModelCatalog.normalizeSelection(
-                            agentRaw: selection.resolved.agentRaw ?? session.selectedAgent.rawValue,
-                            modelRaw: selection.resolved.modelRaw ?? session.selectedModelRaw,
+                            agentRaw: selection.agentRaw ?? session.selectedAgent.rawValue,
+                            modelRaw: selection.modelRaw ?? session.selectedModelRaw,
                             availability: availability, preserveUnavailableAgent: true
                         )
-                        let effort = selection.routedTarget?.reasoningEffortRaw
-                            ?? AgentExternalMCPRunStarter.extractReasoningEffort(from: selection.resolved.modelRaw).effort
+                        let effort = AgentExternalMCPRunStarter.extractReasoningEffort(from: selection.modelRaw).effort
                         try await host.configureMCPModel(
                             for: session, selection: normalized, reasoningEffortRaw: effort, parameters: parameters,
                             requireAdmission: requireOrigin
@@ -108,21 +107,7 @@ enum AgentRunHostStartTransaction {
                     }, dispatch: { requirePendingStart in
                         try await requireCarrier()
                         try requirePendingStart()
-                        guard let configured, session.autoEffortJudgmentID == nil else {
-                            throw MCPFileToolAuthorityFailure.superseded
-                        }
-                        let policy = source.autoEffortPolicy(for: host, command: configured)
-                        let judgesEffort = AutoEffortModelPolicy.shouldJudgeMCPUserTurn(
-                            isEnabled: host.modelRouterSettingsStore.autoEffortEnabled(),
-                            startsNewRun: !session.runState.isActive, hasPriorUserTurn: session.hasSentFirstMessage,
-                            isNativePreparedTurn: false, preserveRoutedInitialEffort: selection.routedTarget != nil
-                        )
-                        let effort = judgesEffort ? await policy.chooseAutoEffortForUserTurn(
-                            text: message, session: session, workflow: workflow,
-                            isCurrent: { (try? requirePendingStart()) != nil }
-                        ) : nil
-                        try await requireCarrier()
-                        try requirePendingStart()
+                        guard let configured else { throw MCPFileToolAuthorityFailure.superseded }
                         guard !session.runState.isActive, configured.isCurrent,
                               let target = scope.submissions.programmaticTarget(configured),
                               let claim = executor.claimComposerSubmitAttempt(.init(
@@ -134,8 +119,7 @@ enum AgentRunHostStartTransaction {
                         let outcome = await executor.persistAndStartNoncomposerTurn(
                             session: session, tabID: session.tabID, workspaceID: configured.identity.workspaceID,
                             claim: claim, displayText: message, providerMessage: providerText, workflow: workflow,
-                            attribution: nil, stopFence: stopFence, directStartOptions: .init(autoEffortSelection: effort?.selection),
-                            audit: effort.map { choice in { policy.auditForSubmittedTurn($0, session: session, autoEffort: choice.audit) } },
+                            attribution: nil, stopFence: stopFence,
                             revalidateBeforeDispatch: {
                                 try await requireCarrier()
                                 try requirePendingStart()
@@ -150,9 +134,6 @@ enum AgentRunHostStartTransaction {
                                 )
                             }, dispatchIsCurrent: { (try? requirePendingStart()) != nil }
                         )
-                        if case let .delivered(delivery) = outcome, delivery.deliveryState == .runStarted, let selection = effort?.selection {
-                            policy.recordSubmittedAutoEffort(selection, for: session)
-                        }
                         switch outcome {
                         case let .blocked(failure): throw MCPError.invalidParams(failure.message)
                         case let .delivered(delivery):

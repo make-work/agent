@@ -718,7 +718,7 @@ extension WorkspaceManagerViewModel {
         )
         for workspaceID in decodedWorkspaceIDs {
             if let canonical = canonicalRootStateByWorkspaceID[workspaceID] {
-                acceptRootReconciliationTarget(workspaceID: workspaceID, repoPaths: canonical.repoPaths)
+                acceptRootReconciliationTarget(workspaceID: workspaceID, manifest: canonical.manifest)
                 if previousCanonicalManifests[workspaceID] != canonical.manifest {
                     requestRootReconciliation(workspaceID: workspaceID)
                 }
@@ -732,23 +732,7 @@ extension WorkspaceManagerViewModel {
         reconcileProjectedWorkspaceSelection(
             preferredActiveWorkspaceID: preferredActiveWorkspaceID
         )
-        if !isSwitchingWorkspace,
-           let active = activeWorkspace,
-           promptViewModel.sidebarWorkspaceSnapshot?.workspaceID == active.id
-        {
-            let previousNamesByID = Dictionary(
-                promptViewModel.currentComposeTabs.map { ($0.id, $0.name) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            if promptViewModel.currentComposeTabs != active.composeTabs
-                || promptViewModel.currentStashedTabs != active.stashedTabs
-            {
-                promptViewModel.refreshComposeTabsFromWorkspace(active)
-                for tab in active.composeTabs where previousNamesByID[tab.id] != nil && previousNamesByID[tab.id] != tab.name {
-                    promptViewModel.notifyComposeTabRenamed(tab.id, to: tab.name)
-                }
-            }
-        }
+        presentProjectedComposeTabs()
         if let protectedWorkspaceIDs = lifecycleProjection?.newlyRequiredRepairWorkspaceIDs {
             for workspaceID in protectedWorkspaceIDs {
                 bumpStateVersion(for: workspaceID)
@@ -757,6 +741,140 @@ extension WorkspaceManagerViewModel {
         presentAdoptedHostContextCommits(lifecycleProjection?.adoptedHostContextTabs ?? [:])
         // Projection-issue recovery is scoped by witness at `applyDomainWorkspaceCatalog`.
         synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_projection")
+        return true
+    }
+
+    private func presentProjectedComposeTabs() {
+        guard !isSwitchingWorkspace,
+              let active = activeWorkspace,
+              promptViewModel.sidebarWorkspaceSnapshot?.workspaceID == active.id,
+              promptViewModel.currentComposeTabs != active.composeTabs
+              || promptViewModel.currentStashedTabs != active.stashedTabs
+        else { return }
+        let previousNamesByID = Dictionary(
+            promptViewModel.currentComposeTabs.map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        promptViewModel.refreshComposeTabsFromWorkspace(active)
+        for tab in active.composeTabs where previousNamesByID[tab.id] != nil && previousNamesByID[tab.id] != tab.name {
+            promptViewModel.notifyComposeTabRenamed(tab.id, to: tab.name)
+        }
+    }
+
+    /// Whether one committed record can update its row without the rest of the catalog. The window
+    /// must hold a complete, current catalog, and the record may change neither which workspaces are
+    /// listed nor their order, visibility or availability. Everything else needs a full projection.
+    func admitsDomainWorkspaceRow(
+        _ record: DomainWorkspaceSnapshot, event: DomainWorkspaceEvent, baselineGeneration: UInt64
+    ) -> Bool {
+        let workspaceID = record.document.workspaceID
+        let metadata = record.document.metadata
+        guard admitsDomainSelfEcho(baselineGeneration: baselineGeneration),
+              case .ready(_, .current) = workspaceChooserPresentation,
+              !Task.isCancelled, catalogApplicationDepth == 0,
+              recoveryBackupBlocks.isEmpty, currentProjectionIssueWitness == nil,
+              event.sequence >= lastDomainProjectionSequence,
+              // The authority can learn a newer catalog revision before it publishes the change.
+              event.catalogRevision == lastAcceptedDomainCatalog?.catalogRevision,
+              event.catalogRevision >= domainWorkspaceCatalogRevision,
+              acceptedCatalogMembership?.available.contains(workspaceID) == true,
+              record.health == .writable, domainWorkspaceHealthByID[workspaceID] == .writable,
+              !isOlderDomainRevision(record.revisions, workspaceID: workspaceID),
+              domainWorkspaceFileURLsByID[workspaceID] == record.document.fileURL,
+              let local = composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace
+        else { return false }
+        return !local.isEphemeral && !metadata.isEphemeral
+            && local.name == metadata.name
+            && local.isHiddenInMenus == metadata.isHiddenInMenus
+            && local.isSystemWorkspace == metadata.isSystemWorkspace
+            && local.consolidatedIntoWorkspaceID == metadata.consolidatedIntoWorkspaceID
+    }
+
+    /// Applies one admitted record in the same order as `applyDomainWorkspaceProjection`. A nil
+    /// `model` means this window already holds the document, so only its revisions advance. Never
+    /// certifies catalog membership. False means the caller still owes a full projection.
+    func applyDomainWorkspaceRow(
+        _ record: DomainWorkspaceSnapshot, model: WorkspaceModel?, publicationSequence: UInt64
+    ) -> Bool {
+        let workspaceID = record.document.workspaceID
+        let digest = record.document.contentDigest
+        guard let index = composeTabCarrierWorkspace(workspaceID: workspaceID)?.index else { return false }
+        lastDomainProjectionSequence = publicationSequence
+
+        func adoptRecordMetadata() {
+            if domainWorkspaceDigestsByID[workspaceID] != digest {
+                invalidateDomainReadRegistration(for: workspaceID)
+            }
+            applyDomainAuthorityBaseline(
+                workspaceID: workspaceID, revisions: record.revisions, digest: digest,
+                health: record.health, catalogRevision: domainWorkspaceCatalogRevision
+            )
+        }
+        /// A new publication sequence cancels a check that is still running, so it starts again.
+        func restartRestoreClassification() {
+            scheduleAuthorityIncompleteRestoreClassification(
+                workspaces: workspaces,
+                fileURLsByWorkspaceID: domainWorkspaceFileURLsByID,
+                revisionsByWorkspaceID: domainWorkspaceRevisionsByID,
+                publicationSequence: publicationSequence
+            )
+        }
+
+        let previousWorkspaces = workspaces
+        catalogApplicationDepth += 1
+        do {
+            defer { catalogApplicationDepth -= 1 }
+            let previousManifest = canonicalRootStateByWorkspaceID[workspaceID]?.manifest
+            var canonical = model ?? workspaces[index]
+            canonical.repoPaths = record.document.metadata.repoPaths
+            let repoPaths = observeCanonicalRoots(canonical, revisions: record.revisions, publishesRoots: false)
+            adoptRecordMetadata()
+            guard var projected = model else {
+                restartRestoreClassification()
+                return true
+            }
+            projected.repoPaths = repoPaths
+
+            var projection = workspaces
+            projection[index] = projected
+            // Every protected workspace is reconciled, so each one still needs its known baseline.
+            var repairBaselines: [UUID: AgentSessionLifecycleAuthority.ProjectionRepairBaseline] = [:]
+            for (id, revisions) in domainWorkspaceRevisionsByID {
+                guard let digest = domainWorkspaceDigestsByID[id] else { continue }
+                repairBaselines[id] = .working(revision: revisions.workingRevision, digest: digest)
+            }
+            let lifecycleProjection = agentSessionProjectionReconciler?(projection, workspaces, repairBaselines)
+            projection = lifecycleProjection?.workspaces ?? projection
+            if projection.first(where: { $0.id == activeWorkspaceID }) != activeWorkspace {
+                preserveLocalUnpublishedComposeTabs(in: &projection)
+            }
+            applyVisibleComposeTabSelection(to: &projection)
+            if projection[index] != workspaces[index] {
+                invalidateFullDocumentAdoption(workspaceID: workspaceID)
+            }
+            publishProjectedWorkspaceRow(projection, at: index)
+            restartRestoreClassification()
+            if let canonicalManifest = canonicalRootStateByWorkspaceID[workspaceID]?.manifest {
+                acceptRootReconciliationTarget(workspaceID: workspaceID, manifest: canonicalManifest)
+                if previousManifest != canonicalManifest {
+                    requestRootReconciliation(workspaceID: workspaceID)
+                }
+            }
+            reconcileProjectedWorkspaceSelection(preferredActiveWorkspaceID: activeWorkspaceID)
+            presentProjectedComposeTabs()
+            for protectedWorkspaceID in lifecycleProjection?.newlyRequiredRepairWorkspaceIDs ?? [] {
+                bumpStateVersion(for: protectedWorkspaceID)
+            }
+            presentAdoptedHostContextCommits(lifecycleProjection?.adoptedHostContextTabs ?? [:])
+        }
+        // Synchronous subscribers may have closed the window or applied something newer.
+        guard !isPreparingForWindowClose, !Task.isCancelled,
+              lastDomainProjectionSequence == publicationSequence
+        else { return false }
+        adoptFullDocumentBaseline(
+            workspaceID: workspaceID, revisions: record.revisions, digest: digest, fileURL: record.document.fileURL
+        )
+        refreshChooserRowsAfterLocalMutation(from: previousWorkspaces)
         return true
     }
 

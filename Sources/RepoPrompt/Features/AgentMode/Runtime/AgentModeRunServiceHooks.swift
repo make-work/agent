@@ -219,6 +219,8 @@ extension AgentModeRunService.Hooks {
         source: String,
         supportsFollowUp: Bool,
         barrier: AgentRunTerminalCommitBarrier,
+        opening: AgentRunOpeningInput?,
+        returnWaiting: @MainActor () -> Void = {},
         prepareProviderState: @escaping () -> (@MainActor () async -> Void)? = { nil }
     ) async {
         await core.commitAcquireFailure(
@@ -230,6 +232,8 @@ extension AgentModeRunService.Hooks {
             source: source,
             supportsFollowUp: supportsFollowUp,
             barrier: barrier,
+            opening: opening,
+            returnWaiting: returnWaiting,
             prepareProviderState: prepareProviderState
         )
     }

@@ -446,7 +446,7 @@ Compatibility contract (verified by `NotificationSettingsPersistenceTests`):
 
 ### 9.2 UI
 
-`Features/Settings/Views/General/NotificationSettingsView.swift` is the "Notifications" pane under Settings → General (`SettingsTab.notifications`; `.showNotificationSettingsTab` opens it). It shows the macOS authorization status with an "Open System Settings…" button, then descriptor-driven toggles grouped into General, Agent Sessions, Responding from Notifications, and Chat & Context Builder.
+`Features/Settings/Views/General/NotificationSettingsView.swift` is the "Notifications" pane under Settings → General (`SettingsTab.notifications`). It shows the macOS authorization status with an "Open System Settings…" button, then descriptor-driven toggles grouped into General, Agent Sessions, Responding from Notifications, and Chat & Context Builder.
 
 ### 9.3 MCP `app_settings`
 

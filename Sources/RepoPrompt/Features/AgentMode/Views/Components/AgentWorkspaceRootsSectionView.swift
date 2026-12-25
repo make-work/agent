@@ -1,5 +1,6 @@
 import AppKit
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
 import RepoPromptVCS
@@ -11,15 +12,10 @@ import SwiftUI
 ///   - Folder list with add/remove
 ///   - Models + Permissions + Settings buttons at the bottom
 ///
-/// SEARCH-HELPER: Agent Mode sidebar bottom bar, Models popover button,
+/// SEARCH-HELPER: Agent Mode sidebar bottom bar, Models button,
 /// Permissions popover button, Agent Mode settings gear, sidebar roots bottom bar
 struct AgentWorkspaceRootsSectionView: View {
     @ObservedObject var rootsStore: AgentWorkspaceRootsSidebarStore
-    let promptManager: PromptViewModel
-    /// Plain `let` — the roots section forwards the reference into the Models
-    /// popover, which reads availability lazily when its menu is opened. The
-    /// bottom bar itself does not depend on API settings state.
-    let apiSettingsVM: APISettingsViewModel
     let onManageWorkspaces: () -> Void
     /// Worktree indicators for the active Agent session, keyed by logical
     /// workspace-root path (raw and standardized forms). Empty when the active
@@ -31,21 +27,16 @@ struct AgentWorkspaceRootsSectionView: View {
     var worktreeMergeAttentionsByLogicalRootPath: [String: AgentWorktreeMergeAttention] = [:]
     var branchSwitchActions: AgentWorkspaceBranchSwitchActions = .unavailable
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var addFolderError: String?
     @State private var hoveredRootID: UUID?
     @FocusState private var focusedRootAction: RootActionFocus?
-    @State private var showModelsPopover = false
     @State private var showPermissionsPopover = false
-    @State private var showCodemapPopover = false
-    @State private var showCodeMapButtons = OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
+    @State private var canSwitchBranch = GlobalSettingsStore.sharedOptionalFeatures().isOn(.branchSwitcher)
     @State private var isAddFolderHovered = false
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
         fontScale.preset
     }
-
-    private typealias CodemapSummary = AgentWorkspaceCodemapSummary
 
     private struct RootActionFocus: Hashable {
         enum Action: Hashable {
@@ -194,10 +185,6 @@ struct AgentWorkspaceRootsSectionView: View {
         }
     }
 
-    private var codemapSummary: CodemapSummary {
-        CodemapSummary.make(roots.map(\.codemap))
-    }
-
     /// Resolves the active session's worktree indicator bound to `row`, if any.
     private func worktreeIndicator(for row: AgentWorkspaceRootRow) -> AgentWorktreeIndicator? {
         if let direct = worktreeIndicatorsByLogicalRootPath[row.fullPath] {
@@ -253,8 +240,7 @@ struct AgentWorkspaceRootsSectionView: View {
         .shadow(color: .black.opacity(0.15), radius: 8, x: 0, y: -2)
         .padding(.horizontal, panelHorizontalPadding)
         .padding(.bottom, panelBottomPadding)
-        .onAppear { updateCodeMapButtonVisibility(GlobalSettingsStore.shared.shownOptionalToolbarButtons) }
-        .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges, perform: updateCodeMapButtonVisibility)
+        .onReceive(GlobalSettingsStore.shared.optionalFeatureChanges) { canSwitchBranch = $0.isOn(.branchSwitcher) }
         .alert("Error Adding Folder", isPresented: Binding(
             get: { addFolderError != nil },
             set: { if !$0 { addFolderError = nil } }
@@ -264,15 +250,6 @@ struct AgentWorkspaceRootsSectionView: View {
             if let error = addFolderError {
                 Text(error)
             }
-        }
-    }
-
-    private func updateCodeMapButtonVisibility(_ buttons: Set<OptionalToolbarButton>) {
-        let shown = OptionalToolbarButton.codeMaps.isVisible(in: buttons)
-        guard showCodeMapButtons != shown else { return }
-        showCodeMapButtons = shown
-        if !shown {
-            showCodemapPopover = false
         }
     }
 
@@ -297,15 +274,8 @@ struct AgentWorkspaceRootsSectionView: View {
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: true, vertical: false)
 
-            HStack(spacing: headerButtonSpacing) {
-                workspaceDropdown
-                    .layoutPriority(1)
-
-                if showCodeMapButtons {
-                    codemapStatusTag
-                        .layoutPriority(2)
-                }
-            }
+            workspaceDropdown
+                .layoutPriority(1)
 
             Spacer(minLength: 0)
 
@@ -323,206 +293,6 @@ struct AgentWorkspaceRootsSectionView: View {
             .disabled(rootsStore.isExitDisabled)
             .opacity(rootsStore.isExitDisabled ? 0.5 : 1)
         }
-    }
-
-    private var codemapStatusTag: some View {
-        let summary = codemapSummary
-        return Button {
-            showCodemapPopover.toggle()
-        } label: {
-            ViewThatFits(in: .horizontal) {
-                codemapStatusTagLabel(summary, showsText: true)
-                codemapStatusTagLabel(summary, showsText: false)
-            }
-        }
-        .buttonStyle(CustomButtonStyle(verticalPadding: 0, horizontalPadding: 8, height: 26))
-        .hoverTooltip(summary.tooltip, .top)
-        .accessibilityLabel("Code Map status")
-        .accessibilityValue(summary.accessibilityValue)
-        .popover(isPresented: $showCodemapPopover, arrowEdge: .top) {
-            codemapPopoverContent
-        }
-    }
-
-    private func codemapStatusTagLabel(
-        _ summary: CodemapSummary,
-        showsText: Bool
-    ) -> some View {
-        let tint = codemapSummaryTint(summary)
-        return HStack(spacing: fontPreset.scaledClamped(5, max: 7)) {
-            if showsText {
-                Text(summary.label)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .medium))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            codemapSummaryIndicator(summary)
-        }
-        .foregroundStyle(tint)
-    }
-
-    @ViewBuilder
-    private func codemapSummaryIndicator(_ summary: CodemapSummary) -> some View {
-        let size = fontPreset.scaledClamped(15, min: 15, max: 20)
-        let tint = codemapSummaryTint(summary)
-        ZStack {
-            switch summary.state {
-            case .indexing, .reconciling:
-                if let progress = summary.progressFraction {
-                    Circle()
-                        .stroke(tint.opacity(0.25), lineWidth: 2)
-                    Circle()
-                        .trim(from: 0, to: progress)
-                        .stroke(tint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .animation(reduceMotion ? nil : .linear(duration: 0.15), value: progress)
-                } else {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(tint)
-                        .accessibilityHidden(true)
-                }
-            case .ready:
-                Image(systemName: "checkmark.circle")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .medium))
-            case .paused:
-                Image(systemName: "pause.circle.fill")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .medium))
-            case .recoveryExhausted:
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .medium))
-            case .mixed:
-                Image(systemName: "circle.lefthalf.filled")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .medium))
-            case .unavailable:
-                Image(systemName: "slash.circle")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .medium))
-            }
-        }
-        .frame(width: size, height: size)
-    }
-
-    private func codemapSummaryTint(_ summary: CodemapSummary) -> Color {
-        switch summary.state {
-        case .indexing: .blue
-        case .reconciling: .orange
-        case .ready: .secondary
-        case .recoveryExhausted, .mixed: .orange
-        case .paused, .unavailable: .secondary
-        }
-    }
-
-    private var codemapPopoverContent: some View {
-        let summary = codemapSummary
-        return VStack(alignment: .leading, spacing: fontPreset.scaledClamped(10, max: 14)) {
-            HStack(spacing: fontPreset.scaledClamped(8, max: 10)) {
-                codemapSummaryIndicator(summary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Code Map Mapping")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .semibold))
-                    Text(summary.detailText)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-            }
-
-            if summary.state == .indexing || summary.state == .reconciling {
-                if let progress = summary.progressFraction {
-                    ProgressView(value: progress)
-                        .tint(.accentColor)
-                    if let classified = summary.classifiedCount, let total = summary.supportedCount {
-                        Text("\(classified) of \(total) files indexed")
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Text(summary.preSealProgressText)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Divider()
-
-            Text("Repositories")
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
-
-            ScrollView(.vertical) {
-                LazyVStack(spacing: fontPreset.scaledClamped(6, max: 8)) {
-                    ForEach(roots, id: \.id) { row in
-                        codemapRootPopoverRow(row)
-                    }
-                }
-            }
-            .frame(maxHeight: fontPreset.scaledClamped(260, min: 140, max: 360))
-            .scrollIndicators(.automatic)
-        }
-        .padding(fontPreset.scaledClamped(14, max: 18))
-        .frame(width: fontPreset.scaledClamped(320, min: 290, max: 390))
-    }
-
-    private func codemapRootPopoverRow(_ row: AgentWorkspaceRootRow) -> some View {
-        let pending = rootsStore.isCodemapActionPending(rowID: row.id)
-        let actionTitle = row.codemap.canRetry ? "Retry" : (row.codemap.isPaused ? "Resume" : "Pause")
-        return VStack(alignment: .leading, spacing: fontPreset.scaledClamped(5, max: 7)) {
-            HStack(spacing: fontPreset.scaledClamped(7, max: 9)) {
-                Image(systemName: "folder.fill")
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(row.name)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(row.codemap.statusText)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 9))
-                        .foregroundStyle(codemapTint(row.codemap.tone))
-                }
-                Spacer(minLength: 4)
-                if row.codemap.canRetry || row.codemap.canToggle {
-                    Button {
-                        Task {
-                            if row.codemap.canRetry {
-                                await rootsStore.retryCodemapGeneration(rowID: row.id)
-                            } else {
-                                await rootsStore.toggleCodemapGeneration(rowID: row.id)
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if pending {
-                                ProgressView()
-                                    .controlSize(.mini)
-                            } else {
-                                Image(
-                                    systemName: row.codemap.canRetry
-                                        ? "arrow.clockwise"
-                                        : (row.codemap.isPaused ? "play.fill" : "pause.fill")
-                                )
-                            }
-                            Text(actionTitle)
-                        }
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .medium))
-                    }
-                    .buttonStyle(CustomButtonStyle(verticalPadding: 0, horizontalPadding: 6, height: 22))
-                    .disabled(pending)
-                    .accessibilityLabel("\(actionTitle) Code Map generation for \(row.name)")
-                }
-            }
-
-            if row.codemap.showsProgress, let progress = row.codemap.progressFraction {
-                ProgressView(value: progress)
-                    .tint(codemapTint(row.codemap.tone))
-            }
-        }
-        .padding(.horizontal, fontPreset.scaledClamped(8, max: 11))
-        .padding(.vertical, fontPreset.scaledClamped(7, max: 9))
-        .background(
-            RoundedRectangle(cornerRadius: fontPreset.scaledClamped(8, max: 11), style: .continuous)
-                .fill(Color.secondary.opacity(0.08))
-        )
-        .hoverTooltip(row.codemap.tooltip, .top)
     }
 
     // MARK: - Workspace Dropdown
@@ -715,15 +485,6 @@ struct AgentWorkspaceRootsSectionView: View {
         .padding(.leading, rootFolderIconWidth + rootRowSpacing)
     }
 
-    private func codemapTint(_ tone: AgentWorkspaceCodemapPresentation.Tone) -> Color {
-        switch tone {
-        case .accent: .accentColor
-        case .success: .green
-        case .warning: .orange
-        case .secondary: .secondary
-        }
-    }
-
     private func rootActionsOverlay(_ row: AgentWorkspaceRootRow, hasMultipleRoots: Bool) -> some View {
         HStack(spacing: rootActionOverlaySpacing) {
             if hasMultipleRoots {
@@ -786,7 +547,7 @@ struct AgentWorkspaceRootsSectionView: View {
             copyToPasteboard(row.name)
         }
 
-        // Item presence must not depend on live git/codemap/worktree state: SwiftUI can
+        // Item presence must not depend on live git/worktree state: SwiftUI can
         // re-evaluate this builder while AppKit measures the open menu, and a shrinking
         // item array crashes AppKit (REPOPROMPT-DK). Live state toggles titles/enablement.
         let checkout = AgentWorkspaceRootContextValues.rootCheckout(for: row.gitContext)
@@ -794,24 +555,6 @@ struct AgentWorkspaceRootsSectionView: View {
             if let checkout { copyToPasteboard(checkout.value) }
         }
         .disabled(checkout == nil)
-
-        Divider()
-
-        let canRetryCodemap = row.codemap.canRetry
-        Button(
-            canRetryCodemap
-                ? "Retry Code Map Indexing"
-                : (row.codemap.isPaused ? "Resume Code Map Generation" : "Pause Code Map Generation")
-        ) {
-            Task {
-                if canRetryCodemap {
-                    await rootsStore.retryCodemapGeneration(rowID: row.id)
-                } else {
-                    await rootsStore.toggleCodemapGeneration(rowID: row.id)
-                }
-            }
-        }
-        .disabled(rootsStore.isCodemapActionPending(rowID: row.id) || (!canRetryCodemap && !row.codemap.canToggle))
 
         Divider()
 
@@ -872,12 +615,23 @@ struct AgentWorkspaceRootsSectionView: View {
 
     // MARK: - Git Context Capsule
 
+    @ViewBuilder
     private func gitContextCapsule(_ context: GitWorktreeContextSummary, row: AgentWorkspaceRootRow) -> some View {
-        GitContextBranchSwitchCapsule(
-            row: row,
-            context: context,
-            actions: branchSwitchActions
-        )
+        if canSwitchBranch {
+            GitContextBranchSwitchCapsule(
+                row: row,
+                context: context,
+                actions: branchSwitchActions
+            )
+        } else {
+            Text(context.branchDisplayText ?? "unknown branch")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .medium))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .hoverTooltip(context.tooltipText, .top)
+                .accessibilityLabel(context.accessibilityText)
+        }
     }
 
     // MARK: - Worktree Capsule
@@ -978,15 +732,20 @@ struct AgentWorkspaceRootsSectionView: View {
     // MARK: - Bottom Bar (Models + Permissions + Settings)
 
     /// Bottom bar for the workspace roots card. Three controls:
-    ///   - Models popover: Oracle / Plan model, Context Builder agent, sub-agent
-    ///     role defaults (explore / engineer / pair / design)
+    ///   - Models: opens Agent Models settings
     ///   - Permissions popover: sub-agent sandbox policy + deep links to the
     ///     full Agent Permissions page
     ///   - Gear: opens the Agent Mode settings Overview for everything else
     private var bottomBar: some View {
         HStack(spacing: bottomBarSpacing) {
             // Models button (Oracle + Context Builder + Role Defaults)
-            Button(action: { showModelsPopover.toggle() }) {
+            Button(action: {
+                NotificationCenter.default.post(
+                    name: .showAgentModelsSettingsTab,
+                    object: nil,
+                    userInfo: ["windowID": rootsStore.windowID]
+                )
+            }) {
                 HStack(spacing: fontPreset.scaledClamped(4, max: 6)) {
                     Image(systemName: "brain")
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
@@ -996,13 +755,6 @@ struct AgentWorkspaceRootsSectionView: View {
             }
             .buttonStyle(CustomButtonStyle(verticalPadding: 0, horizontalPadding: 8, height: 24))
             .hoverTooltip("Oracle, Context Builder, and sub-agent role models", .top)
-            .popover(isPresented: $showModelsPopover, arrowEdge: .trailing) {
-                AgentModelsPopoverView(
-                    promptViewModel: promptManager,
-                    apiSettingsVM: apiSettingsVM,
-                    windowID: rootsStore.windowID
-                )
-            }
 
             // Permissions button (sub-agent sandbox policy + deep links)
             Button(action: { showPermissionsPopover.toggle() }) {

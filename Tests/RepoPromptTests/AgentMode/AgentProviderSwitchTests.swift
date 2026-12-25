@@ -5,6 +5,8 @@ import RepoPromptAgentRuntime
     import RepoPromptACPProviders
     @testable import RepoPromptApp
     import RepoPromptDomainRuntime
+    import RepoPromptSettingsCore
+    import RepoPromptShared
     import XCTest
 
     final class AgentProviderSwitchTests: XCTestCase {
@@ -519,6 +521,28 @@ import RepoPromptAgentRuntime
             }
         }
 
+        @MainActor
+        func testHandoverOffersTheHistoryToolOnlyWhileItIsOn() {
+            let settings = GlobalSettingsStore.shared
+            defer { settings.setFeatures([.history: false]) }
+            let viewModel = AgentModeViewModel(
+                testWindowID: -991,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("This test must not start a Codex session")
+                },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true }
+            )
+            let session = viewModel.session(for: UUID())
+            for isOn in [true, false, true] {
+                settings.setFeatures([.history: isOn])
+                XCTAssertEqual(
+                    viewModel.linkExecutionRuntime.providerSwitchHistoryToolAllowed(session, destination: .codexExec), isOn
+                )
+            }
+        }
+
         func testZeroToolControlTurnExcludedAcrossRestoreWithOriginalIndicesNotRenumbered() throws {
             let request = try XCTUnwrap(Handover.summaryRequest(wordLimit: 100))
             let transcript = AgentTranscript(turns: [fixture(request: "task"), fixture(request: request, replies: [.assistant("recap")]), fixture(request: "later")])
@@ -990,24 +1014,22 @@ import RepoPromptAgentRuntime
         }
 
         func testDirectCallerCancellationKeepsCompleteDiscovery() async throws {
-            for generation: UInt64? in [nil, 0] {
-                let fixture = try SkillScanFixture()
-                defer { fixture.remove() }
-                let catalog = fixture.catalog()
-                var caller: Task<Void, Never>?
-                catalog.test_beforeSecondRoot = { @MainActor in
-                    caller?.cancel()
-                }
-                caller = Task {
-                    await catalog.refresh(workspacePaths: [fixture.workspace.path], agentKind: .claudeCode, generation: generation)
-                }
-                let task = try XCTUnwrap(caller)
-                await task.value
-                catalog.test_beforeSecondRoot = nil
-                XCTAssertTrue(task.isCancelled)
-                XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), fixture.expected())
-                XCTAssertEqual(fixture.manager.counts.roots, 8)
+            let fixture = try SkillScanFixture()
+            defer { fixture.remove() }
+            let catalog = fixture.catalog()
+            var caller: Task<Void, Never>?
+            catalog.test_beforeSecondRoot = { @MainActor in
+                caller?.cancel()
             }
+            caller = Task {
+                await catalog.refresh(workspacePaths: [fixture.workspace.path], agentKind: .claudeCode)
+            }
+            let task = try XCTUnwrap(caller)
+            await task.value
+            catalog.test_beforeSecondRoot = nil
+            XCTAssertTrue(task.isCancelled)
+            XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), fixture.expected())
+            XCTAssertEqual(fixture.manager.counts.roots, 8)
         }
     }
 
@@ -1082,7 +1104,7 @@ import RepoPromptAgentRuntime
                             : directory.appendingPathComponent(name + ".md")
                         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                         let description = "Fixture \(bucket)-\(index)"
-                        let template = "---\nname: \(name)\ndescription: \(description)\nrepoprompt_variant: diagnostic\n---\nBody \(bucket)-\(index)"
+                        let template = "---\nname: \(name)\ndescription: \(description)\n\(MCPFilesystemIdentity.current.managedSkillKeyPrefix)variant: diagnostic\n---\nBody \(bucket)-\(index)"
                         try template.write(to: file, atomically: true, encoding: .utf8)
                         definitions.append(AgentSkillDefinition(
                             id: "\(sources[bucket].rawValue):\(name):\(file.path)", name: name,

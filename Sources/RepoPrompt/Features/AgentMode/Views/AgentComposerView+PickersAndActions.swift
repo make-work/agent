@@ -23,37 +23,6 @@ import UniformTypeIdentifiers
 extension AgentComposerView {
     // MARK: - Agent Pickers
 
-    var automaticRouterTargetChip: some View {
-        let serviceName = props.automaticRouterServiceName
-        return Button {
-            openAgentDecisionsSettings(section: .modelRouter)
-        } label: {
-            accentChipLabel(
-                icon: "arrow.triangle.branch",
-                title: serviceName.map { "Model Router · \($0)" } ?? "Model Router",
-                iconWeight: .medium
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Model Router")
-        .accessibilityValue(serviceName.map { "Using \($0)" } ?? "On")
-        .hoverTooltip("Model Router asks \(serviceName ?? "the selected service") to choose a model and reasoning effort for this new task. Click to open Model Router settings.")
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    func automaticEffortChip(serviceName: String) -> some View {
-        Button {
-            openAgentDecisionsSettings(section: .autoEffort)
-        } label: {
-            accentChipLabel(icon: "gauge.open.with.lines.needle.33percent", title: "Auto Effort · \(serviceName)")
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Auto Effort")
-        .accessibilityValue("Using \(serviceName)")
-        .hoverTooltip("Auto Effort uses \(serviceName) before eligible turns; otherwise, your current effort applies. Click to open Auto Effort settings.")
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
     func effortPickerLabel(_ manualDisplayName: String) -> some View {
         Text(manualDisplayName)
             .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
@@ -140,17 +109,6 @@ extension AgentComposerView {
         .cornerRadius(6)
     }
 
-    func openAgentDecisionsSettings(section: SettingsWindowCoordinator.AgentDecisionsSection) {
-        NotificationCenter.default.post(
-            name: .showModelRouterSettingsTab,
-            object: nil,
-            userInfo: [
-                "windowID": windowID,
-                "agentDecisionsSection": section
-            ]
-        )
-    }
-
     @ViewBuilder
     var agentProviderModelPicker: some View {
         let isLocked = false
@@ -208,16 +166,13 @@ extension AgentComposerView {
     }
 
     func inputBarModelMenuItems(for agent: AgentProviderKind) -> [StableMenuItem] {
-        if actions.submitDraft != nil, props.canUseLinkedAgentSession, agent != props.selectedAgent {
-            return [.message("Change provider in workspace")]
-        }
         let options = inputBarModelOptions(for: agent)
         if options.isEmpty {
             return [.action("Use \(agent.displayName)", isEnabled: true, imageSystemName: agent.iconName) {
                 actions.selectAgentModel(agent, "")
             }]
         }
-        if agent == .cursor, actions.submitDraft == nil {
+        if agent == .cursor {
             return AgentModelStableMenuItems.cursorModelItems(
                 options: options,
                 selectedModelRaw: props.selectedAgent == .cursor ? ((try? CursorAIModelCatalog.ModelSpecifier(raw: props.selectedModelRaw).baseModelRaw) ?? props.selectedModelRaw) : "",
@@ -854,37 +809,6 @@ extension AgentComposerView {
 
     // MARK: - Actions
 
-    func sendRepromptOriginal(expectedID: UUID) {
-        guard let operation = repromptViewModel?.repromptOperation, operation.id == expectedID,
-              let tabID = currentTabID, operation.sourceTabID == tabID else { return }
-        operation.useOriginal()
-        guard operation.phase == .completed else { return }
-        loadDraftFromSession(for: tabID)
-        submitMessage(rawDraftSnapshot: localInputText, restoreFocus: true)
-    }
-
-    func undoRepromptDraft(expectedID: UUID?) {
-        guard let expectedID, let viewModel = repromptViewModel, let operation = viewModel.repromptOperation,
-              operation.id == expectedID, viewModel.currentTabID == operation.sourceTabID,
-              operation.validate() else { return }
-        // Flush a last keystroke even if SwiftUI's onChange has not run yet.
-        if let tabID = currentTabID {
-            actions.storeDraft(tabID, localInputText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-        }
-        repromptViewModel?.undoReprompt()
-    }
-
-    func repromptAgain() -> Bool {
-        retireUnownedSubmissionLatch()
-        if repromptViewModel?.repromptOperation?.phase.isBusy == true || isSubmissionPending { return true }
-        guard props.canSendWithCurrentProvider,
-              let target = renderedSubmitTarget, let repromptViewModel else { return false }
-        guard let native = nativeComposerEditor.snapshot(matching: AnyHashable(target.tabID)), !native.hasMarkedText else { return true }
-        setLocalInputText(native.text)
-        actions.storeDraft(target.tabID, localInputText, acknowledgedDraftRestorationSequenceByTab[target.tabID] ?? 0)
-        return repromptViewModel.requestComposerRepromptAgain(target: target, text: localInputText)
-    }
-
     func sendMessage() {
         guard let tabID = currentTabID,
               let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID)), !native.hasMarkedText else { return }
@@ -907,29 +831,6 @@ extension AgentComposerView {
         }
         let trimmed = rawDraftSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || hasPendingAttachments else { return }
-        if let submitDraft = actions.submitDraft, let tabID = currentTabID {
-            draftSubmissionPending = true
-            setLocalInputText(rawDraftSnapshot)
-            draftSubmittedText = rawDraftSnapshot
-            draftSubmittedRevision = submissionLatch.inputRevision
-            actions.storeDraft(tabID, rawDraftSnapshot, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-            Task { @MainActor in
-                let result = await submitDraft(rawDraftSnapshot)
-                draftSubmissionPending = false
-                guard currentTabID == tabID else { return }
-                switch result {
-                case .submitted:
-                    // Never clear typing that happened while admission or provider dispatch awaited.
-                    if localInputText == rawDraftSnapshot {
-                        // The independent model owns clearing/restoration and allocation-time
-                        // transfer. Its published canonical draft may already contain newer typing.
-                        loadDraftFromSession(for: tabID)
-                    }
-                case let .blocked(message): showSteeringUnsupportedNotice(message)
-                }
-            }
-            return
-        }
         guard let submitTarget = renderedSubmitTarget else {
             logViewSubmitRejection(reason: "view_nil_target", target: props.submitTarget)
             showSteeringUnsupportedNotice(props.submitDisabledReason ?? Self.staleSubmitTargetMessage)
@@ -937,11 +838,8 @@ extension AgentComposerView {
         }
         setLocalInputText(rawDraftSnapshot)
         actions.storeDraft(submitTarget.tabID, rawDraftSnapshot, acknowledgedDraftRestorationSequenceByTab[submitTarget.tabID] ?? 0)
-        if manual, submitTarget.route == .existingAgentSession, hasPendingAttachments || !props.queuedMessages.isEmpty,
-           queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, onlyForFollowUp: true) { return }
-        if actions.prepareReprompt(submitTarget, rawDraftSnapshot) {
-            return
-        }
+        if manual, submitTarget.route == .existingAgentSession,
+           queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, delivery: .steerWhenReady) { return }
         guard let attempt = submissionLatch.begin(
             target: submitTarget,
             rawDraftSnapshot: rawDraftSnapshot
@@ -1039,10 +937,10 @@ extension AgentComposerView {
     }
 
     func canMutateAttachments(tabID: UUID) -> Bool {
-        let liveTabID: UUID? = if let repromptViewModel, subject.isCurrent { repromptViewModel.currentTabID }
+        let liveTabID: UUID? = if let viewModel, subject.isCurrent { viewModel.currentTabID }
         else { currentTabID }
         return !pendingSubmissionStore.hasPendingSubmission(tabID: tabID)
-            && repromptStore.allowsAttachmentMutation(tabID: tabID, currentTabID: liveTabID)
+            && liveTabID == tabID
     }
 
     func pickFiles() {
@@ -1140,9 +1038,6 @@ extension AgentComposerView {
     func loadDraftFromSession(for tabID: UUID) {
         isSyncingDraftFromSession = true
         let snapshot = actions.loadDraft(tabID)
-        if let update = repromptStore.draftUpdate, update.tabID == tabID {
-            acknowledgedRepromptPublicationsByTab[tabID] = update.identity
-        }
         acknowledgedDraftRestorationSequenceByTab[tabID] = snapshot.restorationSequence
         setLocalInputText(
             snapshot.text,

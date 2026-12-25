@@ -15,10 +15,6 @@ extension AgentSessionComposerSubmitRuntime {
         let steeringDraftText: String
         let workflow: AgentWorkflowDefinition?
         let workflowMutationGeneration: UInt64?
-        let autoEffortSelection: AutoEffortTurnSelection?
-        let routerAudit: AgentAutomationTurnAudit.Feature?
-        let autoEffortAudit: AgentAutomationTurnAudit.Feature?
-        let repromptAudit: AgentAutomationTurnAudit.Reprompt?
         let steeringMessage: String?
         let skipsSlashExpansion: Bool
         let registersLocalComposerOrigin: Bool
@@ -68,7 +64,7 @@ extension AgentSessionComposerSubmitRuntime {
                 row.sequenceIndex = session.nextSequenceIndex
                 let handover = request.providerSwitchPreparation?.accepting(row.id, session: session)
                 guard let accepted = publishCanonicalInput(
-                    row, claim: claim, host: host, command: command,
+                    row, typedText: request.restorationDraftText, claim: claim, host: host, command: command,
                     registersLocalComposerOrigin: request.registersLocalComposerOrigin
                 ) else { return nil }
                 return PreparedTurn(
@@ -76,7 +72,6 @@ extension AgentSessionComposerSubmitRuntime {
                     taggedFiles: row.taggedFileAttachments, providerTaggedFiles: request.providerTaggedFiles,
                     userItemID: row.id, draftText: request.restorationDraftText, workflow: request.workflow,
                     workflowMutationGeneration: request.workflowMutationGeneration, anchorRollback: accepted.anchorRollback,
-                    autoEffortSelection: request.autoEffortSelection,
                     options: .init(
                         skipsSlashExpansion: request.skipsSlashExpansion, stopFence: stop,
                         localComposerCandidate: accepted.localComposerCandidate, initialUserItemID: row.id,
@@ -122,10 +117,13 @@ extension AgentSessionComposerSubmitRuntime {
                     receipt.settle(.accepted)
                 case .followUp:
                     owner.usage.enqueueUserTurnEstimate(message: turn.message, attachments: row.attachments, for: session)
-                    session.pendingInstructions.append(.init(
+                    var followUp = AgentRunPendingInstruction(
                         providerText: turn.message, localDraftText: request.followUpDraftText,
                         stopFence: stop, skipsSlashExpansion: request.skipsSlashExpansion
-                    ))
+                    )
+                    followUp.peerOrigin = session.peerOrigin(ofRow: row.id)
+                    followUp.rowID = row.id
+                    session.pendingInstructions.append(followUp)
                     session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained)
                     receipt.settle(.accepted)
                 case .restartClaudeForImages:
@@ -139,6 +137,7 @@ extension AgentSessionComposerSubmitRuntime {
             },
             didEnqueue: { turn in
                 let row = turn.publication.item
+                releasedFiles = !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty
                 if request.consumesPreparedAttachments {
                     if session.userWorkflowSelectionMutationGeneration == request.workflowMutationGeneration {
                         session.selectedWorkflow = nil
@@ -147,9 +146,9 @@ extension AgentSessionComposerSubmitRuntime {
                     let fileIDs = Set(row.taggedFileAttachments.map(\.id))
                     session.pendingFileAttachments.removeAll { imageIDs.contains($0.id) }
                     session.pendingTaggedFileAttachments.removeAll { fileIDs.contains($0.id) }
-                    releasedFiles = !imageIDs.isEmpty || !fileIDs.isEmpty
                 }
                 recordCanonicalInputAcceptance(request, row: row, session: session, host: host, links: links)
+                claim.cancellation.peerInput?.accepted()
                 // A transcript projection can normalize the published row. Dispatch owns
                 // the original payload now, so nothing reads back that representation.
                 owner.presentation.bindingChanged(session)
@@ -162,32 +161,33 @@ extension AgentSessionComposerSubmitRuntime {
         host: AgentSessionRuntimeHost, links: AgentSessionLinkExecutionRuntime
     ) {
         let owner = host.scope
-        if let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID) {
-            session.observerWaitRelease = (session.runID, session.activeRunAttemptID, AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint))
-            links.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .localUserWon)
-        }
-        let settings = host.modelRouterSettingsStore
-        func defaultAudit(_ enabled: Bool) -> AgentAutomationTurnAudit.Feature {
-            .init(configured: enabled, eligible: false, judgmentRequested: false, decision: enabled ? .ineligible : .disabled)
-        }
         session.appendAutomationAudit(.init(
             turnID: row.id, createdAt: row.timestamp,
-            router: request.routerAudit ?? defaultAudit(settings.modelRouterConfiguration().enabled),
-            autoEffort: request.autoEffortAudit ?? defaultAudit(settings.autoEffortEnabled()),
+            router: .disabled, autoEffort: .disabled,
             acceptedProviderRaw: session.selectedAgent.rawValue, acceptedModelRaw: session.selectedModelRaw,
-            acceptedEffortRaw: session.selectedReasoningEffortRaw, reprompt: request.repromptAudit
+            acceptedEffortRaw: session.selectedReasoningEffortRaw
         ))
         session.clearAgentSessionLinkWaitingOnAfterAcceptedTurn()
         owner.persistence.scheduleSave(for: session)
-        links.wakeInputWaiters(
-            session: session, message: request.steeringMessage,
-            environment: host.canonicalInputEnvironment(for: session), isManaged: false
-        )
+        releaseInputWaits(for: session, message: request.steeringMessage, host: host)
         if session.mcpControlContext != nil, session.runState == .running, !session.isMCPInstructionDispatchInProgress,
            session.selectedAgent != .codexExec, links.inputRouting(for: session, hasImages: false).activeSteering == nil
         {
             owner.mcp.signalMCPInstructionDeliveredFireAndForget(for: session)
         }
+    }
+
+    /// Local input releases an agent blocked in a wait tool, whether it is sent now or waits for an opening.
+    func releaseInputWaits(for session: AgentTabSession, message: String?, host: AgentSessionRuntimeHost) {
+        guard let links = host.scope.linkExecution else { return }
+        if let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID) {
+            session.observerWaitRelease = (session.runID, session.activeRunAttemptID, AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint))
+            links.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .localUserWon)
+        }
+        links.wakeInputWaiters(
+            session: session, message: message,
+            environment: host.canonicalInputEnvironment(for: session), isManaged: false
+        )
     }
 
     /// The exact command and user input admitted to this publication. The transcript revision
@@ -218,14 +218,14 @@ extension AgentSessionComposerSubmitRuntime {
     /// Publish through the already admitted writer. Presentation supplies text and attachments;
     /// the originating session records its own row, anchor and local-input occurrence.
     private func publishCanonicalInput(
-        _ item: AgentChatItem, claim: AgentSessionComposerSubmitClaim, host: AgentSessionRuntimeHost,
+        _ item: AgentChatItem, typedText: String, claim: AgentSessionComposerSubmitClaim, host: AgentSessionRuntimeHost,
         command: AgentSessionRuntimeStore.Command, registersLocalComposerOrigin: Bool
     ) -> PublishedInput? {
         guard let session = claim.cancellation.runTarget,
               let publication = captureCanonicalPublication(claim: claim, host: host, command: command, item: item) else { return nil }
         let anchorRollback = claim.scope.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: item)
         session.appendItem(item)
-        claim.cancellation.recordOptimisticInput(item.id, on: session)
+        claim.cancellation.recordOptimisticInput(item.id, typedText: typedText, on: session)
         let localComposerCandidate: UUID? = if registersLocalComposerOrigin, publication.membership.isCurrent,
                                                let index = publication.acceptedInputIndex
         {
@@ -268,7 +268,6 @@ extension AgentSessionComposerSubmitRuntime {
         let workflow: AgentWorkflowDefinition?
         let workflowMutationGeneration: UInt64?
         let anchorRollback: AgentTurnUserAnchorRollbackState
-        let autoEffortSelection: AutoEffortTurnSelection?
         let options: AgentDirectRunStartOptions
         let providerSwitchPreparation: AgentProviderSwitchSendPreparation?
     }
@@ -286,12 +285,8 @@ extension AgentSessionComposerSubmitRuntime {
               claim.attempt.id == receipt.attemptID,
               owner.membership(of: session)?.identity == receipt.membership.identity,
               turn.userItemID == receipt.item.id else { return false }
-        let draftIsCurrent = session.draftMutationGeneration == receipt.draftGeneration
-            || (
-                session === claim.sourceSession && session.draftText.isEmpty
-                    && session.draftMutationGeneration == claim.cancellation.ownedDraftClearGeneration
-            )
-        let canRemoveRow = draftIsCurrent && session.userWorkflowSelectionMutationGeneration == receipt.workflowGeneration
+        // The text goes above any newer draft, so typing meanwhile does not keep the row.
+        let canRemoveRow = session.userWorkflowSelectionMutationGeneration == receipt.workflowGeneration
             && session.sourceItemsRevision == receipt.expectedSourceRevision && session.items.contains(receipt.item)
         // Streaming may invalidate row removal after the composer released the files.
         // Restore unsent input only to its exact writer, retaining the diagnostic and newer edits.
@@ -318,13 +313,18 @@ extension AgentSessionComposerSubmitRuntime {
             && session.draftText == turn.draftText
         let draft = claim.cancellation.didRestoreDraft || originalDraftIsStillPresent
             ? "" : (claim.cancellation.takeOwedDraftForRecovery() ?? turn.draftText)
-        guard owner.drafts.restoreRejectedSubmission(
-            session: session, draftText: draft,
-            attachments: turn.attachments, taggedFiles: turn.taggedFiles,
-            workflow: turn.workflow, workflowMutationGeneration: turn.workflowMutationGeneration, message: message
-        ), canRemoveRow, owner.membership(of: session)?.identity == receipt.membership.identity,
-        session.sourceItemsRevision == receipt.expectedSourceRevision,
-        let index = session.items.firstIndex(of: receipt.item)
+        if let peer = claim.cancellation.peerInput {
+            owner.drafts.returnToPeer(peer, for: session)
+        } else {
+            guard owner.drafts.restoreRejectedSubmission(
+                session: session, draftText: draft,
+                attachments: turn.attachments, taggedFiles: turn.taggedFiles,
+                workflow: turn.workflow, workflowMutationGeneration: turn.workflowMutationGeneration, message: message
+            ) else { return false }
+        }
+        guard canRemoveRow, owner.membership(of: session)?.identity == receipt.membership.identity,
+              session.sourceItemsRevision == receipt.expectedSourceRevision,
+              let index = session.items.firstIndex(of: receipt.item)
         else { return false }
         owner.turnTiming.rollbackAgentTurnUserAnchor(turn.anchorRollback, session: session)
         guard owner.membership(of: session)?.identity == receipt.membership.identity,
@@ -367,7 +367,7 @@ extension AgentSessionComposerSubmitRuntime {
         let session = command.writer.session
         let agent = session.selectedAgent
         let ticket = agent == .codexExec ? session.codexDispatchSerialGate.issueTicket() : nil
-        let fallback = ticket.map { ticket in
+        var fallback = ticket.map { ticket in
             AgentTabSession.CodexFallbackSubmissionContext(
                 queueID: UUID(), providerText: turn.message, attachments: turn.attachments,
                 taggedFileAttachments: turn.taggedFiles, draftText: turn.draftText,
@@ -375,10 +375,11 @@ extension AgentSessionComposerSubmitRuntime {
                 stopFence: stop, isLocalUserInput: true
             )
         }
+        fallback?.peerOrigin = session.peerOrigin(ofRow: turn.userItemID)
         // Active Codex input can release the composer after its immutable payload enters
         // the serial queue. An idle start still owns its pending-start claim until launch.
         claim.cancellation.admitProducer(transferringToActiveRunQueue: ticket != nil)
-        return command.writer.scope.retainMessageEffect(for: session) { [self, host] in
+        return command.writer.scope.retainMessageEffect(for: session) { [self, host, fallback] in
             defer { claim.cancellation.releaseProducer() }
             var runnerOwnsComposerOrigin = false
             defer {
@@ -447,6 +448,7 @@ extension AgentSessionComposerSubmitRuntime {
         var options = turn.options
         options.stopFence = stop
         let startup = AgentRunStartOutcomeRecorder()
+        startup.returnsUnsentMessage = true
         if turn.providerSwitchPreparation?.agent == .antigravity, let links = host.scope.linkExecution {
             startup.recoverUnwrittenProviderSwitch = { dispatchID in
                 await links.providerSwitchRecoverUnwrittenDispatch(
@@ -472,9 +474,13 @@ extension AgentSessionComposerSubmitRuntime {
         let outcome = await host.startCanonicalRequest(
             command: turn.publication.command, message: turn.message, attachments: turn.attachments,
             taggedFileAttachments: turn.providerTaggedFiles, codexFallbackContext: fallback,
-            autoEffortSelection: turn.autoEffortSelection, options: options, outcome: startup,
+            options: options, outcome: startup,
             providerSwitchPreparation: turn.providerSwitchPreparation
         )
+        if startup.returnedInput {
+            receipt.settle(.accepted)
+            return (outcome, false)
+        }
         switch outcome {
         case let .preDispatchRejected(message):
             receipt.settle(.notDispatched(message))
@@ -505,8 +511,9 @@ extension AgentSessionComposerSubmitRuntime {
         // Pending-start Stop has already recovered the input. A late receipt cannot
         // reattach files the user removed after Stop.
         if claim.cancellation.isWithdrawn { return true }
-        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, releasedFiles: releasedFiles)
         let session = turn.publication.command.writer.session
+        if turn.publication.command.writer.ownsPersistentClaim { session.holdWaitingMessages() }
+        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, releasedFiles: releasedFiles)
         session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: restored ? .rolledBack : .retained)
         if restored {
             rejectedPresentation?(message)

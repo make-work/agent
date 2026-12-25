@@ -27,11 +27,8 @@ final class GitRepositoryQueryContractTests: XCTestCase {
         XCTAssertEqual(requestedPaths, [root.path])
     }
 
-    func testBlobValuesAreAvailableWithoutAppImport() throws {
+    func testObjectFormatIsAvailableWithoutAppImport() throws {
         let format = try GitObjectFormat(gitValue: "sha1")
-        let oid = GitBlobOID.blob(bytes: Data(), objectFormat: format)
-        XCTAssertEqual(oid.lowercaseHex, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
-        XCTAssertEqual(oid.objectFormat, format)
         XCTAssertEqual(format.oidHexCount, 40)
     }
 }

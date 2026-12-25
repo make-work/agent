@@ -45,12 +45,6 @@ RepoPrompt CE includes PCRE2 source and its SLJIT dependency. Their copied
 licenses are included at [`ThirdPartyLicenses/pcre2/LICENSE.txt`](ThirdPartyLicenses/pcre2/LICENSE.txt)
 and [`ThirdPartyLicenses/sljit/LICENSE`](ThirdPartyLicenses/sljit/LICENSE).
 
-## Tree-sitter grammar packages and runtime
-
-RepoPrompt CE links Tree-sitter grammar package products through fixed, source-preserving SwiftPM revision pins. Those package dependencies still require attribution when distributed.
-
-The curated [`ThirdPartyLicenses/tree-sitter/`](ThirdPartyLicenses/tree-sitter/) bundle maps the directly linked grammar products to their exact upstream repositories and revisions, and includes full license copies for the grammar packages, `SwiftTreeSitter`, its embedded Tree-sitter runtime, and the ICU subset notice shipped with that runtime.
-
 ## Resolved SwiftPM dependencies
 
 [`ThirdPartyLicenses/swiftpm/`](ThirdPartyLicenses/swiftpm/) preserves upstream
@@ -58,7 +52,7 @@ license and notice files for every remote dependency resolved by the root Swift
 package graph. Its machine-checkable
 [`inventory.tsv`](ThirdPartyLicenses/swiftpm/inventory.tsv) maps each exact
 resolved version or revision to its upstream repository and copied notice
-bundle. Tree-sitter packages refer to the separately curated bundle above.
+bundle.
 
 ## Markdownosaur
 

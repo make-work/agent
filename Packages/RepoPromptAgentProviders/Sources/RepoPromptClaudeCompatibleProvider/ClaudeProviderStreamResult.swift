@@ -24,6 +24,8 @@ public struct ClaudeProviderStreamResult: Sendable, Equatable {
     public let modelContextWindow: Int?
     public let contextUsedTokens: Int?
     public let contentMessageID: String?
+    /// Protocol type names of the message behind a non-reply result, for diagnostics only.
+    public var messageKind: String?
 
     public init(
         type: String,

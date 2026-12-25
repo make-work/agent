@@ -99,6 +99,8 @@ final class ACPIntegratedAgentModeRunner {
         localComposerCandidate: UUID? = nil,
         initialUserItemID: UUID? = nil
     ) async -> AgentRunResourceRequest? {
+        let opening = AgentRunOpeningInput(rowID: initialUserItemID, session: session, startOutcome: startOutcome)
+        let providerLaunchInput = providerLaunchInput?.retainingOpening(opening)
         var candidateTransferred = false
         defer {
             // Without a task or resource handoff nobody can finish this observation. Don't
@@ -106,7 +108,9 @@ final class ACPIntegratedAgentModeRunner {
             if !candidateTransferred, let startOutcome, startOutcome.dispatchObservation != nil, !startOutcome.hasRecordedOutcome {
                 startOutcome.recordStartFailure(message: nil)
             }
-            if !candidateTransferred, origin.writer.session === session, origin.writer.ownsPersistentClaim {
+            if !candidateTransferred, startOutcome?.returnsUnsentMessage != true,
+               origin.writer.session === session, origin.writer.ownsPersistentClaim
+            {
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
             }
         }
@@ -183,11 +187,15 @@ final class ACPIntegratedAgentModeRunner {
                session.selectedAgent == runRequest.agentKind, session.runID == expectedRunID,
                session.acpController === controller { return true }
             startOutcome?.recordStartFailure(message: nil)
+            let endedText = await providerLaunchInput?.recordEndedStart(
+                for: session, runID: existingRunID, allowsStartup: startOutcome?.allowsPostStartDispatch() != false
+            )
             // A lost claim cannot retire a controller or settle attachments now shared with a
             // successor. The still-exclusive original claim can cancel this unsent attempt.
             if origin.writer.ownsPersistentClaim, session.currentRestorationBindingToken == binding {
                 await cancelExistingControllerStartupBeforeSend(
-                    session: session, ownership: ownership, attachmentReservationID: attachmentReservationID
+                    session: session, ownership: ownership, attachmentReservationID: attachmentReservationID,
+                    errorText: endedText, startOutcome: startOutcome
                 )
             }
             return false
@@ -256,8 +264,12 @@ final class ACPIntegratedAgentModeRunner {
                       session.pendingACPSteeringInstructions.isEmpty, session.acpSteeringFlushTask == nil,
                       antigravityHostIsDrained(runID), retirement?.commit() == true
                 else {
+                    let endedText = await providerLaunchInput?.recordEndedStart(
+                        for: session, runID: runID, allowsStartup: startOutcome?.allowsPostStartDispatch() != false
+                    )
                     await cancelExistingControllerStartupBeforeSend(
-                        session: session, ownership: ownership, attachmentReservationID: attachmentReservationID
+                        session: session, ownership: ownership, attachmentReservationID: attachmentReservationID,
+                        errorText: endedText, startOutcome: startOutcome
                     )
                     return nil
                 }
@@ -318,10 +330,12 @@ final class ACPIntegratedAgentModeRunner {
         let abandon: (String?) async -> Void = { [self] errorText in
             if origin.writer.ownsPersistentClaim, session.currentRestorationBindingToken == binding {
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
-                await settleBeforeProviderSend(
+                let returned = await settleBeforeProviderSend(
                     session: session, runID: runID, runAttemptID: runAttemptID,
-                    attachmentReservationID: attachmentReservationID, errorText: errorText
+                    attachmentReservationID: attachmentReservationID, errorText: errorText,
+                    opening: errorText != nil && startOutcome?.refusedInputOwner ?? .run == .run ? opening : nil
                 )
+                if returned { startOutcome?.returnedInput = true }
             }
             startOutcome?.recordStartFailure(message: nil)
             await lease.cancelAndCleanup()
@@ -449,6 +463,7 @@ final class ACPIntegratedAgentModeRunner {
                                         attachmentReservationID: attachmentReservationID,
                                         localComposerCandidate: localComposerCandidate,
                                         initialUserItemID: initialUserItemID,
+                                        opening: opening,
                                         startOutcome: startOutcome
                                     )
                                 }
@@ -731,7 +746,7 @@ final class ACPIntegratedAgentModeRunner {
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
         inputResourcesAreCurrent validateCurrentInput: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
-        onBudgetRefusal: @MainActor () -> Void = {}
+        onContentRefusal: @MainActor (String?) -> Void = { _ in }
     ) async -> Bool {
         let inputResourcesAreCurrent: @MainActor () -> Bool = { [self] in
             guard validateCurrentInput(), ledger?.canWrite(batchID: batchID) != false else { return false }
@@ -760,6 +775,20 @@ final class ACPIntegratedAgentModeRunner {
             log("active prompt preflight rejected incompatible ACP request model=\(runRequest.modelString ?? "default") workspace=\(runRequest.workspacePath ?? "nil")", runID: runID)
             return false
         }
+        if await controller.refusesImages(in: attachments) {
+            onContentRefusal("This agent does not accept images. Your message is back in the composer.")
+            return false
+        }
+        let steersWithoutCancel = controller.steersWithoutCancellingPrompt
+        if !steersWithoutCancel, !attachments.isEmpty {
+            // Read the files as the send will, so an unreadable one never costs the user the running turn.
+            do {
+                try await Task.detached { _ = try ACPPromptContentBuilder.blocks(text: "", attachments: attachments) }.value
+            } catch {
+                onContentRefusal(error.localizedDescription)
+                return false
+            }
+        }
         guard inputResourcesAreCurrent(), session.runState == .running,
               session.runID == runID,
               session.activeRunAttemptID == runAttemptID,
@@ -774,7 +803,6 @@ final class ACPIntegratedAgentModeRunner {
         // locks provider selection while a run is active, and reapplying Cursor/OpenCode
         // dynamic model aliases (notably Cursor `auto`) can fail before session/cancel.
 
-        let steersWithoutCancel = controller.steersWithoutCancellingPrompt
         var replacementToken: ACPAgentSessionController.SteeringReplacementToken?
         let abandonReplacementIfNeeded = { [controller] in
             if let token = replacementToken {
@@ -786,7 +814,10 @@ final class ACPIntegratedAgentModeRunner {
             setRunningStatus("Interrupting…", source: .transport, session: session, urgent: true)
             log("active steering interrupt begin attempt=\(runAttemptID)", runID: runID)
             do {
-                let disposition = try await controller.interruptActivePromptForSteering(replacementBatchID: batchID)
+                let disposition = try await controller.interruptActivePromptForSteering(
+                    replacementBatchID: batchID,
+                    newestMessageSentAt: ledger?.inFlight?.entries.map(\.createdAt).max()
+                )
                 switch disposition {
                 case let .interrupted(token):
                     replacementToken = token
@@ -796,6 +827,13 @@ final class ACPIntegratedAgentModeRunner {
                     // Predecessor settled naturally; route this batch to warm typed follow-up
                     // instead of writing into a finished attempt.
                     log("active steering skipped; predecessor already completed attempt=\(runAttemptID)", runID: runID)
+                    return false
+                case .heldForApproval:
+                    // The whole batch goes out with the next turn, in order.
+                    if session.runState == .running {
+                        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
+                    }
+                    log("active steering held for a tool approval attempt=\(runAttemptID)", runID: runID)
                     return false
                 case .readyWithoutPredecessor:
                     log("active steering continuing without active predecessor attempt=\(runAttemptID)", runID: runID)
@@ -961,7 +999,12 @@ final class ACPIntegratedAgentModeRunner {
         } catch is ACPAgentSessionController.PromptTextBudgetExceeded {
             // The budget is checked on the serialized blocks, before the transport write.
             abandonBeforeWrite()
-            onBudgetRefusal()
+            onContentRefusal(nil)
+            await abandonReplacementIfNeeded()
+            return false
+        } catch let error as ACPPromptContentBuilder.Error {
+            abandonBeforeWrite()
+            onContentRefusal(error.localizedDescription)
             await abandonReplacementIfNeeded()
             return false
         } catch {
@@ -1008,16 +1051,17 @@ final class ACPIntegratedAgentModeRunner {
         runID: UUID,
         runAttemptID: UUID,
         attachmentReservationID: UUID?,
-        errorText: String? = nil
-    ) async {
+        errorText: String?,
+        opening: AgentRunOpeningInput?
+    ) async -> Bool {
         guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
               let ownership = session.activeRunOwnership,
               ownership.attemptID == runAttemptID
-        else { return }
+        else { return false }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
         let terminalState: AgentSessionRunState = errorText == nil ? .cancelled : .failed
         onACPSteeringTerminalCut?(session, ownership, nil, terminalState)
-        await terminalCommitBarrier.commit(.init(
+        return await hooks.core.commitUnsent(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
             expectedRunID: runID,
@@ -1034,7 +1078,7 @@ final class ACPIntegratedAgentModeRunner {
                 AgentModeProcessRunIdentity.clearProcessRunID(for: session)
                 return nil
             }
-        ))
+        ), session: session, barrier: terminalCommitBarrier, opening: opening)
     }
 
     /// No provider work was admitted. Keep the warm controller and process identity: cancelling
@@ -1042,17 +1086,24 @@ final class ACPIntegratedAgentModeRunner {
     private func cancelExistingControllerStartupBeforeSend(
         session: AgentTabSession,
         ownership: AgentRunOwnership,
-        attachmentReservationID: UUID?
+        attachmentReservationID: UUID?,
+        errorText: String?,
+        startOutcome: AgentRunStartOutcomeRecorder?
     ) async {
         guard isStartupStillCurrent(session: session, runAttemptID: ownership.attemptID),
               session.activeRunOwnership == ownership else { return }
+        // A returned message keeps its files and carries the reason, so the chat gets no error row.
+        let returnsMessage = errorText != nil && startOutcome?.returnsUnsentMessage == true
+        if returnsMessage { startOutcome?.recordStartFailure(message: errorText) }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
         onACPSteeringTerminalCut?(session, ownership, nil, .cancelled)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session), ownership: ownership,
             expectedRunID: session.runID, terminalState: .cancelled,
             source: "acp.existingControllerStartupCancelled",
-            attachmentReservationID: attachmentReservationID, attachmentDisposition: .deleteFiles,
+            errorText: returnsMessage ? nil : errorText,
+            attachmentReservationID: attachmentReservationID,
+            attachmentDisposition: returnsMessage ? .restoreToPending : .deleteFiles,
             finalizeNonCodexUsage: true, supportsFollowUp: false, notifyTurnComplete: false,
             prepareProviderState: { nil }
         ))
@@ -1096,12 +1147,23 @@ final class ACPIntegratedAgentModeRunner {
                     dedicatedNoteID, session: session
                 ) { hooks.persistence.scheduleSave(session) }
             }
-            await finalize(
+            let endedText = await providerLaunchInput?.recordEndedStart(
+                for: session, runID: runID, allowsStartup: allowsDispatch?() != false
+            )
+            guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
+                  session.acpController === controller else { return false }
+            let opening = endedText == nil ? nil : providerLaunchInput?.opening
+            let revision = await finalize(
                 session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, attachmentReservationID: attachmentReservationID,
-                terminalState: .cancelled, errorText: nil, notifyTurnComplete: false,
-                shouldShutdownController: !retainsController, retainsController: retainsController
+                terminalState: .cancelled, errorText: opening == nil ? endedText : nil, notifyTurnComplete: false,
+                shouldShutdownController: !retainsController, retainsController: retainsController,
+                attachmentDisposition: opening == nil ? .deleteFiles : .keepFiles
             )
+            // Only the check that ended the run may give its message back, never one that lost to Stop.
+            if revision != nil, let opening, let endedText {
+                hooks.core.returnOpening(opening, session: session, message: endedText, showsReasonIfKept: true)
+            }
             return false
         }
     }
@@ -1137,6 +1199,7 @@ final class ACPIntegratedAgentModeRunner {
         attachmentReservationID: UUID?,
         localComposerCandidate: UUID? = nil,
         initialUserItemID: UUID?,
+        opening: AgentRunOpeningInput?,
         startOutcome: AgentRunStartOutcomeRecorder? = nil
     ) async {
         let isPeriodic = session.oversight.pendingAutoWake?.isPeriodic == true
@@ -1156,7 +1219,8 @@ final class ACPIntegratedAgentModeRunner {
                 controller: controller,
                 lease: lease,
                 receipt: receipt, providerLaunchInput: providerLaunchInput,
-                attachmentReservationID: attachmentReservationID
+                attachmentReservationID: attachmentReservationID,
+                opening: opening
             )
             return
         }

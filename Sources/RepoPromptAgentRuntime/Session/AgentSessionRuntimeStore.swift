@@ -541,12 +541,13 @@ package final class AgentSessionRuntimeStore {
                 attachments += session.pendingInstructions.flatMap(\.followUpAttachments)
                 attachments += session.composerState.recoveredQueue.flatMap(\.attachments)
                 attachments += session.pendingACPSteeringInstructions.flatMap(\.attachments)
+                attachments += session.acpSteeringAttemptLedger?.inFlight?.entries.flatMap(\.attachments) ?? []
                 attachments += session.pendingClaudeSteeringInstructions.flatMap(\.attachments)
                 if let scheduled = session.scheduledACPFollowUp {
                     attachments += scheduled.instruction.followUpAttachments
                     attachments += scheduled.queuedInstructions.flatMap(\.instruction.followUpAttachments)
                 }
-                attachments += session.composerState.dispatchingFiles.values.flatMap(\.self)
+                attachments += session.composerState.dispatchingFiles
                 switch session.attachmentTurnState {
                 case .idle: break
                 case let .reserved(_, turnAttachments), let .consumed(_, turnAttachments):
@@ -795,6 +796,7 @@ package final class AgentSessionRuntimeStore {
                 session.pendingInstructions.removeAll { $0.queuedTurn != nil }
                 if changed { session.isDirty = true }
             }
+            presentation.notifyTranscriptReaders()
         }
 
         /// Legacy prepared-owner compatibility. Its existing callers have not installed the

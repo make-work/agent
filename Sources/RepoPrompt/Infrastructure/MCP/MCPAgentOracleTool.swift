@@ -17,15 +17,15 @@ struct MCPAgentOracleCapture {
 
 /// Agent-facing send contract shared by the physical and independent route adapters.
 @MainActor
-struct MCPAgentOracleTool<Context: Sendable, Caller> {
+struct MCPAgentOracleTool<Caller> {
     let askOracleToolName = MCPWindowToolName.askOracle
-    let capture: (MCPAgentOracleCapture) async throws -> (Context, OracleExportDestination?)
-    let sendChat: @MainActor @Sendable ([String: Value], Context) async throws -> [String: Value]
+    let capture: (MCPAgentOracleCapture) async throws -> (OracleSendTabContext, OracleExportDestination?)
+    let sendChat: @MainActor @Sendable ([String: Value], OracleSendTabContext) async throws -> [String: Value]
     let unsupportedBackground: (String) -> Value
     let backgroundCaller: ([String: Value], ToolInvocationContext, String) async throws -> Caller?
     let admitsStart: (Caller) -> Bool
     let backgroundControl: ([String: Value], ToolInvocationContext, Bool) async throws -> Value
-    let startBackground: ([String: Value], Context, Caller, UUID, MCPToolPublicationHandoff?) async throws -> Value
+    let startBackground: ([String: Value], OracleSendTabContext, Caller, UUID, MCPToolPublicationHandoff?) async throws -> Value
     let busyContinuation: (String, Caller) async -> Value?
     let busyAfterClaim: ([String: Value], Caller?) async -> Value?
     let sendStageProgress: (UUID?, String, String, String) async -> Void
@@ -104,7 +104,8 @@ struct MCPAgentOracleTool<Context: Sendable, Caller> {
         }
 
         if let backgroundCaller, let invocationID = invocationContext.metadata.invocationID {
-            return try await startBackground(chatArgs, tabContext, backgroundCaller, invocationID, invocationContext.publicationHandoff)
+            let started = try await startBackground(chatArgs, tabContext, backgroundCaller, invocationID, invocationContext.publicationHandoff)
+            return started.objectValue.map { .object(Self.addingCodeMapNotice(to: $0, selection: tabContext.packaging.selection)) } ?? started
         }
 
         await sendStageProgress(connectionID, askOracleToolName, "starting", "Starting Oracle...")
@@ -121,6 +122,7 @@ struct MCPAgentOracleTool<Context: Sendable, Caller> {
             guard let busy = await busyAfterClaim(chatArgs, caller) else { throw OracleGroupClaimError.conflict }
             return busy
         }
+        result = Self.addingCodeMapNotice(to: result, selection: tabContext.packaging.selection)
 
         if exportResponse {
             let groupResult = try MCPOracleToolService.decodeOracleGroupResultForExport(result)
@@ -142,5 +144,15 @@ struct MCPAgentOracleTool<Context: Sendable, Caller> {
 
         await sendStageProgress(connectionID, askOracleToolName, "complete", "Oracle complete")
         return .object(result)
+    }
+
+    nonisolated static func addingCodeMapNotice(to reply: [String: Value], selection: StoredSelection) -> [String: Value] {
+        let notices = MCPSelectionArguments.ignoredCodeMapNotice(for: selection)
+        guard !notices.isEmpty else { return reply }
+        var reply = reply
+        reply["warnings"] = .array((reply["warnings"]?.arrayValue ?? []) + notices.map {
+            .object(["code": "ignored_code_maps", "message": .string($0)])
+        })
+        return reply
     }
 }

@@ -284,6 +284,8 @@ final class RemoteSnapshotBuilder {
 
 // MARK: - Detached canonical host resolution for Remote surfaces
 
+/// The runtime store proves the one writer. Agreeing windows only show its tab again, so they are
+/// not a conflict. Contradicting claims are.
 @MainActor
 enum RemoteDetachedCanonicalHostResolver {
     @MainActor
@@ -348,7 +350,6 @@ enum RemoteDetachedCanonicalHostResolver {
         )
         return candidates.filter { candidate in
             !census.ambiguousSessionIDs.contains(candidate.sessionID)
-                && !census.replicatedSessionIDs.contains(candidate.sessionID)
                 && census.affectedWorkspaceIDs(for: candidate.sessionID).allSatisfy { $0 == candidate.workspaceID }
         }
     }
@@ -377,7 +378,6 @@ enum RemoteDetachedCanonicalHostResolver {
                     sessionIDs: [sessionID]
                 )
                 guard !census.ambiguousSessionIDs.contains(sessionID),
-                      !census.replicatedSessionIDs.contains(sessionID),
                       census.affectedWorkspaceIDs(for: sessionID).allSatisfy({ $0 == writer.identity.workspaceID })
                 else { return .conflicting }
             }

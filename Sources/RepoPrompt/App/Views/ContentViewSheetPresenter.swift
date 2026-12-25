@@ -7,7 +7,6 @@ struct ContentViewSheetPresenter: ViewModifier {
     @Binding var showWorkspaceSetup: Bool
     @Binding var showCreatePresetSheet: Bool
     @Binding var showMCPStatusSheet: Bool
-    let recommendationWizardViewModel: RecommendationWizardViewModel?
 
     func body(content: Content) -> some View {
         content
@@ -22,13 +21,6 @@ struct ContentViewSheetPresenter: ViewModifier {
                             ) {
                                 // Do any UI steps before switching
                                 showWorkspaceSetup = false
-                            }
-                            // Auto-apply recommendations for the newly created workspace
-                            // Use activeWorkspaceID since createAndActivateWorkspace generates a new UUID
-                            if let wizardVM = recommendationWizardViewModel,
-                               let actualWorkspaceID = viewModel.workspaceManager.activeWorkspaceID
-                            {
-                                wizardVM.autoApplyForNewWorkspace(workspaceID: actualWorkspaceID)
                             }
                         }
                     }

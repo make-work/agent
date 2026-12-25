@@ -6,10 +6,35 @@ import SwiftUI
 
 @MainActor
 extension AgentModeViewModel {
+    /// Compares all rows once per display refresh, however many changes ask for it. Search, page
+    /// sizes, restore coverage and unseen badges are kept current at once.
     func syncSidebarUIState(
         refresh: Bool = false,
         reason: SidebarRefreshReason = .explicit,
         sidebarTabs: [ComposeTabState]? = nil
+    ) {
+        guard refresh, sidebarTabs == nil, ui.screenUpdates.hasWindow else {
+            syncSidebarRows(refresh: refresh, reason: reason, sidebarTabs: sidebarTabs)
+            return
+        }
+        syncSidebarRows(refresh: false, reason: reason, sidebarTabs: nil)
+        admitSidebarRestoreCoverageForOwnerWorkspace()
+        // The first sight of a chat's owner only sets a baseline, so waiting for the comparison would
+        // lose the unseen badge of a run that ends before it.
+        reconcileSidebarWriters(sidebarContentFingerprintTabs.compactMap { tab in
+            tab.activeAgentSessionID
+                .flatMap { sidebarForeignWriter(tabID: tab.id, sessionID: $0) }
+                .map { (tab.id, $0) }
+        })
+        ui.screenUpdates.request(.sidebarRows) { [weak self] in
+            self?.syncSidebarRows(refresh: true, reason: reason, sidebarTabs: nil)
+        }
+    }
+
+    private func syncSidebarRows(
+        refresh: Bool,
+        reason: SidebarRefreshReason,
+        sidebarTabs: [ComposeTabState]?
     ) {
         #if DEBUG
             let syncStartMS = perfRecorder.timestampMSIfEnabled()
@@ -88,7 +113,9 @@ extension AgentModeViewModel {
             #endif
             return
         }
-        reconcileSidebarWriters(nextFingerprint.tabMetadataSignatures)
+        reconcileSidebarWriters(nextFingerprint.tabMetadataSignatures.compactMap { tab in
+            tab.foreignWriter.map { (tab.tabID, $0) }
+        })
         lastSidebarContentFingerprint = nextFingerprint
         #if DEBUG
             var publishFields = ["reason": reason.rawValue]
@@ -131,9 +158,9 @@ extension AgentModeViewModel {
         setSessionSidebarSearchText("")
     }
 
-    func showMoreSidebarSessions() {
-        sessionSidebarVisibleSessionCount += Self.sessionSidebarPageSize
-        syncSidebarUIState()
+    func showMoreSidebarSessions(after rows: [SidebarSession]) {
+        let shown = AgentSidebarSessionPaging.ordinaryCount(in: rows)
+        sessionSidebarVisibleSessionCount = max(sessionSidebarVisibleSessionCount, shown) + Self.sessionSidebarPageSize
     }
 
     func showMoreArchivedSidebarSessions() {
@@ -483,7 +510,7 @@ extension AgentModeViewModel {
                 state = .unavailable
             } else {
                 let collapsedThreadKeys = effectiveCollapsedSidebarThreadKeys(
-                    in: sidebarSessions(for: tabs),
+                    in: sidebarSessions(for: tabs, whileDrawing: true),
                     searchText: searchText
                 )
                 let allCollapsed = keys.allSatisfy { collapsedThreadKeys.contains($0) }
@@ -599,11 +626,11 @@ extension AgentModeViewModel {
 
     /// Only an explicit carrier can follow another scope. Reconcile at the existing sidebar
     /// publication boundary so opening a window mid-run seeds attention without raising it.
-    private func reconcileSidebarWriters(_ tabs: [AgentSessionSidebarTabMetadataSignature]) {
+    private func reconcileSidebarWriters(_ writers: [(UUID, AgentSessionRuntimeStore.WriterRunState)]) {
         var removed = Set(sidebarForeignWriters.keys)
-        for tab in tabs where tab.foreignWriter != nil {
-            removed.remove(tab.tabID)
-            observeSidebarWriter(tabID: tab.tabID, writer: tab.foreignWriter)
+        for (tabID, writer) in writers {
+            removed.remove(tabID)
+            observeSidebarWriter(tabID: tabID, writer: writer)
         }
         for tabID in removed {
             observeSidebarWriter(tabID: tabID, writer: nil)

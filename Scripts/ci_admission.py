@@ -136,7 +136,7 @@ def candidate(event_name: str, event: dict, sha: str, ref: str,
     return {'schema': 2, 'profile': PROFILE, 'event': event_name, 'head': sha, 'base': base,
             'ref': ref, 'tree': tree, 'run_id': run_id,
             'timing_policy': timing_policy, 'root_architecture': ROOT_ARCHITECTURE,
-            'products': 'sentry-privacy', 'fast_path': fast_path}
+            'products': 'native-app-build', 'fast_path': fast_path}
 
 
 def verify(context: dict, root: Path, run_id: str, attempt: str) -> None:
@@ -147,7 +147,7 @@ def verify(context: dict, root: Path, run_id: str, attempt: str) -> None:
     if context.get('run_id') != run_id or 'attempt' in context:
         raise CandidateMismatch('candidate run identity mismatch')
     expected_timing = 'pr-incremental-or-clean' if context.get('event') == 'pull_request' else 'clean-enforcing'
-    if (context.get('timing_policy') != expected_timing or context.get('products') != 'sentry-privacy'
+    if (context.get('timing_policy') != expected_timing or context.get('products') != 'native-app-build'
             or context.get('root_architecture') != ROOT_ARCHITECTURE):
         raise CandidateMismatch('incomplete admission policy or wrong root measurement architecture')
     fast_path = context.get('fast_path', 'none')

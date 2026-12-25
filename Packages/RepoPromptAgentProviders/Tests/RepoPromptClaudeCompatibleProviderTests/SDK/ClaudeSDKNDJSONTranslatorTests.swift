@@ -494,6 +494,49 @@ final class ClaudeSDKNDJSONTranslatorTests: XCTestCase {
         }
     }
 
+    func testRoutineTelemetryIsRecognizedOnlyByExactTypeSubtypeAndShape() throws {
+        let input = UUID().uuidString
+        let cases: [(wire: String, type: String, kind: String?)] = [
+            (#"{"type":"command_lifecycle","command_uuid":"\#(input)","state":"queued"}"#, "transport_activity", nil),
+            (#"{"type":"command_lifecycle","command_uuid":"\#(input)","state":"cancelled"}"#, "event", "command_lifecycle"),
+            (#"{"type":"command_lifecycle","state":"started"}"#, "event", "command_lifecycle"),
+            (#"{"type":"system","subtype":"thinking_tokens","estimated_tokens":9,"estimated_tokens_delta":9}"#, "transport_activity", nil),
+            (#"{"type":"system","subtype":"thinking_tokens","estimated_tokens":"9"}"#, "event", "system/thinking_tokens"),
+            (#"{"type":"system","subtype":"status","status":null,"permissionMode":"default"}"#, "transport_activity", nil),
+            (#"{"type":"system","subtype":"status"}"#, "event", "system/status"),
+            (#"{"type":"system","subtype":"status","status":null,"compact_result":"failed"}"#, "event", "system/status"),
+            (#"{"type":"system","subtype":"status","status":"compacting"}"#, "status", "system/status"),
+            (#"{"type":"system","subtype":"commands_changed","commands":[]}"#, "transport_activity", nil),
+            (#"{"type":"system","subtype":"commands_changed"}"#, "event", "system/commands_changed"),
+            (#"{"type":"system","subtype":"hook_started","hook_event":"SessionStart"}"#, "transport_activity", nil),
+            (#"{"type":"system","subtype":"hook_response","hook_event":"SessionStart","outcome":"success"}"#, "transport_activity", nil),
+            (#"{"type":"system","subtype":"hook_response","hook_event":"SessionStart","outcome":"error"}"#, "event", "system/hook_response"),
+            (#"{"type":"system","subtype":"hook_started","hook_event":"PreToolUse"}"#, "event", "system/hook_started"),
+            (#"{"type":"assistant","message":{"id":"m","content":[{"type":"redacted_thinking"}]}}"#, "event", "assistant/redacted_thinking"),
+            (#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"future_delta"}}}"#, "event", "stream_event/content_block_delta/future_delta"),
+            (#"{"type":"private words here","subtype":"future"}"#, "event", "invalid/future"),
+            ("unparseable", "event", "unparsed")
+        ]
+        for (wire, type, kind) in cases {
+            var translator = ClaudeSDKNDJSONTranslator()
+            let results = translator.parseNDJSONLine(Data(wire.utf8))
+            XCTAssertEqual(results.map(\.type), [type], wire)
+            XCTAssertEqual(results.first?.messageKind, kind, wire)
+        }
+        var translator = ClaudeSDKNDJSONTranslator()
+        XCTAssertTrue(translator.parseNDJSONLine(Data(#"{"type":"assistant","message":{"id":"m","content":[{"type":"redacted_thinking","data":"x"}]}}"#.utf8)).isEmpty)
+        for fields in [
+            #""subtype":"commands_changed","commands":[]"#,
+            #""subtype":"hook_started","hook_event":"SessionStart""#,
+            #""subtype":"hook_response","hook_event":"SessionStart","outcome":"success""#,
+            #""subtype":"thinking_tokens","estimated_tokens":9,"estimated_tokens_delta":9"#
+        ] {
+            let spoken = translator.parseNDJSONLine(Data(#"{"type":"system",\#(fields),"message":"Restart to finish"}"#.utf8))
+            XCTAssertEqual(spoken.map(\.type), ["system"], fields)
+            XCTAssertEqual(spoken.first?.text, "Restart to finish", fields)
+        }
+    }
+
     func testRefusedOrTruncatedStopCannotBeErasedBySuccessMetadata() throws {
         let wires = [
             #"{"type":"assistant","message":{"id":"m","content":[{"type":"text","text":"closing"}],"stop_reason":"refusal"}}"#,

@@ -541,27 +541,6 @@ extension WorkspaceFilesViewModel {
 
         return FolderInputResolution(files: [], handled: false, displayPath: nil, issue: .unresolved(input: path))
     }
-
-    @MainActor
-    func applyCodemapOnlySelection(paths: [String]) async {
-        guard !paths.isEmpty else { return }
-
-        for raw in paths {
-            if let file = await resolveFileForUserInput(raw) {
-                setFileAsCodemap(file)
-                continue
-            }
-            let folderResolution = await resolveFilesForFolderInput(raw, rootScope: .visibleWorkspace)
-            if folderResolution.handled {
-                for file in folderResolution.files {
-                    let fileExtension = (file.name as NSString).pathExtension
-                    if SyntaxManager.supportsCodeMap(fileExtension: fileExtension) {
-                        setFileAsCodemap(file)
-                    }
-                }
-            }
-        }
-    }
 }
 
 @MainActor
@@ -1261,6 +1240,9 @@ extension WorkspaceFilesViewModel {
                     mode: .setPaths,
                     expectedCurrent: [relativePath: commit.expectedStoredSlices]
                 ) else {
+                    if await isSliceMoveAlreadySaved(
+                        commit, rootPath: rootKey, relativePath: relativePath, modificationTime: loadedSnapshot.modificationTime
+                    ) { continue }
                     persistenceSucceeded = false
                     break
                 }
@@ -1312,6 +1294,11 @@ extension WorkspaceFilesViewModel {
         let tabOldText = sourceSnapshot?.text ?? loadedSnapshot.text
         await workspaceManager?.rebaseSlicesForFileAcrossTabs(
             fullPath: fullPath,
+            change: .init(
+                filePath: fullPath,
+                source: sourceSnapshot?.modificationTime ?? loadedSnapshot.modificationTime,
+                loaded: loadedSnapshot.modificationTime
+            ),
             asyncTransform: { _, current in
                 await Task.detached(priority: .utility) {
                     let engineStartedMS = ProcessInfo.processInfo.systemUptime * 1000
@@ -1349,6 +1336,15 @@ extension WorkspaceFilesViewModel {
         sliceRebaseSourceSnapshotByFullPath[fullPath] = loadedSnapshot
     }
 
+    /// Another window handling the same file change may have saved this exact move first.
+    func isSliceMoveAlreadySaved(
+        _ commit: SlicePartitionRebaseCommit, rootPath: String, relativePath: String, modificationTime: Double
+    ) async -> Bool {
+        let stored = await selectionSliceCoordinator.loadSlices(forRootPath: rootPath, scope: commit.scope)[relativePath]
+        guard let stored, let storedTime = stored.fileModificationTime else { return false }
+        return stored.ranges == commit.ranges && abs(storedTime - modificationTime) <= Self.sliceTimestampTolerance
+    }
+
     func stableSliceRebaseSnapshot(
         rootID: UUID,
         relativePath: String
@@ -1368,28 +1364,6 @@ extension WorkspaceFilesViewModel {
             )
         }
         return nil
-    }
-
-    func bindGlobalCodeMapsSetting(_ settings: GlobalSettingsStore) {
-        globalCodeMapsSettingCancellable = settings.$codeMapsGloballyDisabled
-            .removeDuplicates()
-            .sink { [weak self] disabled in
-                guard let self else { return }
-                let revision = settings.codeMapSettingsSnapshot().globalSettingRevision
-                let store = workspaceFileContextStore
-                Task { await store.setCodeMapsGloballyDisabled(disabled, settingsRevision: revision) }
-            }
-    }
-
-    func bindNonGitCodeMapsSetting(_ settings: GlobalSettingsStore) {
-        nonGitCodeMapsSettingCancellable = settings.$nonGitCodeMapsEnabled
-            .removeDuplicates()
-            .sink { [weak self] enabled in
-                guard let self else { return }
-                let revision = settings.codeMapSettingsSnapshot().nonGitSettingRevision
-                let store = workspaceFileContextStore
-                Task { await store.setNonGitCodeMapsEnabled(enabled, settingsRevision: revision) }
-            }
     }
 
     func subscribeToFileSystemPreferenceChanges() {

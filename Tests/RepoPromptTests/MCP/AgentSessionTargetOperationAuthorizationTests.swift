@@ -5,6 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptMCPServer
 import RepoPromptSettingsCore
+import RepoPromptShared
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -1218,7 +1219,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         let builderRun = ContextBuilderRunRecord(
             runID: UUID(), tabID: builderChild.tabID, session: builderSession,
             ownership: builderSession.beginRunAttempt(source: "owned-subagent-cleanup-test"),
-            origin: .ui, agentKind: .claudeCode, modelRaw: AgentModel.defaultModel.rawValue,
+            controlToken: UUID(), agentKind: .claudeCode, modelRaw: AgentModel.defaultModel.rawValue,
             continuation: nil
         )
         defer {
@@ -1386,14 +1387,14 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             temporaryDirectory: root.appendingPathComponent("tmp", isDirectory: true),
             externalReloadInterval: nil
         ))
-        let previousStorage = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
-        UserDefaults.standard.set(workspaceRoot.path, forKey: "GlobalCustomStorageURL")
+        let previousStorage = UserDefaults.standard.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
+        UserDefaults.standard.set(workspaceRoot.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
         addTeardownBlock { @MainActor in
             _ = await runtime.shutdown()
             if let previousStorage {
-                UserDefaults.standard.set(previousStorage, forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.set(previousStorage, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
             try FileManager.default.removeItem(at: root)
         }
@@ -2131,7 +2132,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             resolveSpawnParentSourceTabID: { _ in nil },
             resolveSpawnParentSessionID: { _, _ in callerSessionID },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
-            startRun: { _, _, _, _, _, _, _, _, _, _, _, _, _ in
+            startRun: { _, _, _, _, _, _, _, _, _, _, _ in
                 throw MCPError.internalError("startRun is not used by authorization tests")
             }
         )

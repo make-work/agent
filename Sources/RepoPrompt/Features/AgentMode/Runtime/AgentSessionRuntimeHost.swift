@@ -60,6 +60,7 @@ final class AgentSessionRuntimeHost {
         let release: @MainActor @Sendable (AgentRunSessionStore.Registration) -> Void = { [weak self] registration in
             guard let self, retainedControlRegistration == registration else { return }
             retainedControlRegistration = nil
+            scope.presentation.notifyTranscriptReaders()
             onReleased()
         }
         let store = route.agentRunSessionStore
@@ -282,8 +283,7 @@ final class AgentSessionRuntimeHost {
             awaitNoActiveMCPTools: { runID in try await tools.awaitNoActiveToolExecutions(runID: runID) },
             toolEndedCount: { runID in tools.toolEndedCount(runID: runID) },
             hasActiveMCPTools: { runID in tools.hasActiveToolExecutions(runID: runID) },
-            hasActiveChildAgentRunWaits: { runID in tools.hasActiveChildAgentRunWaits(runID: runID) },
-            autoEffortConfigurationProvider: { modelRouterSettingsStore.autoEffortConfiguration() }
+            hasActiveChildAgentRunWaits: { runID in tools.hasActiveChildAgentRunWaits(runID: runID) }
         )
         scope.installExecutableHost(self)
         codexCoordinator.setActiveAgentRunWaitDrain(makeChildAgentRunWaitDrain())
@@ -366,6 +366,7 @@ final class AgentSessionRuntimeHost {
             }
         )
         capabilities.sessionRuntime = scope
+        capabilities.reusedProcessLostRoute = { await links.reusedProviderProcessLostRoute(for: $0) }
         capabilities.legacyRunRoutingCleanup = { [route] runID in
             route.identity.kind == .independent ? nil : .legacyWindow(runID: runID)
         }
@@ -469,8 +470,7 @@ final class AgentSessionRuntimeHost {
         routeID: Int,
         approvalStore: ApplyEditsApprovalStore,
         links: AgentSessionLinkExecutionRuntime,
-        mcpServerEnabler: @escaping AgentRunExecutionContracts.MCPServerEnabler,
-        modelRouterSettingsStore: GlobalSettingsStore
+        mcpServerEnabler: @escaping AgentRunExecutionContracts.MCPServerEnabler
     ) {
         let interactions = scope.interactions(routeID: routeID, approvalStore: approvalStore)
         coordinator.installInteractionRuntime(interactions)
@@ -481,10 +481,7 @@ final class AgentSessionRuntimeHost {
         coordinator.installUsageRuntime(scope.usage)
         coordinator.installPresentationRuntime(scope.presentation)
         coordinator.installLinkExecutionRuntime(links)
-        coordinator.installExecutionServices(
-            drafts: scope.drafts, mcpServerEnabler: mcpServerEnabler,
-            modelRouterSettingsStore: modelRouterSettingsStore
-        )
+        coordinator.installExecutionServices(drafts: scope.drafts, mcpServerEnabler: mcpServerEnabler)
     }
 
     func makeExecution(

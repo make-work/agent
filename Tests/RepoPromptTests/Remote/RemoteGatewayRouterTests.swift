@@ -7,6 +7,7 @@ import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptVCS
 import XCTest
 
@@ -1042,7 +1043,7 @@ final class RemoteIrohSecurityTests: XCTestCase {
             deviceID: "second", credential: "other", expiresAt: expiry, deviceName: "Work", irohPeerEndpointID: endpointID("c")
         )
         let manager = makeManager(clock: clock, storedState: .init(devices: [first, second]))
-        let consentKey = "RepoPrompt.remote.workspaceVoiceOpenAIDataSharing"
+        let consentKey = MCPFilesystemIdentity.current.authorityPreferenceKey("RepoPrompt.remote.workspaceVoiceOpenAIDataSharing")
         try defaults.set(XCTUnwrap(manager.credentialFingerprint(deviceID: first.deviceID)), forKey: consentKey)
         let gateway = RemoteGatewayController(pairingManager: manager, defaults: defaults)
         XCTAssertTrue(gateway.allowsWorkspaceVoiceDataSharing(deviceID: first.deviceID))
@@ -1058,6 +1059,39 @@ final class RemoteIrohSecurityTests: XCTestCase {
         XCTAssertEqual(defaults.array(forKey: consentKey) as? [Data], try [XCTUnwrap(manager.credentialFingerprint(deviceID: second.deviceID))])
         reopened.setWorkspaceVoiceDataSharing(false, deviceID: second.deviceID)
         XCTAssertFalse(reopened.allowsWorkspaceVoiceDataSharing(deviceID: second.deviceID))
+    }
+
+    func testSwitchingRemoteOffStopsItsTimerAndKeepsThePairing() throws {
+        let suite = "RemoteIrohSecurityTests.switch.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let settingsURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).json")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: settingsURL)
+        }
+        let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: settingsURL))
+        let device = RemoteStoredDeviceCredential(
+            deviceID: "phone", credential: "saved", expiresAt: Date().addingTimeInterval(600), deviceName: "Phone",
+            irohPeerEndpointID: endpointID("b")
+        )
+        var writes = 0
+        let pairing = makeManager(clock: TestClock(Date()), storedState: .init(devices: [device]), persist: { _ in writes += 1 })
+
+        settings.setFeatures([.mobileRemote: false])
+        XCTAssertNil(RemoteGatewayController(pairingManager: pairing, defaults: defaults, settings: settings).pairingExpiryTask)
+
+        settings.setFeatures([.mobileRemote: true])
+        let gateway = RemoteGatewayController(pairingManager: pairing, defaults: defaults, settings: settings)
+        XCTAssertNotNil(gateway.pairingExpiryTask, "While on, a saved pairing expires on time")
+
+        settings.setFeatures([.mobileRemote: false])
+        gateway.stop()
+        XCTAssertNil(gateway.pairingExpiryTask)
+        settings.setFeatures([.mobileRemote: true])
+        XCTAssertEqual(gateway.pairedDevices.map(\.id), ["phone"])
+        XCTAssertTrue(pairing.isPaired)
+        XCTAssertEqual(writes, 0, "The switch never rewrites the saved pairing")
+        gateway.stop()
     }
 
     func testFirstPeerJoinsBaselineInProgressAndStopRejectsWaitingPeer() async throws {

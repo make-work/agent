@@ -1143,7 +1143,7 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
             if item.targetWorkspaceID == nil {
                 XCTAssertFalse(row.contains("deep_link="))
             } else {
-                XCTAssertTrue(row.contains("deep_link=\"repoprompt-ce://agent/session?workspace_id=\(workspaceID)&amp;session_id=\(item.targetSessionID)\""))
+                XCTAssertTrue(row.contains("deep_link=\"\(AgentSessionDeepLink.scheme)://agent/session?workspace_id=\(workspaceID)&amp;session_id=\(item.targetSessionID)\""))
             }
         }
         let heavy = items.map {
@@ -1359,7 +1359,7 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
         XCTAssertTrue(acp.contains("`\(server)-agent_session_link`"))
         XCTAssertTrue(acp.contains("`agent_session_link (\(server))`"))
         XCTAssertTrue(acp.contains("`mcp__\(server)__agent_session_link`"))
-        XCTAssertTrue(acp.contains("`RepoPromptCEGrokRuntime__agent_session_link`"))
+        XCTAssertTrue(acp.contains("`\(RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName)__agent_session_link`"))
 
         let claude = AgentSessionLinkPrompts.render(
             kind: .inventory,

@@ -12,7 +12,7 @@ Staged paths keep their old names for both products: `.build/release/RepoPrompt.
 
 ## Apple Silicon builds and cache
 
-Make Work QA supports Apple Silicon only. The app and MCP helper must each contain exactly `arm64`. The build omits Sentry and stages only `aarch64-apple-darwin` for Codex. The signer derives the same policy from `--makework` and rejects extra runtime targets. Vendored Sparkle and its helpers keep their verified universal slices. Ordinary release candidates still build both architectures.
+Make Work QA supports Apple Silicon only. The app and MCP helper must each contain exactly `arm64`. The build stages only `aarch64-apple-darwin` for Codex. The signer derives the same policy from `--makework` and rejects extra runtime targets. Vendored Sparkle and its helpers keep their verified universal slices. Ordinary release candidates still build both architectures.
 
 Only the credential-free build job restores and saves `.build/public-release-swiftpm`. The key includes the product, toolchain, dependency manifests, build policy, workflow and commit. A compatible earlier commit can seed a new build. After stage validation and upload, a cache miss or prefix hit saves the new commit’s entry. A cache hit never skips packaging or verification. Select `clean_cache` at dispatch to clear scratch and skip both restore and save for that run. This leaves existing entries unchanged. Signing and qualification use separate runners and never access this cache.
 

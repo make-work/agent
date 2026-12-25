@@ -86,7 +86,7 @@ package struct DomainSettingDescriptor: Codable, Equatable, Sendable {
 /// Protocol-neutral catalog shared by app and standalone settings adapters.
 package enum DomainAppSettingsCatalog {
     package static let groups = [
-        "ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode",
+        "ui", "prompt_packaging", "models", "context_builder", "mcp", "file_system", "agent_mode", "features",
     ]
 
     package static let descriptors: [DomainSettingDescriptor] = [
@@ -109,7 +109,6 @@ package enum DomainAppSettingsCatalog {
         enumString("context_builder.agent", "context_builder", "claudeCode", ["claudeCode", "codexExec", "cursor", "openCode", "zaiClaudeCode", "kimiClaudeCode", "customClaudeCompatible"], "CLI agent used by Context Builder."),
         model("context_builder.model", "Model raw identifier used by Context Builder."),
         bool("mcp.show_model_presets", "mcp", true, "Whether MCP model preset recommendations are shown."),
-        bool("code_maps.globally_disabled", "code_maps", false, "Whether Code Maps are globally disabled."),
         bool("agent_mode.show_built_in_workflow_cleanup_guidance", "agent_mode", true, "Whether built-in workflows include cleanup guidance."),
         bool("agent_mode.codex_goal_support_enabled", "agent_mode", true, "Whether Codex goal support is enabled."),
         bool("agent_mode.codex_reasoning_summaries_enabled", "agent_mode", false, "Whether Codex reasoning summaries are requested."),
@@ -120,6 +119,15 @@ package enum DomainAppSettingsCatalog {
         bool("file_system.enable_hierarchical_ignores", "file_system", true, "Whether nested ignore files are honored."),
         bool("file_system.skip_symlinks", "file_system", false, "Whether symbolic links are skipped."),
         bool("file_system.show_empty_folders", "file_system", true, "Whether empty folders are shown."),
+        bool("features.context_builder", "features", OptionalFeature.contextBuilder.isOnByDefault, "Whether the context_builder tool is available."),
+        bool("features.history", "features", OptionalFeature.history.isOnByDefault, "Whether the history tool is available."),
+    ]
+
+    /// Direct headless has no Settings window, so these keys are its feature switches.
+    /// The app's settings tool keeps its own key list and does not offer them.
+    package static let featureKeys: [OptionalFeature: String] = [
+        .contextBuilder: "features.context_builder",
+        .history: "features.history",
     ]
 
     private static let byKey = Dictionary(uniqueKeysWithValues: descriptors.map { ($0.key, $0) })
@@ -300,7 +308,11 @@ package actor DomainDirectSettingsStore {
                 guard document.profileIdentifier == profileIdentifier else { throw DomainDirectSettingsError.wrongProfile }
                 var loadedValues: [String: DomainSettingValue] = [:]
                 for (key, value) in document.values {
-                    guard let descriptor = DomainAppSettingsCatalog.descriptor(for: key) else { continue }
+                    guard let descriptor = DomainAppSettingsCatalog.descriptor(for: key) else {
+                        // Saved by another build. Only `set` sees it, and writes it back unchanged.
+                        loadedValues[key] = value
+                        continue
+                    }
                     if key == OracleRosterContract.additionalSettingKey,
                        case let .stringArray(raws) = value
                     {
@@ -330,6 +342,15 @@ package actor DomainDirectSettingsStore {
 
     package func effectiveValues(for descriptors: [DomainSettingDescriptor]) -> [String: DomainSettingValue] {
         Dictionary(uniqueKeysWithValues: descriptors.map { ($0.key, values[$0.key] ?? $0.defaultValue) })
+    }
+
+    /// This profile's feature switches. They control tool availability only.
+    package func optionalFeatures() async -> OptionalFeatureSnapshot {
+        await bootstrap()
+        return OptionalFeatureSnapshot(stored: DomainAppSettingsCatalog.featureKeys.compactMapValues { key in
+            guard case let .bool(isOn) = values[key] else { return nil }
+            return isOn
+        })
     }
 
     package func set(key: String, value: DomainSettingValue) async throws -> UInt64 {

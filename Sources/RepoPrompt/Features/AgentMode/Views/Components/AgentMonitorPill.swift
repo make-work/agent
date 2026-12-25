@@ -1567,9 +1567,9 @@ struct AgentMonitorPopoverView: View {
     /// Revokes immediately, then offers recovery only for the outcome that proves this action
     /// performed the removal.
     ///
-    /// `.failed` keeps the relationship, so there is nothing to undo; `.alreadyStopped` means some
-    /// other path removed it, and offering to recreate a link this click did not end would be a
-    /// different decision than the one the user made.
+    /// `.failed` removed nothing and `.stoppedNotSaved` is not settled, so there is no removal to
+    /// undo; `.alreadyStopped` means some other path removed it, and offering to recreate a link this
+    /// click did not end would be a different decision than the one the user made.
     private func performUnlink(
         rowKey: String,
         undo: UndoSlot?,
@@ -1580,7 +1580,7 @@ struct AgentMonitorPopoverView: View {
         Task {
             let outcome = await action()
             busyRowKeys.remove(rowKey)
-            // A failed durable removal is still live and still saved, so it must remain visible.
+            // A row that is still linked keeps this message; the saving section covers one that is not.
             setRowFeedback(rowKey, outcome.failureMessage.map(AgentMonitorRowFeedback.failure))
             if outcome == .stopped, let undo {
                 presentUndo(undo)

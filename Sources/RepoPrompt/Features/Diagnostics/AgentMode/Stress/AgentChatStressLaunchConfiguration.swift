@@ -8,6 +8,9 @@
     /// argument. Environment variables (all optional):
     /// - `RP_AGENT_STRESS_SCENARIO`: one of `Scenario`'s raw values (default `mixedToolLoop`).
     /// - `RP_AGENT_STRESS_AUTO_START`, `RP_AGENT_STRESS_SHOW_OVERLAY`: booleans (default on).
+    /// - `RP_AGENT_STRESS_SESSION_COUNT`: sessions streamed at once, each in its own new tab (clamped to
+    ///   1...100; default 1). Above 1, `RP_AGENT_STRESS_WORKSPACE_NAME` must name the active disposable
+    ///   workspace, and the scenario must not be a persisted one.
     /// - `RP_AGENT_STRESS_INTERVAL_MS`, `RP_AGENT_STRESS_WARMUP_TURNS`, `RP_AGENT_STRESS_TOOL_STEP_REPEAT`,
     ///   `RP_AGENT_STRESS_REFRESH_POLICY`, `RP_AGENT_STRESS_MAX_LOG_ENTRIES`: scenario pacing.
     /// - `RP_AGENT_STRESS_CATASTROPHIC_JUMP_POINTS`, `RP_AGENT_STRESS_CATASTROPHIC_EXPOSURE_BLOCKS`: thresholds.
@@ -49,6 +52,7 @@
         let autoStart: Bool
         let showOverlay: Bool
         let scenario: Scenario
+        let sessionCount: Int
         let insertionInterval: TimeInterval
         let warmupTurnCount: Int
         let toolStepRepeatCount: Int
@@ -73,6 +77,7 @@
             autoStart = Self.boolValue(environment["RP_AGENT_STRESS_AUTO_START"], default: true)
             showOverlay = Self.boolValue(environment["RP_AGENT_STRESS_SHOW_OVERLAY"], default: true)
             scenario = Scenario(rawValue: environment["RP_AGENT_STRESS_SCENARIO"] ?? "") ?? .mixedToolLoop
+            sessionCount = min(100, max(1, Int(environment["RP_AGENT_STRESS_SESSION_COUNT"] ?? "1") ?? 1))
             insertionInterval = max(0.05, Double(environment["RP_AGENT_STRESS_INTERVAL_MS"] ?? "120").map { $0 / 1000.0 } ?? 0.12)
             warmupTurnCount = max(1, Int(environment["RP_AGENT_STRESS_WARMUP_TURNS"] ?? "4") ?? 4)
             toolStepRepeatCount = min(8, max(1, Int(environment["RP_AGENT_STRESS_TOOL_STEP_REPEAT"] ?? "1") ?? 1))

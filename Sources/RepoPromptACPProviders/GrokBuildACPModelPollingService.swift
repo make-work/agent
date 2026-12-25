@@ -32,6 +32,9 @@ package actor GrokBuildACPModelPollingService {
 
     private var pollingTask: Task<Void, Never>?
     private var inFlightRefresh: Task<RefreshOutcome, Never>?
+    /// The refresh `suspend()` cancelled. Nothing new starts until it has ended.
+    private var stoppedRefresh: Task<RefreshOutcome, Never>?
+    private var oneShotDiscoveries: Set<Task<ACPDiscoveredSessionModels?, any Error>> = []
     private var continuations: [UUID: AsyncStream<Snapshot>.Continuation] = [:]
     #if DEBUG
         private var testRefreshNowInFlightJoinObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -39,17 +42,20 @@ package actor GrokBuildACPModelPollingService {
     private var latest: Snapshot?
     private var preferredWorkspacePath: String?
     private var isShutdown = false
+    private var isSuspended: Bool
 
     package init(
         client: any GrokBuildACPModelDiscoveryClient,
         registry: AgentACPModelRegistry,
         logFailure: @escaping (String) -> Void,
-        intervalNanos: UInt64 = 300_000_000_000
+        intervalNanos: UInt64 = 300_000_000_000,
+        isSuspended: Bool = false
     ) {
         self.client = client
         self.registry = registry
         self.logFailure = logFailure
         self.intervalNanos = intervalNanos
+        self.isSuspended = isSuspended
     }
 
     package func latestSnapshot() async -> Snapshot? {
@@ -71,10 +77,18 @@ package actor GrokBuildACPModelPollingService {
 
     package func discoverOnce(workspacePath: String?) async throws -> Snapshot? {
         guard !isShutdown else { return nil }
+        await awaitStoppedRefresh()
+        guard !isSuspended else { throw CancellationError() }
         preferredWorkspacePath = normalizedWorkspacePath(workspacePath)
-        guard let discovered = try await client.discoverModels(workspacePath: preferredWorkspacePath) else {
-            return nil
+        let discovery = Task { [client, workspacePath = preferredWorkspacePath] in
+            try await client.discoverModels(workspacePath: workspacePath)
         }
+        oneShotDiscoveries.insert(discovery)
+        let result = await withTaskCancellationHandler { await discovery.result } onCancel: { discovery.cancel() }
+        oneShotDiscoveries.remove(discovery)
+        // Stays true after `resume()`, so a result from before the switch-off is never published.
+        guard !discovery.isCancelled, !isSuspended else { throw CancellationError() }
+        guard let discovered = try result.get() else { return nil }
         applyRefreshResult(discovered)
         return await latestSnapshot()
     }
@@ -113,7 +127,7 @@ package actor GrokBuildACPModelPollingService {
     }
 
     package func refreshNow(workspacePath: String?) async -> RefreshOutcome {
-        guard !isShutdown else { return .skipped }
+        guard !isShutdown, !isSuspended else { return .skipped }
         preferredWorkspacePath = normalizedWorkspacePath(workspacePath)
         if let existing = inFlightRefresh {
             #if DEBUG
@@ -122,6 +136,42 @@ package actor GrokBuildACPModelPollingService {
             return await existing.value
         }
         return await performRefresh()
+    }
+
+    /// Stops discovery while the provider is switched off, and returns once all discovery in flight
+    /// has ended. Unlike `shutdown()`, subscribers stay attached so that `resume()` can serve them again.
+    package func suspend() async {
+        guard !isShutdown else { return }
+        isSuspended = true
+        latest = nil
+        pollingTask?.cancel()
+        pollingTask = nil
+        if let inFlightRefresh {
+            inFlightRefresh.cancel()
+            stoppedRefresh = inFlightRefresh
+            self.inFlightRefresh = nil
+        }
+        for discovery in oneShotDiscoveries {
+            discovery.cancel()
+        }
+        await awaitStoppedRefresh()
+    }
+
+    package func resume() {
+        guard !isShutdown, isSuspended else { return }
+        isSuspended = false
+        if !continuations.isEmpty { startPollingIfNeeded() }
+    }
+
+    private func awaitStoppedRefresh() async {
+        while let refresh = stoppedRefresh {
+            _ = await refresh.value
+            if stoppedRefresh == refresh { stoppedRefresh = nil }
+        }
+        while let discovery = oneShotDiscoveries.first(where: \.isCancelled) {
+            _ = await discovery.result
+            oneShotDiscoveries.remove(discovery)
+        }
     }
 
     package func shutdown(finishSubscribers: Bool = true) async {
@@ -147,7 +197,7 @@ package actor GrokBuildACPModelPollingService {
     }
 
     private func startPollingIfNeeded() {
-        guard !isShutdown else { return }
+        guard !isShutdown, !isSuspended else { return }
         guard pollingTask == nil else { return }
         pollingTask = Task { [weak self] in
             guard let self else { return }
@@ -186,7 +236,8 @@ package actor GrokBuildACPModelPollingService {
     #endif
 
     private func performRefresh() async -> RefreshOutcome {
-        guard !isShutdown else { return .skipped }
+        await awaitStoppedRefresh()
+        guard !isShutdown, !isSuspended else { return .skipped }
         if let existing = inFlightRefresh {
             return await existing.value
         }
@@ -215,7 +266,7 @@ package actor GrokBuildACPModelPollingService {
             }
         }
         inFlightRefresh = task
-        defer { inFlightRefresh = nil }
+        defer { if inFlightRefresh == task { inFlightRefresh = nil } }
         return await task.value
     }
 
@@ -228,7 +279,7 @@ package actor GrokBuildACPModelPollingService {
     }
 
     private func publishLiveReadinessWithoutModels() {
-        guard !isShutdown else { return }
+        guard !isShutdown, !isSuspended else { return }
         let models = latest?.models
             ?? registry.resolvedSnapshot(for: .grokBuild)
             ?? ACPDiscoveredSessionModels(options: [], currentModelRaw: nil)
@@ -241,7 +292,7 @@ package actor GrokBuildACPModelPollingService {
     }
 
     private func applyRefreshResult(_ discovered: ACPDiscoveredSessionModels) -> Bool {
-        guard !isShutdown else { return false }
+        guard !isShutdown, !isSuspended else { return false }
         // A discovery response with no usable models publishes readiness but never writes a
         // fake snapshot; the static "default" option comes from the catalog, not the registry.
         guard !discovered.options.isEmpty else {

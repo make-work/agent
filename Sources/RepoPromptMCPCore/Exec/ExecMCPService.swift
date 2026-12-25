@@ -112,7 +112,48 @@ package actor ExecMCPService: Service {
         }
     }
 
+    /// Runs a single flag-selected command. Unlike `commands`, a call whose requested
+    /// context cannot be bound fails instead of running against another context.
+    private func runOneShot(_ command: InteractiveCommand, session: InteractiveMCPClientSession) async throws {
+        if case .call = command {
+            await session.setSelectedWindowID(options.windowID)
+            try await session.establishStartupRouting(
+                contextID: options.contextID,
+                tabID: options.tabID,
+                windowID: options.windowID
+            )
+        }
+        do {
+            try await makeRunner(session: session).executeCommand(command)
+        } catch is ToolCallFailedError {
+            throw ExecError.commandFailed
+        }
+    }
+
+    private func makeRunner(session: InteractiveMCPClientSession) -> MCPCommandRunner {
+        MCPCommandRunner(
+            session: session,
+            initialDirectory: options.cwd ?? FileManager.default.currentDirectoryPath,
+            settings: RunnerSettings(
+                prettyJSON: options.prettyJSON,
+                colors: false, // No colors in exec mode
+                verbose: options.verbose,
+                timing: options.verbose,
+                failFast: options.failFast,
+                printsFailedResultsToStdout: options.oneShot != nil
+            ),
+            outputHandler: { [weak self] text, isError in
+                await self?.handleOutput(text, isError: isError)
+            }
+        )
+    }
+
     private func runConnectedSession(_ session: InteractiveMCPClientSession) async throws {
+        if let oneShot = options.oneShot {
+            try await runOneShot(oneShot, session: session)
+            return
+        }
+
         // Apply explicit local routing first so explicit CLI selectors still route
         // subsequent calls if bind_context validation is unavailable or times out.
         if let windowID = options.windowID {
@@ -154,23 +195,7 @@ package actor ExecMCPService: Service {
             return
         }
 
-        // Create runner
-        let runnerSettings = RunnerSettings(
-            prettyJSON: options.prettyJSON,
-            colors: false, // No colors in exec mode
-            verbose: options.verbose,
-            timing: options.verbose,
-            failFast: options.failFast
-        )
-
-        let runner = MCPCommandRunner(
-            session: session,
-            initialDirectory: options.cwd ?? FileManager.default.currentDirectoryPath,
-            settings: runnerSettings,
-            outputHandler: { [weak self] text, isError in
-                await self?.handleOutput(text, isError: isError)
-            }
-        )
+        let runner = makeRunner(session: session)
 
         // Execute commands with redirect support
         var allSucceeded = true

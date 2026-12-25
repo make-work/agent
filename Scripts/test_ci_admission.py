@@ -88,7 +88,7 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual(context['profile'], admission.PROFILE)
                 expected_timing = 'pr-incremental-or-clean' if name == 'pull_request' else 'clean-enforcing'
                 self.assertEqual(context['timing_policy'], expected_timing)
-                self.assertEqual(context['products'], 'sentry-privacy')
+                self.assertEqual(context['products'], 'native-app-build')
 
     def test_reject_wrong_queue_head_ref_action_base_and_zero_base(self):
         group = {'base_sha': self.base, 'head_sha': self.head,
@@ -469,7 +469,7 @@ class CheckoutTests(unittest.TestCase):
             {'profile': 'integration-v1', 'products': 'sentry-privacy-and-release-smoke'},
             {'profile': 'integration-v1'},
             {'profile': 'integration-v2', 'schema': 1},
-            {'products': 'sentry-privacy-and-release-smoke'},
+            {'products': 'sentry-privacy'},
             {'products': ''},
             {'root_architecture': None},
             {'root_architecture': 'x86_64'},

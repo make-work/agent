@@ -6,6 +6,23 @@ import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
 import RepoPromptHTTPProviders
 import RepoPromptInstrumentation
+import RepoPromptSettingsCore
+
+extension OptionalFeatureSnapshot {
+    /// Throws the message to show the user if `feature` is switched off.
+    func require(_ feature: OptionalFeature?) throws {
+        if let feature, let refusal = refusal(for: feature) {
+            throw AIProviderError.providerDisabled(detail: refusal)
+        }
+    }
+}
+
+extension AgentProviderKind {
+    /// What to tell the user if this agent's provider is switched off, or `nil` if it may be used.
+    var switchedOffMessage: String? {
+        optionalFeature.flatMap { GlobalSettingsStore.sharedOptionalFeatures().refusal(for: $0) }
+    }
+}
 
 class AIProviderFactory {
     /// Installed once by the app composition root; Infrastructure must not construct
@@ -27,6 +44,8 @@ class AIProviderFactory {
         ollamaURL: URL? = nil,
         azureConfiguration: AzureOpenAIConfiguration? = nil
     ) async throws -> AIProvider {
+        try GlobalSettingsStore.sharedOptionalFeatures().require(providerType.optionalFeature)
+
         // If Azure config is provided, skip key fetching
         if providerType == .azure, let config = azureConfiguration {
             return try await createProvider(
@@ -65,6 +84,7 @@ class AIProviderFactory {
         azureConfiguration: AzureOpenAIConfiguration? = nil,
         model: String? = nil
     ) async throws -> AIProvider {
+        try GlobalSettingsStore.sharedOptionalFeatures().require(providerType.optionalFeature)
         switch providerType {
         case .anthropic:
             return AnthropicProvider(apiKey: key, host: AnthropicAppHost())

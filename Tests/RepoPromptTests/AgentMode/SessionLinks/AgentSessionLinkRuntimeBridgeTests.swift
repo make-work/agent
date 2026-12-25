@@ -1105,7 +1105,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     }
 
     private func oversightURL(_ fixture: Fixture, action: String, append: String = "") throws -> URL {
-        try XCTUnwrap(URL(string: "repoprompt-ce://agent/oversight?op=\(action):\(fixture.observer.sessionID):\(fixture.target.sessionID)\(append)"))
+        try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=\(action):\(fixture.observer.sessionID):\(fixture.target.sessionID)\(append)"))
     }
 
     func testOversightDeepLinkRoutingDoesNotChangeAuthorityUntilConfirm() async throws {
@@ -10546,6 +10546,28 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertTrue(inbound.items.isEmpty)
     }
 
+    func testLaneRetirementWithUnsavedUnlinkReportsUnlinkedNotStashed() async throws {
+        let fixture = makeFixture()
+        let gate = TestOversightWriteGate()
+        try installLaneIntentStore(fixture, beforeCommit: { try gate.check() })
+        fixture.host.laneProvenance[fixture.target.domainEndpoint] = fixture.observer.sessionID
+        guard case .added = await addLink(fixture) else { return XCTFail("seed link failed") }
+        await fixture.bridge.intentStore?.serializationBarrier()
+        gate.failsNextWrites = true
+
+        let outcome = await fixture.bridge.retireLane(
+            observerEndpoint: fixture.observer.domainEndpoint,
+            targetSessionID: fixture.target.sessionID
+        )
+
+        XCTAssertEqual(outcome, .unlinkedNotStashed(sessionID: fixture.target.sessionID))
+        XCTAssertTrue(fixture.host.candidates.contains(fixture.target))
+        let inbound = await fixture.authority.links(forTarget: fixture.target.sessionID)
+        XCTAssertTrue(inbound.items.isEmpty)
+        gate.failsNextWrites = false
+        await fixture.bridge.intentStore?.retrySaving()
+    }
+
     func testUserStopAndReAddAfterRetireAuthorizationNeverStashesReplacementGeneration() async throws {
         let fixture = makeFixture()
         try installLaneIntentStore(fixture)
@@ -11861,19 +11883,19 @@ extension AgentSessionLinkRuntimeBridgeTests {
         let a = UUID()
         let b = UUID()
         let invalidURLs = [
-            "repoprompt-ce://agent/oversight?op=link:\(a):\(b)&level=observe",
-            "repoprompt-ce://agent/oversight?op=link:\(a):\(b)&permission=manage",
-            "repoprompt-ce://agent/oversight?op=link:\(a):\(b)&reverse_level=observe",
-            "repoprompt-ce://agent/oversight?op=link:\(a):\(b):observe",
-            "repoprompt-ce://agent/oversight?op=link:\(a):\(b):messages",
-            "repoprompt-ce://agent/oversight?op=message:\(a):\(b)",
-            "repoprompt-ce://agent/oversight?op=observe:\(a):\(b)"
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b)&level=observe",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b)&permission=manage",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b)&reverse_level=observe",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b):observe",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b):messages",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=message:\(a):\(b)",
+            "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=observe:\(a):\(b)"
         ]
         for raw in invalidURLs {
             let url = try XCTUnwrap(URL(string: raw), raw)
             XCTAssertEqual(AppDeepLinkRoute.parse(url: url), .invalidOversightRoute, raw)
         }
-        let valid = try XCTUnwrap(URL(string: "repoprompt-ce://agent/oversight?op=link:\(a):\(b)"))
+        let valid = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://agent/oversight?op=link:\(a):\(b)"))
         XCTAssertEqual(
             AppDeepLinkRoute.parse(url: valid),
             .route(.agentOversight([.init(action: .link, pair: .init(observer: a, target: b))]))
@@ -12221,7 +12243,11 @@ extension AgentSessionLinkRuntimeBridgeTests {
             expectedReferences: liveRefs,
             bridge: fixture.bridge
         )
-        XCTAssertEqual(unlinkWhilePending, .applied)
+        XCTAssertEqual(unlinkWhilePending, .failed(message: AgentSessionOversightPersistenceCopy.stopWriteFailed))
+        let endedOptional = await fixture.authority.pairState(between: first, and: second)
+        XCTAssertEqual(endedOptional?.grants.isEmpty, true, "Access ends even though the removal is not saved")
+        let repeated = await AgentSessionLinkPairTransaction.unlink(first: first, second: second, bridge: fixture.bridge)
+        XCTAssertEqual(repeated, unlinkWhilePending, "Repeating must not report an unsaved removal as done")
 
         // Now allow SQLite commits to succeed and drain the FIFO outbox (pending save + queued unlink tombstone).
         failGate.set(false)
@@ -12402,7 +12428,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
 
             // Unlink while the first save is still pending retry.
             let unlinked = await AgentSessionLinkPairTransaction.unlink(snapshot: pendingPrep, bridge: fixture.bridge)
-            XCTAssertEqual(unlinked, .applied)
+            XCTAssertEqual(unlinked, .failed(message: AgentSessionOversightPersistenceCopy.stopWriteFailed))
 
             // Recover SQLite and drain FIFO outbox: the chained unlink must skip already-satisfied
             // terminal guards rather than permanently failing with invalidTransition.

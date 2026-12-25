@@ -22,13 +22,15 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
-    /// A bounded wait for the exact route of a provider process the caller has just launched.
+    /// A bounded wait for the exact route of a provider process that may still be connecting: one the
+    /// caller has just launched, or the live process of a turn being steered.
     ///
     /// Only the route token is awaited, never catalog freshness. `isCurrent` lets the caller abandon
     /// the wait as soon as its own intent or controller ownership is lost; it is rechecked between
     /// short wait slices alongside the qualifier's own supersession checks.
     struct ProviderInputRouteWait {
         let timeout: TimeInterval
+        let isSteering: Bool
         let isCurrent: @MainActor () -> Bool
     }
 
@@ -44,7 +46,7 @@ extension AgentSessionLinkExecutionRuntime {
     ///
     /// `routeWait` is honored only after the active-outbound-link check has required a route: a
     /// freshly launched provider's MCP child may still be connecting, so the server-owned route token
-    /// (and nothing weaker) is awaited for at most `routeWait.timeout`.
+    /// (and nothing weaker) is awaited for at most `routeWait.timeout`, or until the last link is removed.
     func qualifyProviderInputRoute(
         for session: TabSession,
         routeWait: ProviderInputRouteWait? = nil
@@ -57,7 +59,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID) else { return .notRequired }
         guard endpoint.sessionID == session.activeAgentSessionID else { return .unavailable }
 
-        let isRequired = await agentSessionLinkHasActiveOutboundLink(endpoint)
+        var isRequired = await agentSessionLinkHasActiveOutboundLink(endpoint)
         if Task.isCancelled { return .cancelled }
         guard sessions[session.tabID] === session else { return .unavailable }
         guard session.runID == runID,
@@ -71,8 +73,9 @@ extension AgentSessionLinkExecutionRuntime {
             tabID: session.tabID
         )
         if token == nil, let routeWait, routeWait.timeout > 0 {
-            let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(routeWait.timeout * 1000)))
-            while token == nil {
+            let started = ContinuousClock.now
+            let deadline = started.advanced(by: .milliseconds(Int64(routeWait.timeout * 1000)))
+            while token == nil, isRequired {
                 if Task.isCancelled { return .cancelled }
                 guard sessions[session.tabID] === session else { return .unavailable }
                 guard session.runID == runID,
@@ -89,6 +92,19 @@ extension AgentSessionLinkExecutionRuntime {
                     tabID: session.tabID,
                     timeout: min(remainingSeconds, Self.providerInputRouteWaitSlice)
                 )
+                if token == nil {
+                    isRequired = await agentSessionLinkHasActiveOutboundLink(endpoint)
+                }
+            }
+            if token == nil, isRequired {
+                let waited = ContinuousClock.now - started
+                let gap = await ServerNetworkManager.shared.runCatalogRouteGap(
+                    runID: runID, windowID: endpoint.windowID, tabID: session.tabID,
+                    attemptID: session.activeRunAttemptID
+                )
+                AgentSessionLinkCatalogDiagnostics.routeUnavailable(
+                    gap, isSteering: routeWait.isSteering, runID: runID, tabID: session.tabID, waited: waited
+                )
             }
         }
         if Task.isCancelled { return .cancelled }
@@ -96,8 +112,29 @@ extension AgentSessionLinkExecutionRuntime {
         guard session.runID == runID,
               agentSessionLinkObserverEndpoint(tabID: session.tabID) == endpoint
         else { return .superseded }
+        guard isRequired else { return .notRequired }
         guard let token, token.runID == runID, token.observerEndpoint == endpoint else { return .unavailable }
         return .ready(token)
+    }
+
+    /// Whether a provider process kept from an earlier turn has lost its connection to this server.
+    /// Asked with or without links, because the process can't open that connection again. A server
+    /// that is stopped or turned off has no route to lose, so the process is kept.
+    func reusedProviderProcessLostRoute(for session: TabSession) async -> Bool {
+        guard commands.isAvailable(),
+              requiresExactSessionLinkProviderInputRoute(session.selectedAgent),
+              sessions[session.tabID] === session,
+              let runID = session.runID,
+              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
+              await agentSessionLinkAuthoritativeRunCatalogRouteToken(
+                  runID: runID, windowID: endpoint.windowID, tabID: session.tabID
+              ) == nil
+        else { return false }
+        let server = ServerNetworkManager.shared
+        return server.connectionLifecycleState.isRunning && server.toolsGloballyEnabled
+            && !Task.isCancelled
+            && session.runID == runID
+            && agentSessionLinkObserverEndpoint(tabID: session.tabID) == endpoint
     }
 
     func agentSessionLinkHasActiveOutboundLink(

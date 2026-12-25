@@ -28,10 +28,10 @@ DOWNLOADS = {
        for shard in range(1, 5)},
 }
 EVICTION = re.compile(r"cancel(?:ing|ling) since a higher priority waiting request for (?P<quote>['\"]?)"
-                     r"(?P<stage>ci-build-main|ci-tests-main(?:-[1-4])?|ci-sentry-main)(?P=quote) exists", re.I)
+                     r"(?P<stage>ci-build-main|ci-tests-main(?:-[1-4])?|ci-app-main)(?P=quote) exists", re.I)
 STAGE_GROUPS = {ROOT: 'ci-build-main', WORKER: 'ci-tests-main',
-                'integration-products': 'ci-sentry-main',
-                'integration-products / Sentry Build and Privacy': 'ci-sentry-main',
+                'integration-products': 'ci-app-main',
+                'integration-products / Native App Build': 'ci-app-main',
                 **{name: f'ci-tests-main-{shard}' for name, shard in SHARD_WORKERS.items()}}
 STARTUP = re.compile(r'the job was not acquired by runner of type hosted even after multiple attempts'
                      r'|failed to provision (?:a |the )?hosted runner', re.I)
@@ -174,10 +174,10 @@ def plan(run: dict, jobs: list[dict], diagnostics: dict[int, str], artifacts: li
         if len(causes) != 1:
             if all(
                 cause == 'evicted' and (job.get('name') in SHARD_WORKERS
-                                        or STAGE_GROUPS.get(job.get('name')) == 'ci-sentry-main')
+                                        or STAGE_GROUPS.get(job.get('name')) == 'ci-app-main')
                 for job, cause in causes
             ):
-                return Decision('retry_failed', 'Only positively identified current-main shard or Sentry evictions remain; retain successful jobs.')
+                return Decision('retry_failed', 'Only positively identified current-main shard or native app build evictions remain; retain successful jobs.')
             return Decision('none', 'More than one independent failure prevents an isolated concurrency recovery.')
         return Decision('retry_job', 'The current main candidate was evicted from a pending CI stage; retry uses its own run group.',
                         positive(causes[0][0]['id']))

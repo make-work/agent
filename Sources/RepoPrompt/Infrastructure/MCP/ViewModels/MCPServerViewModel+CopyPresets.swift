@@ -122,7 +122,6 @@ extension MCPServerViewModel {
             includeMetaPrompts: preset.includeMetaPrompts,
             includeFileTree: preset.includeFileTree,
             fileTreeMode: preset.fileTreeMode?.rawValue,
-            codeMapUsage: preset.codeMapUsage?.rawValue,
             gitInclusion: preset.gitInclusion?.rawValue
         )
     }
@@ -151,14 +150,12 @@ extension MCPServerViewModel {
     /// Configuration for computing selection projection under a copy preset
     struct CopyPresetProjectionConfig {
         let includeFiles: Bool
-        let codeMapUsage: CodeMapUsage
     }
 
     /// Builds a projection config from a resolved prompt context
     nonisolated func projectionConfig(from resolved: PromptContextResolved) -> CopyPresetProjectionConfig {
         CopyPresetProjectionConfig(
-            includeFiles: resolved.includeFiles,
-            codeMapUsage: resolved.codeMapUsage
+            includeFiles: resolved.includeFiles
         )
     }
 }

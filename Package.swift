@@ -2,12 +2,7 @@
 import Foundation
 import PackageDescription
 
-// Telemetry (Sentry) is resolved deterministically but linked only when explicitly
-// requested. The official Developer ID release pipeline sets
-// REPOPROMPT_ENABLE_SENTRY=1; local builds use the same gate for intentional
-// Sentry testing.
 let environment = ProcessInfo.processInfo.environment
-let sentryEnabled = environment["REPOPROMPT_ENABLE_SENTRY"] == "1"
 let remoteNetworkingLocalPath = environment["REPOPROMPT_REMOTE_NETWORKING_PATH"]
 let remoteNetworkingPackage = remoteNetworkingLocalPath == nil ? "repoprompt-remote" : "RepoPromptRemoteNetworking"
 let remoteNetworking: Package.Dependency = if let remoteNetworkingLocalPath {
@@ -27,28 +22,10 @@ var packageDependencies: [Package.Dependency] = [
     .package(url: "https://github.com/swift-server/swift-service-lifecycle.git", exact: "2.8.0"),
     .package(url: "https://github.com/apple/swift-system.git", exact: "1.6.4"),
     .package(url: "https://github.com/repoprompt/swift-sdk.git", revision: "1b8ca21c560e7678023e524d9a666220e7d7194c"),
-    // RepoPromptApp and RepoPromptCodeMapCore share this customized wrapper/runtime graph.
-    .package(
-        url: "https://github.com/repoprompt/swift-tree-sitter.git",
-        revision: "a778ef4fb7f0d3ad00185f42ce83c688373c4361"
-    ),
-    .package(url: "https://github.com/tree-sitter/tree-sitter-c", exact: "0.24.2"),
-    .package(url: "https://github.com/tree-sitter/tree-sitter-go", exact: "0.25.0"),
-    .package(url: "https://github.com/tree-sitter/tree-sitter-java", exact: "0.23.5"),
-    .package(url: "https://github.com/tree-sitter/tree-sitter-javascript", exact: "0.25.0"),
-    .package(url: "https://github.com/tree-sitter/tree-sitter-python", exact: "0.25.0"),
-    .package(url: "https://github.com/tree-sitter/tree-sitter-rust", exact: "0.24.2"),
-    .package(url: "https://github.com/tree-sitter/tree-sitter-typescript", exact: "0.23.2"),
-    .package(url: "https://github.com/tree-sitter/tree-sitter-ruby", exact: "0.23.1"),
-    .package(url: "https://github.com/alex-pinkus/tree-sitter-swift", exact: "0.7.3-with-generated-files"),
-    .package(url: "https://github.com/tree-sitter/tree-sitter-c-sharp.git", exact: "0.23.5"),
-    .package(url: "https://github.com/tree-sitter/tree-sitter-cpp", exact: "0.23.4"),
-    .package(url: "https://github.com/tree-sitter/tree-sitter-php.git", exact: "0.24.2"),
     .package(url: "https://github.com/jamesrochabrun/SwiftAnthropic", revision: "b7d030cd7453f314c780f5492385f73d704cbd5d"),
     .package(url: "https://github.com/repoprompt/SwiftOpenAI", revision: "1211782eb337e7968124448a20d9260df1952012"),
     .package(url: "https://github.com/loopwork-ai/JSONSchema.git", exact: "1.3.0"),
     .package(url: "https://github.com/loopwork-ai/ontology.git", exact: "0.6.0"),
-    .package(url: "https://github.com/getsentry/sentry-cocoa", exact: "9.17.1"),
     remoteNetworking
 ]
 
@@ -75,7 +52,6 @@ var repoPromptAppDependencies: [Target.Dependency] = [
     "RepoPromptPersistence",
     "RepoPromptSettingsCore",
     "RepoPromptProviderQuota",
-    "RepoPromptCodeMapCore",
     "RepoPromptRegexCore",
     "RepoPromptWorkspaceCore",
     "RepoPromptShared",
@@ -132,7 +108,6 @@ var repoPromptTestDependencies: [Target.Dependency] = [
     "RepoPromptProviderQuota",
     "RepoPromptDomainRuntime",
     "RepoPromptAgentRuntime",
-    "RepoPromptCodeMapCore",
     "RepoPromptMCPCore",
     "RepoPromptShared",
     "RepoPromptTestSupport",
@@ -145,27 +120,6 @@ var repoPromptTestSwiftSettings: [SwiftSetting] = [
     .define("DEBUG", .when(configuration: .debug))
 ]
 
-var repoPromptSentryTestDependencies: [Target.Dependency] = [
-    "RepoPromptApp"
-]
-
-var repoPromptSentryTestSwiftSettings: [SwiftSetting] = [
-    .define("DEBUG", .when(configuration: .debug))
-]
-
-var repoPromptCodeMapTestSwiftSettings: [SwiftSetting] = [
-    .define("DEBUG", .when(configuration: .debug))
-]
-
-if sentryEnabled {
-    let sentryDependency = Target.Dependency.product(name: "Sentry", package: "sentry-cocoa")
-    repoPromptAppDependencies.append(sentryDependency)
-    repoPromptAppSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
-    repoPromptSettingsCoreSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
-    repoPromptSentryTestDependencies.append(sentryDependency)
-    repoPromptSentryTestSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
-}
-
 let swift6LanguageMode: [SwiftSetting] = [
     .swiftLanguageMode(.v6)
 ]
@@ -177,7 +131,6 @@ let package = Package(
         .executable(name: "RepoPrompt", targets: ["RepoPrompt"]),
         .executable(name: "repoprompt-mcp", targets: ["RepoPromptMCP"]),
         .executable(name: "repoprompt-iroh-spike", targets: ["RepoPromptIrohSpikeMac"]),
-        .library(name: "RepoPromptCodeMap", targets: ["RepoPromptCodeMapCore"]),
         .library(name: "RepoPromptRegex", targets: ["RepoPromptRegexCore"])
     ],
     dependencies: packageDependencies,
@@ -329,7 +282,6 @@ let package = Package(
                 "RepoPromptShared",
                 "RepoPromptWorkspaceCore",
                 "RepoPromptC",
-                "RepoPromptCodeMapCore",
                 .product(name: "Logging", package: "swift-log"),
                 .product(name: "MCP", package: "swift-sdk")
             ],
@@ -341,8 +293,7 @@ let package = Package(
         .target(
             name: "RepoPromptFoundation",
             dependencies: [
-                "RepoPromptWorkspaceCore",
-                "RepoPromptCodeMapCore"
+                "RepoPromptWorkspaceCore"
             ],
             path: "Sources/RepoPromptFoundation",
             swiftSettings: swift6LanguageMode + [
@@ -411,13 +362,13 @@ let package = Package(
         ),
         .testTarget(
             name: "RepoPromptPersistenceTests",
-            dependencies: ["RepoPromptPersistence", "RepoPromptCodeMapCore", "RepoPromptFoundation", "RepoPromptFileSystem", "RepoPromptVCS"],
+            dependencies: ["RepoPromptPersistence", "RepoPromptFoundation", "RepoPromptFileSystem", "RepoPromptVCS"],
             path: "Tests/RepoPromptPersistenceTests",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(
             name: "RepoPromptPersistence",
-            dependencies: ["RepoPromptCodeMapCore", "RepoPromptFileSystem", "RepoPromptVCS", "RepoPromptShared", "RepoPromptC"],
+            dependencies: ["RepoPromptFileSystem", "RepoPromptVCS", "RepoPromptShared", "RepoPromptC"],
             path: "Sources/RepoPromptPersistence",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
@@ -461,33 +412,9 @@ let package = Package(
             swiftSettings: swift6LanguageMode
         ),
         .target(
-            name: "RepoPromptCodeMapCore",
-            dependencies: [
-                "RepoPromptRegexCore",
-                "TreeSitterScannerSupport",
-                .product(name: "SwiftTreeSitter", package: "swift-tree-sitter"),
-                .product(name: "TreeSitterC", package: "tree-sitter-c"),
-                .product(name: "TreeSitterGo", package: "tree-sitter-go"),
-                .product(name: "TreeSitterJava", package: "tree-sitter-java"),
-                .product(name: "TreeSitterJavaScript", package: "tree-sitter-javascript"),
-                .product(name: "TreeSitterPython", package: "tree-sitter-python"),
-                .product(name: "TreeSitterRust", package: "tree-sitter-rust"),
-                .product(name: "TreeSitterTypeScript", package: "tree-sitter-typescript"),
-                .product(name: "TreeSitterRuby", package: "tree-sitter-ruby"),
-                .product(name: "TreeSitterSwift", package: "tree-sitter-swift"),
-                .product(name: "TreeSitterCSharp", package: "tree-sitter-c-sharp"),
-                .product(name: "TreeSitterCPP", package: "tree-sitter-cpp"),
-                .product(name: "TreeSitterPHP", package: "tree-sitter-php")
-            ],
-            path: "Sources/RepoPromptCodeMapCore",
-            swiftSettings: swift6LanguageMode + [
-                .define("DEBUG", .when(configuration: .debug))
-            ]
-        ),
-        .target(
             name: "RepoPromptWorkspaceContext",
             dependencies: [
-                "RepoPromptC", "RepoPromptCodeMapCore", "RepoPromptDomainRuntime",
+                "RepoPromptC", "RepoPromptDomainRuntime",
                 "RepoPromptFileSystem", "RepoPromptFoundation", "RepoPromptInstrumentation",
                 "RepoPromptPersistence", "RepoPromptRegexCore", "RepoPromptSettingsCore",
                 "RepoPromptShared", "RepoPromptVCS", "RepoPromptWorkspaceCore"
@@ -501,7 +428,7 @@ let package = Package(
         .target(
             name: "RepoPromptWorkspaceContextTestSupport",
             dependencies: [
-                "RepoPromptWorkspaceContext", "RepoPromptCodeMapCore", "RepoPromptFileSystem",
+                "RepoPromptWorkspaceContext", "RepoPromptFileSystem",
                 "RepoPromptFoundation", "RepoPromptPersistence", "RepoPromptVCS"
             ],
             path: "Tests/RepoPromptWorkspaceContextTestSupport",
@@ -511,7 +438,7 @@ let package = Package(
             name: "RepoPromptWorkspaceContextTests",
             dependencies: [
                 "RepoPromptWorkspaceContext", "RepoPromptWorkspaceContextTestSupport",
-                "RepoPromptCodeMapCore", "RepoPromptDomainRuntime", "RepoPromptFileSystem", "RepoPromptFoundation",
+                "RepoPromptDomainRuntime", "RepoPromptFileSystem", "RepoPromptFoundation",
                 "RepoPromptPersistence", "RepoPromptTestSupport", "RepoPromptVCS", "RepoPromptWorkspaceCore"
             ],
             path: "Tests/RepoPromptWorkspaceContextTests",
@@ -623,7 +550,7 @@ let package = Package(
         ),
         .target(
             name: "RepoPromptMCPCore",
-            dependencies: ["RepoPromptShared", "RepoPromptDomainRuntime", "RepoPromptCodeMapCore", "RepoPromptProcess", "RepoPromptVCS", "RepoPromptC", .product(name: "Logging", package: "swift-log"), .product(name: "MCP", package: "swift-sdk"), .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"), .product(name: "SystemPackage", package: "swift-system")],
+            dependencies: ["RepoPromptShared", "RepoPromptDomainRuntime", "RepoPromptProcess", "RepoPromptVCS", "RepoPromptC", .product(name: "Logging", package: "swift-log"), .product(name: "MCP", package: "swift-sdk"), .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"), .product(name: "SystemPackage", package: "swift-system")],
             path: "Sources/RepoPromptMCPCore",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
@@ -637,9 +564,6 @@ let package = Package(
         ),
         .target(name: "CSwiftPCRE2", path: "Sources/CSwiftPCRE2", exclude: ["deps/sljit/sljit_src/sljitNativeARM_64.c", "deps/sljit/sljit_src/sljitSerialize.c", "deps/sljit/sljit_src/sljitUtils.c", "deps/sljit/sljit_src/sljitNativeX86_common.c", "deps/sljit/sljit_src/sljitNativeX86_64.c", "deps/sljit/sljit_src/sljitNativeX86_32.c", "deps/sljit/sljit_src/allocator_src/sljitWXExecAllocatorPosix.c", "deps/sljit/sljit_src/allocator_src/sljitProtExecAllocatorPosix.c", "deps/sljit/sljit_src/allocator_src/sljitExecAllocatorPosix.c", "deps/sljit/sljit_src/allocator_src/sljitExecAllocatorCore.c", "deps/sljit/sljit_src/allocator_src/sljitExecAllocatorApple.c"], publicHeadersPath: "include", cSettings: [.headerSearchPath("include"), .headerSearchPath("src"), .define("PCRE2_CODE_UNIT_WIDTH", to: "8"), .define("HAVE_CONFIG_H")]),
         .target(name: "RepoPromptC", path: "Sources/RepoPromptC", publicHeadersPath: "include", cSettings: [.headerSearchPath("include")], linkerSettings: [.linkedLibrary("sqlite3"), .linkedLibrary("icucore")]),
-        // Exact-snapshot scanner ABI fallback for the JavaScript/Python manifests, whose
-        // FileManager source probe evaluates false in this root package graph.
-        .target(name: "TreeSitterScannerSupport", path: "Sources/TreeSitterScannerSupport", sources: ["src/javascript/scanner.c", "src/python/scanner.c"], publicHeadersPath: "include"),
         .binaryTarget(name: "Sparkle", path: "Vendor/Sparkle/Sparkle.xcframework"),
         .testTarget(
             name: "RepoPromptDomainRuntimeTests",
@@ -730,28 +654,6 @@ let package = Package(
             dependencies: ["RepoPromptRegexCore"],
             path: "Tests/RepoPromptRegexPublicAPITests",
             swiftSettings: swift6LanguageMode
-        ),
-        .testTarget(
-            name: "RepoPromptCodeMapCoreTests",
-            dependencies: ["RepoPromptCodeMapCore"],
-            path: "Tests/RepoPromptCodeMapCoreTests",
-            resources: [
-                .copy("Fixtures"),
-                .copy("Goldens")
-            ],
-            swiftSettings: swift6LanguageMode + repoPromptCodeMapTestSwiftSettings
-        ),
-        .testTarget(
-            name: "RepoPromptCodeMapPublicAPITests",
-            dependencies: ["RepoPromptCodeMapCore"],
-            path: "Tests/RepoPromptCodeMapPublicAPITests",
-            swiftSettings: swift6LanguageMode
-        ),
-        .testTarget(
-            name: "RepoPromptSentryTests",
-            dependencies: repoPromptSentryTestDependencies,
-            path: "Tests/RepoPromptSentryTests",
-            swiftSettings: repoPromptSentryTestSwiftSettings
         ),
         .testTarget(
             name: "RepoPromptTests",

@@ -142,7 +142,7 @@ package struct MCPDomainProtectedMutationToolProvider {
         case "manage_selection":
             // Dispatch accepts case-insensitive operation names; admission must classify the same request.
             let action = arguments["op"]?.stringValue?.lowercased() ?? "get"
-            return ["add", "remove", "set", "clear", "promote", "demote"].contains(action)
+            return ["add", "remove", "set", "clear"].contains(action)
                 ? .init(toolName: toolName, action: action)
                 : nil
         case "prompt":

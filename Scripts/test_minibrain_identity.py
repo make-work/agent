@@ -41,11 +41,9 @@ ROLES = {
     "template": "Placeholder the workflow renderer replaces with the documented command.",
     "in-process": "Visible only inside this process, such as error domains and view identifiers.",
     "preference": "A key inside this product's own preferences domain.",
-    "routing-contract": "Version of a model-routing policy or its evidence.",
     "quota": "Synthesized quota bucket identifier or collector flag passed to this product's own helper.",
     "diagnostics": "Debug-only harness, benchmark or fixture.",
     "display": "Text or an export file name shown to people, never used to find a resource.",
-    "update-feed": "Upstream CE release repository and artifact names.",
     "tooling": "Builds, installs, launches or checks the CE development app or the upstream CE release.",
     "distribution": "The scripts' product table and the Make Work distribution owner, or a literal a parity test ties to them.",
 }
@@ -273,7 +271,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(used, set(ROLES))
 
     def test_bypassing_the_current_identity_fails(self):
-        path = "Sources/RepoPromptPersistence/CodeMapArtifacts/CodeMapV6CacheDeletionScheduler.swift"
+        path = "Sources/RepoPrompt/Features/Chat/Services/ChatHistoryManager.swift"
         problems = self.mutated(path, "MCPFilesystemIdentity.current", "MCPFilesystemIdentity.repoPromptCE(.release)")
         self.assert_reported(problems, "explicit product", "repoPromptCE(")
         problems = self.mutated(path, "MCPFilesystemIdentity.current", "MCPFilesystemIdentity.minibrainAgent(.release)")

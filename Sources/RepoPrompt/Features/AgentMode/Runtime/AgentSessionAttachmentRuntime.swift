@@ -126,6 +126,9 @@ final class AgentSessionAttachmentRuntime {
             },
             finalizeAttachmentsForTurn: { [self] session, reservationID, disposition in
                 finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: disposition)
+            },
+            steerFilesConsumer: { [self] files, session, ownership in
+                steerFilesConsumer(files, session: session, ownership: ownership)
             }
         )
     }
@@ -319,7 +322,12 @@ final class AgentSessionAttachmentRuntime {
         }
         let reservationID = reservationID ?? UUID()
         session.attachmentTurnState = .reserved(reservationID: reservationID, attachments: attachments)
-        session.attachmentRetentionPlacement = configuration.flatMap { configuration in
+        session.attachmentRetentionPlacement = makeRetentionPlacement(for: session)
+        return reservationID
+    }
+
+    private func makeRetentionPlacement(for session: AgentTabSession) -> AgentSessionAttachmentPlacement? {
+        configuration.flatMap { configuration in
             configuration.location(session).map { location in
                 AgentSessionAttachmentPlacement(
                     location: location, binding: session.persistentSessionBindingIdentity,
@@ -328,7 +336,28 @@ final class AgentSessionAttachmentRuntime {
                 )
             }
         }
-        return reservationID
+    }
+
+    /// A steer's files join the turn that may have received them. If that turn has already
+    /// ended, retain them directly: the session's placement may belong to a successor.
+    /// Once the tab is closed or rebound, leave them alone: a saved row still points at them.
+    func steerFilesConsumer(
+        _ files: [AgentFileAttachment], session: AgentTabSession, ownership: AgentRunOwnership
+    ) -> @MainActor () -> Void {
+        guard !files.isEmpty else { return {} }
+        let placement = session.attachmentRetentionPlacement ?? makeRetentionPlacement(for: session)
+        let binding = session.currentRestorationBindingToken
+        var consumed = false
+        return { [self] in
+            guard !consumed else { return }
+            consumed = true
+            if session.activeRunOwnership == ownership, !session.terminalCommitInProgress {
+                session.attachmentRetentionPlacement = session.attachmentRetentionPlacement ?? placement
+                stageConsumedAttachmentFilesForDeferredCleanup(files, session: session)
+            } else if let binding, session.currentRestorationBindingToken == binding, scope?.membership(of: session) != nil {
+                retainConsumedAttachmentFiles(files, session: session, captured: placement)
+            }
+        }
     }
 
     func markAttachmentsConsumed(for session: AgentTabSession, reservationID: UUID?) {

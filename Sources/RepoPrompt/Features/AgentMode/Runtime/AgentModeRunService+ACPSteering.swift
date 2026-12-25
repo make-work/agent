@@ -163,6 +163,7 @@ extension AgentModeRunService {
                     AgentACPSteeringAttemptLedger.ReplayableUserIntent(
                         sourceID: instruction.optimisticUserItemID ?? instruction.id,
                         providerText: instruction.providerText,
+                        attachments: instruction.attachments,
                         managed: instruction.managed,
                         runtimeInputAdmission: instruction.runtimeInputAdmission
                     )
@@ -177,6 +178,9 @@ extension AgentModeRunService {
                         }
                     )
                     : []
+                var promptFileIDs = Set<UUID>()
+                let promptFiles = (interruptedIntents.flatMap(\.attachments) + steeringBatch.flatMap(\.attachments))
+                    .filter { promptFileIDs.insert($0.id).inserted }
                 let interruptedIntentsAreCurrent = { [weak session] () -> Bool in
                     guard let session else { return false }
                     return interruptedIntents.allSatisfy { intent in
@@ -202,8 +206,11 @@ extension AgentModeRunService {
                     ? dequeuedUserInputTokens.reduce(0, +)
                     : hooks.usage.estimateRuntimeTokens(providerTextForSend)
 
+                // The prompt call returns only when the turn ends, so hand over at the write.
+                let consumeFiles = hooks.attachments.steerFilesConsumer(steeringBatch.flatMap(\.attachments), session, ownership)
                 let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak ledger] in
                     Task { @MainActor in
+                        consumeFiles()
                         steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
                         ledger?.recordConfirmedWrite(batchID: batchID, messages: batchProvenance)
                     }
@@ -224,7 +231,7 @@ extension AgentModeRunService {
                 var preparationRefused = false
                 let augmentedSteeringText = await hooks.providerInput.augmentUserMessageForProviderSend(
                     providerTextForSend,
-                    steeringBatch.flatMap(\.attachments),
+                    promptFiles,
                     steeringBatch.flatMap { $0.providerTaggedFileAttachments ?? $0.taggedFileAttachments },
                     session, steeringBatch.contains(where: \.skipsSlashExpansion),
                     {
@@ -283,11 +290,12 @@ extension AgentModeRunService {
                     )
                     return
                 }
-                var exceededBudget = false
+                var contentRefused = false
+                var refusalMessage: String?
                 let sent = await submitActiveACPPromptIfSupported(
                     session: session,
                     messageForRun: augmentedSteeringText.text,
-                    attachments: steeringBatch.flatMap(\.attachments),
+                    attachments: promptFiles,
                     targetRunID: runID,
                     targetRunAttemptID: runAttemptID,
                     targetController: controller,
@@ -303,8 +311,13 @@ extension AgentModeRunService {
                                     && instruction.managed.map { session.admitsManagedACPSteering($0) } != false
                             }
                     }, validateInputResources: augmentedSteeringText.validateResources,
-                    onBudgetRefusal: { exceededBudget = true }
+                    onContentRefusal: { message in
+                        contentRefused = true
+                        refusalMessage = message
+                    }
                 )
+                // Covers a partial write and a write callback that has not run yet.
+                if sent || writeReceipt.mayHaveBeenWritten { consumeFiles() }
                 if !Task.isCancelled, session.acpSteeringFlushID == flushID,
                    session.acpController === controller,
                    hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)
@@ -359,14 +372,23 @@ extension AgentModeRunService {
                     guard !ledger.wasClaimedForRecovery(batchID: batchID) else { return }
                     let wasActuallyCancelled = ledger.inFlight?.wasActuallyCancelled == true
                     ledger.releaseInFlight(batchID: batchID)
-                    // A definite size refusal cannot become a warm follow-up with the same input.
-                    guard !exceededBudget, !Task.isCancelled, session.acpSteeringFlushID == flushID,
-                          session.acpController === controller,
-                          flushStopFence.permitsStart(of: session),
-                          hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)
-                    else {
+                    let flushIsCurrent = !Task.isCancelled && session.acpSteeringFlushID == flushID
+                        && session.acpController === controller
+                        && flushStopFence.permitsStart(of: session)
+                        && hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)
+                    // A definite content refusal cannot become a warm follow-up with the same input.
+                    guard !contentRefused, flushIsCurrent else {
                         withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
-                        restoreLocalACPSteeringDrafts(steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence)
+                        restoreLocalACPSteeringDrafts(
+                            steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence,
+                            removeUnsentRows: refusalMessage != nil
+                        )
+                        if let refusalMessage, flushIsCurrent {
+                            session.appendItem(.error(refusalMessage, sequenceIndex: session.nextSequenceIndex))
+                            session.isDirty = true
+                            hooks.bindingObservation.updateBindings(session)
+                            hooks.persistence.scheduleSave(session)
+                        }
                         return
                     }
                     // If the run already ended in failure/cancel OR the predecessor was actually
@@ -456,7 +478,9 @@ extension AgentModeRunService {
         } else {
             if !allUnwritten.isEmpty {
                 withdrawManagedACPSteering(allUnwritten, session: session, stopFence: stopFence)
-                restoreLocalACPSteeringDrafts(allUnwritten, tabID: session.tabID, session: session, stopFence: stopFence)
+                restoreLocalACPSteeringDrafts(
+                    allUnwritten, tabID: session.tabID, session: session, stopFence: stopFence, removeUnsentRows: true
+                )
             }
             // These entries already passed through steering. Once their successor fails,
             // no managed envelope may be returned by a later wait or sent on a new run.
@@ -466,7 +490,7 @@ extension AgentModeRunService {
                 withdrawManagedACPSteering(entry.acpManagedContext?.segments ?? [], session: session, stopFence: entry.stopFence)
             }
             let local = rollovers.filter { $0.stopFence?.binding == session.persistentSessionBindingIdentity }.flatMap(\.localACPSegments)
-            restoreLocalACPSteeringDrafts(local, tabID: session.tabID, session: session, stopFence: stopFence)
+            restoreLocalACPSteeringDrafts(local, tabID: session.tabID, session: session, stopFence: stopFence, removeUnsentRows: true)
         }
     }
 
@@ -552,27 +576,29 @@ extension AgentModeRunService {
         interrupted: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = [],
         cancelFirst: Bool
     ) -> String {
-        let steeringTexts = instructions
+        let nonblankTexts = instructions
             .map(\.providerText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !steeringTexts.isEmpty else { return "" }
-        guard cancelFirst else { return steeringTexts.joined(separator: "\n\n") }
+        guard cancelFirst else { return nonblankTexts.joined(separator: "\n\n") }
 
+        // An accepted message without text carries files.
+        let framed = { (text: String) in
+            text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(attached files)" : text
+        }
+        let steeringTexts = instructions.map { framed($0.providerText) }
         let steeringSourceIDs = Set(instructions.map { $0.optimisticUserItemID ?? $0.id })
         var seenInterruptedSourceIDs = Set<UUID>()
         let interruptedTexts = interrupted.compactMap { intent -> String? in
-            let text = intent.providerText
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !steeringSourceIDs.contains(intent.sourceID),
+            guard !steeringSourceIDs.contains(intent.sourceID),
                   seenInterruptedSourceIDs.insert(intent.sourceID).inserted
             else {
                 return nil
             }
-            return text
+            return framed(intent.providerText)
         }
 
         guard !interruptedTexts.isEmpty || steeringTexts.count > 1 else {
-            return steeringTexts[0]
+            return nonblankTexts.first ?? ""
         }
 
         let interruptedSection = interruptedTexts.isEmpty ? "" : """
@@ -816,10 +842,6 @@ extension AgentModeRunService {
             interrupted: [],
             cancelFirst: false
         )
-        guard !providerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            current.forEach { $0.managed?.sink.resolve(.notAccepted(message: "The ACP steer contained no provider text.")) }
-            return
-        }
         let localDrafts = current.filter { $0.managed == nil }
             .map(\.draftText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -830,6 +852,10 @@ extension AgentModeRunService {
             skipsSlashExpansion: current.contains(where: \.skipsSlashExpansion),
             acpManagedContext: .init(segments: current)
         )
+        guard followUp.hasProviderInput else {
+            current.forEach { $0.managed?.sink.resolve(.notAccepted(message: "The ACP steer contained no provider text.")) }
+            return
+        }
         current.forEach { $0.managed?.sink.resolve(.delivered(.queuedFollowUp)) }
         if allowImmediateFollowUpLaunch, session.runState == .completed, session.acpController != nil {
             session.mcpFollowUpRunPending = true
@@ -855,25 +881,16 @@ extension AgentModeRunService {
             return
         }
         let local = instructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
-        var removed = false
-        if removeUnsentRows {
-            let unsent = Set(local.compactMap(\.optimisticUserItemID))
-            for index in session.items.indices.reversed() {
-                let row = session.items[index]
-                guard unsent.contains(row.id), row.kind == .user, row.crossSessionAttribution == nil else { continue }
-                _ = session.removeItem(at: index)
-                removed = true
-            }
-        }
+        let held = !local.isEmpty && session.holdWaitingMessages()
+        let removed = removeUnsentRows && session.withdrawUnsentRows(Set(local.compactMap(\.optimisticUserItemID)))
         if AgentSessionDraftRuntime.restoreAttachments(
             session: session, attachments: local.flatMap(\.attachments), taggedFiles: local.flatMap(\.taggedFileAttachments)
-        ) || removed {
+        ) || removed || held {
             session.isDirty = true
             hooks.bindingObservation.updateBindings(session)
             hooks.persistence.scheduleSave(session)
         }
-        let drafts = local
-            .map(\.draftText)
+        let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, local.map { (draft: $0.draftText, peer: $0.peerOrigin) })
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !drafts.isEmpty else { return }
         hooks.queuedWorkRecovery.restoreDraftText(

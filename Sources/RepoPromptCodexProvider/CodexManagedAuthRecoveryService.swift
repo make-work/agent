@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptShared
 
 package protocol CodexManagedAuthRPCClient: Sendable {
     func updateDefaultRequestTimeout(_ timeout: TimeInterval?) async
@@ -202,7 +203,7 @@ package enum CodexManagedAuthRecoveryClassifier {
     package static let loginActionTitle = "Login with ChatGPT"
     package static let deviceCodeActionTitle = "Use device code instead"
     package static let separateSignInExplanation =
-        "RepoPrompt CE uses a separate Codex sign-in from any ~/.codex CLI credentials; sign in once here."
+        "\(MCPFilesystemIdentity.current.productDisplayName) uses a separate Codex sign-in from any ~/.codex CLI credentials; sign in once here."
     package static let temporaryVerificationFailureMessage =
         "Codex authentication could not be checked. Try again when Codex is available."
     package static let manualLoginGuidanceMessage =

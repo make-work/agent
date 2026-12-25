@@ -5,6 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptWorkspaceCore
 import SwiftUI
 import XCTest
@@ -2433,7 +2434,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             owner.restoreCoordinator.finishLoading(entries: entries)
             _ = NSApplication.shared
             let windows = entries.map { entry in
-                let host = WindowContentView.makeSceneHost(
+                let host = MainWindowSceneHost(
                     sceneSample: .init(initial: entry.sceneID, stateInitial: entry.sceneID), windowStatesManager: owner
                 )
                 let window = makeMiniaturizedWindow()
@@ -2676,13 +2677,13 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let previousStorage = UserDefaults.standard.object(forKey: "GlobalCustomStorageURL")
-        UserDefaults.standard.set(storageDir.path, forKey: "GlobalCustomStorageURL")
+        let previousStorage = UserDefaults.standard.object(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
+        UserDefaults.standard.set(storageDir.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
         defer {
             if let previousStorage {
-                UserDefaults.standard.set(previousStorage, forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.set(previousStorage, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
         }
 
@@ -2750,13 +2751,13 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let previousStorage = UserDefaults.standard.object(forKey: "GlobalCustomStorageURL")
-        UserDefaults.standard.set(storageDir.path, forKey: "GlobalCustomStorageURL")
+        let previousStorage = UserDefaults.standard.object(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
+        UserDefaults.standard.set(storageDir.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
         defer {
             if let previousStorage {
-                UserDefaults.standard.set(previousStorage, forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.set(previousStorage, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
         }
 

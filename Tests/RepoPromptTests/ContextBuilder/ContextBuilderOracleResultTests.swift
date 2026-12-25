@@ -234,7 +234,7 @@ final class ContextBuilderOracleResultTests: XCTestCase {
                     return XCTFail("Primary failure must remain visible")
                 }
                 XCTAssertTrue(message.contains("primary stopped"))
-                XCTAssertEqual(session.failedAnswerRoute, ContextBuilderGeneratedAnswerRoute(
+                XCTAssertEqual(session.generatedAnswerRoute, ContextBuilderGeneratedAnswerRoute(
                     workspaceID: workspaceID, tabID: session.tabID, chatID: "chat-0"
                 ))
                 XCTAssertTrue(session.followUpOracleGroupState.members.isEmpty)
@@ -283,7 +283,6 @@ final class ContextBuilderOracleResultTests: XCTestCase {
             XCTAssertEqual(reply.response, "primary answer")
             XCTAssertEqual(reply.oracleGroup?.result, result)
             XCTAssertNil(session.backgroundPlanError)
-            XCTAssertNil(session.failedAnswerRoute)
             guard case .ready = session.planStatus else { return XCTFail("Expected ready") }
         }
     }

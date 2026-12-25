@@ -2,6 +2,7 @@ import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
 import RepoPromptSettingsUI
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 
 //
@@ -16,7 +17,7 @@ import SwiftUI
 /// Slimmed Advanced Settings page. Controls are grouped into focused sections
 /// for progressive-disclosure-friendly browsing.
 ///
-/// SEARCH-HELPER: Advanced Settings, File System, AI Behavior, Code Maps,
+/// SEARCH-HELPER: Advanced Settings, File System, AI Behavior,
 /// URL Opener, URL scheme, deep links, symlinks, saved prompts,
 /// datetime instructions
 ///
@@ -230,36 +231,6 @@ struct AdvancedSettingsView: View {
                 .fontWeight(.semibold)
 
             SettingSection(
-                title: "Code Maps",
-                description: "Globally disable Code Map scanning and prompt inclusion without changing workspace Copy or Chat modes."
-            ) {
-                SettingToggle(
-                    title: "Disable Code Maps globally",
-                    description: "When enabled, RepoPrompt preserves your per-workspace Code Map modes but ignores them and cancels active scans.",
-                    isOn: Binding(
-                        get: { globalSettings.codeMapsGloballyDisabled },
-                        set: { globalSettings.setCodeMapsGloballyDisabled($0) }
-                    )
-                )
-
-                SettingToggle(
-                    title: "Enable Code Maps in non-Git folders",
-                    description: "Off by default for existing workspaces. Enable to allow background Code Map scanning for plain folders.",
-                    isOn: Binding(
-                        get: { globalSettings.nonGitCodeMapsEnabled },
-                        set: { globalSettings.setNonGitCodeMapsEnabled($0) }
-                    )
-                )
-
-                if globalSettings.codeMapsGloballyDisabled {
-                    Text("Code Maps are disabled globally. Existing Copy and Chat Code Map modes are preserved and will take effect again when this is turned off.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .padding(.leading, 20)
-                }
-            }
-
-            SettingSection(
                 title: "Prompt Packaging",
                 description: "Affects how RepoPrompt assembles copied prompts and built-in chat instructions."
             ) {
@@ -345,7 +316,7 @@ struct AdvancedSettingsView: View {
     private var urlOpenerSection: some View {
         SettingSection(
             title: "URL Opener",
-            description: "Use RepoPrompt CE links to open folders, select files, seed prompt text, and focus windows from external tools."
+            description: "Use \(MCPFilesystemIdentity.current.productDisplayName) links to open folders, select files, seed prompt text, and focus windows from external tools."
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Canonical scheme: \(AppDeepLinkURLScheme.canonical)://")

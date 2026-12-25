@@ -43,7 +43,6 @@ final class AgentSessionRunStartRuntime {
         taggedFileAttachments: [AgentTaggedFileAttachment] = [],
         codexFallbackContext: AgentTabSession.CodexFallbackSubmissionContext? = nil,
         appliedWorkflow: AgentWorkflowDefinition? = nil,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         directStartOptions: AgentDirectRunStartOptions = .default,
         startOutcome: AgentRunStartOutcomeRecorder? = nil,
         providerSwitchPreparation: AgentProviderSwitchSendPreparation? = nil,
@@ -55,7 +54,7 @@ final class AgentSessionRunStartRuntime {
         defer {
             // Run preparation has no rollback for ordinary non-Codex rows. An explicit retained
             // startup refusal closes here; a launched runner owns acceptance/terminal settlement.
-            if !candidateTransferred {
+            if !candidateTransferred, startOutcome?.returnsUnsentMessage != true {
                 session.settleLocalComposerOrigin(directStartOptions.localComposerCandidate, disposition: .retained)
             }
         }
@@ -211,6 +210,7 @@ final class AgentSessionRunStartRuntime {
                     localComposerCandidate: directStartOptions.localComposerCandidate,
                     skipsSlashExpansion: directStartOptions.skipsSlashExpansion,
                     providerTaggedFiles: taggedFileAttachments,
+                    waitedForAdoption: true,
                     accepted: {
                         owner.usage.enqueueUserTurnEstimate(message: initialMessage, attachments: attachments, for: session)
                     }
@@ -402,7 +402,7 @@ final class AgentSessionRunStartRuntime {
         }
         guard runInputIsCurrent() else { return nil }
         let preparedCodexFallbackContext = codexFallbackContext.map { context in
-            AgentTabSession.CodexFallbackSubmissionContext(
+            var prepared = AgentTabSession.CodexFallbackSubmissionContext(
                 queueID: context.queueID,
                 providerText: initialMessageForRun,
                 attachments: context.attachments,
@@ -415,6 +415,8 @@ final class AgentSessionRunStartRuntime {
                 isLocalUserInput: context.isLocalUserInput,
                 externalInputFence: context.externalInputFence ?? directStartOptions.externalInputFence
             )
+            prepared.peerOrigin = context.peerOrigin
+            return prepared
         }
 
         #if DEBUG
@@ -434,7 +436,8 @@ final class AgentSessionRunStartRuntime {
                 visualLaunchInput?.retainingInputSources(inputSources)
             }
             providerLaunchInput = captured?.retainingDispatchAuthority(
-                directStartOptions.externalInputFence, observation: startOutcome?.dispatchObservation
+                directStartOptions.externalInputFence, observation: startOutcome?.dispatchObservation,
+                isAutoWake: directStartOptions.laneUpdateWakeID != nil || directStartOptions.periodicWakeID != nil
             )
             if directStartOptions.externalInputFence != nil, providerLaunchInput == nil {
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable
@@ -462,6 +465,10 @@ final class AgentSessionRunStartRuntime {
             return refuseClaudeStart()
         }
         AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
+        if directStartOptions.periodicWakeID != nil || directStartOptions.laneUpdateWakeID != nil {
+            // Hiding a quiet check-in needs the finished turn before it as the baseline.
+            owner.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+        }
         candidateTransferred = true
         claudeEventsTransferred = true
         let wasActiveBeforeStart = session.runState.isActive
@@ -476,7 +483,6 @@ final class AgentSessionRunStartRuntime {
             initialMessageForRun: initialMessageForRun,
             attachments: attachments,
             codexFallbackContext: preparedCodexFallbackContext,
-            autoEffortSelection: autoEffortSelection,
             providerControlCommand: directStartOptions.providerControlCommand,
             selfCompactDispatchID: directStartOptions.selfCompactDispatchID,
             startOutcome: outcomeRecorder,
@@ -505,29 +511,18 @@ final class AgentSessionRunStartRuntime {
         attachments: [AgentFileAttachment], taggedFiles: [AgentTaggedFileAttachment],
         draftText: String, userItem: AgentChatItem, localComposerCandidate: UUID?,
         skipsSlashExpansion: Bool, providerTaggedFiles: [AgentTaggedFileAttachment]? = nil,
-        accepted: (() -> Void)? = nil,
+        waitedForAdoption: Bool = false, accepted: (() -> Void)? = nil,
         inputAdmission: AgentSessionProviderInputRuntime.Admission? = nil
     ) -> Bool {
         guard let owner = scope, owner.sessions[session.tabID] === session,
               !owner.hasReleasedWriterClaims else { return false }
         // Claude Code preserves draft text and wakes current MCP waiters as soon
         // as the local steering request is accepted, then sends after MCP tools idle.
-        let deliveryMode: AgentTabSession.ClaudeSteeringDeliveryMode =
-            if session.selectedAgent.usesClaudeNativeRuntime,
-            session.runState == .running || session.runState == .waitingForApproval,
-            session.runID != nil,
-            session.activeRunAttemptID != nil,
-            let controller = session.claudeController,
-            session.supportsClaudeCooperativeSteeringForCurrentController {
-                .cooperativeNext(controllerID: ObjectIdentifier(controller as AnyObject))
-            } else {
-                .legacyInterrupt
-            }
-        let steering = AgentTabSession.ClaudeSteeringInstruction(
+        var steering = AgentTabSession.ClaudeSteeringInstruction(
             id: UUID(),
             targetRunID: session.runID,
             targetRunAttemptID: session.activeRunAttemptID,
-            deliveryMode: deliveryMode,
+            deliveryMode: session.currentClaudeSteeringDeliveryMode,
             providerText: wrappedText,
             attachments: attachments,
             taggedFileAttachments: taggedFiles,
@@ -539,6 +534,12 @@ final class AgentSessionRunStartRuntime {
             providerTaggedFileAttachments: providerTaggedFiles,
             runtimeInputAdmission: inputAdmission
         )
+        steering.peerOrigin = session.peerOrigin(ofRow: userItem.id)
+        // A message typed before the turn was adopted cannot have been meant to cancel its approvals.
+        // Neither can one that was sent before an approval appeared.
+        steering.approvalsWhenQueued = waitedForAdoption
+            ? []
+            : session.approvalsAtSend(ofRow: userItem.id) ?? Set(session.pendingApprovals.map(\.requestID))
         session.pendingClaudeSteeringInstructions.append(steering)
         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
         accepted?()

@@ -17,8 +17,6 @@ struct PromptContextPreAssemblyRequest {
     let filePathDisplay: FilePathDisplay
     let onlyIncludeRootsWithSelectedFiles: Bool
     let includeFileTreeLegend: Bool
-    let showCodeMapMarkers: Bool
-    let codeMapUsage: CodeMapUsage
     let entryResolutionProfile: PathLocateProfile
     let selectedGitDiffFolderPolicy: SelectedGitDiffFolderPolicy
     let selectedGitDiffLookupProfile: PathLocateProfile
@@ -39,8 +37,6 @@ struct PromptContextPreAssemblyRequest {
         filePathDisplay: FilePathDisplay,
         onlyIncludeRootsWithSelectedFiles: Bool,
         includeFileTreeLegend: Bool = true,
-        showCodeMapMarkers: Bool,
-        codeMapUsage: CodeMapUsage? = nil,
         entryResolutionProfile: PathLocateProfile = .uiAssisted,
         selectedGitDiffFolderPolicy: SelectedGitDiffFolderPolicy,
         selectedGitDiffLookupProfile: PathLocateProfile? = nil,
@@ -59,8 +55,6 @@ struct PromptContextPreAssemblyRequest {
         self.filePathDisplay = filePathDisplay
         self.onlyIncludeRootsWithSelectedFiles = onlyIncludeRootsWithSelectedFiles
         self.includeFileTreeLegend = includeFileTreeLegend
-        self.showCodeMapMarkers = showCodeMapMarkers
-        self.codeMapUsage = codeMapUsage ?? cfg.codeMapUsage
         self.entryResolutionProfile = entryResolutionProfile
         self.selectedGitDiffFolderPolicy = selectedGitDiffFolderPolicy
         self.selectedGitDiffLookupProfile = selectedGitDiffLookupProfile ?? entryResolutionProfile
@@ -99,7 +93,6 @@ struct PromptContextPreAssemblyResult {
     let entries: [ResolvedPromptFileEntry]
     let missingPaths: [String]
     let invalidPaths: [String]
-    let codemapPresentation: WorkspaceCodemapOperationPresentation
     let fileTreeContent: String?
     let gitDiff: String?
     let gitDiffResolution: PromptGitDiffResolution
@@ -136,30 +129,18 @@ enum PromptContextPreAssemblyService {
 
     static func resolve(
         _ request: PromptContextPreAssemblyRequest,
-        accountingService: PromptContextAccountingService = PromptContextAccountingService(),
-        codemapPresentation: WorkspaceCodemapOperationPresentation? = nil
+        accountingService: PromptContextAccountingService = PromptContextAccountingService()
     ) async -> PromptContextPreAssemblyResult {
         do {
-            return try await withResolved(
-                request,
-                accountingService: accountingService,
-                codemapPresentation: codemapPresentation
-            ) { $0 }
+            return try await withResolved(request, accountingService: accountingService) { $0 }
         } catch {
-            let issue: WorkspaceCodemapOperationIssue = if Task.isCancelled || error is CancellationError {
-                .cancelled
-            } else {
-                .coordinationUnavailable
-            }
-            return emptyResult(request: request, issue: issue)
+            return emptyResult(request: request)
         }
     }
 
     static func withResolved<Value>(
         _ request: PromptContextPreAssemblyRequest,
         accountingService: PromptContextAccountingService = PromptContextAccountingService(),
-        codemapPresentation: WorkspaceCodemapOperationPresentation? = nil,
-        presentationCoordinator: WorkspaceCodemapPresentationCoordinator? = nil,
         operation: (PromptContextPreAssemblyResult) async throws -> Value
     ) async throws -> Value {
         precondition(
@@ -171,8 +152,6 @@ enum PromptContextPreAssemblyService {
             request: request,
             prepared: prepared,
             accountingService: accountingService,
-            codemapPresentation: codemapPresentation,
-            presentationCoordinator: presentationCoordinator,
             operation: operation
         )
     }
@@ -180,16 +159,12 @@ enum PromptContextPreAssemblyService {
     static func withResolvedStrict<Value>(
         _ request: PromptContextPreAssemblyRequest,
         accountingService: PromptContextAccountingService = PromptContextAccountingService(),
-        codemapPresentation: WorkspaceCodemapOperationPresentation? = nil,
-        presentationCoordinator: WorkspaceCodemapPresentationCoordinator? = nil,
         operation: (PromptContextPreAssemblyResult) async throws -> Value
     ) async throws -> Value {
         guard let authorization = request.finalReviewAuthorization else {
             return try await withResolved(
                 request,
                 accountingService: accountingService,
-                codemapPresentation: codemapPresentation,
-                presentationCoordinator: presentationCoordinator,
                 operation: operation
             )
         }
@@ -213,8 +188,6 @@ enum PromptContextPreAssemblyService {
             request: request,
             prepared: prepared,
             accountingService: accountingService,
-            codemapPresentation: codemapPresentation,
-            presentationCoordinator: presentationCoordinator,
             operation: operation
         )
         let finalArtifactAuthorization = try await validateStrictAuthorization(
@@ -240,51 +213,16 @@ enum PromptContextPreAssemblyService {
         request: PromptContextPreAssemblyRequest,
         prepared: PreparedRequest,
         accountingService: PromptContextAccountingService,
-        codemapPresentation: WorkspaceCodemapOperationPresentation?,
-        presentationCoordinator: WorkspaceCodemapPresentationCoordinator?,
         operation: (PromptContextPreAssemblyResult) async throws -> Value
     ) async throws -> Value {
         try Task.checkCancellation()
-        if let codemapPresentation {
-            let result = try await buildResult(
-                request: request,
-                prepared: prepared,
-                accountingService: accountingService,
-                codemapPresentation: codemapPresentation
-            )
-            try Task.checkCancellation()
-            return try await operation(result)
-        }
-        let plan = await WorkspaceCodemapPresentationIntentResolver.plan(
-            codeMapUsage: request.codeMapUsage,
-            selection: prepared.ordinarySelection,
-            store: request.store,
-            rootScope: prepared.ordinaryRootScope,
-            profile: request.entryResolutionProfile
+        let result = try await buildResult(
+            request: request,
+            prepared: prepared,
+            accountingService: accountingService
         )
-        let rootDisplayNames = await request.lookupContext.logicalRootDisplayNamesByRootID(
-            store: request.store
-        )
-        let coordinator = presentationCoordinator ?? WorkspaceCodemapPresentationCoordinator(
-            store: request.store
-        )
-        return try await coordinator.withPresentation(
-            for: plan.intent,
-            rootScope: prepared.ordinaryRootScope,
-            logicalRootDisplayNamesByRootID: rootDisplayNames
-        ) { presentation in
-            let result = try await buildResult(
-                request: request,
-                prepared: prepared,
-                accountingService: accountingService,
-                codemapPresentation: WorkspaceCodemapPresentationIntentResolver.merging(
-                    presentation,
-                    preflightIssues: plan.preflightIssues
-                )
-            )
-            try Task.checkCancellation()
-            return try await operation(result)
-        }
+        try Task.checkCancellation()
+        return try await operation(result)
     }
 
     private static func prepare(
@@ -311,8 +249,7 @@ enum PromptContextPreAssemblyService {
     private static func buildResult(
         request: PromptContextPreAssemblyRequest,
         prepared: PreparedRequest,
-        accountingService: PromptContextAccountingService,
-        codemapPresentation: WorkspaceCodemapOperationPresentation
+        accountingService: PromptContextAccountingService
     ) async throws -> PromptContextPreAssemblyResult {
         let logicalRootDisplayNamesByRootID = await request.lookupContext
             .logicalRootDisplayNamesByRootID(store: request.store)
@@ -321,20 +258,11 @@ enum PromptContextPreAssemblyService {
             selection: prepared.ordinarySelection,
             store: request.store,
             rootScope: prepared.ordinaryRootScope,
-            profile: request.entryResolutionProfile,
-            codeMapUsage: request.codeMapUsage,
-            codemapPresentation: codemapPresentation,
-            codemapLogicalRootDisplayNamesByRootID: logicalRootDisplayNamesByRootID
-        )
-        let fileTreeSelection = fileTreeSelectionForPreassembly(
-            base: prepared.ordinarySelection,
-            resolvedEntries: resolution.entries,
-            request: request
+            profile: request.entryResolutionProfile
         )
         let fileTreeContent = await resolveFileTreeContent(
             request: request,
-            physicalSelection: fileTreeSelection,
-            codemapPresentation: resolution.codemapPresentation,
+            physicalSelection: prepared.ordinarySelection,
             rootScope: prepared.ordinaryRootScope
         )
         let allEntries = prepared.artifactAuthorization.entries + resolution.entries
@@ -357,7 +285,6 @@ enum PromptContextPreAssemblyService {
             entries: packagingEntries,
             missingPaths: resolution.missingPaths,
             invalidPaths: resolution.invalidPaths,
-            codemapPresentation: resolution.codemapPresentation,
             fileTreeContent: fileTreeContent,
             gitDiff: gitDiffResolution.text,
             gitDiffResolution: gitDiffResolution,
@@ -372,21 +299,13 @@ enum PromptContextPreAssemblyService {
     }
 
     private static func emptyResult(
-        request: PromptContextPreAssemblyRequest,
-        issue: WorkspaceCodemapOperationIssue
+        request: PromptContextPreAssemblyRequest
     ) -> PromptContextPreAssemblyResult {
-        let presentation = WorkspaceCodemapOperationPresentation(
-            orderedEntries: [],
-            coverage: .unavailable([issue]),
-            issues: [issue],
-            publicationReceipt: nil
-        )
-        return PromptContextPreAssemblyResult(
+        PromptContextPreAssemblyResult(
             physicalSelection: request.lookupContext.physicalizeSelection(request.selection),
             entries: [],
             missingPaths: [],
             invalidPaths: [],
-            codemapPresentation: presentation,
             fileTreeContent: nil,
             gitDiff: nil,
             gitDiffResolution: .none,
@@ -562,35 +481,9 @@ enum PromptContextPreAssemblyService {
         )
     }
 
-    private static func fileTreeSelectionForPreassembly(
-        base: StoredSelection,
-        resolvedEntries: [ResolvedPromptFileEntry],
-        request: PromptContextPreAssemblyRequest
-    ) -> StoredSelection {
-        guard request.codeMapUsage == .auto,
-              base.codemapAutoEnabled
-        else { return base }
-
-        var selectedPaths = base.selectedPaths
-        var seen = Set(selectedPaths.compactMap(StoredSelectionPathNormalization.standardizedPath))
-        for entry in resolvedEntries where entry.isCodemap && entry.mode == .codemap {
-            let path = entry.file.standardizedFullPath
-            let key = StoredSelectionPathNormalization.standardizedPath(path) ?? path
-            guard seen.insert(key).inserted else { continue }
-            selectedPaths.append(path)
-        }
-        guard selectedPaths.count != base.selectedPaths.count else { return base }
-        return StoredSelection(
-            selectedPaths: selectedPaths,
-            slices: base.slices,
-            codemapAutoEnabled: base.codemapAutoEnabled
-        )
-    }
-
     private static func resolveFileTreeContent(
         request: PromptContextPreAssemblyRequest,
         physicalSelection: StoredSelection,
-        codemapPresentation: WorkspaceCodemapOperationPresentation,
         rootScope: WorkspaceLookupRootScope
     ) async -> String? {
         guard request.cfg.rendersFileTree else { return nil }
@@ -602,11 +495,9 @@ enum PromptContextPreAssemblyService {
                 filePathDisplay: request.filePathDisplay,
                 onlyIncludeRootsWithSelectedFiles: request.onlyIncludeRootsWithSelectedFiles,
                 includeLegend: request.includeFileTreeLegend,
-                showCodeMapMarkers: request.showCodeMapMarkers,
                 rootScope: rootScope
             ),
             lookupContext: request.lookupContext,
-            codemapPresentation: codemapPresentation,
             profile: request.entryResolutionProfile
         )
         return presentation.content.isEmpty ? nil : presentation.content

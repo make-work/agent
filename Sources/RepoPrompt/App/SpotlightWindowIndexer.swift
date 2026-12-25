@@ -1055,13 +1055,13 @@ actor SpotlightIndexWorker {
                 isFrozenForTermination
             )
         }
-
-        func test_waitUntilIdle() async {
-            while let task = currentOperationTask {
-                await task.value
-            }
-        }
     #endif
+
+    func waitUntilIdle() async {
+        while let task = currentOperationTask {
+            await task.value
+        }
+    }
 }
 
 // MARK: - Main-Actor Coordinator
@@ -1208,7 +1208,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
 
         func test_drainWorker() async {
             await lastWorkerDispatchTask?.value
-            await worker.test_waitUntilIdle()
+            await worker.waitUntilIdle()
         }
     #endif
 
@@ -1267,12 +1267,25 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         }
     }
 
-    func start() {
+    /// Only the packaged app indexes; a test or a scripted launch never does.
+    static func isAvailable(
+        bundleURL: URL = Bundle.main.bundleURL, isUnitTest: Bool = AppLaunchConfiguration.isUnitTestProcess,
+        launch: AppLaunchConfiguration = .current
+    ) -> Bool {
+        bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame && !isUnitTest
+            && !launch.suppressesNonessentialLaunchSideEffects
+    }
+
+    /// `removal` comes from the indexer this one replaces.
+    func start(after removal: Task<Void, Never>? = nil) {
         guard !isFrozen, !hasStarted, let manager = windowStatesManager else { return }
         hasStarted = true
         manager.spotlightObserver = self
         installGlobalObservers(manager: manager)
-        enqueueWorkerWork { await $0.start() }
+        enqueueWorkerWork {
+            await removal?.value
+            await $0.start()
+        }
         if case let .settled(outcome) = manager.restoreCoordinator.phase { handleRestoreSettled(outcome) }
     }
 
@@ -1285,6 +1298,16 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             markWindowDirty(registration.windowID, fullSessionScan: true)
         }
         enqueueWorkerWork { await $0.reconcileStaleHit(itemID) }
+    }
+
+    /// Ends this indexer for good and removes its entries. A replacement waits for the returned task,
+    /// so a late removal cannot wipe the new entries.
+    func stop() -> Task<Void, Never> {
+        freezeForTermination()
+        return Task { [lastWorkerDispatchTask, worker] in
+            await lastWorkerDispatchTask?.value
+            await worker.waitUntilIdle()
+        }
     }
 
     /// Synchronously stops observation, timers, and new upserts without delaying quit.
@@ -1404,10 +1427,6 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         registrationsByWindowID[windowID] = registration
         removedWindowIDs.remove(windowID)
         updateActiveWorkspaceMembership(windowID: windowID, newWorkspaceID: state.workspaceManager.activeWorkspaceID)
-
-        host.$presented.dropFirst()
-            .sink { [weak self] _ in self?.markWindowDirty(windowID, fullSessionScan: true) }
-            .store(in: &registration.cancellables)
 
         state.workspaceManager.onceInitialized { [weak self] in self?.markWindowDirty(windowID, fullSessionScan: true) }
 
@@ -1685,7 +1704,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         guard let manager = windowStatesManager, !manager.isTerminating,
               let window = registration.window, let host = registration.host,
               !window.isClosing, !host.isClosing,
-              host.presented === window, host.readyState === window,
+              host.readyState === window,
               window.nsWindow != nil, !window.hasUnfinishedRestoreExecution,
               manager.indexedRegisteredWindow(withID: window.windowID) === window else { return nil }
 

@@ -263,7 +263,7 @@ enum AppSavedAgentSessionExecution {
             attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
         )
         host.scope.persistence.composition = storage.persistenceComposition(scope: host.scope, canonicalStorage: canonicalStorage)
-        let registry = AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: domain, settingsStore: settings)
+        let registry = AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: domain)
         let resources = await AgentHostWorkspaceResources.attach(
             workspaceID: workspace.id, rootPaths: workspace.repoPaths, registry: registry, contexts: domain.contextStore
         )
@@ -347,7 +347,7 @@ enum AppSavedAgentSessionExecution {
     }
 
     private static func makeProviderSettings() async throws -> APISettingsViewModel {
-        let keys = KeyManager()
+        let keys = WindowStatesManager.shared.keyManager
         let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys)
         // An approved delivery can dispatch as soon as the writer is published. Ready the app
         // settings before then; a stuck load must not hold the requester, route or writer.
@@ -365,10 +365,11 @@ extension AgentSessionRuntimeHost {
         sessionTitle: @escaping @MainActor (AgentTabSession) -> String, settings: GlobalSettingsStore,
         perf: any AgentModePerfRecording, diagnostics: any AgentSessionLinkCatalogEventSink
     ) throws {
-        let links = try installCanonicalLinkExecution(skillCatalog: AgentSkillCatalog(), perfRecorder: perf, diagnostics: diagnostics)
+        let skillCatalog = AgentSkillCatalog(sharing: AppDomainRuntimeComposition.shared.skillCatalogEntries)
+        let links = try installCanonicalLinkExecution(skillCatalog: skillCatalog, perfRecorder: perf, diagnostics: diagnostics)
         scope.mcp.installRunRoute(id: routeID, bindings: route.runRouteBindings)
         let enable: AgentRunExecutionContracts.MCPServerEnabler = { [route] in await route.ensureHostProviderTransport() }
-        installCodexRuntime(codexCoordinator, routeID: routeID, approvalStore: .shared, links: links, mcpServerEnabler: enable, modelRouterSettingsStore: settings)
+        installCodexRuntime(codexCoordinator, routeID: routeID, approvalStore: .shared, links: links, mcpServerEnabler: enable)
         let input = makeCanonicalInputEnvironment()
         claudeCoordinator.installHostCapabilities(
             makeClaudeCapabilities(links: links, inputEnvironmentForSession: input, sessionTitle: sessionTitle),

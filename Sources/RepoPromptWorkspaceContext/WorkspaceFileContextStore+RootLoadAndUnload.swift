@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -852,15 +851,6 @@ extension WorkspaceFileContextStore {
                 automaticReusableSnapshotAdmissionResultsByRootIDForTesting[root.id] = observation
             #endif
         }
-        if rootStatesByID[root.id]?.lifetimeID == state.lifetimeID {
-            let rootEpoch = WorkspaceCodemapRootEpoch(
-                rootID: root.id,
-                rootLifetimeID: state.lifetimeID
-            )
-            recordCodemapRootReadyForGraphIndexBuild(rootEpoch: rootEpoch)
-            publishCodemapRootStatusesIfChanged()
-            scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: rootEpoch)
-        }
         #if DEBUG
             restorePerfRecorder.event(
                 "store.rootLoad.end",
@@ -1157,8 +1147,6 @@ extension WorkspaceFileContextStore {
         guard !orderedRootIDs.isEmpty else { return }
 
         var statesToUnload: [(rootID: UUID, state: RootState)] = []
-        var codemapCleanupFlights: [CodemapCleanupFlight] = []
-        var codemapCleanupIDs = Set<UUID>()
         var seededAuthorityFencesToRelease: [GitWorkspacePendingInitializationAuthorityFence] = []
         var seededAuthorityClaimsToRelease: [WorkspaceRootSeedServingAuthorityClaim] = []
         var repositoryExcludeObservationsToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
@@ -1238,57 +1226,7 @@ extension WorkspaceFileContextStore {
                 automaticReusableSnapshotAdmissionResultsByRootIDForTesting.removeValue(forKey: rootID)
             #endif
             invalidateRootSeedSearchShadow(rootID: rootID)
-            let rootEpoch = WorkspaceCodemapRootEpoch(
-                rootID: rootID,
-                rootLifetimeID: state.lifetimeID
-            )
-            codemapRootMutationFenceTokensByRootEpoch.removeValue(forKey: rootEpoch)
-            let rootMutationWaiters = codemapRootMutationFenceWaitersByRootEpoch.removeValue(
-                forKey: rootEpoch
-            ) ?? [:]
-            for continuation in rootMutationWaiters.values {
-                continuation.resume()
-            }
-            let pathQuiescenceWaiters = codemapPathQuiescenceWaitersByRootEpoch.removeValue(
-                forKey: rootEpoch
-            ) ?? [:]
-            for continuation in pathQuiescenceWaiters.values {
-                continuation.resume()
-            }
-            codemapGraphIndexBuildReschedulePendingRootEpochs.remove(rootEpoch)
-            codemapSuspendedRootEpochs.remove(rootEpoch)
-            codemapPauseRestoredRootEpochs.remove(rootEpoch)
-            codemapResumeTransitionIDsByRootEpoch.removeValue(forKey: rootEpoch)
-            codemapGraphAccountingByRootEpoch.removeValue(forKey: rootEpoch)
-            codemapGraphIndexExecutionStatesByRootEpoch.removeValue(forKey: rootEpoch)
-            codemapRootStatusCoverageBaselinesByRootEpoch.removeValue(forKey: rootEpoch)
-            publishCodemapRootStatusesIfChanged()
-            if let cleanup = detachCodemapSession(
-                rootEpoch: rootEpoch,
-                invalidationCommands: [.unload],
-                graphInvalidationReason: .rootUnloaded
-            ),
-                codemapCleanupIDs.insert(cleanup.id).inserted
-            {
-                codemapCleanupFlights.append(cleanup)
-            }
-            codemapAuthorityGenerationsByRootEpoch.removeValue(forKey: rootEpoch)
-            codemapGraphIndexInvalidationGenerationsByRootEpoch.removeValue(forKey: rootEpoch)
-            // The detach above consumed any retained release for this epoch into the terminal
-            // cleanup it returned. Dropping it here as well keeps a dead epoch from outliving its
-            // lifetime in this map if some future detach path ever declines to capture it.
-            codemapRetainedTerminalReleasesByRootEpoch.removeValue(forKey: rootEpoch)
-            // The unload above cancelled and drained any recovery this epoch still owed a scan to.
-            // Its requirement exists to keep replacement work off a retired inventory, and this
-            // epoch will never serve again, so terminal cleanup is where it is discarded.
-            codemapCatalogRecoveryRequirementsByRootEpoch.removeValue(forKey: rootEpoch)
-            filesystemCodemapEvidenceByRootEpoch.removeValue(forKey: rootEpoch)
-            let pathFenceTokenIDs = codemapPathFenceTokensByID.compactMap { entry in
-                entry.value.rootEpoch == rootEpoch ? entry.key : nil
-            }
-            for tokenID in pathFenceTokenIDs {
-                removeCodemapPathFenceToken(id: tokenID)
-            }
+            closeMutationLane(rootEpoch: WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID))
             statesToUnload.append((rootID, state))
         }
         for claim in seededAuthorityClaimsToRelease {
@@ -1443,12 +1381,6 @@ extension WorkspaceFileContextStore {
             catalogGenerationsByRootID.removeValue(forKey: rootID)
             fileExtensionSummariesByRootID.removeValue(forKey: rootID)
             rootCatalogShardWeakReferencesByRootID.removeValue(forKey: rootID)
-            for (flightKey, flight) in inFlightCodemapGraphIndexCatalogShardBuilds
-                where flightKey.rootEpoch.rootID == rootID
-            {
-                flight.task.cancel()
-                inFlightCodemapGraphIndexCatalogShardBuilds.removeValue(forKey: flightKey)
-            }
             pruneSessionCatalogGenerationStates(
                 unloadedRootID: rootID,
                 unloadedRootPath: state.root.standardizedFullPath
@@ -1479,9 +1411,6 @@ extension WorkspaceFileContextStore {
                 ]
             )
         #endif
-        for cleanup in codemapCleanupFlights {
-            await cleanup.task.value
-        }
         finishRootUnload(for: unloadingPaths)
         let removedLifetimeKeys = Set(statesToUnload.map {
             SessionWorktreeRootLifetimeKey(rootID: $0.rootID, lifetimeID: $0.state.lifetimeID)

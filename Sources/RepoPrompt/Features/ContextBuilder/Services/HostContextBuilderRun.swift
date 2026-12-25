@@ -254,7 +254,7 @@ extension HostContextBuilderRun {
             }
         }
         try await validateResult()
-        let formatted = ToolOutputFormatter.formatSelectionReplyToString(rendered.selectionReply(status: "ok", invalid: [], autoEnabled: tab.selection.codemapAutoEnabled)) + (rendered.tokenStatsNote.map { "\n" + $0 } ?? "")
+        let formatted = ToolOutputFormatter.formatSelectionReplyToString(rendered.selectionReply(status: "ok")) + (rendered.tokenStatsNote.map { "\n" + $0 } ?? "")
         func result(_ export: OracleExportFile?) -> Value {
             ContextBuilderToolResult(
                 tabID: tab.id.uuidString,
@@ -284,7 +284,10 @@ extension HostContextBuilderRun {
         }
         var export: OracleExportFile?
         if let destination, let reply {
-            let writer = GeneratedOracleExportFileWriter(store: files, requireCreateAuthority: { try await validateCommit(exact) })
+            let writer = GeneratedOracleExportFileWriter(store: files, requireCreateAuthority: {
+                try Task.checkCancellation()
+                try await validateCommit(exact)
+            })
             let path = try writer.resolvedDefaultOracleExportPath(mode: request.responseType?.rawValue ?? reply.mode, chatID: reply.shortId, destination: destination)
             let markdown = ToolOutputFormatter.formatDiscoverContext(value: result(nil)).compactMap { block -> String? in
                 if case let .text(text, _, _) = block { return text }

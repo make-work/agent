@@ -430,6 +430,72 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         XCTAssertEqual(diskTabs[1]["promptText"] as? String, "Added by Window 2")
     }
 
+    func testTabExecutionRevisionIgnoresPresentationEditsAndNeverRepeats() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let workspaceID = UUID()
+        let tab: [String: Any] = ["id": UUID().uuidString, "name": "Tab", "promptText": "Same"]
+        let other: [String: Any] = ["id": UUID().uuidString, "name": "Other", "promptText": "First"]
+        var changedOther = other
+        changedOther["promptText"] = "Second"
+        var renamed = tab
+        renamed["name"] = "Renamed"
+        renamed["isPinned"] = true
+        var edited = renamed
+        edited["promptText"] = "Edited"
+
+        func revisions() async -> DomainRevisionState? {
+            let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID)
+            return snapshot?.contexts.first { $0.metadata.identity.contextID.uuidString == tab["id"] as? String }?.revisions
+        }
+        /// Commits these tabs and returns the first tab's own revisions.
+        func commit(_ tabs: [[String: Any]], creates: Bool = false) async throws -> DomainRevisionState? {
+            let document = try fixture.document(workspaceID: workspaceID, name: "Workspace", composeTabs: tabs)
+            let result = await authority.execute(.init(
+                operationID: UUID(), origin: .standalone,
+                command: creates ? .createWorkspace(document) : .replaceWorkingDocument(document)
+            ))
+            XCTAssertEqual(result.disposition, .applied)
+            return await revisions()
+        }
+
+        let created = try await commit([tab, other], creates: true)
+        let original = try XCTUnwrap(created)
+        let afterOtherEdit = try await commit([tab, changedOther])
+        XCTAssertEqual(afterOtherEdit, original, "Another tab's edit leaves this tab's revisions alone")
+
+        let afterRename = try await commit([renamed, changedOther])
+        try XCTAssertGreaterThan(XCTUnwrap(afterRename).workingRevision, original.workingRevision)
+        XCTAssertEqual(afterRename?.executionRevision, original.executionRevision)
+        let save = await authority.execute(.init(
+            operationID: UUID(), origin: .standalone, command: .saveWorkspaceDocument(workspaceID: workspaceID)
+        ))
+        XCTAssertNil(save.errorCode)
+        let afterSave = await revisions()
+        XCTAssertNil(afterSave?.dirtyRevision)
+        XCTAssertEqual(afterSave?.executionRevision, original.executionRevision, "Saving must not count as an edit")
+
+        // An undone edit, then the same tab removed and added back.
+        var latest = original.executionRevision
+        for tabs in [[edited, changedOther], [renamed, changedOther], [changedOther], [renamed, changedOther]] {
+            guard let next = try await commit(tabs) else {
+                XCTAssertEqual(tabs.count, 1)
+                continue
+            }
+            XCTAssertGreaterThan(next.executionRevision, latest)
+            latest = next.executionRevision
+        }
+    }
+
+    func testStoredRevisionsWithoutAnExecutionRevisionUseTheWorkingRevision() throws {
+        let stored = Data(#"{"workingRevision":4,"savedRevision":2,"dirtyRevision":4}"#.utf8)
+        let decoded = try JSONDecoder().decode(DomainRevisionState.self, from: stored)
+        XCTAssertEqual(decoded.executionRevision, 4)
+        let kept = DomainRevisionState(workingRevision: 4, savedRevision: 2, dirtyRevision: 4, executionRevision: 3)
+        XCTAssertEqual(try JSONDecoder().decode(DomainRevisionState.self, from: JSONEncoder().encode(kept)), kept)
+    }
+
     func testMetadataPatchPreconditionsRejectStaleOrDisallowedTargets() async throws {
         let fixture = try CatalogFixture()
         defer { fixture.remove() }

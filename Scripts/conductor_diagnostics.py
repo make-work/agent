@@ -302,7 +302,6 @@ class _FocusedBuildParser:
                 "RepoPromptMCPCore": "RepoPromptMCPCore",
                 "RepoPromptC": "RepoPromptC",
                 "CSwiftPCRE2": "CSwiftPCRE2",
-                "TreeSitterScannerSupport": "TreeSitterScannerSupport",
             }
             return mapping.get(directory, directory)
         return None

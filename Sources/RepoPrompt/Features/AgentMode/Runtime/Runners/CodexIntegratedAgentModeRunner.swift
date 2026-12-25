@@ -25,7 +25,6 @@ final class CodexIntegratedAgentModeRunner {
         initialMessageForRun: String,
         attachments: [AgentFileAttachment],
         fallbackContext: AgentTabSession.CodexFallbackSubmissionContext?,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         stopFence: AgentRunStartStopFence? = nil,
         startOutcome: AgentRunStartOutcomeRecorder? = nil
@@ -142,10 +141,10 @@ final class CodexIntegratedAgentModeRunner {
                     stopFence: stopFence,
                     attachmentReservationID: attachmentReservationID,
                     terminalizeRejectedSend: createdOwnership,
-                    autoEffortSelection: autoEffortSelection,
                     selfCompactDispatchID: selfCompactDispatchID,
                     providerLaunchInput: providerLaunchInput,
                     recoverRejectedCodexStart: createdOwnership ? startOutcome?.recoverRejectedCodexStart : nil,
+                    returnsUnsentMessage: startOutcome?.returnsUnsentMessage == true,
                     inputResourcesAreCurrent: { allowsDispatch?() != false },
                     inputAttemptChanged: { if $0 { attemptedPhysicalSend = true } }
                 )

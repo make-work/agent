@@ -1395,6 +1395,98 @@ import XCTest
             }
         }
 
+        /// Calls `agent_session_link list`, which the installed policy never grants, and runs `onRead` with
+        /// the number of each live access read just before that read is revalidated.
+        private func listLinks(
+            _ manager: ServerNetworkManager,
+            _ agent: QueuedSessionAdminAgent,
+            onRead: @escaping @Sendable (Int) async -> Void
+        ) async throws -> (response: String, reads: Int) {
+            let reads = MCPProviderEntryCounter()
+            await manager.debugSetBeforeSessionLinkCatalogRevalidationForTesting { await onRead(reads.increment()) }
+            do {
+                let response = try await agent.endpoint.callTool(
+                    name: MCPWindowToolName.agentSessionLink, arguments: ["op": "list"]
+                ).rawJSON
+                await manager.debugSetBeforeSessionLinkCatalogRevalidationForTesting(nil)
+                return (response, reads.value)
+            } catch {
+                await manager.debugSetBeforeSessionLinkCatalogRevalidationForTesting(nil)
+                throw error
+            }
+        }
+
+        /// The service's own reply. The fixture has no real link, so reaching it proves only admission.
+        private static let linkServiceReply = "requires an active outbound oversight link"
+        private static let linkToolHidden = "Tool 'agent_session_link' is not available for this session."
+
+        func testLinkCallReadsAccessAgainWhenAnotherSessionChangesMidRead() async throws {
+            try await withReadyRunCatalogAgent(antigravityVerification: true) { manager, agent, _, _ in
+                let early = try await self.listLinks(manager, agent) { read in
+                    if read == 1 { ServerNetworkManager.catalogAdvertisementDidChange(forSessionIDs: [UUID()]) }
+                }
+                XCTAssertTrue(early.response.contains(Self.linkServiceReply), early.response)
+
+                // A profile that restricts the tool makes the second check depend on its own live read.
+                await manager.setConnectionRestrictedTools([MCPWindowToolName.agentSessionLink], for: agent.endpoint.connectionID)
+                let late = try await self.listLinks(manager, agent) { read in
+                    if read == 2 { ServerNetworkManager.catalogAdvertisementDidChange(forSessionIDs: [UUID()]) }
+                }
+                XCTAssertTrue(late.response.contains(Self.linkServiceReply), late.response)
+            }
+        }
+
+        func testLinkCallUsesTheCallersAccessAfterItChangesMidRead() async throws {
+            try await withReadyRunCatalogAgent(antigravityVerification: true) { manager, agent, _, route in
+                let caller = route.observerEndpoint
+                for gains in [true, false] {
+                    let before: Set<DomainAgentSessionLinkEndpointIdentity> = gains ? [] : [caller]
+                    let after: Set<DomainAgentSessionLinkEndpointIdentity> = gains ? [caller] : []
+                    await manager.debugSetSessionLinkCatalogEndpointsForTesting(anyActive: before, outbound: before)
+                    let result = try await self.listLinks(manager, agent) { read in
+                        guard read == 1 else { return }
+                        await manager.debugSetSessionLinkCatalogEndpointsForTesting(anyActive: after, outbound: after)
+                        ServerNetworkManager.catalogAdvertisementDidChange(forSessionID: caller.sessionID)
+                    }
+                    XCTAssertTrue(result.response.contains(gains ? Self.linkServiceReply : Self.linkToolHidden), result.response)
+                    if !gains { XCTAssertEqual(result.reads, 2, "lost access is found by the next complete read") }
+                }
+            }
+        }
+
+        func testLinkCallStopsAfterThreeDisturbedReads() async throws {
+            try await withReadyRunCatalogAgent(antigravityVerification: true) { manager, agent, _, _ in
+                let result = try await self.listLinks(manager, agent) { _ in
+                    ServerNetworkManager.catalogAdvertisementDidChange(forSessionIDs: [UUID()])
+                }
+                XCTAssertTrue(result.response.contains(Self.linkToolHidden), result.response)
+                XCTAssertEqual(result.reads, 3)
+            }
+        }
+
+        func testLinkCallDoesNotReadAgainAfterItsPolicyOrRouteIsReplaced() async throws {
+            for losesRoute in [false, true] {
+                try await withReadyRunCatalogAgent(antigravityVerification: true) { manager, agent, _, route in
+                    let caller = route.observerEndpoint
+                    let result = try await self.listLinks(manager, agent) { _ in
+                        if losesRoute {
+                            await manager.setConnectionRunID(nil, for: route.connectionID)
+                        } else {
+                            await manager.debugSeedRunPolicyState(
+                                runID: route.runID, windowID: caller.windowID, workspaceID: caller.workspaceID,
+                                tabID: caller.tabID, restrictedTools: [], additionalTools: [], purpose: .agentModeRun,
+                                allowsAgentExternalControlTools: false
+                            )
+                        }
+                        // Another session changes too: the caller's own replacement must still decide.
+                        ServerNetworkManager.catalogAdvertisementDidChange(forSessionIDs: [UUID()])
+                    }
+                    XCTAssertTrue(result.response.contains("tool_execution_policy_changed"), result.response)
+                    XCTAssertEqual(result.reads, 1, "losesRoute=\(losesRoute)")
+                }
+            }
+        }
+
         func testCatalogResetSettlesWaitersAndRunIDReusePublishesLaterRevision() async throws {
             let manager = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)
             let run = UUID()
@@ -7599,7 +7691,6 @@ import XCTest
                 observedKernelPeerPID: Int(getpid()),
                 clientName: clientName,
                 purpose: .unknown,
-                codeMapsDisabled: false,
                 connectedFD: socketFDs[1],
                 parentManager: networkManager
             )

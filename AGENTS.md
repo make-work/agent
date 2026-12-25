@@ -12,10 +12,10 @@ RepoPrompt CE is modularized into app-free SwiftPM targets beneath a thin app/co
 | App composition & product flow | `RepoPromptApp` (`Sources/RepoPrompt/{App,Features,Infrastructure}`) | App lifecycle, UI, product flows, platform wiring, composition — **never** a dumping ground for reusable non-UI logic |
 | App-free UI | `RepoPromptDesignSystem`, `RepoPromptSettingsUI` | Reusable SwiftUI/AppKit primitives and decoupled Settings panes (zero `RepoPromptApp` dependency) |
 | Headless runtime & domain | `RepoPromptDomainRuntime`, `RepoPromptAgentRuntime`, `RepoPromptWorkspaceContext`, `RepoPromptWorkspaceCore` | MCP domain runtime, canonical tool catalog, session/run lifecycle, context/indexing, workspace path policies |
-| Core & platform substrate | `RepoPromptFoundation`, `RepoPromptFileSystem`, `RepoPromptVCS`, `RepoPromptPersistence`, `RepoPromptSettingsCore`, `RepoPromptCodeMapCore`, `RepoPromptRegexCore`, `RepoPromptProcess`, `RepoPromptInstrumentation`, `RepoPromptSecureStorage` | Reusable non-UI mechanics; never depend on `RepoPromptApp` |
+| Core & platform substrate | `RepoPromptFoundation`, `RepoPromptFileSystem`, `RepoPromptVCS`, `RepoPromptPersistence`, `RepoPromptSettingsCore`, `RepoPromptRegexCore`, `RepoPromptProcess`, `RepoPromptInstrumentation`, `RepoPromptSecureStorage` | Reusable non-UI mechanics; never depend on `RepoPromptApp` |
 | MCP & shared wire | `RepoPromptShared` (`MCP/`, `Workflows/`), `RepoPromptMCPCore`, `RepoPromptMCPServer`, `RepoPromptMCPToolOutput` | Shared app/CLI protocol (`MCPControlMessages.swift` stays single-sourced here), CLI implementation, server transport, output DTOs |
 | AI providers | `RepoPromptAIContracts`, `RepoPromptAgentProviderContracts`, `RepoPromptProviderQuota`, `RepoPromptClaudeProvider`, `RepoPromptCodexProvider`, `RepoPromptACPProviders`, `RepoPromptHTTPProviders`, `Packages/RepoPromptAgentProviders` | Provider contracts, codecs, launch/polling, quota models |
-| C / binary support | `RepoPromptC`, `CSwiftPCRE2`, `TreeSitterScannerSupport`, `Sparkle` | Leaf C/binary support; **no Objective-C bridging headers** anywhere |
+| C / binary support | `RepoPromptC`, `CSwiftPCRE2`, `Sparkle` | Leaf C/binary support; **no Objective-C bridging headers** anywhere |
 
 Key layout invariants:
 - Put reusable non-UI logic in its owning app-free module and its unit tests in `Tests/<Module>Tests` (`app_free_tests: true` in `modules.json`). Put tests in `Tests/RepoPromptTests` only when they exercise `RepoPromptApp`.

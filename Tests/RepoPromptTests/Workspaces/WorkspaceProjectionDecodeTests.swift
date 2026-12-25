@@ -5,6 +5,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptSettingsCore
+import RepoPromptShared
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import XCTest
@@ -260,6 +261,39 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             XCTAssertEqual(stats.misses, 1)
             XCTAssertEqual(stats.hits, 2)
             XCTAssertEqual(stats.entries, 1)
+        }
+
+        /// Starting a run reads the saved workspace for every check it makes.
+        func testSessionReadsOfOneSavedVersionShareTheWindowsDecode() throws {
+            let fixture = WorkspaceProjectionDecodeFixture(workload: .ordinary)
+            func document(_ revision: Int, in folder: String = "first") throws -> DomainWorkspaceDocument {
+                try .decode(
+                    documentBytes: fixture.bytes(revision: revision),
+                    fileURL: URL(fileURLWithPath: "/synthetic-workspaces/\(folder)/workspace.json")
+                )
+            }
+            func misses() -> Int {
+                WorkspaceFileDecodeCache.shared.digestDecodeStatsForTesting().misses
+            }
+
+            let saved = try document(1)
+            _ = try fixture.decode(saved.documentBytes)
+            XCTAssertEqual(misses(), 1)
+            for _ in 0 ..< 3 {
+                XCTAssertEqual(try WorkspaceModel.sessionWorkspace(from: saved), fixture.model(revision: 1))
+            }
+            let copy = try document(1, in: "second")
+            XCTAssertEqual(
+                try WorkspaceModel.sessionWorkspace(from: copy).registeredDocumentURL, copy.fileURL.standardizedFileURL,
+                "A shared decode must not carry another document's location"
+            )
+            XCTAssertEqual(misses(), 1, "Reading one saved version must decode it once")
+
+            let next = try document(2)
+            for _ in 0 ..< 3 {
+                XCTAssertEqual(try WorkspaceModel.sessionWorkspace(from: next), fixture.model(revision: 2))
+            }
+            XCTAssertEqual(misses(), 2, "A new saved version needs one decode of its own")
         }
 
         /// Cache hits must return an independent value: mutating a decoded
@@ -1053,8 +1087,8 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
                 durableReplacementGuard: DomainDurableReplacementGuard { try probe.protect($0) }
             ))
             try await runtime.start()
-            let previousStoragePath = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
-            UserDefaults.standard.set(root.appendingPathComponent("storage").path, forKey: "GlobalCustomStorageURL")
+            let previousStoragePath = UserDefaults.standard.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
+            UserDefaults.standard.set(root.appendingPathComponent("storage").path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             let window = WindowState(domainRuntime: runtime)
@@ -1068,9 +1102,9 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
                 _ = await runtime.shutdown()
                 await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
                 if let previousStoragePath {
-                    UserDefaults.standard.set(previousStoragePath, forKey: "GlobalCustomStorageURL")
+                    UserDefaults.standard.set(previousStoragePath, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 } else {
-                    UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                    UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 }
                 try? FileManager.default.removeItem(at: root)
             }

@@ -583,35 +583,51 @@ extension ServerNetworkManager {
         return cancelledCount
     }
 
+    /// The workspace a call will use because no tab or run decides it, or nil if one does.
+    func visibleWorkspaceUsed(byConnection connectionID: UUID, windowID: Int, hasTabHint: Bool) -> UUID? {
+        guard !hasTabHint, let window = MCPRoutingInventory.shared.snapshot.window(withID: windowID) else { return nil }
+        let bindings = window.route.runRouteBindings
+        guard bindings.tabContextByConnectionID[connectionID] == nil,
+              bindings.connectionIDToRunID[connectionID] == nil else { return nil }
+        return window.workspaceID
+    }
+
     func captureWindowToolDispatchIdentity(
         windowID: Int,
         catalogRegistrationHandle: MCPDomainToolRegistrationHandle,
-        modelRouteToken: AgentSessionLinkRunCatalogRouteToken? = nil
+        modelRouteToken: AgentSessionLinkRunCatalogRouteToken? = nil,
+        workspaceID: UUID? = nil
     ) async -> WindowToolDispatchIdentity? {
         guard await AppDomainRuntimeComposition.shared.isActive(catalogRegistrationHandle) else { return nil }
-        return await { @MainActor () -> WindowToolDispatchIdentity? in
-            switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: windowID) {
-            case .unavailable: return nil
-            case .unregistered: break
-            case let .available(owner):
-                guard !owner.isClosing, owner.catalogHandle == catalogRegistrationHandle else { return nil }
-                return WindowToolDispatchIdentity(
-                    windowID: windowID, windowStateIdentity: ObjectIdentifier(owner),
-                    serverViewModelIdentity: ObjectIdentifier(owner),
-                    catalogRegistrationHandle: catalogRegistrationHandle, modelRouteToken: modelRouteToken
-                )
-            }
-            let window = modelRouteToken != nil ? WindowStatesManager.shared.modelRoutingWindow(withID: windowID)
-                : WindowStatesManager.shared.window(withID: windowID)
-            guard let window, !window.isClosing else { return nil }
-            return WindowToolDispatchIdentity(
-                windowID: windowID,
-                windowStateIdentity: ObjectIdentifier(window),
-                serverViewModelIdentity: ObjectIdentifier(window.mcpServer),
-                catalogRegistrationHandle: catalogRegistrationHandle,
-                modelRouteToken: modelRouteToken
-            )
-        }()
+        guard let target = await windowToolDispatchTarget(
+            windowID: windowID, catalogRegistrationHandle: catalogRegistrationHandle, isModelRoute: modelRouteToken != nil
+        ) else { return nil }
+        return WindowToolDispatchIdentity(
+            windowID: windowID,
+            windowStateIdentity: target.window,
+            serverViewModelIdentity: target.server,
+            catalogRegistrationHandle: catalogRegistrationHandle,
+            modelRouteToken: modelRouteToken,
+            workspaceID: workspaceID
+        )
+    }
+
+    /// The owner a call for this window would reach now, or nil if it's closed, closing or replaced.
+    private func windowToolDispatchTarget(
+        windowID: Int, catalogRegistrationHandle: MCPDomainToolRegistrationHandle, isModelRoute: Bool
+    ) async -> (window: ObjectIdentifier, server: ObjectIdentifier)? {
+        switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: windowID) {
+        case .unavailable: return nil
+        case let .available(owner):
+            guard !owner.isClosing, owner.catalogHandle == catalogRegistrationHandle else { return nil }
+            return (ObjectIdentifier(owner), ObjectIdentifier(owner))
+        case .unregistered:
+            let inventory = MCPRoutingInventory.shared.snapshot
+            guard windowID > 0,
+                  let window = isModelRoute ? inventory.agentWindow(withID: windowID) : inventory.window(withID: windowID),
+                  !window.isClosing else { return nil }
+            return (window.windowIdentity, window.serverIdentity)
+        }
     }
 
     func isCurrentWindowToolDispatchIdentity(
@@ -624,29 +640,12 @@ extension ServerNetworkManager {
         {
             return false
         }
-        return await { @MainActor () -> Bool in
-            switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: identity.windowID) {
-            case .unavailable: return false
-            case .unregistered: break
-            case let .available(owner):
-                return !owner.isClosing && owner.catalogHandle == identity.catalogRegistrationHandle
-                    && ObjectIdentifier(owner) == identity.windowStateIdentity
-                    && ObjectIdentifier(owner) == identity.serverViewModelIdentity
-                    && (expectedServerViewModelIdentity == nil || expectedServerViewModelIdentity == ObjectIdentifier(owner))
-            }
-            let window = identity.modelRouteToken != nil ? WindowStatesManager.shared.modelRoutingWindow(withID: identity.windowID)
-                : WindowStatesManager.shared.window(withID: identity.windowID)
-            guard identity.windowID > 0,
-                  let window,
-                  !window.isClosing,
-                  ObjectIdentifier(window) == identity.windowStateIdentity,
-                  ObjectIdentifier(window.mcpServer) == identity.serverViewModelIdentity
-            else { return false }
-            if let expectedServerViewModelIdentity {
-                return ObjectIdentifier(window.mcpServer) == expectedServerViewModelIdentity
-            }
-            return true
-        }()
+        guard let target = await windowToolDispatchTarget(
+            windowID: identity.windowID, catalogRegistrationHandle: identity.catalogRegistrationHandle,
+            isModelRoute: identity.modelRouteToken != nil
+        ) else { return false }
+        return target.window == identity.windowStateIdentity && target.server == identity.serverViewModelIdentity
+            && (expectedServerViewModelIdentity == nil || expectedServerViewModelIdentity == target.server)
     }
 
     func validateToolDispatchAuthorization(
@@ -687,7 +686,7 @@ extension ServerNetworkManager {
                 windowIdentity,
                 expectedServerViewModelIdentity: expectedServerViewModelIdentity
             )
-            // The MainActor/catalog check suspends; a disconnect may retire the connection meanwhile.
+            // The catalog check suspends; a disconnect may retire the connection meanwhile.
             return windowIsCurrent && isCurrentToolDispatchAuthorization(authorization)
         }
     }
@@ -733,6 +732,12 @@ extension ServerNetworkManager {
             guard windowIdentity.windowID == windowID,
                   await isCurrentWindowToolDispatchIdentity(windowIdentity)
             else {
+                throw ToolDispatchAdmissionError.windowTerminal
+            }
+            // Compared only before the tool starts, so a later switch can't discard finished work.
+            if let workspaceID = windowIdentity.workspaceID,
+               MCPRoutingInventory.shared.snapshot.window(withID: windowID)?.workspaceID != workspaceID
+            {
                 throw ToolDispatchAdmissionError.windowTerminal
             }
         }
@@ -1098,11 +1103,47 @@ extension ServerNetworkManager {
         }
     }
 
+    /// One complete read of the caller's live access. Only `changedWhileReading` may be read again:
+    /// it says nothing about whether the caller has access.
+    private enum SessionLinkGrantRead {
+        case snapshot(LiveSessionLinkGrantSnapshot)
+        case noAccess
+        case changedWhileReading
+    }
+
     func liveSessionLinkGrantSnapshot(
         connectionID: UUID,
         modelOnly: Bool = false,
         startup: MCPStartupCatalog? = nil
     ) async -> LiveSessionLinkGrantSnapshot? {
+        guard case let .snapshot(snapshot) = await sessionLinkGrantRead(
+            connectionID: connectionID, modelOnly: modelOnly, startup: startup
+        ) else { return nil }
+        return snapshot
+    }
+
+    /// The `tools/call` access check. An unrelated session changing mid-read must not hide a tool this
+    /// caller holds, so a disturbed read is repeated in full, at most three reads in all. Access comes
+    /// only from one read that finished undisturbed; otherwise the call is refused as before.
+    func sessionLinkGrantSnapshotForToolCall(
+        connectionID: UUID,
+        modelOnly: Bool
+    ) async -> LiveSessionLinkGrantSnapshot? {
+        for _ in 0 ..< 3 {
+            switch await sessionLinkGrantRead(connectionID: connectionID, modelOnly: modelOnly, startup: nil) {
+            case let .snapshot(snapshot): return snapshot
+            case .noAccess: return nil
+            case .changedWhileReading: continue
+            }
+        }
+        return nil
+    }
+
+    private func sessionLinkGrantRead(
+        connectionID: UUID,
+        modelOnly: Bool,
+        startup: MCPStartupCatalog?
+    ) async -> SessionLinkGrantRead {
         #if DEBUG
             return await AgentSessionLinkCatalogReadScope.isRoleLookupTaskLocal.withValue(true) {
                 await readLiveSessionLinkGrantSnapshot(
@@ -1129,13 +1170,13 @@ extension ServerNetworkManager {
         connectionID: UUID,
         modelOnly: Bool,
         startup: MCPStartupCatalog?
-    ) async -> LiveSessionLinkGrantSnapshot? {
+    ) async -> SessionLinkGrantRead {
         let advertisementRevision = Self.catalogAdvertisementRevision
         guard let incarnation = runCatalogSocketIncarnation(for: connectionID),
               let runID = runIDByConnectionID[connectionID],
               let runState = runPolicyStateByRunID[runID],
               runState.purpose == .agentModeRun,
-              let tabID = runState.tabID else { return nil }
+              let tabID = runState.tabID else { return .noAccess }
         func currentRoute() async -> AgentSessionLinkRunCatalogRouteToken? {
             if let startup {
                 guard !modelOnly, startupCatalog(for: incarnation) === startup else { return nil }
@@ -1144,7 +1185,7 @@ extension ServerNetworkManager {
             if modelOnly { return await cachedModelCatalogRouteToken(connectionID: connectionID) }
             return await authoritativeRunCatalogRouteToken(runID: runID, windowID: runState.windowID, tabID: tabID)
         }
-        guard let routeToken = await currentRoute(), routeToken.connectionID == connectionID else { return nil }
+        guard let routeToken = await currentRoute(), routeToken.connectionID == connectionID else { return .noAccess }
         // The bridge's predicates only forward to this exact canonical authority.
         // Read revisions, live route flags, and derived surface in ONE atomic actor turn so
         // synchronous readiness loss can never split `hasActiveCommunication` from `derivedSurface`.
@@ -1216,17 +1257,23 @@ extension ServerNetworkManager {
         } else {
             revalidatedAuthority == authoritySnapshot
         }
-        guard await currentRoute() == routeToken else { return nil }
-        if startup == nil, await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) != roles.bootstrapState {
-            return nil
+        guard await currentRoute() == routeToken else { return .noAccess }
+        let bootstrapMatches = if startup == nil {
+            await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) == roles.bootstrapState
+        } else {
+            true
         }
-        guard authoritySnapshotMatches, Self.catalogAdvertisementRevision == advertisementRevision,
-              runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
+        // A replaced connection, run, policy or route is final, so it is decided before the facts that
+        // another read could settle.
+        guard runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
               runPolicyStateByRunID[runID]?.admissionRevision == runState.admissionRevision,
               pendingPolicyApplicationIDByRunID[runID] == nil, pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
               isCurrentCatalogRouteToken(routeToken)
         else {
-            return nil
+            return .noAccess
+        }
+        guard bootstrapMatches, authoritySnapshotMatches, Self.catalogAdvertisementRevision == advertisementRevision else {
+            return .changedWhileReading
         }
         // Global Overseer full access (read above) lists the full oversight surface for every eligible
         // session from its first turn, as if activated; each operation still authorizes when it runs.
@@ -1257,7 +1304,7 @@ extension ServerNetworkManager {
             || runState.allowsAgentExternalControlTools
             || hasActiveOutboundLink
             || (activated && oversightEnabled)
-        return snapshot
+        return .snapshot(snapshot)
     }
 
     func isBecomeOverseerAvailable(connectionID: UUID, endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {

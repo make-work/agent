@@ -576,7 +576,7 @@ final class WindowRoutingService: Service {
         return try resolveComposeTab(rawTabParam: rawTabParam, tabs: tabs)
     }
 
-    func makeComposeTabSummary(
+    nonisolated func makeComposeTabSummary(
         tab: ComposeTabState,
         workspace: WorkspaceModel,
         windowID: Int,
@@ -587,7 +587,7 @@ final class WindowRoutingService: Service {
         let sampleK = 3
         var allPaths = Set<String>()
         allPaths.reserveCapacity(
-            sel.selectedPaths.count + sel.manualCodemapPaths.count + sel.slices.count
+            sel.selectedPaths.count + sel.slices.count
         )
 
         var samplePaths: [String] = []
@@ -607,9 +607,6 @@ final class WindowRoutingService: Service {
         }
 
         for path in sel.selectedPaths where allPaths.insert(path).inserted {
-            considerForSample(path)
-        }
-        for path in sel.manualCodemapPaths where allPaths.insert(path).inserted {
             considerForSample(path)
         }
         for path in sel.slices.keys where allPaths.insert(path).inserted {
@@ -769,7 +766,7 @@ final class WindowRoutingService: Service {
         )
     }
 
-    private static func bindingKindString(_ kind: MCPConnectionBindingSnapshot.BindingKind) -> String {
+    private nonisolated static func bindingKindString(_ kind: MCPConnectionBindingSnapshot.BindingKind) -> String {
         switch kind {
         case .tabContext:
             "tab_context"
@@ -778,7 +775,7 @@ final class WindowRoutingService: Service {
         }
     }
 
-    private static func unboundBindingSnapshot() -> MCPConnectionBindingSnapshot {
+    private nonisolated static func unboundBindingSnapshot() -> MCPConnectionBindingSnapshot {
         MCPConnectionBindingSnapshot(
             windowID: nil,
             tabID: nil,
@@ -791,7 +788,7 @@ final class WindowRoutingService: Service {
         )
     }
 
-    private static func bindContextBindingSummary(from snapshot: MCPConnectionBindingSnapshot) -> MCPBindContextBindingSummary {
+    private nonisolated static func bindContextBindingSummary(from snapshot: MCPConnectionBindingSnapshot) -> MCPBindContextBindingSummary {
         MCPBindContextBindingSummary(
             bindingKind: bindingKindString(snapshot.bindingKind),
             windowID: snapshot.windowID,
@@ -805,37 +802,32 @@ final class WindowRoutingService: Service {
         )
     }
 
-    static func bindContextWorkspaceDisplayName(_ workspace: WorkspaceModel?) -> String? {
+    nonisolated static func bindContextWorkspaceDisplayName(_ workspace: WorkspaceModel?) -> String? {
         workspace?.name
     }
 
-    private static func bindContextWorkspaceNote(windowID: Int, workspace: WorkspaceModel?) -> String? {
+    private nonisolated static func bindContextWorkspaceNote(windowID: Int, workspace: WorkspaceModel?) -> String? {
         guard workspace == nil else { return nil }
         return "Bound to window \(windowID) but no workspace is loaded. Use manage_workspaces action='switch' to load a workspace."
     }
 
-    private func currentBindingSnapshot(for connectionID: UUID?) async -> MCPConnectionBindingSnapshot {
+    private nonisolated func currentBindingSnapshot(for connectionID: UUID?) async -> MCPConnectionBindingSnapshot {
         guard let connectionID else {
             return Self.unboundBindingSnapshot()
         }
 
-        let windows = windowStates.allWindows
-        let snapshots = windows.map { ($0.windowID, $0.mcpServer.connectionBindingSnapshot(route: $0.mcpServer.routeResources, forConnection: connectionID)) }
-
-        if let explicit = snapshots.first(where: { $0.1.bindingKind == .tabContext && $0.1.explicitlyBound && $0.1.runID == nil }) {
-            return explicit.1
-        }
-        if let runScoped = snapshots.first(where: { $0.1.bindingKind == .tabContext && $0.1.runID != nil }) {
-            return runScoped.1
-        }
-        if let context = snapshots.first(where: { $0.1.bindingKind == .tabContext }) {
-            return context.1
+        let bound = windowStates.routingInventory.snapshot.windows.compactMap { $0.boundTab(for: connectionID) }
+        if let binding = bound.first(where: { $0.explicitlyBound && $0.runID == nil })
+            ?? bound.first(where: { $0.runID != nil })
+            ?? bound.first
+        {
+            return binding
         }
 
         if let selectedWindowID = await networkMgr.selectedWindow(for: connectionID),
-           let selectedWindow = windows.first(where: { $0.windowID == selectedWindowID })
+           let selectedWindow = windowStates.routingInventory.snapshot.window(withID: selectedWindowID)
         {
-            let workspace = selectedWindow.workspaceManager.activeWorkspace
+            let workspace = selectedWindow.activeWorkspace
             return MCPConnectionBindingSnapshot(
                 windowID: selectedWindowID,
                 tabID: nil,
@@ -851,14 +843,14 @@ final class WindowRoutingService: Service {
         return Self.unboundBindingSnapshot()
     }
 
-    func currentBindingSummary(for connectionID: UUID?) async -> MCPBindContextBindingSummary {
+    nonisolated func currentBindingSummary(for connectionID: UUID?) async -> MCPBindContextBindingSummary {
         await Self.bindContextBindingSummary(from: currentBindingSnapshot(for: connectionID))
     }
 
-    func bindContextWindowNote(windowID: Int?) -> String? {
+    nonisolated func bindContextWindowNote(windowID: Int?) -> String? {
         guard let windowID,
-              let window = windowStates.allWindows.first(where: { $0.windowID == windowID }) else { return nil }
-        return Self.bindContextWorkspaceNote(windowID: windowID, workspace: window.workspaceManager.activeWorkspace)
+              let window = windowStates.routingInventory.snapshot.window(withID: windowID) else { return nil }
+        return Self.bindContextWorkspaceNote(windowID: windowID, workspace: window.activeWorkspace)
     }
 
     private nonisolated static func workspaceMatches(
@@ -1728,19 +1720,26 @@ final class WindowRoutingService: Service {
     }
 
     func resolveWindowForBinding(windowID: Int?) throws -> WindowState {
-        let windows = windowStates.allWindows
-        let targetWindow: WindowState? = {
-            if let windowID {
-                return windows.first(where: { $0.windowID == windowID })
-            }
-            return windows.only
-        }()
+        let target = try routableWindow(windowID: windowID)
+        guard let window = windowStates.window(withID: target.windowID) else {
+            throw MCPError.invalidParams("No valid target window found")
+        }
+        return window
+    }
+
+    nonisolated func routableWindow(windowID: Int?) throws -> MCPRoutingInventory.Window {
+        let inventory = windowStates.routingInventory.snapshot
+        let targetWindow: MCPRoutingInventory.Window? = if let windowID {
+            inventory.window(withID: windowID)
+        } else {
+            inventory.windows.only
+        }
 
         if let windowID, targetWindow == nil {
-            let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
+            let validIDs = inventory.windows.map { String($0.windowID) }.joined(separator: ", ")
             throw MCPError.invalidParams("Unknown window_id \(windowID). Valid window IDs: \(validIDs)")
         }
-        if windowID == nil, !windowStates.hasSoleRoutingScene {
+        if windowID == nil, !inventory.hasSoleScene {
             throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
         }
         guard let targetWindow, !targetWindow.isClosing else {

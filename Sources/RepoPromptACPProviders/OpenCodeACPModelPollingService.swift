@@ -157,6 +157,8 @@ package actor OpenCodeACPModelPollingService {
     private var jobsByKey: [JobKey: JobEntry] = [:]
     private var activeKey: JobKey?
     private var activeTask: Task<Void, Never>?
+    /// The job `suspend()` cancelled. `resume()` queues new work only once it has ended.
+    private var stoppedJob: Task<Void, Never>?
 
     /// Periodic refresh: ticks at `intervalNanos` while any catalog subscriber exists (the
     /// sole periodic-refresh driver) and coalesces due catalog refreshes through the shared
@@ -167,15 +169,18 @@ package actor OpenCodeACPModelPollingService {
 
     private var preferredWorkspacePath: String?
     private var isShutdown = false
+    private var isSuspended: Bool
 
     package init(
         client: any OpenCodeACPModelDiscoveryClient,
         registry: Registry,
-        intervalNanos: UInt64 = 300_000_000_000
+        intervalNanos: UInt64 = 300_000_000_000,
+        isSuspended: Bool = false
     ) {
         self.client = client
         self.registry = registry
         self.intervalNanos = intervalNanos
+        self.isSuspended = isSuspended
     }
 
     // MARK: Catalog-facing API (signatures preserved for Settings / AgentMode / ContextBuilder)
@@ -238,7 +243,7 @@ package actor OpenCodeACPModelPollingService {
     }
 
     package func refreshNow(workspacePath: String?) async -> RefreshOutcome {
-        guard !isShutdown else { return .skipped }
+        guard !isShutdown, !isSuspended else { return .skipped }
         let workspace = OpenCodeACPModelParameterKey.normalizedWorkspacePath(workspacePath)
         preferredWorkspacePath = workspace
         let previous = registry.snapshot()
@@ -318,7 +323,8 @@ package actor OpenCodeACPModelPollingService {
         forceRefresh: Bool = false
     ) async throws -> OpenCodeACPModelParameterSnapshot {
         try Task.checkCancellation()
-        guard !isShutdown else { throw CancellationError() }
+        await awaitStoppedJob()
+        guard !isShutdown, !isSuspended else { throw CancellationError() }
         let key = OpenCodeACPModelParameterKey(workspacePath: workspacePath, modelRaw: modelRaw)
 
         // Fast path: a retained terminal observation for this exact key answers without a new
@@ -336,7 +342,7 @@ package actor OpenCodeACPModelPollingService {
                 // closure identity is isolated to this actor, so the closure runs on the actor
                 // Registration is atomic on the actor: the continuation installs the waiter
                 // synchronously, before the cancellation handler or `finishJob` can interleave.
-                if isShutdown {
+                if isShutdown || isSuspended {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -361,6 +367,59 @@ package actor OpenCodeACPModelPollingService {
         }
         observations[key] = observation
         evictObservationIfIdle(key: key)
+    }
+
+    // MARK: Provider switch
+
+    /// Stops discovery while the provider is switched off, and returns once the active job has ended.
+    /// Unlike `shutdown()`, subscribers stay attached so that `resume()` can serve them again.
+    package func suspend() async {
+        guard !isShutdown else { return }
+        isSuspended = true
+        latest = nil
+        updateRefreshLoop()
+        let queued = queuedKeys.compactMap { jobsByKey.removeValue(forKey: $0) }
+        queuedKeys.removeAll()
+        for waiter in queued.flatMap(\.catalogWaiters) {
+            waiter.continuation.resume(throwing: CancellationError())
+        }
+        for (key, observation) in observations {
+            var detached = observation
+            detached.latest = nil
+            detached.oneShotWaiters.removeAll()
+            observations[key] = detached
+            for waiter in observation.oneShotWaiters.values {
+                waiter.resume(throwing: CancellationError())
+            }
+            evictObservationIfIdle(key: key)
+        }
+        if let activeTask {
+            activeTask.cancel()
+            stoppedJob = activeTask
+        }
+        await awaitStoppedJob()
+    }
+
+    package func resume() async {
+        guard !isShutdown, isSuspended else { return }
+        isSuspended = false
+        // The cancelled job still holds its key, so new work for that key would join it.
+        await awaitStoppedJob()
+        guard !isShutdown, !isSuspended else { return }
+        if !catalogContinuations.isEmpty {
+            enqueueJob(.catalog(workspacePath: preferredWorkspacePath))
+        }
+        updateRefreshLoop()
+        for key in observations.keys {
+            probeObservationIfNeeded(key: key)
+        }
+    }
+
+    private func awaitStoppedJob() async {
+        while let job = stoppedJob {
+            await job.value
+            if stoppedJob == job { stoppedJob = nil }
+        }
     }
 
     // MARK: Shutdown
@@ -418,7 +477,7 @@ package actor OpenCodeACPModelPollingService {
     /// foreground caller is waiting. Returns `nil` after shutdown (no publication).
     @discardableResult
     private func publishCatalog(_ discovered: ACPDiscoveredSessionModels) -> Snapshot? {
-        guard !isShutdown else { return nil }
+        guard !isShutdown, !isSuspended else { return nil }
         _ = registry.update(discovered)
         guard let normalized = registry.snapshot() else { return nil }
         let snapshot = Snapshot(models: normalized, fetchedAt: Date(), isLiveDiscovery: true)
@@ -447,7 +506,7 @@ package actor OpenCodeACPModelPollingService {
     /// already queued (a queued identical probe is a valid forthcoming result, so an owner
     /// simply joins it without forcing a duplicate probe).
     private func probeObservationIfNeeded(key: OpenCodeACPModelParameterKey) {
-        guard !isShutdown, var observation = observations[key] else { return }
+        guard !isShutdown, !isSuspended, var observation = observations[key] else { return }
         let jobKey = JobKey.parameter(key)
         guard jobsByKey[jobKey] == nil else { return } // identical probe already queued/active
         let loading = OpenCodeACPModelParameterSnapshot(key: key, state: .loading, updatedAt: Date())
@@ -504,7 +563,7 @@ package actor OpenCodeACPModelPollingService {
     /// demand drops to zero. Ticks at `intervalNanos` and refreshes the catalog for the
     /// preferred workspace.
     private func updateRefreshLoop() {
-        guard !isShutdown else {
+        guard !isShutdown, !isSuspended else {
             refreshTask?.cancel()
             refreshTask = nil
             return
@@ -532,7 +591,7 @@ package actor OpenCodeACPModelPollingService {
     /// One periodic tick: enqueue the catalog refresh. Owned parameter observations are not
     /// periodically re-probed (see `refreshTask`).
     private func performPeriodicRefresh() {
-        guard !isShutdown, !catalogContinuations.isEmpty else { return }
+        guard !isShutdown, !isSuspended, !catalogContinuations.isEmpty else { return }
         enqueueJob(.catalog(workspacePath: preferredWorkspacePath))
     }
 
@@ -543,7 +602,7 @@ package actor OpenCodeACPModelPollingService {
         state: OpenCodeACPModelParameterState
     ) {
         // Reject late completions for evicted observations (nil after eviction).
-        guard var observation = observations[key], !isShutdown else { return }
+        guard var observation = observations[key], !isShutdown, !isSuspended else { return }
         let snapshot = OpenCodeACPModelParameterSnapshot(key: key, state: state, updatedAt: Date())
         // The probe published `.loading` at trigger time; this terminal outcome replaces it.
         // The last success is not retained during a probe, and historical choice sets are
@@ -605,7 +664,7 @@ package actor OpenCodeACPModelPollingService {
     }
 
     private func enqueueJob(_ key: JobKey) {
-        guard !isShutdown else { return }
+        guard !isShutdown, !isSuspended else { return }
         guard jobsByKey[key] == nil else { return } // identical job coalesces
         jobsByKey[key] = JobEntry()
         queuedKeys.append(key)
@@ -616,7 +675,7 @@ package actor OpenCodeACPModelPollingService {
     /// disposable ACP controller exists at a time across catalog and parameter work. An
     /// unowned queued key that survived pruning is skipped here as a backstop.
     private func pumpRunner() {
-        guard !isShutdown, activeKey == nil, !queuedKeys.isEmpty else { return }
+        guard !isShutdown, !isSuspended, activeKey == nil, !queuedKeys.isEmpty else { return }
         guard let key = queuedKeys.first, jobsByKey[key] != nil else {
             // The key was dropped from jobsByKey while queued (e.g. pruned); skip it.
             queuedKeys.removeFirst()
@@ -654,6 +713,15 @@ package actor OpenCodeACPModelPollingService {
         let entry = jobsByKey.removeValue(forKey: key)
         activeKey = nil
         activeTask = nil
+
+        // `suspend()` cancelled this job, so its outcome belongs to nobody, even after a quick resume.
+        guard !Task.isCancelled else {
+            for waiter in entry?.catalogWaiters ?? [] {
+                waiter.continuation.resume(throwing: CancellationError())
+            }
+            pumpRunner()
+            return
+        }
 
         switch result {
         case let .success(value):
@@ -710,14 +778,15 @@ package actor OpenCodeACPModelPollingService {
     /// running for other owners.
     private func awaitCatalogJob(workspace: String?) async throws -> CatalogRefreshResult {
         try Task.checkCancellation()
-        guard !isShutdown else { throw CancellationError() }
+        await awaitStoppedJob()
+        guard !isShutdown, !isSuspended else { throw CancellationError() }
         let key = JobKey.catalog(workspacePath: workspace)
         let waiterID = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CatalogRefreshResult, Error>) in
                 // Register the waiter synchronously inside the continuation closure so ordering
                 // against the cancellation handler cannot strand a cancelled caller.
-                if isShutdown {
+                if isShutdown || isSuspended {
                     continuation.resume(throwing: CancellationError())
                     return
                 }

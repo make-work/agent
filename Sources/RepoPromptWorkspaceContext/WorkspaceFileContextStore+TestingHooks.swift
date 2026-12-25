@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -16,647 +15,43 @@ import RepoPromptWorkspaceCore
 
 extension WorkspaceFileContextStore {
     #if DEBUG
-        func setCodemapGraphIndexBuildStartHandlerForTesting(
-            _ handler: (@Sendable (WorkspaceCodemapRootEpoch) async -> Void)?
-        ) {
-            codemapGraphIndexBuildStartHandler = handler
+        /// A released subscriber leaves through `onTermination`, so this returns to zero.
+        func appliedIndexContinuationCountForTesting() -> Int {
+            appliedIndexContinuations.count
         }
 
-        func setCodemapGraphIndexCatalogBuildHandlerForTesting(
-            _ handler: (@Sendable (WorkspaceCodemapRootEpoch) async -> Void)?
-        ) {
-            codemapGraphIndexCatalogBuildHandler = handler
+        func resetFilesInRootRequestCountForTesting() {
+            filesInRootRequestCountForTesting = 0
         }
 
-        func codemapGraphIndexBuildStoreEventsForTesting(
-            rootID: UUID? = nil
-        ) -> [CodemapGraphIndexBuildStoreEvent] {
-            codemapGraphIndexBuildStoreEvents.filter { event in
-                rootID.map { event.rootEpoch.rootID == $0 } ?? true
-            }
+        func fileEnumerationRequestCountForTesting() -> Int {
+            filesInRootRequestCountForTesting
         }
 
-        func debugCodemapGraphIndexStoreEvents(
-            rootID: UUID? = nil,
-            sinceOrdinal: UInt64?,
-            limit: Int
-        ) -> CodemapGraphStatusStoreEventPage {
-            let rootEvents = codemapGraphIndexBuildStoreEvents.filter { event in
-                rootID.map { event.rootEpoch.rootID == $0 } ?? true
-            }
-            let events = Array(rootEvents.lazy.filter { event in
-                sinceOrdinal.map { event.ordinal > $0 } ?? true
-            }.prefix(min(max(0, limit), 1024)).map { event in
-                CodemapGraphStatusStoreEventSnapshot(
-                    ordinal: event.ordinal,
-                    rootEpoch: event.rootEpoch,
-                    kind: event.kind.rawValue,
-                    launchPhase: CodemapFullLoadDebugSupport.launchPhaseName(event.launchPhase),
-                    uptimeNanoseconds: event.uptimeNanoseconds
-                )
-            })
-            return CodemapGraphStatusStoreEventPage(
-                firstOrdinal: rootEvents.first?.ordinal ?? 0,
-                lastOrdinal: rootEvents.last?.ordinal ?? 0,
-                nextOrdinal: events.last?.ordinal,
-                events: events
-            )
+        func resetFileTreeFolderSnapshotVisitCountForTesting() {
+            fileTreeFolderSnapshotVisitCountForTesting = 0
         }
 
-        func codemapGraphIndexBuildLaunchPhaseForTesting(
-            rootEpoch: WorkspaceCodemapRootEpoch
-        ) -> WorkspaceCodemapGraphIndexLaunchPhase? {
-            codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch]?.phase
+        func fileTreeFolderSnapshotVisitCountValueForTesting() -> Int {
+            fileTreeFolderSnapshotVisitCountForTesting
         }
 
-        func codemapEligibilityFlightCountForTesting() -> Int {
-            codemapEligibilityFlightsByRootEpoch.count
+        func resetAppliedIndexRecordLookupDiagnosticsForTesting() {
+            appliedIndexRecordLookupRequestCountForTesting = 0
+            appliedIndexRecordLookupRequestedRecordCountForTesting = 0
+            appliedIndexRootSnapshotRequestCountForTesting = 0
         }
 
-        /// Counts of live per-subscriber stream continuations. A released
-        /// subscriber's slot is removed via `onTermination`, so these should
-        /// return to zero after the subscribing view model is released.
-        func streamContinuationCountsForTesting() -> (
-            appliedIndex: Int, codemapMarkerReadiness: Int, codemapRootStatus: Int
+        func appliedIndexRecordLookupDiagnosticsForTesting() -> (
+            lookupRequests: Int,
+            requestedRecords: Int,
+            rootSnapshots: Int
         ) {
             (
-                appliedIndexContinuations.count,
-                codemapMarkerReadinessContinuations.count,
-                codemapRootStatusContinuations.count
+                lookupRequests: appliedIndexRecordLookupRequestCountForTesting,
+                requestedRecords: appliedIndexRecordLookupRequestedRecordCountForTesting,
+                rootSnapshots: appliedIndexRootSnapshotRequestCountForTesting
             )
-        }
-
-        func codemapGraphIndexBuildRetrySnapshotForTesting(
-            rootEpoch: WorkspaceCodemapRootEpoch
-        ) -> (attempt: Int, deadlineNanoseconds: UInt64)? {
-            codemapGraphIndexBuildRetriesByRootEpoch[rootEpoch].map {
-                (attempt: $0.attempt, deadlineNanoseconds: $0.deadlineNanoseconds)
-            }
-        }
-
-        func codemapGraphIndexRetryExhaustionForTesting(
-            rootEpoch: WorkspaceCodemapRootEpoch
-        ) -> (attempt: Int, uptimeNanoseconds: UInt64)? {
-            codemapGraphIndexRetryExhaustionByRootEpoch[rootEpoch].map {
-                (attempt: $0.attempt, uptimeNanoseconds: $0.uptimeNanoseconds)
-            }
-        }
-
-        package func debugAcquireCodemapGraphIndexAdmissionHold(
-            rootID: UUID,
-            expiresAfterMilliseconds: UInt64
-        ) async -> (
-            holdID: UUID,
-            metrics: [String: UInt64],
-            queueWaitMilliseconds: [UInt64]
-        )? {
-            guard let owner = debugCodemapBindingEngine(rootID: rootID),
-                  let acquired = await owner.engine.debugAcquireGraphIndexAdmissionHold(
-                      rootEpoch: owner.rootEpoch,
-                      expiresAfterMilliseconds: expiresAfterMilliseconds
-                  )
-            else { return nil }
-            debugCodemapGraphIndexHoldOwners[acquired.holdID] = owner
-            debugCodemapGraphIndexHoldExpiryTasks[acquired.holdID] = Task { [weak self] in
-                try? await Task.sleep(
-                    nanoseconds: (expiresAfterMilliseconds + 1000) * 1_000_000
-                )
-                guard !Task.isCancelled else { return }
-                await self?.debugForgetCodemapGraphIndexAdmissionHold(acquired.holdID)
-            }
-            return acquired
-        }
-
-        package func debugReleaseCodemapGraphIndexAdmissionHold(
-            rootID: UUID,
-            holdID: UUID
-        ) async -> (
-            released: Bool,
-            metrics: [String: UInt64],
-            queueWaitMilliseconds: [UInt64]
-        )? {
-            let owner: (rootEpoch: WorkspaceCodemapRootEpoch, engine: WorkspaceCodemapBindingEngine)
-            if let retained = debugCodemapGraphIndexHoldOwners[holdID] {
-                guard retained.rootEpoch.rootID == rootID else { return nil }
-                owner = retained
-            } else {
-                guard let current = debugCodemapBindingEngine(rootID: rootID) else { return nil }
-                owner = current
-            }
-            let released = await owner.engine.debugReleaseGraphIndexAdmissionHold(
-                holdID,
-                rootEpoch: owner.rootEpoch
-            )
-            debugCodemapGraphIndexHoldOwners.removeValue(forKey: holdID)
-            debugCodemapGraphIndexHoldExpiryTasks.removeValue(forKey: holdID)?.cancel()
-            return released
-        }
-
-        package func debugCodemapGraphIndexAdmissionSnapshot(
-            rootID: UUID
-        ) async -> (
-            metrics: [String: UInt64],
-            queueWaitMilliseconds: [UInt64]
-        )? {
-            guard let owner = debugCodemapBindingEngine(rootID: rootID) else { return nil }
-            return await owner.engine.debugGraphIndexAdmissionSnapshot(rootEpoch: owner.rootEpoch)
-        }
-
-        struct DebugCodemapFullLoadCapture {
-            let rootEpoch: WorkspaceCodemapRootEpoch
-            let catalogGeneration: UInt64
-            let ingressGeneration: UInt64
-            let rootKind: WorkspaceRootKind
-            let launchPhase: WorkspaceCodemapGraphIndexLaunchPhase?
-            let terminalReason: WorkspaceCodemapRootTerminalUnavailableReason?
-            let engine: WorkspaceCodemapBindingEngine?
-            let milestones: [CodemapFullLoadMilestone]
-
-            var identity: CodemapFullLoadRootIdentity {
-                CodemapFullLoadRootIdentity(
-                    rootEpoch: rootEpoch,
-                    catalogGeneration: catalogGeneration,
-                    ingressGeneration: ingressGeneration,
-                    engineIdentity: engine.map(ObjectIdentifier.init)
-                )
-            }
-        }
-
-        struct DebugCodemapFullLoadEngineObservation {
-            let graph: WorkspaceCodemapGraphIncrementalAccounting?
-            let accounting: WorkspaceCodemapBindingEngineAccounting?
-            let queueWaitMilliseconds: [UInt64]
-            let sourceMode: WorkspaceCodemapRootSourceMode?
-        }
-
-        package func debugCodemapGraphStatusSnapshot(
-            rootID: UUID? = nil,
-            includeEvents: Bool = false,
-            sinceStoreOrdinal: UInt64? = nil,
-            sinceEngineOrdinal: UInt64? = nil,
-            eventLimit: Int = 256
-        ) async -> CodemapGraphStatusSnapshot {
-            let captures = rootsForPathLookup(scope: .visibleWorkspace)
-                .filter { root in rootID.map { $0 == root.id } ?? true }
-                .sorted { $0.id.uuidString < $1.id.uuidString }
-                .compactMap { root -> (
-                    rootEpoch: WorkspaceCodemapRootEpoch,
-                    rootKind: WorkspaceRootKind,
-                    catalogGeneration: UInt64,
-                    ingressGeneration: UInt64,
-                    eligibilityFlightPresent: Bool,
-                    launch: CodemapGraphStatusLaunchSnapshot?,
-                    engine: WorkspaceCodemapBindingEngine?
-                )? in
-                    guard let state = rootStatesByID[root.id] else { return nil }
-                    let rootEpoch = WorkspaceCodemapRootEpoch(
-                        rootID: root.id,
-                        rootLifetimeID: state.lifetimeID
-                    )
-                    let session = codemapSessionsByRootEpoch[rootEpoch]
-                    let launch = codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch]
-                    let retry = codemapGraphIndexBuildRetriesByRootEpoch[rootEpoch]
-                    let exhaustion = codemapGraphIndexRetryExhaustionByRootEpoch[rootEpoch]
-                    let authority = session?.authority
-                        ?? launch?.authority
-                        ?? codemapEligibilityFlightsByRootEpoch[rootEpoch]?.authority
-                        ?? codemapCompletedEligibilityByRootEpoch[rootEpoch]?.authority
-                        ?? retry?.authority
-                    let launchSnapshot = launch.map {
-                        CodemapGraphStatusLaunchSnapshot(
-                            id: $0.id,
-                            phase: $0.phase,
-                            retryAttempt: $0.retryAttempt,
-                            taskPresent: $0.task != nil,
-                            createdUptimeNanoseconds: $0.createdUptimeNanoseconds,
-                            phaseEnteredUptimeNanoseconds: $0.phaseEnteredUptimeNanoseconds,
-                            retry: retry.map {
-                                CodemapGraphStatusRetrySnapshot(
-                                    attempt: $0.attempt,
-                                    deadlineUptimeNanoseconds: $0.deadlineNanoseconds
-                                )
-                            },
-                            retryExhaustion: exhaustion.map {
-                                CodemapGraphStatusRetryExhaustionSnapshot(
-                                    attempt: $0.attempt,
-                                    uptimeNanoseconds: $0.uptimeNanoseconds
-                                )
-                            }
-                        )
-                    }
-                    return (
-                        rootEpoch: rootEpoch,
-                        rootKind: root.kind,
-                        catalogGeneration: authority?.catalogGeneration
-                            ?? catalogGenerationsByRootID[root.id]
-                            ?? 0,
-                        ingressGeneration: authority?.ingressGeneration
-                            ?? codemapAuthorityGenerationsByRootEpoch[rootEpoch]
-                            ?? 0,
-                        eligibilityFlightPresent: codemapEligibilityFlightsByRootEpoch[rootEpoch] != nil,
-                        launch: launchSnapshot,
-                        engine: session?.engine
-                    )
-                }
-
-            var accountingByEngine: [ObjectIdentifier: WorkspaceCodemapBindingEngineAccounting] = [:]
-            var roots: [CodemapGraphStatusRootSnapshot] = []
-            for capture in captures {
-                let accounting: WorkspaceCodemapBindingEngineAccounting?
-                let admission: CodemapGraphStatusAdmissionSnapshot?
-                let manifest: CodemapGraphStatusManifestSnapshot?
-                let engineEvents: WorkspaceCodemapGraphIndexDebugEventPage?
-                if let engine = capture.engine {
-                    let identity = ObjectIdentifier(engine)
-                    if let existing = accountingByEngine[identity] {
-                        accounting = existing
-                    } else {
-                        let observed = await engine.accounting()
-                        accountingByEngine[identity] = observed
-                        accounting = observed
-                    }
-                    let observedAdmission = await engine.debugGraphIndexAdmissionSnapshot(
-                        rootEpoch: capture.rootEpoch
-                    )
-                    admission = CodemapGraphStatusAdmissionSnapshot(
-                        metrics: observedAdmission.metrics,
-                        queueWaitMilliseconds: observedAdmission.queueWaitMilliseconds
-                    )
-                    let observedManifest = await engine.debugManifestFailureSnapshot(
-                        rootEpoch: capture.rootEpoch
-                    )
-                    let observedManifestMeasurements = await engine.debugManifestMeasurementSnapshot(
-                        rootEpoch: capture.rootEpoch
-                    )
-                    let writerActivity = await engine.debugManifestWriterActivity(rootEpoch: capture.rootEpoch)
-                    manifest = CodemapGraphStatusManifestSnapshot(
-                        failureCounts: observedManifest.counts,
-                        lastFailure: observedManifest.lastFailure,
-                        measurements: observedManifestMeasurements,
-                        writerActivity: writerActivity
-                    )
-                    engineEvents = includeEvents
-                        ? await engine.debugGraphIndexEvents(
-                            rootID: capture.rootEpoch.rootID,
-                            sinceOrdinal: sinceEngineOrdinal,
-                            limit: eventLimit
-                        )
-                        : nil
-                } else {
-                    accounting = nil
-                    admission = nil
-                    manifest = nil
-                    engineEvents = nil
-                }
-                let milestones = codemapGraphIndexBuildStoreEvents
-                    .filter { $0.rootEpoch == capture.rootEpoch }
-                    .map {
-                        CodemapGraphStatusStoreEventSnapshot(
-                            ordinal: $0.ordinal,
-                            rootEpoch: $0.rootEpoch,
-                            kind: $0.kind.rawValue,
-                            launchPhase: CodemapFullLoadDebugSupport.launchPhaseName($0.launchPhase),
-                            uptimeNanoseconds: $0.uptimeNanoseconds
-                        )
-                    }
-                roots.append(CodemapGraphStatusRootSnapshot(
-                    rootEpoch: capture.rootEpoch,
-                    catalogGeneration: capture.catalogGeneration,
-                    ingressGeneration: capture.ingressGeneration,
-                    rootKind: capture.rootKind,
-                    eligibilityFlightPresent: capture.eligibilityFlightPresent,
-                    launch: capture.launch,
-                    job: accounting?.graphIndexRoots.first { $0.rootEpoch == capture.rootEpoch },
-                    admission: admission,
-                    manifest: manifest,
-                    milestones: milestones,
-                    engineEvents: engineEvents
-                ))
-            }
-            let accountings = Array(accountingByEngine.values)
-            return CodemapGraphStatusSnapshot(
-                sampledUptimeNanoseconds: codemapGraphIndexBuildRetryPolicy.nowNanoseconds(),
-                roots: roots,
-                storeEvents: includeEvents
-                    ? debugCodemapGraphIndexStoreEvents(
-                        rootID: rootID,
-                        sinceOrdinal: sinceStoreOrdinal,
-                        limit: eventLimit
-                    )
-                    : nil,
-                graphIndexJobCount: accountings.reduce(0) { $0 + $1.graphIndexJobCount },
-                queuedGraphIndexBatchCount: accountings.reduce(0) {
-                    $0 + $1.queuedGraphIndexBatchCount
-                },
-                activeGraphIndexBatchCount: accountings.reduce(0) {
-                    $0 + $1.activeGraphIndexBatchCount
-                },
-                drainingGraphIndexTaskCount: accountings.reduce(0) {
-                    $0 + $1.drainingGraphIndexTaskCount
-                }
-            )
-        }
-
-        package func debugCodemapFullLoadAggregateSnapshot(
-            expectedWorkspaceID: UUID
-        ) async -> CodemapFullLoadAggregateSnapshot {
-            let initial = debugCaptureCodemapFullLoadUniverse()
-            let sampled = DispatchTime.now().uptimeNanoseconds
-            guard !initial.isEmpty else {
-                return CodemapFullLoadAggregateSnapshot(
-                    expectedWorkspaceID: expectedWorkspaceID,
-                    state: .incompleteDiagnostics,
-                    sampledUptimeNanoseconds: sampled,
-                    visibleRootCount: 0,
-                    eligibleRootCount: 0,
-                    readyRootCount: 0,
-                    terminalIneligibleRootCount: 0,
-                    excludedRootCount: 0,
-                    pendingRootCount: 0,
-                    failedRootCount: 0,
-                    supersededRootCount: 0,
-                    cohort: "mixed",
-                    roots: [],
-                    metrics: [:],
-                    resources: [:],
-                    queueWaitMilliseconds: []
-                )
-            }
-
-            var observations: [WorkspaceCodemapRootEpoch: DebugCodemapFullLoadEngineObservation] = [:]
-            for capture in initial {
-                guard let engine = capture.engine else {
-                    observations[capture.rootEpoch] = DebugCodemapFullLoadEngineObservation(
-                        graph: nil,
-                        accounting: nil,
-                        queueWaitMilliseconds: [],
-                        sourceMode: nil
-                    )
-                    continue
-                }
-                let graph = await engine.selectionGraph(rootEpoch: capture.rootEpoch)?.incrementalAccounting()
-                let accounting = await engine.accounting()
-                let admission = await engine.debugGraphIndexAdmissionSnapshot(rootEpoch: capture.rootEpoch)
-                let sourceMode = await engine.sourceMode(rootEpoch: capture.rootEpoch)
-                observations[capture.rootEpoch] = DebugCodemapFullLoadEngineObservation(
-                    graph: graph,
-                    accounting: accounting,
-                    queueWaitMilliseconds: admission.queueWaitMilliseconds,
-                    sourceMode: sourceMode
-                )
-            }
-
-            let revalidated = debugCaptureCodemapFullLoadUniverse()
-            let universeIsCurrent = CodemapFullLoadDebugSupport.universeMatches(
-                initial.map(\.identity),
-                revalidated.map(\.identity)
-            )
-            let roots = initial.map { capture in
-                debugCodemapFullLoadRootSnapshot(
-                    capture: capture,
-                    observation: observations[capture.rootEpoch],
-                    universeIsCurrent: universeIsCurrent
-                )
-            }
-
-            let metrics = roots.reduce(into: [String: UInt64]()) {
-                $0 = CodemapFullLoadDebugSupport.adding($0, $1.metrics)
-            }
-            let resources = roots.reduce(into: [String: UInt64]()) {
-                $0 = CodemapFullLoadDebugSupport.adding($0, $1.resources)
-            }
-            let queueWaitMilliseconds = roots.flatMap(\.queueWaitMilliseconds)
-            let proofCount = roots.count(where: { $0.state == .ready })
-            let ineligibleCount = roots.count(where: { $0.state == .terminalIneligible })
-            let excludedCount = roots.count(where: { $0.state == .excluded })
-            let pendingCount = roots.count(where: { $0.state == .pending })
-            let failedCount = roots.count(where: { $0.state == .failed })
-            let supersededCount = roots.count(where: { $0.state == .superseded })
-            let eligibleCount = proofCount + pendingCount + failedCount + supersededCount
-
-            return CodemapFullLoadAggregateSnapshot(
-                expectedWorkspaceID: expectedWorkspaceID,
-                state: CodemapFullLoadDebugSupport.aggregateState(for: roots),
-                sampledUptimeNanoseconds: DispatchTime.now().uptimeNanoseconds,
-                visibleRootCount: roots.count,
-                eligibleRootCount: eligibleCount,
-                readyRootCount: proofCount,
-                terminalIneligibleRootCount: ineligibleCount,
-                excludedRootCount: excludedCount,
-                pendingRootCount: pendingCount,
-                failedRootCount: failedCount,
-                supersededRootCount: supersededCount,
-                cohort: CodemapFullLoadDebugSupport.cohort(metrics: metrics),
-                roots: roots,
-                metrics: metrics,
-                resources: resources,
-                queueWaitMilliseconds: queueWaitMilliseconds
-            )
-        }
-
-        func debugCaptureCodemapFullLoadUniverse() -> [DebugCodemapFullLoadCapture] {
-            rootsForPathLookup(scope: .visibleWorkspace)
-                .sorted { $0.id.uuidString < $1.id.uuidString }
-                .compactMap { root in
-                    guard let state = rootStatesByID[root.id] else { return nil }
-                    let rootEpoch = WorkspaceCodemapRootEpoch(
-                        rootID: root.id,
-                        rootLifetimeID: state.lifetimeID
-                    )
-                    let session = codemapSessionsByRootEpoch[rootEpoch]
-                    let launch = codemapGraphIndexBuildLaunchesByRootEpoch[rootEpoch]
-                    let completed = codemapCompletedEligibilityByRootEpoch[rootEpoch]
-                    let authority = session?.authority
-                        ?? launch?.authority
-                        ?? codemapEligibilityFlightsByRootEpoch[rootEpoch]?.authority
-                        ?? completed?.authority
-                        ?? codemapGraphIndexBuildRetriesByRootEpoch[rootEpoch]?.authority
-                    let terminalReason: WorkspaceCodemapRootTerminalUnavailableReason? = if case let .terminal(reason)? = completed?.result {
-                        reason
-                    } else {
-                        nil
-                    }
-                    let milestones = codemapGraphIndexBuildStoreEvents
-                        .filter { $0.rootEpoch == rootEpoch }
-                        .map {
-                            CodemapFullLoadMilestone(
-                                kind: $0.kind.rawValue,
-                                uptimeNanoseconds: $0.uptimeNanoseconds
-                            )
-                        }
-                    return DebugCodemapFullLoadCapture(
-                        rootEpoch: rootEpoch,
-                        catalogGeneration: authority?.catalogGeneration
-                            ?? catalogGenerationsByRootID[root.id]
-                            ?? 0,
-                        ingressGeneration: authority?.ingressGeneration
-                            ?? codemapAuthorityGenerationsByRootEpoch[rootEpoch]
-                            ?? 0,
-                        rootKind: root.kind,
-                        launchPhase: launch?.phase,
-                        terminalReason: terminalReason,
-                        engine: session?.engine,
-                        milestones: milestones
-                    )
-                }
-        }
-
-        func debugCodemapFullLoadRootSnapshot(
-            capture: DebugCodemapFullLoadCapture,
-            observation: DebugCodemapFullLoadEngineObservation?,
-            universeIsCurrent: Bool
-        ) -> CodemapFullLoadRootSnapshot {
-            let accounting = observation?.accounting
-            let metrics = accounting.map(CodemapFullLoadDebugSupport.metrics) ?? [:]
-            let resources = accounting.map(CodemapFullLoadDebugSupport.resources) ?? [:]
-            let launchPhase = capture.launchPhase.map(CodemapFullLoadDebugSupport.launchPhaseName)
-
-            guard universeIsCurrent else {
-                return CodemapFullLoadRootSnapshot(
-                    rootEpoch: capture.rootEpoch,
-                    catalogGeneration: capture.catalogGeneration,
-                    ingressGeneration: capture.ingressGeneration,
-                    rootKind: CodemapFullLoadDebugSupport.rootKindName(capture.rootKind),
-                    sourceKind: observation?.sourceMode?.sourceKind,
-                    manifestMode: observation?.sourceMode?.manifestMode,
-                    state: .superseded,
-                    reason: "visible_root_universe_or_epoch_changed",
-                    launchPhase: launchPhase,
-                    graphIndexPhase: nil,
-                    supportedCandidateCount: nil,
-                    processedCandidateCount: nil,
-                    terminalCount: nil,
-                    lastGraphChangeSequence: nil,
-                    readyUptimeNanoseconds: nil,
-                    metrics: metrics,
-                    resources: resources,
-                    queueWaitMilliseconds: observation?.queueWaitMilliseconds ?? [],
-                    milestones: capture.milestones
-                )
-            }
-
-            var state: CodemapFullLoadRootState = .pending
-            var reason: String?
-            var graphIndexPhase: String?
-            var supportedCandidateCount: UInt64?
-            var processedCandidateCount: UInt64?
-            var terminalCount: UInt64?
-            var lastGraphChangeSequence: UInt64?
-            var readyUptimeNanoseconds: UInt64?
-
-            if let terminalReason = capture.terminalReason {
-                state = .terminalIneligible
-                reason = terminalReason.rawValue
-            } else {
-                if let graph = observation?.graph {
-                    lastGraphChangeSequence = graph.graphRevision
-                    if let revoked = graph.revocationReason {
-                        state = .superseded
-                        reason = "graph_revoked_\(revoked)"
-                    } else if let coverage = graph.coverage, coverage.isComplete,
-                              graph.appliedGeneration == graph.observedGeneration,
-                              !graph.updatesPending,
-                              !graph.reconciling
-                    {
-                        state = .ready
-                        graphIndexPhase = "ready"
-                        supportedCandidateCount = coverage.supportedCount
-                        processedCandidateCount = coverage.classifiedCount
-                        terminalCount = coverage.terminalCount
-                        readyUptimeNanoseconds = graph.lastCommittedUptimeNanoseconds
-                    } else {
-                        state = .pending
-                        graphIndexPhase = graph.reconciling ? "reconciling" : "indexing"
-                        supportedCandidateCount = graph.coverage?.supportedCount
-                        processedCandidateCount = graph.coverage?.classifiedCount
-                        terminalCount = graph.coverage?.terminalCount
-                        reason = graph.updatesPending ? "graph_updates_pending" : nil
-                    }
-                } else if capture.launchPhase == .handedOff {
-                    state = .failed
-                    reason = "eligible_root_missing_graph_after_handoff"
-                } else if capture.launchPhase == .cancelled || capture.launchPhase == .superseded {
-                    state = .failed
-                    reason = "graph_index_launch_\(launchPhase ?? "terminal")"
-                } else {
-                    reason = "awaiting_eligibility_setup_or_graph"
-                }
-            }
-
-            return CodemapFullLoadRootSnapshot(
-                rootEpoch: capture.rootEpoch,
-                catalogGeneration: capture.catalogGeneration,
-                ingressGeneration: capture.ingressGeneration,
-                rootKind: CodemapFullLoadDebugSupport.rootKindName(capture.rootKind),
-                sourceKind: observation?.sourceMode?.sourceKind,
-                manifestMode: observation?.sourceMode?.manifestMode,
-                state: state,
-                reason: reason,
-                launchPhase: launchPhase,
-                graphIndexPhase: graphIndexPhase,
-                supportedCandidateCount: supportedCandidateCount,
-                processedCandidateCount: processedCandidateCount,
-                terminalCount: terminalCount,
-                lastGraphChangeSequence: lastGraphChangeSequence,
-                readyUptimeNanoseconds: readyUptimeNanoseconds,
-                metrics: metrics,
-                resources: resources,
-                queueWaitMilliseconds: observation?.queueWaitMilliseconds ?? [],
-                milestones: capture.milestones
-            )
-        }
-
-        package func debugCodemapEnginePresent(rootID: UUID) -> Bool {
-            debugCodemapBindingEngine(rootID: rootID) != nil
-        }
-
-        /// Real source and manifest mode of the newest engine-backed session for this root.
-        /// Derived from live session state, not from eligibility text.
-        package func debugCodemapRootSourceMode(rootID: UUID) async -> WorkspaceCodemapRootSourceMode? {
-            guard let (rootEpoch, engine) = debugCodemapBindingEngine(rootID: rootID) else {
-                return nil
-            }
-            return await engine.sourceMode(rootEpoch: rootEpoch)
-        }
-
-        func codemapBindingEngineAccountingForTesting(
-            rootID: UUID
-        ) async -> WorkspaceCodemapBindingEngineAccounting? {
-            guard let owner = debugCodemapBindingEngine(rootID: rootID) else { return nil }
-            return await owner.engine.accounting()
-        }
-
-        func debugSetCodemapGraphIndexExecutionStateForTesting(
-            rootID: UUID,
-            state: WorkspaceCodemapGraphIndexExecutionState
-        ) -> Bool {
-            guard let root = rootStatesByID[rootID] else { return false }
-            let rootEpoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: root.lifetimeID)
-            codemapGraphIndexExecutionStatesByRootEpoch[rootEpoch] = state
-            publishCodemapRootStatusesIfChanged()
-            return true
-        }
-
-        func debugCodemapBindingEngine(
-            rootID: UUID
-        ) -> (rootEpoch: WorkspaceCodemapRootEpoch, engine: WorkspaceCodemapBindingEngine)? {
-            let matchingSessions: [(key: WorkspaceCodemapRootEpoch, value: CodemapRootSession)] =
-                codemapSessionsByRootEpoch.filter {
-                    $0.key.rootID == rootID && $0.value.engine != nil
-                }
-            let newestSession: (key: WorkspaceCodemapRootEpoch, value: CodemapRootSession)? =
-                matchingSessions.max { lhs, rhs in
-                    lhs.value.authority.catalogGeneration < rhs.value.authority.catalogGeneration
-                }
-            guard let newestSession,
-                  let engine = newestSession.value.engine
-            else { return nil }
-            return (newestSession.key, engine)
-        }
-
-        func debugForgetCodemapGraphIndexAdmissionHold(_ holdID: UUID) {
-            debugCodemapGraphIndexHoldOwners.removeValue(forKey: holdID)
-            debugCodemapGraphIndexHoldExpiryTasks.removeValue(forKey: holdID)
         }
 
         func setRootLoadWillStartHandler(_ handler: (@Sendable (String) async -> Void)?) {
@@ -708,10 +103,6 @@ extension WorkspaceFileContextStore {
             rootUnloadDidDetachHandler = handler
         }
 
-        func setEnsureIndexedFilesEligibilityDidResolveHandler(_ handler: (@Sendable (UUID, String) async -> Void)?) {
-            ensureIndexedFilesEligibilityDidResolveHandler = handler
-        }
-
         func setContextBuilderSelectionCandidateEligibilityDidResolveHandler(
             _ handler: (@Sendable (UUID) async -> Void)?
         ) {
@@ -730,10 +121,10 @@ extension WorkspaceFileContextStore {
             interactiveReadFingerprintDidResolveHandler = handler
         }
 
-        func setExplicitMaterializationDidAcquireCodemapFenceHandlerForTesting(
+        func setExplicitMaterializationDidAcquireRootMutationTokenHandlerForTesting(
             _ handler: (@Sendable (FileSystemService) async -> Void)?
         ) {
-            explicitMaterializationDidAcquireCodemapFenceHandler = handler
+            explicitMaterializationDidAcquireRootMutationTokenHandler = handler
         }
 
         func setRootLifetimeTokenWillRevokeHandlerForTesting(
@@ -894,55 +285,33 @@ extension WorkspaceFileContextStore {
             return replacementLifetimeID
         }
 
-        func installCodemapCleanupFlightForTesting(
-            rootID: UUID,
-            chainAfterExisting: Bool = false,
-            wait: @escaping @Sendable () async -> Void
-        ) -> Bool {
-            let predecessor = codemapCleanupFlightsByRootID[rootID]
-            guard (predecessor != nil) == chainAfterExisting,
-                  let state = rootStatesByID[rootID]
-            else { return false }
-            let cleanupID = UUID()
-            let rootEpoch = WorkspaceCodemapRootEpoch(
-                rootID: rootID,
-                rootLifetimeID: state.lifetimeID
-            )
-            let task = Task { [weak self] in
-                if let predecessor {
-                    await predecessor.task.value
-                }
-                await wait()
-                await self?.finishCodemapCleanup(rootID: rootID, cleanupID: cleanupID)
+        func pathMutationTokenCountForTesting(rootID: UUID, relativePath: String) -> Int {
+            let path = StandardizedPath.relative(relativePath)
+            return pathMutationTokensByID.values.count { token in
+                token.rootEpoch.rootID == rootID && token.standardizedRelativePaths.contains(path)
             }
-            codemapCleanupFlightsByRootID[rootID] = CodemapCleanupFlight(
-                id: cleanupID,
-                rootEpoch: rootEpoch,
-                task: task
-            )
+        }
+
+        func rootMutationTokenIsHeldForTesting(rootID: UUID) -> Bool {
+            rootMutationTokensByRootEpoch.keys.contains { $0.rootID == rootID }
+        }
+
+        /// Root mutations waiting for their turn, behind another root mutation or a path mutation.
+        func rootMutationWaiterCountForTesting(rootID: UUID) -> Int {
+            [rootMutationWaitersByRootEpoch, pathMutationWaitersByRootEpoch].reduce(0) { count, waiters in
+                count + waiters.filter { $0.key.rootID == rootID }.values.reduce(0) { $0 + $1.count }
+            }
+        }
+
+        /// Runs `body` holding the root token. Returns false when the token was not granted.
+        func withRootMutationTokenForTesting(
+            rootID: UUID,
+            _ body: @Sendable () async -> Void
+        ) async -> Bool {
+            guard let token = await beginRootMutation(rootID: rootID) else { return false }
+            await body()
+            finishRootMutation(token)
             return true
-        }
-
-        func codemapRootMutationFenceIsHeldForTesting(rootID: UUID) -> Bool {
-            guard let state = rootStatesByID[rootID] else { return false }
-            let epoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
-            return codemapRootMutationFenceTokensByRootEpoch[epoch] != nil
-        }
-
-        func codemapCleanupIsPendingForTesting(rootID: UUID) -> Bool {
-            codemapCleanupFlightsByRootID[rootID] != nil
-        }
-
-        func codemapCleanupWaiterCountForTesting(rootID: UUID) -> Int {
-            guard let cleanupID = codemapCleanupFlightsByRootID[rootID]?.id else { return 0 }
-            return codemapCleanupWaitersByCleanupID[cleanupID]?.count ?? 0
-        }
-
-        func codemapPathInvalidationWaiterCountForTesting(rootID: UUID) -> Int {
-            guard let state = rootStatesByID[rootID] else { return 0 }
-            let epoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
-            guard let flightID = codemapPathInvalidationFlightsByRootEpoch[epoch]?.id else { return 0 }
-            return codemapPathInvalidationWaitersByFlightID[flightID]?.count ?? 0
         }
 
         func awaitExactFileSuspensionGateForTesting(
@@ -1438,7 +807,6 @@ extension WorkspaceFileContextStore {
                 contentInvalidationCount: recorder.contentInvalidationCount,
                 distinctContentKeyCount: recorder.distinctContentKeys.count,
                 decodedCacheInvalidationRequestCount: recorder.decodedCacheInvalidationRequestCount,
-                codemapInvalidationRequestCount: recorder.codemapInvalidationRequestCount,
                 appliedIndexEventYieldCount: recorder.appliedIndexEventYieldCount
             )
         }

@@ -20,9 +20,9 @@ all obligations:
 - existing static/style/secret/import/index gates and provider package tests;
 - one clean root test build with the existing enforcing type-check budgets (covering all root and app-free test targets);
 - all four root shards with exact listing/target/assignment/union verification;
-- a Sentry-enabled app build and isolated `RepoPromptSentryTests` privacy tests.
+- a native app build.
 
-Sentry/privacy remains a blocking secret-free job in `ci-integration-products.yml`,
+The native app build remains a blocking secret-free job in `ci-integration-products.yml`,
 with read-only contents permission and no inherited secrets. It starts once
 root build/static gates and secret scan pass, running in parallel with the four
 root test shards. Failed, skipped (except on the verified docs-only PR fast path),
@@ -53,7 +53,7 @@ release packaging, notarization, older macOS, or Computer Use works.
   It remains manual, never an automatic second universal build for every push.
   The diagnostic is not a replacement for qualification of the subsequently signed
   artifact and does not itself enforce branch protection.
-- **Manual Sentry diagnostics:** `Secret-free Integration Checks` (`ci-integration-products.yml`)
+- **Manual native app build:** `Secret-free Integration Checks` (`ci-integration-products.yml`)
   also supports `workflow_dispatch` directly; the redundant standalone `CI (main)`
   workflow has been removed.
 
@@ -122,7 +122,7 @@ old admission identity before selftests/builds. The build helper also invalidate
 identity and timing data before a clean/rebuild, including failed cleans. A fresh
 binding is written only after all producer gates pass. Hosted pack/shard/aggregate
 boundaries require that binding; only non-hosted/local callers may omit it.
-The Sentry lane restores main-seeded SwiftPM dependency git mirrors/checkouts
+The native app build lane restores main-seeded SwiftPM dependency git mirrors/checkouts
 and checksum-verified dependency binaries only, never compiled app products or
 gate metadata.
 
@@ -146,7 +146,7 @@ build, test, or publication evidence.
 Integration retains the standard `macos-26` ARM pool used before PR #1628.
 The root producer and worker must run on the same architecture, recorded in the
 producer identity and checked before downloading/executing its archive.
-Dependency/cache keys already include architecture. Sentry and Xcode workspace
+Dependency/cache keys already include architecture. The native app build and Xcode workspace
 validation also retain ARM. These jobs explicitly select
 `/Applications/Xcode_26.6.app/Contents/Developer`, the toolchain in the last accepted
 hosted ARM control, rather than silently following a runner image's new default.
@@ -177,13 +177,13 @@ Malformed/missing measurements do not infer success or replace the original
 nonzero build exit status; the full log and timing artifact remain available.
 
 Integration requests six macOS jobs: one producer, four independent root-test
-workers, and Sentry/privacy. The #1623 single-worker experiment is reverted: it
+workers, and the native app build. The #1623 single-worker experiment is reverted: it
 reduced allocations, but its end-to-end benefit was not demonstrated and it removed
 available shard overlap. The build-once producer predates that experiment and is
 retained; no worker recompiles. Universal packaging and its two artifact checks
 remain release-only. See the [rollback decision](ci-reliability-2026-11-05.md#selective-rollback-of-unproven-worker-consolidation).
 
-Sentry waits for root build/static gates and secret scan to reject bad candidates
+The native app build waits for root build/static gates and secret scan to reject bad candidates
 before allocating a VM, then runs in parallel with the four root test shards.
 The four-shard matrix uses `fail-fast: false` and a separate concurrency group per
 shard, so a sibling cannot serialize or evict another sibling. Each worker verifies
@@ -205,7 +205,7 @@ no speedup is claimed before hosted evidence. Preserve the Ubuntu Tip eligibilit
 job so obsolete candidates do not wait for a Mac just to skip.
 Main workflows remain run-scoped so every introduced-commit-range secret scan can
 finish. First-attempt main **Mac stages** use separate concurrency groups: one
-running and one pending build, each individual shard, and Sentry job. Running work finishes;
+running and one pending build, each individual shard, and the native app build. Running work finishes;
 the newest queued request replaces the previous pending request. PR previews,
 merge-group candidates and explicit reruns do not share these main groups.
 GitHub orders pending replacement by arrival, not commit ancestry. If an old
@@ -249,7 +249,7 @@ For runs created with `integration-v3`, normal **Re-run failed jobs** and
 individual-job reruns are supported. Successful ancestors are reused only through
 their exact producer outputs; the consumer's newer attempt number must not be used
 to invent a build artifact name. A matrix-worker rerun re-executes that shard only;
-successful siblings retain their own artifact outputs. A Sentry-only rerun need not
+successful siblings retain their own artifact outputs. A rerun of only the native app build need not
 rebuild the successful root tests. Style-only retries
 still require all prerequisites and independently verify the original evidence.
 
@@ -323,14 +323,14 @@ evidence-led policy decision. The 200001-file test contract is unchanged here.
 ## Gated rollout (maintainer action; not performed by this PR)
 
 1. Land recovery separately, then deploy this workflow support **before** requiring
-   a queue. Inspect exact-head PR checks: candidate declaration, Sentry/privacy,
+   a queue. Inspect exact-head PR checks: candidate declaration, native app build,
    static build, all shards, secret scan, and final Style must actually execute.
 2. Configure the exact `main` ruleset/branch protection to require `Style` from
    GitHub Actions and require the merge queue. Prohibit ordinary direct pushes and
    bypasses (including routine admin merges), force-pushes, and deletion. Preserve
    review/security rules. Do not point required checks at the earlier build job.
 3. Initially use queue build concurrency 1 and maximum merge group size 1; choose a
-   check timeout that accommodates the clean build, all shards and Sentry/privacy.
+   check timeout that accommodates the clean build, all shards and the native app build.
    Do not allow skipping failed entries to bless an untested prefix/integration tree.
 4. Exercise a real queue entry. Verify the declaration uses its `merge_group` payload
    and temporary head, not the original PR head. Retain the queue head/tree and the
@@ -338,9 +338,9 @@ evidence-led policy decision. The 200001-file test contract is unchanged here.
    IDs may differ. Confirm both have the full profile's results. Exercise a replaced
    candidate and confirm its old success does not authorize the replacement.
 5. On a non-production PR, verify a full rerun creates new producer evidence;
-   retry the root worker, Sentry and Style individually and confirm their successful
+   retry the root worker, native app build and Style individually and confirm their successful
    ancestors remain reusable. Retain run/job/attempt/artifact receipts. Confirm a
-   failed/skipped Sentry lane or missing/mixed-build receipt cannot produce green Style.
+   failed/skipped native app build or missing/mixed-build receipt cannot produce green Style.
    This hosted exercise is required before calling native rerun recovery proven.
 
 [GitHub's queue documentation](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
@@ -371,8 +371,8 @@ partial-rerun reuse and mixed-build rejection, stale-cache invalidation, require
 clean/enforcing timing and retained outcomes, and receipt provenance/coverage.
 `make conductor-selftest`, `make guardrails`, and actionlint cover the affected local
 boundaries. The contribution preflight selects the hosted-runner suite for these
-workflow/profile/artifact paths. Real GitHub queue/rerun behavior, universal packaging,
-Sentry linking, and release-workflow macOS packaged smoke still require hosted proof; local Python
+workflow/profile/artifact paths. Real GitHub queue/rerun behavior, universal packaging
+and release-workflow macOS packaged smoke still require hosted proof; local Python
 success alone is not equivalent to those checks.
 
 See the [reliability incident and recovery validation](ci-capacity-2026-11-04.md#reliability-incident-and-recovery)

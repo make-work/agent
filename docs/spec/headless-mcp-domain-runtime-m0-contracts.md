@@ -9,7 +9,7 @@ Machine-readable authority: `Scripts/Fixtures/headless_mcp_domain_runtime_m0_con
 
 This is Milestone 0 of the eight-PR headless runtime plan. It records current authorities, closes bounded evidence questions, and establishes drift guards. It deliberately does **not** add a runtime target, move providers, define a production `DomainRunLaunchToken`, change persistence, or launch a child process.
 
-The normalized catalog fixture contains all 28 public tools. Sixteen tools expose 94 schema-discriminated actions; the other 12 tools are actionless and instead freeze their top-level required properties. M0 does **not** claim that every action was invoked or that a universal success/error envelope exists.
+The normalized catalog fixture contains all 27 public tools. Sixteen tools expose 96 schema-discriminated actions; the other 11 tools are actionless and instead freeze their top-level required properties. M0 does **not** claim that every action was invoked or that a universal success/error envelope exists.
 
 Missing-discriminator behavior is frozen per action-bearing tool from implementation source:
 
@@ -34,7 +34,6 @@ Capability names below are from the domain-runtime `MCPDomainToolCatalog`; every
 | `manage_workspaces` | workspace_mutate | exclusive / workspace lifecycle | `WindowRoutingService` | manifest + service schema | approval/invalid target; workspace lifecycle | app authoritative / exact later parity |
 | `manage_selection` | selection_mutate | exclusive / bounded | `MCPSelectionToolProvider` | manifest + catalog golden | artifact fence/invalid params; request cancellation | app authoritative / exact later parity |
 | `file_actions` | file_management | exclusive / bounded | `MCPFileToolProvider` | manifest + catalog golden | mutation/approval errors; request cancellation | app authoritative / exact later parity |
-| `get_code_structure` | structural_explore | small_read / bounded | `MCPDomainReadToolProvider` → `MCPFileToolProvider` backend | manifest + catalog golden | lookup/invalid params; bounded cleanup | shared app/headless provider; app physical backend |
 | `get_file_tree` | structural_explore | small_read / bounded | `MCPDomainReadToolProvider` → `MCPFileToolProvider` backend | manifest + catalog golden | lookup/invalid params; bounded cleanup | shared app/headless provider; app physical backend |
 | `read_file` | file_read | small_read / bounded | `MCPDomainReadToolProvider` → `MCPFileToolProvider` backend | manifest + catalog golden | authorization/lookup; bounded cleanup | shared app/headless provider; revisioned app side effect |
 | `file_search` | file_search | file_search / long synchronous | `MCPDomainReadToolProvider` → `MCPFileToolProvider` backend | manifest + catalog golden | lookup/overload; cooperative cancellation | shared app/headless provider; revisioned app side effect |

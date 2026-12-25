@@ -22,7 +22,6 @@ enum MCPAppToolGroup: CaseIterable, Hashable {
         case .files:
             [
                 MCPWindowToolName.fileActions,
-                MCPWindowToolName.getCodeStructure,
                 MCPWindowToolName.getFileTree,
                 MCPWindowToolName.readFile,
                 MCPWindowToolName.search

@@ -140,8 +140,12 @@ extension WorkspaceManagerViewModel {
 
     /// W4 feeds only accepted canonical intent here, not optimistic model overlays.
     func acceptRootReconciliationTarget(workspaceID: UUID, repoPaths: [String]) {
+        acceptRootReconciliationTarget(workspaceID: workspaceID, manifest: rootManifest(repoPaths))
+    }
+
+    /// `manifest` must come from accepted paths, never from an optimistic edit.
+    func acceptRootReconciliationTarget(workspaceID: UUID, manifest: WorkspacePrimaryRootManifest) {
         guard !rootReconciliationClosing, workspace(withID: workspaceID) != nil else { return }
-        let manifest = WorkspacePrimaryRootManifest(normalizedPaths: repoPaths.map { fileManager.workspaceRootIdentity(for: $0) })
         guard rootTargets[workspaceID]?.manifest != manifest else { return }
         // One monotonic scalar avoids tombstone history and prevents a removed/recreated
         // target with the same workspace ID from reviving an earlier ticket.
@@ -673,7 +677,10 @@ extension WorkspaceManagerViewModel {
     static let agentDeepLinkSwitchReason = "agentDeepLink"
 
     func rootManifest(_ paths: [String]) -> WorkspacePrimaryRootManifest {
-        WorkspacePrimaryRootManifest(normalizedPaths: paths.map { fileManager.workspaceRootIdentity(for: $0) })
+        #if DEBUG
+            test_rootManifestCount += 1
+        #endif
+        return WorkspacePrimaryRootManifest(normalizedPaths: paths.map { fileManager.workspaceRootIdentity(for: $0) })
     }
 
     private func newestRootProposal(workspaceID: UUID) -> RootEditSaveContext? {
@@ -736,7 +743,7 @@ extension WorkspaceManagerViewModel {
 
     @discardableResult
     func observeCanonicalRoots(_ workspace: WorkspaceModel, revisions: DomainRevisionState, publishesRoots: Bool = true) -> [String] {
-        let manifest = WorkspacePrimaryRootManifest(normalizedPaths: workspace.repoPaths.map { fileManager.workspaceRootIdentity(for: $0) })
+        let manifest = rootManifest(workspace.repoPaths)
         let previous = canonicalRootStateByWorkspaceID[workspace.id]
         guard revisions.workingRevision >= (previous?.revisions.workingRevision ?? 0),
               revisions.savedRevision >= (previous?.revisions.savedRevision ?? 0)
@@ -757,7 +764,7 @@ extension WorkspaceManagerViewModel {
             if let index = workspaceIndex(for: workspace.id), workspaces[index].repoPaths != projectedPaths {
                 workspaces[index].repoPaths = projectedPaths
             }
-            acceptRootReconciliationTarget(workspaceID: workspace.id, repoPaths: workspace.repoPaths)
+            acceptRootReconciliationTarget(workspaceID: workspace.id, manifest: manifest)
             if previous?.manifest != manifest {
                 requestRootReconciliation(workspaceID: workspace.id)
             }

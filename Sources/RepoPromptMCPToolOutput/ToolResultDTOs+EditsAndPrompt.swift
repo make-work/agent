@@ -742,7 +742,6 @@ package extension ToolResultDTOs {
         package let includeMetaPrompts: Bool?
         package let includeFileTree: Bool?
         package let fileTreeMode: String? // "auto"|"full"|"selected"|"none"|nil
-        package let codeMapUsage: String? // "auto"|"complete"|"selected"|"none"|nil
         package let gitInclusion: String? // "none"|"selected"|"complete"|nil
 
         private enum CodingKeys: String, CodingKey {
@@ -754,7 +753,6 @@ package extension ToolResultDTOs {
             case includeMetaPrompts = "include_meta_prompts"
             case includeFileTree = "include_file_tree"
             case fileTreeMode = "file_tree_mode"
-            case codeMapUsage = "codemap_usage"
             case gitInclusion = "git_inclusion"
         }
 
@@ -767,7 +765,6 @@ package extension ToolResultDTOs {
             includeMetaPrompts: Bool?,
             includeFileTree: Bool?,
             fileTreeMode: String?,
-            codeMapUsage: String?,
             gitInclusion: String?
         ) {
             self.preset = preset
@@ -778,7 +775,6 @@ package extension ToolResultDTOs {
             self.includeMetaPrompts = includeMetaPrompts
             self.includeFileTree = includeFileTree
             self.fileTreeMode = fileTreeMode
-            self.codeMapUsage = codeMapUsage
             self.gitInclusion = gitInclusion
         }
     }
@@ -808,28 +804,24 @@ package extension ToolResultDTOs {
 
     /// Summary of how selection would render under a copy preset
     struct CopyPresetProjectionSummaryDTO: Codable, Equatable {
-        package let codeMapUsage: String
         package let includesFiles: Bool
         package let totalTokens: Int
 
         private enum CodingKeys: String, CodingKey {
-            case codeMapUsage = "codemap_usage"
             case includesFiles = "includes_files"
             case totalTokens = "total_tokens"
         }
 
         package init(
-            codeMapUsage: String,
             includesFiles: Bool,
             totalTokens: Int
         ) {
-            self.codeMapUsage = codeMapUsage
             self.includesFiles = includesFiles
             self.totalTokens = totalTokens
         }
     }
 
-    // MARK: - Unified prompt + selection + context (codemaps-first)
+    // MARK: - Unified prompt + selection + context
 
     struct TokenAccountingDTO: Codable, Equatable {
         package let status: String
@@ -865,10 +857,8 @@ package extension ToolResultDTOs {
         package let meta: Int?
         package let git: Int?
         package let other: Int?
-        /// Token count from full files and slices (excludes codemaps)
+        /// Token count from full files and slices
         package let filesContent: Int?
-        /// Token count from codemaps only
-        package let codemaps: Int?
 
         package init(
             total: Int,
@@ -878,8 +868,7 @@ package extension ToolResultDTOs {
             meta: Int? = nil,
             git: Int? = nil,
             other: Int? = nil,
-            filesContent: Int? = nil,
-            codemaps: Int? = nil
+            filesContent: Int? = nil
         ) {
             self.total = total
             self.files = files
@@ -889,7 +878,6 @@ package extension ToolResultDTOs {
             self.git = git
             self.other = other
             self.filesContent = filesContent
-            self.codemaps = codemaps
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -901,7 +889,6 @@ package extension ToolResultDTOs {
             case git
             case other
             case filesContent = "files_content"
-            case codemaps
         }
     }
 
@@ -919,7 +906,6 @@ package extension ToolResultDTOs {
         // Configuration breakdown (what's included in the prompt)
         package let includesFiles: Bool?
         package let includesFileTree: Bool?
-        package let includesCodemaps: Bool?
         package let includesGitDiff: Bool?
         package let includesUserPrompt: Bool?
         package let includesMetaPrompts: Bool?
@@ -927,17 +913,12 @@ package extension ToolResultDTOs {
 
         // Detailed settings
         package let fileTreeMode: String? // "auto", "full", "selected", "none"
-        package let codeMapUsage: String? // "none", "auto", "complete", "selected"
         package let gitInclusion: String? // "none", "selected", "complete"
 
         // Token counts
         package let effectiveTokens: Int? // Tokens for the actual prompt being sent
         package let fullFilesTokens: Int? // Tokens if full files were included
 
-        // Codemap details (when codemaps are included)
-        package let codeMapFileCount: Int? // Number of files with codemaps
-        package let codeMapTokens: Int? // Tokens consumed by codemaps
-        package let codeMapFiles: [String]? // List of file paths with codemaps
 
         private enum CodingKeys: String, CodingKey {
             case prompt
@@ -947,19 +928,14 @@ package extension ToolResultDTOs {
             case chatMode = "chat_mode"
             case includesFiles = "includes_files"
             case includesFileTree = "includes_file_tree"
-            case includesCodemaps = "includes_codemaps"
             case includesGitDiff = "includes_git_diff"
             case includesUserPrompt = "includes_user_prompt"
             case includesMetaPrompts = "includes_meta_prompts"
             case includesStoredPrompts = "includes_stored_prompts"
             case fileTreeMode = "file_tree_mode"
-            case codeMapUsage = "codemap_usage"
             case gitInclusion = "git_inclusion"
             case effectiveTokens = "effective_tokens"
             case fullFilesTokens = "full_files_tokens"
-            case codeMapFileCount = "codemap_file_count"
-            case codeMapTokens = "codemap_tokens"
-            case codeMapFiles = "codemap_files"
         }
 
         package init(
@@ -970,19 +946,14 @@ package extension ToolResultDTOs {
             chatMode: String?,
             includesFiles: Bool?,
             includesFileTree: Bool?,
-            includesCodemaps: Bool?,
             includesGitDiff: Bool?,
             includesUserPrompt: Bool?,
             includesMetaPrompts: Bool?,
             includesStoredPrompts: Bool?,
             fileTreeMode: String?,
-            codeMapUsage: String?,
             gitInclusion: String?,
             effectiveTokens: Int?,
-            fullFilesTokens: Int?,
-            codeMapFileCount: Int?,
-            codeMapTokens: Int?,
-            codeMapFiles: [String]?
+            fullFilesTokens: Int?
         ) {
             self.prompt = prompt
             self.lines = lines
@@ -991,19 +962,14 @@ package extension ToolResultDTOs {
             self.chatMode = chatMode
             self.includesFiles = includesFiles
             self.includesFileTree = includesFileTree
-            self.includesCodemaps = includesCodemaps
             self.includesGitDiff = includesGitDiff
             self.includesUserPrompt = includesUserPrompt
             self.includesMetaPrompts = includesMetaPrompts
             self.includesStoredPrompts = includesStoredPrompts
             self.fileTreeMode = fileTreeMode
-            self.codeMapUsage = codeMapUsage
             self.gitInclusion = gitInclusion
             self.effectiveTokens = effectiveTokens
             self.fullFilesTokens = fullFilesTokens
-            self.codeMapFileCount = codeMapFileCount
-            self.codeMapTokens = codeMapTokens
-            self.codeMapFiles = codeMapFiles
         }
     }
 
@@ -1104,15 +1070,13 @@ package extension ToolResultDTOs {
         package let selection: SelectedFilesReply?
         /// When requested, raw content blocks (from selected files)
         package let fileBlocks: [String]?
-        /// When requested (default), the codemap aggregation + unmapped files
-        package let codeStructure: SelectedCodeStructureDTO?
         /// Optional selected file tree
         package let fileTree: FileTreeDTO?
-        /// Optional token stats (normalized/agent view - always includes codemaps)
+        /// Optional token stats
         package let tokenStats: TokenStats?
-        /// Token stats matching user's copy preset settings (codemaps may be disabled)
+        /// Token stats matching user's copy preset settings
         package let userTokenStats: TokenStats?
-        /// Explains why tokenStats and userTokenStats differ (e.g., codemap settings)
+        /// Explains why tokenStats and userTokenStats differ
         package let tokenStatsNote: String?
         /// Cache freshness and pending refresh state for token fields.
         package let tokenAccounting: TokenAccountingDTO?
@@ -1127,7 +1091,6 @@ package extension ToolResultDTOs {
             prompt: String,
             selection: SelectedFilesReply?,
             fileBlocks: [String]?,
-            codeStructure: SelectedCodeStructureDTO?,
             fileTree: FileTreeDTO?,
             tokenStats: TokenStats?,
             userTokenStats: TokenStats?,
@@ -1140,7 +1103,6 @@ package extension ToolResultDTOs {
             self.prompt = prompt
             self.selection = selection
             self.fileBlocks = fileBlocks
-            self.codeStructure = codeStructure
             self.fileTree = fileTree
             self.tokenStats = tokenStats
             self.userTokenStats = userTokenStats
@@ -1155,7 +1117,6 @@ package extension ToolResultDTOs {
             case prompt
             case selection
             case fileBlocks = "file_blocks"
-            case codeStructure = "code_structure"
             case fileTree = "file_tree"
             case tokenStats = "token_stats"
             case userTokenStats = "user_token_stats"
@@ -1169,7 +1130,7 @@ package extension ToolResultDTOs {
 }
 
 package extension ToolResultDTOs.TokenStats {
-    static func from(breakdown: TokenComponentBreakdown, files filesTokens: Int, content filesContentTokens: Int?, codemaps codemapsTokens: Int?) -> Self {
+    static func from(breakdown: TokenComponentBreakdown, files filesTokens: Int, content filesContentTokens: Int?) -> Self {
         let promptTokens = breakdown.promptDisplay
         let metaTokens = breakdown.instructions
         let treeTokens = breakdown.fileTree
@@ -1183,8 +1144,7 @@ package extension ToolResultDTOs.TokenStats {
             meta: metaTokens > 0 ? metaTokens : nil,
             git: gitTokens > 0 ? gitTokens : nil,
             other: otherTokens > 0 ? otherTokens : nil,
-            filesContent: filesContentTokens,
-            codemaps: codemapsTokens
+            filesContent: filesContentTokens
         )
     }
 }

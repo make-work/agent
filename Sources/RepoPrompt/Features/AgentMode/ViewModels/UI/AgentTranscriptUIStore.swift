@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
@@ -147,6 +148,9 @@ struct AgentTranscriptDisclosure: DynamicProperty {
 @MainActor
 final class AgentTranscriptUIStore: ObservableObject {
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    var screenUpdates = AgentWindowScreenUpdates()
+    /// Declared here so that `@Published` doesn't redraw by itself; its own publishers stay immediate.
+    nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
     @Published private(set) var snapshot: AgentTranscriptUISnapshot = .empty
 
     struct DisclosureKey: Hashable {
@@ -199,6 +203,7 @@ final class AgentTranscriptUIStore: ObservableObject {
                 ]
             )
         #endif
+        screenUpdates.redraw(objectWillChange)
         self.snapshot = snapshot
     }
 }

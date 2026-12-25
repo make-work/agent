@@ -4,6 +4,20 @@ package struct CLILaunchProfile: Equatable {
     package let commandName: String
     package let preferredBasenames: [String]
     package let supplementalSearchPaths: [String]
+
+    /// The installed executable's absolute path, or `nil`. Only checks directories; never starts a process.
+    package func installedCommand(environment: [String: String], additionalPaths: [String]? = nil) -> String? {
+        let resolved = CommandPathResolver.resolve(
+            commandName,
+            environment: environment,
+            additionalPaths: additionalPaths ?? supplementalSearchPaths,
+            preferredBasenames: preferredBasenames,
+            shellLookupMode: .disabled
+        )
+        // `resolve` echoes the bare command back when the search misses.
+        guard resolved.hasPrefix("/"), CommandPathResolver.launchability(of: resolved) == .launchable else { return nil }
+        return resolved
+    }
 }
 
 package enum CLILaunchProfiles {

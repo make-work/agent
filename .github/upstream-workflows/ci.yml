@@ -97,14 +97,14 @@ jobs:
           fi
 
   integration-products:
-    # Sentry/privacy stays blocking, after root build/static gates reject bad
+    # The native app build stays blocking, after root build/static gates reject bad
     # candidates, and runs in parallel with the root test shards.
     # Universal packaging/older-runtime smoke gate publication in release flows;
     # do not duplicate those expensive builds on every integration candidate.
     needs: [candidate, build-test-bundles, secret-scan]
     if: needs.candidate.outputs.docs_only != 'true'
     concurrency:
-      group: ci-sentry-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'main' || github.run_id }}
+      group: ci-app-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'main' || github.run_id }}
       cancel-in-progress: false
     uses: ./.github/workflows/ci-integration-products.yml
     with:
@@ -155,7 +155,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          key="$(python3 Scripts/ci_release_cache.py --sentry 0)"
+          key="$(python3 Scripts/ci_release_cache.py)"
           [[ "$key" =~ ^swiftpm-release-v2-[0-9a-f]{64}$ ]]
           echo "key=$key" >> "$GITHUB_OUTPUT"
 

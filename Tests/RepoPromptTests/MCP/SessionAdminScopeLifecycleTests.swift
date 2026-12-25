@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
@@ -8,6 +9,7 @@ import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptPersistence
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptTestSupport
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
@@ -1135,9 +1137,9 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
             // A test process is isolated from the user's real overseer state, never the app's path.
             XCTAssertTrue(locations.legacyDirectory.lastPathComponent.hasPrefix("RepoPromptCE-XCTest-Overseer-"))
             XCTAssertTrue(locations.databaseURL.path.hasPrefix(FileManager.default.temporaryDirectory.path))
-            XCTAssertFalse(locations.databaseURL.path.contains("RepoPrompt CE Debug"))
+            XCTAssertFalse(locations.databaseURL.path.contains(MCPFilesystemIdentity.current.applicationStateDirectoryName))
         #else
-            XCTAssertEqual(locations.legacyDirectory.lastPathComponent, "RepoPrompt CE")
+            XCTAssertEqual(locations.legacyDirectory.lastPathComponent, MCPFilesystemIdentity.current.applicationStateDirectoryName)
         #endif
         let legacyGrant = try grantScope(DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in }), to: UUID())
         let original = try JSONEncoder().encode(DelegationScopeDocument(scopes: [legacyGrant.grant]))
@@ -2477,13 +2479,20 @@ final class SessionAdminStructureTests: XCTestCase {
             laneCreator: UUID? = nil,
             live: Bool = true,
             state: DomainDelegationScopeTargetState = .idle,
-            worktrees: Set<String> = []
+            worktrees: Set<String> = [],
+            canPrepareWriter: Bool = false
         ) {
             sessions[id] = DelegationSessionProvenance(
                 sessionID: id, workspaceID: workspace, parentSessionID: parent, createdByOverseerSessionID: laneCreator,
                 organizationalParentID: org, delegationScopeID: scope, isLive: live, worktreeCount: worktrees.count,
-                boundWorktreeIDs: worktrees, runState: state
+                boundWorktreeIDs: worktrees, runState: state, canPrepareRuntimeWriter: canPrepareWriter
             )
+        }
+
+        /// Shown in two windows with agreeing saved identity and no writer yet.
+        func addReplicatedPreparable(_ id: UUID, parent: UUID?, org: UUID? = nil) {
+            add(id, parent: parent, org: org, canPrepareWriter: true)
+            resolutionStates[id] = .replicated
         }
 
         func provenance(for sessionID: UUID) -> DelegationSessionProvenance? {
@@ -3007,6 +3016,56 @@ final class SessionAdminStructureTests: XCTestCase {
         XCTAssertEqual(fixture.structure.added, [Pair(observer: overseer, target: a)])
     }
 
+    /// Admission accepts a session shown in two windows when its writer can still be prepared. The
+    /// check inside the Add applies the same rule, so it neither reports a false revocation nor stops
+    /// the targets after it.
+    func testLinkAcceptsAReplicatedPreparableTargetAndContinuesTheBatch() async throws {
+        let fixture = Fixture()
+        let overseer = UUID(), replicated = UUID(), ordinary = UUID()
+        fixture.provenance.add(overseer, parent: nil)
+        fixture.provenance.addReplicatedPreparable(replicated, parent: overseer)
+        fixture.provenance.add(ordinary, parent: overseer)
+        try fixture.grant(overseer)
+
+        let reply = try await fixture.value(.adminLink, caller: overseer, targets: [replicated, ordinary])
+
+        XCTAssertEqual(items(reply)[replicated.uuidString]?["result"], .string("linked"))
+        XCTAssertEqual(items(reply)[ordinary.uuidString]?["result"], .string("linked"))
+        XCTAssertEqual(fixture.structure.added, [
+            Pair(observer: overseer, target: replicated), Pair(observer: overseer, target: ordinary)
+        ])
+    }
+
+    /// The wider owner rule never outlives authority: a real revocation or a target leaving the scope
+    /// during the Add still refuses it and every target after it.
+    func testLinkToAReplicatedPreparableTargetStillStopsWhenAuthorityEnds() async throws {
+        for revokeScope in [true, false] {
+            let fixture = Fixture()
+            let overseer = UUID(), replicated = UUID(), ordinary = UUID(), outside = UUID()
+            fixture.provenance.add(overseer, parent: nil)
+            fixture.provenance.addReplicatedPreparable(replicated, parent: overseer)
+            fixture.provenance.add(ordinary, parent: overseer)
+            fixture.provenance.add(outside, parent: nil)
+            let scope = try fixture.grant(overseer)
+            var addAttempts = 0
+            fixture.structure.onAddLink = {
+                addAttempts += 1
+                if revokeScope {
+                    fixture.runtime.revoke(scopeID: scope.id)
+                } else {
+                    fixture.provenance.addReplicatedPreparable(replicated, parent: overseer, org: outside)
+                }
+            }
+
+            let reply = try await fixture.value(.adminLink, caller: overseer, targets: [replicated, ordinary])
+
+            XCTAssertEqual(items(reply)[replicated.uuidString]?["code"], .string("scope_revoked"))
+            XCTAssertEqual(items(reply)[ordinary.uuidString]?["code"], .string("scope_revoked"))
+            XCTAssertEqual(addAttempts, 1, "the batch stops, revokeScope=\(revokeScope)")
+            XCTAssertTrue(fixture.structure.added.isEmpty)
+        }
+    }
+
     // MARK: - Re-parent and adopt (S9)
 
     func testReparentMovesOnlyOrganizationalPlacementWithinTheScope() async throws {
@@ -3417,6 +3476,32 @@ final class SessionAdminStructureTests: XCTestCase {
             XCTAssertTrue(fixture.structure.forkCalls.isEmpty)
             XCTAssertTrue(fixture.structure.placements.isEmpty)
             XCTAssertNil(fixture.provenance.sessions[fixture.structure.nextFork])
+        }
+    }
+
+    func testForkAcceptsAReplicatedPreparableSourceOnlyWhileTheScopeIsLive() async throws {
+        for revokeScope in [false, true] {
+            let fixture = Fixture()
+            let overseer = UUID(), source = UUID()
+            fixture.provenance.add(overseer, parent: nil)
+            fixture.provenance.addReplicatedPreparable(source, parent: overseer)
+            let scope = try fixture.grant(overseer)
+            if revokeScope {
+                fixture.structure.onForkPreparation = { fixture.runtime.revoke(scopeID: scope.id) }
+            }
+
+            let result = try await fixture.value(.adminFork, caller: overseer, targets: [source], key: "fork-replicated")
+
+            if revokeScope {
+                XCTAssertEqual(items(result)[source.uuidString]?["code"], .string("scope_revoked"))
+                XCTAssertTrue(fixture.structure.forkCalls.isEmpty)
+                XCTAssertTrue(fixture.structure.placements.isEmpty)
+            } else {
+                XCTAssertEqual(result["forked_session_id"], .string(fixture.structure.nextFork.uuidString))
+                XCTAssertEqual(result["joined_scope"], .bool(true))
+                XCTAssertEqual(fixture.structure.forkCalls, [source])
+                XCTAssertEqual(fixture.structure.placements.single?.scope, scope.id)
+            }
         }
     }
 
@@ -5518,6 +5603,8 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         var stoppedLinkIDs: [UUID] = []
         /// Links whose stop fails (and stays live), for partial-commit witnesses.
         var failingLinkIDs: Set<UUID> = []
+        var failure = AgentMonitorStopOutcome.failed(message: "injected stop failure")
+        var unsaved: [AgentSessionOversightIntent] = []
         /// Runs after each stop completes (the stop's suspension), before the next step.
         var afterStop: (@MainActor (DomainAgentSessionLinkInventoryItem) -> Void)?
 
@@ -5533,12 +5620,16 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             (live, persisted)
         }
 
+        func unsavedRemovals(touching sessionID: UUID) async -> [AgentSessionOversightIntent] {
+            unsaved.filter { $0.touches(sessionID: sessionID) }
+        }
+
         func stopLink(
             _ item: DomainAgentSessionLinkInventoryItem,
             isStillAuthorized: @escaping @MainActor () -> Bool
         ) async -> AgentMonitorStopOutcome {
             guard isStillAuthorized() else { return .failed(message: "authority ended") }
-            if failingLinkIDs.contains(item.linkID) { return .failed(message: "injected stop failure") }
+            if failingLinkIDs.contains(item.linkID) { return failure }
             stoppedLinkIDs.append(item.linkID)
             live.removeAll { $0.linkID == item.linkID }
             persisted.removeAll { $0.observerSessionID == item.observerSessionID && $0.targetSessionID == item.targetSessionID }
@@ -7251,12 +7342,15 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
     }
 
     func testRetireUnlinkFailurePreservesArchiveOutcome() async throws {
-        for alreadyArchived in [false, true] {
+        // An unsaved unlink has already ended the live link, so it counts as a committed change.
+        for (alreadyArchived, unsaved) in [(false, false), (true, false), (true, true)] {
             let fixture = Fixture()
             let lane = fixture.member("Lane", archived: alreadyArchived)
             fixture.links.link(fixture.member("Peer"), lane)
             let failingLink = try XCTUnwrap(fixture.links.live.single?.linkID)
             fixture.links.failingLinkIDs = [failingLink]
+            if unsaved { fixture.links.failure = .stoppedNotSaved }
+            let committed = !alreadyArchived || unsaved
             try fixture.grant([.observe, .organize, .restructure])
             let args: [String: Value] = [
                 "op": .string("retire"), "session_id": .string(lane.uuidString),
@@ -7270,12 +7364,12 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             ])
             let applied = try XCTUnwrap(status["applied_result"]?.objectValue)
             let row = try XCTUnwrap(applied["items"]?.arrayValue?.single?.objectValue)
-            let expected: Value = .string(alreadyArchived ? "not_applied" : "partial")
+            let expected: Value = .string(committed ? "partial" : "not_applied")
             XCTAssertEqual(status["confirmation_state"], .string("consumed"))
             XCTAssertEqual(status["result"], expected)
             XCTAssertEqual(applied["result"], expected)
             XCTAssertEqual(applied["changed_count"], .int(0))
-            XCTAssertEqual(applied["committed_changes"] == .bool(true), !alreadyArchived)
+            XCTAssertEqual(applied["committed_changes"] == .bool(true), committed)
             XCTAssertEqual(row["status"], .string("failed"))
             XCTAssertEqual(row["reason"], .string("unlink_failed"))
             XCTAssertEqual(row["archived"], .bool(true))
@@ -7397,6 +7491,27 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         let finished = try await fixture.call(fresh)
         XCTAssertEqual(items(finished)[a.uuidString], "changed")
         XCTAssertTrue(fixture.links.live.isEmpty)
+    }
+
+    /// The first release ended the link, so a second one finds nothing live. It must still not claim
+    /// success while the removal is unsaved.
+    func testRepeatedReleaseReportsFailureUntilTheRemovalIsSaved() async throws {
+        let fixture = Fixture()
+        let a = fixture.member("A")
+        let b = fixture.member("B")
+        fixture.links.unsaved = [AgentSessionOversightIntent(observerSessionID: b, targetSessionID: a)]
+        try fixture.grant([.observe, .organize, .restructure])
+        var args: [String: Value] = [
+            "op": .string("release"), "session_id": .string(a.uuidString), "idempotency_key": .string("release-unsaved")
+        ]
+
+        let whileUnsaved = try await fixture.call(args)
+        XCTAssertEqual(items(whileUnsaved)[a.uuidString], "failed")
+
+        fixture.links.unsaved = []
+        args["idempotency_key"] = .string("release-saved")
+        let afterSave = try await fixture.call(args)
+        XCTAssertEqual(items(afterSave)[a.uuidString], "unchanged")
     }
 
     func testReleaseUnlinksOnlyAmongMembersAndRetireReportsRunningWithoutControl() async throws {
@@ -9332,6 +9447,8 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 var currentAtDispatch = false
                 runtime.test_beforeRoutineIdleFollowUpStart = { candidate, _ in
                     XCTAssertTrue(candidate === session)
+                    // The start itself does this next, before the attempt takes its baseline.
+                    runtime.scope?.observation.catchUpDerivedTranscriptIfNeeded(for: candidate, reason: .liveMutation)
                     let protection = AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: candidate)
                     currentAtDispatch = AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(for: candidate, projectionProtection: protection)
                     XCTAssertEqual(candidate.transcript.turns.last?.conclusionActivityID, laterOrdinary.id)
@@ -9784,7 +9901,428 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         }
     }
 
-    func testCommandCenterHumanCreationAndExistingSendLeaveRegularPresentationUnchanged() async throws {
+    private func verifyPendingChildWithdrawal(
+        reader: AgentWindowSessionProjection, owner: AgentSessionRuntimeStore.Writer,
+        actions: AgentWindowSessionActions, window: WindowState
+    ) async throws {
+        let store = window.agentModeViewModel.ui.sharedSession
+        let original = store.resolveActions
+        let session = owner.session
+        let savedDraft = session.draftText
+        var producer: AgentComposerStartCancellation?
+        defer {
+            store.resolveActions = original
+            producer?.releaseProducer()
+        }
+        // Keep a real start claimed without allowing the provider to begin. The reader handles
+        // acceptance and the normal Stop path owns withdrawal and restoration.
+        store.resolveActions = { identity, tabID in
+            guard identity == owner.identity, tabID == session.tabID else { return nil }
+            return AgentWindowSessionActions(submit: { text, editor in
+                guard let editor, editor.isCurrent(for: session),
+                      let command = try? owner.admitCommand().get(),
+                      let target = owner.scope.submissions.programmaticTarget(command)
+                else { return .blocked(message: "Missing start target") }
+                let attempt = AgentComposerSubmitAttempt(
+                    id: UUID(), target: target, inputRevision: 0, noticeRevision: 0,
+                    rawDraftSnapshot: text, draftOrigin: .peerWindow
+                )
+                guard case let .claimed(claim) = owner.scope.submissions.claim(attempt, command: command)
+                else { return .blocked(message: "Start could not claim the writer") }
+                claim.cancellation.peerInput = editor
+                claim.cancellation.admitProducer()
+                producer = claim.cancellation
+                owner.scope.submissions.release(claim)
+                return .submitted
+            }, stop: actions.stop)
+        }
+        reader.draft.text = "Unsent turn"
+        let submitted = await reader.send(reader.draft.text)
+        store.resolveActions = original
+        XCTAssertEqual(submitted, .submitted)
+        XCTAssertTrue(reader.draft.text.isEmpty)
+        let pending = try XCTUnwrap(producer)
+        try await AsyncTestWait.waitUntil("Stop can withdraw the pending turn") {
+            reader.transcript.snapshot?.turn.cancellation.expectedPendingComposerAttemptID == pending.attemptID
+        }
+        reader.draft.text = "Follow up after handoff"
+        let target = try XCTUnwrap(reader.transcript.snapshot?.turn.cancellation)
+        let stopped = await reader.stop(target)
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(pending.isWithdrawn)
+        XCTAssertEqual(reader.draft.text, "Unsent turn\nFollow up after handoff")
+        XCTAssertEqual(session.draftText, savedDraft)
+    }
+
+    func testLiveSubagentChildHostInteractionSendStopQuestionAndAutoHandoff() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            let controller = MonitorFakeNativeController()
+            await controller.setSupportsCooperativeSteering(true)
+            let fixture = try await LoadedWindowFixture.make(activeID: UUID(), parentID: nil)
+            addTeardownBlock { @MainActor in await fixture.cleanup() }
+            _ = try await fixture.persistActiveCarriers()
+            let window = fixture.window
+            let vm = window.agentModeViewModel
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            XCTAssertTrue(adopted)
+            let parentHost = vm.runtimeHost
+            let parentActivation = try XCTUnwrap(parentHost.workspaceActivation)
+            let parentTabID = try XCTUnwrap(window.promptManager.activeComposeTabID)
+            let settings = window.apiSettingsViewModel
+            let connected = settings.isClaudeCodeConnected, cli = settings.claudeCodeCLIStatus
+            defer {
+                settings.isClaudeCodeConnected = connected
+                settings.test_setClaudeCodeCLIStatus(cli)
+            }
+            settings.isClaudeCodeConnected = true
+            settings.test_setClaudeCodeCLIStatus(.binaryPresent)
+
+            let parentSessionID = try XCTUnwrap(workspace.composeTabs.first(where: { $0.id == parentTabID })?.activeAgentSessionID)
+
+            // Compose a genuine independent child AgentSessionRuntimeHost (retainedChildSessionID == childID, savedCarrierSessionID == nil).
+            let allocation = AgentSessionCreationClaim(workspaceID: workspace.id)
+            let childID = allocation.sessionID
+            let routeResources = try XCTUnwrap(parentHost.route.makeChildExecutionRoute())
+            let executionLease = try XCTUnwrap(routeResources.owner.acquire(.execution))
+            let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
+                FileManager.default.temporaryDirectory.path
+            }
+            let diagnostics = AppAgentSessionLinkCatalogEventSink()
+            let perf = AppAgentModePerfRecorder()
+            let childHost = AgentSessionRuntimeHost(
+                route: routeResources.owner.route,
+                executionRouteLease: executionLease,
+                workspacePath: paths.sessionWorkspacePath,
+                runtimeWorkspacePaths: paths.codexRuntimeWorkspacePaths,
+                connectionPolicyInstaller: AgentSessionRuntimeHost.defaultConnectionPolicyInstaller,
+                modelRouterSettingsStore: parentHost.modelRouterSettingsStore,
+                catalogDiagnosticsSink: diagnostics,
+                perfRecorder: perf,
+                providerResources: parentHost.providerResources,
+                claudeControllerFactory: { _, _, _, _ in controller }
+            )
+            await routeResources.owner.requestTerminalDisposal()
+            addTeardownBlock { @MainActor in
+                if !childHost.scope.hasReleasedWriterClaims {
+                    let drain = childHost.beginAuthorizedRetirement()
+                    _ = await drain.wait(until: .now.advanced(by: .seconds(5)))
+                }
+            }
+
+            let childActivation = try await parentActivation.makeChildActivation(
+                routeID: childHost.routeID, workspace: workspace, childSessionID: childID
+            )
+            let storage = AgentSessionStorageInputs(
+                workspaceID: workspace.id,
+                workspaceWithID: { $0 == workspace.id ? workspace : nil },
+                displayName: { _ in "Live Subagent" },
+                isSuppressed: { false },
+                attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
+            )
+            let canonical = AgentSessionPersistenceRuntime.CanonicalStorage(workspaceID: workspace.id) { id in
+                guard let snapshot = await childActivation.authority.canonicalWorkspaceSnapshot(id),
+                      snapshot.document.workspaceID == id, snapshot.health != .removed else { return nil }
+                return try? WorkspaceModel.sessionWorkspace(from: snapshot.document)
+            }
+            childHost.scope.persistence.composition = storage.persistenceComposition(scope: childHost.scope, canonicalStorage: canonical)
+            try await childHost.installWorkspaceActivation(
+                childActivation, attachmentWorkspaceDirectory: FileManager.default.temporaryDirectory,
+                suppressesAttachmentPersistence: false
+            )
+            try await childActivation.retainHostFileResources(rootIDs: [])
+            try childHost.installHostRunExecution(
+                sessionTitle: { _ in "Live Subagent" },
+                settings: parentHost.modelRouterSettingsStore,
+                perf: perf,
+                diagnostics: diagnostics
+            )
+            try await childHost.registerHostCatalog(service: routeResources.transport)
+            childHost.scope.retainExecutableHost()
+
+            let creation = try await AgentHostSessionCreation.publish(
+                on: childHost,
+                allocation: allocation,
+                kind: .child(parentID: parentSessionID),
+                name: "Live Subagent",
+                connectionID: nil,
+                validateSource: { true },
+                sourceIsCurrent: { true },
+                provesSource: { _ in true }
+            )
+            let childSession = creation.command.writer.session
+            childSession.selectedAgent = .claudeCode
+            childSession.selectedModelRaw = "claude-opus-4-6"
+            childSession.selectedClaudeEffortRaw = "high"
+            let committed = try await creation.commitConfiguredCreation()
+            let childWriter = committed.writer
+            let childTabID = childSession.tabID
+            await controller.installOwnedRouteConnector { receipt in
+                _ = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: childTabID)
+            }
+
+            // Refresh the window's workspace projection so the newly published subagent tab is visible in the sidebar.
+            let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+            let refreshed = await bridge.refreshForAgentAdmission()
+            XCTAssertTrue(refreshed)
+            let updatedWorkspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            XCTAssertTrue(updatedWorkspace.composeTabs.contains { $0.id == childTabID && $0.activeAgentSessionID == childID })
+
+            // Verify live headless actions resolve for the independent child host with no peer window to reveal.
+            let liveActions = try XCTUnwrap(AgentWindowSessionActions.live(childWriter.identity, tabID: childTabID))
+            XCTAssertNil(liveActions.reveal)
+
+            // Mark the subagent as actively running and click it from the sidebar.
+            let initialRunID = UUID()
+            childSession.installRunID(initialRunID)
+            childSession.runState = .running
+            childHost.scope.presentation.runStateChanged(childSession)
+
+            vm.setAgentModeActive(true)
+            let sidebar = AgentSidebarActiveRowActions()
+            sidebar.bind(agentModeVM: vm, promptManager: window.promptManager)
+            let childRow = try XCTUnwrap(vm.agentChatsSidebarSessions(for: updatedWorkspace.composeTabs).first { $0.tabID == childTabID })
+            sidebar.select(.init(
+                session: childRow, workspaceID: workspace.id, isActive: false, runState: .running,
+                attentionRunState: nil, oversight: .none, isSelected: false, showsSelectionPresentation: false,
+                isInteractionEnabled: true, commandProgressKind: nil
+            ))
+            try await AsyncTestWait.waitUntil("clicking running subagent opens it in-pane") {
+                vm.ui.sharedSession.current?.tabID == childTabID
+            }
+            XCTAssertNil(vm.ui.runningSessionTranscript.transcript, "Running subagent must not open the read-only modal sheet")
+            XCTAssertEqual(window.promptManager.activeComposeTabID, childTabID)
+            XCTAssertNil(vm.sessions[childTabID], "Opening the subagent in-pane must preserve the single writer")
+
+            let projection = try XCTUnwrap(vm.ui.sharedSession.current)
+            XCTAssertTrue(projection.isRetainedSession)
+            XCTAssertTrue(projection.isSubagent)
+            XCTAssertTrue(projection.canSend)
+            XCTAssertEqual(projection.transcript.snapshot?.providerDisplayName, AgentProviderKind.claudeCode.displayName)
+            XCTAssertEqual(projection.transcript.snapshot?.effortDisplayName, "High")
+            XCTAssertEqual(projection.transcript.snapshot?.runState, .running)
+            let originalTurn = try XCTUnwrap(projection.transcript.snapshot?.turn)
+            let resolver = vm.ui.sharedSession.resolveActions
+            vm.ui.sharedSession.resolveActions = { _, _ in nil }
+            let refused = await projection.stop(originalTurn.cancellation)
+            vm.ui.sharedSession.resolveActions = resolver
+            XCTAssertFalse(refused, "A denied resolver must never fall through to the child host")
+            XCTAssertEqual(childSession.runID, initialRunID)
+            projection.draft.text = "Only in this window"
+
+            // Switching away detaches the projection without disturbing the child host's independent lifetime.
+            await window.promptManager.switchComposeTab(parentTabID)
+            XCTAssertNil(vm.ui.sharedSession.current)
+            XCTAssertTrue(childWriter.isCurrent)
+            XCTAssertFalse(childHost.scope.isRetiring)
+            XCTAssertEqual(childSession.runState, .running)
+
+            // Switch back to the subagent tab and answer a pending ask_user question in-pane.
+            await window.promptManager.switchComposeTab(childTabID)
+            let reopened = try XCTUnwrap(vm.ui.sharedSession.current)
+            XCTAssertEqual(reopened.tabID, childTabID)
+            XCTAssertEqual(reopened.draft.text, "Only in this window")
+            /// Reusing a provider request number after a reconnect creates a different Stop target.
+            func pendingQuestion(generation: UInt64) -> AgentRequestUserInputRequest {
+                AgentRequestUserInputRequest(
+                    receipt: .fixture(.int(9), generation: generation), method: "item/tool/requestUserInput",
+                    threadID: "t", turnID: "t", itemID: "i", questions: []
+                )
+            }
+            childSession.pendingUserInputRequest = pendingQuestion(generation: 1)
+            let obsoleteQuestion = AgentSharedTurnTarget(childSession).cancellation
+            childSession.pendingUserInputRequest = pendingQuestion(generation: 2)
+            let stoppedReplacement = await reopened.stop(obsoleteQuestion)
+            XCTAssertFalse(stoppedReplacement)
+            XCTAssertEqual(childSession.pendingUserInputRequest?.receipt, pendingQuestion(generation: 2).receipt)
+            childSession.pendingUserInputRequest = nil
+            let detachedStop = await projection.stop(originalTurn.cancellation)
+            XCTAssertFalse(detachedStop)
+            XCTAssertEqual(childSession.runID, initialRunID)
+
+            let question = AgentAskUserQuestion(
+                id: "q1",
+                header: "Confirm",
+                question: "Proceed with subagent patch?",
+                options: [
+                    AgentAskUserOption(label: "Test", description: "Run tests"),
+                    AgentAskUserOption(label: "Review", description: "Review changes")
+                ],
+                allowsMultiple: true,
+                allowsCustom: false
+            )
+            let askInteraction = AgentAskUserInteraction(
+                id: UUID(),
+                title: "Subagent Question",
+                context: nil,
+                timeoutSeconds: 30,
+                askedAt: Date(),
+                questions: [question]
+            )
+            let childInteractions = try XCTUnwrap(childHost.scope.installedInteractions)
+            let askTask = Task { @MainActor in
+                try await childInteractions.askUser(command: committed, interaction: askInteraction)
+            }
+            defer { askTask.cancel() }
+            try await AsyncTestWait.waitUntil("pending question surfaces in-pane") {
+                if case let .askUser(pending) = reopened.transcript.snapshot?.pendingInteraction {
+                    return pending.interaction.id == askInteraction.id && reopened.transcript.snapshot?.runState == .waitingForQuestion
+                }
+                return false
+            }
+            // Every route lookup scans all windows, so typing must not cause one.
+            var routeLookups = 0
+            vm.ui.sharedSession.resolveActions = { identity, tabID in
+                routeLookups += 1
+                return resolver?(identity, tabID)
+            }
+            defer { vm.ui.sharedSession.resolveActions = resolver }
+            reopened.updateAskUserQuestionIndex(interactionID: askInteraction.id, index: 0)
+            reopened.noteAskUserCardActivity(interactionID: askInteraction.id)
+            reopened.updateAskUserDraft(
+                interactionID: askInteraction.id,
+                questionID: "q1",
+                draft: AgentAskUserDraft(selectedOptionLabels: ["Test"], customResponse: "")
+            )
+            // No event-loop turn between edits. The next edit must start with the first selection.
+            var second = try XCTUnwrap(reopened.latestAnswer(interactionID: askInteraction.id, questionID: "q1"))
+            second.selectedOptionLabels.append("Review")
+            reopened.updateAskUserDraft(interactionID: askInteraction.id, questionID: "q1", draft: second)
+            guard case let .askUser(answer)? = reopened.transcript.snapshot?.pendingInteraction else {
+                return XCTFail("Expected immediate answer feedback")
+            }
+            XCTAssertEqual(answer.draftsByQuestionID["q1"]?.selectedOptionLabels, ["Test", "Review"])
+            XCTAssertNil(reopened.latestAnswer(interactionID: UUID(), questionID: "q1"))
+            XCTAssertEqual(routeLookups, 0)
+            reopened.resolveAskUserResponse(interactionID: askInteraction.id, skipAll: false)
+            XCTAssertGreaterThan(routeLookups, 0, "Submitting must still check the route")
+            vm.ui.sharedSession.resolveActions = resolver
+            let askResponse = try await askTask.value
+            XCTAssertFalse(askResponse.skipped)
+            XCTAssertFalse(askResponse.timedOut)
+            XCTAssertEqual(askResponse.answersByQuestionID["q1"]?.selectedOptions, ["Test", "Review"])
+
+            // Clear the synthetic run ID and send a real turn through the child host's submission pipeline.
+            _ = childSession.clearRunID(ifCurrent: initialRunID)
+            childSession.runState = .completed
+            // Hold prepared-oversight preparation briefly so we can send & stop before automatic handoff.
+            WindowStatesManager.shared.beginPreparedOversightPreparation(childID)
+            var endedPreparation = false
+            defer {
+                if !endedPreparation {
+                    WindowStatesManager.shared.endPreparedOversightPreparation(childID)
+                }
+            }
+            let staleSend = await reopened.send("late steer", expected: originalTurn)
+            guard case .blocked = staleSend else { return XCTFail("A finished run must reject stale steering") }
+            childSession.pendingHandoff.providerSwitchDelivery = .ready
+            let handoff = await reopened.send("premature provider handoff")
+            childSession.pendingHandoff.providerSwitchDelivery = nil
+            XCTAssertEqual(handoff, .blocked(message: AgentSessionLinkSendFailure.providerHandoverNeedsReview.message))
+            childSession.selectedAgent = .codexExec
+            let control = await reopened.send("/computer-use off")
+            childSession.selectedAgent = .claudeCode
+            guard case .blocked = control else { return XCTFail("Local controls must never reach a provider") }
+            XCTAssertFalse(childSession.items.contains { $0.text.contains("/computer-use off") })
+            XCTAssertEqual(reopened.draft.text, "Only in this window")
+            let sendResult = await reopened.send("start a fresh turn")
+            XCTAssertEqual(sendResult, .submitted)
+            try await AsyncTestWait.waitUntil("subagent turn dispatches through child host", timeout: 15) {
+                await controller.sentCount == 1
+            }
+            let sentMessages = await controller.sentMessages
+            XCTAssertTrue(sentMessages.first?.contains("start a fresh turn") == true)
+            XCTAssertNil(vm.sessions[childTabID])
+
+            try await AsyncTestWait.waitUntil("first turn is live and visible") {
+                childSession.runState.isActive && !childSession.claudeExpectedTurnIDs.isEmpty
+                    && reopened.transcript.snapshot?.turn == AgentSharedTurnTarget(childSession)
+            }
+            let active = try XCTUnwrap(reopened.transcript.snapshot?.turn)
+            let activeRunID = try XCTUnwrap(active.cancellation.expectedRunID)
+            let staleStop = await reopened.stop(originalTurn.cancellation)
+            XCTAssertFalse(staleStop)
+            XCTAssertEqual(childSession.runID, activeRunID)
+            // Stop between the claim and the workspace response must fence even an active steer.
+            var fenced = false
+            let observation = childHost.scope.presentation.transcriptChanges(for: childSession).sink {
+                guard !fenced, childSession.composerStartCancellation != nil else { return }
+                fenced = true
+                childSession.stopState.invalidateScheduledStarts()
+            }
+            let late = await reopened.send("discard this late steer", expected: active)
+            observation.cancel()
+            XCTAssertTrue(fenced)
+            guard case .blocked = late else { return XCTFail("A stopped steer must not publish a row") }
+            XCTAssertFalse(childSession.items.contains { $0.text.contains("discard this late steer") })
+            XCTAssertEqual(childSession.runID, activeRunID)
+            try await AsyncTestWait.waitUntil("reader receives the new Stop generation") {
+                reopened.transcript.snapshot?.turn == AgentSharedTurnTarget(childSession)
+            }
+            let steer = await reopened.send("steer live subagent", expected: reopened.transcript.snapshot?.turn)
+            XCTAssertEqual(steer, .submitted)
+            try await AsyncTestWait.waitUntil("second input reaches the same live provider", timeout: 15) {
+                await controller.sentCount == 2
+            }
+            let deliveries = await controller.sentDeliveries
+            let messages = await controller.sentMessages
+            XCTAssertEqual(deliveries, [.standard, .cooperativeNext])
+            XCTAssertTrue(messages.last?.contains("steer live subagent") == true)
+            XCTAssertEqual(childSession.runID, activeRunID)
+            XCTAssertNil(vm.sessions[childTabID])
+            // Stop returns accepted but undelivered steers to the window that typed them, in order.
+            childSession.draftText = "writer draft"
+            childSession.isMCPInstructionDispatchInProgress = true
+            for text in ["B", "C"] {
+                let queued = await reopened.send(text)
+                XCTAssertEqual(queued, .submitted)
+            }
+            XCTAssertEqual(childSession.pendingClaudeSteeringInstructions.map(\.draftText), ["B", "C"])
+            try await AsyncTestWait.waitUntil("reader follows the queued steers") {
+                reopened.transcript.snapshot?.turn == AgentSharedTurnTarget(childSession)
+            }
+            let stopTarget = try XCTUnwrap(reopened.transcript.snapshot?.turn.cancellation)
+            let stopped = await reopened.stop(stopTarget)
+            XCTAssertTrue(stopped)
+            childSession.isMCPInstructionDispatchInProgress = false
+            try await AsyncTestWait.waitUntil("subagent run settles after stop") {
+                !childSession.runState.isActive && childHost.scope.settlement(for: childSession).canJoinHostDrain
+            }
+            XCTAssertEqual(reopened.draft.text, "B\nC\nOnly in this window")
+            XCTAssertEqual(childSession.draftText, "writer draft")
+            childSession.draftText = ""
+
+            try await AsyncTestWait.waitUntil("reader sees settlement while preparation holds the writer") {
+                reopened.transcript.snapshot?.canHandOffToLocalTab == true
+            }
+            XCTAssertTrue(vm.ui.sharedSession.current === reopened)
+            // Releasing preparation must automatically move the tab onto the normal local host
+            // without adopting the pinned child host as the window's workspace runtimeHost.
+            try await verifyPendingChildWithdrawal(
+                reader: reopened, owner: childWriter, actions: liveActions, window: window
+            )
+            WindowStatesManager.shared.endPreparedOversightPreparation(childID)
+            endedPreparation = true
+            try await AsyncTestWait.waitUntil("idle child begins retiring after preparation ends") {
+                childHost.scope.isRetiring
+            }
+            try await AsyncTestWait.waitUntil("retiring child releases the sole writer") {
+                childHost.scope.hasReleasedWriterClaims
+            }
+            try await AsyncTestWait.waitUntil("selected tab acquires the exact local writer") {
+                vm.ui.sharedSession.current == nil && vm.sessions[childTabID]?.activeAgentSessionID == childID
+            }
+            try await AsyncTestWait.waitUntil("local session finishes loading") {
+                vm.sessions[childTabID]?.hasLoadedPersistedState == true
+                    && vm.activeSessionLoadInProgressTabID == nil
+            }
+            XCTAssertTrue(vm.sessions[childTabID]?.qualifiedRestorationReadiness.isAuthoritative == true)
+            XCTAssertTrue(vm.runtimeHost === parentHost, "Must never adopt a pinned child host as the window workspace host")
+            XCTAssertEqual(vm.draftRuntime.text(for: childTabID), "Unsent turn\nFollow up after handoff")
+        }
+    }
+
+    func testHumanSessionCreationAndExistingSendLeaveRegularPresentationUnchanged() async throws {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             var starts = 0
             let controller = MonitorFakeNativeController()
@@ -9815,7 +10353,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 reasoningEffortRaw: nil,
                 modelParameterSelections: []
             )
-            let created = try await vm.createHumanSessionWithoutActivation(sessionName: "CC human", selection: selection, expectedWorkspaceID: workspace.id)
+            let created = try await vm.createHumanSessionWithoutActivation(sessionName: "Human session", selection: selection, expectedWorkspaceID: workspace.id)
             guard case let .created(sessionID, tabID, binding) = created else { return XCTFail("Expected a proven first save, got \(created)") }
             let session = try XCTUnwrap(vm.sessions[tabID])
             XCTAssertEqual(session.selectedAgent.rawValue, selection.agentRaw)
@@ -9836,53 +10374,22 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertEqual(props.currentTabID, tabID)
             XCTAssertEqual(props.selectedAgent, session.selectedAgent)
             XCTAssertEqual(props.attachments.attachments, session.pendingFileAttachments)
-            XCTAssertEqual(props.autoEffortServiceName, vm.makeComposerProps().autoEffortServiceName)
             XCTAssertNil(props.stagedSlashCommand)
-            let endpoint = try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
-            let row = CommandCenterSessionRow(
-                sessionID: sessionID, workspaceID: workspace.id, tabID: tabID, name: "CC human",
-                provider: nil, attention: .idle, detail: nil, provenance: .live(endpoint, sequence: 0, observedAt: Date())
-            )
-            let settings = GlobalSettingsStore.shared
-            let priorGate = settings.experimentalCommandCenter()
-            defer { settings.setExperimentalCommandCenter(priorGate, commit: false) }
-            settings.setExperimentalCommandCenter(false, commit: false)
-            XCTAssertFalse(CommandCenterSubmissionHost.edit(row, .togglePin))
-            settings.setExperimentalCommandCenter(true, commit: false)
-            XCTAssertTrue(CommandCenterSubmissionHost.edit(row, .togglePin))
-            XCTAssertTrue(window.promptManager.currentComposeTabs.first { $0.id == tabID }?.isPinned == true)
-            XCTAssertTrue(CommandCenterSubmissionHost.edit(row, .rename("CC renamed")))
-            XCTAssertEqual(window.promptManager.currentComposeTabs.first { $0.id == tabID }?.name, "CC renamed")
-            let otherIncarnation = DomainAgentSessionLinkEndpointIdentity(
-                windowID: endpoint.windowID, workspaceID: endpoint.workspaceID,
-                tabID: endpoint.tabID, sessionID: endpoint.sessionID,
-                persistentBindingGeneration: endpoint.persistentBindingGeneration,
-                bindingTransitionGeneration: endpoint.bindingTransitionGeneration &+ 1
-            )
-            let staleBindingRow = CommandCenterSessionRow(
-                sessionID: sessionID, workspaceID: workspace.id, tabID: tabID, name: row.name,
-                provider: nil, attention: .idle, detail: nil, provenance: .live(otherIncarnation, sequence: 0, observedAt: Date())
-            )
-            XCTAssertFalse(CommandCenterSubmissionHost.canEdit(staleBindingRow))
-            XCTAssertFalse(CommandCenterSubmissionHost.edit(staleBindingRow, .rename("Must not rename another incarnation")))
-            XCTAssertEqual(window.promptManager.currentComposeTabs.first { $0.id == tabID }?.name, "CC renamed")
-            let staleRow = CommandCenterSessionRow(sessionID: sessionID, workspaceID: UUID(), tabID: tabID, name: "Wrong project", provider: nil, attention: .idle, detail: nil, provenance: row.provenance)
-            XCTAssertFalse(CommandCenterSubmissionHost.edit(staleRow, .rename("Must not rename")))
             XCTAssertEqual(starts, 0)
             XCTAssertEqual(vm.currentTabID, tab)
             let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tabID, session: session))
             XCTAssertEqual(target.expectedSourceAgentSessionID, sessionID)
             XCTAssertEqual(target.route, .existingAgentSession)
-            vm.storeDraftText(for: tabID, "CC actual human turn")
-            let sent = await vm.submitUserTurnCreatingSessionIfNeeded(text: "CC actual human turn", target: target, createAndActivateSessionTab: {
-                XCTFail("CC must never activate/create through Send")
+            vm.storeDraftText(for: tabID, "actual human turn")
+            let sent = await vm.submitUserTurnCreatingSessionIfNeeded(text: "actual human turn", target: target, createAndActivateSessionTab: {
+                XCTFail("Send to an existing session must never activate or create one")
                 return nil
             })
             guard sent == .submitted else { return XCTFail("The production submit refused the fake connected provider: \(sent)") }
             try await AsyncTestWait.waitUntil("one native message dispatch", timeout: 15) { await controller.sentCount == 1 }
             let messages = await controller.sentMessages
             XCTAssertEqual(messages.count, 1)
-            XCTAssertTrue(messages[0].contains("CC actual human turn"))
+            XCTAssertTrue(messages[0].contains("actual human turn"))
             XCTAssertEqual(starts, 1)
             XCTAssertEqual(window.promptManager.activeComposeTabID, tab)
             XCTAssertEqual(window.workspaceManager.activeWorkspaceID, workspace.id)
@@ -9891,23 +10398,22 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertEqual(vm.selectedModelRaw, initialModel)
             XCTAssertEqual(window.isCurrentlyFocused, focused)
             _ = await vm.cancelAgentRun(target: vm.makeRunCancelTarget(tabID: tabID, session: session))
-            // Exercise the real shared CC actions, not the compatibility model.send branch.
-            let ccStore = AgentComposerUIStore(props: AgentComposerProjection.props(vm: vm, subject: .tab(tabID)))
-            let actions = AgentComposerActions.make(vm: vm, subject: .tab(tabID), composerUI: ccStore, windowID: window.windowID)
-            actions.storeDraft(tabID, "rejected from CC", 0)
+            let composerStore = AgentComposerUIStore(props: AgentComposerProjection.props(vm: vm, subject: .tab(tabID)))
+            let actions = AgentComposerActions.make(vm: vm, subject: .tab(tabID), composerUI: composerStore, windowID: window.windowID)
+            actions.storeDraft(tabID, "rejected text", 0)
             let blockedTarget = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tabID, session: session))
-            let attempt = AgentComposerSubmitAttempt(id: UUID(), target: blockedTarget, inputRevision: 1, noticeRevision: 0, rawDraftSnapshot: "rejected from CC")
-            guard case let .accepted(submission) = actions.send(attempt, "rejected from CC") else {
+            let attempt = AgentComposerSubmitAttempt(id: UUID(), target: blockedTarget, inputRevision: 1, noticeRevision: 0, rawDraftSnapshot: "rejected text")
+            guard case let .accepted(submission) = actions.send(attempt, "rejected text") else {
                 return XCTFail("Exact inactive send refused")
             }
-            XCTAssertTrue(ccStore.hasPendingSubmission(tabID: tabID))
+            XCTAssertTrue(composerStore.hasPendingSubmission(tabID: tabID))
             XCTAssertFalse(vm.ui.composer.hasPendingSubmission(tabID: tab))
             actions.storeDraft(tabID, "newer typing", 0)
             window.apiSettingsViewModel.isClaudeCodeConnected = false
             let blocked = await submission.value
             guard case .blocked = blocked else { return XCTFail("Disconnected provider must reject before dispatch") }
-            XCTAssertEqual(vm.draftRuntime.text(for: tabID), "rejected from CC\nnewer typing")
-            XCTAssertFalse(ccStore.hasPendingSubmission(tabID: tabID))
+            XCTAssertEqual(vm.draftRuntime.text(for: tabID), "rejected text\nnewer typing")
+            XCTAssertFalse(composerStore.hasPendingSubmission(tabID: tabID))
             XCTAssertFalse(vm.ui.composer.hasPendingSubmission(tabID: tabID))
             XCTAssertFalse(session.isComposerSubmissionInFlight)
             XCTAssertEqual(vm.draftRuntime.text(for: tab), "regular foreground draft")
@@ -9916,84 +10422,77 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             window.apiSettingsViewModel.isClaudeCodeConnected = true
             let priorAutoEdit = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
             defer { ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(priorAutoEdit) }
-            var humanDraft = AgentComposerDraftState(text: "production host turn", agent: .claudeCode, model: selection.modelRaw)
-            humanDraft.autoEdit = true
+            let interactions = vm.interactionRuntime
+            @MainActor func createSession() async throws -> AgentTabSession {
+                let outcome = try await vm.createHumanSessionWithoutActivation(sessionName: nil, selection: selection, expectedWorkspaceID: workspace.id)
+                guard case let .created(id, _, binding) = outcome else {
+                    XCTFail("Expected a proven first save, got \(outcome)")
+                    throw CancellationError()
+                }
+                let owner = try XCTUnwrap(SessionAdminWindows.runtimeOwner(for: id))
+                XCTAssertFalse(owner.session.isMCPOriginated)
+                XCTAssertEqual(owner.session.restorationReadiness, .authoritative(binding, .freshBindingDurablyCreated))
+                return owner.session
+            }
+            @MainActor func submit(_ text: String, to session: AgentTabSession) async throws {
+                vm.storeDraftText(for: session.tabID, text)
+                let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: session.tabID, session: session))
+                let result = await vm.submitUserTurnCreatingSessionIfNeeded(text: text, target: target, createAndActivateSessionTab: { nil })
+                guard result == .submitted else { return XCTFail("Expected \(text) to be sent, got \(result)") }
+            }
+
             ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
+            let chosen = try await createSession()
+            let chosenWrite = try XCTUnwrap(interactions.setAutoEditEnabled(true, for: chosen))
+            let chosenCommitted = await chosenWrite.value
+            XCTAssertTrue(chosenCommitted)
             let attachment = fixture.directory.appendingPathComponent("deliberate.txt")
-            try Data("Command Center attachment".utf8).write(to: attachment)
-            let receipt = await CommandCenterSubmissionHost.coordinator().send(
-                target: .draft(projectID: workspace.id, draftID: humanDraft.id),
-                text: humanDraft.text,
-                windowID: window.windowID,
-                selection: selection,
-                attachments: [attachment],
-                draftConfiguration: humanDraft
-            )
-            XCTAssertEqual(receipt.outcome, .sent, receipt.message ?? "production host receipt")
-            let hostedID = try XCTUnwrap(receipt.sessionID)
-            let hosted = try XCTUnwrap(CommandCenterSubmissionHost.owner(hostedID))
-            XCTAssertTrue(hosted.session.autoEditEnabled)
-            XCTAssertTrue(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(), "An explicit draft choice becomes the default")
-            XCTAssertFalse(hosted.session.isMCPOriginated)
-            XCTAssertEqual(hosted.session.restorationReadiness, .authoritative(hosted.binding, .freshBindingDurablyCreated))
-            let firstTurn = try XCTUnwrap(hosted.session.items.first { $0.kind == .user })
+            try Data("Deliberate attachment".utf8).write(to: attachment)
+            var imported = false
+            await vm.attachFiles(tabID: chosen.tabID, urls: [attachment], completion: { imported = $0 }).value
+            XCTAssertTrue(imported)
+            try await submit("chosen turn", to: chosen)
+            XCTAssertTrue(chosen.autoEditEnabled)
+            XCTAssertTrue(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(), "An explicit choice becomes the default")
+            let firstTurn = try XCTUnwrap(chosen.items.first { $0.kind == .user })
             XCTAssertEqual(firstTurn.attachments.map(\.fileName), [attachment.lastPathComponent])
-            try await AsyncTestWait.waitUntil("production host native dispatch", timeout: 15) { await controller.sentCount == 2 }
+            try await AsyncTestWait.waitUntil("chosen session native dispatch", timeout: 15) { await controller.sentCount == 2 }
             XCTAssertEqual(vm.currentTabID, tab)
             XCTAssertEqual(window.promptManager.activeComposeTabID, tab)
-            _ = await vm.cancelAgentRun(target: vm.makeRunCancelTarget(tabID: hosted.session.tabID, session: hosted.session))
+            _ = await vm.cancelAgentRun(target: vm.makeRunCancelTarget(tabID: chosen.tabID, session: chosen))
 
-            // The draft exists before the user opts out. Creating its session must not undo that.
-            let untouchedDraft = AgentComposerDraftState(text: "untouched host turn", agent: .claudeCode, model: selection.modelRaw)
+            // Creating a session after the user opts out must not undo that.
             ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
-            let untouchedReceipt = await CommandCenterSubmissionHost.coordinator().send(
-                target: .draft(projectID: workspace.id, draftID: untouchedDraft.id),
-                text: untouchedDraft.text,
-                windowID: window.windowID,
-                selection: selection,
-                draftConfiguration: untouchedDraft
-            )
-            XCTAssertEqual(untouchedReceipt.outcome, .sent, untouchedReceipt.message ?? "untouched draft receipt")
-            let untouched = try XCTUnwrap(CommandCenterSubmissionHost.owner(XCTUnwrap(untouchedReceipt.sessionID)))
-            XCTAssertFalse(untouched.session.autoEditEnabled)
-            XCTAssertFalse(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(), "An untouched draft never writes the default")
-            try await AsyncTestWait.waitUntil("untouched draft native dispatch", timeout: 15) { await controller.sentCount == 3 }
-            _ = await vm.cancelAgentRun(target: vm.makeRunCancelTarget(tabID: untouched.session.tabID, session: untouched.session))
+            let untouched = try await createSession()
+            try await submit("untouched turn", to: untouched)
+            XCTAssertFalse(untouched.autoEditEnabled)
+            XCTAssertFalse(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(), "An untouched session never writes the default")
+            try await AsyncTestWait.waitUntil("untouched session native dispatch", timeout: 15) { await controller.sentCount == 3 }
+            _ = await vm.cancelAgentRun(target: vm.makeRunCancelTarget(tabID: untouched.tabID, session: untouched))
 
-            // Revoke the queued write's lease while its owner stays current. The turn must not run
-            // with edits unreviewed when the user asked for review.
+            // Revoke the queued write's lease while its owner stays current. The refusal must be reported.
             ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(true)
-            var reviewedDraft = AgentComposerDraftState(text: "must not dispatch", agent: .claudeCode, model: selection.modelRaw)
-            reviewedDraft.autoEdit = false
-            let interactions = vm.interactionRuntime
+            let reviewed = try await createSession()
             var revocations = 0
             interactions.test_beforeAutoEditWrite = {
                 revocations += 1
                 await interactions.approvalStore.cleanupWindowScopes(windowID: interactions.routeID, reason: "Revoke the queued write")
             }
             defer { interactions.test_beforeAutoEditWrite = nil }
-            let refusedReceipt = await CommandCenterSubmissionHost.coordinator().send(
-                target: .draft(projectID: workspace.id, draftID: reviewedDraft.id),
-                text: reviewedDraft.text,
-                windowID: window.windowID,
-                selection: selection,
-                draftConfiguration: reviewedDraft
-            )
+            let refusedWrite = try XCTUnwrap(interactions.setAutoEditEnabled(false, for: reviewed))
+            let refusedCommitted = await refusedWrite.value
             XCTAssertEqual(revocations, 1)
-            XCTAssertEqual(refusedReceipt.outcome, .creationIncomplete)
-            let refused = try XCTUnwrap(
-                CommandCenterSubmissionHost.owner(XCTUnwrap(refusedReceipt.sessionID)), "The session is kept and its owner is still current"
-            )
-            XCTAssertTrue(refused.session.items.isEmpty)
-            XCTAssertFalse(refused.session.runState.isActive)
-            XCTAssertTrue(refused.session.autoEditEnabled, "The refused choice was not applied")
+            XCTAssertFalse(refusedCommitted)
+            let reviewedID = try XCTUnwrap(reviewed.activeAgentSessionID)
+            XCTAssertTrue(SessionAdminWindows.runtimeOwner(for: reviewedID)?.session === reviewed, "The session is kept and its owner is still current")
+            XCTAssertTrue(reviewed.items.isEmpty)
+            XCTAssertFalse(reviewed.runState.isActive)
+            XCTAssertTrue(reviewed.autoEditEnabled, "The refused choice was not applied")
             XCTAssertTrue(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled())
-            let sentAfterRefusal = await controller.sentCount
-            XCTAssertEqual(sentAfterRefusal, 3)
         }
     }
 
-    func testCommandCenterConversationLoadsExactInactiveTabWithoutChangingRegularPresentation() async throws {
+    func testReadingAnInactiveTabsSavedConversationLeavesRegularPresentationUnchanged() async throws {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             let foregroundID = UUID(), targetID = UUID()
             var providerStarts = 0
@@ -10059,23 +10558,10 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let selectedModel = vm.selectedModelRaw
             let focus = window.isCurrentlyFocused
             let windows = WindowStatesManager.shared.allWindows.map(\.windowID)
-            let selectedRow = CommandCenterSessionRow(
-                sessionID: targetID, workspaceID: workspace.id, tabID: targetTab.id, name: "Selected",
-                provider: nil, attention: .saved, detail: nil, provenance: .saved(recordedAt: Date())
-            )
             let savedBytes = try Data(contentsOf: savedFile)
             XCTAssertNil(SessionAdminWindows.runtimeOwner(for: targetID))
-            let conversation = CommandCenterConversationModel(isEnabled: { true }, load: {
-                await CommandCenterConversationHost.load($0, isEnabled: { true }, workspaceStore: fixture.runtime.workspaceStore)
-            })
-            defer { conversation.stop() }
-            conversation.select(selectedRow)
-            try await AsyncTestWait.waitUntil("selected inactive conversation loaded", timeout: 10) {
-                !conversation.isLoading
-            }
-            XCTAssertNil(conversation.message)
-            XCTAssertTrue(try XCTUnwrap(conversation.snapshot).rows.contains { $0.text == "selected conversation" })
-            XCTAssertEqual(conversation.selectedID, selectedRow.id)
+            let saved = try await AgentSessionDataService.shared.readSavedConversation(id: targetID, for: workspace)
+            XCTAssertTrue(try XCTUnwrap(saved).buildConversationHistory().contains("selected conversation"))
             XCTAssertEqual(window.promptManager.activeComposeTabID, foregroundTab)
             XCTAssertEqual(window.workspaceManager.activeWorkspaceID, workspace.id)
             XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.count, 0)
@@ -10086,32 +10572,23 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertEqual(window.isCurrentlyFocused, focus)
             XCTAssertEqual(WindowStatesManager.shared.allWindows.map(\.windowID), windows)
             XCTAssertEqual(providerStarts, 0)
-            XCTAssertNil(conversation.snapshot?.windowID, "Saved history has no runtime action route")
             XCTAssertNil(vm.sessions[targetTab.id], "Browsing must not materialize the inactive session")
             XCTAssertNil(SessionAdminWindows.runtimeOwner(for: targetID))
             XCTAssertEqual(try Data(contentsOf: savedFile), savedBytes)
-            // A separate explicit owner activation may later make this session live. The
-            // conversation must then adopt that exact owner, never manufacture another.
+            // Only explicit activation makes this session live, with exactly one owner.
             _ = await vm.ensureSessionReady(tabID: targetTab.id, reconnectActiveProviders: false)
             let canonical = try XCTUnwrap(SessionAdminWindows.runtimeOwner(for: targetID))
-            conversation.refresh()
-            try await AsyncTestWait.waitUntil("saved conversation follows explicit live owner", timeout: 10) {
-                conversation.snapshot?.windowID == window.windowID
-            }
-            XCTAssertTrue(SessionAdminWindows.runtimeOwner(for: targetID)?.session === canonical.session)
             XCTAssertTrue(canonical.location.window === window)
             XCTAssertTrue(vm.sessions[targetTab.id] === canonical.session)
             canonical.session.appendItem(.assistant("background update", sequenceIndex: 10))
-            conversation.refresh()
-            XCTAssertTrue(try XCTUnwrap(conversation.snapshot).rows.contains { $0.text == "background update" })
             XCTAssertEqual(vm.ui.transcript.snapshot, foregroundSnapshot)
             XCTAssertEqual(window.promptManager.activeComposeTabID, foregroundTab)
             XCTAssertEqual(providerStarts, 0)
         }
     }
 
-    func testCommandCenterCensusWitnessesPreparedOwnerWithoutPresentationOrAuthority() async throws {
-        try await assertExactTargetFlow(placement: "historical", checksLookout: true)
+    func testPreparedOwnerStatusIsObservedWithoutPresentationOrAuthority() async throws {
+        try await assertExactTargetFlow(placement: "historical", checksObservedStatus: true)
     }
 
     func testLinkToInactiveSavedTabRequiresProofOfUnrelatedTemporaryWorkspaceAbsence() async throws {
@@ -10734,7 +11211,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         try await assertExactTargetFlow(placement: "historical", duringRun: "shutdown-active", longWatch: true)
     }
 
-    private func assertExactTargetFlow(placement: String, retirement: String = "revoke", checksConnectionChanges: Bool = false, duringRun: String? = nil, longWatch: Bool = false, terminalStatus: NativeAgentRuntimeTurnStatus = .completed, reconnectBeforeActivation: Bool = false, deferredFixturePublication: Bool = false, checksLookout: Bool = false) async throws {
+    private func assertExactTargetFlow(placement: String, retirement: String = "revoke", checksConnectionChanges: Bool = false, duringRun: String? = nil, longWatch: Bool = false, terminalStatus: NativeAgentRuntimeTurnStatus = .completed, reconnectBeforeActivation: Bool = false, deferredFixturePublication: Bool = false, checksObservedStatus: Bool = false) async throws {
         // This is the full-access OFF approval-card flow. Never inherit the machine's real setting.
         let previousFullAccess = OverseerGlobalAutoApprove.isEnabled
         OverseerGlobalAutoApprove.isEnabled = { false }
@@ -11145,17 +11622,12 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             } catch {
                 return XCTFail("Provider dispatch did not settle: starts=\(providerStarts), state=\(targetSession.runState), items=\(targetSession.items.map(\.text)), decisions=\(decisions)")
             }
-            var lookoutRows: [AgentSessionStatusCensus.Row] = []
-            let lookout = checksLookout ? AgentSessionStatusCensus.appCensus(isEnabled: { true }) : nil
-            defer { lookout?.stop() }
-            if let lookout {
+            if checksObservedStatus {
                 let startsBefore = providerStarts
-                lookout.start { lookoutRows = $0 }
-                lookout.refresh()
-                let witnessed = try XCTUnwrap(lookoutRows.first { $0.sample.candidate.sessionID == targetID })
-                XCTAssertEqual(witnessed.sample.status?.status, .running)
-                XCTAssertEqual(witnessed.sample.outcome, .running)
-                XCTAssertEqual(targetHost.routeID, witnessed.sample.candidate.windowID)
+                let candidate = try XCTUnwrap(manager.agentSessionLinkCandidates(includeLocation: false).first { $0.sessionID == targetID })
+                XCTAssertEqual(manager.agentSessionLinkStatusProjection(for: candidate)?.status, .running)
+                XCTAssertEqual(AgentModeViewModel.laneBoard(for: targetSession, blockers: [], subagentCounts: (0, 0)).runOutcome, .running)
+                XCTAssertEqual(targetHost.routeID, candidate.windowID)
                 XCTAssertEqual(providerStarts, startsBefore, "Looking never dispatches a provider")
                 XCTAssertEqual(manager.allWindows.map(\.windowID), windowIDsBefore)
                 XCTAssertEqual(targetFixture.window.promptManager.activeComposeTabID, selectedBefore)
@@ -11436,9 +11908,9 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 bridge.test_activeOverseeWatches == 0 && bridge.delegationScopes.test_activeOverseeContinuationCount == 0
             }
             XCTAssertEqual(decisions.count(where: { $0.contains(terminalNotice) }), 1)
-            if checksLookout {
-                try await AsyncTestWait.waitUntil("Lookout receives prepared-owner terminal status through settled signals", timeout: 5) {
-                    lookoutRows.contains { $0.sample.candidate.sessionID == targetID && $0.sample.outcome == .completed }
+            if checksObservedStatus {
+                try await AsyncTestWait.waitUntil("prepared owner reports its completed run", timeout: 5) {
+                    AgentModeViewModel.laneBoard(for: targetSession, blockers: [], subagentCounts: (0, 0)).runOutcome == .completed
                 }
                 XCTAssertEqual(providerStarts, 1)
                 XCTAssertEqual(manager.allWindows.map(\.windowID), windowIDsBefore)

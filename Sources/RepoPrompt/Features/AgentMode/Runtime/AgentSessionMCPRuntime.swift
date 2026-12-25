@@ -641,6 +641,11 @@ final class AgentSessionMCPRuntime {
         canonicalTerminalState: AgentSessionRunState?, canonicalProviderRunID: UUID?,
         canonicalFailureReason: AgentRunMCPSnapshot.FailureReason?, mayClearStaleMasks: Bool
     ) -> AgentRunMCPSnapshot {
+        // Every output of a running chat can ask for a snapshot, so its preview may trail by one
+        // refresh. Any other snapshot reports the current transcript.
+        if canonicalTerminalState == nil, session.runState != .running {
+            scope?.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+        }
         let interaction = canonicalTerminalState == nil ? mcpPendingInteraction(for: session) : nil
         let status: AgentRunMCPSnapshot.Status = {
             if let canonicalTerminalState {
@@ -740,7 +745,9 @@ final class AgentSessionMCPRuntime {
                     ?? AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: false)
                     ?? "Run failed without additional error details."
             case .cancelled:
-                return "Run cancelled."
+                // Only our own start-ended text explains a cancelled run; other errors are unrelated.
+                return AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: true)
+                    .flatMap(AgentRunStartEndReason.init(message:))?.message ?? "Run cancelled."
             default:
                 return nil
             }

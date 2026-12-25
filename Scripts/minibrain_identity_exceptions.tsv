@@ -4,10 +4,6 @@ bundle	Sources/RepoPrompt/App/CLI/CLISymlinkManager.swift	4	Bundle.main.url(forA
 bundle	Sources/RepoPrompt/App/MCPBackgroundModeCoordinator.swift	1	NSImage(named:	RepoPromptLogoNoBg_Monochrome
 bundle	Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator+WatchdogAndLiveness.swift	1	reasons.append(	repoprompt-mcp
 bundle	Sources/RepoPrompt/Infrastructure/MCP/ServerController.swift	1	Bundle.main.url(forAuxiliaryExecutable:	repoprompt-mcp
-bundle	Sources/RepoPrompt/Infrastructure/Telemetry/SentryTelemetryBootstrap.swift	1	Bundle.main.object(forInfoDictionaryKey:	RepoPromptSentryDSN
-bundle	Sources/RepoPrompt/Infrastructure/Telemetry/SentryTelemetryBootstrap.swift	1	options.add(inAppInclude:	RepoPrompt
-bundle	Sources/RepoPrompt/Infrastructure/Telemetry/SentryTelemetryBootstrap.swift	1	options.add(inAppInclude:	RepoPromptMCP
-bundle	Sources/RepoPrompt/Infrastructure/Telemetry/SentryTelemetryBootstrap.swift	1	options.add(inAppInclude:	RepoPromptShared
 bundle	Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift	1	Provenance(generatedFrom:	Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift
 bundle	Sources/RepoPromptMCPCore/MCPCLIProcess.swift	1	if invokedName ==	repoprompt-mcp
 bundle	Sources/RepoPromptMCPCore/MCPCLIStartup.swift	1	app.appendingPathComponent(	Contents/MacOS/repoprompt-mcp
@@ -59,7 +55,6 @@ display	Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+CLI
 display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAppAdapters.swift	1	case let .emptyCommand(serverName):	RepoPrompt CLI
 display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAppAdapters.swift	1	case let .unresolvedCommand(serverName, command):	RepoPrompt CLI
 display	Sources/RepoPromptMCPCore/Exec/ExecMCPService.swift	2	fputs(	RepoPrompt.app
-display	Sources/RepoPromptMCPCore/Interactive/InteractiveMCPService.swift	2	fputs(	RepoPrompt.app
 display	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	1	case .cli:	RepoPrompt CLI
 distribution	.github/workflows/makework-qa.yml	1	MAKEWORK_PRODUCT=	minibrain-agent
 distribution	.github/workflows/makework-qa.yml	1	cat	minibrain-agent.rb
@@ -118,32 +113,18 @@ preference	Sources/RepoPrompt/App/Sparkle/SparkleUpdateManager.swift	1	private n
 preference	Sources/RepoPrompt/Features/Settings/Views/SettingsWindowCoordinator.swift	1	private static let frameAutosaveName =	RepoPrompt.SettingsWindow
 preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteAvailabilityController.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.launchAtLogin
 preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteGateway.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.defaultAuthority
-preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteGateway.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.gatewayEnabled
 preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteGateway.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.workspaceVoiceOpenAIDataSharing
 preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteGatewaySecurity.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.desktopInstanceID
 preference	Sources/RepoPromptDesignSystem/Components/NotificationsButtonView.swift	1	AppStorage(	RepoPrompt101ButtonDismissed
 preference	Sources/RepoPromptDesignSystem/Components/NotificationsButtonView.swift	1	AppStorage(	RepoPrompt101ButtonMuted
 preference	Sources/RepoPromptSecureStorage/IdentityTransitionDiagnostics.swift	1	package static let updateChannelUserDefaultsKey =	RepoPromptUpdateChannel
+preference	Sources/RepoPromptSettingsCore/GlobalSettingsStore.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.gatewayEnabled
 preference	Sources/RepoPromptShared/MCP/MCPFilesystemIdentity+Product.swift	1	static let authorityPreferencePrefix =	b15.
 quota	Sources/RepoPrompt/Infrastructure/AI/Providers/Antigravity/AntigravityCLIUsageSource.swift	1	static let flag =	--rpce-antigravity-usage-collector
 quota	Sources/RepoPromptProviderQuota/Adapters/ClaudeAccountUsageMapper.swift	1	ProviderQuotaBucketID(rawValue:	rpce.claude.account-plan
 quota	Sources/RepoPromptProviderQuota/Adapters/ClaudeAccountUsageMapper.swift	1	ProviderQuotaBucketID(rawValue:	rpce.claude.limit.
 quota	Sources/RepoPromptProviderQuota/Adapters/ClaudeCLIUsageRecord.swift	1	package static let flag =	--rpce-claude-usage-collector
 quota	Sources/RepoPromptProviderQuota/ProviderQuotaModels.swift	1	ProviderQuotaBucketID(rawValue:	rpce.synthesized.default
-routing-contract	Sources/RepoPrompt/Features/AgentMode/Routing/Backends/OpenAIDecisions/OpenAIDecisionsRouterCredentialService.swift	1	static let routingPolicyVersion =	openai-decisions-gpt-6-luna-rpce-v2
-routing-contract	Sources/RepoPrompt/Features/AgentMode/Routing/ModelRouterDecisionPolicy.swift	1	DecisionPolicyIdentity(id:	rpce.model-router
-routing-contract	Sources/RepoPromptAgentRuntime/Decisions/DecisionModels.swift	1	package static let currentContractVersion =	rpce.finite-choice.v1
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/AutoEffortDecisionPolicy.swift	1	DecisionPolicyIdentity(id:	rpce.auto-effort
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/AutoWorkflowDecisionPolicy.swift	1	DecisionPolicyIdentity(id:	rpce.auto-workflow
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/JevRoutingResponseInterpreter.swift	1	package static let routingPolicyVersion =	jev-1.13.0-rpce-session-routing-v7-bounded-excerpt
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/BundledRoutingProfiles.swift	1	Data(	rpce.bundled-routing-profiles.2026-12-22.1
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/BundledRoutingProfiles.swift	1	Data(	rpce.capability-first-frontier.v3-evidence-2026-10-26.1
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/BundledRoutingProfiles.swift	1	Data(	rpce.model-routing-evidence.2026-12-22.1
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingModelProfileResolver.swift	1	document?.evidenceVersion ??	rpce.model-routing-evidence.unavailable
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingModelProfileResolver.swift	1	document?.profileVersion ??	rpce.routing-profiles.unavailable
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingModelProfileResolver.swift	1	document?.rubricVersion ??	rpce.routing-rubric.unavailable
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingModelProfileResolver.swift	2	.init(version:	rpce.generic-effort.v1
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingModelProfileResolver.swift	4	.init(version:	rpce.generic-routing.v1
 scratch	Sources/RepoPrompt/Infrastructure/AI/Providers/Antigravity/AntigravityACPAgentProviderAppAdapters.swift	1	.appendingPathComponent(	RepoPromptAntigravity-
 scratch	Sources/RepoPrompt/Infrastructure/AI/Providers/Antigravity/AntigravityCLIUsageSource.swift	1	FileManager.default.temporaryDirectory.appendingPathComponent(	RPCE-AgyUsage-
 scratch	Sources/RepoPrompt/Infrastructure/AI/Providers/Devin/DevinIntegrationConfiguration.swift	1	private static let directoryPrefix =	RepoPromptDevinACP-
@@ -172,7 +153,7 @@ scratch	Sources/RepoPromptWorkspaceContext/Git/GitTargetEvidenceManifestStore.sw
 scratch	Sources/RepoPromptWorkspaceContext/Models/WorkspaceRootReusableInventoryManifest.swift	1	SpillBackedSortedArtifactStore(defaultDirectoryStem:	repoprompt-root-reusable-inventory
 scratch	Sources/RepoPromptWorkspaceContext/Models/WorkspaceRootTargetSeedPlanManifest.swift	1	SpillBackedSortedArtifactStore(defaultDirectoryStem:	repoprompt-target-seed-plans
 template	Sources/RepoPromptShared/Workflows/RepoPromptWorkflowPrompts.swift	1	.replacingOccurrences(of:	rpce-cli
-template	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	17	case .cli:	rpce-cli
+template	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	16	case .cli:	rpce-cli
 tooling	Scripts/adopt_tip_preparer.sh	1	APP=	RepoPrompt CE.app
 tooling	Scripts/adopt_tip_preparer.sh	1	ditto	RepoPrompt CE.app
 tooling	Scripts/audit_subscription_rollback.py	1	if	repoprompt-ce.global-settings
@@ -229,6 +210,9 @@ tooling	Scripts/publish_public_update_test.sh	1	SPARKLE_KEY_ACCOUNT=	repoprompt-
 tooling	Scripts/smoke_macos_compatibility.py	1	app=	RepoPrompt CE.app
 tooling	Scripts/smoke_packaged_mcp_roundtrip.sh	1	PRODUCT=	repoprompt-ce
 tooling	Scripts/smoke_packaged_mcp_roundtrip.sh	1	if	minibrain-agent
+tooling	Scripts/upgrade_and_back.py	1	PREFERENCES_DOMAIN=	dev.minibrain.agent.upgrade-test
+tooling	Scripts/upgrade_and_back.py	1	PROTECTED=	Minibrain Agent
+tooling	Scripts/upgrade_and_back.py	1	PROTECTED=	RepoPrompt CE
 tooling	Scripts/validate_packaged_legal.sh	1	[[	RepoPrompt.app
 tooling	Scripts/worktree_startup_live_benchmark.py	1	raise	rpce-cli-debug
 tooling	Scripts/worktree_startup_live_benchmark.py	1	rpce-cli-debug.	rpce-cli-debug
@@ -273,29 +257,17 @@ trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .
 trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .remotePairedDevice:	com.repoprompt.ce.remote.device
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let account =	RepoPromptIdentityMigrationStateV2
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let bridgeManifestAccount =	RepoPromptIdentityMigrationBridgeManifestV2
-update-feed	Sources/RepoPrompt/App/Sparkle/TipHistoryCatalog.swift	1	Data(	repoprompt-tip-history-v1
-update-feed	Sources/RepoPrompt/App/Sparkle/TipHistoryCatalog.swift	1	guard envelope.format ==	repoprompt-tip-history
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryArchive.swift	1	static let appName =	RepoPrompt CE.app
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryDownloadNotice.swift	1	Text(	RepoPrompt CE.app
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryReleaseDiscovery.swift	1	item.enclosureName ==	RepoPrompt-
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryReleaseDiscovery.swift	1	let prefix =	RepoPrompt-
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryReleaseDiscovery.swift	1	rollout.appArtifactManifest.name ==	RepoPrompt-
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryReleaseDiscovery.swift	1	static let repositoryPath =	repoprompt/repoprompt-ce-tip-updates
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryReleaseDiscovery.swift	1	static let sourceRepositoryPath =	repoprompt/repoprompt-ce
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryStaging.swift	1	let bundle = Bundle.main.bundleIdentifier ??	com.repoprompt.ce.unidentified
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	.union(	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	:	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	codeMapsDisabled ?	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let canonical = toolName ==	RepoPrompt__*
+wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let codeQuestionWorkflow =	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let prompt =	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let toolPriority = ) ?	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	2	?	RepoPrompt__*
+wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	2	let toolPriority = ) ?	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	2	case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	1	:	RepoPrompt__*
+wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	1	let codeQuestionWorkflow =	RepoPrompt__*
+wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	1	let codexStructurePriority =	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	1	let prompt =	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	1	let toolPriorityGuidance = ) ?	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	2	case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:	RepoPrompt__*
-wire	Sources/RepoPrompt/Infrastructure/AI/SystemPromptService.swift	3	?	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/MCP/MCPClientIdentity.swift	1	matchesFamily(tokens:	repoprompt
 wire	Sources/RepoPrompt/Infrastructure/MCP/MCPClientIdentity.swift	1	return	repoprompt-cli
 wire	Sources/RepoPrompt/Infrastructure/MCP/ServerNetworkManager+HandlerRegistration.swift	1	Resource(uri:	repoprompt://instructions

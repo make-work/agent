@@ -86,7 +86,7 @@ final class AgentModelsProfileRoleDefaultsStore: MCPAgentRoleDefaultsStoring {
 // MARK: - MCP Agent Role Defaults Service
 
 /// Centralized resolution and persistence for MCP agent role defaults.
-/// Used by the recommendation wizard, settings UI, and MCP runtime.
+/// Used by the recommendation engine, settings UI, and MCP runtime.
 @MainActor
 enum MCPAgentRoleDefaultsService {
     // MARK: - Resolution Result
@@ -94,6 +94,7 @@ enum MCPAgentRoleDefaultsService {
     enum PinState: Equatable {
         case none
         case unavailable
+        case switchedOff(message: String)
         case custom(recommendedDisplayName: String)
         case pinnedToRecommended
 
@@ -103,6 +104,8 @@ enum MCPAgentRoleDefaultsService {
                 nil
             case .unavailable:
                 "Saved pin unavailable; using recommended default."
+            case let .switchedOff(message):
+                message
             case let .custom(recommendedDisplayName):
                 "Recommended: \(recommendedDisplayName)"
             case .pinnedToRecommended:
@@ -114,7 +117,7 @@ enum MCPAgentRoleDefaultsService {
             switch self {
             case .none:
                 nil
-            case .unavailable, .pinnedToRecommended:
+            case .unavailable, .switchedOff, .pinnedToRecommended:
                 "Clear Pin"
             case .custom:
                 "Apply"
@@ -123,7 +126,7 @@ enum MCPAgentRoleDefaultsService {
 
         var usesWarningStyle: Bool {
             switch self {
-            case .unavailable, .custom:
+            case .unavailable, .switchedOff, .custom:
                 true
             case .none, .pinnedToRecommended:
                 false
@@ -150,6 +153,8 @@ enum MCPAgentRoleDefaultsService {
         /// The effective selection differs from the current recommendation.
         let hasCustomOverride: Bool
         let overrideUnavailable: Bool
+        /// Set when the saved pin's provider is switched off. Starting this role is then refused.
+        let switchedOffMessage: String?
 
         /// The stored OpenCode effort pin for this role, filtered to the effective selection's
         /// provider and canonical model. Empty when the role has no valid explicit choice or the
@@ -167,6 +172,9 @@ enum MCPAgentRoleDefaultsService {
 
         var pinState: PinState {
             guard hasStoredOverride else { return .none }
+            if let switchedOffMessage {
+                return .switchedOff(message: switchedOffMessage)
+            }
             if overrideUnavailable {
                 return .unavailable
             }
@@ -247,6 +255,12 @@ enum MCPAgentRoleDefaultsService {
         )?.effective
     }
 
+    /// What to tell the user if the provider of this role's saved pin is switched off.
+    static func switchedOffMessage(for role: AgentModelCatalog.TaskLabelKind, overrides: [String: String]?) -> String? {
+        guard let pin = overrides?[role.rawValue].flatMap(AgentModelSelectionID.parse) else { return nil }
+        return AgentProviderKind(rawValue: pin.agentRaw)?.switchedOffMessage
+    }
+
     /// Validate an explicit role pin independently of whether a recommended default exists.
     static func executableStoredSelection(
         for role: AgentModelCatalog.TaskLabelKind,
@@ -284,8 +298,7 @@ enum MCPAgentRoleDefaultsService {
     // MARK: - Mutations
 
     /// Set a user-selected override for a role. An explicit selection is always
-    /// persisted; revert a role to the (recommendation-tracking) default via
-    /// `clearOverride` / `clearAllOverrides`.
+    /// persisted.
     @discardableResult
     static func setSelection(
         _ selection: AgentModelCatalog.NormalizedAgentSelection,
@@ -300,58 +313,10 @@ enum MCPAgentRoleDefaultsService {
         // An explicit role pick is a durable choice. Do NOT erase it just because it
         // currently equals a transient, availability-dependent recommendation — doing so
         // dropped the override and the role silently drifted to a different model after
-        // restart or availability change. Reverting to the recommended default stays an
-        // explicit action via clearOverride / clearAllOverrides.
+        // restart or availability change.
         overrides[role.rawValue] = selectionID.rawValue
         settingsStore.updateMCPAgentRoleOverrides(overrides, scope: scope, commit: true)
         return true
-    }
-
-    /// Clear one role's override.
-    static func clearOverride(
-        for role: AgentModelCatalog.TaskLabelKind,
-        scope: AgentModelsEditingScope,
-        settingsStore: (any MCPAgentRoleDefaultsStoring)? = nil
-    ) {
-        let settingsStore = settingsStore ?? GlobalSettingsStore.shared
-        var overrides = settingsStore.mcpAgentRoleOverrides(scope: scope) ?? [:]
-        overrides.removeValue(forKey: role.rawValue)
-        settingsStore.updateMCPAgentRoleOverrides(overrides.isEmpty ? nil : overrides, scope: scope, commit: true)
-    }
-
-    /// Clear all role overrides (revert to recommended defaults).
-    static func clearAllOverrides(
-        scope: AgentModelsEditingScope,
-        settingsStore: (any MCPAgentRoleDefaultsStoring)? = nil
-    ) {
-        let settingsStore = settingsStore ?? GlobalSettingsStore.shared
-        settingsStore.updateMCPAgentRoleOverrides(nil, scope: scope, commit: true)
-    }
-
-    /// Write a role pin atomically with its displayed model choice.
-    ///
-    /// `displayed` is the selection the surface is showing. Persisting it as the override
-    /// together with the pin is what keeps the pin eligible: a pin written against a merely
-    /// recommended (not overridden) model would be dropped by profile normalization the moment
-    /// it is saved. `selections == nil` clears only the pin, and only when the stored bucket
-    /// belongs to `displayed` — it never writes the override, so re-picking the already-checked
-    /// "Default" cannot make a recommendation-tracking role durable, nor delete a pin retained
-    /// for a different model.
-    static func setModelParameter(
-        _ selections: [ACPModelParameterSelection]?,
-        for role: AgentModelCatalog.TaskLabelKind,
-        displayed: AgentModelCatalog.NormalizedAgentSelection,
-        scope: AgentModelsEditingScope
-    ) {
-        GlobalSettingsStore.shared.setAgentModelsRoleModelParameter(
-            selections,
-            roleRawValue: role.rawValue,
-            displayedSelectionID: AgentModelSelectionID(
-                agentRaw: displayed.agent.rawValue,
-                modelRaw: displayed.modelRaw
-            ),
-            scope: scope
-        )
     }
 
     // MARK: - Private
@@ -421,6 +386,7 @@ enum MCPAgentRoleDefaultsService {
             hasStoredOverride: hasStoredOverride,
             hasCustomOverride: hasCustomOverride,
             overrideUnavailable: overrideUnavailable,
+            switchedOffMessage: switchedOffMessage(for: kind, overrides: overrides),
             modelParameters: storedSelection?.modelParameters ?? []
         )
     }

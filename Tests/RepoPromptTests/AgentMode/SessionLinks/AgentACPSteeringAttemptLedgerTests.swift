@@ -139,6 +139,47 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         )
     }
 
+    func testFileOnlyIntentsAreReplayedUnderTheSameRulesAsText() {
+        let file = AgentFileAttachment(source: .localFile(path: "/tmp/image.png"))
+        let localID = UUID()
+        let managedID = UUID()
+        let endpoint = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+        )
+        let managed = AgentTabSession.ACPSteeringManagedContext(
+            sink: AgentSessionLinkManagedSteerSink(), attributedItemID: managedID, endpoint: endpoint, attribution: nil
+        )
+        let ledger = AgentACPSteeringAttemptLedger(
+            ownership: makeOwnership(),
+            initiallyReady: true,
+            initialProvenance: [
+                .init(sourceID: localID, providerText: "", attachments: [file]),
+                .init(sourceID: managedID, providerText: "", attachments: [file], managed: managed),
+                .init(sourceID: UUID(), providerText: " ")
+            ]
+        )
+
+        let all = ledger.interruptedMessages(excluding: [], isManagedCurrent: { _, _ in true })
+        XCTAssertEqual(all.map(\.sourceID), [localID, managedID])
+        XCTAssertEqual(all.map(\.attachments), [[file], [file]])
+        XCTAssertEqual(
+            ledger.interruptedMessages(excluding: [localID], isManagedCurrent: { _, _ in true }).map(\.sourceID), [managedID]
+        )
+        XCTAssertEqual(
+            ledger.interruptedMessages(excluding: [], isManagedCurrent: { _, _ in false }).map(\.sourceID), [localID]
+        )
+    }
+
+    func testIntentsThatDifferOnlyInFilesAreNotEqual() {
+        let id = UUID()
+        let file = AgentFileAttachment(source: .localFile(path: "/tmp/image.png"))
+        XCTAssertNotEqual(
+            AgentACPSteeringAttemptLedger.ReplayableUserIntent(sourceID: id, providerText: "Look", attachments: [file]),
+            .init(sourceID: id, providerText: "Look")
+        )
+    }
+
     func testAtomicWriteAdmissionAndRecoveryAreMutuallyExclusive() {
         // Case 1: Recovery revokes receipt first -> controller write admission fails closed.
         let ownershipA = makeOwnership()

@@ -4,6 +4,7 @@ import Ontology
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptMCPServer
+import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -294,10 +295,10 @@ extension WindowRoutingService {
         )
     }
 
-    func workspaceOwners() -> [UUID: Set<Int>] {
+    nonisolated func workspaceOwners() -> [UUID: Set<Int>] {
         var owners: [UUID: Set<Int>] = [:]
-        for window in windowStates.allWindows {
-            if let id = window.workspaceManager.activeWorkspaceID {
+        for window in windowStates.routingInventory.snapshot.windows {
+            if let id = window.workspaceID {
                 owners[id, default: []].insert(window.windowID)
             }
         }
@@ -312,18 +313,20 @@ extension WindowRoutingService {
         return closeWindow ? owners == [target.windowID] : owners.isEmpty
     }
 
-    func listBindContextWindows(
+    private static func operatorPresenceState(windowID: Int, workspaceID: UUID?, activeContextID: UUID?) -> String? {
+        guard let presence = WindowOperatorPresence.lookup(windowID: windowID),
+              let target = presence.target, target.workspaceID == workspaceID, target.tabID == activeContextID,
+              WindowOperatorPresence.lookup(sessionID: target.sessionID) === presence else { return nil }
+        return presence.state
+    }
+
+    nonisolated func listBindContextWindows(
         filterWindowID: Int?,
         currentWindowID: Int?,
         bindingSummary: MCPBindContextBindingSummary,
-        presenceState: @MainActor (Int, UUID?, UUID?) -> String? = { windowID, workspaceID, activeContextID in
-            guard let presence = WindowOperatorPresence.lookup(windowID: windowID),
-                  let target = presence.target, target.workspaceID == workspaceID, target.tabID == activeContextID,
-                  WindowOperatorPresence.lookup(sessionID: target.sessionID) === presence else { return nil }
-            return presence.state
-        }
+        presenceState: (Int, UUID?, UUID?) -> String?
     ) throws -> [MCPBindContextWindowSummary] {
-        let windows = windowStates.allWindows
+        let windows = windowStates.routingInventory.snapshot.windows
         let ids = windows.map(\.windowID)
         if let filterWindowID, !ids.contains(filterWindowID) {
             let validIDs = ids.map(String.init).joined(separator: ", ")
@@ -332,7 +335,7 @@ extension WindowRoutingService {
 
         return windows.compactMap { window in
             guard filterWindowID == nil || window.windowID == filterWindowID else { return nil }
-            let workspace = window.workspaceManager.activeWorkspace
+            let workspace = window.activeWorkspace
             let tabs = workspace?.composeTabs ?? []
             let activeContextID = workspace?.activeComposeTabID
             let workspaceID = workspace?.id
@@ -356,7 +359,7 @@ extension WindowRoutingService {
                 workspace: workspace.map { MCPBindContextWorkspaceSummary(id: $0.id, name: Self.bindContextWorkspaceDisplayName($0) ?? $0.name) },
                 activeContextID: activeContextID,
                 tabs: tabSummaries,
-                operatorPresence: window.mcpServer.windowToolsEnabled
+                operatorPresence: window.toolsEnabled
                     ? presenceState(window.windowID, workspaceID, activeContextID).map { ["state": $0] }
                     : nil
             )
@@ -389,15 +392,20 @@ extension WindowRoutingService {
                     } else {
                         nil
                     }
-                    let focusedWindowID = await MainActor.run {
-                        self.windowStates.allWindows.first(where: { $0.isCurrentlyFocused })?.windowID
-                    }
+                    let focusedWindowID = windowStates.routingInventory.snapshot.windows.first(where: \.isFocused)?.windowID
                     let currentWindowID = binding.windowID ?? selectedWindowID ?? focusedWindowID
-                    let windows = try await MainActor.run {
-                        try self.listBindContextWindows(
-                            filterWindowID: request.windowID,
-                            currentWindowID: currentWindowID,
-                            bindingSummary: binding
+                    // Presence reads the displayed chat, which only the main thread can see.
+                    let windows: [MCPBindContextWindowSummary] = if GlobalSettingsStore.sharedOptionalFeatures().isOn(.operatorPresence) {
+                        try await MainActor.run {
+                            try self.listBindContextWindows(
+                                filterWindowID: request.windowID, currentWindowID: currentWindowID, bindingSummary: binding,
+                                presenceState: { Self.operatorPresenceState(windowID: $0, workspaceID: $1, activeContextID: $2) }
+                            )
+                        }
+                    } else {
+                        try listBindContextWindows(
+                            filterWindowID: request.windowID, currentWindowID: currentWindowID, bindingSummary: binding,
+                            presenceState: { _, _, _ in nil }
                         )
                     }
                     return BindContextResponse(windows: windows, binding: binding)
@@ -427,7 +435,7 @@ extension WindowRoutingService {
                             )
 
                             let binding = await currentBindingSummary(for: connectionID)
-                            let note = await MainActor.run { self.bindContextWindowNote(windowID: binding.windowID) }
+                            let note = bindContextWindowNote(windowID: binding.windowID)
                             return BindContextResponse(
                                 binding: binding,
                                 changed: changed,
@@ -466,7 +474,7 @@ extension WindowRoutingService {
                             )
 
                             let binding = await currentBindingSummary(for: connectionID)
-                            let note = await MainActor.run { self.bindContextWindowNote(windowID: binding.windowID) }
+                            let note = bindContextWindowNote(windowID: binding.windowID)
                             return BindContextResponse(
                                 binding: binding,
                                 changed: changed,
@@ -493,7 +501,7 @@ extension WindowRoutingService {
                             )
 
                             let binding = await currentBindingSummary(for: connectionID)
-                            let note = await MainActor.run { self.bindContextWindowNote(windowID: binding.windowID) }
+                            let note = bindContextWindowNote(windowID: binding.windowID)
                             return BindContextResponse(
                                 binding: binding,
                                 changed: changed,
@@ -535,9 +543,7 @@ extension WindowRoutingService {
                     let diskWorkspaces = await routingService.workspaceListRows(includeHidden: includeHidden)
 
                     // Build map of which windows are showing each workspace
-                    let windowsByWorkspaceID: [UUID: Set<Int>] = await MainActor.run {
-                        routingService.workspaceOwners()
-                    }
+                    let windowsByWorkspaceID: [UUID: Set<Int>] = routingService.workspaceOwners()
 
                     // Build summaries from disk data with window visibility overlay.
                     // Hidden workspaces remain persisted/recoverable, but are excluded unless explicitly requested.
@@ -1079,32 +1085,21 @@ extension WindowRoutingService {
 
                 case "list_tabs":
                     // Passive reads require live tabs; a reservation cannot supply a tab snapshot.
-                    let targetWindow = try await routingService.resolveWindowForBinding(windowID: args["window_id"]?.intValue)
-                    let connectionID = invocationContext.connectionID
-                    let (workspace, activeTabID, tabs, boundTabID): (WorkspaceModel?, UUID?, [ComposeTabState], UUID?) = await MainActor.run {
-                        let workspace = targetWindow.workspaceManager.activeWorkspace
-                        return (
-                            workspace,
-                            workspace?.activeComposeTabID,
-                            workspace?.composeTabs ?? [],
-                            targetWindow.mcpServer.boundTabID(route: targetWindow.mcpServer.routeResources, forConnection: connectionID)
-                        )
-                    }
+                    let targetWindow = try routingService.routableWindow(windowID: args["window_id"]?.intValue)
+                    let boundTabID = invocationContext.connectionID.flatMap { targetWindow.boundTab(for: $0)?.tabID }
 
-                    guard let workspace else {
+                    guard let workspace = targetWindow.activeWorkspace else {
                         throw MCPError.invalidParams("No active workspace loaded in this window. Use manage_workspaces action='list' to see available workspaces, then action='switch' to load one.")
                     }
 
-                    let summaries = await MainActor.run {
-                        tabs.map {
-                            routingService.makeComposeTabSummary(
-                                tab: $0,
-                                workspace: workspace,
-                                windowID: targetWindow.windowID,
-                                activeTabID: activeTabID,
-                                boundTabID: boundTabID
-                            )
-                        }
+                    let summaries = workspace.composeTabs.map {
+                        routingService.makeComposeTabSummary(
+                            tab: $0,
+                            workspace: workspace,
+                            windowID: targetWindow.windowID,
+                            activeTabID: workspace.activeComposeTabID,
+                            boundTabID: boundTabID
+                        )
                     }
                     return ManageWorkspacesResponse(action: "list_tabs", workspaces: nil, tabs: summaries, status: "ok")
 

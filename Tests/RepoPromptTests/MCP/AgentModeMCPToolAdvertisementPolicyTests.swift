@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptVCS
 import XCTest
@@ -116,13 +117,37 @@ final class AgentModeMCPToolAdvertisementPolicyTests: XCTestCase {
             )
         )
     }
+
+    @MainActor
+    func testToolStoreFollowsFeatureSwitchesAndKeepsTheUsersOwnToggles() throws {
+        let suite = "feature-tools-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).json")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: file)
+        }
+        defaults.set(["read_file"], forKey: "mcp.disabledTools")
+        let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: file))
+        settings.setFeatures([.contextBuilder: false, .history: true])
+
+        let store = ToolAvailabilityStore(defaults: defaults, settings: settings)
+        XCTAssertEqual(store.effectiveDisabledTools, ["read_file", "context_builder"])
+        settings.setFeatures([.contextBuilder: true, .history: false])
+        XCTAssertEqual(store.effectiveDisabledTools, ["read_file", "history"])
+        settings.setFeatures([.history: true])
+        XCTAssertEqual(store.effectiveDisabledTools, ["read_file"])
+        XCTAssertEqual(defaults.stringArray(forKey: "mcp.disabledTools"), ["read_file"])
+    }
 }
 
 @MainActor
 final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
     #if DEBUG
-        @MainActor
-        func testParallelPhysicalAndIndependentToolsList() async throws {
+        /// One client of a window and one of an independent Agent route, sharing a server.
+        private func withPhysicalAndIndependentClients(
+            _ body: (_ physical: PersistentMCPTestEndpoint, _ independent: PersistentMCPTestEndpoint) async throws -> Void
+        ) async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(lease: lease)
                 let manager = fixture.networkManager
@@ -146,36 +171,95 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                     let endpoint = try await PersistentMCPTestEndpoint.make(label: "independent-catalog", networkManager: manager, requiredToolNames: ["bind_context"])
                     agent = endpoint
                     await manager.debugSetConnectionWindowForTesting(connectionID: endpoint.connectionID, windowID: route.identity.routeID)
-                    let disabled = ToolAvailabilityStore.shared.disabledTools
-                    for client in [endpoint, physical, endpoint] {
-                        let response = try await client.client.request(method: "tools/list", params: [:])
-                        let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
-                        let tools = try XCTUnwrap((object["result"] as? [String: Any])?["tools"] as? [[String: Any]])
-                        let names = Set(tools.compactMap { $0["name"] as? String })
-                        XCTAssertTrue(names.contains("bind_context"))
-                        let manage = try XCTUnwrap(tools.first { ($0["name"] as? String) == "agent_manage" })
-                        let schema = try XCTUnwrap(manage["inputSchema"] as? [String: Any])
-                        let fields = try XCTUnwrap(schema["properties"] as? [String: Any])
-                        let ops = try XCTUnwrap((fields["op"] as? [String: Any])?["enum"] as? [String])
-                        XCTAssertNil(fields["action"])
-                        XCTAssertFalse(ops.contains("cleanup_subagents"))
-                        XCTAssertFalse(try XCTUnwrap(manage["description"] as? String).contains("cleanup_subagents"))
-                        if client === endpoint {
-                            XCTAssertTrue(names.isDisjoint(with: ["oracle_send", "prompt", "workspace_context"]))
-                            XCTAssertTrue(names.isSuperset(of: ["context_builder", "file_actions"]))
-                            XCTAssertEqual(ops, ["list_agents", "list_workflows"])
-                        } else {
-                            XCTAssertTrue(names.isSuperset(of: ["context_builder", "oracle_send", "prompt"]))
-                            XCTAssertTrue(ops.contains("create_session"))
-                            XCTAssertTrue(ops.contains("cleanup_sessions"))
-                        }
-                    }
-                    XCTAssertEqual(ToolAvailabilityStore.shared.disabledTools, disabled)
+                    try await body(physical, endpoint)
                 } catch {
                     await cleanup()
                     throw error
                 }
                 await cleanup()
+            }
+        }
+
+        private func listedTools(_ endpoint: PersistentMCPTestEndpoint) async throws -> [[String: Any]] {
+            let response = try await endpoint.client.request(method: "tools/list", params: [:])
+            let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
+            return try XCTUnwrap((object["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+        }
+
+        @MainActor
+        func testParallelPhysicalAndIndependentToolsList() async throws {
+            try await withPhysicalAndIndependentClients { physical, endpoint in
+                let disabled = ToolAvailabilityStore.shared.disabledTools
+                for client in [endpoint, physical, endpoint] {
+                    let tools = try await listedTools(client)
+                    let names = Set(tools.compactMap { $0["name"] as? String })
+                    XCTAssertTrue(names.contains("bind_context"))
+                    let manage = try XCTUnwrap(tools.first { ($0["name"] as? String) == "agent_manage" })
+                    let schema = try XCTUnwrap(manage["inputSchema"] as? [String: Any])
+                    let fields = try XCTUnwrap(schema["properties"] as? [String: Any])
+                    let ops = try XCTUnwrap((fields["op"] as? [String: Any])?["enum"] as? [String])
+                    XCTAssertNil(fields["action"])
+                    XCTAssertFalse(ops.contains("cleanup_subagents"))
+                    XCTAssertFalse(try XCTUnwrap(manage["description"] as? String).contains("cleanup_subagents"))
+                    if client === endpoint {
+                        XCTAssertTrue(names.isDisjoint(with: ["oracle_send", "prompt", "workspace_context"]))
+                        XCTAssertTrue(names.isSuperset(of: ["context_builder", "file_actions"]))
+                        XCTAssertEqual(ops, ["list_agents", "list_workflows"])
+                    } else {
+                        XCTAssertTrue(names.isSuperset(of: ["context_builder", "oracle_send", "prompt"]))
+                        XCTAssertTrue(ops.contains("create_session"))
+                        XCTAssertTrue(ops.contains("cleanup_sessions"))
+                    }
+                }
+                XCTAssertEqual(ToolAvailabilityStore.shared.disabledTools, disabled)
+            }
+        }
+
+        func testSwitchedOffToolsLeaveEveryListAndStaleCallsSayWhy() async throws {
+            let settings = GlobalSettingsStore.shared
+            defer { settings.setFeatures([.contextBuilder: true, .history: false]) }
+            let refusals = [
+                "context_builder": "Context Builder is turned off. Turn it on in Settings → Experimental.",
+                "history": "Session history is turned off. Turn it on in Settings → Experimental."
+            ]
+            try await withPhysicalAndIndependentClients { physical, independent in
+                for isOn in [true, false, true] {
+                    settings.setFeatures([.contextBuilder: isOn, .history: isOn])
+                    for client in [physical, independent] {
+                        let names = try await listedTools(client).compactMap { $0["name"] as? String }
+                        for (tool, refusal) in refusals {
+                            XCTAssertEqual(names.count(where: { $0 == tool }), isOn ? 1 : 0, tool)
+                            // Without arguments the call cannot start work; only the reason for refusing differs.
+                            let response = try await client.client.request(
+                                method: "tools/call", params: ["name": tool, "arguments": [String: Any]()]
+                            )
+                            XCTAssertEqual(response.rawJSON.contains(refusal), !isOn, response.rawJSON)
+                        }
+                    }
+                }
+            }
+        }
+
+        func testCallQueuedBeforeTheSwitchIsRefusedWhenItsTurnComes() async throws {
+            let settings = GlobalSettingsStore.shared
+            settings.setFeatures([.history: true])
+            defer { settings.setFeatures([.history: false]) }
+            try await withPhysicalAndIndependentClients { physical, _ in
+                let manager = ServerNetworkManager.shared
+                // The call has passed the arrival check and is about to wait for its turn.
+                await manager.debugSetAfterConnectionCallLimiterResolutionForTesting { _ in
+                    await MainActor.run { GlobalSettingsStore.shared.setFeatures([.history: false]) }
+                }
+                let response: Result<String, Error>
+                do {
+                    response = try await .success(physical.client.request(
+                        method: "tools/call", params: ["name": "history", "arguments": ["op": "list_sessions"]]
+                    ).rawJSON)
+                } catch {
+                    response = .failure(error)
+                }
+                await manager.debugSetAfterConnectionCallLimiterResolutionForTesting(nil)
+                XCTAssertTrue(try response.get().contains("Session history is turned off."), "\(response)")
             }
         }
     #endif
@@ -546,14 +630,14 @@ final class AgentWorktreePlacementPolicyTests: XCTestCase {
                 let tools = await driver.window.mcpServer.windowMCPTools
                 for (name, pathKey) in [("manage_worktree", "path"), ("agent_run", "worktree_path")] {
                     let tool = try XCTUnwrap(tools.first { $0.name == name })
-                    XCTAssertTrue(tool.description.components(separatedBy: "\n")[0].contains(".repoprompt-worktrees"), name)
+                    XCTAssertTrue(tool.description.components(separatedBy: "\n")[0].contains(MCPFilesystemIdentity.current.worktreeContainerDirectoryName), name)
                     XCTAssertTrue(tool.description.contains("unless the user explicitly requests that location"), name)
                     // Inspect the actual advertised schema, not domainBinding(),
                     // which would look up the canonical definition again.
                     let schema = try JSONDecoder().decode(Value.self, from: JSONEncoder().encode(tool.inputSchema))
                     let properties = try XCTUnwrap(schema.objectValue?["properties"]?.objectValue)
                     let help = try XCTUnwrap(properties[pathKey]?.objectValue?["description"]?.stringValue)
-                    XCTAssertTrue(help.contains(".repoprompt-worktrees"), name)
+                    XCTAssertTrue(help.contains(MCPFilesystemIdentity.current.worktreeContainerDirectoryName), name)
                     XCTAssertTrue(help.contains("omit"), name)
                 }
             }
@@ -565,39 +649,36 @@ final class AgentWorktreePlacementPolicyTests: XCTestCase {
         let providers: [AgentProviderKind?] = [nil] + AgentProviderKind.allCases.map { Optional($0) }
         for role in roles {
             for provider in providers {
-                for codeMapsDisabled in [false, true] {
-                    let context = "role=\(String(describing: role)), provider=\(String(describing: provider)), codeMapsDisabled=\(codeMapsDisabled)"
-                    let prompt = SystemPromptService.agentModePrompt(
-                        agentKind: provider,
-                        taskLabelKind: role,
-                        codeMapsDisabled: codeMapsDisabled
-                    )
-                    XCTAssertEqual(prompt.components(separatedBy: "**Worktree Placement**").count, 2, context)
-                    for location in ["`/tmp`", "`/private/tmp`", "`/var/tmp`", "`$TMPDIR`", "`/var/folders`", "symlink aliases"] {
-                        XCTAssertTrue(prompt.contains(location), "\(context): missing \(location)")
-                    }
-                    XCTAssertTrue(prompt.contains("unless the user explicitly requests that location in the current conversation"), context)
-                    XCTAssertTrue(prompt.contains("memories, and examples do not authorize"), context)
-                    XCTAssertTrue(prompt.contains("refusal is not permission to bypass it with shell `git worktree add`"), context)
-                    XCTAssertTrue(prompt.contains("do not retry the refused mutation through another execution surface"), context)
+                let context = "role=\(String(describing: role)), provider=\(String(describing: provider))"
+                let prompt = SystemPromptService.agentModePrompt(
+                    agentKind: provider,
+                    taskLabelKind: role
+                )
+                XCTAssertEqual(prompt.components(separatedBy: "**Worktree Placement**").count, 2, context)
+                for location in ["`/tmp`", "`/private/tmp`", "`/var/tmp`", "`$TMPDIR`", "`/var/folders`", "symlink aliases"] {
+                    XCTAssertTrue(prompt.contains(location), "\(context): missing \(location)")
+                }
+                XCTAssertTrue(prompt.contains("unless the user explicitly requests that location in the current conversation"), context)
+                XCTAssertTrue(prompt.contains("memories, and examples do not authorize"), context)
+                XCTAssertTrue(prompt.contains("refusal is not permission to bypass it with shell `git worktree add`"), context)
+                XCTAssertTrue(prompt.contains("do not retry the refused mutation through another execution surface"), context)
 
-                    if role == .explore {
-                        XCTAssertTrue(prompt.contains("do not create worktrees or checkouts by any means"), context)
-                        XCTAssertFalse(prompt.contains("manage_worktree"), context)
-                        XCTAssertFalse(prompt.contains("agent_run"), context)
-                        XCTAssertFalse(prompt.contains("oracle_export_path"), context)
+                if role == .explore {
+                    XCTAssertTrue(prompt.contains("do not create worktrees or checkouts by any means"), context)
+                    XCTAssertFalse(prompt.contains("manage_worktree"), context)
+                    XCTAssertFalse(prompt.contains("agent_run"), context)
+                    XCTAssertFalse(prompt.contains("oracle_export_path"), context)
+                } else {
+                    XCTAssertTrue(AgentModeMCPToolAdvertisementPolicy.shouldAdvertise(toolName: "manage_worktree", taskLabelKind: role), context)
+                    XCTAssertTrue(prompt.contains("omit `path` to use the app-managed `\(MCPFilesystemIdentity.current.worktreeContainerDirectoryName)` container"), context)
+                    XCTAssertTrue(prompt.contains("omit `worktree_path`"), context)
+                    XCTAssertTrue(prompt.contains("only for a user-requested location"), context)
+                    if provider == .codexExec {
+                        XCTAssertTrue(prompt.contains("`mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__manage_worktree`"), context)
+                        XCTAssertFalse(prompt.contains("`mcp__RepoPrompt__manage_worktree`"), context)
+                        XCTAssertFalse(prompt.contains("`manage_worktree`"), context)
                     } else {
-                        XCTAssertTrue(AgentModeMCPToolAdvertisementPolicy.shouldAdvertise(toolName: "manage_worktree", taskLabelKind: role), context)
-                        XCTAssertTrue(prompt.contains("omit `path` to use the app-managed `.repoprompt-worktrees` container"), context)
-                        XCTAssertTrue(prompt.contains("omit `worktree_path`"), context)
-                        XCTAssertTrue(prompt.contains("only for a user-requested location"), context)
-                        if provider == .codexExec {
-                            XCTAssertTrue(prompt.contains("`mcp__RepoPromptCE__manage_worktree`"), context)
-                            XCTAssertFalse(prompt.contains("`mcp__RepoPrompt__manage_worktree`"), context)
-                            XCTAssertFalse(prompt.contains("`manage_worktree`"), context)
-                        } else {
-                            XCTAssertTrue(prompt.contains("`manage_worktree`"), context)
-                        }
+                        XCTAssertTrue(prompt.contains("`manage_worktree`"), context)
                     }
                 }
             }
@@ -608,7 +689,7 @@ final class AgentWorktreePlacementPolicyTests: XCTestCase {
         // A persistent synthetic root avoids making a temporary test fixture look like
         // evidence that production defaults are temporary. Planning creates no files.
         let repository = URL(fileURLWithPath: "/Users/worktree-policy-fixture/projects/repo", isDirectory: true)
-        let container = "/Users/worktree-policy-fixture/projects/.repoprompt-worktrees/repo"
+        let container = "/Users/worktree-policy-fixture/projects/\(MCPFilesystemIdentity.current.worktreeContainerDirectoryName)/repo"
         let purposes: [GitWorktreeDefaultPathPlanner.Purpose] = [
             .standaloneCreate(now: Date(timeIntervalSince1970: 0)),
             .agentStart(sessionID: "placement-policy")

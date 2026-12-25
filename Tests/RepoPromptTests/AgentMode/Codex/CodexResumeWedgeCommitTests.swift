@@ -159,6 +159,29 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
+    func testCodexStartRefusedBeforeItsFirstTurnSaysWhy() async throws {
+        let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+        let session = fixture.session
+        await fixture.coordinator.ensureCodexNativeSession(session: session)
+        addTeardownBlock { @MainActor in await fixture.coordinator.shutdownCodexSession(session) }
+        let controller = try XCTUnwrap(fixture.factory.controllers.first)
+        let origin = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+        let launch = try AgentProviderLaunchInput(
+            origin: origin, workspace: .init(fallbackWorkspacePath: FileManager.default.temporaryDirectory.path), bindings: [],
+            resourcesAreCurrent: { true }, validateResources: { false }
+        )
+
+        let outcome = try await fixture.coordinator.sendCodexNativeMessage(
+            session: session, writerReceipt: XCTUnwrap(AgentSessionRuntimeStore.WriterReceipt(origin)),
+            ownership: XCTUnwrap(session.activeRunOwnership), text: "hello", attachments: [], providerLaunchInput: launch
+        )
+
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertEqual(session.runState, .cancelled)
+        XCTAssertEqual(controller.startedTexts, [])
+        XCTAssertEqual(session.items.filter { $0.kind == .error }.map(\.text), [AgentRunStartEndReason.workspaceChanged.message])
+    }
+
     func testOperatorAnnouncementNeverWaitsForAHookDecision() async throws {
         for needsReview in [true, false] {
             let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
@@ -714,7 +737,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             shouldManageCodexTooling: false, codexHookApprovalSettings: settings
         )
         coordinator.installExecutionServices(
-            drafts: scope.drafts, mcpServerEnabler: { false }, modelRouterSettingsStore: .shared
+            drafts: scope.drafts, mcpServerEnabler: { false }
         )
         XCTAssertTrue(coordinator.isCodexHookApprovalStrictModeEnabled(for: session))
         XCTAssertEqual(settings.lastWorkspaceID, settings.strictWorkspaceID)
@@ -1102,10 +1125,10 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(fixture.factory.controllers.allSatisfy { $0.startedTurnCount == 0 })
         XCTAssertEqual(session.pendingHandoff.payload, payload)
         if scenario == .newerDraft {
-            XCTAssertEqual(session.draftText, "Newer draft")
-            XCTAssertTrue(session.items.contains { $0.id == rejectedID })
+            XCTAssertEqual(session.draftText, text + "\nNewer draft")
+            XCTAssertFalse(session.items.contains { $0.id == rejectedID }, "a resend leaves no duplicate")
             XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
-            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+            XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
             return
         }
         if scenario == .saveFailure {
@@ -1500,12 +1523,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
         let cases: [(String?, String, Bool, Bool)] = [
-            ("RepoPromptCE", "apply_edits", true, true),
+            (MCPIntegrationHelper.repoPromptMCPServerName, "apply_edits", true, true),
             ("computer-use", "apply_edits", true, true),
             ("computer-use", "apply_edits", false, false),
-            ("NotRepoPromptCE", "mcp__RepoPromptCE__apply_edits", false, true),
+            ("Not\(MCPIntegrationHelper.repoPromptMCPServerName)", "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__apply_edits", false, true),
             (nil, "apply_edits", false, true),
-            ("RepoPromptCE", "mcp__OtherServer__apply_edits", false, true)
+            (MCPIntegrationHelper.repoPromptMCPServerName, "mcp__OtherServer__apply_edits", false, true)
         ]
         for (server, tool, autoApproved, fullAccess) in cases {
             let fixture = makeFixture([])
@@ -1857,6 +1880,55 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
+    /// A paid steer waiting its turn behind another Codex message goes no further once its link is removed.
+    func testRemovingLinkWhileACodexSteerWaitsItsTurnSendsNothing() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(5, commit: false)
+        defer { settings.setAutomaticLinkTurnLimit(previousLimit, commit: false) }
+
+        for removesLink in [false, true] {
+            let observer = makeFixture(restored: true, [], windowID: 2)
+            let fixture = try makeSubmissionFixture()
+            let session = fixture.session
+            _ = try installRestoredBinding(fixture)
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "start working", tabID: session.tabID), .submitted)
+            try await AsyncTestWait.waitUntil("initial turn reaches fake provider", timeout: 4) {
+                fixture.factory.controllers.first?.startedTurnCount == 1
+            }
+            let controller = try XCTUnwrap(fixture.factory.controllers.first)
+            await fixture.coordinator.test_handleCodexNativeEvent(
+                .turnStarted(turnID: "running-turn"), session: session, sourceController: controller
+            )
+            let linked = try await LiveWindowEndpointHost.link(
+                observer: (observer.viewModel, observer.session.tabID),
+                target: (fixture.viewModel, session.tabID),
+                operation: .monitorSteer
+            )
+            let turn = session.codexDispatchSerialGate.issueTicket()
+            defer { session.codexDispatchSerialGate.finish(turn) }
+            let ownsTurn = await session.codexDispatchSerialGate.awaitTurn(turn)
+            XCTAssertTrue(ownsTurn)
+            let steer = Task { @MainActor in
+                await linked.bridge.steer(target: linked.target, message: "change course", idempotencyKey: "waiting")
+            }
+            try await AsyncTestWait.waitUntil("steer waits for its turn", timeout: 4) {
+                session.items.contains { $0.text == "change course" }
+            }
+
+            if removesLink { await linked.removeLink() }
+            session.codexDispatchSerialGate.finish(turn)
+            let outcome = await steer.value
+
+            if removesLink {
+                XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
+                XCTAssertFalse(session.items.contains { $0.text == "change course" })
+            }
+            XCTAssertEqual(controller.steeredTexts.count, removesLink ? 0 : 1)
+            XCTAssertEqual(controller.startedTurnCount, 1, "The running turn is left alone")
+        }
+    }
+
     private func computerUseRemoteRequest(_ text: String) -> AgentSessionLinkSendRequest {
         .init(
             linkID: UUID(), linkGeneration: 1,
@@ -1994,9 +2066,6 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             defaults: defaults,
             fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("globalSettings.json"))
         )
-        store.setModelRouterEnabled(false)
-        store.setUsageBalancingEnabled(false)
-        store.setAutoEffortEnabled(false)
         fixture.viewModel.modelRouterSettingsStore = store
         addTeardownBlock { @MainActor in
             for session in Array(fixture.viewModel.sessions.values) {
@@ -4620,7 +4689,7 @@ extension CodexResumeWedgeCommitTests {
                     await f.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "request-turn"), session: f.session, sourceController: current)
                     if scope != "no-request" {
                         var params: [String: CodexJSONValue] = [
-                            "serverName": .string("RepoPromptCE"), "toolName": .string("apply_edits"),
+                            "serverName": .string(MCPIntegrationHelper.repoPromptMCPServerName), "toolName": .string("apply_edits"),
                             "threadId": .string(scope.hasPrefix("foreign-thread") ? "other-thread" : Self.oldThreadID),
                             "turnId": .string(scope == "foreign-turn" ? "other-turn" : "request-turn"),
                             "itemId": .string("permission-item"), "cwd": .string("/tmp"),
@@ -5253,7 +5322,7 @@ extension CodexResumeWedgeCommitTests {
         let itemID = "mcp-conflicting-completion"
         let scope: [String: CodexJSONValue] = ["threadId": .string(Self.oldThreadID), "turnId": .string("progress-turn")]
         let successful: [String: CodexJSONValue] = [
-            "id": .string(itemID), "type": .string("mcpToolCall"), "server": .string("RepoPromptCE"),
+            "id": .string(itemID), "type": .string("mcpToolCall"), "server": .string(MCPIntegrationHelper.repoPromptMCPServerName),
             "tool": .string("read_file"), "arguments": .object([:]), "status": .string("completed"),
             "result": .object(["content": .array([])])
         ]
@@ -5265,7 +5334,7 @@ extension CodexResumeWedgeCommitTests {
         await controller.test_handleNotification(method: "codex/event/mcp_tool_call_end", params: scope.merging([
             "msg": .object([
                 "call_id": .string(itemID),
-                "invocation": .object(["server": .string("RepoPromptCE"), "tool": .string("read_file"), "arguments": .object([:])]),
+                "invocation": .object(["server": .string(MCPIntegrationHelper.repoPromptMCPServerName), "tool": .string("read_file"), "arguments": .object([:])]),
                 "result": .object(["Err": .string("conflicting failure")])
             ])
         ]) { _, value in value })

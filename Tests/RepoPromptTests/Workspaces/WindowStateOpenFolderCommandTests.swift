@@ -21,12 +21,12 @@ import XCTest
             try await super.setUp()
             originalMCPAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-            originalStoragePath = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
+            originalStoragePath = UserDefaults.standard.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             storageRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("WindowStateOpenFolderCommandTests-\(UUID().uuidString)", isDirectory: true)
             storageRoot = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: storageRoot)
             try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
-            UserDefaults.standard.set(storageRoot.path, forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.set(storageRoot.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
         }
 
@@ -45,9 +45,9 @@ import XCTest
             await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
             try? FileManager.default.removeItem(at: storageRoot)
             if let originalStoragePath {
-                UserDefaults.standard.set(originalStoragePath, forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.set(originalStoragePath, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
             GlobalSettingsStore.shared.setMCPAutoStart(originalMCPAutoStart, commit: false)
             try await super.tearDown()
@@ -641,7 +641,7 @@ import XCTest
             lowerRankedWindow.promptManager.promptText = "lower-before"
             winnerWindow.promptManager.promptText = "winner-before"
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?focus=true&ephemeral=true&files=\(payloadFile.path)&prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?focus=true&ephemeral=true&files=\(payloadFile.path)&prompt=after"
             ))
 
             await AppDeepLinkRouter(windowStatesManager: .shared).route(url: url)
@@ -706,7 +706,7 @@ import XCTest
             receivingWindow.promptManager.promptText = "receiving-before"
             unownedWindow.promptManager.promptText = "unowned-before"
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?focus=true&files=\(payloadFile.path)&prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?focus=true&files=\(payloadFile.path)&prompt=after"
             ))
 
             await AppDeepLinkRouter(windowStatesManager: .shared).route(
@@ -766,7 +766,7 @@ import XCTest
             }))
 
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?files=\(payloadFile.path)&prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?files=\(payloadFile.path)&prompt=after"
             ))
             await AppDeepLinkRouter(windowStatesManager: .shared).route(
                 url: url,
@@ -902,7 +902,7 @@ import XCTest
             receivingWindow.promptManager.promptText = "receiving-before"
             let receivingCountBeforeRoute = receivingWindow.workspaceManager.workspaces.count
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(requestedFolder.path)?focus=true&files=\(requestedFile.path)&prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(requestedFolder.path)?focus=true&files=\(requestedFile.path)&prompt=after"
             ))
 
             await AppDeepLinkRouter(windowStatesManager: .shared).route(url: url)
@@ -967,7 +967,7 @@ import XCTest
             receivingWindow.promptManager.promptText = "receiving-before"
             let receivingCountBeforeRoute = receivingWindow.workspaceManager.workspaces.count
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(requestedFolder.path)?focus=true&prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(requestedFolder.path)?focus=true&prompt=after"
             ))
 
             await AppDeepLinkRouter(windowStatesManager: .shared).route(url: url)
@@ -2026,7 +2026,7 @@ import XCTest
             let countBeforeRoute = targetWindow.workspaceManager.workspaces.count
             targetWindow.setAutomaticCommandProcessingForTesting(false)
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?files=\(payloadFile.path)&prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?files=\(payloadFile.path)&prompt=after"
             ))
 
             await AppDeepLinkRouter(windowStatesManager: .shared).route(
@@ -2262,7 +2262,7 @@ import XCTest
             activeWindow.setAutomaticCommandProcessingForTesting(false)
             receivingWindow.setAutomaticCommandProcessingForTesting(false)
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?focus=true&ephemeral=true&files=\(payloadFile.path)&prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?focus=true&ephemeral=true&files=\(payloadFile.path)&prompt=after"
             ))
 
             await AppDeepLinkRouter(windowStatesManager: .shared).route(
@@ -2293,10 +2293,10 @@ import XCTest
             firstWindow.setAutomaticCommandProcessingForTesting(false)
             secondWindow.setAutomaticCommandProcessingForTesting(false)
             let firstURL = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?focus=true&files=\(firstFile.path)&prompt=first"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?focus=true&files=\(firstFile.path)&prompt=first"
             ))
             let secondURL = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?focus=true&files=\(secondFile.path)&prompt=second"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?focus=true&files=\(secondFile.path)&prompt=second"
             ))
             let router = AppDeepLinkRouter(windowStatesManager: .shared)
 
@@ -2340,7 +2340,7 @@ import XCTest
                 targetWindow.beginClose()
             }
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?prompt=after"
             ))
             let pendingCountBeforeRoute = WindowStatesManager.shared.pendingURLs.count
 
@@ -2369,7 +2369,7 @@ import XCTest
                 targetWindow.beginClose()
             }
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?prompt=after"
             ))
             let originalPendingURLs = WindowStatesManager.shared.pendingURLs
             WindowStatesManager.shared.pendingURLs = []
@@ -2401,7 +2401,7 @@ import XCTest
                 targetWindow.beginClose()
             }
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?prompt=after"
             ))
             let originalPendingURLs = WindowStatesManager.shared.pendingURLs
             WindowStatesManager.shared.pendingURLs = []
@@ -2455,7 +2455,7 @@ import XCTest
             activeWindow.promptManager.promptText = "active-before"
             receivingWindow.promptManager.promptText = "receiving-before"
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?focus=true&prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?focus=true&prompt=after"
             ))
 
             await AppDeepLinkRouter(windowStatesManager: .shared).route(url: url)
@@ -2485,7 +2485,7 @@ import XCTest
             activeWindow.promptManager.promptText = "active-before"
             receivingWindow.promptManager.promptText = "receiving-before"
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?prompt=after"
             ))
 
             await AppDeepLinkRouter(windowStatesManager: .shared).route(url: url)
@@ -2524,7 +2524,7 @@ import XCTest
             activeWindow.promptManager.promptText = "active-before"
             receivingWindow.promptManager.promptText = "receiving-before"
             let url = try XCTUnwrap(URL(
-                string: "repoprompt-ce://open/\(folder.path)?focus=true&prompt=after"
+                string: "\(AppDeepLinkURLScheme.canonical)://open/\(folder.path)?focus=true&prompt=after"
             ))
 
             await AppDeepLinkRouter(windowStatesManager: .shared).route(url: url)

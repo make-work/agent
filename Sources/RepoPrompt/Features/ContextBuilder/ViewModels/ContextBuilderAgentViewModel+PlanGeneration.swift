@@ -17,19 +17,7 @@ import SwiftUI
 // AgentLogEntry and AgentLogEntryType are defined in Models/Agent/AgentLogModels.swift
 
 extension ContextBuilderAgentViewModel {
-    @MainActor
-    func effectivePrompt(for tabID: UUID) -> String? {
-        guard let tab = workspaceManager?.composeTab(with: tabID) else { return nil }
-        let overrides = tab.contextOverrides
-        let prompt = overrides.useOverridePrompt
-            ? overrides.overridePromptText
-            : tab.promptText
-        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
     /// Centralized logic to compute chat name from a tab's title.
-    /// Used by both UI auto-plan and MCP plan/question flows.
     @MainActor
     func chatNameForTab(_ tabID: UUID) -> String {
         let tabName = workspaceManager?.composeTab(with: tabID)?.name
@@ -37,124 +25,6 @@ extension ContextBuilderAgentViewModel {
         let workspaceName = workspaceManager?.activeWorkspace?.name ?? "Workspace"
         let defaultName = "Plan – \(workspaceName)"
         return (tabName?.isEmpty == false) ? tabName! : defaultName
-    }
-
-    /// Starts the run-start-captured automatic analysis after successful discovery.
-    func maybeGenerateAutomaticFollowUp(
-        _ followUp: ContextBuilderFollowUpType,
-        for session: TabSession
-    ) {
-        guard session.agentRunState == .completed else {
-            debugLog("Automatic analysis skipped: run not completed for tab=\(session.tabID)")
-            return
-        }
-        guard !session.didUserCancelActiveContextBuilderRun, !session.isCancelling else {
-            debugLog("Automatic analysis skipped: user cancellation detected for tab=\(session.tabID)")
-            return
-        }
-        guard !session.isMCPControlledRun else {
-            debugLog("Automatic analysis suppressed for MCP-controlled run tab=\(session.tabID)")
-            return
-        }
-        guard let oracleVM = oracleViewModel else {
-            debugLog("Automatic analysis: OracleViewModel not set; skipping for tab=\(session.tabID)")
-            return
-        }
-        guard effectivePrompt(for: session.tabID) != nil else {
-            debugLog("Automatic analysis: no effective prompt; skipping for tab=\(session.tabID)")
-            return
-        }
-
-        let chatName = chatNameForTab(session.tabID)
-        let mode = followUp.headlessMode
-
-        debugLog("Automatic analysis: starting background generation for tab=\(session.tabID), mode=\(mode)")
-        startBackgroundPlanGeneration(
-            tabID: session.tabID,
-            oracleViewModel: oracleVM,
-            chatName: chatName,
-            mode: mode
-        )
-    }
-
-    /// Start background plan/review/question generation (headless mode).
-    /// Called when auto-generate is triggered after Context Builder completes.
-    /// Note: Only cancels any existing plan generation for THIS tab, not other tabs.
-    /// - Parameters:
-    ///   - tabID: The tab to generate for
-    ///   - oracleViewModel: The OracleViewModel to use for follow-up generation
-    ///   - chatName: Name for the resulting chat session
-    ///   - mode: The headless mode (plan/review/chat) - determines which system prompt and generation path to use
-    @MainActor
-    func startBackgroundPlanGeneration(
-        tabID: UUID,
-        oracleViewModel: OracleViewModel,
-        chatName: String = "Plan",
-        mode: HeadlessMode = .plan
-    ) {
-        // Session must exist - caller ensures tab is valid
-        let session = session(for: tabID)
-        guard let originWorkspaceID = workspaceID(containing: tabID) else {
-            session.backgroundPlanError = ContextBuilderGenerationError.missingWorkspace.errorDescription
-            updateRuntimeBindings(from: session)
-            return
-        }
-
-        // Cancel any existing background plan task for THIS tab only
-        session.backgroundPlanTask?.cancel()
-        let generationID = UUID()
-        session.backgroundPlanGenerationID = generationID
-
-        session.generatedAnswerRoute = nil
-        session.isBackgroundPlanGenerating = true
-        session.backgroundPlanError = nil
-        session.backgroundPlanResponseText = nil
-        session.backgroundPlanReasoningText = nil
-        clearPendingBackgroundPlanUIRefresh(for: tabID)
-        applyPlanPreview(to: session)
-        updateRuntimeBindings(from: session)
-
-        session.backgroundPlanTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard let session = sessions[tabID] else { return }
-
-            do {
-                let reply = try await generatePlanFromDiscovery(
-                    tabID: tabID,
-                    originWorkspaceID: originWorkspaceID,
-                    oracleViewModel: oracleViewModel,
-                    chatName: chatName,
-                    mode: mode
-                )
-                guard session.backgroundPlanGenerationID == generationID else { return }
-                // generatedAnswerRoute is set inside generatePlanFromDiscovery
-                session.isBackgroundPlanGenerating = false
-                if let response = reply.response, !response.isEmpty {
-                    session.backgroundPlanResponseText = response
-                }
-                clearPendingBackgroundPlanUIRefresh(for: tabID)
-                applyPlanPreview(to: session)
-                updateRuntimeBindings(from: session)
-            } catch {
-                guard session.backgroundPlanGenerationID == generationID else { return }
-                // Treat both outer Task cancellation and stream CancellationError as "user cancelled".
-                if Task.isCancelled || (error is CancellationError) {
-                    session.backgroundPlanResponseText = nil
-                    session.backgroundPlanReasoningText = nil
-                    session.backgroundPlanError = nil
-                } else {
-                    session.backgroundPlanError = error.asFriendlyString()
-                }
-                session.isBackgroundPlanGenerating = false
-                clearPendingBackgroundPlanUIRefresh(for: tabID)
-                applyPlanPreview(to: session)
-                updateRuntimeBindings(from: session)
-            }
-
-            // Clear task reference when this run ends for any reason
-            session.backgroundPlanGenerationID = nil
-            session.backgroundPlanTask = nil
-        }
     }
 
     /// Cancel any in-progress background plan generation for a specific tab and reset to "ready to generate" state.
@@ -173,9 +43,7 @@ extension ContextBuilderAgentViewModel {
             }
         }
 
-        // 2) Cancel the wrapper task and drain every grouped member before teardown completes.
-        session.backgroundPlanTask?.cancel()
-        session.backgroundPlanGenerationID = nil
+        // 2) Drain every grouped member before teardown completes.
         if let oracleVM = oracleViewModel, session.followUpOracleGroupTask != nil {
             let generation = session.followUpOracleGroupState.generation
             Task { @MainActor [weak self] in
@@ -187,7 +55,6 @@ extension ContextBuilderAgentViewModel {
                 )
             }
         }
-        session.backgroundPlanTask = nil
 
         // 3) Reset UI state on the tab
         session.isBackgroundPlanGenerating = false
@@ -199,14 +66,6 @@ extension ContextBuilderAgentViewModel {
         clearPendingBackgroundPlanUIRefresh(for: targetTabID)
         applyPlanPreview(to: session)
         updateRuntimeBindings(from: session)
-    }
-
-    /// Clear background plan state for a specific tab (e.g., when starting a new discovery run).
-    /// - Parameter tabID: The tab to clear. If nil, clears for the current active tab.
-    @MainActor
-    func clearBackgroundPlanState(forTabID tabID: UUID? = nil) {
-        cancelBackgroundPlanGeneration(forTabID: tabID)
-        // generatedAnswerRoute is cleared in cancelBackgroundPlanGeneration
     }
 
     /// Claims generation-safe MCP control ownership for discovery plus any follow-up generation.
@@ -245,37 +104,6 @@ extension ContextBuilderAgentViewModel {
         updateRuntimeBindings(from: session)
     }
 
-    @MainActor
-    func generatedPlanResponseText(for tabID: UUID? = nil) -> String? {
-        let targetTabID = tabID ?? currentTabID
-        guard let targetTabID, let session = sessions[targetTabID] else { return nil }
-        return session.backgroundPlanResponseText
-    }
-
-    /// Use the generated plan text as the main prompt.
-    /// Sets the prompt text in PromptViewModel and clears the plan generation state.
-    @MainActor
-    func useGeneratedPlanAsPrompt() {
-        guard let tabID = currentTabID,
-              let session = sessions[tabID],
-              let planText = session.backgroundPlanResponseText,
-              !planText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            return
-        }
-
-        // Set the prompt text
-        promptManager.promptText = planText
-
-        // Clear plan state for this tab (keep generatedAnswerRoute for "View in Chat" if desired)
-        session.backgroundPlanResponseText = nil
-        session.backgroundPlanReasoningText = nil
-        session.backgroundPlanError = nil
-        clearPendingBackgroundPlanUIRefresh(for: tabID)
-        applyPlanPreview(to: session)
-        updateRuntimeBindings(from: session)
-    }
-
     func activeRunBehavior(for tabID: UUID?) -> ContextBuilderRunBehavior? {
         guard let tabID,
               let record = runRegistry.activeRecord(tabID: tabID),
@@ -291,12 +119,6 @@ extension ContextBuilderAgentViewModel {
     func planStatus(for tabID: UUID?) -> ContextBuilderPlanStatus {
         guard let id = tabID, let session = sessions[id] else { return .idle }
         return session.planStatus
-    }
-
-    @MainActor
-    func failedAnswerRoute(for tabID: UUID?) -> ContextBuilderGeneratedAnswerRoute? {
-        guard let tabID else { return nil }
-        return sessions[tabID]?.failedAnswerRoute
     }
 
     /// Returns the current context-builder follow-up Oracle chat ID for a tab, when known.
@@ -641,7 +463,6 @@ extension ContextBuilderAgentViewModel {
     }
 
     /// Unified follow-up generator that always streams in a real chat session.
-    /// Used by both MCP-triggered follow-ups and UI auto-generate follow-ups.
     @MainActor
     func runFollowUpOracleStream(
         for tabID: UUID,
@@ -1065,8 +886,6 @@ extension ContextBuilderAgentViewModel {
 
     // MARK: - MCP UI State Setters
 
-    // These allow MCP to update UI progress without going through startBackgroundPlanGeneration
-
     @MainActor
     func setBackgroundPlanGenerating(_ generating: Bool, forTabID tabID: UUID? = nil) {
         let targetTabID = tabID ?? currentTabID
@@ -1099,101 +918,4 @@ extension ContextBuilderAgentViewModel {
         applyPlanPreview(to: session)
         updateRuntimeBindings(from: session)
     }
-
-    /// Generate an implementation plan using the built context.
-    /// Called from UI when user clicks "Generate Plan" after Context Builder completes.
-    ///
-    /// - Parameters:
-    ///   - tabID: The tab containing the discovery results
-    ///   - oracleViewModel: The OracleViewModel to use for follow-up generation
-    ///   - chatName: Optional name for the resulting chat session
-    ///   - mode: The headless mode (plan/review/chat) - determines which system prompt and generation path to use
-    ///   - onProgress: Optional callback invoked with accumulated text and reasoning during streaming
-    /// - Returns: The chat reply with chat_id for follow-up
-    @MainActor
-    func generatePlanFromDiscovery(
-        tabID: UUID,
-        originWorkspaceID: UUID,
-        oracleViewModel: OracleViewModel,
-        chatName: String? = nil,
-        mode: HeadlessMode = .plan,
-        onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil
-    ) async throws -> ChatSendReply {
-        // Get the tab's current state after Context Builder completed
-        guard let tab = workspaceManager?.composeTab(with: tabID) else {
-            throw ContextBuilderGenerationError.missingTab
-        }
-
-        // Effective prompt: override if set, else tab's promptText
-        let overrides = tab.contextOverrides
-        let prompt = overrides.useOverridePrompt
-            ? overrides.overridePromptText
-            : tab.promptText
-
-        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ContextBuilderGenerationError.emptyPrompt
-        }
-
-        let selection = tab.selection
-
-        // Determine default chat name based on mode
-        let defaultChatName = switch mode {
-        case .plan: "Plan"
-        case .review: "Review"
-        case .chat: "Answer"
-        }
-        let reviewGitContext = mode == .review
-            ? await promptManager.freezePromptGitReviewContext(tabID: tabID, base: "HEAD")
-            : .automaticOnly()
-        let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: originWorkspaceID)
-        guard let primaryModelRaw = profile.planningModelRaw else {
-            throw ContextBuilderGenerationError.oracleModelUnavailable(
-                "Select an Oracle model in Agent Models before generating a follow-up."
-            )
-        }
-        let chatPresetManager = ChatPresetManager.shared
-        let chatPresetMode: ChatPresetMode = switch mode {
-        case .chat: .chat
-        case .plan: .plan
-        case .review: .review
-        }
-        let builtInChatPreset = switch mode {
-        case .chat: ChatPreset.BuiltIn.chat
-        case .plan: ChatPreset.BuiltIn.plan
-        case .review: ChatPreset.BuiltIn.review
-        }
-        let defaultChatPreset = chatPresetManager.defaultPreset(for: chatPresetMode) ?? builtInChatPreset
-        let snapshot = OracleSelectionSnapshot(
-            origin: .contextBuilderUI,
-            agentModelsProfile: profile,
-            modelPresets: [],
-            modelPresetsExposed: false,
-            modelPresetsTemporarilyDisabled: false,
-            chatPresets: chatPresetManager.allPresets,
-            defaultChatPresets: [chatPresetMode: defaultChatPreset],
-            contextBuilderUIModelStrings: [primaryModelRaw] + profile.additionalOracleModelRaws,
-            contextBuilderUIChatPreset: defaultChatPreset
-        )
-        try await promptManager.apiSettingsViewModel?.awaitInitialCLIAvailability()
-        let resolver = OracleExecutionResolver(promptViewModel: promptManager)
-        let execution = try resolver.resolve(
-            choice: .automatic,
-            mode: mode.mcpModeName,
-            snapshot: snapshot
-        )
-        return try await runFollowUpOracleStream(
-            for: tabID,
-            originWorkspaceID: originWorkspaceID,
-            oracleViewModel: oracleViewModel,
-            mode: mode,
-            prompt: prompt,
-            selection: selection,
-            reviewGitContext: reviewGitContext,
-            chatName: chatName ?? defaultChatName,
-            execution: execution,
-            onProgress: onProgress
-        )
-    }
-
-    // MARK: - Clarifying Questions
 }

@@ -59,6 +59,11 @@ package enum AgentProviderKind: String, CaseIterable, Hashable {
         }
     }
 
+    /// Grok Build advertises no ACP image capability; its provider rejects attachments.
+    package var acceptsFileAttachments: Bool {
+        self != .grokBuild
+    }
+
     package var acpProviderID: ACPProviderID? {
         switch self {
         case .openCode:

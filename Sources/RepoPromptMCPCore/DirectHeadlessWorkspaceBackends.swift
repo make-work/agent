@@ -671,10 +671,6 @@ actor DirectHeadlessWorkspaceBackend: DomainWorkspaceCapabilityBackend {
         try await service.mutateSelection(request)
     }
 
-    func inspectCodeStructure(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
-        try await service.inspectCodeStructure(request)
-    }
-
     func renderFileTree(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
         try await service.renderFileTree(request)
     }

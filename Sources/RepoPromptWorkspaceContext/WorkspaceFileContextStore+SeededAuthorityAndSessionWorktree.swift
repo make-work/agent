@@ -1,7 +1,6 @@
 import CoreServices
 import Dispatch
 import Foundation
-import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -1524,15 +1523,6 @@ extension WorkspaceFileContextStore {
         #endif
         for path in newlyPublishedPaths {
             finishPendingSeededRootVisibility(path: path)
-        }
-        for pending in pendingRoots {
-            let rootEpoch = WorkspaceCodemapRootEpoch(
-                rootID: pending.state.root.id,
-                rootLifetimeID: pending.state.lifetimeID
-            )
-            recordCodemapRootReadyForGraphIndexBuild(rootEpoch: rootEpoch)
-            publishCodemapRootStatusesIfChanged()
-            scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: rootEpoch)
         }
         scheduleOrphanedSessionWorktreeResourceCleanup(previousResources)
         return installedRoots

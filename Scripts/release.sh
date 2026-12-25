@@ -12,12 +12,12 @@ CODEX_MANIFEST="$APPROVED_SOURCE_ROOT/Vendor/Codex/manifest.json"
 cd "$ROOT_DIR"
 
 source "$CONTROL_PLANE_SCRIPTS_DIR/load_release_metadata.sh"
-source "$CONTROL_PLANE_SCRIPTS_DIR/release_sentry_symbols.sh"
+source "$CONTROL_PLANE_SCRIPTS_DIR/release_debug_symbols.sh"
 load_release_metadata "$ROOT_DIR"
 identity_assignments="$(python3 -B "$CONTROL_PLANE_SCRIPTS_DIR/product_identity.py" release)" || exit
 eval "$identity_assignments"
 configure_release_architectures
-configure_release_sentry_symbol_mappings "$APP_NAME"
+configure_release_dsym_mappings "$APP_NAME"
 
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 APP_BUNDLE="$ROOT_DIR/.build/release/$APP_NAME.app"
@@ -28,13 +28,7 @@ DMG="$DIST_DIR/$ARCHIVE_BASENAME.dmg"
 APPCAST="$DIST_DIR/appcast.xml"
 CHECKSUMS="$DIST_DIR/SHA256SUMS"
 BUILD_ARTIFACT_MANIFEST="$ROOT_DIR/.build/release/$APP_NAME-artifact-manifest.json"
-SENTRY_SYMBOLS_DIR="$ROOT_DIR/.build/sentry-symbols/release"
-SENTRY_RELEASE_NAME="$BUNDLE_ID@$MARKETING_VERSION+$BUILD_NUMBER"
-SENTRY_API_BASE_URL="${REPOPROMPT_SENTRY_API_BASE_URL:-https://sentry.io/api/0}"
-SENTRY_CONNECT_TIMEOUT_SECONDS="${REPOPROMPT_SENTRY_CONNECT_TIMEOUT_SECONDS:-10}"
-SENTRY_REQUEST_TIMEOUT_SECONDS="${REPOPROMPT_SENTRY_REQUEST_TIMEOUT_SECONDS:-60}"
-SENTRY_OPERATION_ATTEMPTS=3
-SENTRY_CURL_CONFIG=""
+DEBUG_SYMBOLS_DIR="$ROOT_DIR/.build/debug-symbols/release"
 FINAL_ARTIFACT_MANIFEST="$DIST_DIR/$ARCHIVE_BASENAME-artifact-manifest.json"
 STAGE_ARCHIVE="$DIST_DIR/$ARCHIVE_BASENAME-stage.zip"
 STAGE_ARCHIVE_CHECKSUM="$STAGE_ARCHIVE.sha256"
@@ -75,25 +69,6 @@ require_file() {
 
 require_env() {
     [[ -n "${!1:-}" ]] || fail "Missing required environment variable: $1"
-}
-
-validate_bounded_positive_integer() {
-    local name="$1"
-    local value="$2"
-    local maximum="$3"
-    [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "$name must be a positive integer"
-    (( value <= maximum )) || fail "$name must not exceed $maximum seconds"
-}
-
-validate_sentry_network_bounds() {
-    validate_bounded_positive_integer REPOPROMPT_SENTRY_CONNECT_TIMEOUT_SECONDS "$SENTRY_CONNECT_TIMEOUT_SECONDS" 60
-    validate_bounded_positive_integer REPOPROMPT_SENTRY_REQUEST_TIMEOUT_SECONDS "$SENTRY_REQUEST_TIMEOUT_SECONDS" 300
-    (( SENTRY_CONNECT_TIMEOUT_SECONDS <= SENTRY_REQUEST_TIMEOUT_SECONDS )) ||
-        fail "REPOPROMPT_SENTRY_CONNECT_TIMEOUT_SECONDS must not exceed REPOPROMPT_SENTRY_REQUEST_TIMEOUT_SECONDS"
-}
-
-sentry_linking_enabled() {
-    release_sentry_linking_enabled
 }
 
 require_release_tag_matches_metadata() {
@@ -151,8 +126,7 @@ run_source_preflight() {
     require_file "$ROOT_DIR/Vendor/Sparkle/SHA256SUMS"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/sign_staged_release.sh"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/embedded_provisioning_profile.py"
-    require_file "$CONTROL_PLANE_SCRIPTS_DIR/upload_sentry_debug_symbols.sh"
-    require_file "$CONTROL_PLANE_SCRIPTS_DIR/release_sentry_symbols.sh"
+    require_file "$CONTROL_PLANE_SCRIPTS_DIR/release_debug_symbols.sh"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/build_swiftpm_release_products.sh"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/product_identity.py"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/compare_swiftpm_release_resources.py"
@@ -270,323 +244,10 @@ write_final_artifact_manifest() {
         --expected-architectures "$RELEASE_ARCHS"
 }
 
-require_sentry_api_configuration() {
-    sentry_linking_enabled || return 0
-    [[ -n "${SENTRY_AUTH_TOKEN:-}" || -n "${REPOPROMPT_SENTRY_AUTH_TOKEN_FILE:-${SENTRY_AUTH_TOKEN_FILE:-}}" ]] || fail "Official Sentry-enabled release publishing requires SENTRY_AUTH_TOKEN or REPOPROMPT_SENTRY_AUTH_TOKEN_FILE for Sentry release metadata and debug symbol upload."
-    require_env REPOPROMPT_SENTRY_ORG
-    require_env REPOPROMPT_SENTRY_PROJECT
-    require_command curl
-    require_command jq
-}
-
-require_sentry_publish_configuration() {
-    require_sentry_api_configuration
-    require_command sentry-cli
-}
-
-prepare_sentry_api_access() {
-    sentry_linking_enabled || return 0
-    validate_sentry_network_bounds
-    [[ -n "$SENTRY_CURL_CONFIG" && -f "$SENTRY_CURL_CONFIG" ]] && return 0
-    [[ -n "$TMP_DIR" ]] || fail "Sentry API access requires an initialized release workspace"
-    local token="${SENTRY_AUTH_TOKEN:-}"
-    if [[ -z "$token" ]]; then
-        local configured_token_file="${REPOPROMPT_SENTRY_AUTH_TOKEN_FILE:-${SENTRY_AUTH_TOKEN_FILE:-}}"
-        [[ -n "$configured_token_file" ]] || fail "Missing Sentry auth token file"
-        [[ -f "$configured_token_file" ]] || fail "Sentry auth token file does not exist: $configured_token_file"
-        token="$(tr -d '\r\n' < "$configured_token_file")"
-    fi
-    [[ -n "$token" ]] || fail "Sentry auth token file was empty"
-
-    SENTRY_CURL_CONFIG="$TMP_DIR/sentry-curl.conf"
-    local normalized_token_file="$TMP_DIR/sentry-auth-token"
-    (
-        umask 077
-        printf '%s' "$token" > "$normalized_token_file"
-        printf 'header = "Authorization: Bearer %s"\n' "$token" > "$SENTRY_CURL_CONFIG"
-    )
-    chmod 600 "$normalized_token_file" "$SENTRY_CURL_CONFIG"
-    REPOPROMPT_SENTRY_AUTH_TOKEN_FILE="$normalized_token_file"
-    export REPOPROMPT_SENTRY_AUTH_TOKEN_FILE
-    unset SENTRY_AUTH_TOKEN
-}
-
-sentry_releases_endpoint() {
-    local encoded_org
-    encoded_org="$(jq -rn --arg value "$REPOPROMPT_SENTRY_ORG" '$value | @uri')"
-    printf '%s/organizations/%s/releases/' "${SENTRY_API_BASE_URL%/}" "$encoded_org"
-}
-
-sentry_release_endpoint() {
-    local encoded_release
-    encoded_release="$(jq -rn --arg value "$SENTRY_RELEASE_NAME" '$value | @uri')"
-    printf '%s%s/' "$(sentry_releases_endpoint)" "$encoded_release"
-}
-
-sentry_release_preflight_endpoint() {
-    local encoded_project
-    encoded_project="$(jq -rn --arg value "$REPOPROMPT_SENTRY_PROJECT" '$value | @uri')"
-    printf '%s?project=%s&per_page=1' "$(sentry_releases_endpoint)" "$encoded_project"
-}
-
-sentry_api_request() {
-    local method="$1"
-    local endpoint="$2"
-    local output_file="$3"
-    local body_file="${4:-}"
-    local args=(
-        --silent
-        --show-error
-        --connect-timeout "$SENTRY_CONNECT_TIMEOUT_SECONDS"
-        --max-time "$SENTRY_REQUEST_TIMEOUT_SECONDS"
-        --output "$output_file"
-        --write-out '%{http_code}'
-        --request "$method"
-        --config "$SENTRY_CURL_CONFIG"
-        --header 'Accept: application/json'
-    )
-    if [[ -n "$body_file" ]]; then
-        args+=(--header 'Content-Type: application/json' --data-binary "@$body_file")
-    fi
-
-    local status curl_status
-    if status="$(curl "${args[@]}" "$endpoint")"; then
-        curl_status=0
-    else
-        curl_status=$?
-    fi
-    if (( curl_status != 0 )); then
-        printf 'transport:%s' "$curl_status"
-        return 0
-    fi
-    [[ "$status" =~ ^[0-9]{3}$ ]] || fail "Sentry release API returned an invalid HTTP status"
-    printf '%s' "$status"
-}
-
-sentry_transport_failed() {
-    [[ "$1" == transport:* ]]
-}
-
-sentry_http_response_ambiguous() {
-    [[ "$1" =~ ^5[0-9][0-9]$ ]]
-}
-
-sentry_request_ambiguous() {
-    sentry_transport_failed "$1" || sentry_http_response_ambiguous "$1"
-}
-
-fail_sentry_unknown_transport_state() {
-    fail "Unable to reconcile Sentry release state after bounded transport or HTTP 5xx responses; no further mutation was attempted"
-}
-
-fail_sentry_release_api_status() {
-    local action="$1"
-    local status="$2"
-    case "$status" in
-        401)
-            fail "Sentry release API rejected the organization token (HTTP 401); verify that SENTRY_AUTH_TOKEN is current"
-            ;;
-        403)
-            fail "Sentry release API rejected the organization token (HTTP 403); verify org:ci access to $REPOPROMPT_SENTRY_ORG/$REPOPROMPT_SENTRY_PROJECT"
-            ;;
-        *)
-            fail "Sentry release API could not $action (HTTP $status)"
-            ;;
-    esac
-}
-
-validate_sentry_release_response() {
-    local response_file="$1"
-    local label="$2"
-    jq -e \
-        --arg version "$SENTRY_RELEASE_NAME" \
-        --arg project "$REPOPROMPT_SENTRY_PROJECT" \
-        '.version == $version and
-            (.projects | type == "array") and
-            any(.projects[]?; .slug == $project)' \
-        "$response_file" >/dev/null ||
-        fail "Sentry release API returned malformed or mismatched JSON for $label"
-}
-
-reconcile_sentry_release_identity_after_ambiguous_mutation() {
-    local response_file="$1"
-    local label="$2"
-    local status observation
-    for ((observation = 1; observation <= SENTRY_OPERATION_ATTEMPTS; observation++)); do
-        status="$(sentry_api_request GET "$(sentry_release_endpoint)" "$response_file")"
-        if sentry_request_ambiguous "$status"; then
-            continue
-        fi
-        [[ "$status" =~ ^2[0-9][0-9]$ ]] ||
-            fail_sentry_release_api_status "reconcile release $SENTRY_RELEASE_NAME after $label" "$status"
-        validate_sentry_release_response "$response_file" "$label reconciliation"
-        return 0
-    done
-    fail_sentry_unknown_transport_state
-}
-
-preflight_sentry_release_access() {
-    sentry_linking_enabled || return 0
-    prepare_sentry_api_access
-    local response_file="$TMP_DIR/sentry-release-preflight.json"
-    local status
-    status="$(sentry_api_request GET "$(sentry_release_preflight_endpoint)" "$response_file")"
-    if sentry_transport_failed "$status"; then
-        fail "Unable to verify Sentry release access within the configured network deadline"
-    fi
-    [[ "$status" =~ ^2[0-9][0-9]$ ]] ||
-        fail_sentry_release_api_status "verify release access" "$status"
-    jq -e 'type == "array" and all(.[]; .version | type == "string")' "$response_file" >/dev/null ||
-        fail "Sentry release API returned malformed JSON during access preflight"
-    printf 'OK: Sentry org:ci release access verified for %s/%s.\n' \
-        "$REPOPROMPT_SENTRY_ORG" "$REPOPROMPT_SENTRY_PROJECT"
-}
-
-prepare_sentry_release() {
-    sentry_linking_enabled || return 0
-    prepare_sentry_api_access
-    local source_repository="${SOURCE_GITHUB_REPOSITORY:-$GITHUB_REPOSITORY}"
-    [[ -n "$source_repository" ]] || fail "Missing SOURCE_GITHUB_REPOSITORY for Sentry commit association"
-    printf 'Preparing Sentry release %s for %s/%s.\n' "$SENTRY_RELEASE_NAME" "$REPOPROMPT_SENTRY_ORG" "$REPOPROMPT_SENTRY_PROJECT"
-    local release_response="$TMP_DIR/sentry-release.json"
-    local create_body="$TMP_DIR/sentry-release-create.json"
-    local status attempt prepared=0
-    jq -n \
-        --arg version "$SENTRY_RELEASE_NAME" \
-        --arg project "$REPOPROMPT_SENTRY_PROJECT" \
-        --arg repository "$source_repository" \
-        --arg commit "$RELEASE_COMMIT" \
-        '{version: $version, projects: [$project], refs: [{repository: $repository, commit: $commit}]}' \
-        > "$create_body"
-    chmod 600 "$create_body"
-
-    for ((attempt = 1; attempt <= SENTRY_OPERATION_ATTEMPTS; attempt++)); do
-        status="$(sentry_api_request GET "$(sentry_release_endpoint)" "$release_response")"
-        if sentry_request_ambiguous "$status"; then
-            continue
-        fi
-        if [[ "$status" == "404" ]]; then
-            status="$(sentry_api_request POST "$(sentry_releases_endpoint)" "$release_response" "$create_body")"
-            if sentry_request_ambiguous "$status"; then
-                status="$(sentry_api_request GET "$(sentry_release_endpoint)" "$release_response")"
-                if sentry_request_ambiguous "$status"; then
-                    continue
-                fi
-                if [[ "$status" == "404" ]]; then
-                    continue
-                fi
-                [[ "$status" =~ ^2[0-9][0-9]$ ]] ||
-                    fail_sentry_release_api_status "reconcile release $SENTRY_RELEASE_NAME after create" "$status"
-                validate_sentry_release_response "$release_response" "release creation reconciliation"
-                prepared=1
-                break
-            fi
-            [[ "$status" =~ ^2[0-9][0-9]$ ]] ||
-                fail_sentry_release_api_status "create release $SENTRY_RELEASE_NAME" "$status"
-        elif [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
-            fail_sentry_release_api_status "look up release $SENTRY_RELEASE_NAME" "$status"
-        fi
-        validate_sentry_release_response "$release_response" "release preparation"
-        prepared=1
-        break
-    done
-    (( prepared == 1 )) || fail_sentry_unknown_transport_state
-
-    local refs_body="$TMP_DIR/sentry-release-refs.json"
-    jq -n \
-        --arg repository "$source_repository" \
-        --arg commit "$RELEASE_COMMIT" \
-        '{refs: [{repository: $repository, commit: $commit}]}' > "$refs_body"
-    chmod 600 "$refs_body"
-    for ((attempt = 1; attempt <= SENTRY_OPERATION_ATTEMPTS; attempt++)); do
-        status="$(sentry_api_request PUT "$(sentry_release_endpoint)" "$release_response" "$refs_body")"
-        if sentry_request_ambiguous "$status"; then
-            reconcile_sentry_release_identity_after_ambiguous_mutation "$release_response" "commit association"
-            continue
-        fi
-        [[ "$status" =~ ^2[0-9][0-9]$ ]] ||
-            fail_sentry_release_api_status "associate release commits" "$status"
-        validate_sentry_release_response "$release_response" "commit association"
-        return 0
-    done
-    fail "Unable to associate Sentry release commits after bounded retries of the idempotent request"
-}
-
-finalize_sentry_release() {
-    sentry_linking_enabled || return 0
-    prepare_sentry_api_access
-    local release_response="$TMP_DIR/sentry-release-finalize.json"
-    local finalize_body="$TMP_DIR/sentry-release-finalize-body.json"
-    local status attempt
-    jq -n --arg date_released "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
-        '{dateReleased: $date_released}' > "$finalize_body"
-    chmod 600 "$finalize_body"
-
-    for ((attempt = 1; attempt <= SENTRY_OPERATION_ATTEMPTS; attempt++)); do
-        status="$(sentry_api_request GET "$(sentry_release_endpoint)" "$release_response")"
-        if sentry_request_ambiguous "$status"; then
-            continue
-        fi
-        [[ "$status" =~ ^2[0-9][0-9]$ ]] ||
-            fail_sentry_release_api_status "look up release $SENTRY_RELEASE_NAME before finalization" "$status"
-        validate_sentry_release_response "$release_response" "release finalization"
-        if jq -e '.dateReleased | type == "string"' "$release_response" >/dev/null; then
-            printf 'OK: Sentry release %s is already finalized.\n' "$SENTRY_RELEASE_NAME"
-            return 0
-        fi
-        jq -e '.dateReleased == null' "$release_response" >/dev/null ||
-            fail "Sentry release API returned malformed finalization state"
-
-        status="$(sentry_api_request PUT "$(sentry_release_endpoint)" "$release_response" "$finalize_body")"
-        if sentry_request_ambiguous "$status"; then
-            status="$(sentry_api_request GET "$(sentry_release_endpoint)" "$release_response")"
-            if sentry_request_ambiguous "$status"; then
-                continue
-            fi
-            [[ "$status" =~ ^2[0-9][0-9]$ ]] ||
-                fail_sentry_release_api_status "reconcile release $SENTRY_RELEASE_NAME after finalization" "$status"
-            validate_sentry_release_response "$release_response" "release finalization reconciliation"
-            if jq -e '.dateReleased | type == "string"' "$release_response" >/dev/null; then
-                printf 'OK: Sentry release %s finalization confirmed after an ambiguous response.\n' "$SENTRY_RELEASE_NAME"
-                return 0
-            fi
-            jq -e '.dateReleased == null' "$release_response" >/dev/null ||
-                fail "Sentry release API returned malformed finalization state during reconciliation"
-            continue
-        fi
-        [[ "$status" =~ ^2[0-9][0-9]$ ]] ||
-            fail_sentry_release_api_status "finalize release $SENTRY_RELEASE_NAME" "$status"
-        validate_sentry_release_response "$release_response" "release finalization"
-        jq -e '.dateReleased | type == "string"' "$release_response" >/dev/null ||
-            fail "Sentry release API did not confirm finalization"
-        return 0
-    done
-    fail_sentry_unknown_transport_state
-}
-
-recover_sentry_finalization() {
-    [[ "${REPOPROMPT_ENABLE_SENTRY:-}" == "1" ]] ||
-        fail "finalize-sentry requires REPOPROMPT_ENABLE_SENTRY=1"
-    require_env RELEASE_TAG
-    require_release_tag_matches_metadata
-    require_sentry_api_configuration
-    TMP_DIR="$(mktemp -d)"
-    preflight_sentry_release_access
-    finalize_sentry_release
-}
-
-upload_required_sentry_symbols() {
-    require_sentry_publish_configuration
-    upload_release_sentry_symbols \
-        "$SENTRY_SYMBOLS_DIR" \
-        "$CONTROL_PLANE_SCRIPTS_DIR/upload_sentry_debug_symbols.sh" \
-        "${RELEASE_SENTRY_SYMBOL_MAPPINGS[@]}"
-}
-
 package_release_candidate() {
     configure_release_architectures "${REPOPROMPT_RELEASE_ARCHS:-}"
-    local candidate_sentry=1
-    if [[ "$RELEASE_ARCHS" == arm64 ]]; then candidate_sentry=0; fi
+    local candidate_dsyms=1
+    if [[ "$RELEASE_ARCHS" == arm64 ]]; then candidate_dsyms=0; fi
     resolve_without_lockfile_drift
     run_preflight
     require_command ditto
@@ -595,7 +256,7 @@ package_release_candidate() {
     "$RUN_WITHOUT_GITHUB_TOKENS" env -u SIGN_IDENTITY \
         REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
         REPOPROMPT_CONTROL_PLANE_SCRIPTS_DIR="$CONTROL_PLANE_SCRIPTS_DIR" \
-        REPOPROMPT_ENABLE_SENTRY="$candidate_sentry" \
+        REPOPROMPT_GENERATE_DSYMS="$candidate_dsyms" \
         RELEASE_ALLOW_ADHOC_SIGNING=1 \
         "$CONTROL_PLANE_SCRIPTS_DIR/package_app.sh" release "$RELEASE_ARCHS"
     run_preflight
@@ -619,8 +280,6 @@ package_release_candidate() {
 }
 
 verify_publish_inputs() {
-    sentry_linking_enabled ||
-        fail "Official release publishing requires REPOPROMPT_ENABLE_SENTRY=1"
     require_env RELEASE_TAG
     require_env RELEASE_COMMIT
     require_env SIGN_IDENTITY
@@ -633,7 +292,6 @@ verify_publish_inputs() {
     require_release_tag_matches_metadata
     require_file "$REPOPROMPT_PROVISIONING_PROFILE"
     require_file "$NOTARYTOOL_PRIVATE_KEY"
-    require_sentry_publish_configuration
 
     "$CONTROL_PLANE_SCRIPTS_DIR/verify_remote_release_commit.sh" "$RELEASE_TAG" "$RELEASE_COMMIT"
 }
@@ -650,10 +308,8 @@ submit_notarization() {
 # The secret-free stage runs as five phases so the Publish Release workflow can
 # show each one as its own step. `stage-publish` runs the same phases in the
 # same order in one process; the phases share state only through files on disk
-# (dist/, .build/release, and the Sentry symbol directory).
+# (dist/, .build/release, and the debug symbol directory).
 require_stage_inputs() {
-    sentry_linking_enabled ||
-        fail "Official release staging requires REPOPROMPT_ENABLE_SENTRY=1"
     require_env RELEASE_TAG
     require_env RELEASE_COMMIT
     require_command ditto
@@ -682,21 +338,19 @@ stage_package() {
     "$RUN_WITHOUT_GITHUB_TOKENS" env -u SIGN_IDENTITY \
         REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
         REPOPROMPT_CONTROL_PLANE_SCRIPTS_DIR="$CONTROL_PLANE_SCRIPTS_DIR" \
-        REPOPROMPT_ENABLE_SENTRY=1 \
+        REPOPROMPT_GENERATE_DSYMS=1 \
         RELEASE_ALLOW_ADHOC_SIGNING=1 \
         "$CONTROL_PLANE_SCRIPTS_DIR/package_app.sh" release
 }
 
-# Phase 4: validate the packaged app and its Sentry debug symbols.
+# Phase 4: validate the packaged app and its debug symbols.
 stage_validate() {
     require_stage_inputs
     unset GH_TOKEN GITHUB_TOKEN SOURCE_GH_TOKEN
     run_preflight
     validate_packaged_legal "$APP_BUNDLE"
     validate_public_app "$APP_BUNDLE" "$BUILD_ARTIFACT_MANIFEST" "Release staging"
-    require_release_sentry_symbols_when_enabled \
-        "$SENTRY_SYMBOLS_DIR" \
-        "${RELEASE_SENTRY_SYMBOL_MAPPINGS[@]}"
+    require_release_dsyms "$DEBUG_SYMBOLS_DIR" "${RELEASE_DSYM_MAPPINGS[@]}"
 }
 
 # Phase 5: write the secret-free staged archive and its checksum into dist/.
@@ -708,10 +362,10 @@ stage_archive() {
     mkdir -p "$stage_root/.build/release"
     ditto "$APP_BUNDLE" "$stage_root/.build/release/$APP_NAME.app"
     cp "$BUILD_ARTIFACT_MANIFEST" "$stage_root/.build/release/$APP_NAME-artifact-manifest.json"
-    stage_release_sentry_symbols \
-        "$SENTRY_SYMBOLS_DIR" \
-        "$stage_root/.build/sentry-symbols/release" \
-        "${RELEASE_SENTRY_SYMBOL_MAPPINGS[@]}"
+    stage_release_dsyms \
+        "$DEBUG_SYMBOLS_DIR" \
+        "$stage_root/.build/debug-symbols/release" \
+        "${RELEASE_DSYM_MAPPINGS[@]}"
     cp "$ROOT_DIR/version.env" "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$stage_root/"
     cp -R "$ROOT_DIR/ThirdPartyLicenses" "$stage_root/"
     printf '%s\n' "$RELEASE_COMMIT" > "$stage_root/RELEASE_COMMIT"
@@ -752,7 +406,7 @@ publish_staged_release() {
     verify_publish_inputs
     require_env REPOPROMPT_APPROVED_SOURCE_ROOT
     TMP_DIR="$(mktemp -d)"
-    # Resolve reviewed predecessors before signing/notarization or Sentry mutation.
+    # Resolve reviewed predecessors before signing/notarization.
     source "$CONTROL_PLANE_SCRIPTS_DIR/release_observation.sh"
     local predecessor_args=(--declaration "$ROLLOUT_DECLARATION") predecessor_role predecessor_tag predecessor_digest predecessor_channel repository
     while IFS=$'\t' read -r predecessor_role predecessor_tag predecessor_digest predecessor_channel; do
@@ -762,15 +416,14 @@ publish_staged_release() {
         [[ "$(shasum -a 256 "$TMP_DIR/predecessor-$predecessor_role/manifest.json" | awk '{print $1}')" == "$predecessor_digest" ]] || fail "Predecessor manifest digest mismatch"
         predecessor_args+=(--predecessor-manifest "$TMP_DIR/predecessor-$predecessor_role/manifest.json")
     done < <(python3 "$STABLE_ROLLOUT_TOOL" predecessor-values --declaration "$ROLLOUT_DECLARATION")
-    preflight_sentry_release_access
 
     [[ -d "$APP_BUNDLE" ]] || fail "Missing secret-free staged app bundle: $APP_BUNDLE"
     REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
         "$CONTROL_PLANE_SCRIPTS_DIR/validate_staged_release.sh"
-    verify_release_sentry_symbol_uuids_before_signing \
-        "$SENTRY_SYMBOLS_DIR" \
+    verify_release_dsym_uuids_before_signing \
+        "$DEBUG_SYMBOLS_DIR" \
         "$APP_BUNDLE" \
-        "${RELEASE_SENTRY_SYMBOL_MAPPINGS[@]}"
+        "${RELEASE_DSYM_MAPPINGS[@]}"
     REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
         "$CONTROL_PLANE_SCRIPTS_DIR/sign_staged_release.sh"
     prepare_dist
@@ -783,8 +436,6 @@ publish_staged_release() {
     xcrun stapler validate "$APP_BUNDLE"
     write_final_artifact_manifest
     validate_public_app "$APP_BUNDLE" "$FINAL_ARTIFACT_MANIFEST" "Final Developer ID app" "$SIGNING_TEAM_ID"
-    prepare_sentry_release
-    upload_required_sentry_symbols
 
     local role primary_artifact
     role="$(python3 "$STABLE_ROLLOUT_TOOL" current-role --declaration "$ROLLOUT_DECLARATION")"
@@ -853,14 +504,10 @@ publish_staged_release() {
     [[ "$role" == transition ]] || release_args+=("$DMG")
     local existing_release_state=""
     if existing_release_state="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
-        fail "GitHub release $RELEASE_TAG already exists (isDraft=$existing_release_state). Refusing to repeat publish-staged; inspect the existing release, then run release.sh finalize-sentry to idempotently recover Sentry finalization."
+        fail "GitHub release $RELEASE_TAG already exists (isDraft=$existing_release_state). Refusing to repeat publish-staged; inspect the existing release."
     fi
     gh release create "${release_args[@]}"
     printf 'Created draft GitHub release assets for %s.\n' "$RELEASE_TAG"
-
-    # Finalization marks release metadata, commits, and uploaded debug symbols ready.
-    # Stable promotion records production availability only after public verification.
-    finalize_sentry_release
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
@@ -879,7 +526,6 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         stage-validate) stage_validate ;;
         stage-archive) stage_archive ;;
         publish-staged) publish_staged_release ;;
-        finalize-sentry) recover_sentry_finalization ;;
-        *) fail "Usage: $0 sync-cli-version|preflight|preflight-tip|artifact|stage-publish|stage-verify-source|stage-prepare|stage-package|stage-validate|stage-archive|publish-staged|finalize-sentry" ;;
+        *) fail "Usage: $0 sync-cli-version|preflight|preflight-tip|artifact|stage-publish|stage-verify-source|stage-prepare|stage-package|stage-validate|stage-archive|publish-staged" ;;
     esac
 fi

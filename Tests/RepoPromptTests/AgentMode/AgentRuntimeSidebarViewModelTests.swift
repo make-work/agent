@@ -428,7 +428,6 @@ final class AgentRuntimeSidebarViewModelTests: XCTestCase {
             prompt: "",
             selection: selection,
             fileBlocks: nil,
-            codeStructure: nil,
             fileTree: nil,
             tokenStats: nil,
             userTokenStats: nil,
@@ -454,8 +453,6 @@ final class AgentRuntimeSidebarViewModelTests: XCTestCase {
                 tokens: 10,
                 renderMode: "full",
                 ranges: nil,
-                isAuto: false,
-                codemapOrigin: nil,
                 copyPreset: nil
             )
         }
@@ -615,13 +612,6 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
         var reported = AgentRuntimeSidebarViewModel.ContextSnapshot(selectedAgent: .claudeCode, selectedModelRaw: "claude-unlisted-model")
         reported.contextWindowTokens = 400_000
         XCTAssertEqual(reported.effectiveContextWindowTokens, 400_000)
-    }
-
-    func testDrawerTokenPillShowsCountWithoutAGuessedDenominator() {
-        XCTAssertEqual(AgentContextDrawerTokenEstimatePill.tokenSummaryText(usedTokens: 12300, contextWindowTokens: nil), "12.3K tokens")
-        XCTAssertEqual(AgentContextDrawerTokenEstimatePill.tokenSummaryText(usedTokens: 12300, contextWindowTokens: 400_000), "12.3K / 400.0K")
-        XCTAssertEqual(AgentContextDrawerTokenEstimatePill.budgetText(usedPercent: nil), "Context window unknown")
-        XCTAssertEqual(AgentContextDrawerTokenEstimatePill.budgetText(usedPercent: 3.1), "3% of budget")
     }
 }
 

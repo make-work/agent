@@ -75,8 +75,7 @@ final class ContextBuilderReviewDiscoveryPromptTests: XCTestCase {
                     tokenBudget: 50000,
                     enhancementMode: .augment,
                     questionTimeoutSeconds: 60,
-                    allowClarifyingQuestions: false,
-                    automaticFollowUp: nil
+                    allowClarifyingQuestions: false
                 ),
                 responseType: "review",
                 generatedResponseAuthority: .contextOnly,

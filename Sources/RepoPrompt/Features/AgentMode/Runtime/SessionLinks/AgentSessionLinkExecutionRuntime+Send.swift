@@ -162,8 +162,7 @@ extension AgentSessionLinkExecutionRuntime {
     ) -> [String] {
         let agent = destination ?? session.selectedAgent
         let prompt = SystemPromptService.agentModePrompt(
-            agentKind: agent, taskLabelKind: session.mcpControlContext?.taskLabelKind,
-            codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
+            agentKind: agent, taskLabelKind: session.mcpControlContext?.taskLabelKind
         )
         let packagedPrompt = agent.usesClaudeNativeRuntime
             ? ClaudeCompatiblePluginBridge.providerBoundUserMessage("", instructions: prompt, delivery: ClaudeAgentToolPreferences.agentModePromptDelivery()) : ""
@@ -360,8 +359,8 @@ extension AgentSessionLinkExecutionRuntime {
               let writer = providerSwitchWriter(for: session, proof: proof)
         else { return }
         agentSessionLinkMarkAcquiredWakeUnwritten(session: session, effectiveID: effectiveID)
-        // If composer state has changed, its rollback leaves the original row and new draft
-        // alone. The retained input makes the ready carrier stale and requires review.
+        // If the chat or its workflow has changed, the rollback leaves the original row.
+        // The retained input makes the ready carrier stale and requires review.
         restoreComposer()
         guard writer.isCurrent, proof.stopFence.permitsStart(of: session), session.pendingHandoff == sending else { return }
         await providerSwitchPersistReady(writer: writer, sending: sending)
@@ -378,7 +377,7 @@ extension AgentSessionLinkExecutionRuntime {
               proof.stopFence.permitsStart(of: session), let runID = session.runID,
               session.isCurrentRunAttempt(ownership, expectedRunID: runID),
               let writer = providerSwitchWriter(for: session, proof: proof) else { return }
-        // A newer draft can prevent rollback. The retained input then requires review before retry.
+        // A changed chat or workflow can prevent rollback. The retained input then requires review before retry.
         let revision = session.pendingHandoffRevision
         restoreComposer()
         guard writer.isCurrent, proof.stopFence.permitsStart(of: session),
@@ -512,6 +511,7 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func providerSwitchHistoryToolAllowed(_ session: TabSession, destination: AgentProviderKind? = nil) -> Bool {
+        guard GlobalSettingsStore.shared.optionalFeatures().isOn(.history) else { return false }
         guard AgentModeMCPToolAdvertisementPolicy.shouldAdvertise(toolName: "history", taskLabelKind: session.mcpControlContext?.taskLabelKind) else { return false }
         if (destination ?? session.selectedAgent).usesClaudeNativeRuntime {
             return !MCPIntegrationHelper.claudeDisallowedTools(for: .agentRun).contains("mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__history")
@@ -524,6 +524,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard let sessionID = session.activeAgentSessionID,
               providerSwitchHistoryToolAllowed(session, destination: destination)
         else { return false }
+        scope?.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
         let server = (destination ?? session.selectedAgent) == .grokBuild
             ? RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName : MCPIntegrationHelper.repoPromptMCPServerName
         return descriptor.readableMarkers.allSatisfy { marker in
@@ -687,7 +688,8 @@ extension AgentSessionLinkExecutionRuntime {
                   self.composerSubmitClaimIsCurrent(claim),
                   stopFence.permitsStart(of: liveSession),
                   self.commands.workspaceID(liveSession) == candidate.workspaceID,
-                  immutableBudgetGuard()
+                  immutableBudgetGuard(),
+                  AgentSessionLinkTurnBudgetWiring.linkIsHeld(dispatchID: request.turnBudgetDispatchID)
             else { return false }
             return AgentSessionLinkDeliveryReadiness.failure(
                 snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(
@@ -723,7 +725,6 @@ extension AgentSessionLinkExecutionRuntime {
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
         linkReference: DomainAgentSessionLinkReference? = nil,
         directStartOptions: AgentDirectRunStartOptions? = nil,
-        audit: (@MainActor (AgentChatItem) -> AgentAutomationTurnAudit)? = nil,
         revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
         prePersistIsCurrent: (@MainActor () -> Bool)? = nil,
         noteAppended: (@MainActor (UUID) -> Void)? = nil,
@@ -822,7 +823,6 @@ extension AgentSessionLinkExecutionRuntime {
         switchPreparation = switchPreparation?.accepting(userItem.id, session: liveSession)
         liveSession.appendItem(userItem)
         noteAppended?(userItem.id)
-        if let audit { liveSession.appendAutomationAudit(audit(userItem)) }
         updateBindingsFromSession(liveSession)
         requestUIRefresh(tabID: tabID, urgent: true)
 
@@ -856,6 +856,7 @@ extension AgentSessionLinkExecutionRuntime {
             [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
                 sourceID: userItem.id,
                 providerText: providerMessage,
+                attachments: attachments,
                 managed: .init(
                     sink: AgentSessionLinkManagedSteerSink(),
                     attributedItemID: userItem.id,

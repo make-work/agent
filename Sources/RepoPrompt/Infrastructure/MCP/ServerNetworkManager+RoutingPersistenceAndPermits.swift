@@ -25,25 +25,21 @@ private let log = mcpConnectionManagerLog
 extension ServerNetworkManager {
     // MARK: - Routing Persistence Helpers
 
-    private func routingWindowSnapshot() async -> [MCPRoutingWindowSnapshot] {
+    private func routingWindowSnapshot() -> [MCPRoutingWindowSnapshot] {
         #if DEBUG
             if let debugRoutingWindowSnapshotOverride {
                 return debugRoutingWindowSnapshotOverride
             }
         #endif
-        return await MainActor.run {
-            let manager = WindowStatesManager.shared
-            // Only live windows can resolve, and an unclaimed scene could shadow any of them.
-            guard manager.routingInventoryComplete, manager.routingSceneCount == manager.allWindows.count else { return [] }
-            return manager.allWindows.compactMap { window in
-                let workspaceID = window.workspaceManager.activeWorkspace?.id
-                let instance = workspaceID.flatMap { window.workspaceInstanceNumber(for: $0) }
-                return MCPRoutingWindowSnapshot(
-                    workspaceID: workspaceID,
-                    instanceNumber: instance,
-                    windowID: window.windowID
-                )
-            }
+        let inventory = MCPRoutingInventory.shared.snapshot
+        // Only live windows can resolve, and an unclaimed scene could shadow any of them.
+        guard inventory.isComplete, inventory.sceneCount == inventory.windows.count else { return [] }
+        return inventory.windows.map {
+            MCPRoutingWindowSnapshot(
+                workspaceID: $0.workspaceID,
+                instanceNumber: $0.workspaceInstanceNumber,
+                windowID: $0.windowID
+            )
         }
     }
 
@@ -87,9 +83,9 @@ extension ServerNetworkManager {
 
     /// Removes routing records older than routingRecordTTL, purges token-less records,
     /// and clears only stale numeric hints from otherwise useful stable affinity.
-    private func pruneRoutingRecords() async {
+    private func pruneRoutingRecords() {
         let now = Date()
-        let windowSnapshot = await routingWindowSnapshot()
+        let windowSnapshot = routingWindowSnapshot()
         let keys = Array(routingState.records.keys)
         var routingStateChanged = false
 
@@ -195,8 +191,8 @@ extension ServerNetworkManager {
             debugRoutingWindowSnapshotOverride = snapshot
         }
 
-        func debugPreferredWindowIDForTesting(clientName: String, sessionKey: String?) async -> Int? {
-            await preferredWindowID(for: clientName, sessionKey: sessionKey)
+        func debugPreferredWindowIDForTesting(clientName: String, sessionKey: String?) -> Int? {
+            preferredWindowID(for: clientName, sessionKey: sessionKey)
         }
 
         func debugRoutingRecordsForTesting(clientName: String) -> [MCPRoutingState.ClientRecord] {
@@ -241,17 +237,10 @@ extension ServerNetworkManager {
             purpose: runPurpose
         )
 
-        let (workspaceID, instanceNumber): (UUID?, Int?) = await MainActor.run {
-            guard
-                let windowID,
-                let win = WindowStatesManager.shared.window(withID: windowID)
-            else { return (nil, nil) }
-            // Pair the number with the same workspace ID; a pending assignment records nil.
-            let workspaceID = win.workspaceManager.activeWorkspace?.id
-            return (workspaceID, workspaceID.flatMap { win.workspaceInstanceNumber(for: $0) })
-        }
+        // The pair comes from one read; a pending instance number records nil.
+        let window = windowID.flatMap { MCPRoutingInventory.shared.snapshot.window(withID: $0) }
 
-        await pruneRoutingRecords()
+        pruneRoutingRecords()
 
         let storageKey = bestStorageKey(
             for: clientID,
@@ -265,8 +254,8 @@ extension ServerNetworkManager {
 
         if let idx = matchedIdx {
             records[idx].lastWindowID = windowID
-            records[idx].lastWorkspaceID = workspaceID
-            records[idx].lastWorkspaceInstanceNumber = instanceNumber
+            records[idx].lastWorkspaceID = window?.workspaceID
+            records[idx].lastWorkspaceInstanceNumber = window?.workspaceInstanceNumber
             records[idx].lastConnectionUUID = connectionID
             records[idx].lastSeenAt = now
         } else {
@@ -275,8 +264,8 @@ extension ServerNetworkManager {
                 lastTransport: transport,
                 sessionKey: sessionKey,
                 lastWindowID: windowID,
-                lastWorkspaceID: workspaceID,
-                lastWorkspaceInstanceNumber: instanceNumber,
+                lastWorkspaceID: window?.workspaceID,
+                lastWorkspaceInstanceNumber: window?.workspaceInstanceNumber,
                 lastConnectionUUID: connectionID,
                 lastSeenAt: now
             )
@@ -293,18 +282,18 @@ extension ServerNetworkManager {
     func persistedRoutingResolution(
         for clientName: String,
         sessionKey: String?
-    ) async -> MCPPersistedRoutingResolution {
+    ) -> MCPPersistedRoutingResolution {
         guard sessionKey != nil else {
             return .none
         }
 
-        await pruneRoutingRecords()
+        pruneRoutingRecords()
         let freshRecords = freshPersistedRoutingRecords(for: clientName, sessionKey: sessionKey)
         guard let record = freshRecords.sorted(by: { $0.lastSeenAt > $1.lastSeenAt }).first else {
             return .none
         }
 
-        let windowSnapshot = await routingWindowSnapshot()
+        let windowSnapshot = routingWindowSnapshot()
         // A numeric cache hit cannot disambiguate duplicate stable identities.
         if let stableWindowID = stableRoutingWindowID(for: record, in: windowSnapshot) {
             return .resolved(windowID: stableWindowID)
@@ -312,20 +301,20 @@ extension ServerNetworkManager {
         return .unresolved
     }
 
-    func persistedRoutingResolution(for connectionID: UUID) async -> MCPPersistedRoutingResolution {
+    func persistedRoutingResolution(for connectionID: UUID) -> MCPPersistedRoutingResolution {
         guard let clientName = clientIdentifier(forConnection: connectionID) else {
             return .none
         }
         let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
-        return await persistedRoutingResolution(for: clientName, sessionKey: sessionKey)
+        return persistedRoutingResolution(for: clientName, sessionKey: sessionKey)
     }
 
     /// Returns the preferred window ID for a token-backed client session.
     /// Persisted routing is an affinity hint only; live run ownership is resolved separately
     /// from in-memory `liveRunAffinityByClientSession`.
-    func preferredWindowID(for clientName: String, sessionKey: String?) async -> Int? {
+    func preferredWindowID(for clientName: String, sessionKey: String?) -> Int? {
         mcpRoutingInternalDebugLog("[preferredWindowID] looking up client '\(clientName)' sessionKey '\(sessionKey?.prefix(8) ?? "nil")...'")
-        switch await persistedRoutingResolution(for: clientName, sessionKey: sessionKey) {
+        switch persistedRoutingResolution(for: clientName, sessionKey: sessionKey) {
         case let .resolved(windowID):
             return windowID
         case .none:

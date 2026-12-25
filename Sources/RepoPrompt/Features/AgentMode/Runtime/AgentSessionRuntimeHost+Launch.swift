@@ -8,7 +8,6 @@ extension AgentSessionRuntimeHost {
         command: AgentSessionRuntimeStore.Command, message: String,
         attachments: [AgentFileAttachment] = [], taggedFileAttachments: [AgentTaggedFileAttachment] = [],
         codexFallbackContext: AgentTabSession.CodexFallbackSubmissionContext? = nil,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         options: AgentDirectRunStartOptions, outcome: AgentRunStartOutcomeRecorder?,
         providerSwitchPreparation: AgentProviderSwitchSendPreparation? = nil
     ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
@@ -45,7 +44,7 @@ extension AgentSessionRuntimeHost {
             let result = try await scope.startup.start(
                 session: session, initialMessage: message, attachments: attachments,
                 taggedFileAttachments: taggedFileAttachments, codexFallbackContext: codexFallbackContext,
-                autoEffortSelection: autoEffortSelection ?? options.autoEffortSelection, directStartOptions: options,
+                directStartOptions: options,
                 startOutcome: outcome, providerSwitchPreparation: providerSwitchPreparation,
                 claudeCoordinator: claudeCoordinator, links: links,
                 environment: makeStartupEnvironment(resources: resources)

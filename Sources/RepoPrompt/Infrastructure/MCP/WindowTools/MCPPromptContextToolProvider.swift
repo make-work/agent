@@ -59,7 +59,7 @@ final class MCPPromptContextToolProvider {
                 throw MCPError.invalidParams("Unsupported workspace_context op '\(operation.rawValue)'. Use snapshot, export, list_presets, or select_preset.")
             }
         }
-        let includeArr = args["include"]?.arrayValue?.compactMap { $0.stringValue?.lowercased() } ?? ["prompt", "selection", "code", "tokens"]
+        let includeArr = args["include"]?.arrayValue?.compactMap { $0.stringValue?.lowercased() } ?? ["prompt", "selection", "tokens"]
         let display: FilePathDisplay = ((args["path_display"]?.stringValue ?? "relative").lowercased() == "full") ? .full : .relative
         let overridePreset = try await resolveCopyPresetOverride(args["copy_preset"])
         let metadata: MCPRequestMetadata
@@ -225,7 +225,7 @@ final class MCPPromptContextToolProvider {
 
     nonisolated static func simplePromptReply(_ text: String, op: String) -> ToolResultDTOs.PromptToolEnvelope {
         let lines = text.isEmpty ? 0 : text.components(separatedBy: "\n").count
-        return .forPrompt(ToolResultDTOs.PromptReply(prompt: text, lines: lines, copyPresetName: nil, chatPresetName: nil, chatMode: nil, includesFiles: nil, includesFileTree: nil, includesCodemaps: nil, includesGitDiff: nil, includesUserPrompt: nil, includesMetaPrompts: nil, includesStoredPrompts: nil, fileTreeMode: nil, codeMapUsage: nil, gitInclusion: nil, effectiveTokens: nil, fullFilesTokens: nil, codeMapFileCount: nil, codeMapTokens: nil, codeMapFiles: nil), op: op)
+        return .forPrompt(ToolResultDTOs.PromptReply(prompt: text, lines: lines, copyPresetName: nil, chatPresetName: nil, chatMode: nil, includesFiles: nil, includesFileTree: nil, includesGitDiff: nil, includesUserPrompt: nil, includesMetaPrompts: nil, includesStoredPrompts: nil, fileTreeMode: nil, gitInclusion: nil, effectiveTokens: nil, fullFilesTokens: nil), op: op)
     }
 
     private func activePromptReply(op: String) async throws -> Value {
@@ -236,24 +236,8 @@ final class MCPPromptContextToolProvider {
         let resolved = try await (dependencies.context.requirePromptVM()).resolvePromptContext()
         let effectiveTokens = try await (dependencies.context.requirePromptVM()).calculateTokensForChatContext()
         let fullFilesTokens = try await (dependencies.context.requirePromptVM()).tokenCountingViewModel.totalTokenCountFilesOnly
-        let includesCodemaps = resolved.codeMapUsage != .none
         let includesGitDiff = resolved.gitInclusion != .none
         let hasStoredPrompts = resolved.storedPromptIds?.isEmpty == false
-        let codeMapFileCount = try includesCodemaps ? await (dependencies.context.requirePromptVM()).codeMapFileCount : nil
-        let codeMapTokens = try includesCodemaps ? await (dependencies.context.requirePromptVM()).codeMapTokenCount : nil
-        let codeMapFiles: [String]? = try await {
-            guard includesCodemaps else { return nil }
-            let collections = try await dependencies.prompt.selectionCollectionsForCurrentTabContext()
-            let roots = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
-            let display = try (dependencies.context.requirePromptVM()).filePathDisplayOption
-            return collections.codemap.map { entry in
-                if display == .full {
-                    return entry.file.fullPath
-                }
-                guard let root = roots.first(where: { $0.id == entry.file.rootID }) else { return entry.file.relativePath }
-                return ClientPathFormatter.displayPath(root: root, relativePath: entry.file.standardizedRelativePath, visibleRoots: roots)
-            }
-        }()
         let envelope = ToolResultDTOs.PromptToolEnvelope.forPrompt(ToolResultDTOs.PromptReply(
             prompt: prompt,
             lines: lines,
@@ -262,19 +246,14 @@ final class MCPPromptContextToolProvider {
             chatMode: chatPreset.mode.rawValue,
             includesFiles: resolved.includeFiles,
             includesFileTree: resolved.rendersFileTree,
-            includesCodemaps: includesCodemaps,
             includesGitDiff: includesGitDiff,
             includesUserPrompt: resolved.includeUserPrompt,
             includesMetaPrompts: resolved.includeMetaPrompts,
             includesStoredPrompts: hasStoredPrompts,
             fileTreeMode: resolved.effectiveFileTreeMode.rawValue,
-            codeMapUsage: resolved.codeMapUsage.rawValue,
             gitInclusion: resolved.gitInclusion.rawValue,
             effectiveTokens: effectiveTokens,
-            fullFilesTokens: fullFilesTokens,
-            codeMapFileCount: codeMapFileCount,
-            codeMapTokens: codeMapTokens,
-            codeMapFiles: codeMapFiles
+            fullFilesTokens: fullFilesTokens
         ), op: op)
         return try Value(envelope)
     }

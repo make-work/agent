@@ -1251,8 +1251,11 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         try await AsyncTestWait.waitUntil("resident steer accepted") {
             await MainActor.run { callerCompletion.isWaiting }
         }
+        // The transcript is rebuilt in the background, so bring it up to date before comparing.
+        window.agentModeViewModel.runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
         let acceptedItems = session.items
         let acceptedTranscript = session.transcript
+        XCTAssertFalse(acceptedTranscript.turns.isEmpty)
         let acceptedAudit = session.automationTurnAudit
         let acceptedQueue = session.pendingClaudeSteeringInstructions
         XCTAssertEqual(acceptedValue?.objectValue?["_meta"]?.objectValue?["delivery"], .string("queued_claude_interrupt"))
@@ -2704,7 +2707,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 try await beforeHeartbeatOperation?()
                 return try await operation()
             },
-            startRun: { _, _, _, _, _, _, _, _, _, _, _, _, _ in
+            startRun: { _, _, _, _, _, _, _, _, _, _, _ in
                 throw MCPError.internalError("startRun should not be used by steer resume tests")
             }
         )
@@ -3220,7 +3223,7 @@ final class AgentRunStartBudgetTests: XCTestCase {
             resolveSpawnSourceTabID: { _ in fixture.session.tabID },
             resolveSpawnParentSessionID: { _, _ in fixture.sessionID },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
-            startRun: { target, _, _, vm, agent, model, effort, _, _, _, _, _, expiry in
+            startRun: { target, _, _, vm, agent, model, _, _, _, _, expiry in
                 let id = try XCTUnwrap(target.sessionID)
                 calls.append(id)
                 try await vm.mcpActivateControlContext(
@@ -3228,7 +3231,7 @@ final class AgentRunStartBudgetTests: XCTestCase {
                     taskLabelKind: .explore, startPending: true, creationHandle: target.creationHandle
                 )
                 try expiry?.recordActivation(sessionID: id, tabID: target.tabID)
-                try await vm.mcpConfigureSession(tabID: target.tabID, agentRaw: agent, modelRaw: model, reasoningEffortRaw: effort, creationHandle: target.creationHandle)
+                try await vm.mcpConfigureSession(tabID: target.tabID, agentRaw: agent, modelRaw: model, reasoningEffortRaw: nil, creationHandle: target.creationHandle)
                 let held = calls.count == heldChild
                 if held { stage.fulfill()
                     await gate.hold()
@@ -3328,12 +3331,12 @@ final class AgentRunStartBudgetTests: XCTestCase {
             resolveSpawnParentSourceTabID: { _ in nil },
             resolveSpawnParentSessionID: { _, _ in nil },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
-            startRun: { target, message, metadata, vm, agent, model, effort, label, workflow, parent, source, preserve, expiry in
+            startRun: { target, message, metadata, vm, agent, model, label, workflow, parent, source, expiry in
                 try await AgentExternalMCPRunStarter.startPreservingCallerBinding(
                     target: target, message: message, metadata: metadata, agentModeVM: vm,
-                    agentRaw: agent, modelRaw: model, reasoningEffortRaw: effort,
+                    agentRaw: agent, modelRaw: model,
                     taskLabelKind: label, workflow: workflow, expectedParentSessionID: parent,
-                    oracleReviewSource: source, preserveRoutedInitialEffort: preserve,
+                    oracleReviewSource: source,
                     dispatchInstruction: { _, _, _, _, _ in .startedRun }, startExpiry: expiry
                 )
             }
@@ -3611,7 +3614,14 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         // MARK: - Delivery
 
+        /// The Agents Map is not optional: it still sends with the remote and Operator Presence off.
         func testLoadedProjectWithoutWindowAcceptsOneSendPerKey() async throws {
+            let features = GlobalSettingsStore.shared.optionalFeatures()
+            let optional: [OptionalFeature] = [.mobileRemote, .operatorPresence]
+            GlobalSettingsStore.shared.setFeatures(Dictionary(uniqueKeysWithValues: optional.map { ($0, false) }))
+            defer {
+                GlobalSettingsStore.shared.setFeatures(Dictionary(uniqueKeysWithValues: optional.map { ($0, features.isOn($0)) }))
+            }
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)
             try installWaitingSession(fixture, in: window)
@@ -3681,16 +3691,15 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         func testOperatorPresenceFollowsTheRealWriterAcrossWindowsAndItsClosedWindow() async throws {
             let manager = WindowStatesManager.shared, index = manager.operatorPresenceIndex
-            let keys = [SettingKeys.agentModeOperatorPresenceEnabled, OperatorPresencePreferences.sessionModesKey]
-            let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+            let key = OperatorPresencePreferences.sessionModesKey
+            let saved = UserDefaults.standard.object(forKey: key)
             let fixture = try await makeFixture()
             defer {
-                zip(keys, saved).forEach { UserDefaults.standard.set($1, forKey: $0) }
-                index.preferencesChanged()
+                UserDefaults.standard.set(saved, forKey: key)
+                index.stop()
             }
-            UserDefaults.standard.set(true, forKey: keys[0])
-            UserDefaults.standard.set([fixture.sessionID.uuidString: "on"], forKey: keys[1])
-            index.preferencesChanged()
+            UserDefaults.standard.set([fixture.sessionID.uuidString: "on"], forKey: key)
+            index.start(in: manager)
 
             func show(_ window: WindowState) -> PresenceWindow {
                 let native = PresenceWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
@@ -3768,7 +3777,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             XCTAssertEqual(try self.writer(fixture).identity, identity, "The same writer survived")
             XCTAssertEqual(detached(), "away")
-            UserDefaults.standard.set([fixture.sessionID.uuidString: "off"], forKey: keys[1])
+            UserDefaults.standard.set([fixture.sessionID.uuidString: "off"], forKey: key)
             XCTAssertNil(detached(), "Reading applies a stored choice before its notification arrives")
             withExtendedLifetime(native) {}
         }
@@ -3827,18 +3836,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let target = try await resolveReady(fixture)
             let id = UUID()
             let request = Wire.Request.submit(id: id, target: target, text: "start without a window")
-            var settled: Wire.Response?
-            let submission = Task { @MainActor in
-                let reply = await fixture.service.handle(request)
-                settled = reply
-                return reply
-            }
-            try await AsyncTestWait.waitUntil("windowless run launches its provider") {
-                settled != nil || (session.runID != nil && session.acpController != nil)
-            }
-            if let settled { return XCTFail("The send settled before its provider started: \(settled)") }
-            try await routeScriptedProvider(session)
-            let reply = await submission.value
+            let reply = try await submitStartingProvider(request, in: fixture)
             guard case .receipt(id, .sent, true, true, true, let itemID?, target, nil) = reply else {
                 let errors = session.items.filter { $0.kind == .error }.map(\.text)
                 return XCTFail("Expected an idle start without a window, got \(reply) \(errors)")
@@ -3850,6 +3848,81 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertEqual(provider.promptedMessages.count, 1)
             XCTAssertTrue(provider.promptedMessages.first?.userMessage.contains("start without a window") == true)
             XCTAssertEqual(openWindowIDs(), windowIDs)
+        }
+
+        /// The same saved chat answers sends from its own host, then from the window that takes it over.
+        func testSettledIndependentSessionAcceptsSendsBeforeAndAfterTheWindowTakesItOver() async throws {
+            let directory = try makeDirectory()
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(
+                providerID: .openCode, commandPath: script.path, environment: ["ACP_LOAD": "1"]
+            )
+            let fixture = try await makeFixture(directory: directory, provider: provider, inBackgroundTab: true)
+            let window = try await openWindow(fixture)
+            window.apiSettingsViewModel.isOpenCodeConnected = true
+            let model = window.agentModeViewModel
+            try await loadIndependentSession(fixture, idleAgent: .openCode)
+            let independent = try fixture.liveSession()
+            let independentHost = try fixture.liveHost()
+            model.setAgentModeActive(true)
+            await window.promptManager.switchComposeTab(fixture.tabID)
+            XCTAssertNotNil(model.ui.sharedSession.current)
+
+            @MainActor func assertDelivered(_ text: String, route: Int, line: UInt = #line) async throws {
+                let target = try await resolveReady(fixture, line: line)
+                XCTAssertEqual(target.windowID, route, line: line)
+                let id = UUID()
+                let reply = try await submitStartingProvider(.submit(id: id, target: target, text: text), in: fixture)
+                guard case .receipt(id, .sent, true, true, true, _?, target, nil) = reply else {
+                    return XCTFail("Expected delivery, got \(reply)", line: line)
+                }
+                try await fixture.liveSession().agentTask?.value
+                XCTAssertTrue(provider.promptedMessages.last?.userMessage.contains(text) == true, line: line)
+            }
+            try await assertDelivered("sent to its own host", route: independentHost.routeID)
+            XCTAssertNil(model.sessions[fixture.tabID])
+
+            WindowStatesManager.shared.endPreparedOversightPreparation(fixture.sessionID)
+            try await AsyncTestWait.waitUntil("window takes the settled session over", timeout: 15) {
+                model.sessions[fixture.tabID]?.hasLoadedPersistedState == true
+            }
+            let local = try XCTUnwrap(model.sessions[fixture.tabID])
+            XCTAssertFalse(local === independent)
+            fixture.host = model.runtimeHost
+            fixture.session = local
+            try await assertDelivered("sent to the window", route: window.windowID)
+            XCTAssertEqual(provider.promptedMessages.count, 2)
+        }
+
+        /// A window switching tabs or another chat's edit must not end a start on the chat's own host.
+        func testIndependentStartOutlivesOtherEditsButNotItsOwnChats() async throws {
+            let fixture = try await makeFixture(inBackgroundTab: true)
+            try await loadIndependentSession(fixture, idleAgent: .openCode)
+            let host = try fixture.liveHost()
+            let command = try host.scope.admit(session: fixture.liveSession())
+            @MainActor func edit(_ change: (inout WorkspaceModel) -> Void) async throws {
+                var workspace = try await canonicalWorkspace(fixture)
+                change(&workspace)
+                try await replace(workspace, in: fixture)
+            }
+
+            let start = try await host.captureStartupResources(for: command)
+            try await edit { $0.activeComposeTabID = fixture.tabID }
+            let afterSwitch = await start.validate()
+            XCTAssertTrue(afterSwitch, "Showing the chat in a window must not end its start")
+            try await edit { $0.composeTabs[0].promptText = "Another chat" }
+            let afterOtherChat = await start.validate()
+            XCTAssertTrue(afterOtherChat, "Another chat's edit must not end this start")
+            try await edit { $0.composeTabs[1].promptText = "Changed" }
+            let afterOwnEdit = await start.validate()
+            XCTAssertFalse(afterOwnEdit, "This chat's own input changed")
+
+            let restart = try await host.captureStartupResources(for: command)
+            let tab = try await canonicalWorkspace(fixture).composeTabs[1]
+            try await edit { $0.composeTabs.remove(at: 1) }
+            try await edit { $0.composeTabs.append(tab) }
+            let afterReinsertion = await restart.validate()
+            XCTAssertFalse(afterReinsertion, "A chat removed and added back is a new placement")
         }
 
         func testWindowOpenedDuringSendKeepsTheAcceptedMessage() async throws {
@@ -3903,6 +3976,78 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             await close(third)
             let restored = try await resolveReady(fixture)
             XCTAssertEqual(restored, allowed)
+        }
+
+        func testIndependentHostFollowsTheWindowsOpenOnItsProject() async throws {
+            let fixture = try await makeFixture(inBackgroundTab: true)
+            let first = try await openWindow(fixture)
+            let native = PresenceWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+            native.minimized = true
+            first.nsWindow = native
+            defer { withExtendedLifetime(native) {} }
+            try await loadIndependentSession(fixture)
+            let session = try fixture.liveSession()
+            let host = try fixture.liveHost()
+            XCTAssertFalse(first.agentModeViewModel.runtimeHost === host)
+            let waiting = try await waitForInstruction(fixture)
+
+            // Neither a background tab nor a minimized window hides the project's setting.
+            let target = try await resolveReady(fixture)
+            XCTAssertEqual(target.windowID, host.routeID)
+
+            first.mcpServer.updateWindowToolsEnabled(false)
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
+            try await assertSubmitRefused(fixture, target, .windowToolsDisabled)
+            first.mcpServer.updateWindowToolsEnabled(true)
+
+            let second = try await openWindow(fixture, toolsEnabled: false)
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
+            try await assertSubmitRefused(fixture, target, .windowToolsDisabled)
+            second.mcpServer.updateWindowToolsEnabled(true)
+            let shownTwice = try await resolveReady(fixture)
+            XCTAssertEqual(shownTwice, target, "A second window on the project does not hide the chat's one writer")
+            await close(second)
+
+            let text = "hello from outside"
+            let reply = await fixture.service.handle(.submit(id: UUID(), target: target, text: text))
+            guard case .receipt(_, .sent, true, false, true, _?, target, nil) = reply else {
+                return XCTFail("Expected delivery to the independent host, got \(reply)")
+            }
+            let instruction = try await waiting.value
+            XCTAssertTrue(instruction.text?.contains(text) == true)
+            XCTAssertEqual(session.items.count(where: { $0.text == text }), 1)
+        }
+
+        func testIndependentHostStaysClosedWithoutAWindowOnItsProject() async throws {
+            let fixture = try await makeFixture(inBackgroundTab: true)
+            try await loadIndependentSession(fixture)
+            let waiting = try await waitForInstruction(fixture)
+            defer { withExtendedLifetime(waiting) {} }
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
+
+            let tab = ComposeTabState(name: "Elsewhere")
+            var elsewhere = WorkspaceModel(
+                name: "Elsewhere", repoPaths: [],
+                customStoragePath: fixture.directory.appendingPathComponent("elsewhere", isDirectory: true)
+            )
+            elsewhere.composeTabs = [tab]
+            elsewhere.activeComposeTabID = tab.id
+            try await create(elsewhere, in: fixture)
+            _ = try await openWindow(fixture, on: elsewhere)
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
+        }
+
+        /// The project's other windows never answer for sessions a closed window ran itself.
+        func testAnotherWindowNeverTurnsToolsOnForAClosedWindow() async throws {
+            let fixture = try await makeFixture()
+            let first = try await openWindow(fixture, toolsEnabled: false)
+            try installWaitingSession(fixture, in: first)
+            let waiting = try await waitForInstruction(fixture)
+            defer { withExtendedLifetime(waiting) {} }
+            let second = try await openWindow(fixture)
+            XCTAssertFalse(second.agentModeViewModel.runtimeHost === fixture.host)
+            await close(first)
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
         }
 
         // MARK: - Refusals
@@ -4068,7 +4213,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             enum Claim: CaseIterable { case never, duringToolWait, duringInterrupt }
             for claim in Claim.allCases {
                 let controller = MonitorFakeNativeController()
-                let interruptGate = AgentRepromptStartGate()
+                let interruptGate = AgentComposerTestGate()
                 defer { Task { await interruptGate.release() } }
                 await controller.setTurnInFlight(true)
                 await controller.setInterruptSuspension { _ = await interruptGate.wait() }
@@ -4251,7 +4396,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         }
 
         private func makeFixture(
-            directory provided: URL? = nil, provider: AgentSessionLinkCapturingACPProvider? = nil
+            directory provided: URL? = nil, provider: AgentSessionLinkCapturingACPProvider? = nil,
+            inBackgroundTab: Bool = false
         ) async throws -> Fixture {
             let directory = try provided ?? makeDirectory()
             let root = directory.appendingPathComponent("repo", isDirectory: true)
@@ -4268,8 +4414,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 name: "Windowless", repoPaths: [root.path],
                 customStoragePath: directory.appendingPathComponent("workspace-storage", isDirectory: true)
             )
-            workspace.composeTabs = [tab]
-            workspace.activeComposeTabID = tab.id
+            workspace.composeTabs = inBackgroundTab ? [ComposeTabState(name: "Front"), tab] : [tab]
+            workspace.activeComposeTabID = workspace.composeTabs[0].id
             let transport = MCPService(
                 controller: ServerController(), hostBootstrapOperation: {},
                 controllerStartOperation: {}, controllerFullShutdownOperation: {}
@@ -4310,8 +4456,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         }
 
         private func openWindow(
-            _ fixture: Fixture, toolsEnabled: Bool = true, claudeController: MonitorFakeNativeController? = nil
+            _ fixture: Fixture, on other: WorkspaceModel? = nil, toolsEnabled: Bool = true,
+            claudeController: MonitorFakeNativeController? = nil
         ) async throws -> WindowState {
+            let workspace = other ?? fixture.workspace
             let claudeFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = if let claudeController {
                 { _, _, _, _ in claudeController }
             } else {
@@ -4337,13 +4485,13 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             let manager = window.workspaceManager
             try await AsyncTestWait.waitUntil("project the canonical workspace") {
-                manager.workspace(withID: fixture.workspace.id) != nil
+                manager.workspace(withID: workspace.id) != nil
             }
             let switched = await manager.requestWorkspaceSwitch(
-                to: fixture.workspace, reason: "windowless-direct-send-test", silent: true
+                to: workspace, reason: "windowless-direct-send-test", silent: true
             )
             XCTAssertTrue(switched.didSwitch, "Production workspace switch did not complete: \(switched)")
-            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: fixture.workspace.id)
+            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
             XCTAssertTrue(adopted)
             let host = window.agentModeViewModel.runtimeHost
             fixture.hosts[ObjectIdentifier(host)] = host
@@ -4378,6 +4526,50 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             model.test_installLiveSession(session)
             fixture.host = host
             fixture.session = session
+        }
+
+        /// Loads the saved session on a host of its own, as oversight does when no window runs it.
+        /// It is mid-run unless `idleAgent` names a provider it can start.
+        private func loadIndependentSession(_ fixture: Fixture, idleAgent: AgentProviderKind? = nil) async throws {
+            _ = try await AgentSessionDataService.shared.saveAgentSession(
+                .init(
+                    id: fixture.sessionID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Agent",
+                    items: [AgentChatItemPersist(from: .user("Earlier prompt", sequenceIndex: 0))],
+                    agentKind: idleAgent?.rawValue
+                ),
+                for: fixture.workspace
+            )
+            let windows = WindowStatesManager.shared
+            windows.beginPreparedOversightPreparation(fixture.sessionID)
+            addTeardownBlock { @MainActor in windows.endPreparedOversightPreparation(fixture.sessionID) }
+            let lookup = try await AppSavedAgentSessionExecution.resolve(
+                fixture.sessionID, domain: fixture.runtime, isStillAuthorized: { true }
+            )
+            let keys = KeyManager()
+            let settings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
+            )
+            if idleAgent == .openCode { settings.isOpenCodeConnected = true }
+            let loaded = try await AppSavedAgentSessionExecution.compose(
+                target: lookup.target, catalog: lookup.catalog, domain: fixture.runtime,
+                installRoute: { try await $0.registerHostCatalog(service: fixture.transport) },
+                providerEnvironment: .init(resources: fixture.providers, settings: settings),
+                rootProbeCheckpoint: nil, isStillAuthorized: { true }
+            )
+            let host = try XCTUnwrap(loaded.writer.scope.executableHost)
+            fixture.hosts[ObjectIdentifier(host)] = host
+            XCTAssertEqual(host.workspaceActivation?.retainedCarrierSessionID, fixture.sessionID)
+            let session = loaded.writer.session
+            fixture.host = host
+            fixture.session = session
+            if let idleAgent {
+                session.selectedAgent = idleAgent
+                session.oversight.autoWakeOnUpdates = false
+                return
+            }
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "independent-direct-send-fixture")
+            session.runState = .running
         }
 
         /// A running Codex thread whose turn has not been identified yet, so new input must queue.
@@ -4422,6 +4614,22 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             try await AsyncTestWait.waitUntil("send published its row") {
                 session.items.contains { $0.kind == .user && $0.text == text }
             }
+        }
+
+        /// Submits to an idle session, acknowledging the provider it starts. An early refusal returns as is.
+        private func submitStartingProvider(_ request: Wire.Request, in fixture: Fixture) async throws -> Wire.Response {
+            let session = try fixture.liveSession()
+            var settled: Wire.Response?
+            let submission = Task { @MainActor in
+                let reply = await fixture.service.handle(request)
+                settled = reply
+                return reply
+            }
+            try await AsyncTestWait.waitUntil("send launches its provider") {
+                settled != nil || (session.runID != nil && session.acpController != nil)
+            }
+            if settled == nil { try await routeScriptedProvider(session) }
+            return await submission.value
         }
 
         /// The scripted provider never calls back, so acknowledge its routing here.

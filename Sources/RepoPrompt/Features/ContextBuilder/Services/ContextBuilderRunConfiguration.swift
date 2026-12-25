@@ -119,20 +119,6 @@ struct ContextBuilderRunBehavior: Equatable {
     let enhancementMode: PromptEnhancementMode
     let questionTimeoutSeconds: TimeInterval
     let allowClarifyingQuestions: Bool
-    let automaticFollowUp: ContextBuilderFollowUpType?
-
-    static func ui(
-        settings: ContextBuilderBehaviorSettings,
-        selectedFollowUp: ContextBuilderFollowUpType
-    ) -> ContextBuilderRunBehavior {
-        ContextBuilderRunBehavior(
-            tokenBudget: ContextBuilderBudgetResolver.resolveUIBudget(behaviorSettings: settings),
-            enhancementMode: settings.enhancementMode,
-            questionTimeoutSeconds: settings.questionTimeoutSeconds,
-            allowClarifyingQuestions: settings.allowUIClarifyingQuestions,
-            automaticFollowUp: settings.followUpAnalysisEnabled ? selectedFollowUp : nil
-        )
-    }
 
     static func mcp(
         settings: ContextBuilderBehaviorSettings,
@@ -146,8 +132,7 @@ struct ContextBuilderRunBehavior: Equatable {
             ),
             enhancementMode: settings.enhancementMode,
             questionTimeoutSeconds: settings.questionTimeoutSeconds,
-            allowClarifyingQuestions: targetIsActive && settings.allowMCPClarifyingQuestions,
-            automaticFollowUp: nil
+            allowClarifyingQuestions: targetIsActive && settings.allowMCPClarifyingQuestions
         )
     }
 }

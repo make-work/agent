@@ -34,7 +34,6 @@ extension MCPHostRouteResources {
             guard hasHostTransport(service) else { throw RegistrationFailure.differentCatalog }
             return
         }
-        let history = MCPHistoryToolProvider(workspaceLocations: historyWorkspaceLocations)
         let fileTools = MCPIndependentHostCapabilities.fileTools
         let binder = makeToolBinder(
             service: service,
@@ -77,7 +76,7 @@ extension MCPHostRouteResources {
                 if let discovery = await discoveryRun(invocation.metadata) {
                     return try await discovery.execute(name: name, args: args, invocation: invocation)
                 }
-                if name == MCPWindowToolName.history { return try await history.execute(args: args) }
+                if name == MCPWindowToolName.history { return try await historyProvider.execute(args: args) }
                 guard let origin = await canonicalHostInvocation(invocation.metadata) else { return try await refuseSupersededOrigin() }
                 let host = origin.host
                 if fileTools.contains(name) {
@@ -94,7 +93,9 @@ extension MCPHostRouteResources {
                 case .manageSelection:
                     return try await host.executeHostSelection(args: args, invocation: invocation)
                 case .contextBuilder:
-                    return try await host.executeHostContextBuilder(args, invocation: invocation)
+                    return try await ContextBuilderExecutionService.whileSwitchedOn {
+                        try await host.executeHostContextBuilder(args, invocation: invocation)
+                    }
                 case .askOracle, .oracleChatLog:
                     return try await host.executeHostOracle(name: name, args: args, invocation: invocation)
                 case .git:

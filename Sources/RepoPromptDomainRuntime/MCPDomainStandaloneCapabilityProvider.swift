@@ -64,7 +64,6 @@ package protocol DomainGlobalControlBackend: Sendable {
 
 package protocol DomainWorkspaceCapabilityBackend: Sendable {
     func mutateSelection(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult
-    func inspectCodeStructure(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult
     func renderFileTree(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult
     func readFile(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult
     func searchFiles(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult
@@ -165,8 +164,6 @@ package enum MCPDomainStandaloneToolInstaller {
                     sideEffects: sideEffects
                 )
                 let result: DomainPhysicalToolResult = switch toolName {
-                case MCPWindowToolName.getCodeStructure:
-                    try await backends.workspace.inspectCodeStructure(request)
                 case MCPWindowToolName.getFileTree:
                     try await backends.workspace.renderFileTree(request)
                 case MCPWindowToolName.readFile:

@@ -1226,7 +1226,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             resolveSpawnParentSourceTabID: { _ in nil },
             resolveSpawnParentSessionID: { _, _ in nil },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
-            startRun: { target, message, metadata, agentModeVM, agentRaw, modelRaw, reasoningEffortRaw, _, _, _, _, _, expiry in
+            startRun: { target, message, metadata, agentModeVM, agentRaw, modelRaw, _, _, _, _, expiry in
                 if let resumeValueBeforeStartFailure {
                     // Exercise the production control activation/configuration path. A newer
                     // resume is accepted while the old start is waiting to dispatch its prompt.
@@ -1237,7 +1237,6 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
                         agentModeVM: agentModeVM,
                         agentRaw: agentRaw,
                         modelRaw: modelRaw,
-                        reasoningEffortRaw: reasoningEffortRaw,
                         dispatchInstruction: { sessionID, _, _, _, _ in
                             _ = try await self.makeManageService(window: window).execute(args: [
                                 "op": .string("resume_session"),
@@ -1260,7 +1259,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
                         agentRaw: agentRaw,
                         agentDisplayName: agentRaw.flatMap { AgentProviderKind(rawValue: $0)?.displayName },
                         modelRaw: modelRaw,
-                        reasoningEffortRaw: reasoningEffortRaw,
+                        reasoningEffortRaw: nil,
                         modelParameterSelections: session.acpModelParameterSelections.map {
                             .init(
                                 providerID: $0.providerID.rawValue,

@@ -54,7 +54,6 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
             )
         )
         let snapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: AgentModelsSettingsProfile(planningModelRaw: AIModel.claude4Sonnet.rawValue),
             modelPresets: [preset],
             modelPresetsExposed: true,
@@ -96,7 +95,6 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
             modelStrings: [AIModel.gpt54.rawValue, AIModel.gpt54Mini.rawValue]
         )
         let snapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: AgentModelsSettingsProfile(planningModelRaw: AIModel.claude4Sonnet.rawValue),
             modelPresets: [preset],
             modelPresetsExposed: true,
@@ -183,7 +181,6 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
             choice: .automatic,
             mode: "review",
             snapshot: OracleSelectionSnapshot(
-                origin: .mcp,
                 agentModelsProfile: profile,
                 modelPresets: [],
                 modelPresetsExposed: false,
@@ -226,7 +223,6 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
         XCTAssertEqual(persisted.selectedChatPresetID, chatPreset.id)
 
         let continuationSnapshot = OracleSelectionSnapshot(
-            origin: .mcp,
             agentModelsProfile: AgentModelsSettingsProfile(planningModelRaw: AIModel.gpt54.rawValue),
             modelPresets: [],
             modelPresetsExposed: false,
@@ -378,7 +374,6 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
                         includeMetaPrompts: true,
                         includeFileTree: true,
                         fileTreeMode: .auto,
-                        codeMapUsage: .auto,
                         gitInclusion: .none,
                         storedPromptIds: preset.storedPromptIds
                     ),

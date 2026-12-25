@@ -551,15 +551,6 @@ extension WorkspaceManagerViewModel {
         workspaces.append(newWorkspace)
         recordRepoPathBaseline(for: newWorkspace)
 
-        // Notify for auto-apply recommendations (non-ephemeral only)
-        if !ephemeral {
-            NotificationCenter.default.post(
-                name: .workspaceDidCreate,
-                object: nil,
-                userInfo: ["workspaceID": newWorkspace.id]
-            )
-        }
-
         // Legacy persistence has no runtime publication to expose or join.
         if !ephemeral, domainWorkspaceAuthorityClient == nil {
             workspaceCreationTasksByID[newWorkspace.id] = Task {

@@ -186,6 +186,8 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         let count = preparedOversightPreparationInFlight[id, default: 0]
         if count <= 1 {
             preparedOversightPreparationInFlight.removeValue(forKey: id)
+            // An otherwise settled reader may have been waiting for this last preparation.
+            canonicalRetainedHost(id)?.scope.presentation.notifyTranscriptReaders()
             schedulePreparedOversightCleanup()
         } else { preparedOversightPreparationInFlight[id] = count - 1 }
     }
@@ -479,32 +481,6 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
                       independentLinkRuntime(for: endpoint) === runtime else { return nil }
                 return runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: includeLocation)
             }
-        }
-    }
-
-    /// Lookout gets a value-only read of detached canonical runs (saved-target, child, or
-    /// switched/closed visible-workspace hosts), without promoting them to presenters.
-    func savedHostStatusSamples(excludingPresentedSessionIDs presentedSessionIDs: Set<UUID> = []) -> [AgentSessionStatusCensus.Sample] {
-        independentLinkCandidates(includeLocation: false).compactMap { candidate in
-            guard !presentedSessionIDs.contains(candidate.sessionID),
-                  let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
-                  let command = runtime.admit(candidate),
-                  let host = command.writer.scope.executableHost,
-                  let activation = host.workspaceActivation,
-                  activation.isCurrent,
-                  activation.owns(scope: command.writer.scope, route: host.route),
-                  !command.writer.scope.sessions.values.contains(where: { command.writer.scope.presentation.hasPresenter(for: $0) })
-            else { return nil }
-            let session = command.writer.session
-            var sample = AgentSessionStatusCensus.Sample(
-                candidate: candidate, status: AgentModeViewModel.statusProjection(for: session),
-                outcome: AgentModeViewModel.laneBoard(for: session, blockers: [], subagentCounts: (0, 0)).runOutcome,
-                ownerIdentity: ObjectIdentifier(host), sessionIdentity: ObjectIdentifier(session)
-            )
-            let workspace = activation.catalogFileLease?.snapshot.document.metadata
-            sample.workspaceName = activation.oversightWorkspaceName ?? workspace?.name
-            sample.workspaceRoots = workspace?.repoPaths ?? []
-            return sample
         }
     }
 
@@ -930,14 +906,17 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return nil
     }
 
-    private static func makeSessionObservationToken(
+    /// Streaming changes the items many times a second, which moves only the preview, row count and
+    /// last activity. Those may lag by a second; every other change is passed on at once.
+    static func makeSessionObservationToken(
         for session: AgentTabSession,
         census: AnyPublisher<Void, Never>? = nil,
         onChange: @escaping @MainActor () -> Void
     ) -> AgentSessionLinkObservationToken {
         let publishers = [
             session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$items.map { _ in () }.eraseToAnyPublisher(),
+            session.$items.map { _ in () }
+                .throttle(for: .seconds(1), scheduler: DispatchQueue.global(), latest: true).eraseToAnyPublisher(),
             session.monitorObservationSignal.eraseToAnyPublisher()
         ] + session.interactionStatePublishers(includeHookGate: false) + (census.map { [$0] } ?? [])
         let cancellable = Publishers.MergeMany(publishers).receive(on: DispatchQueue.main).sink { _ in

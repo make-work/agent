@@ -99,10 +99,10 @@ extension CodexAgentModeCoordinator {
         attachmentReservationID: UUID? = nil,
         policyAlreadyInstalled: Bool = false,
         terminalizeRejectedSend: Bool = true,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
         recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)? = nil,
+        returnsUnsentMessage: Bool = false,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil
@@ -262,35 +262,7 @@ extension CodexAgentModeCoordinator {
         presentationRuntime.requestUIRefresh(for: session, urgent: true)
         cancelCodexIdleShutdown(for: session.tabID)
 
-        func turnSelection() -> (model: String?, reasoningEffort: String?, serviceTier: String?, isAuto: Bool) {
-            var manual = effectiveCodexSelection(for: session)
-            guard !wasRunAlreadyActive,
-                  let autoEffortSelection,
-                  autoEffortSelection.isCurrent(
-                      provider: session.selectedAgent,
-                      selectedModelRaw: session.selectedModelRaw,
-                      manualEffortRaw: manual.reasoningEffort,
-                      configuration: modelRouterSettingsStore.autoEffortConfiguration()
-                  ),
-                  let baseModel = CodexModelSpecifier(raw: session.selectedModelRaw).baseModel,
-                  let advertisedModel = modelOptions(for: .codexExec).first(where: {
-                      CodexModelSpecifier(raw: $0.rawValue).baseModel?.caseInsensitiveCompare(baseModel) == .orderedSame
-                  }),
-                  AutoEffortModelPolicy.codexEfforts(
-                      modelRaw: session.selectedModelRaw,
-                      advertised: advertisedModel.supportedReasoningEfforts,
-                      catalogRecords: { CodexDynamicModelStore.load() }
-                  ).contains(autoEffortSelection.effortRaw)
-            else { return (manual.model, manual.reasoningEffort, manual.serviceTier, false) }
-            manual.reasoningEffort = autoEffortSelection.effortRaw
-            return (manual.model, manual.reasoningEffort, manual.serviceTier, true)
-        }
-        let initialSelection = turnSelection()
-        let selection = (
-            model: initialSelection.model,
-            reasoningEffort: initialSelection.reasoningEffort,
-            serviceTier: initialSelection.serviceTier
-        )
+        let selection = effectiveCodexSelection(for: session)
         let baseExternalInputFence = fallbackContext?.externalInputFence ?? providerLaunchInput?.dispatchFence
         let preservedExternalInputFence = AgentDispatchFence(
             isOperatorAnnouncement: baseExternalInputFence?.isOperatorAnnouncement ?? false,
@@ -309,7 +281,6 @@ extension CodexAgentModeCoordinator {
                 ? session.codexAuthoritativeActiveTurn?.turnID
                 : nil,
             auditTurnID: auditTurnID,
-            autoEffortApplied: initialSelection.isAuto,
             externalInputFence: preservedExternalInputFence
         ) }
         let submissionID = isSelfNote || announcing ? nil : session.codexPendingAuthRetryTurn?.submissionID
@@ -489,7 +460,6 @@ extension CodexAgentModeCoordinator {
                 text: text,
                 attachments: attachments,
                 selection: selection,
-                autoEffortApplied: initialSelection.isAuto,
                 attachmentReservationID: attachmentReservationID,
                 reason: decision,
                 controller: controller,
@@ -810,16 +780,6 @@ extension CodexAgentModeCoordinator {
                     ) {
                         await controller.prepareUserTurnPermissions()
                         guard ownsPhysicalSendAfterProof(allowSelfNote: isSelfNote) else { throw CancellationError() }
-                        let physicalSelection = autoEffortSelection == nil
-                            ? (model: selection.model, reasoningEffort: selection.reasoningEffort, serviceTier: selection.serviceTier, isAuto: false)
-                            : turnSelection()
-                        if ownsAuthRetryTurn(), var pendingTurn = session.codexPendingAuthRetryTurn {
-                            pendingTurn.model = physicalSelection.model
-                            pendingTurn.reasoningEffort = physicalSelection.reasoningEffort
-                            pendingTurn.serviceTier = physicalSelection.serviceTier
-                            pendingTurn.autoEffortApplied = physicalSelection.isAuto
-                            session.codexPendingAuthRetryTurn = pendingTurn
-                        }
                         if let auditTurnID {
                             session.updateAutomationAudit(turnID: auditTurnID) {
                                 $0.recordCodexDispatch(.start)
@@ -886,9 +846,9 @@ extension CodexAgentModeCoordinator {
                             receipt = try await controller.startUserTurnWithPreparedPermissions(
                                 text: oracleAwareness?.decorating(dispatchText) ?? dispatchText,
                                 attachments: attachments,
-                                model: physicalSelection.model,
-                                reasoningEffort: physicalSelection.reasoningEffort,
-                                serviceTier: physicalSelection.serviceTier
+                                model: selection.model,
+                                reasoningEffort: selection.reasoningEffort,
+                                serviceTier: selection.serviceTier
                             ) {
                                 if announcing { throw CancellationError() }
                                 guard ownsPhysicalSendAfterProof(allowSelfNote: isSelfNote) else { throw CancellationError() }
@@ -929,10 +889,7 @@ extension CodexAgentModeCoordinator {
                         }
                         if let auditTurnID {
                             session.updateAutomationAudit(turnID: auditTurnID) {
-                                $0.recordCodexStartAccepted(
-                                    effortRaw: physicalSelection.reasoningEffort,
-                                    autoEffortApplied: physicalSelection.isAuto
-                                )
+                                $0.recordCodexStartAccepted(effortRaw: selection.reasoningEffort)
                             }
                             persistenceRuntime?.scheduleSave(for: session)
                         }
@@ -1247,7 +1204,6 @@ extension CodexAgentModeCoordinator {
                 text: text,
                 attachments: attachments,
                 selection: selection,
-                autoEffortApplied: initialSelection.isAuto,
                 attachmentReservationID: attachmentReservationID,
                 reason: decision,
                 controller: controller,
@@ -1309,12 +1265,32 @@ extension CodexAgentModeCoordinator {
                 session.codexPendingTurnKind = nil
                 clearSubmittedAuthTurn()
                 if terminalizeRejectedSend {
+                    let endedText: String? = if attemptedPhysicalSend {
+                        nil
+                    } else {
+                        await providerLaunchInput?.recordEndedStart(
+                            for: session, runID: sendRunID, allowsStartup: callerResourcesAreCurrent()
+                        )
+                    }
+                    // Stop or a new owner may have ended this run during that wait.
+                    guard writerReceipt.disposition(for: session) != .claimLost,
+                          session.activeRunOwnership == ownership else { return .cancelled }
+                    // A returned message keeps its files and carries the reason, so the chat gets no error row.
+                    let returnedReason = returnsUnsentMessage ? endedText : nil
+                    if returnedReason != nil {
+                        attachmentRuntime?.finalizeAttachmentsForTurn(
+                            for: session, reservationID: attachmentReservationID, disposition: .restoreToPending
+                        )
+                    }
                     await finalizeCodexRun(
                         session,
                         turnStatus: .interrupted,
                         reason: "send-cancelled",
-                        notifyOnCompleted: false
+                        errorMessage: returnedReason == nil ? endedText : nil,
+                        notifyOnCompleted: false,
+                        expectedOwnership: ownership
                     )
+                    if let returnedReason { return .preDispatchRejected(message: returnedReason) }
                 } else {
                     attachmentRuntime?.finalizeAttachmentsForTurn(
                         for: session,

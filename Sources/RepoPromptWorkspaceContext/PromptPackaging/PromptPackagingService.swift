@@ -200,51 +200,19 @@ package enum PromptPackagingService {
     package static func generateFileContents(
         _ files: [ResolvedPromptFileEntry],
         filePathDisplay: FilePathDisplay = .full,
-        codemapPresentation: WorkspaceCodemapOperationPresentation,
         displayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil
     ) -> [String] {
-        let (_, contentBlocks) = generatePartitionedFileBlocks(files, filePathDisplay: filePathDisplay, codemapPresentation: codemapPresentation, displayPathResolver: displayPathResolver)
-        return contentBlocks
-    }
-
-    package static func combinedFileMapContent(
-        fileTreeContent: String?,
-        codemapBlocks: [String]
-    ) -> String? {
-        let codemapContent = codemapBlocks.filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let combined = [fileTreeContent ?? "", codemapContent]
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n\n")
-        return combined.isEmpty ? nil : combined
-    }
-
-    package static func generatePartitionedFileBlocks(
-        _ files: [ResolvedPromptFileEntry],
-        filePathDisplay: FilePathDisplay,
-        codemapPresentation: WorkspaceCodemapOperationPresentation,
-        displayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil
-    ) -> (codemapBlocks: [String], contentBlocks: [String]) {
         let (_, codeEntries) = partitionPromptEntriesForGitDiff(files)
-        let detailed = generateFileBlocksDetailed(files: codeEntries, filePathDisplay: filePathDisplay, codemapPresentation: codemapPresentation, displayPathResolver: displayPathResolver)
-        var codemapBlocks: [String] = []
-        var contentBlocks: [String] = []
-
-        for record in detailed {
-            if record.text.isEmpty { continue }
-            if record.isCodemap {
-                codemapBlocks.append(record.text)
-            } else {
-                contentBlocks.append(record.text)
-            }
-        }
-
-        return (codemapBlocks, contentBlocks)
+        return generateFileBlocksDetailed(
+            files: codeEntries,
+            filePathDisplay: filePathDisplay,
+            displayPathResolver: displayPathResolver
+        ).map(\.text).filter { !$0.isEmpty }
     }
 
     package static func generateFileBlocksDetailed(
         files: [ResolvedPromptFileEntry],
         filePathDisplay: FilePathDisplay,
-        codemapPresentation: WorkspaceCodemapOperationPresentation,
         displayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil
     ) -> [ResolvedPromptFileBlockRecord] {
         var blocks: [ResolvedPromptFileBlockRecord] = []
@@ -257,13 +225,6 @@ package enum PromptPackagingService {
             let selectedPath = displayPathResolver?(entry)
                 ?? selectedPath(for: entry, filePathDisplay: filePathDisplay, hasMultipleRoots: hasMultipleRoots)
 
-            if entry.isCodemap {
-                if let rendered = codemapPresentation.renderedEntriesByFileID[file.id] {
-                    blocks.append(ResolvedPromptFileBlockRecord(entry: entry, file: file, text: rendered.text, isCodemap: true))
-                }
-                continue
-            }
-
             guard let content = entry.loadedContent else { continue }
             let startFence = codeFenceStart(for: file.name)
             let text: String
@@ -273,7 +234,7 @@ package enum PromptPackagingService {
             } else {
                 text = renderFullFileBlock(selectedPath: selectedPath, startFence: startFence, content: content)
             }
-            blocks.append(ResolvedPromptFileBlockRecord(entry: entry, file: file, text: text, isCodemap: false))
+            blocks.append(ResolvedPromptFileBlockRecord(entry: entry, file: file, text: text))
         }
 
         return blocks
@@ -289,7 +250,6 @@ package enum PromptPackagingService {
         includeFiles: Bool,
         includeUserPrompt: Bool,
         filePathDisplay: FilePathDisplay,
-        codemapPresentation: WorkspaceCodemapOperationPresentation,
         includeDatetimeInUserInstructions: Bool = false,
         promptSectionsOrder: [PromptSection],
         disabledPromptSections: Set<PromptSection>,
@@ -300,15 +260,12 @@ package enum PromptPackagingService {
         var snippets: [PromptSection: String] = [:]
 
         let (diffEntries, codeEntries) = partitionPromptEntriesForGitDiff(files)
-        let (codemapBlocks, contentBlocks) = generatePartitionedFileBlocks(codeEntries, filePathDisplay: filePathDisplay, codemapPresentation: codemapPresentation, displayPathResolver: displayPathResolver)
+        let contentBlocks = generateFileContents(codeEntries, filePathDisplay: filePathDisplay, displayPathResolver: displayPathResolver)
 
-        if let combinedMap = combinedFileMapContent(
-            fileTreeContent: fileTreeContent,
-            codemapBlocks: codemapBlocks
-        ) {
+        if let fileTreeContent, !fileTreeContent.isEmpty {
             snippets[.fileMap] = """
             <file_map>
-            \(combinedMap)
+            \(fileTreeContent)
             </file_map>
 
             """

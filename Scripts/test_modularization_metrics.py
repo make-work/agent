@@ -296,7 +296,7 @@ class RatchetCommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             make_fixture(root)
-            write(root, "Tests/RepoPromptCodeMapCoreTests/CoreTests.swift", "let ignored = 1\n" * 10)
+            write(root, "Tests/RepoPromptRegexCoreTests/CoreTests.swift", "let ignored = 1\n" * 10)
             baseline = root / "ratchets.json"
             self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline)), 0)
             recorded = json.loads(baseline.read_text(encoding="utf-8"))["metrics"]
@@ -304,7 +304,7 @@ class RatchetCommandTests(unittest.TestCase):
             self.assertEqual(recorded["tests_app_target_swift_lines"], 2)
 
             # Adding tests in an app-free module target must not grow RepoPromptTests size.
-            write(root, "Tests/RepoPromptCodeMapCoreTests/MoreCoreTests.swift", "let alsoIgnored = 2\n" * 5)
+            write(root, "Tests/RepoPromptRegexCoreTests/MoreCoreTests.swift", "let alsoIgnored = 2\n" * 5)
             module_only = self.run_cli(root, baseline)
             self.assertEqual(module_only.returncode, 0, module_only.stderr)
             self.assertNotIn("tracked metrics grew", module_only.stdout)

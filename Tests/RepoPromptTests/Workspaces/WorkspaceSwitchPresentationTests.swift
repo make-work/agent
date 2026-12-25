@@ -1,6 +1,7 @@
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptSettingsCore
+import RepoPromptShared
 @testable import RepoPromptWorkspaceContext
 import XCTest
 
@@ -174,18 +175,18 @@ final class WorkspaceSwitchPresentationTests: XCTestCase {
         func testConvergenceLoopIsBoundedWhenIndexNeverConverges() async throws {
             let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             let defaults = UserDefaults.standard
-            let previousStoragePath = defaults.string(forKey: "GlobalCustomStorageURL")
+            let previousStoragePath = defaults.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             let storageRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("convergence-cap-storage-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
-            defaults.set(storageRoot.path, forKey: "GlobalCustomStorageURL")
+            defaults.set(storageRoot.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             defer {
                 GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
                 if let previousStoragePath {
-                    defaults.set(previousStoragePath, forKey: "GlobalCustomStorageURL")
+                    defaults.set(previousStoragePath, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 } else {
-                    defaults.removeObject(forKey: "GlobalCustomStorageURL")
+                    defaults.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
                 }
                 try? FileManager.default.removeItem(at: storageRoot)
             }

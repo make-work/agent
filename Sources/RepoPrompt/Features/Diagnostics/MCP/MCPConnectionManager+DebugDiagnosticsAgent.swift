@@ -56,7 +56,29 @@ import MCP
                     return debugDiagnosticsError(op: op, code: "invalid_params", message: "`limit` must be an integer between 1 and 2000.")
                 }
 
+                let mainRunLoopAction = debugString(arguments, "main_run_loop")
+                if let mainRunLoopAction, !["start", "stop", "read"].contains(mainRunLoopAction) {
+                    return debugDiagnosticsError(op: op, code: "invalid_params", message: "`main_run_loop` must be `start`, `stop` or `read`.")
+                }
+
                 var payload = AgentModePerfDiagnostics.debugStateSnapshot(lineLimit: limit)
+                if let mainRunLoopAction {
+                    if debugMainRunLoopBusyRecorder == nil {
+                        let created = await MainRunLoopBusyRecorder()
+                        // Another call may have created one while this call was suspended.
+                        debugMainRunLoopBusyRecorder = debugMainRunLoopBusyRecorder ?? created
+                    }
+                    let recorder = debugMainRunLoopBusyRecorder
+                    payload["main_run_loop"] = await MainActor.run {
+                        guard let recorder else { return [String: Any]() }
+                        switch mainRunLoopAction {
+                        case "start": recorder.start()
+                        case "stop": recorder.stop()
+                        default: break
+                        }
+                        return recorder.snapshot()
+                    }
+                }
                 payload["ok"] = true
                 payload["op"] = op
                 if let mark, !mark.isEmpty {

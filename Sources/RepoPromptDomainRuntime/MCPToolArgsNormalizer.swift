@@ -402,8 +402,6 @@ package enum MCPToolArgsNormalizer {
                 "pattern", "regex", "mode", "context_lines", "count_only", "max_results",
                 "whole_word", "filter"
             ])
-        case "get_code_structure":
-            return common.union(["paths", "expand", "depth", "signatures", "size"])
         default:
             return common // conservative fallback
         }

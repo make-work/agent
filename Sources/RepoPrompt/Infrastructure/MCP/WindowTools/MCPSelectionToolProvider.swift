@@ -87,9 +87,7 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         let rawPaths = args["paths"]?.arrayValue?.compactMap(\.stringValue) ?? []
         let parsedInputs = dependencies.selection.parseManageSelectionInputs(rawPaths, args["slices"])
         let mode = args["mode"]?.stringValue?.lowercased() ?? "full"
-        if try await (dependencies.context.requirePromptVM()).codeMapsGloballyDisabled, mode == "codemap_only" || op == "demote" {
-            throw MCPError.invalidParams(MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage)
-        }
+        try MCPSelectionArguments.rejectRemovedCodeMapRequest(op: op, mode: mode)
         try Task.checkCancellation()
         let view = (args["view"]?.stringValue ?? "summary").lowercased()
         let strict = args["strict"]?.boolValue ?? false
@@ -144,15 +142,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
             )
         } else {
             frozenReviewContext = nil
-            let artifactInputs = parsedInputs.paths.filter {
-                let path = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                return path == "_git_data" || path.hasPrefix("_git_data/")
-            }
-            if !artifactInputs.isEmpty, op == "promote" || op == "demote" {
-                throw MCPError.invalidParams(
-                    "Git artifact aliases support add, remove, set, and preview in mode 'full' only."
-                )
-            }
             artifactResolution = MCPManageSelectionArtifactResolution(
                 ordinaryPaths: parsedInputs.paths,
                 ordinarySliceInputs: parsedInputs.sliceInputs,
@@ -165,17 +154,13 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         let vm = try dependencies.context.requirePromptVM()
         let computed = try await MCPSelectionArguments.applying(
             op: op, mode: mode, strict: strict, to: context.selection, inputs: parsedInputs, artifacts: artifactResolution,
-            lookup: lookupContext, service: .init(
-                store: vm.workspaceFileContextStore,
-                codemapsGloballyDisabled: vm.codeMapsGloballyDisabled,
-                codemapsGloballyDisabledMessage: MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage
-            )
+            lookup: lookupContext, service: .init(store: vm.workspaceFileContextStore)
         ) { paths, operation in await dependencies.selection.makeSelectionHintError(paths, operation, lookupContext) }
         let extraInvalid = computed.invalid
         switch op {
         case "get":
             let ctx = resolvedContext.snapshot
-            selectionLog("[Virtual] manage_selection op=get tab=\(ctx.tabID) selected=\(ctx.selection.selectedPaths.count) manualCodemaps=\(ctx.selection.manualCodemapPaths.count) slices=\(ctx.selection.slices.count)")
+            selectionLog("[Virtual] manage_selection op=get tab=\(ctx.tabID) selected=\(ctx.selection.selectedPaths.count) slices=\(ctx.selection.slices.count)")
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionConstruction, transition: .completed)
             try Task.checkCancellation()
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionReplyConstruction)
@@ -184,7 +169,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
             try Task.checkCancellation()
             return reply
         case "preview":
-            let previewCodeMapOverride: CodeMapUsage? = context.runID != nil ? .auto : nil
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionConstruction, transition: .completed)
             try Task.checkCancellation()
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionReplyConstruction)
@@ -194,7 +178,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
                 display,
                 extraInvalid,
                 view,
-                previewCodeMapOverride,
                 lookupContext,
                 context,
                 frozenReviewContext
@@ -222,7 +205,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
                 display: display,
                 extraInvalid: extraInvalid,
                 view: view,
-                mutated: !["promote", "demote"].contains(op) || computed.selection != context.selection,
                 artifactFence: artifactResolution.fence,
                 reviewGitContext: frozenReviewContext
             )
@@ -285,7 +267,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         }
         await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionPersistence, transition: .completed)
         try Task.checkCancellation()
-        let codeMapOverride: CodeMapUsage? = baseContext.runID != nil ? .auto : nil
         var replyContext = baseContext
         replyContext.selection = canonicalSelection
         await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionReplyConstruction)
@@ -295,7 +276,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
             display,
             extraInvalid,
             view,
-            codeMapOverride,
             replyContext,
             lookupContext,
             reviewGitContext

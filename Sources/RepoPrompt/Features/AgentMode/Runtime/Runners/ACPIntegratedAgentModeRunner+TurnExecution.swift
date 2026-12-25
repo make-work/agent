@@ -225,10 +225,11 @@ extension ACPIntegratedAgentModeRunner {
             let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if !isRowlessSystemOrWakeTurn {
                 if let explicit = startOutcome?.acpInitialProvenance {
                     explicit
-                } else if !trimmedInitialUserMessage.isEmpty {
+                } else if !trimmedInitialUserMessage.isEmpty || !attachments.isEmpty {
                     [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
                         sourceID: UUID(),
-                        providerText: initialUserMessage
+                        providerText: initialUserMessage,
+                        attachments: attachments
                     )]
                 } else {
                     []
@@ -904,7 +905,8 @@ extension ACPIntegratedAgentModeRunner {
         lease: MCPBootstrapLease,
         receipt: AgentSessionRuntimeStore.WriterReceipt,
         providerLaunchInput: AgentProviderLaunchInput?,
-        attachmentReservationID: UUID?
+        attachmentReservationID: UUID?,
+        opening: AgentRunOpeningInput?
     ) async {
         let outcome = await lease.acquireFailureOutcome
         guard await admitStartupTask(
@@ -919,7 +921,7 @@ extension ACPIntegratedAgentModeRunner {
             session: session, outcome: outcome, runID: runID, ownership: ownership,
             attachmentReservationID: attachmentReservationID,
             source: "acp.acquireFailure", supportsFollowUp: false,
-            barrier: terminalCommitBarrier,
+            barrier: terminalCommitBarrier, opening: opening,
             prepareProviderState: {
                 if session.acpController === controller {
                     session.acpController = nil
@@ -985,6 +987,8 @@ extension ACPIntegratedAgentModeRunner {
         )
     }
 
+    /// - Returns: the commit, or nil when this call did not end the run.
+    @discardableResult
     func finalize(
         session: AgentTabSession,
         runID: UUID,
@@ -997,14 +1001,14 @@ extension ACPIntegratedAgentModeRunner {
         shouldShutdownController: Bool,
         retainsController: Bool = false,
         attachmentDisposition: DomainAgentRunAttachmentTurnDisposition = .deleteFiles
-    ) async {
+    ) async -> AgentRunTerminalCommitRevision? {
         let finalizeErrorDescription = errorText ?? "nil"
         log("finalize requested state=\(terminalState.rawValue) error=\(finalizeErrorDescription)", runID: runID)
         guard let ownership = session.activeRunOwnership,
               ownership.attemptID == runAttemptID
         else {
             log("finalize ignored; session no longer owns run", runID: runID)
-            return
+            return nil
         }
         // Drain already-enqueued MCP tool result callbacks while this attempt's tracker is still
         // current so retiring the tracker at terminal commit does not drop final tool results.
@@ -1025,7 +1029,7 @@ extension ACPIntegratedAgentModeRunner {
             await tracker.waitForPendingEventDeliveries()
             guard session.activeRunOwnership == ownership else {
                 log("finalize ignored after tracker drain; session no longer owns run", runID: runID)
-                return
+                return nil
             }
         }
         // Synchronously close the ACP steering attempt owner and settle unwritten same-attempt
@@ -1053,7 +1057,7 @@ extension ACPIntegratedAgentModeRunner {
                 return true
             }
         }
-        await terminalCommitBarrier.commit(.init(
+        return await terminalCommitBarrier.commit(.init(
             binding: binding,
             ownership: ownership,
             expectedRunID: runID,

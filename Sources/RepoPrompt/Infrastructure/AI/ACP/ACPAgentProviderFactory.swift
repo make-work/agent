@@ -1,12 +1,20 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 enum ACPAgentProviderFactory {
     /// Injectable so tests can supply keys without touching the keychain. Defaults to the
     /// existing `.grokAPI` account via a fresh KeyManager (same pattern as
     /// `ClaudeCodeLaunchEnvironmentResolver`).
     typealias GrokAPIKeyProvider = @Sendable () async throws -> String?
+
+    /// Every Grok Build launch reads its key here, so none can start while Grok Build is switched off.
+    static let storedGrokAPIKey: GrokAPIKeyProvider = {
+        try GlobalSettingsStore.sharedOptionalFeatures().require(.grokBuild)
+        return try await KeyManager().getAPIKey(for: .grok)
+    }
 
     /// - Parameter grokAPIKeyProvider: resolves the optional stored Grok (xAI) API key for
     ///   `.grokBuild` providers. A thrown error is a configuration failure, not "no key" —
@@ -15,11 +23,10 @@ enum ACPAgentProviderFactory {
     static func makeProvider(
         for agentKind: AgentProviderKind,
         modelString: String?,
-        grokAPIKeyProvider: GrokAPIKeyProvider = {
-            try await KeyManager().getAPIKey(for: .grok)
-        }
+        grokAPIKeyProvider: GrokAPIKeyProvider = storedGrokAPIKey
     ) async throws -> (any ACPAgentProvider)? {
-        switch agentKind {
+        try GlobalSettingsStore.sharedOptionalFeatures().require(agentKind.optionalFeature)
+        return switch agentKind {
         case .openCode:
             OpenCodeACPAgentProvider(
                 config: OpenCodeAgentConfig(

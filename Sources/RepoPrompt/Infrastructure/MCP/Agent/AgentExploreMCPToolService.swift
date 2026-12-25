@@ -405,38 +405,7 @@ struct AgentExploreMCPToolService {
             target,
             expectedWorkspaceID: context.expectedWorkspaceID
         )
-        var selection = context.selection
-        var routedReasoningEffortRaw: String?
-        var routerSelectedTarget = false
-        do {
-            if let routed = try await context.agentModeVM.routeSubagentTargetIfEnabled(
-                task: message,
-                surface: .headless,
-                baseline: context.selection.agentRaw.flatMap { agent in
-                    context.selection.modelRaw.map { .init(agentRaw: agent, modelRaw: $0, reasoningEffortRaw: nil, modelParameters: context.selection.modelParameterSelections) }
-                },
-                allowUsageBalance: context.selection.usageBalancingEligible
-            ) {
-                selection = AgentMCPSelectionResolver.ResolvedSelection(
-                    agentRaw: routed.agentRaw,
-                    modelRaw: routed.modelRaw,
-                    taskLabelKind: .explore,
-                    modelParameterSelections: routed.modelParameters
-                )
-                routedReasoningEffortRaw = routed.reasoningEffortRaw
-                routerSelectedTarget = true
-                #if DEBUG
-                    perfRecorder.event("modelRouter.subagent.selected", fields: [
-                        "entryPoint": "agent_explore.start",
-                        "provider": routed.agentRaw,
-                        "model": routed.modelRaw,
-                        "effort": routed.reasoningEffortRaw ?? "provider-default"
-                    ])
-                #endif
-            }
-        } catch {
-            throw MCPError.invalidParams(error.localizedDescription)
-        }
+        let selection = context.selection
         // An `explore` role default may carry a stored model-parameter pin (e.g. an OpenCode
         // thinking level). Stage it onto the freshly created session so the run builder picks it
         // up from stored selections, exactly as `agent_run` start does. No rollback bookkeeping:
@@ -456,12 +425,10 @@ struct AgentExploreMCPToolService {
             context.agentModeVM,
             selection.agentRaw,
             selection.modelRaw,
-            routedReasoningEffortRaw,
             .explore,
             nil,
             nil,
             nil,
-            routerSelectedTarget,
             expiry
         )
         context.agentModeVM.mcpAcceptSessionTarget(target)

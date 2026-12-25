@@ -22,7 +22,8 @@ extension AgentModeViewModel {
               !stashedTabs.contains(where: { $0.id != tabID && $0.activeAgentSessionID == sessionID }),
               let transcript = runtimeSessionStore.runningSessionTranscript(
                   workspaceID: workspace.id, tabID: tabID, sessionID: sessionID,
-                  title: tab.activeAgentSessionID == sessionID ? tab.name : nil
+                  title: tab.activeAgentSessionID == sessionID ? tab.name : nil,
+                  screenUpdates: ui.screenUpdates
               )
         else { return false }
         ui.runningSessionTranscript.transcript = transcript

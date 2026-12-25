@@ -16,6 +16,9 @@ import RepoPromptVCS
 import RepoPromptWorkspaceCore
 import XCTest
 
+/// Each product keeps its saved approvals under its own name.
+private let alwaysAllowedClientsKey = MCPFilesystemIdentity.current.authorityPreferenceKey("mcp.alwaysAllowedClients")
+
 private actor RouteInvocationGate {
     private var entered = false
     private var released = false
@@ -562,7 +565,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
             worktreeIdentity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: physical))
             XCTAssertFalse(try XCTUnwrap(worktreeIdentity).isMain)
         }
-        let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let files = WorkspaceFileContextStore()
         let root = try await files.loadRoot(path: base.path)
         var workspace = WorkspaceModel(name: "Canonical tree", repoPaths: [base.path])
         var tab = ComposeTabState()
@@ -678,39 +681,6 @@ final class MCPStateSubscriptionTests: XCTestCase {
     }
 
     @MainActor
-    func testRegisteredCodeStructureReadsExactCanonicalSelectionAndBoundWorktreeWithoutVMs() async throws {
-        let runtime = try await makeHistoryRouteRuntime()
-        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
-            let fixture = try await registeredTreeAfterServerRelease(runtime: runtime, worktree: true)
-            let name = MCPWindowToolName.getCodeStructure
-            let registered = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: fixture.route.identity.routeID))
-            let tool = try XCTUnwrap(registered)
-            let metadata = MCPRequestMetadata(connectionID: fixture.connectionID, clientName: nil, windowID: fixture.route.identity.routeID)
-            func invoke(paths: [String]? = nil) async throws -> Value {
-                var arguments: [String: Value] = ["signatures": .bool(false)]
-                if let paths { arguments["paths"] = .array(paths.map(Value.string)) }
-                let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
-                let input = arguments
-                return try await MCPInvocationContextBridge.withInvocation(request) { try await tool.binding(input) }
-            }
-            func seedPaths(_ value: Value) -> [String] {
-                (value.objectValue?["roots"]?.arrayValue ?? []).flatMap { root in
-                    (root.objectValue?["seeds"]?.arrayValue ?? []).compactMap { $0.objectValue?["path"]?.stringValue }
-                }
-            }
-
-            let selected = try await invoke()
-            XCTAssertEqual(seedPaths(selected), ["\(fixture.root.name)/Sources/Selected.swift"], String(describing: selected))
-            let explicit = try await invoke(paths: [fixture.root.fullPath + "/BoundOnly.swift"])
-            XCTAssertEqual(seedPaths(explicit), ["\(fixture.root.name)/BoundOnly.swift"], String(describing: explicit))
-            let missing = try await invoke(paths: [fixture.root.fullPath + "/BaseOnly.swift"])
-            XCTAssertTrue(seedPaths(missing).isEmpty)
-            XCTAssertEqual(missing.objectValue?["issues"]?.arrayValue?.first?.objectValue?["code"]?.stringValue, "path_not_found")
-            XCTAssertEqual(fixture.route.toolExecutionRuntime.activeExecutionCount, 0)
-        }
-    }
-
-    @MainActor
     func testRegisteredFileReadsKeepTwoConnectionsScopedToTheirOwnTabs() async throws {
         let runtime = try await makeHistoryRouteRuntime()
         try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
@@ -734,8 +704,6 @@ final class MCPStateSubscriptionTests: XCTestCase {
             await route.settleRoutingPublications()
             XCTAssertEqual(route.descriptor?.activeContextID, secondTab.id)
 
-            let codeStructure = await runtime.toolRegistry.resolve(toolName: MCPWindowToolName.getCodeStructure, scope: .window(id: route.identity.routeID))
-            let codeBinding = try XCTUnwrap(codeStructure).binding
             let pairs = [(fixture.connectionID, "Selected.swift", "BaseOnly.swift"), (secondConnectionID, "BaseOnly.swift", "Selected.swift")]
             for (id, expected, unexpected) in pairs {
                 let metadata = MCPRequestMetadata(connectionID: id, clientName: nil, windowID: route.identity.routeID)
@@ -744,47 +712,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
                 let tree = try XCTUnwrap(reply.objectValue?["tree"]?.stringValue)
                 XCTAssertTrue(tree.contains(expected), tree)
                 XCTAssertFalse(tree.contains(unexpected), tree)
-
-                let codeRequest = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.getCodeStructure, metadata: metadata)
-                let code = try await MCPInvocationContextBridge.withInvocation(codeRequest) { try await codeBinding(["signatures": .bool(false)]) }
-                let seeds = (code.objectValue?["roots"]?.arrayValue ?? []).flatMap { root in
-                    (root.objectValue?["seeds"]?.arrayValue ?? []).compactMap { $0.objectValue?["path"]?.stringValue }
-                }
-                XCTAssertEqual(seeds.map { ($0 as NSString).lastPathComponent }, [expected], String(describing: code))
             }
-        }
-    }
-
-    @MainActor
-    func testRegisteredCodeStructureRejectsContextReplacedBeforeReply() async throws {
-        let runtime = try await makeHistoryRouteRuntime()
-        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
-            let replyGate = RouteInvocationGate()
-            let fixture = try await registeredTreeAfterServerRelease(runtime: runtime, gate: replyGate)
-            let name = MCPWindowToolName.getCodeStructure
-            let registered = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: fixture.route.identity.routeID))
-            let tool = try XCTUnwrap(registered)
-            let metadata = MCPRequestMetadata(connectionID: fixture.connectionID, clientName: nil, windowID: fixture.route.identity.routeID)
-            var changed = fixture.workspace
-            changed.composeTabs[0].selection = StoredSelection(selectedPaths: [fixture.root.fullPath + "/BaseOnly.swift"])
-            let document = try DomainWorkspaceAuthorityClient.document(for: changed, fileURL: fixture.documentURL)
-            let pending = Task {
-                let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
-                return try await MCPInvocationContextBridge.withInvocation(request) { try await tool.binding(["signatures": .bool(false)]) }
-            }
-            addTeardownBlock {
-                pending.cancel()
-                await replyGate.release()
-                _ = await pending.result
-            }
-            try await AsyncTestWait.waitUntil("code structure reply reached its final validation") { await replyGate.didEnter() }
-            _ = await runtime.workspaceStore.registerReadDocument(document)
-            await replyGate.release()
-            let reply = try await pending.value
-            XCTAssertEqual(reply.objectValue?["status"]?.stringValue, "unavailable")
-            XCTAssertEqual(reply.objectValue?["issues"]?.arrayValue?.first?.objectValue?["code"]?.stringValue, "workspace_authority_superseded")
-            XCTAssertEqual(reply.objectValue?["roots"]?.arrayValue, [])
-            XCTAssertEqual(fixture.route.toolExecutionRuntime.activeExecutionCount, 0)
         }
     }
 
@@ -1179,14 +1107,14 @@ final class MCPStateSubscriptionTests: XCTestCase {
             XCTAssertEqual(applied.outcome, "applied")
             let boundContext = await manager.workflowPromptContext(for: connectionID)
             let agent = try XCTUnwrap(boundContext)
-            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: agent).map(\.name), ["rp-reminder"])
-            XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: agent))
+            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: agent).map(\.name), [RepoPromptWorkflowID.reminder.commandName])
+            XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.build.commandName, arguments: nil, agent: agent))
             let external = await manager.workflowPromptContext(for: UUID())
             XCTAssertNil(external)
-            XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: external).contains { $0.name == "rp-build" })
-            let mcpBuild = try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: external)
+            XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: external).contains { $0.name == RepoPromptWorkflowID.build.commandName })
+            let mcpBuild = try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.build.commandName, arguments: nil, agent: external)
             let allowed = MCPPromptRegistry.AgentContext(support: .unrestricted, sessionPolicy: .init(), disabledTools: [], mcpEnabled: true)
-            let agentBuild = try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: allowed)
+            let agentBuild = try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.build.commandName, arguments: nil, agent: allowed)
             guard case let .text(externalText) = mcpBuild.messages.first?.content,
                   case let .text(agentText) = agentBuild.messages.first?.content else { return XCTFail("Missing Build prompt") }
             XCTAssertTrue(externalText.contains("oracle_send"))
@@ -1208,7 +1136,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
             let retiringContext = await manager.workflowPromptContext(for: connectionID)
             let retiringAgent = try XCTUnwrap(retiringContext)
             XCTAssertEqual(retiringAgent.support, .none)
-            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: retiringAgent).map(\.name), ["rp-reminder"])
+            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: retiringAgent).map(\.name), [RepoPromptWorkflowID.reminder.commandName])
 
             route.closeDomainAdmission()
             let closed = await manager.resolvedRouteToolSupport(forConnection: UUID(), windowID: route.identity.routeID)
@@ -1227,9 +1155,9 @@ final class MCPStateSubscriptionTests: XCTestCase {
         let restricted = MCPPromptRegistry.AgentContext(
             support: support, sessionPolicy: policy, disabledTools: [MCPWindowToolName.fileActions], mcpEnabled: true
         )
-        let agentPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil, agent: agent)
-        let restrictedPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil, agent: restricted)
-        let externalPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil)
+        let agentPrompt = try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.orchestrate.commandName, arguments: nil, agent: agent)
+        let restrictedPrompt = try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.orchestrate.commandName, arguments: nil, agent: restricted)
+        let externalPrompt = try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.orchestrate.commandName, arguments: nil)
         guard case let .text(agentText) = agentPrompt.messages.first?.content,
               case let .text(restrictedText) = restrictedPrompt.messages.first?.content,
               case let .text(externalText) = externalPrompt.messages.first?.content else { return XCTFail("Missing Orchestrate prompt") }
@@ -1723,7 +1651,7 @@ private final class ExecutionCounter: @unchecked Sendable {
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             let client = "antigravity-client"
-            defaults.set([client, "my-client"], forKey: "mcp.alwaysAllowedClients")
+            defaults.set([client, "my-client"], forKey: alwaysAllowedClientsKey)
             let controller = ServerController(installNetworkCallbacks: false, approvalDefaults: defaults)
             XCTAssertFalse(ServerController.isBuiltInAlwaysAllowedClient(client), "The dashboard needs to offer Remove")
             await controller.setAlwaysAllowed(clientID: client, allowed: false)
@@ -1990,20 +1918,21 @@ private final class ExecutionCounter: @unchecked Sendable {
         }
 
         func testBundledHelperAdmissionStillRequiresExecutableVerification() {
+            let helper = MCPFilesystemIdentity.current.cliClientNamePrefix
             let names = [
                 "claude-code", "codex-mcp-client", "gemini-cli-mcp-client",
                 "opencode", "cursor", "cursor-mcp-client", "claude-ai",
                 "Claude Code 2", "cursor-custom", "previously-approved-client",
-                "RepoPrompt CLI", "RepoPrompt CLI Debug"
+                helper, "\(helper) Debug"
             ]
             for name in names {
                 XCTAssertFalse(ServerController.canAutomaticallyApprove(clientName: name, bundledCLI: false), name)
             }
-            XCTAssertTrue(ServerController.canAutomaticallyApprove(clientName: "RepoPrompt CLI", bundledCLI: true))
-            XCTAssertTrue(ServerController.canAutomaticallyApprove(clientName: "RepoPrompt CLI Debug", bundledCLI: true))
+            XCTAssertTrue(ServerController.canAutomaticallyApprove(clientName: helper, bundledCLI: true))
+            XCTAssertTrue(ServerController.canAutomaticallyApprove(clientName: "\(helper) Debug", bundledCLI: true))
             XCTAssertFalse(ServerController.canAutomaticallyApprove(clientName: "cursor", bundledCLI: true))
-            XCTAssertFalse(ServerController.canSaveAlwaysAllowed(clientName: "RepoPrompt CLI"))
-            XCTAssertFalse(ServerController.isBuiltInAlwaysAllowedClient("RepoPrompt CLI Debug"))
+            XCTAssertFalse(ServerController.canSaveAlwaysAllowed(clientName: helper))
+            XCTAssertFalse(ServerController.isBuiltInAlwaysAllowedClient("\(helper) Debug"))
             XCTAssertTrue(ServerController.canSaveAlwaysAllowed(clientName: "external-test-client"))
             XCTAssertTrue(ServerController.isBuiltInAlwaysAllowedClient("cursor"))
         }
@@ -2012,10 +1941,10 @@ private final class ExecutionCounter: @unchecked Sendable {
             let suite = "MCPConnectionAdmissionTests.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
-            let names = ["previously-approved-client", "RepoPrompt CLI", "cursor-custom"]
-            defaults.set(names, forKey: "mcp.alwaysAllowedClients")
+            let names = ["previously-approved-client", MCPFilesystemIdentity.current.cliClientNamePrefix, "cursor-custom"]
+            defaults.set(names, forKey: alwaysAllowedClientsKey)
             XCTAssertEqual(ServerController.loadLegacyClientNames(defaults: defaults), Set(names))
-            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients"), names)
+            XCTAssertEqual(defaults.stringArray(forKey: alwaysAllowedClientsKey), names)
             for name in names {
                 XCTAssertFalse(ServerController.canAutomaticallyApprove(clientName: name, bundledCLI: false))
             }
@@ -2040,7 +1969,7 @@ private final class ExecutionCounter: @unchecked Sendable {
                 let first = try XCTUnwrap(events.generations.first)
                 await controller.resolvePendingApproval(allow: true, generation: first, alwaysAllow: true)
                 await controller.resolvePendingApproval(allow: true, generation: first, alwaysAllow: true)
-                XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients") ?? [], strict ? [] : ["first"])
+                XCTAssertEqual(defaults.stringArray(forKey: alwaysAllowedClientsKey) ?? [], strict ? [] : ["first"])
                 XCTAssertEqual(events.decisions, ["first"])
                 await controller.resolvePendingApproval(allow: false, generation: events.generations[1])
             }
@@ -2066,7 +1995,7 @@ private final class ExecutionCounter: @unchecked Sendable {
                 let generation = try XCTUnwrap(events.generations.first)
                 process.close()
                 await controller.resolvePendingApproval(allow: true, generation: generation, alwaysAllow: true)
-                XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients") ?? [], [])
+                XCTAssertEqual(defaults.stringArray(forKey: alwaysAllowedClientsKey) ?? [], [])
                 XCTAssertEqual(events.decisions, ["denied"])
             }
         }
@@ -2535,8 +2464,8 @@ private final class ExecutionCounter: @unchecked Sendable {
             defer { defaults.removePersistentDomain(forName: suite) }
             // Strict runs start with a saved name that default mode would honor.
             let savedNames = strict ? [clientName, "saved-custom-client"] : ["saved-custom-client"]
-            defaults.set(savedNames, forKey: "mcp.alwaysAllowedClients")
-            defaults.set(autoApproveAll, forKey: "mcpAutoApproveAllClients")
+            defaults.set(savedNames, forKey: alwaysAllowedClientsKey)
+            defaults.set(autoApproveAll, forKey: MCPFilesystemIdentity.current.authorityPreferenceKey("mcpAutoApproveAllClients"))
             let events = ApprovalEvents()
             // New owners model a RepoPrompt restart: only the same defaults survive.
             for _ in 0 ..< 2 {
@@ -2567,7 +2496,7 @@ private final class ExecutionCounter: @unchecked Sendable {
             let expectedPrompts = autoApproveAll ? 0 : (strict ? 2 : (builtIn ? 0 : 1))
             XCTAssertEqual(events.generations.count, expectedPrompts)
             let expectedSavedNames = !strict && !builtIn && !autoApproveAll ? savedNames + [clientName] : savedNames
-            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients")?.sorted(), expectedSavedNames.sorted())
+            XCTAssertEqual(defaults.stringArray(forKey: alwaysAllowedClientsKey)?.sorted(), expectedSavedNames.sorted())
         }
 
         func testAllowSurvivesSocketCloseBeforeClickAndAdmitsReconnectWithoutPrompt() async throws {
@@ -2668,7 +2597,7 @@ private final class ExecutionCounter: @unchecked Sendable {
             await network.stop()
 
             let shouldPersist = allow && alwaysAllow && !strict
-            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients") ?? [], shouldPersist ? ["external-test-client"] : [])
+            XCTAssertEqual(defaults.stringArray(forKey: alwaysAllowedClientsKey) ?? [], shouldPersist ? ["external-test-client"] : [])
             guard shouldPersist else { return }
 
             let restartedNetwork = ServerNetworkManager()
@@ -2719,7 +2648,7 @@ private final class ExecutionCounter: @unchecked Sendable {
             let server = try BootstrapSocketConnectionManager(
                 connectionID: id, sessionToken: token, clientPid: Int(peerPID),
                 observedKernelPeerPID: Int(peerPID), clientName: clientName,
-                purpose: .unknown, codeMapsDisabled: true, connectedFD: descriptors[0], parentManager: network
+                purpose: .unknown, connectedFD: descriptors[0], parentManager: network
             )
             descriptors[0] = -1
             let transport = try UnixSocketMCPTransport(connectedFD: descriptors[1], connectionID: id, correlationConnectionID: token)

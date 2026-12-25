@@ -36,6 +36,7 @@ enum StartupPhaseLog {
         case sceneIdentity
         case windowAttached
         case windowAppeared
+        case windowPresentation
         case restoreSessionLoad
         case restoreEntryAssigned
         case restoreCoordinatorSettle
@@ -52,7 +53,6 @@ enum StartupPhaseLog {
         case switchHydrationJoin
         case switchSelectionReplay
         case switchListenerNotify
-        case recommendationEdit
     }
 
     /// Bounded integer codes for a workspace-switch request outcome, so markers can

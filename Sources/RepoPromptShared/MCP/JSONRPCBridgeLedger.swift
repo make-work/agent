@@ -68,7 +68,6 @@ public enum JSONRPCBridgeReplayPolicy {
 
     private static let replayableToolCalls: Set<String> = [
         "file_search",
-        "get_code_structure",
         "get_file_tree",
         "git",
         "oracle_utils",

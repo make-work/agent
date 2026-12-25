@@ -180,8 +180,7 @@ extension AgentModeViewModel {
     func configureCodexRuntime(_ coordinator: CodexAgentModeCoordinator) {
         runtimeHost.installCodexRuntime(
             coordinator, routeID: windowID, approvalStore: applyEditsApprovalStore,
-            links: linkExecutionRuntime, mcpServerEnabler: mcpServerEnabler,
-            modelRouterSettingsStore: modelRouterSettingsStore
+            links: linkExecutionRuntime, mcpServerEnabler: mcpServerEnabler
         )
     }
 
@@ -368,7 +367,7 @@ extension AgentModeViewModel {
               window.attachedSheet == nil else { return false }
         let alert = NSAlert()
         alert.messageText = "Turn on Computer Use?"
-        alert.informativeText = "Codex can control apps on your Mac in this chat when you ask. macOS may ask you to allow RepoPrompt CE to use Apple Events."
+        alert.informativeText = "Codex can control apps on your Mac in this chat when you ask. macOS may ask you to allow \(MCPFilesystemIdentity.current.productDisplayName) to use Apple Events."
         alert.addButton(withTitle: "Turn On")
         alert.addButton(withTitle: "Cancel")
         return await withCheckedContinuation { continuation in
@@ -505,7 +504,9 @@ extension AgentModeViewModel {
                 if activity == nil {
                     // Re-evaluate again after the manager finishes the switch operation (§3/§4.5).
                     Task { @MainActor [weak self] in
-                        guard let self, !isActiveUISyncSuppressed else { return }
+                        guard let self else { return }
+                        ui.sharedSession.current?.retryHandoffAfterWorkspaceSwitch()
+                        guard !isActiveUISyncSuppressed else { return }
                         syncTranscriptUIState()
                         if isAgentModeActive || isAwaitingWorkspaceAdoption || refusedWorkspaceActivationOwner != nil || workspaceSwitchInFlight {
                             syncComposerUIState()
@@ -571,7 +572,7 @@ extension AgentModeViewModel {
             )
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.handleModelRouterAvailabilityChanged()
+                self?.syncAllActiveUIState()
             }
             .store(in: &cancellables)
         }
@@ -586,12 +587,12 @@ extension AgentModeViewModel {
             let stream = await workspaceFileContextStore.fileSystemDeltaEvents()
             for await event in stream {
                 guard let self, containsSkillPathDelta(event) else { continue }
-                skillCatalog.markDirty(reason: "fs_delta")
+                skillCatalog.markDirty(folder: event.rootPath, reason: "fs_delta")
                 skillCatalogRefreshDebounceTask?.cancel()
                 skillCatalogRefreshDebounceTask = Task { @MainActor [weak self] in
                     do {
                         try await Task.sleep(nanoseconds: 300_000_000)
-                        self?.scheduleSkillCatalogRefresh()
+                        await self?.refreshSkillCatalogAfterFileChange()
                     } catch {
                         // Cancellation is expected while coalescing bursts of file-system deltas.
                     }
@@ -1285,9 +1286,9 @@ extension AgentModeViewModel {
         }
     }
 
-    func toggleContextComposerIfActive() {
-        guard isAgentModeActive else { return }
-        ui.contextDrawer.toggle()
+    func loadOpenChatBeforeFirstShow() {
+        loadsOpenChatBeforeFirstShow = true
+        if let tabID = pendingTabIDForLoad { onTabChanged(tabID) }
     }
 
     /// Toggle whether agent mode UI is active (used to defer heavy session loads).
@@ -1298,6 +1299,7 @@ extension AgentModeViewModel {
             let workspaceIDForLog = workspaceManager?.activeWorkspace?.id
         #endif
         isAgentModeActive = isActive
+        loadsOpenChatBeforeFirstShow = false
         NotificationService.shared.agentNotifications.visibilityMayHaveChanged()
         guard isActive else {
             #if DEBUG
@@ -1381,7 +1383,7 @@ extension AgentModeViewModel {
         else { return nil }
         host.scope.retainExecutableHost()
         host.lastPresentedAt = Date()
-        ui.sharedSession.detach()
+        ui.sharedSession.closeForWindow()
         windowCloseState.hasDetachedPresentation = true
         withdrawUnpublishedComposerSubmissionsForPresentationLoss()
         detachRunPresentation()
@@ -1420,16 +1422,13 @@ extension AgentModeViewModel {
     #endif
 
     private func retireAndCancelRuntime() async {
-        autoWorkflowJudgments.values.forEach { $0.cancel() }
-        autoWorkflowJudgments.removeAll()
-        cancelReprompt()
-        repromptUIStore.recoveries.removeAll()
         if let task = windowCloseState.preparationTask {
             await task.value
             return
         }
         guard !hasPreparedForWindowClose else { return }
         windowCloseState.hasPrepared = true
+        ui.sharedSession.closeForWindow()
         workspaceAdoption?.refuse()
         // Explicit retirement and the legacy owner fence producers before the first await.
         // Final originating IO remains permitted.

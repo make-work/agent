@@ -160,13 +160,12 @@ extension AgentSessionProviderInputRuntime {
                     }
                     let entry = ResolvedPromptFileEntry(
                         file: file,
-                        isCodemap: false,
                         mode: .fullFile,
                         loadedContent: content,
                         rootFolderPath: root.standardizedFullPath
                     )
                     block = PromptPackagingService.generateFileBlocksDetailed(
-                        files: [entry], filePathDisplay: .relative, codemapPresentation: .empty,
+                        files: [entry], filePathDisplay: .relative,
                         displayPathResolver: { entry in
                             if let projected = lookup.bindingProjection?.projectedLogicalPathComponents(forPhysicalPath: entry.file.standardizedFullPath) {
                                 return ClientPathFormatter.nonAbsoluteDisplayPath(root: projected.root, relativePath: projected.relativePath, visibleRoots: displayRoots)

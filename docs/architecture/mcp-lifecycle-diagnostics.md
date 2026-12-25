@@ -45,22 +45,19 @@ bootstrap predecessor. Missing phases are unknown evidence, not proof of absence
 The recorder uses one short synchronous lock; it creates no tasks, timers, files,
 new TaskLocals, or release-side event buffer. Sequence numbers order recorder
 observations within one process only; they do not establish cross-process or
-cross-await causality. Its sink is installed only after existing Sentry startup
-consent, DSN, and environment gates succeed. Opt-out clears the sink under the
-same lock before SDK close. No destination or consent setting changes.
+cross-await causality. Remote error reporting has been removed, so no production
+sink is installed and release builds record nothing. DEBUG tests still capture
+events by connection.
 
-The existing Sentry project receives category `mcp.lifecycle`, a fixed phase
-message, and only these closed-schema fields: `schema=mcp_lifecycle_v1`, opaque
+Events carry only these closed-schema fields: `schema=mcp_lifecycle_v1`, opaque
 app-generated `connection_id`, optional opaque app-generated `invocation_id`,
 fixed `phase`, and process-local `sequence`. These UUIDs are not account/session,
 client, workspace, JSON-RPC, or user operation identifiers. No names, paths,
 prompts, content, arguments, responses, credentials, error descriptions, or
-provider payloads are accepted. The existing scrubber and 20-breadcrumb ring
-remain unchanged; unrelated or busy connections can evict relevant phases.
-The DEBUG-only test capture requires explicit connection registration, retains
+provider payloads are accepted. The DEBUG-only test capture requires explicit connection registration, retains
 at most 128 observations per registered connection, and is removed by test defer.
 
-## Deterministic coverage and bounded investigation
+## Deterministic coverage
 
 The existing socket integration fixture covers normal return, idle EOF and
 immediate reconnect (distinct correlation), cancellation after provider entry
@@ -72,19 +69,6 @@ and expired admission asserts only request entry/handler return. Existing
 protocol outcome assertions remain authoritative. These tests do not reproduce
 the allocator crash or prove release/runtime compatibility.
 
-For one instrumented release, inspect at most the first **20 matching crash
-events or 7 days after rollout, whichever comes first**. Group only by exact
-release, macOS/architecture, image debug IDs, and available runtime/compiler
-provenance. Compare retained phase/sequence/UUID correlations, explicitly mark
-truncated rings and missing fields unknown, and report whether normal return,
-request cancellation, watchdog force-disconnect, or connection removal preceded
-the crash. Do not treat no crashes as a fix or claim causation from adjacency.
-Record missing compiler/runtime provenance rather than guessing it.
-
-At that boundary, remove the lifecycle sink/hooks if evidence is sufficient or
-no longer useful; extending the observation window needs an explicit maintainer
-decision. This is an operational review window, not a hidden per-install timer.
-Turning off existing telemetry stops recording immediately. No on-disk local
-artifact cleanup is needed. Live instrumented reproduction and hosted release
-validation are separate follow-ups; this patch must not be reported as crash
-resolution on the strength of local focused tests alone.
+The remote observation window ended when error reporting was removed. The hooks
+remain only as deterministic test evidence; local focused tests alone do not show
+that the crash is resolved.

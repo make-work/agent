@@ -58,6 +58,7 @@ package final class AgentSessionPresentationRuntime {
         package var prepareTerminal: ((AgentTabSession) -> Void)?
         package var composerClaim: ((AgentTabSession) -> Void)?
         package var composerStartWithdrawal: ((AgentTabSession, UUID) -> Void)?
+        package var steerReady: ((AgentTabSession) -> Void)?
         package var binding: ((AgentTabSession) -> Void)?
         package var interaction: ((AgentTabSession) -> Void)?
         package var elapsedTime: ((AgentTabSession) -> Void)?
@@ -92,6 +93,7 @@ package final class AgentSessionPresentationRuntime {
             prepareTerminal: ((AgentTabSession) -> Void)? = nil,
             composerClaim: ((AgentTabSession) -> Void)? = nil,
             composerStartWithdrawal: ((AgentTabSession, UUID) -> Void)? = nil,
+            steerReady: ((AgentTabSession) -> Void)? = nil,
             binding: ((AgentTabSession) -> Void)? = nil,
             interaction: ((AgentTabSession) -> Void)? = nil,
             elapsedTime: ((AgentTabSession) -> Void)? = nil,
@@ -125,6 +127,7 @@ package final class AgentSessionPresentationRuntime {
             self.prepareTerminal = prepareTerminal
             self.composerClaim = composerClaim
             self.composerStartWithdrawal = composerStartWithdrawal
+            self.steerReady = steerReady
             self.binding = binding
             self.interaction = interaction
             self.elapsedTime = elapsedTime
@@ -229,6 +232,10 @@ package final class AgentSessionPresentationRuntime {
         transcriptChanges.send(ObjectIdentifier(session))
     }
 
+    package func notifyTranscriptReaders() {
+        transcriptChanges.send(nil)
+    }
+
     package func hasPresenter(for session: AgentTabSession) -> Bool {
         sink(for: session) != nil
     }
@@ -292,6 +299,10 @@ package final class AgentSessionPresentationRuntime {
 
     package func composerStartWithdrawn(_ session: AgentTabSession, attemptID: UUID) {
         sink(for: session)?.composerStartWithdrawal?(session, attemptID)
+    }
+
+    package func steerWhenReady(_ session: AgentTabSession) {
+        sink(for: session)?.steerReady?(session)
     }
 
     package func composerClaimChanged(_ session: AgentTabSession) {
@@ -382,8 +393,12 @@ package final class AgentSessionPresentationRuntime {
     }
 
     package func mcpControlChanged(_ session: AgentTabSession, controlled: Bool) {
-        if let sink = sink(for: session) { sink.mcpControl?(session, controlled) }
-        else { refreshDetachedState() }
+        if let sink = sink(for: session) {
+            sink.mcpControl?(session, controlled)
+            transcriptSnapshotChanged(session)
+        } else {
+            refreshDetachedState()
+        }
     }
 
     package func hydrationProjected(_ session: AgentTabSession, event: AgentSessionHydrationProjection) {
@@ -398,10 +413,12 @@ package final class AgentSessionPresentationRuntime {
 
     package func permissionsChanged(_ session: AgentTabSession) {
         sink(for: session)?.permissions?(session)
+        transcriptSnapshotChanged(session)
     }
 
     package func worktreeOperationsChanged(_ session: AgentTabSession) {
         sink(for: session)?.worktreeOperations?(session)
+        transcriptSnapshotChanged(session)
     }
 
     package func draftChanged(_ session: AgentTabSession, previousText: String) {
@@ -414,10 +431,12 @@ package final class AgentSessionPresentationRuntime {
 
     package func modelConfigurationChanged(_ session: AgentTabSession, selection: AgentModelCatalogSelection) {
         sink(for: session)?.modelConfiguration?(session, selection)
+        transcriptSnapshotChanged(session)
     }
 
     package func reasoningEffortChanged(_ session: AgentTabSession) {
         sink(for: session)?.reasoningEffort?(session)
+        transcriptSnapshotChanged(session)
     }
 
     package func oversightBindingChanged(_ session: AgentTabSession) {
@@ -451,8 +470,12 @@ package final class AgentSessionPresentationRuntime {
     }
 
     package func interactionChanged(_ session: AgentTabSession) {
-        if let sink = sink(for: session) { sink.interaction?(session) }
-        else { refreshDetachedState() }
+        if let sink = sink(for: session) {
+            sink.interaction?(session)
+            transcriptSnapshotChanged(session)
+        } else {
+            refreshDetachedState()
+        }
     }
 
     package func derivedTranscriptChanged(_ session: AgentTabSession) {

@@ -266,7 +266,6 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 reasoningEffortRaw: selection.reasoningEffortRaw,
                 taskLabelKind: .pair,
                 workflow: workflow,
-                preserveRoutedInitialEffort: voiceContext != nil && request.reasoningEffort != nil,
                 remoteAttachments: attachments,
                 remoteInterviewFirst: request.interviewFirst == true,
                 validateDispatch: authorizeDispatch,
@@ -557,7 +556,6 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 sessionID: sessionID,
                 text: message,
                 allowStartingRun: true,
-                preserveRequestedReasoningEffort: voiceSelection != nil && request.reasoningEffort != nil,
                 remoteAttachments: attachments,
                 validateInitialStart: validateTarget
             )
@@ -1099,7 +1097,6 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             if !openWindows.isEmpty {
                 let census = AgentSessionCarrierResolver.capture(windows: openWindows, sessionIDs: [sessionID])
                 guard !census.ambiguousSessionIDs.contains(sessionID),
-                      !census.replicatedSessionIDs.contains(sessionID),
                       census.affectedWorkspaceIDs(for: sessionID).allSatisfy({ $0 == writer.identity.workspaceID })
                 else { return false }
             }

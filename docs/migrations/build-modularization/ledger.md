@@ -1215,8 +1215,8 @@ composition, and integration. PR6 WorkspaceContext extraction is not included.
 - **B2:** VCS owns app-free repository/worktree queries and reusable parsers and
   values. GitService and feature-dependent receipt/presentation authority stay
   app-owned; no full GitService rewrite.
-- **B3:** Persistence owns CodeMapArtifacts and DurableArtifacts plus canonical
-  selection contribution values. App source-snapshot verification adapters retain
+- **B3:** Persistence owns CodeMapArtifacts plus canonical selection contribution
+  values. App source-snapshot verification adapters retain
   the original raw-byte/OID/digest guards. Presets remain deferred.
 - **B4:** SettingsCore owns the document, file store, neutral values and store,
   including `.shared` compatibility and immutable global-ignore settings.

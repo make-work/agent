@@ -497,8 +497,6 @@ jobs:
           TIP_TAG: ${{ needs.setup.outputs.tag }}
           REPOPROMPT_CONTROL_PLANE_SCRIPTS_DIR: ${{ github.workspace }}/trusted-control-plane/Scripts
           REPOPROMPT_RELEASE_SOURCE_ROOT: ${{ github.workspace }}/tip-source
-          # Link Sentry and preserve dSYMs without exposing DSN or auth in this stage.
-          REPOPROMPT_ENABLE_SENTRY: "1"
         run: ./trusted-control-plane/Scripts/main_tip_release.sh stage
 
       - name: Identify staged Tip artifact
@@ -729,25 +727,6 @@ jobs:
           printf 'NOTARYTOOL_KEY_ID=%s\n' "$NOTARYTOOL_KEY_ID" >> "$GITHUB_ENV"
           printf 'NOTARYTOOL_ISSUER_ID=%s\n' "$NOTARYTOOL_ISSUER_ID" >> "$GITHUB_ENV"
 
-      - name: Install Sentry CLI for Tip symbol upload
-        run: |
-          set -euo pipefail
-          if ! command -v sentry-cli >/dev/null 2>&1; then
-            brew install --cask sentry-cli
-          fi
-
-      - name: Prepare Tip Sentry auth token file
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-        run: |
-          set -euo pipefail
-          umask 077
-          [[ -n "${SENTRY_AUTH_TOKEN:-}" ]] || { echo "SENTRY_AUTH_TOKEN is not configured" >&2; exit 1; }
-          mkdir -p "$RUNNER_TEMP/repoprompt-tip-secrets"
-          SENTRY_TOKEN_FILE="$RUNNER_TEMP/repoprompt-tip-secrets/sentry-auth-token"
-          printf '%s' "$SENTRY_AUTH_TOKEN" > "$SENTRY_TOKEN_FILE"
-          chmod 600 "$SENTRY_TOKEN_FILE"
-
       - name: Sign application
         env:
           TIP_ROLLOUT_OBSERVATION_TOKEN: ${{ github.token }}
@@ -761,12 +740,7 @@ jobs:
           REPOPROMPT_RELEASE_SOURCE_ROOT: ${{ github.workspace }}/tip-source
           REPOPROMPT_APPROVED_SOURCE_ROOT: ${{ github.workspace }}/approved-source
           REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE: ${{ needs.setup.outputs.build-number }}
-          REPOPROMPT_ENABLE_SENTRY: "1"
           REPOPROMPT_IDENTITY_MIGRATION_PHASE: ${{ needs.setup.outputs.migration-phase }}
-          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-          REPOPROMPT_SENTRY_ORG: ${{ vars.SENTRY_ORG }}
-          REPOPROMPT_SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
-          REPOPROMPT_SENTRY_AUTH_TOKEN_FILE: ${{ runner.temp }}/repoprompt-tip-secrets/sentry-auth-token
           SPARKLE_PRIVATE_KEY: ${{ needs.setup.outputs.installation-type == 'application' && secrets.SPARKLE_PRIVATE_KEY || '' }}
         run: ./trusted-control-plane/Scripts/main_tip_release.sh sign-application
 

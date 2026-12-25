@@ -150,7 +150,7 @@ struct ChatPresetsSettingsView: View {
                 .font(.title2)
                 .fontWeight(.semibold)
 
-            Text("Reusable presets for RepoPrompt's built-in chat UI. Each preset bundles a chat mode, optional model selection, project-structure / code-map / git-diff options, and stored-prompt selections. These don't affect Agent Mode.")
+            Text("Reusable presets for RepoPrompt's built-in chat UI. Each preset bundles a chat mode, optional model selection, project-structure / git-diff options, and stored-prompt selections. These don't affect Agent Mode.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -433,11 +433,6 @@ private struct ChatPresetSummaryChips: View {
                 ReadableChip(text: text, tint: .teal, fontPreset: fontPreset)
             }
 
-            // Code map (shown when not .none)
-            if let cm = preset.codeMapUsage, let text = readableMap(cm) {
-                ReadableChip(text: text, tint: .indigo, fontPreset: fontPreset)
-            }
-
             // Git (shown when not .none)
             if let gi = preset.gitInclusion, gi != .none {
                 ReadableChip(text: "Git", tint: .orange, fontPreset: fontPreset)
@@ -477,15 +472,6 @@ private struct ChatPresetSummaryChips: View {
         case .files: "Structure: All"
         case .selected: "Structure: Selected"
         case .auto: nil // default, not shown
-        case .none: nil // not shown
-        }
-    }
-
-    private func readableMap(_ use: CodeMapUsage) -> String? {
-        switch use {
-        case .auto: nil // default, not shown
-        case .complete: "Map Complete"
-        case .selected: "Map Selected"
         case .none: nil // not shown
         }
     }
@@ -664,6 +650,7 @@ private struct ChatPresetEditView: View {
 
     // New fields for enhanced configuration
     @State private var fileTreeMode: FileTreeOption = .auto
+    /// Retired. Not shown or used, but saved presets keep the value they hold.
     @State private var codeMapUsage: CodeMapUsage = .auto
     @State private var gitInclusion: GitInclusion = .none
     @State private var selectedStoredPromptIDs: Set<UUID> = []
@@ -842,21 +829,6 @@ private struct ChatPresetEditView: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
-                    }
-
-                    // Code Maps
-                    section(title: "Code Maps") {
-                        Picker("Usage", selection: $codeMapUsage) {
-                            ForEach(CodeMapUsage.allCases, id: \.self) { usage in
-                                Text(usage.rawValue.capitalized).tag(usage)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .disabled(isReadOnly)
-
-                        Text(codeMapUsage.caption)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
                     }
 
                     // Git

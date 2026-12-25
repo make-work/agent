@@ -119,14 +119,15 @@ final class DevinDiscoveryImportIsolationTests: XCTestCase {
     /// An imported Claude or Cursor server named like RepoPrompt's replaces the injected one, so
     /// ordinary Agent Mode isolates imports exactly then; other imports are left alone.
     func testAgentModeIsolatesImportsOnlyWhenAnImportShadowsRepoPromptServer() throws {
+        let ownServer = MCPIntegrationHelper.repoPromptMCPServerName
         let cases: [(file: String, contents: (URL) -> String, shadows: Bool)] = [
-            (".claude.json", { workspace in #"{"projects":{"\#(workspace.path)":{"mcpServers":{"RepoPromptCE":{"command":"proxy"}}}}}"# }, true),
-            (".claude.json", { _ in #"{"mcpServers":{"repopromptce":{"command":"proxy"}}}"# }, true),
-            (".cursor/mcp.json", { _ in #"{"mcpServers":{"RepoPromptCE":{"command":"proxy"}}}"# }, true),
-            ("workspace/.mcp.json", { _ in #"{"mcpServers":{"RepoPromptCE":{"command":"proxy"}}}"# }, true),
+            (".claude.json", { workspace in #"{"projects":{"\#(workspace.path)":{"mcpServers":{"\#(ownServer)":{"command":"proxy"}}}}}"# }, true),
+            (".claude.json", { _ in #"{"mcpServers":{"\#(ownServer.lowercased())":{"command":"proxy"}}}"# }, true),
+            (".cursor/mcp.json", { _ in #"{"mcpServers":{"\#(ownServer)":{"command":"proxy"}}}"# }, true),
+            ("workspace/.mcp.json", { _ in #"{"mcpServers":{"\#(ownServer)":{"command":"proxy"}}}"# }, true),
             ("workspace/.cursor/mcp.json", { _ in "{broken" }, true),
             (".claude.json", { workspace in #"{"projects":{"\#(workspace.path)":{"mcpServers":{"Other":{"command":"x"}}}}}"# }, false),
-            (".claude.json", { workspace in #"{"projects":{"\#(workspace.path)-sibling":{"mcpServers":{"RepoPromptCE":{}}}}}"# }, false)
+            (".claude.json", { workspace in #"{"projects":{"\#(workspace.path)-sibling":{"mcpServers":{"\#(ownServer)":{}}}}}"# }, false)
         ]
         for testCase in cases {
             let fixture = try makeFixture()

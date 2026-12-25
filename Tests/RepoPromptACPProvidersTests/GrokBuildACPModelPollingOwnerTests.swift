@@ -8,8 +8,19 @@ final class GrokBuildACPModelPollingOwnerTests: XCTestCase {
         loadAll: { [:] }, load: { _ in nil }, save: { _, _ in }, remove: { _ in }, invalidate: { _ in }
     ))
 
-    private func makePollingService(client: any GrokBuildACPModelDiscoveryClient) -> GrokBuildACPModelPollingService {
-        GrokBuildACPModelPollingService(client: client, registry: registry, logFailure: { _ in })
+    private func makePollingService(
+        client: any GrokBuildACPModelDiscoveryClient,
+        isSuspended: Bool = false
+    ) -> GrokBuildACPModelPollingService {
+        GrokBuildACPModelPollingService(client: client, registry: registry, logFailure: { _ in }, isSuspended: isSuspended)
+    }
+
+    private struct GatedDiscoveryClient: GrokBuildACPModelDiscoveryClient {
+        let gate: DiscoveryGate
+
+        func discoverModels(workspacePath _: String?) async throws -> ACPDiscoveredSessionModels? {
+            await gate.discover()
+        }
     }
 
     private struct StubDiscoveryClient: GrokBuildACPModelDiscoveryClient {
@@ -99,6 +110,81 @@ final class GrokBuildACPModelPollingOwnerTests: XCTestCase {
         XCTAssertEqual(snapshot?.models.options.count ?? 0, 0)
         // Nothing may be written to the shared registry for an empty discovery.
         XCTAssertNil(registry.currentSnapshot(for: .grokBuild))
+        await service.shutdown()
+    }
+
+    func testSubscribingWhileSuspendedStartsDiscoveryOnlyAfterResume() async {
+        let gate = DiscoveryGate()
+        let service = makePollingService(client: GatedDiscoveryClient(gate: gate), isSuspended: true)
+        let stream = await service.subscribe(workspacePath: nil)
+        let outcome = await service.refreshNow(workspacePath: nil)
+        XCTAssertEqual(outcome, .skipped)
+        do {
+            _ = try await service.discoverOnce(workspacePath: nil)
+            XCTFail("A suspended poller must not discover")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        let startsWhileSuspended = await gate.starts
+        XCTAssertEqual(startsWhileSuspended, 0)
+
+        await service.resume()
+        await expectSoon("the attached subscriber receives live models") {
+            for await snapshot in stream where snapshot.isLiveDiscovery {
+                return
+            }
+        }
+        let startsAfterResume = await gate.starts
+        XCTAssertEqual(startsAfterResume, 1)
+        await service.shutdown()
+    }
+
+    func testSuspendStopsAConnectionTestAndDropsItsLateResult() async {
+        let gate = DiscoveryGate(isHeld: true)
+        let service = makePollingService(client: GatedDiscoveryClient(gate: gate))
+        let discovery = Task { try await service.discoverOnce(workspacePath: nil) }
+        await expectSoon("the test starts") { await gate.waitForStart() }
+
+        let suspending = Task { await service.suspend() }
+        await expectSoon("suspend cancels the test") { await gate.waitForCancellation() }
+        // Switched on again before the cancelled test has ended.
+        await service.resume()
+        await gate.release()
+        await expectSoon("suspend returns") { await suspending.value }
+        do {
+            _ = try await discovery.value
+            XCTFail("A result from before the switch-off must be dropped")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        let latest = await service.latestSnapshot()
+        XCTAssertNil(latest)
+        await service.shutdown()
+    }
+
+    func testQuickResumeDuringSlowDiscoveryWaitsForTheCancelledOne() async {
+        let gate = DiscoveryGate(isHeld: true)
+        let service = makePollingService(client: GatedDiscoveryClient(gate: gate), isSuspended: false)
+        let stream = await service.subscribe(workspacePath: nil)
+        await expectSoon("discovery starts") { await gate.waitForStart() }
+
+        let suspending = Task { await service.suspend() }
+        await expectSoon("suspend cancels the discovery") { await gate.waitForCancellation() }
+        let resuming = Task { await service.resume() }
+        await gate.release()
+        await expectSoon("suspend and resume finish") {
+            await suspending.value
+            await resuming.value
+        }
+        await expectSoon("the subscriber receives live models") {
+            for await snapshot in stream where snapshot.isLiveDiscovery {
+                return
+            }
+        }
+        let starts = await gate.starts
+        let maxConcurrent = await gate.maxConcurrent
+        XCTAssertEqual(starts, 2)
+        XCTAssertEqual(maxConcurrent, 1)
         await service.shutdown()
     }
 }

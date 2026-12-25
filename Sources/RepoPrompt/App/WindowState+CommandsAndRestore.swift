@@ -454,43 +454,36 @@ extension WindowState {
     func routeToAgentSession(
         _ route: AgentSessionDeepLinkRoute, validatedWorkspace: WorkspaceModel, canReadRunningTranscript: Bool = false
     ) async -> AgentSessionRouteResult {
-        let departure = workspaceManager.activeWorkspaceID
-        func canNavigate() -> Bool {
-            !Task.isCancelled && !isClosing && !hasUnfinishedRestoreExecution && workspaceManager.isInitialized
-                && !workspaceManager.isSwitchingWorkspace && workspaceManager.activeWorkspaceSwitch == nil
-        }
-        guard canNavigate(), validatedWorkspace.id == route.workspaceID else { return .workspaceUnavailable }
-        let workspace = departure == route.workspaceID ? workspaceManager.activeWorkspace : validatedWorkspace
-        guard let workspace, workspace.id == route.workspaceID,
-              !workspace.composeTabsDecodeWasLossy else { return .workspaceUnavailable }
-        guard AppDeepLinkRouter.containsAgentDeepLinkTab(route.tabID, in: workspace) else { return .tabUnavailable }
+        let result = await AgentSharedSessionRouter.route(
+            window: self, route: route, validatedWorkspace: validatedWorkspace,
+            canReadRunningTranscript: canReadRunningTranscript
+        )
+        reportAgentRouteFailure(result, route: route)
+        return result
+    }
 
-        if canReadRunningTranscript, route.interactionID == nil,
-           agentModeViewModel.presentRunningSessionTranscript(tabID: route.tabID, expectedSessionID: route.sessionID, in: workspace)
-        {
-            focusWindowIfPossible()
-            return .routed
+    /// A link brings the window forward before it navigates. If it then fails, say so instead of
+    /// leaving another chat in front with no explanation.
+    private func reportAgentRouteFailure(_ result: AgentSessionRouteResult, route: AgentSessionDeepLinkRoute) {
+        let shownSessionID = workspaceManager.activeAgentSessionID(forTabID: route.tabID, inWorkspaceID: route.workspaceID)
+        let showsTarget = workspaceManager.activeWorkspaceID == route.workspaceID
+            && promptManager.activeComposeTabID == route.tabID
+            && (route.sessionID == nil || shownSessionID == route.sessionID)
+        guard !showsTarget, !Task.isCancelled, !isClosing else { return }
+        let message: String
+        switch result {
+        case .routed, .workspaceSwitchBlocked:
+            // A blocked project switch already shows its own notice.
+            return
+        case .blockedByActiveDifferentSession:
+            // Unless another chat is running in that tab, the link is waiting and opens the chat by itself.
+            guard let running = agentModeViewModel.sessions[route.tabID], running.runState.isActive,
+                  running.activeAgentSessionID != route.sessionID else { return }
+            message = "Its tab is running another agent. Try again after that agent finishes."
+        case .workspaceUnavailable, .tabUnavailable, .sessionUnavailable, .sessionMismatch:
+            message = "This window is still showing another chat. The linked chat may have been closed, moved or deleted."
         }
-
-        focusWindowIfPossible()
-        guard canNavigate(), workspaceManager.activeWorkspaceID == departure else { return .workspaceUnavailable }
-        if departure != route.workspaceID {
-            let switchResult = await requestAgentDeepLinkWorkspaceSwitch(to: workspace)
-            if !switchResult.didSwitch {
-                return .workspaceSwitchBlocked(switchResult.message)
-            }
-        }
-
-        guard canNavigate(), workspaceManager.activeWorkspaceID == route.workspaceID else { return .workspaceUnavailable }
-        let result = await navigateAgentDeepLinkTab(route.tabID, sessionID: route.sessionID, workspaceID: route.workspaceID) { [weak self] in
-            self?.finishAgentRoutePresentation(route)
-        }
-        guard result == .routed else { return result }
-        guard canNavigate(), let activeWorkspace = workspaceManager.activeWorkspace,
-              activeWorkspace.id == route.workspaceID else { return .workspaceUnavailable }
-        guard AppDeepLinkRouter.containsAgentDeepLinkTab(route.tabID, in: activeWorkspace) else { return .tabUnavailable }
-        finishAgentRoutePresentation(route)
-        return .routed
+        workspaceManager.setPendingWorkspaceSwitchBlockedNotice(.init(title: "Couldn\u{2019}t Open Chat", message: message))
     }
 
     func finishAgentRoutePresentation(_ route: AgentSessionDeepLinkRoute) {

@@ -116,8 +116,7 @@ final class GrokBuildACPLaunchResolverOwnerTests: XCTestCase {
                 var filtered = environment
                 filtered["RPCE_GROK_PROBE"] = "filtered"
                 return filtered
-            },
-            failureRecorder: { _, _ in XCTFail("Valid executable must not report a path failure") }
+            }
         )
         let config = GrokBuildAgentConfig(commandName: executable.path, additionalPathHints: [])
         let support = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await resolver.probeSupport(for: config) }
@@ -153,7 +152,6 @@ final class GrokBuildACPLaunchResolverOwnerTests: XCTestCase {
     func testSuppliedPathPolicyAndEnvironmentSourceReachFailureDiagnostics() async throws {
         let directory = try makeTemporaryDirectory()
         let hintDirectory = try makeTemporaryDirectory()
-        let recorder = FailureRecorder()
         let resolver = GrokBuildACPLaunchResolver(
             launchEnvironmentProvider: { _ in
                 ACPLaunchEnvironment(environment: ["PATH": directory.path, "SHELL": "/bin/false"], shellEnvironmentSource: .enrichedFallback)
@@ -162,17 +160,13 @@ final class GrokBuildACPLaunchResolverOwnerTests: XCTestCase {
                 XCTAssertEqual(configuredPaths, ["supplied-hint"])
                 return [hintDirectory.path]
             },
-            environmentFilter: { environment, _ in environment },
-            failureRecorder: { recorder.record($0, $1) }
+            environmentFilter: { environment, _ in environment }
         )
         let support = try await resolver.probeSupport(for: GrokBuildAgentConfig(additionalPathHints: ["supplied-hint"]))
         guard case let .unsupported(reason) = support else { return XCTFail("Expected missing executable failure") }
         XCTAssertTrue(reason.contains(directory.appendingPathComponent("grok").path), reason)
         XCTAssertTrue(reason.contains(hintDirectory.appendingPathComponent("grok").path), reason)
         XCTAssertTrue(reason.contains("fallback PATH"), reason)
-        let recorded = try XCTUnwrap(recorder.snapshot())
-        XCTAssertEqual(recorded.0, .enrichedFallback)
-        XCTAssertEqual(recorded.1, 2)
     }
 
     func testCanonicalApplicationBundleExecutableIsRefused() throws {
@@ -193,27 +187,13 @@ final class GrokBuildACPLaunchResolverOwnerTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private final class FailureRecorder: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: (ShellEnvironmentSource?, Int)?
-
-        func record(_ source: ShellEnvironmentSource?, _ count: Int) {
-            lock.withLock { value = (source, count) }
-        }
-
-        func snapshot() -> (ShellEnvironmentSource?, Int)? {
-            lock.withLock { value }
-        }
-    }
-
     private func makeResolver(
         environmentProvider: @escaping @Sendable (Bool) async -> [String: String] = { _ in [:] }
     ) -> GrokBuildACPLaunchResolver {
         GrokBuildACPLaunchResolver(
             launchEnvironmentProvider: { await ACPLaunchEnvironment(environment: environmentProvider($0)) },
             supplementalPathProvider: { CLILaunchProfiles.providerSpecificPathsSupplementedWithNativeDefaults($0) },
-            environmentFilter: { environment, _ in environment },
-            failureRecorder: { _, _ in }
+            environmentFilter: { environment, _ in environment }
         )
     }
 

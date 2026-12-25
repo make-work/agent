@@ -794,6 +794,7 @@ extension AgentSessionLinkRuntimeBridge {
             retirementAuthorization: authorization
         )
         switch stop {
+        case .stoppedNotSaved: return .unlinkedNotStashed(sessionID: targetSessionID)
         case .failed: return .notRetired(sessionID: targetSessionID, reason: .stopFailed)
         case .alreadyStopped: return .notRetired(sessionID: targetSessionID, reason: .alreadyStopped)
         case .stopped: break

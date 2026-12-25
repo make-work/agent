@@ -1,6 +1,7 @@
 import MCP
 @testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime
+import RepoPromptFoundation
 import RepoPromptMCPToolOutput
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
@@ -24,7 +25,7 @@ import XCTest
             try await super.setUp()
             originalMCPAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-            originalStoragePath = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
+            originalStoragePath = UserDefaults.standard.string(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             let temporaryRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             storageRoot = temporaryRoot
                 .appendingPathComponent("WorkspaceRegistryRestartResolutionTests-\(UUID().uuidString)", isDirectory: true)
@@ -33,7 +34,7 @@ import XCTest
             storageRoot = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: storageRoot)
             try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: repoRoot, withIntermediateDirectories: true)
-            UserDefaults.standard.set(storageRoot.path, forKey: "GlobalCustomStorageURL")
+            UserDefaults.standard.set(storageRoot.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
         }
 
@@ -44,9 +45,9 @@ import XCTest
             try? FileManager.default.removeItem(at: storageRoot)
             try? FileManager.default.removeItem(at: repoRoot)
             if let originalStoragePath {
-                UserDefaults.standard.set(originalStoragePath, forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.set(originalStoragePath, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
             GlobalSettingsStore.shared.setMCPAutoStart(originalMCPAutoStart, commit: false)
             try await super.tearDown()
@@ -604,6 +605,74 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
     #endif
 
     #if DEBUG
+        func testTwoWindowsMoveSavedLineRangesOncePerFileChange() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let repo = fixture.root.appendingPathComponent("ranges-repo", isDirectory: true)
+            try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+            let file = repo.appendingPathComponent("Ranges.swift")
+            let original = (1 ... 12).map { "line \($0)" }.joined(separator: "\n")
+            try Data(original.utf8).write(to: file)
+
+            let runtime = fixture.makeRuntime()
+            try await runtime.start()
+            defer { Task { _ = await runtime.shutdown() } }
+            var tab = ComposeTabState(name: "Ranges")
+            tab.selection = StoredSelection(
+                selectedPaths: [file.path], slices: [file.path: [LineRange(start: 5, end: 6)]]
+            )
+            let workspace = WorkspaceModel(
+                name: "Shared Ranges", repoPaths: [repo.path], isSavedWorkspace: true,
+                composeTabs: [tab], activeComposeTabID: tab.id
+            )
+            _ = try await fixture.create(workspace, in: runtime)
+            let sequence = await runtime.workspaceStore.snapshot().publicationSequence
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+
+            let windows = [WindowState(domainRuntime: runtime), WindowState(domainRuntime: runtime)]
+            for window in windows {
+                _ = await window.domainWorkspacePresentationBridgeForTesting?.waitUntilProjected(through: sequence)
+                let target = try XCTUnwrap(window.workspaceManager.workspace(withID: workspace.id))
+                _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "sharedRanges")
+                await window.awaitWorkspaceRuntimeSyncForTesting()
+            }
+            let store = try XCTUnwrap(windows[0].activeWorkspaceRuntime).fileContextStore
+            XCTAssertTrue(windows[1].workspaceFileContextStore === store)
+            let roots = await store.rootRecords(forRootFolderPaths: [repo.path])
+            let root = try XCTUnwrap(roots.first)
+            // Each window keeps its own copy of the old text, so each of them can move the ranges.
+            for window in windows {
+                let shownFile = try XCTUnwrap(window.workspaceFilesViewModel.findFileByFullPath(file.path))
+                let text = await shownFile.latestContent
+                XCTAssertEqual(text, original)
+            }
+
+            let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: tab.id)
+            for added in 1 ... 2 {
+                let text = String(repeating: "added\n", count: added) + original
+                try await store.editFile(rootID: root.id, relativePath: "Ranges.swift", newContent: text)
+                for window in windows {
+                    let fence = await window.workspaceFilesViewModel.waitForPendingSliceRebasesAndCaptureFence(
+                        affectingCandidatePaths: [file.path]
+                    )
+                    XCTAssertTrue(fence.unresolvedCandidatePaths.isEmpty)
+                }
+                for window in windows {
+                    let ranges = window.workspaceManager.composeTab(for: identity)?.selection.slices.values.first
+                    XCTAssertEqual(ranges?.map(\.start), [5 + added])
+                    XCTAssertEqual(ranges?.map(\.end), [6 + added])
+                }
+            }
+            for window in windows {
+                await window.domainWorkspacePresentationBridgeForTesting?.stopAndJoinForTesting()
+                await window.tearDown()
+            }
+        }
+    #endif
+
+    #if DEBUG
         func testColdChooserRendersMetadataBeforeFullProjectionAndResolvesOnlyAcceptedRows() async throws {
             let fixture = try CatalogStoreRuntimeFixture()
             defer { fixture.remove() }
@@ -973,62 +1042,6 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             XCTAssertTrue(activeAfterShutdown.isEmpty)
         }
 
-        func testSharedStoreCodeMapSettingsRespectProcessWideRevisionAcrossWindows() async throws {
-            let tempDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("SharedCodeMapRevisionTests-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: tempDir) }
-
-            let suiteName = "SharedCodeMapRevisionTests.\(UUID().uuidString)"
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-            defer { defaults.removePersistentDomain(forName: suiteName) }
-
-            let settings = GlobalSettingsStore(
-                defaults: defaults,
-                fileStore: GlobalSettingsFileStore(fileURL: tempDir.appendingPathComponent("globalSettings.json"))
-            )
-            let fixture = try CatalogStoreRuntimeFixture()
-            defer { fixture.remove() }
-            let runtime = fixture.makeRuntime()
-            let registry = AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: runtime, settingsStore: settings)
-            let headless = await registry.acquire(workspaceID: UUID(), viewportID: .headless(UUID()))
-            let headlessStore = headless.runtime.fileContextStore
-            let stale = settings.codeMapSettingsSnapshot()
-            let sharedStore = AgentHostWorkspaceResources.makeFiles(settingsStore: settings)
-            let filesWindow1 = WorkspaceFilesViewModel(workspaceFileContextStore: sharedStore, settingsStore: settings)
-            filesWindow1.bindGlobalCodeMapsSetting(settings)
-
-            // Window 1 toggles code maps off and on twice, advancing the shared revision.
-            settings.setCodeMapsGloballyDisabled(true, commit: false)
-            settings.setCodeMapsGloballyDisabled(false, commit: false)
-            settings.setCodeMapsGloballyDisabled(true, commit: false)
-            try await AsyncTestWait.waitUntil("shared store receives disabled=true from Window 1") {
-                await sharedStore.codeMapsGloballyDisabled
-            }
-
-            filesWindow1.globalCodeMapsSettingCancellable?.cancel()
-            settings.setNonGitCodeMapsEnabled(true, commit: false)
-            try await AsyncTestWait.waitUntil("headless runtime receives both CodeMap preferences") {
-                let disabled = await headlessStore.codeMapsGloballyDisabled
-                let nonGit = await headlessStore.nonGitCodeMapsEnabled
-                return disabled && nonGit
-            }
-            let lateStore = AgentHostWorkspaceResources.makeFiles(settingsStore: settings)
-            await lateStore.applyCodeMapSettings(stale)
-            let lateDisabled = await lateStore.codeMapsGloballyDisabled
-            let lateNonGit = await lateStore.nonGitCodeMapsEnabled
-            XCTAssertTrue(lateDisabled)
-            XCTAssertTrue(lateNonGit)
-            _ = await runtime.shutdown()
-            // Window 2 opens later on the exact same shared store; toggling from Window 2 must not be dropped.
-            let filesWindow2 = WorkspaceFilesViewModel(workspaceFileContextStore: sharedStore, settingsStore: settings)
-            filesWindow2.bindGlobalCodeMapsSetting(settings)
-            defer { filesWindow2.globalCodeMapsSettingCancellable?.cancel() }
-            settings.setCodeMapsGloballyDisabled(false, commit: false)
-            try await AsyncTestWait.waitUntil("shared store receives disabled=false after Window 2 binds") {
-                await !sharedStore.codeMapsGloballyDisabled
-            }
-        }
     #endif
 
     func testAllowsEmptyChooserTargetWindowCoversWorkspaceCatalogActionsOnly() {

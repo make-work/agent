@@ -65,7 +65,6 @@ extension ServerNetworkManager {
     typealias BindingCandidate = (binding: MCPConnectionBindingSnapshot, independentOwner: MCPHostRouteResources?)
 
     /// A retained snapshot remains available to cleanup after its receipt stops routing.
-    @MainActor
     private static func currentIndependentBindingContext(
         for connectionID: UUID,
         owner: MCPHostRouteResources
@@ -80,12 +79,10 @@ extension ServerNetworkManager {
         return context
     }
 
-    @MainActor
+    /// Every route that has bound this connection to a tab.
     static func bindingSnapshots(for connectionID: UUID) async -> [BindingCandidate] {
         let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
-        let windows = WindowStatesManager.shared.allWindows.map { window in
-            window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID)
-        }
+        let windows = MCPRoutingInventory.shared.snapshot.windows.compactMap { $0.boundTab(for: connectionID) }
         return windows.map { ($0, nil) } + independent.compactMap { owner in
             guard let context = currentIndependentBindingContext(for: connectionID, owner: owner) else { return nil }
             return (MCPConnectionBindingSnapshot(
@@ -96,7 +93,6 @@ extension ServerNetworkManager {
         }
     }
 
-    @MainActor
     static func resolvedBinding(_ candidate: BindingCandidate, for connectionID: UUID) async -> MCPConnectionBindingSnapshot? {
         let binding = candidate.binding
         guard let owner = candidate.independentOwner else { return binding }
@@ -118,7 +114,6 @@ extension ServerNetworkManager {
         )
     }
 
-    @MainActor
     static func collectMatchesForContextID(_ connectionID: UUID, contextID: UUID, requestedWindowID: Int? = nil) async -> [MCPContextBindingMatch] {
         let snapshots = await bindingSnapshots(for: connectionID)
         let authoritative = snapshots.first { $0.binding.explicitlyBound && $0.binding.runID == nil }
@@ -131,17 +126,17 @@ extension ServerNetworkManager {
                 return [.init(windowID: routeID, tabID: contextID, workspaceID: workspaceID, workspaceName: name, repoPaths: binding.repoPaths)]
             }
         }
-        let manager = WindowStatesManager.shared
-        guard requestedWindowID != nil || manager.routingInventoryComplete && manager.routingSceneCount == manager.allWindows.count else { return [] }
-        return manager.allWindows.compactMap { window in
-            guard requestedWindowID == nil || window.windowID == requestedWindowID else { return nil }
-            guard let candidate = window.workspaceManager.bindingCandidate(forContextID: contextID) else { return nil }
+        let inventory = MCPRoutingInventory.shared.snapshot
+        guard requestedWindowID != nil || inventory.isComplete && inventory.sceneCount == inventory.windows.count else { return [] }
+        return inventory.windows.compactMap { window in
+            guard requestedWindowID == nil || window.windowID == requestedWindowID,
+                  let workspace = window.activeWorkspace(owningTab: contextID) else { return nil }
             return .init(
                 windowID: window.windowID,
-                tabID: candidate.tabID,
-                workspaceID: candidate.workspaceID,
-                workspaceName: candidate.workspaceName,
-                repoPaths: candidate.repoPaths
+                tabID: contextID,
+                workspaceID: workspace.id,
+                workspaceName: workspace.name,
+                repoPaths: workspace.repoPaths
             )
         }
     }
@@ -156,37 +151,34 @@ extension ServerNetworkManager {
                 await Self.collectMatchesForContextID(connection, contextID: context, requestedWindowID: requestedWindowID)
             },
             collectMatchesForWorkingDirs: { workingDirs in
-                await MainActor.run {
-                    let manager = WindowStatesManager.shared
-                    guard manager.routingInventoryComplete, manager.routingSceneCount == manager.allWindows.count else { return [] }
-                    return manager.allWindows.flatMap { windowState in
-                        windowState.workspaceManager.bindingCandidates(matchingWorkingDirs: workingDirs, includeHidden: false).map { candidate in
-                            MCPContextBindingMatch(
-                                windowID: windowState.windowID,
-                                tabID: candidate.tabID,
-                                workspaceID: candidate.workspaceID,
-                                workspaceName: candidate.workspaceName,
-                                repoPaths: candidate.repoPaths
-                            )
-                        }
+                let inventory = MCPRoutingInventory.shared.snapshot
+                guard inventory.isComplete, inventory.sceneCount == inventory.windows.count else { return [] }
+                return inventory.windows.flatMap { window in
+                    WorkspaceManagerViewModel.bindingCandidates(
+                        matchingWorkingDirs: workingDirs, workspaces: window.workspaces, activeWorkspaceID: window.workspaceID
+                    ).map { candidate in
+                        MCPContextBindingMatch(
+                            windowID: window.windowID,
+                            tabID: candidate.tabID,
+                            workspaceID: candidate.workspaceID,
+                            workspaceName: candidate.workspaceName,
+                            repoPaths: candidate.repoPaths
+                        )
                     }
                 }
             },
             collectActiveMatchForWindowID: { windowID in
-                await MainActor.run {
-                    guard let window = WindowStatesManager.shared.allWindows.first(where: { $0.windowID == windowID }),
-                          let workspace = window.workspaceManager.activeWorkspace,
-                          let tab = workspace.composeTabs.first(where: { $0.id == workspace.activeComposeTabID })
-                          ?? workspace.composeTabs.first
-                    else { return nil }
-                    return MCPContextBindingMatch(
-                        windowID: window.windowID,
-                        tabID: tab.id,
-                        workspaceID: workspace.id,
-                        workspaceName: workspace.name,
-                        repoPaths: workspace.repoPaths
-                    )
-                }
+                guard let workspace = MCPRoutingInventory.shared.snapshot.window(withID: windowID)?.activeWorkspace,
+                      let tab = workspace.composeTabs.first(where: { $0.id == workspace.activeComposeTabID })
+                      ?? workspace.composeTabs.first
+                else { return nil }
+                return MCPContextBindingMatch(
+                    windowID: windowID,
+                    tabID: tab.id,
+                    workspaceID: workspace.id,
+                    workspaceName: workspace.name,
+                    repoPaths: workspace.repoPaths
+                )
             },
             existingWindowIDForConnection: { [self] connectionID in
                 presentationWindowByConnection[connectionID]
@@ -204,7 +196,7 @@ extension ServerNetworkManager {
                 preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey)?.windowID
             },
             preferredWindowID: { [self] clientName, sessionKey in
-                await preferredWindowID(for: clientName, sessionKey: sessionKey)
+                preferredWindowID(for: clientName, sessionKey: sessionKey)
             }
         )
     }

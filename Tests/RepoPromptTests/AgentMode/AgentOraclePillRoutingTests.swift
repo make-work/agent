@@ -804,7 +804,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             additionalOracleModelRaws: [AIModel.gpt54Mini.rawValue]
         )
         let snapshot = OracleSelectionSnapshot(
-            origin: .mcp, agentModelsProfile: profile, modelPresets: [],
+            agentModelsProfile: profile, modelPresets: [],
             modelPresetsExposed: false, modelPresetsTemporarilyDisabled: false,
             chatPresets: ChatPreset.BuiltIn.all(),
             defaultChatPresets: [.chat: ChatPreset.BuiltIn.chat]
@@ -817,7 +817,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                     chatPreset: preset, mode: mode,
                     promptContext: PromptContextResolved(
                         includeFiles: false, includeUserPrompt: true, includeMetaPrompts: false,
-                        includeFileTree: false, fileTreeMode: .auto, codeMapUsage: .auto,
+                        includeFileTree: false, fileTreeMode: .auto,
                         gitInclusion: GitInclusion.none, storedPromptIds: []
                     ),
                     systemPrompt: "Identity capture test", metaInstructions: []
@@ -1056,7 +1056,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             additionalOracleModelRaws: [AIModel.gpt54Mini.rawValue]
         )
         let snapshot = OracleSelectionSnapshot(
-            origin: .mcp, agentModelsProfile: profile, modelPresets: [],
+            agentModelsProfile: profile, modelPresets: [],
             modelPresetsExposed: false, modelPresetsTemporarilyDisabled: false,
             chatPresets: ChatPreset.BuiltIn.all(),
             defaultChatPresets: [.chat: ChatPreset.BuiltIn.chat]
@@ -2521,6 +2521,81 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         }
     }
 
+    func testSteerFilesAreRetainedBeforeAndAfterTheTerminal() async throws {
+        for turnEndsFirst in [false, true] {
+            let vm = makeViewModel()
+            let root = workspaceDirectory.appendingPathComponent("attachments", isDirectory: true)
+            vm.sessionAttachmentsRootOverride = { root }
+            let session = vm.session(for: UUID())
+            let sessionID = UUID()
+            session.testInstallPersistentSessionBinding(sessionID: sessionID)
+            let runtime = vm.attachmentRuntime
+            let url = try writeTemporaryImage()
+            let file = AgentFileAttachment(source: .localFile(path: url.path))
+            session.appendItem(.user("steer", attachments: [file]))
+            let ownership = session.beginRunAttempt(source: "test")
+            let consume = runtime.steerFilesConsumer([file], session: session, ownership: ownership)
+
+            let next = AgentFileAttachment(source: .localFile(path: "/next.png"))
+            var successor: UUID?
+            if turnEndsFirst {
+                runtime.finalizeAttachmentsForTurn(for: session, disposition: .deleteFiles)
+                session.beginRunAttempt(source: "test.successor")
+                successor = runtime.reserveAttachmentsForTurn([next], session: session)
+            }
+            consume()
+            consume()
+            if !turnEndsFirst {
+                await runtime.waitForRetention()
+                XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "The running turn can still read it")
+                XCTAssertEqual(session.attachmentsPendingProviderConsumptionCleanup, [file])
+                runtime.finalizeAttachmentsForTurn(for: session, disposition: .deleteFiles)
+            }
+            await runtime.waitForRetention()
+
+            let kept = AgentSessionAttachmentStore(rootURL: root).sessionFolderURL(sessionID: sessionID)
+                .appendingPathComponent("\(file.id.uuidString).png").path
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: kept))
+            XCTAssertEqual(session.items.last?.attachments.first?.source, .localFile(path: kept))
+            XCTAssertTrue(session.attachmentsPendingProviderConsumptionCleanup.isEmpty)
+            if turnEndsFirst {
+                guard case let .reserved(current, files) = session.attachmentTurnState else { return XCTFail("Lost successor") }
+                XCTAssertEqual(current, successor)
+                XCTAssertEqual(files, [next])
+                XCTAssertNotNil(session.attachmentRetentionPlacement)
+            }
+        }
+    }
+
+    func testLateSteerFilesStayInPlaceOnceTheirSessionIsGone() async throws {
+        for rebound in [false, true] {
+            let vm = makeViewModel()
+            let root = workspaceDirectory.appendingPathComponent("attachments", isDirectory: true)
+            vm.sessionAttachmentsRootOverride = { root }
+            let session = vm.session(for: UUID())
+            session.testInstallPersistentSessionBinding(sessionID: UUID())
+            let url = try writeTemporaryImage()
+            let file = AgentFileAttachment(source: .localFile(path: url.path))
+            session.appendItem(.user("steer", attachments: [file]))
+            let ownership = session.beginRunAttempt(source: "test")
+            let consume = vm.attachmentRuntime.steerFilesConsumer([file], session: session, ownership: ownership)
+
+            session.beginRunAttempt(source: "test.successor")
+            if rebound {
+                session.testInstallPersistentSessionBinding(sessionID: UUID())
+            } else {
+                vm.test_installLiveSession(AgentModeViewModel.TabSession(tabID: session.tabID))
+            }
+            consume()
+            await vm.attachmentRuntime.waitForRetention()
+
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "The saved row still points at this file")
+            XCTAssertEqual(session.items.last?.attachments.first?.source, file.source)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        }
+    }
+
     func testFinishedTurnMovesImagesIntoSessionStorageAndRewritesUserRow() async throws {
         let viewModel = makeViewModel()
         let attachmentsRoot = workspaceDirectory
@@ -3012,6 +3087,27 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: source), bytes)
             XCTAssertTrue(session.pendingInstructions.isEmpty)
             XCTAssertTrue(session.items.isEmpty)
+        }
+    }
+
+    /// The message is back in the composer, so a row left behind would show it twice once it is sent again.
+    func testStopTakesTheRowOfAMessageItReturns() {
+        for agent in [AgentProviderKind.openCode, .claudeCode] {
+            let viewModel = makeViewModel()
+            let tabID = UUID()
+            let session = viewModel.session(for: tabID)
+            session.selectedAgent = agent
+            _ = session.beginRunAttempt(source: "test.stop.deferred")
+            session.runState = .running
+            // Holds the steering drain, so Claude does not get the message before Stop.
+            session.isMCPInstructionDispatchInProgress = true
+            session.appendItem(.user("Already sent", sequenceIndex: session.nextSequenceIndex))
+            XCTAssertEqual(viewModel.submitUserTurn(text: "Do this next", tabID: tabID), .submitted)
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Already sent", "Do this next"], "\(agent)")
+
+            viewModel.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
+            XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), "Do this next", "\(agent)")
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Already sent"], "\(agent)")
         }
     }
 

@@ -17,6 +17,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import core_module_purity_guardrails as purity  # noqa: E402
 
+HOP_OWNER = "Sources/RepoPrompt/Features/Owner.swift"
+
 
 def write(root: Path, relative: str, text: str) -> None:
     path = root / relative
@@ -78,7 +80,7 @@ class CoreModulePurityTests(unittest.TestCase):
             root = Path(tmp)
             make_fixture(root)
             baseline = root / purity.DEFAULT_BASELINE
-            self.assertEqual(self.run_main("update", "--root", tmp)[0], 0)
+            self.assertEqual(self.run_main("update", "--seed-file-ceilings", "--root", tmp)[0], 0)
             original = baseline.read_bytes()
             directory = root / "Sources/RepoPromptCoreLegacy"
             (directory / "Legacy.swift").unlink()
@@ -128,7 +130,7 @@ class CoreModulePurityTests(unittest.TestCase):
             root = Path(tmp)
             make_fixture(root)
             baseline = root / "core-purity-ratchets.json"
-            code, _, _ = self.run_main("update", "--root", tmp, "--baseline", str(baseline))
+            code, _, _ = self.run_main("update", "--seed-file-ceilings", "--root", tmp, "--baseline", str(baseline))
             self.assertEqual(code, 0)
 
             write(root, "Sources/RepoPromptCoreClean/Leak.swift", "import AppKit\n")
@@ -149,7 +151,7 @@ class CoreModulePurityTests(unittest.TestCase):
             root = Path(tmp)
             make_fixture(root)
             baseline = root / "core-purity-ratchets.json"
-            code, _, _ = self.run_main("update", "--root", tmp, "--baseline", str(baseline))
+            code, _, _ = self.run_main("update", "--seed-file-ceilings", "--root", tmp, "--baseline", str(baseline))
             self.assertEqual(code, 0)
             code, out, _ = self.run_main("check", "--root", tmp, "--baseline", str(baseline))
             self.assertEqual(code, 0)
@@ -173,7 +175,7 @@ class CoreModulePurityTests(unittest.TestCase):
             root = Path(tmp)
             make_fixture(root)
             baseline = root / "core-purity-ratchets.json"
-            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline))[0], 0)
+            self.assertEqual(self.run_main("update", "--seed-file-ceilings", "--root", tmp, "--baseline", str(baseline))[0], 0)
 
             write(root, "Sources/RepoPromptShared/Shared.swift", "import Foundation\n")
             code, out, _ = self.run_main("check", "--root", tmp, "--baseline", str(baseline))
@@ -189,11 +191,104 @@ class CoreModulePurityTests(unittest.TestCase):
             root = Path(tmp)
             make_fixture(root)
             baseline = root / "core-purity-ratchets.json"
-            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline))[0], 0)
+            self.assertEqual(self.run_main("update", "--seed-file-ceilings", "--root", tmp, "--baseline", str(baseline))[0], 0)
             write(root, "Sources/RepoPromptCoreClean/Broken.swift", 'let broken = "unterminated\n')
             code, _, err = self.run_main("check", "--root", tmp, "--baseline", str(baseline))
             self.assertEqual(code, 2)
             self.assertIn("failed closed", err)
+
+    def seeded_fixture(self, root: Path) -> Path:
+        make_fixture(root)
+        write(root, HOP_OWNER, "@MainActor func a() {}\nfunc b() async { await MainActor.run {} }\n")
+        self.assertEqual(self.run_main("update", "--seed-file-ceilings", "--root", str(root))[0], 0)
+        self.assertEqual(self.run_main("check", "--root", str(root))[0], 0)
+        return root / purity.DEFAULT_BASELINE
+
+    def assert_file_regression(self, root: Path, problem: str) -> None:
+        baseline = root / purity.DEFAULT_BASELINE
+        original = baseline.read_bytes()
+        for command in (("check",), ("update",), ("update", "--allow-regression")):
+            code, _, err = self.run_main(*command, "--root", str(root))
+            self.assertEqual(code, 1, command)
+            self.assertIn(problem, err)
+            self.assertEqual(baseline.read_bytes(), original)
+
+    def test_hop_moved_into_a_new_file_fails_while_the_total_falls(self) -> None:
+        moved = "Sources/RepoPrompt/Features/New.swift"
+        for hop, rule in (
+            ("@MainActor func c() {}", "main_actor"),
+            ("func c() async { await MainActor.run {} }", "main_actor_run"),
+            ("func c() { MainActor.assumeIsolated {} }", "main_actor_assume_isolated"),
+            ("func c() { DispatchQueue.main.async {} }", "main_queue"),
+            ("let c = RunLoop.main", "main_queue"),
+            ("let c = OperationQueue\n    .main", "main_queue"),
+            ("let c = subject.receive(on: .main)", "main_queue"),
+        ):
+            with self.subTest(hop=hop), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.seeded_fixture(root)
+                write(root, HOP_OWNER, "func a() {}\n")
+                write(root, moved, hop + "\n")
+                self.assert_file_regression(root, f"{moved}.{rule}: 1 > ceiling 0")
+
+    def test_renamed_file_fails_until_its_entry_is_edited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline = self.seeded_fixture(root)
+            renamed = "Sources/RepoPrompt/Features/Renamed.swift"
+            (root / HOP_OWNER).rename(root / renamed)
+            self.assert_file_regression(root, f"{renamed}.main_actor: 1 > ceiling 0")
+
+            document = json.loads(baseline.read_text(encoding="utf-8"))
+            document["file_ceilings"][renamed] = document["file_ceilings"].pop(HOP_OWNER)
+            baseline.write_text(json.dumps(document), encoding="utf-8")
+            self.assertEqual(self.run_main("check", "--root", tmp)[0], 0)
+
+    def test_file_scan_counts_interpolations_but_not_comments_strings_or_views(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            write(root, HOP_OWNER,
+                  '// @MainActor\n/* DispatchQueue.main */\nlet a = "MainActor.run RunLoop.main"\n'
+                  'let b = "\\(DispatchQueue.main.label)"\n')
+            for excluded in ("Features/Chat/Views/Row.swift", "Infrastructure/UI/Panel.swift"):
+                write(root, f"Sources/RepoPrompt/{excluded}", "@MainActor func a() {}\n")
+            self.assertEqual(purity.collect_file_counts(root), {
+                HOP_OWNER: {"main_queue": 1},
+                "Sources/RepoPromptCoreLegacy/Legacy.swift": {"main_actor": 1},
+            })
+
+    def test_file_improvement_lowers_a_ceiling_that_update_cannot_raise_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline = self.seeded_fixture(root)
+            before = (root / HOP_OWNER).read_text(encoding="utf-8")
+            write(root, HOP_OWNER, "@MainActor func a() {}\n")
+            self.assertEqual(self.run_main("update", "--root", tmp)[0], 0)
+            ceilings = json.loads(baseline.read_text(encoding="utf-8"))["file_ceilings"]
+            self.assertEqual(ceilings[HOP_OWNER], {"main_actor": 1})
+
+            write(root, HOP_OWNER, before)
+            self.assert_file_regression(root, f"{HOP_OWNER}.main_actor_run: 1 > ceiling 0")
+
+    def test_missing_file_map_fails_until_seeded_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline = self.seeded_fixture(root)
+            document = json.loads(baseline.read_text(encoding="utf-8"))
+            seeded = document.pop("file_ceilings")
+            baseline.write_text(json.dumps(document), encoding="utf-8")
+            for command in (("check",), ("update",), ("update", "--allow-regression")):
+                code, _, err = self.run_main(*command, "--root", tmp)
+                self.assertEqual(code, 1, command)
+                self.assertIn("no per-file ceilings", err)
+
+            self.assertEqual(self.run_main("update", "--seed-file-ceilings", "--root", tmp)[0], 0)
+            self.assertEqual(self.run_main("update", "--root", tmp)[0], 0)
+            self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["file_ceilings"], seeded)
+            code, _, err = self.run_main("update", "--seed-file-ceilings", "--root", tmp)
+            self.assertEqual(code, 1)
+            self.assertIn("refusing to reseed", err)
 
 
 if __name__ == "__main__":

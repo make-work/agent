@@ -69,15 +69,26 @@ class WindowState: ObservableObject {
 
     // MARK: - Focus Tracking
 
-    @Published var isCurrentlyFocused: Bool = false
+    /// Not published: that would redraw the whole window and its toolbar. Views read SwiftUI's own window state.
+    var isCurrentlyFocused: Bool = false {
+        didSet {
+            guard oldValue != isCurrentlyFocused else { return }
+            windowStatesManager?.publishRoutingInventory()
+        }
+    }
 
     /// Ignore older queued tab hints after this window was presented ahead of the queue.
     var lastFastWorkspaceReveal: (workspaceID: UUID, receipt: DispatchTime)?
+
+    func hasRevealedWorkspace(_ workspaceID: UUID, after receipt: DispatchTime) -> Bool {
+        lastFastWorkspaceReveal.map { $0.workspaceID == workspaceID && $0.receipt > receipt } ?? false
+    }
 
     /// Per-window teardown guard. Not @Published (we don't want SwiftUI updates during teardown).
     private(set) var isClosing: Bool = false {
         didSet {
             guard oldValue != isClosing else { return }
+            windowStatesManager?.publishRoutingInventory()
             // Exact candidate lookup excludes this window only after the flag changes.
             AgentSessionLinkCandidateReadinessSignal.didChange()
             WindowStatesManager.shared.schedulePreparedOversightCleanup()
@@ -128,17 +139,6 @@ class WindowState: ObservableObject {
     let promptManager: PromptViewModel
     let oracleViewModel: OracleViewModel
     let apiSettingsViewModel: APISettingsViewModel
-    private let makeRouterSettingsViewModel: @MainActor () -> RouterSettingsViewModel
-    private(set) lazy var routerSettingsViewModel: RouterSettingsViewModel = {
-        #if DEBUG
-            routerPresentationCountForTesting += 1
-        #endif
-        return makeRouterSettingsViewModel()
-    }()
-
-    #if DEBUG
-        private(set) var routerPresentationCountForTesting = 0
-    #endif
     let contextBuilderAgentViewModel: ContextBuilderAgentViewModel
     let agentModeViewModel: AgentModeViewModel
     let operatorPresence: WindowOperatorPresence
@@ -189,7 +189,9 @@ class WindowState: ObservableObject {
 
     /// The sticky instance number assigned for this window's workspace, qualified by that workspace.
     /// Installed only by `setWorkspaceInstanceAssignment(_:)`; never allocated here.
-    @Published private(set) var workspaceInstanceAssignment: WorkspaceInstanceAssignment?
+    @Published private(set) var workspaceInstanceAssignment: WorkspaceInstanceAssignment? {
+        didSet { windowStatesManager?.publishRoutingInventory() }
+    }
 
     /// Durable restorable identity is separate from the fail-closed live routing pair. Never mix
     /// an incoming workspace's metadata with an outgoing assignment during publication/listener gaps.
@@ -431,6 +433,8 @@ class WindowState: ObservableObject {
             AgentSessionLinkRuntimeBridge.shared.noteOversightWindowClosing(windowID: windowID)
         }
         isClosing = true
+        // Runs a waiting refresh while this window still has its sessions.
+        agentModeViewModel.ui.screenUpdates.attach(to: nil)
         operatorPresence.clear()
         windowStatesManager?.scheduleMCPApprovalHostUpdate()
         if !manager.isTerminating, preservingOversightIntent, !isRequestingWorkspaceDeletionClose,
@@ -474,7 +478,10 @@ class WindowState: ObservableObject {
     /// `WindowRestoreLifetime` for why the two lifetimes stay independent.
     var unusedNavigationRequest: UUID?
     private(set) var supersededStartupRestore = false
-    var restoreLifetime = WindowRestoreLifetime()
+    var restoreLifetime = WindowRestoreLifetime() {
+        didSet { windowStatesManager?.publishRoutingInventory() }
+    }
+
     var hasUnfinishedRestoreExecution: Bool {
         restoreLifetime.hasUnfinishedExecution
     }
@@ -499,7 +506,8 @@ class WindowState: ObservableObject {
         domainRuntime: MCPDomainRuntime,
         automaticProviderModelDiscoveryEnabled: Bool = true,
         openRequestID: UUID? = nil,
-        sceneHost: MainWindowSceneHost? = nil
+        sceneHost: MainWindowSceneHost? = nil,
+        visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil
     ) {
         self.init(
             contextBuilderProviderFactory: nil,
@@ -507,6 +515,7 @@ class WindowState: ObservableObject {
             codexModelPollingService: .shared,
             automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
             domainRuntimeOverride: domainRuntime,
+            visibleClaudeControllerFactory: visibleClaudeControllerFactory,
             openRequestID: openRequestID,
             openIntentOverride: sceneHost.map(\.openIntent),
             sceneSample: sceneHost?.sceneSample,
@@ -694,7 +703,7 @@ class WindowState: ObservableObject {
             },
             domainRuntime: domainRuntimeOverride,
             contextBuilderProviderFactory: contextBuilderProviderFactory,
-            keyManager: injectedKeyManager,
+            keyManager: injectedKeyManager ?? manager.keyManager,
             aiQueriesServiceFactory: aiQueriesServiceFactory,
             workspaceFileContextStore: injectedWorkspaceFileContextStore,
             storedPromptPersistence: storedPromptPersistence,
@@ -715,7 +724,6 @@ class WindowState: ObservableObject {
         promptManager = composition.promptManager
         oracleViewModel = composition.oracleViewModel
         apiSettingsViewModel = composition.apiSettingsViewModel
-        makeRouterSettingsViewModel = composition.makeRouterSettingsViewModel
         contextBuilderAgentViewModel = composition.contextBuilderAgentViewModel
         agentModeViewModel = composition.agentModeViewModel
         operatorPresence = WindowOperatorPresence(index: manager.operatorPresenceIndex, viewModel: composition.agentModeViewModel)
@@ -731,6 +739,9 @@ class WindowState: ObservableObject {
         workspaceCatalogStore = composition.workspaceCatalogStore
         workspaceRuntimeRegistry = composition.workspaceRuntimeRegistry
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
+
+        workspaceManager.onRoutingFactsChange = { [weak manager] in manager?.publishRoutingInventory() }
+        mcpServer.onToolsSwitchChange = { [weak manager] in manager?.publishRoutingInventory() }
 
         contextBuilderAgentViewModel.onRevealPendingQuestion = { [weak self] tabID in
             guard let self,
@@ -879,9 +890,9 @@ class WindowState: ObservableObject {
         .store(in: &cancellables)
 
         let shared = agentModeViewModel.ui.sharedSession
-        shared.$readOnly.combineLatest(shared.$current).dropFirst()
-            .sink { [weak self] readOnly, current in
-                self?.refreshOperatorPresence(readOnly: readOnly, current: current)
+        shared.$unavailableTabID.combineLatest(shared.$current).dropFirst()
+            .sink { [weak self] unavailableTabID, current in
+                self?.refreshOperatorPresence(unavailableTabID: unavailableTabID, current: current)
             }
             .store(in: &cancellables)
 
@@ -996,6 +1007,10 @@ class WindowState: ObservableObject {
     /// At most one dispatch task is queued; it rechecks readiness when it runs.
     var isRestoreDispatchScheduled = false
 
+    /// Taken by the window's contents, at once or when they are first drawn.
+    var wantsMCPStatusSheet = false
+    var wantsSetupGuide = false
+
     #if DEBUG
         /// Receives the entry session capture would record each time an MCP tools intent change
         /// requests persistence, so tests can write it through the real session writer.
@@ -1006,6 +1021,7 @@ class WindowState: ObservableObject {
 
     func setIsPresentationVisible(_ visible: Bool) {
         isPresentationVisible = visible
+        agentModeViewModel.ui.screenUpdates.setVisible(visible)
     }
 
     func setDisplayedWindowTitle(_ title: String) {

@@ -69,13 +69,13 @@ extension AgentModeViewModel {
             return
         }
 
-        if presentSharedSessionIfNeeded(tabID: tabID) || presentRetainedTranscriptIfNeeded(tabID: tabID) {
+        if presentSharedSessionIfNeeded(tabID: tabID) || presentUnavailableSessionIfNeeded(tabID: tabID) {
             workspaceSwitchInFlight = false
             pendingTabIDForLoad = nil
             clearBindings()
             return
         }
-        guard isAgentModeActive else {
+        guard isAgentModeActive || loadsOpenChatBeforeFirstShow else {
             // Only a committed canonical host has settled independently of the
             // UI. The legacy path still needs activation before a passive editor
             // refresh may allocate a session in the selected tab.
@@ -86,8 +86,10 @@ extension AgentModeViewModel {
             pendingTabIDForLoad = tabID
             return
         }
+        // Otherwise the first show would go back to this tab after a later switch.
+        pendingTabIDForLoad = nil
 
-        guard let session = session(for: tabID, createIfNeeded: false) else {
+        guard let session = session(for: tabID, createIfNeeded: draftRuntime.hasUnshownText(for: tabID)) else {
             if workspaceSwitchInFlight,
                !allowDuringWorkspaceSwitch,
                workspaceManager?.composeTab(with: tabID) == nil
@@ -108,6 +110,7 @@ extension AgentModeViewModel {
             workspaceSwitchInFlight = false
             activeSessionLoadInProgressTabID = nil
             attachSelectedHostWriterIfNeeded(session)
+            ui.sharedSession.restoreDraftIfNeeded(session, in: self)
             applySessionToBindings(session)
             return
         }
@@ -150,6 +153,7 @@ extension AgentModeViewModel {
                 return
             }
             attachSelectedHostWriterIfNeeded(session)
+            ui.sharedSession.restoreDraftIfNeeded(session, in: self)
             applySessionToBindings(session)
             activeSessionLoadInProgressTabID = nil
             if session.operationAdmissionFailureMessage == nil,

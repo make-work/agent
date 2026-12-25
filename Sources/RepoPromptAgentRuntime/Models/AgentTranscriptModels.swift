@@ -902,6 +902,11 @@ public struct AgentTranscript: Codable, Sendable, Equatable {
 
     public static let empty = AgentTranscript()
 
+    /// Every user row starts a turn, so this finds any message that was sent.
+    package func hasRequest(_ rowID: UUID) -> Bool {
+        turns.contains { $0.request?.id == rowID }
+    }
+
     public var allActivities: [AgentTranscriptActivity] {
         turns.flatMap(\.allActivities).sorted { lhs, rhs in
             if lhs.sequenceIndex == rhs.sequenceIndex {
@@ -1792,7 +1797,6 @@ package struct AgentTranscriptAnalyticsSnapshot: Equatable {
     package var observedReadFiles: Set<String>
     package var latestWorkspaceContextItem: AgentChatItem?
     package var latestManageSelectionItem: AgentChatItem?
-    package var latestContextBuilderItem: AgentChatItem?
     package let estimatedTranscriptTokens: Int?
     package var selectedAgent: AgentProviderKind?
     /// Exact input to the estimate, available when built from a transcript.
@@ -1802,7 +1806,6 @@ package struct AgentTranscriptAnalyticsSnapshot: Equatable {
         observedReadFiles: Set<String> = [],
         latestWorkspaceContextItem: AgentChatItem? = nil,
         latestManageSelectionItem: AgentChatItem? = nil,
-        latestContextBuilderItem: AgentChatItem? = nil,
         estimatedTranscriptTokens: Int? = nil,
         selectedAgent: AgentProviderKind? = nil,
         transcriptCharacterCount: Int? = nil
@@ -1810,7 +1813,6 @@ package struct AgentTranscriptAnalyticsSnapshot: Equatable {
         self.observedReadFiles = observedReadFiles
         self.latestWorkspaceContextItem = latestWorkspaceContextItem
         self.latestManageSelectionItem = latestManageSelectionItem
-        self.latestContextBuilderItem = latestContextBuilderItem
         self.estimatedTranscriptTokens = if let transcriptCharacterCount {
             transcriptCharacterCount > 0 ? transcriptCharacterCount / 4 : nil
         } else {

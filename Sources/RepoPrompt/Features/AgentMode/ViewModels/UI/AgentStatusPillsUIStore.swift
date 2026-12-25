@@ -16,36 +16,6 @@ struct AgentExecutionLocationProps: Equatable {
     let disabledReason: String?
 }
 
-struct AgentModelRouterPillProps: Equatable {
-    let isOn: Bool
-    let isAvailable: Bool
-    let isRouting: Bool
-    let disabledReason: String?
-    /// Usage balancing is independent of Jev; the router pill surfaces it as a badge.
-    let routedModelDisplayName: String?
-    var usageBalancing = false
-}
-
-struct AgentAutoEffortPillProps: Equatable {
-    let isOn: Bool
-    let isAvailable: Bool
-    let isJudging: Bool
-    let feedback: AutoEffortTurnFeedback?
-}
-
-struct AgentRepromptPillProps: Equatable {
-    var enabledIntent = false
-    var isOn = false
-    var isAvailable = false
-    var isPreparing = false
-    var modelDisplayName: String?
-    var unavailableReason: String?
-    var dataDisclosure: [String] = []
-    var configuredModels: [AIModel] = []
-    var resolvedModel: AIModel?
-    var modelSelectionRaw = ""
-}
-
 struct AgentKeepAlivePillProps: Equatable {
     let endpoint: DomainAgentSessionLinkEndpointIdentity
     let enabled: Bool
@@ -78,8 +48,6 @@ struct AgentStatusPillsSnapshot: Equatable {
     let runState: AgentSessionRunState
     let autoEditEnabled: Bool
     let interviewFirst: Bool
-    let modelRouter: AgentModelRouterPillProps
-    let autoEffort: AgentAutoEffortPillProps
     let executionLocation: AgentExecutionLocationProps?
     let activeAgentSessionID: UUID?
     let activeRunID: UUID?
@@ -90,7 +58,6 @@ struct AgentStatusPillsSnapshot: Equatable {
     let monitor: AgentMonitorPillProps
     var codexWindow: AgentCodexWindowProps?
     var keepAlive: AgentKeepAlivePillProps?
-    var reprompt = AgentRepromptPillProps()
 
     static let empty = AgentStatusPillsSnapshot(
         currentTabID: nil,
@@ -100,19 +67,6 @@ struct AgentStatusPillsSnapshot: Equatable {
         runState: .idle,
         autoEditEnabled: ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(),
         interviewFirst: false,
-        modelRouter: AgentModelRouterPillProps(
-            isOn: false,
-            isAvailable: false,
-            isRouting: false,
-            disabledReason: "Configure Model Router in Settings.",
-            routedModelDisplayName: nil
-        ),
-        autoEffort: AgentAutoEffortPillProps(
-            isOn: false,
-            isAvailable: false,
-            isJudging: false,
-            feedback: nil
-        ),
         executionLocation: nil,
         activeAgentSessionID: nil,
         activeRunID: nil,
@@ -123,6 +77,9 @@ struct AgentStatusPillsSnapshot: Equatable {
 @MainActor
 final class AgentStatusPillsUIStore: ObservableObject {
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    var screenUpdates = AgentWindowScreenUpdates()
+    /// Declared here so that `@Published` doesn't redraw by itself; its own publishers stay immediate.
+    nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
     @Published private(set) var snapshot: AgentStatusPillsSnapshot
     @Published private(set) var revision: UInt64 = 0
 
@@ -137,6 +94,7 @@ final class AgentStatusPillsUIStore: ObservableObject {
             #endif
             return
         }
+        screenUpdates.redraw(objectWillChange)
         snapshot = nextSnapshot
         revision &+= 1
         #if DEBUG

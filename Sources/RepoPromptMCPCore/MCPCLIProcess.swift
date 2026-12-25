@@ -2596,8 +2596,9 @@ package func handleRuntimeError(_ err: CLIRuntimeError) -> Never {
 /// CLI operating mode
 package enum CLIMode {
     case proxy(MCPBackend)
-    case interactive(InteractiveOptions)
     case exec(ExecOptions)
+    /// Arguments were given but none selects a command or mode.
+    case missingCommand
     case policyAdministration([String])
     case agentsMapSend(validArguments: Bool)
     case externalClientSend(validArguments: Bool)
@@ -2639,10 +2640,17 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
         return .policyAdministration(Array(args.dropFirst()))
     }
     var hasNonBackendUserArgs = false
-    var interactiveOptions = InteractiveOptions()
     var execOptions = ExecOptions()
-    var isInteractive = false
+    var listTools: ToolListMode?
+    var toolsSchema: ToolListMode?
+    var describeTool: String?
+    var callTool: String?
+    var snapshotPath: String?
+    var oneShotPrettyJSON = true
     var isExec = false
+    var isOneShot: Bool {
+        listTools != nil || toolsSchema != nil || describeTool != nil || callTool != nil || snapshotPath != nil
+    }
     var backend = MCPBackend.app
     var backendOptionWasExplicit = false
 
@@ -2679,7 +2687,6 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
 
         case "--raw-json":
             hasNonBackendUserArgs = true
-            interactiveOptions.rawJSON = true
             execOptions.rawJSON = true
 
         case "--tool-timeout":
@@ -2688,7 +2695,6 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
                 fputs("Error: --tool-timeout requires a non-negative finite number of seconds (0 disables the CLI-side timeout).\n", stderr)
                 exit(2)
             }
-            interactiveOptions.toolCallTimeoutSeconds = seconds
             execOptions.toolCallTimeoutSeconds = seconds
 
         case let s where s.hasPrefix("--tool-timeout="):
@@ -2697,28 +2703,20 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
                 fputs("Error: --tool-timeout requires a non-negative finite number of seconds (0 disables the CLI-side timeout).\n", stderr)
                 exit(2)
             }
-            interactiveOptions.toolCallTimeoutSeconds = seconds
             execOptions.toolCallTimeoutSeconds = seconds
 
-        // Interactive mode flags
-        case "--interactive", "-i":
-            isInteractive = true
-
+        // One-shot flags
         case "--list-tools", "-l":
-            isInteractive = true
-            interactiveOptions.listToolsOnly = true
-            interactiveOptions.listToolsMode = .all
+            listTools = .all
 
         case let s where s.hasPrefix("--list-tools="):
-            isInteractive = true
-            interactiveOptions.listToolsOnly = true
             let spec = String(s.dropFirst("--list-tools=".count))
             if spec == "--groups" || spec.lowercased() == "groups" {
-                interactiveOptions.listToolsMode = .groupNames
+                listTools = .groupNames
             } else {
                 do {
                     let groups = try ToolGroupCatalog.parseGroups(spec: spec)
-                    interactiveOptions.listToolsMode = .groups(groups)
+                    listTools = .groups(groups)
                 } catch {
                     fputs("Error: \(error)\n", stderr)
                     exit(2)
@@ -2726,41 +2724,34 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
             }
 
         case "--describe", "-d":
-            isInteractive = true
             i = args.index(after: i)
             if i < args.endIndex {
-                interactiveOptions.describeTool = args[i]
+                describeTool = args[i]
             }
 
         case "--call", "-c":
-            isInteractive = true
             i = args.index(after: i)
             if i < args.endIndex {
-                interactiveOptions.callTool = args[i]
+                callTool = args[i]
             }
 
         case "--json", "-j":
             i = args.index(after: i)
             if i < args.endIndex {
-                interactiveOptions.callArgs = args[i]
                 execOptions.jsonArgs = args[i]
             }
 
         case "--tools-schema":
-            isInteractive = true
-            interactiveOptions.toolsSchemaOnly = true
-            interactiveOptions.toolsSchemaMode = .all
+            toolsSchema = .all
 
         case let s where s.hasPrefix("--tools-schema="):
-            isInteractive = true
-            interactiveOptions.toolsSchemaOnly = true
             let spec = String(s.dropFirst("--tools-schema=".count))
             if spec.isEmpty {
-                interactiveOptions.toolsSchemaMode = .all
+                toolsSchema = .all
             } else {
                 do {
                     let groups = try ToolGroupCatalog.parseGroups(spec: spec)
-                    interactiveOptions.toolsSchemaMode = .groups(groups)
+                    toolsSchema = .groups(groups)
                 } catch {
                     fputs("Error: \(error)\n", stderr)
                     exit(2)
@@ -2768,10 +2759,9 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
             }
 
         case "--snapshot-tools", "-s":
-            isInteractive = true
             i = args.index(after: i)
             if i < args.endIndex {
-                interactiveOptions.snapshotPath = args[i]
+                snapshotPath = args[i]
             }
 
         // Exec mode flags
@@ -2813,8 +2803,7 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
 
         case "--verbose":
             execOptions.verbose = true
-            interactiveOptions.verbose = true
-            interactiveOptions.prettyJSON = true
+            oneShotPrettyJSON = true
 
         // Workflow sugar flags (compile to exec commands)
         case "--workspace":
@@ -2870,21 +2859,18 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
         case "--window", "-w":
             i = args.index(after: i)
             if i < args.endIndex, let windowID = Int(args[i]) {
-                interactiveOptions.initialWindowID = windowID
                 execOptions.windowID = windowID
             }
 
         case "--tab", "-t":
             i = args.index(after: i)
             if i < args.endIndex {
-                interactiveOptions.tabID = args[i]
                 execOptions.tabID = args[i]
             }
 
         case "--context-id":
             i = args.index(after: i)
             if i < args.endIndex {
-                interactiveOptions.contextID = args[i]
                 execOptions.contextID = args[i]
             }
 
@@ -2895,7 +2881,7 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
             }
 
         case "--compact":
-            interactiveOptions.prettyJSON = false
+            oneShotPrettyJSON = false
             execOptions.prettyJSON = false
 
         case "--pretty":
@@ -2903,10 +2889,6 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
 
         case "--help", "-h":
             printUsage()
-            exit(0)
-
-        case "--help-interactive":
-            printInteractiveUsage()
             exit(0)
 
         case "--help-scripting":
@@ -2942,7 +2924,7 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
         default:
             // Check if this looks like a command (tool name or alias) without -e flag
             // This allows: rpce-cli tree, rpce-cli search "pattern", etc.
-            if !isExec, !isInteractive, !arg.hasPrefix("-") {
+            if !isExec, !isOneShot, !arg.hasPrefix("-") {
                 // Check if it's a known command/tool alias
                 let resolved = MCPCommandParser.resolveToolAlias(arg)
                 let isKnownCommand = MCPCommandParser.allCommands.contains(arg.lowercased()) ||
@@ -2964,8 +2946,8 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
         i = args.index(after: i)
     }
 
-    if backendOptionWasExplicit, backend != .app, isExec || isInteractive {
-        fputs("Error: --backend \(backend.rawValue) is available only for MCP stdio server mode; interactive and exec remain app-backed.\n", stderr)
+    if backendOptionWasExplicit, backend != .app, isExec || isOneShot {
+        fputs("Error: --backend \(backend.rawValue) is available only for MCP stdio server mode; exec and one-shot commands remain app-backed.\n", stderr)
         exit(2)
     }
 
@@ -2973,20 +2955,34 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
     if isExec {
         return .exec(execOptions)
     }
-    if isInteractive {
-        return .interactive(interactiveOptions)
+    let oneShot: InteractiveCommand? = if let listTools {
+        .tools(mode: listTools)
+    } else if let toolsSchema {
+        .toolsSchema(mode: toolsSchema)
+    } else if let describeTool {
+        .describe(toolName: describeTool)
+    } else if let callTool {
+        .call(toolName: callTool, jsonPayload: execOptions.jsonArgs)
+    } else if let snapshotPath {
+        .snapshot(path: snapshotPath)
+    } else {
+        nil
+    }
+    if let oneShot {
+        execOptions.oneShot = oneShot
+        execOptions.prettyJSON = oneShotPrettyJSON
+        return .exec(execOptions)
     }
 
     // Proxy mode is reserved for MCP hosts launching the binary with no CLI args.
-    // Any explicit args that don't select exec/interactive are invalid user input.
-    if hasNonBackendUserArgs {
-        fputs("Error: no command or mode specified.\n", stderr)
-        fputs("Use -e/--exec for commands, -i for REPL, or --help for usage.\n\n", stderr)
-        printUsage()
-        exit(2)
-    }
+    // Any explicit args that don't select a command are invalid user input.
+    return hasNonBackendUserArgs ? .missingCommand : .proxy(backend)
+}
 
-    return .proxy(backend)
+package func reportMissingCommand() {
+    fputs("Error: no command or mode specified.\n", stderr)
+    fputs("Use -e/--exec for commands or --help for usage.\n\n", stderr)
+    printUsage()
 }
 
 /// Returns true when stdin is suitable for MCP host stdio transport.
@@ -3068,7 +3064,7 @@ func printUsage() {
           select set src/                              Replace selection with src/
           select add lib/utils.ts                      Add file to selection
           select add file.swift:10-50                  Add lines 10-50 only (slice)
-          manage_selection op=set paths=["src/"] mode=codemap_only
+          manage_selection op=set paths=["src/"] mode=full
 
         context_builder (builder) - Auto-build selection, optionally generate response
           builder "find authentication code"           Build context only (sets selection)
@@ -3105,15 +3101,10 @@ func printUsage() {
           tree src/                                    Tree from specific path
           get_file_tree type=files mode=selected       Show only selected files
 
-        get_code_structure (structure, map) - Traverse root-local code graphs
-          structure                                   Current selection, seed nodes only
-          structure src/auth/ --expand uses --depth 2  Traverse referenced definitions
-          get_code_structure paths=["src/"] signatures=false size=large
-
         workspace_context (context) - Get workspace snapshot
           context                                      Default snapshot
           context --all                                Include everything
-          workspace_context include=["prompt","selection","code","tree"]
+          workspace_context include=["prompt","selection","tree"]
 
         prompt - CLI shorthand for canonical context tools
           prompt get                                   Show current prompt text
@@ -3127,7 +3118,7 @@ func printUsage() {
           app_settings op=set key=<k> value=<v>        Write; use JSON for fractions/null
           app_settings op=options key=<k> [agent=<a>]  Candidate values for keys that advertise options_available
           Operations: list, get, set, options
-          Groups: ui, prompt_packaging, editing, models, context_builder, mcp, code_maps
+          Groups: ui, prompt_packaging, models, context_builder, mcp, file_system, agent_mode, notifications
 
         apply_edits - Find/replace in files (JSON args required)
           __RPCE_CLI__ -c apply_edits -j '{"path":"f.ts","search":"old","replace":"new"}'
@@ -3229,7 +3220,7 @@ func printUsage() {
 
     OPTIONS:
         -e, --exec <cmd>       Execute command(s)
-        -w, --window <id>      Use the window's active tab: -e/-i bind it at startup;
+        -w, --window <id>      Use the window's active tab: -e binds it at startup;
                                -c targets it for that call only (no bind)
         -t, --tab <name>       Resolve/bind a tab by name or UUID at startup
         --context-id <uuid>    Bind directly to a canonical context
@@ -3238,9 +3229,12 @@ func printUsage() {
         -j, --json <arg>       JSON for --call: inline, @file, @-, or path.json
         -d, --describe <tool>  Show full parameter docs (types, required, enums)
         -l, --list-tools       List all MCP tools
+        --list-tools=<groups>  List tools in specific groups (e.g., explore,git,edit,settings)
+        --list-tools=groups    List available tool group names
         --tools-schema         Print all tools as MCP tools/list-style JSON
         --tools-schema=git       Print git and manage_worktree schemas only
         --tools-schema=settings  Print app_settings schema only
+        -s, --snapshot-tools <path>  Save tool list to JSON file
         -q, --quiet            Suppress non-essential output
         --launch-app           Launch RepoPrompt app
         --raw-json             Raw JSON output (for scripting)
@@ -3258,7 +3252,6 @@ func printUsage() {
         Prefer --context-id when the exact tab matters (for example, other sessions share the window).
 
     MORE HELP:
-        --help-interactive     REPL mode for exploration
         --help-scripting       Script files and workflow flags
         --help-advanced        Tab targeting, routing parameters
 
@@ -3284,87 +3277,6 @@ func printUsage() {
         __RPCE_CLI__ -e 'tools explore --schema'    Filter by group via exec mode
         __RPCE_CLI__ -e 'tools git --schema'        git/manage_worktree schemas via exec mode
         __RPCE_CLI__ -e 'tools settings --schema'   app_settings schema via exec mode
-    """.replacingOccurrences(of: "__RPCE_CLI__", with: cliDisplayCommand())
-    print(usage)
-}
-
-func printInteractiveUsage() {
-    let usage = """
-    RepoPrompt MCP CLI - Interactive Mode
-
-    USAGE:
-        __RPCE_CLI__ -i                  Start REPL
-        __RPCE_CLI__ -i -w <id>          Start bound to the window's active tab
-
-    Interactive mode provides a shell-like REPL for exploring the RepoPrompt
-    workspace and calling tools. Commands use natural syntax instead of JSON.
-
-    IMPORTANT: When multiple windows are open, you must select a window:
-        __RPCE_CLI__ -i -w <id>          Bind the window's active tab at startup
-        windows                    List available windows (inside REPL)
-        use <id>                   Bind that window's active tab (inside REPL)
-
-    REPL COMMANDS:
-        read ~/code/main.swift              Read a file
-        search "pattern" ~/src              Search for pattern
-        tree --folders                      Show folder structure
-        select add file1.swift file2.swift  Add files to selection
-        context --all                       Get full workspace context
-        workspace list --include-hidden     Include recoverable hidden workspaces
-        agent_manage handoff <uuid> --output handoff.xml  Export <forked_session> XML
-        chat How does auth work?            Quick chat message
-        edit main.swift old new --all       Find and replace
-        builder "Find auth code"            Run context builder
-        builder "Add logout" --response-type plan --export
-                                            Generate an exported plan file
-        app_settings op=get key=ui.appearance_mode
-                                            Read an app-wide preference
-
-        Type 'help' inside the REPL for the full command list.
-
-    ONE-SHOT FLAGS (run and exit):
-        -l, --list-tools           List all tools with full schemas
-        --list-tools=<groups>      List tools in specific groups (e.g., explore,git,edit,settings)
-        --list-tools=groups        List available tool group names
-        --tools-schema             Print all tools as MCP tools/list JSON (machine-readable)
-        --tools-schema=<groups>    Print tools in specific groups as JSON (e.g., git,settings)
-        -d, --describe <tool>      Describe a specific tool's parameters
-        -c, --call <tool>          Call a tool directly
-        -j, --json <arg>           JSON for --call (see JSON ARGUMENTS below)
-        -s, --snapshot-tools <path>  Save tool list to JSON file
-
-    JSON ARGUMENTS (-j / --json):
-        Inline JSON:     -j '{"path":"file.txt"}'
-        From file:       -j @/path/to/args.json    or   -j /path/to/args.json
-        From stdin:      echo '{"path":"..."}' | __RPCE_CLI__ -c tool -j @-
-        Auto-repair:     Multiline strings with raw newlines are auto-escaped
-
-    EXAMPLES:
-        # Explore available tools
-        __RPCE_CLI__ -l
-        __RPCE_CLI__ --list-tools=explore
-        __RPCE_CLI__ --tools-schema > tools.json
-        __RPCE_CLI__ --tools-schema=settings
-        __RPCE_CLI__ --tools-schema=git
-        __RPCE_CLI__ -d file_search
-        __RPCE_CLI__ -d manage_worktree              # Worktree management/merge schemas
-        __RPCE_CLI__ -d agent_run                    # Agent run control schemas
-        __RPCE_CLI__ -d agent_manage                 # Session/workflow schemas
-
-        # Call a tool directly
-        __RPCE_CLI__ -c read_file -j '{"path":"/tmp/test.txt"}'
-        __RPCE_CLI__ -c manage_worktree -j '{"op":"list","include_graph":true,"graph_limit":8}'
-        __RPCE_CLI__ -e 'manage_worktree op=list include_graph=true graph_limit=8'
-        __RPCE_CLI__ -c read_file -j args.json
-        __RPCE_CLI__ -c read_file -j @args.json
-
-        # Save tool snapshot for documentation
-        __RPCE_CLI__ -s ~/tools.json
-
-    OUTPUT OPTIONS:
-        --raw-json                 Raw JSON output (for scripting)
-        --verbose                  Show debug/timing info
-
     """.replacingOccurrences(of: "__RPCE_CLI__", with: cliDisplayCommand())
     print(usage)
 }
@@ -3476,9 +3388,6 @@ func printAdvancedUsage() {
         __RPCE_CLI__ -e 'call read_file {"path":"src/main.swift","_windowID":2,"context_id":"<uuid>"}'
 
     CONNECTION BINDING VS PARAMETER PASSING:
-        - Interactive mode (-i): Use 'use <id>' or bind_context to bind
-          your session. The binding persists for subsequent commands in the REPL.
-
         - Exec mode (-e): Each invocation is a fresh connection. Startup flags
           like -w, -t, and --context-id apply an explicit bind_context bind for
           that invocation before your command chain runs.
@@ -3594,16 +3503,6 @@ func printVersion() {
                 result["command"] = "refresh"
             case .exit:
                 result["command"] = "exit"
-            case .history:
-                result["command"] = "history"
-            case .showSettings:
-                result["command"] = "showSettings"
-            case let .setSetting(name, value):
-                result["command"] = "setSetting"
-                result["name"] = name
-                result["value"] = value as Any
-            case .clearScreen:
-                result["command"] = "clearScreen"
             case .status:
                 result["command"] = "status"
             case .pwd:

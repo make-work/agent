@@ -129,13 +129,6 @@ final class MCPDomainReadToolProviderTests: XCTestCase {
         } catch let error as MCPError {
             XCTAssertTrue(String(describing: error).contains("pattern cannot be empty"))
         }
-        let structure = try XCTUnwrap(provider.binding(named: "get_code_structure"))
-        do {
-            _ = try await structure(["bogus": .bool(true)])
-            XCTFail("Expected invalid parameters")
-        } catch let error as MCPError {
-            XCTAssertTrue(String(describing: error).contains("unknown get_code_structure parameter"))
-        }
 
         let invocations = await recorder.snapshot()
         XCTAssertTrue(invocations.isEmpty)

@@ -92,40 +92,15 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         MCPToolNameCanonicalizer.canonicalToolName(for: name)
     }
 
-    static func validatedLiveRunID(
-        candidateRunID: UUID,
-        connectionID: UUID,
-        connectionIDByRunID: [UUID: UUID],
-        connectionIDToRunID: [UUID: UUID]
-    ) -> UUID? {
-        guard connectionIDToRunID[connectionID] == candidateRunID,
-              connectionIDByRunID[candidateRunID] == connectionID
-        else {
-            return nil
-        }
-        return candidateRunID
-    }
-
-    #if DEBUG
-        nonisolated static func test_validatedLiveRunID(
-            candidateRunID: UUID,
-            connectionID: UUID,
-            connectionIDByRunID: [UUID: UUID],
-            connectionIDToRunID: [UUID: UUID]
-        ) -> UUID? {
-            validatedLiveRunID(
-                candidateRunID: candidateRunID,
-                connectionID: connectionID,
-                connectionIDByRunID: connectionIDByRunID,
-                connectionIDToRunID: connectionIDToRunID
-            )
-        }
-    #endif
-
-    @MainActor
     static func liveRouteOwners() async -> [MCPHostRouteResources] {
         let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
-        return WindowStatesManager.shared.allWindows.map(\.mcpServer.routeResources) + independent
+        return MCPRoutingInventory.shared.snapshot.windows.map(\.route) + independent
+    }
+
+    /// The mappings of this exact registration or, without one, of the open window with this ID.
+    static func runRouteBindings(windowID: Int, registration: MCPRunRoutingCleanupReceipt?) -> MCPRunRouteBindings? {
+        if let registration { return registration.routeOwner?.runRouteBindings }
+        return MCPRoutingInventory.shared.snapshot.window(withID: windowID)?.route.runRouteBindings
     }
 
     /// Resolve the window currently associated with a run ID.
@@ -139,14 +114,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             presentationWindowByRun[runID] = policyWindowID
             return policyWindowID
         }
-        let identity = await { @MainActor in
-            await Self.liveRouteOwners().first { owner in
-                let bindings = owner.runRouteBindings
-                guard let connectionID = bindings.connectionID(forRunID: runID) else { return false }
-                return owner.identity.kind != .independent
-                    || bindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
-            }?.identity
-        }()
+        let identity = await Self.liveRouteOwners().first { owner in
+            let bindings = owner.runRouteBindings
+            guard let connectionID = bindings.connectionID(forRunID: runID) else { return false }
+            return owner.identity.kind != .independent
+                || bindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
+        }?.identity
         // A discovered independent route can be replaced without a window lifecycle event.
         if let identity, identity.kind != .independent {
             presentationWindowByRun[runID] = identity.routeID
@@ -935,6 +908,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var debugOutboundSessionLinkEndpointsForTesting: Set<DomainAgentSessionLinkEndpointIdentity>?
         var debugBeforeSessionLinkCatalogRevalidationForTesting: (@Sendable () async -> Void)?
         var debugBetweenRunCatalogOfferInputSamplesForTesting: (@Sendable () async -> Void)?
+        /// Created by the first `agent_perf_metrics` call that asks for it.
+        var debugMainRunLoopBusyRecorder: MainRunLoopBusyRecorder?
     #endif
 
     /// Invalidates queued internal-management admission only for this connection.

@@ -326,11 +326,7 @@ extension CodexAgentModeCoordinator {
 
     @discardableResult
     private static func endActiveAssistantSegmentState(_ session: AgentTabSession) -> Bool {
-        session.mutateItemsBatch(touchActivity: false) { items in
-            for index in items.indices where items[index].kind == .assistant && items[index].isStreaming {
-                items[index].isStreaming = false
-            }
-        }
+        session.finishStreamingItems { $0.kind == .assistant }
     }
 
     private func sealAssistantBoundary(_ session: AgentTabSession) {
@@ -753,12 +749,7 @@ extension CodexAgentModeCoordinator {
     }
 
     private func finalizeStreamingItems(in session: AgentTabSession) {
-        // Flag-only finalization preserves the allocated range, as on the shared VM path.
-        session.mutateItemsBatch(touchActivity: false, preservesQuietRange: true) { items in
-            for index in items.indices where items[index].isStreaming {
-                items[index].isStreaming = false
-            }
-        }
+        session.finishStreamingItems(preservesQuietRange: true)
     }
 
     func drainCodexTerminalOutput(
@@ -1242,7 +1233,7 @@ extension CodexAgentModeCoordinator {
             clearCodexPendingAuthRetryTurn(session)
             sealAssistantBoundary(session)
             let parsedBashResult = Self.normalizedExternalToolName(toolName) == "bash"
-                ? BashToolResultParser.parseLivenessMetadata(raw: resultJSON)
+                ? BashToolResultParser.parseMetadata(raw: resultJSON)
                 : nil
             if let parsedBashResult, parsedBashResult.isRunning {
                 noteCodexNativeToolCall(

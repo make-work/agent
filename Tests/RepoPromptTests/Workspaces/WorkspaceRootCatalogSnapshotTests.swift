@@ -286,14 +286,13 @@ import XCTest
 
             // Representative visible tree, search, and file-read resolution must succeed on the active
             // workspace without leaking or colliding with the prior detached retained root.
-            let targetTree = await store.makeCurrentSnapshotFileTreePresentation(
+            let targetTree = await store.makeFileTreePresentation(
                 selection: StoredSelection(),
                 request: WorkspaceFileTreePresentationRequest(
                     mode: .full,
                     filePathDisplay: .relative,
                     onlyIncludeRootsWithSelectedFiles: false,
                     includeLegend: false,
-                    showCodeMapMarkers: false,
                     rootScope: .visibleWorkspace
                 ),
                 lookupContext: .visibleWorkspace,
@@ -340,14 +339,13 @@ import XCTest
             XCTAssertEqual(rootlessSnapshot.configuredRootPaths, [])
             XCTAssertEqual(rootlessSnapshot.primaryRoots, [])
 
-            let rootlessTree = await store.makeCurrentSnapshotFileTreePresentation(
+            let rootlessTree = await store.makeFileTreePresentation(
                 selection: StoredSelection(),
                 request: WorkspaceFileTreePresentationRequest(
                     mode: .full,
                     filePathDisplay: .relative,
                     onlyIncludeRootsWithSelectedFiles: false,
                     includeLegend: false,
-                    showCodeMapMarkers: false,
                     rootScope: .visibleWorkspace
                 ),
                 lookupContext: .visibleWorkspace,
@@ -701,7 +699,6 @@ import XCTest
                     includeMetaPrompts: false,
                     includeFileTree: false,
                     fileTreeMode: .none,
-                    codeMapUsage: .none,
                     gitInclusion: .none,
                     storedPromptIds: nil
                 )

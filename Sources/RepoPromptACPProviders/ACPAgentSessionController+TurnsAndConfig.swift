@@ -13,6 +13,10 @@ extension ACPAgentSessionController {
         case providerCommand(String)
     }
 
+    package func refusesImages(in attachments: [AgentFileAttachment]) -> Bool {
+        !promptImagesSupported && attachments.contains { $0.kind == .image }
+    }
+
     func submitPromptTurn(
         _ payload: PromptPayload,
         sessionID: String,
@@ -48,8 +52,8 @@ extension ACPAgentSessionController {
         do {
             let promptRequest = effectivePromptRunRequest(override: overrideRunRequest)
             if case let .message(message) = payload,
-               !promptImagesSupported,
-               message.attachments.contains(where: { $0.kind == .image }) || promptRequest.attachments.contains(where: { $0.kind == .image })
+               refusesImages(in: promptRequest.attachments)
+               || (!promptImagesSupported && message.attachments.contains { $0.kind == .image })
             {
                 refusedUnsupportedImages = true
                 throw AIProviderError.invalidConfiguration(
@@ -941,7 +945,8 @@ extension ACPAgentSessionController {
 
     package func interruptActivePromptForSteering(
         timeoutSeconds: TimeInterval = 15,
-        replacementBatchID: UUID?
+        replacementBatchID: UUID?,
+        newestMessageSentAt: Date? = nil
     ) async throws -> SteeringInterruptDisposition {
         guard sessionID != nil else {
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
@@ -965,6 +970,16 @@ extension ACPAgentSessionController {
         if let promptTurnID = activePromptTurnID {
             guard state == .promptRunning || state == .sessionOpen else {
                 throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
+            }
+            // Return after an approval is a deliberate interrupt, and takes older waiting messages with it.
+            // Nothing may suspend between this check and the cancel below, or an approval could land unseen.
+            // A request left unanswered by an earlier turn stays stored, and must not hold this one.
+            if state == .promptRunning, let newestMessageSentAt,
+               pendingPermissionRequests.values.contains(where: { $0.promptTurnID == promptTurnID })
+               || lastPermissionAnsweredAt.map({ $0 >= newestMessageSentAt }) == true
+            {
+                log("ACP steering interrupt held for a tool approval turn=\(promptTurnID)")
+                return .heldForApproval
             }
             let token = replacementBatchID.map {
                 SteeringReplacementToken(predecessorPromptTurnID: promptTurnID, replacementBatchID: $0)
@@ -1060,6 +1075,7 @@ extension ACPAgentSessionController {
     @discardableResult
     func removePendingPermissionRequest(approvalID: String) -> PendingPermissionRequest? {
         guard let storageKey = permissionStorageKeyByApprovalID.removeValue(forKey: approvalID) else { return nil }
+        lastPermissionAnsweredAt = Date()
         return pendingPermissionRequests.removeValue(forKey: storageKey)
     }
 

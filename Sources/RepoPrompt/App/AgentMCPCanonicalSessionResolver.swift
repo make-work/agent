@@ -228,34 +228,6 @@ enum AgentMCPCanonicalSessionResolver {
         let stopFence = AgentRunStartStopFence(session: session)
         func deliver() async throws -> AgentMCPInstructionDispatch {
             try await requireAdmission()
-            guard session.autoEffortJudgmentID == nil else {
-                throw MCPError.invalidParams("Auto effort is already choosing effort for this session. Retry after that turn starts.")
-            }
-            let policy = AgentAutoEffortTurnPolicy(
-                modelRouterSettingsStore: host.modelRouterSettingsStore,
-                modelRouterRuntime: WindowStatesManager.shared.modelRouterRuntime,
-                codexCoordinator: host.codexCoordinator,
-                claudeCoordinator: host.claudeCoordinator,
-                ownsSession: { $0 === session && command.isCurrent }
-            )
-            let judgesEffort = AutoEffortModelPolicy.shouldJudgeMCPUserTurn(
-                isEnabled: host.modelRouterSettingsStore.autoEffortEnabled(),
-                startsNewRun: !session.runState.isActive,
-                hasPriorUserTurn: session.hasSentFirstMessage,
-                isNativePreparedTurn: false,
-                preserveRoutedInitialEffort: false
-            )
-            let effort = judgesEffort ? await policy.chooseAutoEffortForUserTurn(
-                text: text,
-                session: session,
-                workflow: workflow,
-                isCurrent: {
-                    isTargetCurrent()
-                        && stopFence.permitsStart(of: session)
-                        && !session.subscriptionAccountBinding.blocksProviderOperations
-                }
-            ) : nil
-            try await requireAdmission()
             guard stopFence.permitsStart(of: session),
                   !session.runState.isActive,
                   let claim = executor.claimComposerSubmitAttempt(.init(
@@ -285,10 +257,6 @@ enum AgentMCPCanonicalSessionResolver {
                 attribution: nil,
                 stopFence: stopFence,
                 attachments: attachments,
-                directStartOptions: .init(autoEffortSelection: effort?.selection),
-                audit: effort.map { choice in
-                    { policy.auditForSubmittedTurn($0, session: session, autoEffort: choice.audit) }
-                },
                 revalidateBeforeDispatch: { try await requireAdmission() },
                 startupIsCurrent: isTargetCurrent,
                 dispatchIsCurrent: {
@@ -305,9 +273,6 @@ enum AgentMCPCanonicalSessionResolver {
             case let .delivered(delivery):
                 guard delivery.deliveryState == .runStarted || session.runState == .failed else {
                     throw MCPError.invalidParams("The instruction was saved, but the originating run did not start.")
-                }
-                if delivery.deliveryState == .runStarted, let selection = effort?.selection {
-                    policy.recordSubmittedAutoEffort(selection, for: session)
                 }
                 return .startedRun
             }
@@ -374,6 +339,7 @@ extension AgentRunMCPToolService {
         )
         let snapshot = AgentModeViewModel.mcpResidentStatusSnapshot(
             session,
+            observation: writer.scope.observation,
             sessionID: sessionID,
             title: AgentMCPCanonicalSessionResolver.displayName(for: writer)
         )
@@ -488,6 +454,7 @@ extension AgentRunMCPToolService {
             }
             let snapshot = AgentModeViewModel.mcpResidentStatusSnapshot(
                 session,
+                observation: writer.scope.observation,
                 sessionID: sessionID,
                 title: AgentMCPCanonicalSessionResolver.displayName(for: writer)
             )

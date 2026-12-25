@@ -7,6 +7,7 @@ import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import RepoPromptShared
 import SwiftUI
 import XCTest
 
@@ -48,25 +49,6 @@ final class WindowStateTabbingTests: XCTestCase {
         XCTAssertEqual(current.keyEquivalent, "")
         XCTAssertEqual(original.keyEquivalent, "w")
         XCTAssertEqual(native.keyEquivalent, "w")
-    }
-
-    func testWindowCommandVisibilityPublishesOnlyEffectiveChanges() async {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Menu-\(UUID()).json")
-        let settings = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
-        settings.setExperimentalCommandCenter(false, commit: false)
-        let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
-        let item = CommandCenterMenuItem(settings: settings, display: display)
-        var changes: [String?] = []
-        let observation = item.$title.sink { changes.append($0) }
-        defer { observation.cancel() }
-        settings.setMCPAutoStart(!settings.mcpAutoStart(), commit: false)
-        await nextMenuTurn()
-        XCTAssertEqual(changes, [nil])
-        settings.setExperimentalCommandCenter(true, commit: false)
-        await nextMenuTurn()
-        settings.setExperimentalCommandCenter(false, commit: false)
-        await nextMenuTurn()
-        XCTAssertEqual(changes, [nil, display.title("Command Center", for: .showCommandCenter), nil])
     }
 
     private func nextMenuTurn() async {
@@ -132,7 +114,7 @@ final class WindowStateTabbingTests: XCTestCase {
         }
     }
 
-    func testSpotlightAndWorkspaceURLRevealOnlyTheirAlreadyPresentedScene() async throws {
+    func testSpotlightAndWorkspaceURLOpenOnlyTheirOwnUndrawnWindow() async throws {
         let manager = SpotlightTestHelpers.makeManager()
         manager.restoreCoordinator.disable()
         let router = AppDeepLinkRouter(windowStatesManager: manager)
@@ -144,7 +126,7 @@ final class WindowStateTabbingTests: XCTestCase {
             let model = WorkspaceModel(name: "Target", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
             await seedAgentDetailWorkspace(model, in: scene.state)
             XCTAssertTrue(scene.state.workspaceManager.isWorkspaceAvailableForWindowRestoration(model.id))
-            XCTAssertTrue(scene.host.isAgentDetailDeferred)
+            XCTAssertTrue(scene.host.awaitsFirstShow)
         }
         let before = spotlight.state.promptManager.activeComposeTabID
         let hit = try SpotlightWindowItemID.window(
@@ -153,21 +135,21 @@ final class WindowStateTabbingTests: XCTestCase {
         let result = await router.routeSpotlightItem(hit)
         XCTAssertEqual(result, .revealed)
         XCTAssertEqual(spotlight.state.promptManager.activeComposeTabID, before)
-        XCTAssertFalse(spotlight.host.isAgentDetailDeferred)
-        XCTAssertTrue(url.host.isAgentDetailDeferred)
+        XCTAssertFalse(spotlight.host.awaitsFirstShow)
+        XCTAssertTrue(url.host.awaitsFirstShow)
         let id = try XCTUnwrap(url.state.workspaceManager.activeWorkspaceID)
-        let link = try XCTUnwrap(URL(string: "repoprompt-ce://workspace/open?workspace_id=\(id)"))
+        let link = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://workspace/open?workspace_id=\(id)"))
         let target = router.receiveOpenURLs([link], trace: .init())
         if target != nil { manager.workspaceNavigation.end(id) }
         XCTAssertTrue(target === url.state)
-        XCTAssertFalse(url.host.isAgentDetailDeferred)
+        XCTAssertFalse(url.host.awaitsFirstShow)
         for scene in [spotlight, url] {
             XCTAssertEqual(scene.window.restores, 1)
             XCTAssertEqual(scene.window.fronts, 1)
             XCTAssertTrue(scene.host.readyState === scene.state && scene.host.presented === scene.state)
             XCTAssertEqual(scene.host.materializationCount, 1)
         }
-        XCTAssertTrue(sibling.host.isAgentDetailDeferred)
+        XCTAssertTrue(sibling.host.awaitsFirstShow)
         XCTAssertEqual(sibling.window.restores + sibling.window.fronts, 0)
         XCTAssertEqual(manager.allWindows.count, 3)
     }
@@ -178,7 +160,7 @@ final class WindowStateTabbingTests: XCTestCase {
         try XCTSkipIf(broker.settings.shouldAutoApprove(operation: .addFolder, clientID: client))
         let target = try agentDetailScene(in: .shared)
         let sibling = try agentDetailScene(in: .shared)
-        XCTAssertTrue(target.host.isAgentDetailDeferred)
+        XCTAssertTrue(target.host.awaitsFirstShow)
         let request = WorkspaceApprovalRequest(
             clientID: client, operation: .addFolder, workspaceName: "Target", workspaceID: UUID(),
             folderPath: "/fixture/folder", windowID: target.host.windowID
@@ -193,10 +175,10 @@ final class WindowStateTabbingTests: XCTestCase {
         await fulfillment(of: [presented], timeout: 5)
         XCTAssertEqual(broker.presentedTargetWindowID, target.host.windowID)
         XCTAssertEqual(broker.pendingRequest?.id, request.id)
-        XCTAssertFalse(target.host.isAgentDetailDeferred)
+        XCTAssertFalse(target.host.awaitsFirstShow)
         XCTAssertEqual(target.window.restores, 1)
         XCTAssertEqual(target.window.fronts, 1)
-        XCTAssertTrue(sibling.host.isAgentDetailDeferred)
+        XCTAssertTrue(sibling.host.awaitsFirstShow)
         XCTAssertEqual(sibling.window.restores + sibling.window.fronts, 0)
         guard broker.pendingRequest?.id == request.id else { return }
         broker.resolveApproval(requestID: request.id, respondingWindowID: target.host.windowID, allow: false)
@@ -677,19 +659,42 @@ final class WindowOperatorPresenceTests: XCTestCase {
     }
 
     private func makeIndex(
-        sharing sessions: UUID..., now: @escaping () -> ContinuousClock.Instant = { .now },
+        sharing sessions: UUID..., in owner: WindowStatesManager? = nil, now: @escaping () -> ContinuousClock.Instant = { .now },
         sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) },
         authority: DomainAgentSessionLinkAuthority? = nil
     ) throws -> OperatorPresenceCoordinator {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defaults.set(true, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
         defaults.set(Dictionary(uniqueKeysWithValues: sessions.map { ($0.uuidString, "on") }), forKey: OperatorPresencePreferences.sessionModesKey)
         let authority = authority ?? makeAuthority()
-        return .init(defaults: defaults, now: now, sleep: sleep, grantCommit: {
+        let index = OperatorPresenceCoordinator(defaults: defaults, now: now, sleep: sleep, grantCommit: {
             await authority.outboundGrantCommit(observerEndpoint: $0)
         }) { [weak self] in
             self?.suspended.contains($0) == true ? .suspended : self?.carriers[$0].map(OperatorPresenceCoordinator.Resolution.live) ?? .gone
         }
+        index.start(in: owner)
+        return index
+    }
+
+    func testSwitchingPresenceOffLeavesNoMonitorAndOnRestoresOne() throws {
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        let index = try makeIndex(in: owner)
+        defer { index.stop() }
+        let running = index.observations.count
+        XCTAssertNotNil(index.inputMonitor)
+        XCTAssertGreaterThan(running, 0)
+        index.start(in: owner)
+        XCTAssertEqual(index.observations.count, running, "A second start must not observe twice")
+
+        index.stop()
+        XCTAssertNil(index.inputMonitor)
+        XCTAssertTrue(index.observations.isEmpty)
+        XCTAssertTrue(index.records.isEmpty)
+
+        index.start(in: owner)
+        XCTAssertNotNil(index.inputMonitor)
+        XCTAssertEqual(index.observations.count, running)
     }
 
     func testStatusPillShowsAnExcludedChatAsOffAndRejectsStaleActions() throws {
@@ -782,8 +787,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         now += .seconds(86400)
         XCTAssertEqual(presence.state, "here", "Never keeps an unexpired Here")
         XCTAssertNil(presence.remaining)
-        defaults.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
-        index.preferencesChanged()
+        index.stop()
         XCTAssertTrue(index.records.isEmpty)
     }
 
@@ -973,10 +977,8 @@ final class WindowOperatorPresenceTests: XCTestCase {
             index.preferencesChanged()
             XCTAssertFalse(presence.participates, "\(stored)")
             XCTAssertEqual(presence.state, "away", "\(stored)")
-            for enabled in [false, true] {
-                defaults.set(enabled, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
-                index.preferencesChanged()
-            }
+            index.stop()
+            index.start(in: nil)
             presence.install(windowID: 1, pane: original)
             presence.setHere(true)
             XCTAssertFalse(presence.participates, "\(stored) must survive turning the feature off and on")
@@ -1013,14 +1015,9 @@ final class WindowOperatorPresenceTests: XCTestCase {
             let label = "\(ending), \(minutes) min"
             let observer = UUID(), peer = UUID()
             let authority = makeAuthority()
-            let index = try makeIndex(authority: authority)
             defaults.set(minutes, forKey: OperatorPresencePreferences.inactivityKey)
-            index.preferencesChanged()
-            index.start(in: owner)
-            defer {
-                defaults.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
-                index.preferencesChanged()
-            }
+            let index = try makeIndex(in: owner, authority: authority)
+            defer { index.stop() }
             let (here, lane) = (WindowOperatorPresence(index: index), WindowOperatorPresence(index: index))
             here.install(windowID: 1, pane: pane(observer))
             lane.install(windowID: 2, pane: pane(peer))
@@ -1121,12 +1118,11 @@ final class WindowOperatorPresenceTests: XCTestCase {
         defer { bridge.bookkeepingByReference = saved }
         let observer = UUID(), revoked = UUID(), closed = UUID()
         let authority = makeAuthority()
-        let index = try makeIndex(authority: authority)
-        index.start(in: .makeForTesting(windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
-        defer {
-            UserDefaults(suiteName: suite)?.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
-            index.preferencesChanged()
-        }
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        let index = try makeIndex(in: owner, authority: authority)
+        defer { index.stop() }
         let here = WindowOperatorPresence(index: index), lanes = [WindowOperatorPresence(index: index), .init(index: index)]
         here.install(windowID: 1, pane: pane(observer))
         lanes[0].install(windowID: 2, pane: pane(revoked))
@@ -1298,8 +1294,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         try await AsyncTestWait.waitUntil("the superseded reveal ends") { @MainActor in finished == 2 }
         await Task.yield()
         XCTAssertEqual(log, [])
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defaults.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+        index.stop()
         let disabled = await index.perform(.here).value
         XCTAssertTrue(disabled.wakes.isEmpty)
         presences.forEach { $0.clear() }
@@ -1940,13 +1935,11 @@ private enum SpotlightTestHelpers {
         workspace: WorkspaceModel,
         additionalWorkspaces: [WorkspaceModel] = [],
         attached: Bool = true,
-        presented: Bool = true,
         initialized: Bool = true
     ) -> (state: WindowState, host: MainWindowSceneHost, nsWindow: NSWindow) {
         let state = WindowState(windowStatesManager: manager)
         let nsWindow = makeWindow()
         let host = MainWindowSceneHost(state: state)
-        if !presented { host.test_setPresented(nil) }
         if attached { state.attachWindow(nsWindow) }
         state.workspaceManager.workspaces = [workspace] + additionalWorkspaces
         state.workspaceManager.setActiveWorkspaceID(workspace.id)
@@ -2005,35 +1998,36 @@ private enum SpotlightTestHelpers {
 @MainActor
 final class SpotlightWindowIndexerTests: XCTestCase {
     func testItemIDRoundTripAndStrictRejection() {
+        let prefix = SpotlightWindowItemID.prefix
         let scene = UUID()
         let workspace = UUID()
         let tab = UUID()
         let session = UUID()
 
         let windowID = SpotlightWindowItemID.window(sceneID: scene, workspaceID: workspace)
-        XCTAssertEqual(windowID.rawValue, "rpce.spotlight.v1.w.\(scene.uuidString).\(workspace.uuidString)")
+        XCTAssertEqual(windowID.rawValue, "\(prefix)w.\(scene.uuidString).\(workspace.uuidString)")
         XCTAssertEqual(SpotlightWindowItemID(rawValue: windowID.rawValue), windowID)
 
         let agentID = SpotlightWindowItemID.agent(sceneID: scene, workspaceID: workspace, tabID: tab, sessionID: session)
         XCTAssertEqual(
             agentID.rawValue,
-            "rpce.spotlight.v1.s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString).\(session.uuidString)"
+            "\(prefix)s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString).\(session.uuidString)"
         )
         XCTAssertEqual(SpotlightWindowItemID(rawValue: agentID.rawValue), agentID)
-        XCTAssertEqual(SpotlightWindowItemID.domainIdentifier(bundleIdentifier: "dev.minibrain.agent"), "dev.minibrain.agent.open-windows")
+        XCTAssertEqual(SpotlightWindowItemID.domainIdentifier(bundleIdentifier: "dev.minibrain.agent"), "dev.minibrain.agent.\(MCPFilesystemIdentity.current.spotlightDomainSuffix)")
 
         let malformed = [
             "",
             "foreign.id",
-            "rpce.spotlight.v2.w.\(scene.uuidString).\(workspace.uuidString)",
-            "rpce.spotlight.v1.x.\(scene.uuidString).\(workspace.uuidString)",
-            "rpce.spotlight.v1.w.\(scene.uuidString)",
-            "rpce.spotlight.v1.w.\(scene.uuidString).\(workspace.uuidString).extra",
-            "rpce.spotlight.v1.w..\(workspace.uuidString)",
-            "rpce.spotlight.v1.w.\(scene.uuidString.lowercased()).\(workspace.uuidString)",
-            "rpce.spotlight.v1.s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString)",
-            "rpce.spotlight.v1.s.\(scene.uuidString).\(workspace.uuidString).not-a-uuid.\(session.uuidString)",
-            "rpce.spotlight.v1.s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString).\(session.uuidString)."
+            "\(prefix.replacingOccurrences(of: ".v1.", with: ".v2."))w.\(scene.uuidString).\(workspace.uuidString)",
+            "\(prefix)x.\(scene.uuidString).\(workspace.uuidString)",
+            "\(prefix)w.\(scene.uuidString)",
+            "\(prefix)w.\(scene.uuidString).\(workspace.uuidString).extra",
+            "\(prefix)w..\(workspace.uuidString)",
+            "\(prefix)w.\(scene.uuidString.lowercased()).\(workspace.uuidString)",
+            "\(prefix)s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString)",
+            "\(prefix)s.\(scene.uuidString).\(workspace.uuidString).not-a-uuid.\(session.uuidString)",
+            "\(prefix)s.\(scene.uuidString).\(workspace.uuidString).\(tab.uuidString).\(session.uuidString)."
         ]
         for raw in malformed {
             XCTAssertNil(SpotlightWindowItemID(rawValue: raw), "Expected rejection for: \(raw)")
@@ -2318,8 +2312,78 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             XCTFail("Missing target window fixture")
         }
 
-        indexer.freezeForTermination()
+        // The feature switch: off leaves no entry, timer or observer, and on rebuilds the same index.
+        let indexed = Set(adapter.liveItems.keys)
+        adapter.resetLog()
+        await indexer.stop().value
+        XCTAssertEqual(adapter.operations, [.deleteDomain(["dev.minibrain.agent.open-windows"])])
+        XCTAssertTrue(adapter.liveItems.isEmpty)
+        XCTAssertEqual(scheduler.pendingTimerCount, 0)
+        XCTAssertNil(manager.spotlightObserver)
+        windows.forEach { $0.applyCoherentWindowTitle() }
+        await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
+        XCTAssertEqual(adapter.operations.count, 1, "Nothing is read or written while it is off")
+
+        let replacement = SpotlightWindowIndexer(
+            windowStatesManager: manager,
+            adapter: adapter,
+            scheduler: scheduler,
+            deletionRegistry: deletionRegistry,
+            notificationCenter: NotificationCenter(),
+            workspaceNotificationCenter: NotificationCenter(),
+            domainIdentifier: "dev.minibrain.agent.open-windows"
+        )
+        replacement.start()
+        await SpotlightTestHelpers.advanceAndDrain(indexer: replacement, scheduler: scheduler)
+        XCTAssertEqual(Set(adapter.liveItems.keys), indexed)
+
+        replacement.freezeForTermination()
         await SpotlightTestHelpers.tearDown(manager: manager, windows: windows)
+    }
+
+    func testSwitchingBackOnWaitsForTheOldRemoval() async {
+        let manager = SpotlightTestHelpers.makeManager()
+        manager.restoreCoordinator.disable()
+        let scheduler = ManualSpotlightWindowScheduler()
+        let adapter = RecordingSpotlightIndexAdapter()
+        let registered = SpotlightTestHelpers.registerEligibleWindow(
+            manager: manager, workspace: WorkspaceModel(name: "Core", repoPaths: [])
+        )
+        func makeIndexer() -> SpotlightWindowIndexer {
+            SpotlightWindowIndexer(
+                windowStatesManager: manager, adapter: adapter, scheduler: scheduler,
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+                notificationCenter: NotificationCenter(), workspaceNotificationCenter: NotificationCenter(),
+                domainIdentifier: "dev.minibrain.agent.open-windows"
+            )
+        }
+        let first = makeIndexer()
+        first.start()
+        await SpotlightTestHelpers.advanceAndDrain(indexer: first, scheduler: scheduler)
+        XCTAssertEqual(adapter.liveItems.count, 1)
+
+        adapter.resetLog()
+        adapter.holdAllOperations = true
+        let removal = first.stop()
+        let held = await adapter.waitForHeldOperation()
+        let second = makeIndexer()
+        second.start(after: removal)
+        await SpotlightTestHelpers.settleAsync()
+        XCTAssertEqual(adapter.operations.count, 1, "The new indexer must not write while the old removal is under way")
+
+        adapter.holdAllOperations = false
+        held.resume()
+        await SpotlightTestHelpers.advanceAndDrain(indexer: second, scheduler: scheduler)
+        XCTAssertEqual(adapter.liveItems.count, 1)
+        second.freezeForTermination()
+        await SpotlightTestHelpers.tearDown(manager: manager, windows: [registered.state])
+    }
+
+    func testOnlyThePackagedAppIndexes() {
+        let app = URL(fileURLWithPath: "/Applications/Minibrain.app"), tool = URL(fileURLWithPath: "/tmp/RepoPrompt")
+        XCTAssertTrue(SpotlightWindowIndexer.isAvailable(bundleURL: app, isUnitTest: false))
+        XCTAssertFalse(SpotlightWindowIndexer.isAvailable(bundleURL: tool, isUnitTest: false))
+        XCTAssertFalse(SpotlightWindowIndexer.isAvailable(bundleURL: app, isUnitTest: true))
     }
 
     func testLifecycleConflictsWritersRekeyAndDeletionRollbackCommit() async throws {
@@ -2344,17 +2408,9 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
 
-        // Late presentation: registered with presented == nil is not indexed yet.
-        let first = SpotlightTestHelpers.registerEligibleWindow(
-            manager: manager, workspace: workspace, presented: false
-        )
-
+        // The first window is indexed with its uncontested cold tab.
+        let first = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: workspace)
         indexer.start()
-        await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
-        XCTAssertTrue(adapter.liveItems.isEmpty, "Unpresented window must not be indexed")
-
-        // Presenting first window indexes it and its uncontested cold tab.
-        first.host.test_setPresented(first.state)
         await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
         let firstWindowKey = SpotlightWindowItemID.window(sceneID: first.state.sceneID, workspaceID: workspace.id).rawValue
         let firstAgentKey = SpotlightWindowItemID.agent(
@@ -2364,7 +2420,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
 
         // Opening a second window on the same workspace makes the cold tab contested -> agent suppressed!
         let second = SpotlightTestHelpers.registerEligibleWindow(
-            manager: manager, workspace: workspace, presented: true
+            manager: manager, workspace: workspace
         )
         await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
         let secondWindowKey = SpotlightWindowItemID.window(sceneID: second.state.sceneID, workspaceID: workspace.id).rawValue
@@ -3345,7 +3401,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         XCTAssertFalse(AppDelegate.handleSpotlightUserActivity(missingID, router: router))
 
         let malformed = NSUserActivity(activityType: CSSearchableItemActionType)
-        malformed.userInfo = [CSSearchableItemActivityIdentifier: "rpce.spotlight.v1.w.not-a-uuid"]
+        malformed.userInfo = [CSSearchableItemActivityIdentifier: "\(SpotlightWindowItemID.prefix)w.not-a-uuid"]
         XCTAssertFalse(AppDelegate.handleSpotlightUserActivity(malformed, router: router))
 
         XCTAssertTrue(revealed.isEmpty)

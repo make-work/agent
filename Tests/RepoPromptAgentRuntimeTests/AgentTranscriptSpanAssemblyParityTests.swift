@@ -139,6 +139,30 @@
             XCTAssertEqual(classified, try [XCTUnwrap(next.turns.last?.id)])
         }
 
+        func testIncrementalUpdateReusesRowsBeforeTheChangeAndMatchesAFullImport() throws {
+            let items = try XCTUnwrap(cases().first { $0.name == "tools_running" }).items
+            for changed in [3, 6, 11, items.count - 1] {
+                var prior = AgentTranscriptIO.buildTranscript(from: items, terminalState: .running)
+                var edited = items
+                edited[changed].text = "Changed row"
+                func update() throws -> AgentTranscript {
+                    try XCTUnwrap(AgentTranscriptIO.incrementallyUpdatedTranscriptForFinalTurn(
+                        existingTranscript: prior, items: edited, earliestChangedIndex: changed,
+                        terminalState: .running, nextSequenceIndex: items.count
+                    ))
+                }
+                let full = AgentTranscriptIO.buildTranscript(from: edited, terminalState: .running)
+                XCTAssertEqual(try update().allActivities, full.allActivities, "changed row \(changed)")
+
+                // Mark every imported row. Only rows before the change may keep the mark.
+                for index in prior.turns[0].responseSpans[0].activities.indices {
+                    prior.turns[0].responseSpans[0].activities[index].text = "Already imported"
+                }
+                let reused = try update().allActivities.filter { $0.text == "Already imported" }
+                XCTAssertEqual(reused.map(\.id), items[1 ..< changed].map(\.id), "changed row \(changed)")
+            }
+        }
+
         func testFreshImportsInvalidateRevisionCachesAndStableSnapshotsReuseThem() throws {
             let fixture = try XCTUnwrap(cases().first { $0.name == "terminal_completed" })
             var rebuilds: [UUID] = []

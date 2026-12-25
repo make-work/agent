@@ -93,8 +93,6 @@ struct RepoPromptSwiftUIApp: App {
         // Start decoding the canonical MCP tool catalog early, off the main thread.
         MCPCanonicalToolSchemaCache.startPreparing()
 
-        SentryTelemetryBootstrap.start()
-
         AgentSessionDataServiceAppIntegration.installHooks()
         AgentSessionDataService.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
         AgentSessionDataService.shared.installPerfRecorder(AppAgentModePerfRecorder())
@@ -109,7 +107,6 @@ struct RepoPromptSwiftUIApp: App {
             flushStdout: true
         )
         Task.detached {
-            SentryTelemetryBootstrap.addBreadcrumb(.appLifecycle, action: .appInitialized)
             ProcessDebugLogging.log(
                 prefix: "MCPStartup",
                 "RepoPromptApp.init start task running",
@@ -121,7 +118,6 @@ struct RepoPromptSwiftUIApp: App {
                 await ServerNetworkManager.shared.installExecutionDiagnosticsSink(AppMCPToolExecutionEventSink())
                 await ServerNetworkManager.shared.installPhaseRecorderFactory(AppMCPToolExecutionHandlerPhaseRecorderFactory())
                 try await ServerController.shared.startServer()
-                SentryTelemetryBootstrap.addBreadcrumb(.mcpBootstrap, action: .mcpServerStarted)
             } catch {
                 ProcessDebugLogging.log(
                     prefix: "MCPStartup",
@@ -184,7 +180,7 @@ struct RepoPromptSwiftUIApp: App {
 
             // macOS standard "Settings…" (⌘,) menu item
             AppSettingsCommands()
-            OperatorPresenceCommands()
+            OperatorPresenceCommands(presence: windowStatesManager.operatorPresenceIndex)
 
             // ➜ New File-menu commands (Save Workspace / Exit Workspace)
             WorkspaceCommands(windowStatesManager: windowStatesManager)
@@ -196,14 +192,6 @@ struct RepoPromptSwiftUIApp: App {
                     .environmentObject(versionManager)
             }
         }
-
-        Window("Command Center", id: "command-center") {
-            CommandCenterSceneRootView(fontScale: fontScale)
-        }
-        .handlesExternalEvents(matching: [])
-        .defaultSize(width: 1050, height: 700)
-        // WindowMenuCommands supplies the remappable menu entry.
-        .commandsRemoved()
     }
 }
 
@@ -220,16 +208,16 @@ private struct AppSettingsCommands: Commands {
 }
 
 private struct OperatorPresenceCommands: Commands {
-    @AppStorage(SettingKeys.agentModeOperatorPresenceEnabled) private var isEnabled = false
+    @ObservedObject var presence: OperatorPresenceCoordinator
     /// Redraws the hints when an assignment changes.
     @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     var body: some Commands {
         CommandGroup(after: .appSettings) {
-            if isEnabled {
+            if presence.isActive {
                 Menu("Operator Presence") {
-                    Button(OperatorPresenceShortcut.title("I'm Back", .here)) { WindowStatesManager.shared.operatorPresenceIndex.perform(.here) }
-                    Button(OperatorPresenceShortcut.title("I'm Away", .away)) { WindowStatesManager.shared.operatorPresenceIndex.perform(.away) }
+                    Button(OperatorPresenceShortcut.title("I'm Back", .here)) { presence.perform(.here) }
+                    Button(OperatorPresenceShortcut.title("I'm Away", .away)) { presence.perform(.away) }
                 }
             }
         }
@@ -245,18 +233,6 @@ private struct CloseWindowCommands: Commands {
                 NSApplication.shared.keyWindow?.performClose(nil)
             }
         }
-    }
-}
-
-private struct CommandCenterSceneRootView: View {
-    @ObservedObject var fontScale: FontScaleManager
-
-    var body: some View {
-        CommandCenterRootView()
-            .background { WindowAccessor { $0?.isRestorable = false } }
-            .environmentObject(fontScale)
-            .environment(\.font, fontScale.preset.font)
-            .handlesExternalEvents(preferring: [], allowing: [])
     }
 }
 

@@ -1223,6 +1223,8 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         let previousAutoStart = preferences.mcpAutoStart()
         preferences.setMCPAutoStart(false, commit: false)
         defer { preferences.setMCPAutoStart(previousAutoStart, commit: false) }
+        preferences.setFeatures([.history: true])
+        defer { preferences.setFeatures([.history: false]) }
         let listener = SavedHostListenerProbe()
         let transport = MCPService(
             controller: ServerController(), hostBootstrapOperation: {},
@@ -1442,7 +1444,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         XCTAssertEqual(launchedWriter.session.parentSessionID, fixture.sessionID)
                         XCTAssertEqual(launchedWriter.session.mcpControlContext?.taskLabelKind, .engineer)
                         let control = try XCTUnwrap(launchedHost.retainedControlRegistration)
-                        XCTAssertTrue(launchedWriter.isRetainedTranscriptSource)
                         let reader = AgentRunningSessionTranscript(writer: launchedWriter, title: "Engineer", selectionIsCurrent: { true })
                         let (childReceipt, childConnectionID) = try await connectChild(launchedHost, writer: launchedWriter)
                         try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID, registration: childReceipt)
@@ -1512,8 +1513,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertTrue(read.objectValue?["content"]?.stringValue?.contains("savedHostNeedle") == true, "\(read)")
                     let autoSelected = try await invoke("get_file_tree", ["mode": .string("selected")])
                     XCTAssertTrue(autoSelected.objectValue?["tree"]?.stringValue?.contains("Witness.swift") == true, "\(autoSelected)")
-                    let structure = try await invoke("get_code_structure", ["paths": .array([.string(file.path)])])
-                    XCTAssertTrue(String(describing: structure).contains("Witness.swift"), "\(structure)")
                     try await verifyPlanScaffold(root: root) { try await invoke($0, $1) }
                     let reviewExport = try await verifyIndependentContextBuilder(host: host, settings: settings, workspace: workspace, witness: file, transport: oracleTransport, parent: parentEndpoint) { try await invoke($0, $1) }
                     let oracleModel = AIModel.gpt54Mini.rawValue
@@ -1798,9 +1797,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let modelID = AgentModelSelectionID(agentRaw: "openCode", modelRaw: "model-a").rawValue
                     let beforeWorkflowRefusal = try await spawn.canonicalSnapshot()
                     let providerChecksBeforeRefusal = provider.supportCallCount
-                    var routingDecisions = 0
-                    AgentRunHostAdmission.test_didRequestStartRouting = { routingDecisions += 1 }
-                    defer { AgentRunHostAdmission.test_didRequestStartRouting = nil }
                     for targetTab in [nil, unparented.id] {
                         var args: [String: Value] = [
                             "op": .string("start"), "message": .string("Refactor"),
@@ -1826,7 +1822,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     } catch let MCPError.invalidRequest(message) {
                         XCTAssertTrue(message?.contains("prompt") == true)
                     }
-                    XCTAssertEqual(routingDecisions, 0)
                     XCTAssertEqual(provider.supportCallCount, providerChecksBeforeRefusal)
                     let worktreesAfterRefusal = try await invoke("manage_worktree", ["op": .string("list")])
                     XCTAssertEqual(worktreesAfterRefusal.objectValue?["total_count"], worktrees.objectValue?["total_count"])
@@ -1942,9 +1937,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let childPrompt = try XCTUnwrap(childPromptContext)
                     XCTAssertTrue(childPrompt.sessionPolicy.isParented)
                     if manuallyAddedWorktree != nil { XCTAssertEqual(childPrompt.sessionPolicy.role, .direct) }
-                    XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == "rp-build" })
-                    XCTAssertFalse(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == "rp-refactor" })
-                    XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: "rp-refactor", arguments: nil, agent: childPrompt))
+                    XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == RepoPromptWorkflowID.build.commandName })
+                    XCTAssertFalse(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == RepoPromptWorkflowID.refactor.commandName })
+                    XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: RepoPromptWorkflowID.refactor.commandName, arguments: nil, agent: childPrompt))
                     let reference = Value.string(launchedID.uuidString)
                     let polled = try await invoke(MCPWindowToolName.agentRun, ["op": .string("poll"), "session_id": reference])
                     XCTAssertEqual(polled.objectValue?["session_id"], reference)
@@ -2943,6 +2938,25 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         XCTAssertEqual(f.payloadReads, 1)
     }
 
+    func testChatOfASwitchedOffProviderLoadsAndSavesItsOwnAgentAndModel() async throws {
+        defer { GlobalSettingsStore.shared.setFeatures([.cursor: true, .devin: true, .compatibleBackends: true]) }
+        GlobalSettingsStore.shared.setFeatures([.cursor: false, .devin: false, .compatibleBackends: false])
+        for agent in [AgentProviderKind.cursor, .devin, .claudeCodeGLM] {
+            let f = Fixture()
+            defer { f.cleanUp() }
+            f.selection = { AgentSessionHydrationRuntime.selection(for: $0, availability: .current, codexDynamicModels: nil) }
+            try await f.save(agentKind: agent.rawValue, agentModel: "retired-model")
+
+            let session = try await f.load().get().writer.session
+            XCTAssertEqual(session.selectedAgent, agent)
+            XCTAssertEqual(session.selectedModelRaw, "retired-model", agent.rawValue)
+            var saved = AgentSession(name: "Saved again")
+            AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: saved.name, payload: &saved)
+            XCTAssertEqual(saved.agentKind, agent.rawValue)
+            XCTAssertEqual(saved.agentModel, "retired-model", agent.rawValue)
+        }
+    }
+
     func testStashedHistoricalCarrierLoadsWithoutChangingPresentation() async throws {
         let f = Fixture()
         defer { f.cleanUp() }
@@ -3240,6 +3254,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         var payloadReads = 0
         var beforePayload: ((AgentSessionHydrationRequest) async throws -> Void)?
         var afterPayload: (() -> Void)?
+        var selection: (AgentSessionHydrationPayload) -> AgentSessionHydrationRuntime.Selection = {
+            .init(agent: $0.normalizedSelection.agent, modelRaw: $0.normalizedSelection.modelRaw, explicitReasoningEffortRaw: nil)
+        }
 
         init() {
             var workspace = WorkspaceModel(name: "Canonical catalog", repoPaths: [], customStoragePath: root)
@@ -3280,7 +3297,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         target.carrier(in: placement.workspace) == target.tab
                     }, validateCanonicalTarget: validateCanonicalTarget
                 ), storage: storage,
-                selection: { .init(agent: $0.normalizedSelection.agent, modelRaw: $0.normalizedSelection.modelRaw, explicitReasoningEffortRaw: nil) },
+                selection: { [self] in selection($0) },
                 codexPolicy: { _ in .init(options: [], defaultEffort: nil, lastUsed: nil) },
                 isStillAuthorized: { [self] in authorized }, originalColdWriter: originalColdWriter,
                 readRecord: { [service] in try await service.metadataRecordForSessionID($0, for: $1) },

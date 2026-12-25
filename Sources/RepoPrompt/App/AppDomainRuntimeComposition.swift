@@ -1,12 +1,9 @@
-import Combine
 import Foundation
+import os
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
-#if DEBUG
-    import os
-#endif
 import RepoPromptDomainRuntime
 
 private enum AppDomainRuntimeMetrics {
@@ -53,7 +50,7 @@ final class AppDomainRuntimeComposition: Sendable {
 
     /// A weak receipt index, not host retention or routing authority. Every resolution checks
     /// the canonical domain generation; resource teardown removes only its own exact entry.
-    @MainActor var independentRouteOwners: [ObjectIdentifier: [Int: WeakRouteResources]] = [:]
+    let independentRouteOwners = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: [Int: WeakRouteResources]]())
 
     /// Process-owned lightweight workspace catalog stores keyed by `MCPDomainRuntime.identity.runtimeID`.
     /// All windows bound to the same runtime share a single `WorkspaceCatalogStore`.
@@ -63,11 +60,13 @@ final class AppDomainRuntimeComposition: Sendable {
     /// Process-owned active workspace runtime registries keyed by `MCPDomainRuntime.identity.runtimeID`.
     /// All windows and headless/agent hosts bound to the same runtime share one `WorkspaceRuntimeRegistry`.
     @MainActor private var workspaceRuntimeRegistriesByRuntimeID: [UUID: WorkspaceRuntimeRegistry] = [:]
-    @MainActor private var codeMapSubscriptions: [UUID: AnyCancellable] = [:]
     @MainActor private var workspaceRuntimeRegistryShutdownHookIDsByRuntimeID: [UUID: UUID] = [:]
 
     /// Compare-only record of saved session placements. Nothing may route or link through it.
     @MainActor private(set) lazy var sessionLinkPlacementIndex = SessionLinkPlacementIndex()
+
+    /// Skill lists shared by every window and background chat. Entries live only while one uses them.
+    @MainActor private(set) lazy var skillCatalogEntries = AgentSkillCatalog.Entries()
 
     @MainActor
     func workspaceCatalogStore(for targetRuntime: MCPDomainRuntime? = nil) -> WorkspaceCatalogStore {
@@ -94,35 +93,21 @@ final class AppDomainRuntimeComposition: Sendable {
 
     @MainActor
     func workspaceRuntimeRegistry(
-        for targetRuntime: MCPDomainRuntime? = nil,
-        settingsStore: GlobalSettingsStore? = nil
+        for targetRuntime: MCPDomainRuntime? = nil
     ) -> WorkspaceRuntimeRegistry {
         let resolvedRuntime = targetRuntime ?? runtime
         let runtimeID = resolvedRuntime.identity.runtimeID
         if let existing = workspaceRuntimeRegistriesByRuntimeID[runtimeID] {
             return existing
         }
-        let resolvedSettings = settingsStore ?? .shared
         let registry = WorkspaceRuntimeRegistry(
             domainRegistry: resolvedRuntime.workspaceRuntimeRegistry,
-            makeFileContextStore: {
-                AgentHostWorkspaceResources.makeFiles(
-                    codeMapSettings: resolvedSettings.codeMapSettingsSnapshot()
-                )
-            }
+            makeFileContextStore: { AgentHostWorkspaceResources.makeFiles() }
         )
         workspaceRuntimeRegistriesByRuntimeID[runtimeID] = registry
-        codeMapSubscriptions[runtimeID] = resolvedSettings.$codeMapsGloballyDisabled
-            .combineLatest(resolvedSettings.$nonGitCodeMapsEnabled)
-            .dropFirst()
-            .sink { [weak registry, weak resolvedSettings] _ in
-                guard let registry, let snapshot = resolvedSettings?.codeMapSettingsSnapshot() else { return }
-                Task { await registry.applyCodeMapSettings(snapshot) }
-            }
         let hookID = resolvedRuntime.registerShutdownHook { @MainActor [weak self, weak registry] in
             guard let self, let registry, workspaceRuntimeRegistriesByRuntimeID[runtimeID] === registry else { return }
             workspaceRuntimeRegistryShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID)
-            codeMapSubscriptions.removeValue(forKey: runtimeID)?.cancel()
             workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtimeID)
             await registry.shutdown()
         }
@@ -193,7 +178,6 @@ final class AppDomainRuntimeComposition: Sendable {
                     if let hookID = self.workspaceRuntimeRegistryShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID) {
                         runtime.unregisterShutdownHook(hookID)
                     }
-                    self.codeMapSubscriptions.removeValue(forKey: runtimeID)?.cancel()
                     registryToShutDown = self.workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtimeID)
                 }
                 self.testRuntime.withLock { slot in

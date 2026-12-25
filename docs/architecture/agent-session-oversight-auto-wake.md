@@ -53,12 +53,17 @@ runtime. Switching another chat, unstashing or closing the source window does no
 run or discard a live-consent link. A closing window transfers the exact witness to the already-bound
 private owner. Its live API-settings subscriptions are process-leased until the final managed owner
 settles; window close cannot tear down that shared source prematurely. An idle user visit settles
-its payload before handing off to the visible binding. When the sidebar or Overseer opens a lane
-whose run belongs to another runtime, the window displays a read-only transcript from that exact
-writer. The Overseer can open a running historical session even when its carrier displays a
-different chat. The reader observes streaming and settled transcript values without attaching a
-command presenter, switching carriers, or requesting retirement. Routes that require the
-interactive binding can still defer a handoff until the current runtime settles.
+its payload before handing off to the visible binding. When the sidebar or Overseer opens an active
+carrier in the current workspace, a live child or a saved session on an independent host opens
+in the Agent pane. The pane reads transcript values and routes text, Stop and pending questions
+through the exact writer. It never attaches another command presenter. Delegation approvals
+remain with the requesting window. Historical, stashed and cross-workspace reads can show a
+read-only transcript with the provider, model and effort.
+
+After a retained run settles and releases control, a visible reader can retire the old host
+through the existing visit transaction. It resolves the selection again after release. A peer
+that acquired the session remains its only writer. Window-local text follows the exact workspace,
+tab and session through that change. Local restoration merges it with the hydrated composer.
 
 Two windows may open the same workspace. A saved tab is evidence of a session binding.
 Only the current writer for that binding can own provider dispatch, persistence, approvals and
@@ -563,20 +568,38 @@ failure still refuses or uses the existing bounded route recovery. Unknown, abse
 are not route failures and never trigger send-time controller recycling.
 
 The one permitted wait is on the route token itself, and only for a Claude controller the same send
-just launched (a fresh start after an app restart, or a recovery replacement): its `repoprompt-mcp`
-child may not yet have connected, passed the PID gate and admission, and committed the run mapping.
+just launched (a fresh start after an app restart, or a recovery replacement) or for steering a turn
+that is already running: the `repoprompt-mcp` child may not yet have connected, passed the PID gate and
+admission, and committed the run mapping.
 `ServerNetworkManager.awaitAuthoritativeRunCatalogRouteToken` re-runs the strict token query, waking
 on a per-run route-change pulse (route commit, run mapping, cleanup/revoke) with a short poll as
 backstop; it never consults catalogs or the weaker `MCPRoutingWaiter` routed flag. The wait is bounded
 (about 10 s per controller, 15 s per send), abandoned as soon as the send's intent or controller
-ownership is lost, and a timed-out wait recycles at most once. A reused controller with a missing
-route still recycles immediately, and steering still fails closed with no wait and no recycle. Every
+ownership is lost or the last outbound link is removed, and a timed-out wait recycles at most once. An
+ordinary turn on a reused controller with a missing route still recycles immediately. Steering never
+recycles: when its wait runs out it is refused and its text and files go back to the sender. A steer
+waits while it is still queued and before anything is interrupted for it, so Stop returns it and a
+shutdown saves it. A steer
+queued while the turn's own first message is still unsent stays in the existing steering queue until
+that message is settled, so it cannot overtake it. Its delivery is chosen again at that point, before it
+claims the turn, and Claude is asked once more just before an interrupt: a steer queued before Claude
+reported cooperative support must not interrupt the turn or cancel its approvals. Without that support
+a steer still interrupts, but never past an approval that appeared after it was typed: it waits in the
+same queue until that approval is settled. Each wait that runs out logs one `route-unavailable` line with a fixed reason code, steering or first send, hashed IDs and the time waited. Every
 route-recovery recycle re-arms the run's one-shot admission policy through the run's bootstrap lease
 (`MCPBootstrapLease.reinstallPolicyForReplacementProcess`), because the retired process's child
 consumed the original. When an initial run send is still refused (`[route:*]`, nothing dispatched),
-only the exact user row identified by its submission producer is withdrawn and its text restored to an
-empty composer, as Codex already does. Rowless Auto-wake and maintenance starts never infer a rollback
+only the exact user row identified by its submission producer is withdrawn and its text and files
+restored together to an empty composer, as Codex already does. If the composer already holds newer text
+or files, the row keeps its own files and the newer draft is left alone. When messages waiting behind
+it are returned too, it goes back with them, on top. Text typed in another window returns to that
+window. Rowless Auto-wake and maintenance starts never infer a rollback
 row from transcript history, even if the last historical user row is unanswered.
+
+A Claude run without outbound links needs no route, but an ordinary turn still replaces a kept process
+that has lost its route while the server is running and enabled, because that process would run the turn
+without tools. This happens at most once per send and never waits for a route. The send is refused
+(`[route:unavailable]`) only when the old registration is used up and no new one could be installed.
 
 Prompt carry and wake admission read exact published membership and the claim epoch, not catalog
 freshness. Required rendered content, current authority, budget and provider acceptance still own

@@ -140,7 +140,11 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         let root = try RepoRoot.url()
         let snapshotURL = root.appendingPathComponent("docs/spec/mcp-domain-canonical-tool-definitions.generated.json")
         let updateMarker = root.appendingPathComponent(".build/update-mcp-domain-schema-review-snapshot")
-        let generated = try MCPDomainCanonicalToolDefinitions.reviewSnapshotData()
+        // The review file names RepoPrompt CE's worktree folder, the only text that differs between products.
+        let ownFolder = MCPFilesystemIdentity.current.worktreeContainerDirectoryName
+        let reviewFolder = MCPFilesystemIdentity.repoPromptCE(.release).worktreeContainerDirectoryName
+        let definitions = try XCTUnwrap(String(data: MCPDomainCanonicalToolDefinitions.reviewSnapshotData(), encoding: .utf8))
+        let generated = Data(definitions.replacingOccurrences(of: ownFolder, with: reviewFolder).utf8)
         if FileManager.default.fileExists(atPath: updateMarker.path) {
             try generated.write(to: snapshotURL, options: .atomic)
             try FileManager.default.removeItem(at: updateMarker)
@@ -790,8 +794,28 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: marker), original)
     }
 
+    func testFeatureKeysWithdrawToolsFromAnOpenConnection() async throws {
+        let fixture = try await makeHeadlessWorktreeFixture()
+        for (tool, key, message) in [
+            ("context_builder", "features.context_builder", "Context Builder is turned off. Set features.context_builder to true to turn it on."),
+            ("history", "features.history", "Session history is turned off. Set features.history to true to turn it on.")
+        ] {
+            for isOn in [true, false, true] {
+                _ = try await fixture.settings.set(key: key, value: .bool(isOn))
+                let names = try await fixture.client.listTools().tools.map(\.name)
+                XCTAssertEqual(names.count(where: { $0 == tool }), isOn ? 1 : 0, tool)
+                XCTAssertTrue(names.contains("git"))
+                // Neither call starts work without arguments.
+                let outcome = try await Self.callTool(fixture.client, name: tool, arguments: [:])
+                if !isOn { XCTAssertTrue(outcome.isError, outcome.text) }
+                XCTAssertEqual(outcome.text.contains(message), !isOn, outcome.text)
+            }
+        }
+    }
+
     private struct HeadlessWorktreeFixture {
         let client: Client
+        let settings: DomainDirectSettingsStore
         let linkedWorktree: URL
         let loadedRoot: URL
     }
@@ -840,7 +864,7 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         let client = Client(name: "Headless worktree client", version: "1")
         _ = try await client.connect(transport: transports.client)
         addTeardownBlock { await client.disconnect() }
-        return HeadlessWorktreeFixture(client: client, linkedWorktree: linked, loadedRoot: loadedRoot)
+        return HeadlessWorktreeFixture(client: client, settings: prepared.settingsStore, linkedWorktree: linked, loadedRoot: loadedRoot)
     }
 
     /// Normalizes both wire shapes: an `isError` tool result and a thrown JSON-RPC error.

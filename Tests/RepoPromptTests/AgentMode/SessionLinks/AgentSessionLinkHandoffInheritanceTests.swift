@@ -196,7 +196,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertFalse(vm.ui.composer.props.areModelControlsDisabled)
                     let makeInput: (Binding<Bool>) -> AgentInputBar = { resetTrigger in AgentInputBar(
                         agentModeVM: vm, composerUI: vm.ui.composer, statusPillsUI: vm.ui.statusPills,
-                        openContextDrawerFiles: {}, oracleViewModel: fixture.window.oracleViewModel,
+                        oracleViewModel: fixture.window.oracleViewModel,
                         promptManager: fixture.window.promptManager, workspaceSearchService: fixture.window.workspaceSearchService,
                         selectionCoordinator: fixture.window.selectionCoordinator, runtimeVM: AgentRuntimeSidebarViewModel(),
                         windowID: fixture.window.windowID, currentTabID: session.tabID,
@@ -360,7 +360,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertNil(vm.sessions[session.tabID])
                 let input = AgentInputBar(
                     agentModeVM: vm, composerUI: vm.ui.composer, statusPillsUI: vm.ui.statusPills,
-                    openContextDrawerFiles: {}, oracleViewModel: fixture.window.oracleViewModel,
+                    oracleViewModel: fixture.window.oracleViewModel,
                     promptManager: fixture.window.promptManager, workspaceSearchService: fixture.window.workspaceSearchService,
                     selectionCoordinator: fixture.window.selectionCoordinator, runtimeVM: AgentRuntimeSidebarViewModel(),
                     windowID: fixture.window.windowID, currentTabID: session.tabID,
@@ -469,12 +469,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 vm.storeDraftText(for: session.tabID, previousDraft)
                 vm.syncComposerUIState()
             }
-            let settings = GlobalSettingsStore.shared
-            let previousGate = settings.experimentalCommandCenter()
-            settings.setExperimentalCommandCenter(true, commit: false)
-            defer { settings.setExperimentalCommandCenter(previousGate, commit: false) }
-            let draft = CommandCenterComposerModel()
-            defer { draft.stop() }
             do {
                 // Use the same canonical fake availability as the native Send fixture, not
                 // a disconnected-provider projection that hides the real footer controls.
@@ -492,35 +486,19 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let hosted: (Binding<Bool>) -> AgentInputBar = { reset in
                     AgentInputBar(
                         agentModeVM: vm, composerUI: ui, statusPillsUI: pills,
-                        openContextDrawerFiles: {}, oracleViewModel: fixture.window.oracleViewModel,
+                        oracleViewModel: fixture.window.oracleViewModel,
                         promptManager: fixture.window.promptManager, workspaceSearchService: fixture.window.workspaceSearchService,
                         selectionCoordinator: fixture.window.selectionCoordinator, runtimeVM: vm.ui.runtimeMetrics.runtimeVM,
                         windowID: fixture.window.windowID, currentTabID: session.tabID, subject: subject,
                         actionsOverride: AgentComposerActions.make(vm: vm, subject: subject, composerUI: ui, windowID: fixture.window.windowID),
-                        projectChip: AnyView(AgentWorkspaceContextPill(title: "Fixture project", systemImage: "folder", action: {})),
-                        resetTextFieldTrigger: reset, composerBottomInset: .constant(0), transcriptBottomClearance: .constant(0)
-                    )
-                }
-                draft.start()
-                draft.newDraft(projectID: nil, selection: .init(role: .pair, agentRaw: session.selectedAgent.rawValue, modelRaw: session.selectedModelRaw, reasoningEffortRaw: session.selectedReasoningEffortRaw, modelParameterSelections: session.acpModelParameterSelections))
-                draft.storeLocalDraftText(sampleText)
-                let unbound: (Binding<Bool>) -> AgentInputBar = { reset in
-                    AgentInputBar(
-                        agentModeVM: vm, composerUI: draft.composerUI, statusPillsUI: draft.statusPillsUI,
-                        openContextDrawerFiles: {}, oracleViewModel: nil, promptManager: nil,
-                        workspaceSearchService: nil, selectionCoordinator: nil, runtimeVM: nil,
-                        windowID: fixture.window.windowID, currentTabID: draft.presentationID,
-                        subject: draft.subject, actionsOverride: draft.actions(),
-                        projectChip: AnyView(CommandCenterProjectPicker(projects: [], selectedID: nil, selectedName: nil, recentID: nil, isDisabled: { _ in false }, choose: draft.chooseProject, openFolder: {})),
-                        selectWorkflowOverride: draft.selectWorkflow,
+                        projectChip: AnyView(Text("Fixture project")),
                         resetTextFieldTrigger: reset, composerBottomInset: .constant(0), transcriptBottomClearance: .constant(0)
                     )
                 }
                 for width in [CGFloat(900), CGFloat(1710)] {
                     let suffix = "-\(Int(width))"
                     try await writeComposerBitmap(name: "regular" + suffix, width: width, content: PickerResetBacking(content: regular), directory: directory)
-                    try await writeComposerBitmap(name: "cc-hosted" + suffix, width: width, content: PickerResetBacking(content: hosted), directory: directory)
-                    try await writeComposerBitmap(name: "cc-unbound" + suffix, width: width, content: PickerResetBacking(content: unbound), directory: directory)
+                    try await writeComposerBitmap(name: "hosted" + suffix, width: width, content: PickerResetBacking(content: hosted), directory: directory)
                 }
                 XCTAssertEqual(Set(vm.sessions.keys), heldSessions, "Capturing presentation must never materialize a session or another writer")
             } catch {
@@ -944,37 +922,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testRepromptRewriteAndAuditSurvivePendingProviderSwitch() async throws {
-            try await withFixture { fixture in
-                let vm = fixture.viewModel
-                let session = fixture.sourceSession
-                session.selectedAgent = .openCode
-                session.selectedModelRaw = "unknown-window"
-                try installSwitch(fixture)
-                let original = "Original request"
-                let approved = "Reviewed replacement brief"
-                vm.storeDraftText(for: session.tabID, approved)
-                let claim = try composerClaim(fixture, text: approved)
-                vm.repromptDispatchOriginals[claim.attempt.id] = original
-                vm.repromptDispatchTexts[claim.attempt.id] = approved
-                vm.repromptAudits[claim.attempt.id] = .init(outcome: .approved)
-                vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("reprompt-switch.json") }
-                var dispatched: String?
-                vm.test_providerSwitchStart = { _, user, _ in dispatched = user }
-
-                let result = await vm.executeComposerSubmitAttempt(text: approved, claim: claim)
-                XCTAssertEqual(result, .submitted)
-                try await AsyncTestWait.waitUntil("rewritten switched turn dispatches") { dispatched != nil }
-                let sent = try XCTUnwrap(dispatched)
-                XCTAssertTrue(sent.contains(approved))
-                XCTAssertFalse(sent.contains(original))
-                XCTAssertEqual(session.items.last(where: { $0.kind == .user })?.text, approved)
-                XCTAssertEqual(session.automationTurnAudit.last?.reprompt?.outcome, .approved)
-                XCTAssertNil(session.activeComposerSubmitAttempt)
-            }
-        }
-
-        func testProviderSwitchHandoverAugmentationHonorsLiteralRepromptText() async throws {
+        func testProviderSwitchHandoverKeepsLiteralSkillText() async throws {
             try await withFixture { fixture in
                 let vm = fixture.viewModel
                 let session = fixture.sourceSession
@@ -982,7 +930,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 session.selectedModelRaw = "unknown-window"
                 let directory = fixture.rootURL.appendingPathComponent(".agents/skills/literal", isDirectory: true)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                let skillBody = "SKILL_EXPANSION_MUST_NOT_REPLACE_REPROMPT"
+                let skillBody = "SKILL_EXPANSION_MUST_NOT_REPLACE_LITERAL_TEXT"
                 try "---\nname: literal\ndescription: Fixture\n---\n\(skillBody)".write(to: directory.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
                 try installSwitch(fixture)
                 let approved = "/literal reviewed brief"
@@ -991,7 +939,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertTrue(expanded.augmentedInput.contains(skillBody), "Control must exercise real skill expansion")
 
                 guard case let .success(literal) = await vm.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: approved, skipsSlashExpansion: true),
-                      let literal else { return XCTFail("Literal re-prompt input must be admitted") }
+                      let literal else { return XCTFail("Literal input must be admitted") }
                 XCTAssertTrue(literal.augmentedInput.contains(approved))
                 XCTAssertFalse(literal.augmentedInput.contains(skillBody))
                 vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("literal-switch.json") }
@@ -6767,6 +6715,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
     #endif
 
     private func withFixture(computerUseReady: Bool = false, sourceAutoEditEnabled: Bool = false, isolatedRepository: Bool = false, _ body: (Fixture) async throws -> Void) async throws {
+        GlobalSettingsStore.shared.setFeatures([.history: true])
+        defer { GlobalSettingsStore.shared.setFeatures([.history: false]) }
         let fixture = try await makeFixture(computerUseReady: computerUseReady, sourceAutoEditEnabled: sourceAutoEditEnabled, isolatedRepository: isolatedRepository)
         do {
             try await body(fixture)
@@ -6869,8 +6819,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             let viewModel = window.agentModeViewModel
             let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsDomain))
             let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: rootURL.appendingPathComponent("settings.json")))
-            settings.setAutoEffortEnabled(false)
-            settings.setUsageBalancingEnabled(false)
             viewModel.modelRouterSettingsStore = settings
             let sourceSession = await viewModel.ensureSessionReady(tabID: sourceTabID)
             XCTAssertEqual(sourceSession.activeAgentSessionID, sourceSessionID)

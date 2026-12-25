@@ -21,10 +21,6 @@ fail() {
     exit 1
 }
 
-sentry_linking_enabled() {
-    [[ "${REPOPROMPT_ENABLE_SENTRY:-}" == "1" ]]
-}
-
 run() {
     printf '+ '
     printf '%q ' "$@"
@@ -89,7 +85,7 @@ run mkdir -p "$SCRATCH_ROOT"
 printf 'RepoPrompt CE public SwiftPM scratch\n' > "$SCRATCH_ROOT/$SCRATCH_SENTINEL_NAME"
 
 SWIFT_BUILD_ARGS=(-c release)
-if sentry_linking_enabled; then
+if [[ "${REPOPROMPT_GENERATE_DSYMS:-}" == "1" ]]; then
     SWIFT_BUILD_ARGS+=(-debug-info-format dwarf)
 fi
 # Products compile differently from the same sources, so they never share intermediates.

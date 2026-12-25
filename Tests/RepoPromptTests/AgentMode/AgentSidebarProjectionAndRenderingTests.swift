@@ -471,6 +471,55 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         )
     }
 
+    func testSelectedParentExtendsPageThroughAllVisibleChildren() {
+        let viewModel = makeViewModel()
+        let preceding = (0 ..< AgentModeViewModel.sessionSidebarPageSize - 1).map {
+            row(tabID: id(100 + $0), title: "Session \($0)", sessionID: id(200 + $0))
+        }
+        let parentSessionID = id(500)
+        let parent = row(tabID: id(300), title: "Overseer", sessionID: parentSessionID)
+        let children = (0 ..< 9).map {
+            row(tabID: id(400 + $0), title: "Subagent \($0)", sessionID: id(600 + $0), parentSessionID: parentSessionID, depth: 1)
+        }
+        let trailing = row(tabID: id(700), title: "Older session", sessionID: id(800))
+        let rows = preceding + [parent] + children + [trailing]
+
+        let paged = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: parent.tabID)
+        XCTAssertEqual(
+            paged.map(\.tabID),
+            (preceding + [parent] + children).map(\.tabID),
+            "Selecting an expanded parent must keep all of its visible subagent children on the page"
+        )
+        XCTAssertEqual(
+            viewModel.effectiveSidebarVisibleSessionCount(filteredSessions: rows, currentTabID: parent.tabID),
+            paged.count
+        )
+    }
+
+    func testShowMoreStartsAfterExpandedChildrenWithoutChargingForPinsOrTheirAncestors() {
+        let viewModel = makeViewModel()
+        let size = AgentModeViewModel.sessionSidebarPageSize
+        let leading = (0 ..< size - 1).map { row(tabID: id(100 + $0), title: "Earlier") }
+        let parent = row(tabID: id(300), title: "Selected", sessionID: id(301))
+        let children = (0 ..< size).map {
+            row(tabID: id(400 + $0), title: "Child", parentSessionID: id(301), depth: 1)
+        }
+        let older = (0 ..< size + 2).map { row(tabID: id(500 + $0), title: "Older") }
+        let pinnedThread = [
+            row(tabID: id(600), title: "Ancestor", sessionID: id(601)),
+            row(tabID: id(602), title: "Pinned", isPinned: true, parentSessionID: id(601), depth: 1)
+        ]
+        let selected = leading + [parent] + children
+        let rows = selected + older + pinnedThread
+        let shown = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: parent.tabID)
+        XCTAssertEqual(shown.map(\.tabID), (selected + pinnedThread).map(\.tabID))
+
+        viewModel.showMoreSidebarSessions(after: shown)
+        let more = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: parent.tabID)
+        let expected = selected + Array(older.prefix(size)) + pinnedThread
+        XCTAssertEqual(more.map(\.tabID), expected.map(\.tabID))
+    }
+
     func testSearchExpandsStoredCollapsedGroupsForRenderingSelectionAndNavigation() throws {
         let viewModel = makeViewModel()
         let tabs = [
@@ -1246,6 +1295,8 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
     override func tearDown() async throws {
         AgentSidebarRowRenderProbe.onSessionRowBody = nil
         AgentSidebarRowRenderProbe.onActiveRowModelChange = nil
+        AgentSidebarRowRenderProbe.onTitlebarToolbarBody = nil
+        AgentSidebarRowRenderProbe.onCollapseAllButtonBody = nil
         try await super.tearDown()
     }
 
@@ -1477,6 +1528,125 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         XCTAssertEqual(renderedTitles, [], "Prompt publishes the sidebar never reads must not re-render rows")
     }
 
+    func testSidebarUpdatesLeaveTheTitlebarToolbarAlone() async throws {
+        let fixture = try await makeFixture()
+        var toolbarBodies = 0
+        AgentSidebarRowRenderProbe.onTitlebarToolbarBody = { toolbarBodies += 1 }
+
+        fixture.state.promptManager.promptText = "unrelated draft text"
+        fixture.vm.ui.sessionSidebar.setSidebarTab(.overseers)
+        await render(fixture, currentTabID: fixture.tabs[0].id)
+        await fixture.state.promptManager.switchComposeTab(fixture.tabs[1].id)
+        await render(fixture, currentTabID: fixture.tabs[1].id)
+        XCTAssertEqual(toolbarBodies, 0, "Evaluating the toolbar again makes AppKit remake its items")
+
+        let freshHost = NSHostingView(rootView: sidebar(for: fixture.state, tabID: fixture.tabs[1].id))
+        freshHost.frame = fixture.host.frame
+        freshHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(toolbarBodies, 0, "Sanity: mounting the sidebar must evaluate its toolbar")
+    }
+
+    func testCollapseAllButtonFollowsItsOwnStateButNotUnrelatedPublishes() async throws {
+        let fixture = try await makeFixture()
+        var renderedTabs: [AgentSidebarTab] = []
+        var renderedState: AgentModeViewModel.SidebarCollapseAllState?
+        AgentSidebarRowRenderProbe.onCollapseAllButtonBody = { tab, state in
+            renderedTabs.append(tab)
+            renderedState = state
+        }
+        let host = NSHostingView(rootView: AgentSidebarCollapseAllControl(
+            agentModeVM: fixture.vm, sidebarUI: fixture.vm.ui.sessionSidebar, promptManager: fixture.state.promptManager
+        ))
+        host.frame = NSRect(x: 0, y: 0, width: 60, height: 40)
+        fixture.window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(renderedTabs.last, fixture.vm.ui.sessionSidebar.snapshot.sidebarTab)
+
+        func settleButton() async {
+            for _ in 0 ..< 3 {
+                await Task.yield()
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                host.layoutSubtreeIfNeeded()
+            }
+        }
+        await settleButton()
+        renderedTabs = []
+        fixture.state.promptManager.promptText = "unrelated draft text"
+        await settleButton()
+        XCTAssertEqual(renderedTabs, [], "Typing must not redraw the collapse button")
+
+        fixture.vm.ui.sessionSidebar.setSidebarTab(.overseers)
+        await settleButton()
+        XCTAssertEqual(renderedTabs.last, .overseers, "The button must follow the selected tab by itself")
+        XCTAssertEqual(renderedState, .unavailable, "Unlinked chats have no groups to fold")
+
+        // Links live outside both observed stores; the tab stays the same throughout.
+        let observerID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
+        let targetID = try XCTUnwrap(fixture.tabs[1].activeAgentSessionID)
+        let bridge = AgentSessionLinkRuntimeBridge.shared
+        let outcome = await bridge.addMonitorLink(observerSessionID: observerID, rawTargetSessionID: targetID.uuidString)
+        guard case .added = outcome else { return XCTFail("Real bridge grant failed: \(outcome)") }
+        await bridge.test_settleProjections()
+        await settleButton()
+        XCTAssertEqual(renderedState, .canCollapse, "The first link must enable the button")
+
+        let shownTabs = fixture.state.promptManager.currentComposeTabs
+        fixture.state.promptManager.setCurrentComposeTabs([])
+        await settleButton()
+        XCTAssertEqual(renderedState, .unavailable, "Without chats there is nothing to fold")
+        fixture.state.promptManager.setCurrentComposeTabs(shownTabs)
+        await settleButton()
+        XCTAssertEqual(renderedState, .canCollapse, "The button must follow the open chats by itself")
+
+        let link = try XCTUnwrap(fixture.vm.monitorPillPropsByEndpoint.values.flatMap(\.outbound).first)
+        let stopped = await bridge.stopMonitorLink(
+            observerSessionID: observerID, targetSessionID: targetID, linkID: link.linkID, generation: link.generation
+        )
+        XCTAssertEqual(stopped, .stopped)
+        await bridge.test_settleProjections()
+        await settleButton()
+        XCTAssertEqual(renderedState, .unavailable, "Removing the last link must disable the button")
+    }
+
+    /// These notices don't follow their whole model, so each must still appear and clear by itself.
+    func testRareNoticesAppearAndClearWithoutOtherUpdates() async throws {
+        let fixture = try await makeFixture()
+        let session = try XCTUnwrap(fixture.vm.sessions[fixture.tabs[0].id])
+        let recovery = NSHostingView(rootView: AgentSessionRestorationRecoveryView(
+            session: session, viewModel: fixture.vm, onRemove: {}
+        ).frame(width: 600))
+        let server = fixture.state.mcpServer
+        let codeMaps = NSHostingView(rootView: CodeStructureSettlementLimitNoticeBanner(server: server).frame(width: 600))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+        recovery.frame = NSRect(x: 0, y: 0, width: 600, height: 200)
+        codeMaps.frame = NSRect(x: 0, y: 200, width: 600, height: 200)
+        container.addSubview(recovery)
+        container.addSubview(codeMaps)
+        fixture.window.contentView = container
+
+        func settle() async {
+            for _ in 0 ..< 3 {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                container.layoutSubtreeIfNeeded()
+            }
+        }
+        await settle()
+        XCTAssertEqual(recovery.fittingSize.height, 0)
+        XCTAssertEqual(codeMaps.fittingSize.height, 0)
+
+        session.recordRestorationTerminal(.missingPayload)
+        server.presentCodeStructureSettlementLimitNotice(generation: 1)
+        await settle()
+        XCTAssertGreaterThan(recovery.fittingSize.height, 0, "A chat that couldn't be restored must say so")
+        XCTAssertGreaterThan(codeMaps.fittingSize.height, 0, "Unavailable tools must be reported")
+
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        server.clearCodeStructureSettlementLimitNotice(generation: 1)
+        await settle()
+        XCTAssertEqual(recovery.fittingSize.height, 0, "A restored chat must drop the notice")
+        XCTAssertEqual(codeMaps.fittingSize.height, 0, "Recovered tools must drop the notice")
+    }
+
     /// Clicks are not deliverable in CI XCTest (see `AgentSidebarRunningTapTests`), so this pins the
     /// property a press depends on: the pressed row's native view survives a switch, a forced row
     /// rebuild, and a link notification landing mid-press.
@@ -1532,69 +1702,6 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
 
     private func rowRegions(in view: NSView) -> [StableMenuContextView] {
         (view as? StableMenuContextView).map { [$0] } ?? view.subviews.flatMap { rowRegions(in: $0) }
-    }
-
-    func testRepromptCompletesAcrossComposeTabSelectionAndCanStillBeCancelled() async throws {
-        let fixture = try await makeFixture()
-        let vm = fixture.state.agentModeViewModel
-        let prompt = fixture.state.promptManager
-        let source = fixture.tabs[0].id
-        let destination = fixture.tabs[1].id
-        let session = vm.session(for: source)
-        let first = AgentRepromptStartGate()
-        let second = AgentRepromptStartGate()
-        defer {
-            vm.cancelReprompt()
-            Task {
-                await first.release()
-                await second.release()
-            }
-        }
-        vm.repromptAvailability = { $0 == .gpt61SolLow }
-        vm.repromptService = .init(transport: { message, _, publish in
-            let gate = message.conversationMessages[0].content.contains("Second draft") ? second : first
-            try await publish("Partial")
-            _ = await gate.wait()
-            try await publish(" rewrite")
-        })
-
-        func start(_ text: String) throws -> AgentRepromptOperation {
-            vm.storeDraftText(for: source, text)
-            let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: source, session: session))
-            XCTAssertTrue(vm.requestComposerRepromptAgain(target: target, text: text))
-            return try XCTUnwrap(vm.repromptOperation)
-        }
-
-        let editor = AgentComposerActions.make(vm: vm, subject: .currentTab, composerUI: vm.ui.composer, windowID: fixture.state.windowID)
-        let rewrite = try start("First draft")
-        let staleEditorSnapshot = editor.loadDraft(source)
-        try await AsyncTestWait.waitUntil("partial rewrite", timeout: 5) { session.draftText == "Partial" }
-        await prompt.switchComposeTab(destination)
-        XCTAssertEqual(vm.currentTabID, destination)
-        XCTAssertNil(vm.repromptOperation)
-        // A delayed editor callback can still carry the snapshot from before the first chunk.
-        editor.storeDraft(source, staleEditorSnapshot.text, staleEditorSnapshot.restorationSequence)
-        XCTAssertEqual(rewrite.phase, .generating)
-        XCTAssertEqual(session.draftText, "Partial")
-        await first.release()
-        try await AsyncTestWait.waitUntil("offscreen rewrite completion", timeout: 5) { rewrite.phase == .completed }
-        await prompt.switchComposeTab(source)
-        XCTAssertEqual(vm.currentTabID, source)
-        XCTAssertTrue(vm.repromptOperation === rewrite)
-        let remountedEditor = AgentComposerActions.make(vm: vm, subject: .currentTab, composerUI: vm.ui.composer, windowID: fixture.state.windowID)
-        XCTAssertEqual(remountedEditor.loadDraft(source).text, "Partial rewrite")
-
-        rewrite.cancel(restoreOriginal: false, recover: false)
-        let cancelled = try start("Second draft")
-        try await AsyncTestWait.waitUntil("second partial rewrite", timeout: 5) { session.draftText == "Partial" }
-        await prompt.switchComposeTab(destination)
-        await prompt.switchComposeTab(source)
-        XCTAssertTrue(vm.repromptOperation === cancelled)
-        vm.undoReprompt()
-        XCTAssertTrue(cancelled.isClosed)
-        XCTAssertNil(vm.repromptOperation)
-        XCTAssertEqual(session.draftText, "Second draft")
-        await second.release()
     }
 
     private func makeFixture() async throws -> Fixture {
@@ -1767,7 +1874,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
                 workspaceManager: state.workspaceManager, windowID: state.windowID
             ),
             agentModeVM: state.agentModeViewModel, sidebarUI: state.agentModeViewModel.ui.sessionSidebar,
-            promptManager: state.promptManager, apiSettingsVM: state.apiSettingsViewModel,
+            promptManager: state.promptManager,
             currentTabID: tabID, onManageWorkspaces: {}, onNewSession: {}
         )
     }

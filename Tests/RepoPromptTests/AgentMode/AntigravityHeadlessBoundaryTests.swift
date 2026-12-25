@@ -317,7 +317,7 @@ final class AntigravityHeadlessBoundaryTests: XCTestCase {
 
         XCTAssertFalse(discover.contains("no direct filesystem access"))
         XCTAssertTrue(discover.contains("Work only through the RepoPrompt MCP tools"))
-        let explore = SystemPromptService.agentModePrompt(agentKind: .antigravity, taskLabelKind: .explore, codeMapsDisabled: true)
+        let explore = SystemPromptService.agentModePrompt(agentKind: .antigravity, taskLabelKind: .explore)
         XCTAssertTrue(explore.contains("authorized read-only work within scope"))
         XCTAssertFalse(explore.contains("outside-root access"))
         XCTAssertFalse(explore.contains("get_code_structure"))
@@ -530,7 +530,6 @@ final class AgentMCPSelectionResolverTests: XCTestCase {
         XCTAssertEqual(result.modelRaw, model, label, file: file, line: line)
         XCTAssertEqual(result.taskLabelKind, role, label, file: file, line: line)
         XCTAssertEqual(result.modelParameterSelections, parameters, label, file: file, line: line)
-        XCTAssertFalse(result.usageBalancingEligible, label, file: file, line: line)
     }
 }
 

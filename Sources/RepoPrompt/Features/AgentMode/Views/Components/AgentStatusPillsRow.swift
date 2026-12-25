@@ -13,41 +13,16 @@ struct AgentStatusPillsRow: View {
     let computerUse: AgentComputerUseComposerProps
     let computerUseTarget: AgentComposerSubmitTarget?
     let toggleComputerUse: (UUID, ObjectIdentifier) async -> Void
-    let openContextDrawerFiles: () -> Void
     let oracleViewModel: OracleViewModel?
-    let promptManager: PromptViewModel?
     let selectionCoordinator: WorkspaceSelectionCoordinator?
     let runtimeVM: AgentRuntimeSidebarViewModel?
     let windowID: Int
     var subject = AgentComposerSubject.currentTab
     var projectChip: AnyView?
-    var setAutoEdit: ((Bool) -> Void)?
     var selectWorkflow: ((AgentWorkflowDefinition?) -> Void)?
-
-    static func showsRepromptButton(_ props: AgentRepromptPillProps, in shownButtons: Set<OptionalToolbarButton>) -> Bool {
-        OptionalToolbarButton.reprompt.isVisible(in: shownButtons, activeOrBusy: props.enabledIntent || props.isPreparing)
-    }
 
     private var snapshot: AgentStatusPillsSnapshot {
         statusPillsUI.snapshot
-    }
-
-    private func openAgentDecisionsSettings(section: SettingsWindowCoordinator.AgentDecisionsSection) {
-        NotificationCenter.default.post(
-            name: .showModelRouterSettingsTab,
-            object: nil,
-            userInfo: [
-                "windowID": windowID,
-                "agentDecisionsSection": section
-            ]
-        )
-    }
-
-    private var contextSummary: String {
-        guard !subject.isDraft, let tabID = snapshot.currentTabID, let selectionCoordinator else { return "Context" }
-        let selection = selectionCoordinator.selectionSnapshot(for: tabID, flushPendingUIIfActive: false)
-        guard let selection else { return "Context" }
-        return AgentContextFileCodemapCountSummary.selectionDisplayText(from: AgentContextExportResolver.selectionSummary(for: selection.selection)).compact
     }
 
     var body: some View {
@@ -101,7 +76,6 @@ struct AgentStatusPillsRow: View {
 
             AgentWorkflowPill(
                 statusPillsUI: statusPillsUI,
-                settingsStore: agentModeVM?.modelRouterSettingsStore ?? .shared,
                 windowID: windowID,
                 availability: { workflow in
                     agentModeVM?.effectiveWorkflowAvailability(for: workflow)
@@ -111,9 +85,7 @@ struct AgentStatusPillsRow: View {
             )
 
             AgentMonitorPill(statusPillsUI: statusPillsUI)
-            if !subject.isDraft {
-                AgentKeepAlivePill(props: snapshot.keepAlive)
-            }
+            AgentKeepAlivePill(props: snapshot.keepAlive)
             if subject.isCurrent, let tabID = snapshot.currentTabID,
                let window = WindowStatesManager.shared.indexedRegisteredWindow(withID: windowID)
             {
@@ -124,65 +96,8 @@ struct AgentStatusPillsRow: View {
                 AgentInterviewPill(
                     isOn: snapshot.interviewFirst,
                     onToggle: {
-                        if subject.isCurrent {
-                            agentModeVM?.toggleInterviewFirst()
-                        } else {
-                            openContextDrawerFiles()
-                        }
+                        if subject.isCurrent { agentModeVM?.toggleInterviewFirst() }
                     }
-                )
-            }
-
-            if let agentModeVM, !subject.isDraft {
-                if Self.showsRepromptButton(snapshot.reprompt, in: shownButtons) {
-                    AgentRepromptPill(
-                        props: snapshot.reprompt,
-                        viewModel: agentModeVM,
-                        canRepromptDraft: subject.isCurrent,
-                        setEnabled: { enabled in
-                            if subject.isCurrent {
-                                agentModeVM.setRepromptEnabled(enabled)
-                            } else {
-                                openContextDrawerFiles()
-                            }
-                        },
-                        openSettings: {
-                            NotificationCenter.default.post(name: .showAgentModelsSettingsTab, object: nil, userInfo: ["windowID": windowID])
-                        }
-                    )
-                }
-            } else {
-                AgentIconTogglePill(systemImage: "wand.and.stars", isOn: snapshot.autoEditEnabled, isBusy: false, onToggle: { setAutoEdit?(!snapshot.autoEditEnabled) })
-                    .hoverTooltip("Auto Edit for this draft", .top)
-            }
-
-            if OptionalToolbarButton.modelRouter.isVisible(
-                in: shownButtons, activeOrBusy: snapshot.modelRouter.isOn || snapshot.modelRouter.isRouting || snapshot.modelRouter.usageBalancing
-            ) {
-                AgentModelRouterPill(
-                    props: snapshot.modelRouter,
-                    onToggle: {
-                        if let agentModeVM {
-                            agentModeVM.toggleGlobalModelRouter()
-                        } else {
-                            openAgentDecisionsSettings(section: .modelRouter)
-                        }
-                    },
-                    onOpenSettings: { openAgentDecisionsSettings(section: .modelRouter) }
-                )
-            }
-
-            if OptionalToolbarButton.autoEffort.isVisible(in: shownButtons, activeOrBusy: snapshot.autoEffort.isOn || snapshot.autoEffort.isJudging) {
-                AgentAutoEffortPill(
-                    props: snapshot.autoEffort,
-                    onToggle: {
-                        if let agentModeVM {
-                            agentModeVM.toggleAutoEffort()
-                        } else {
-                            openAgentDecisionsSettings(section: .autoEffort)
-                        }
-                    },
-                    onOpenSettings: { openAgentDecisionsSettings(section: .autoEffort) }
                 )
             }
 
@@ -214,12 +129,7 @@ struct AgentStatusPillsRow: View {
 
     private var trailingPills: some View {
         HStack(spacing: 6) {
-            // Value-only input: quota updates re-render the pill, never this row.
-            if let usageTarget = ProviderQuotaSettingsTarget(agent: snapshot.selectedAgent) {
-                AgentUsageLimitsPill(target: usageTarget, windowID: windowID)
-            }
-
-            if subject.isCurrent, let oracleViewModel, let promptManager, let selectionCoordinator, let runtimeVM, let agentModeVM {
+            if subject.isCurrent, let oracleViewModel, let selectionCoordinator, let runtimeVM, let agentModeVM {
                 AgentOraclePill(
                     oracleViewModel: oracleViewModel,
                     windowID: windowID,
@@ -229,45 +139,15 @@ struct AgentStatusPillsRow: View {
                 )
 
                 AgentContextPill(
-                    promptManager: promptManager,
-                    openContextDrawerFiles: openContextDrawerFiles,
                     selectionCoordinator: selectionCoordinator,
                     runtimeVM: runtimeVM,
                     currentTabID: snapshot.currentTabID,
-                    activeAgentSessionID: snapshot.activeAgentSessionID,
                     codexWindow: snapshot.codexWindow,
                     setCodexWindow: { selection, target in
                         agentModeVM.setCodexContextWindow(selection, for: target)
-                    },
-                    worktreeBindingsProvider: { sessionID, tabID in
-                        agentModeVM.worktreeBindings(forAgentSessionID: sessionID, tabID: tabID)
                     }
                 )
-            } else {
-                AgentWorkspaceContextPill(title: "Oracle", systemImage: "brain", action: openContextDrawerFiles)
-                AgentWorkspaceContextPill(title: contextSummary, systemImage: "square.stack.3d.up", action: openContextDrawerFiles)
             }
         }
-    }
-}
-
-/// The normal context-chip chrome with an explicit workspace-open action when the owning
-/// window's context/Oracle editor cannot be embedded for a non-current subject.
-struct AgentWorkspaceContextPill: View {
-    let title: String
-    let systemImage: String
-    let action: () -> Void
-    @ObservedObject private var fonts = FontScaleManager.shared
-    var body: some View {
-        Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .font(fonts.preset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, AgentPillMetrics.horizontalPadding())
-                .frame(height: AgentPillMetrics.height())
-                .background(.ultraThinMaterial)
-                .clipShape(RoundedRectangle(cornerRadius: AgentPillMetrics.cornerRadius(), style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: AgentPillMetrics.cornerRadius(), style: .continuous).stroke(Color.secondary.opacity(0.15), lineWidth: 0.5))
-        }.buttonStyle(.plain).hoverTooltip("Open this project/session in its workspace to use \(title)", .top)
     }
 }

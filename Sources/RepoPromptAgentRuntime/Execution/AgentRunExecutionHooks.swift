@@ -99,19 +99,23 @@ package struct AgentRunAttachmentLifecycleHooks {
     package let stageConsumedAttachmentFilesForDeferredCleanup: ([AgentFileAttachment], AgentTabSession) -> Void
     package let consumeDeferredAttachmentCleanup: (AgentTabSession, Bool) -> Void
     package let finalizeAttachmentsForTurn: (AgentTabSession, UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void
+    /// Capture before a steer's write; call once the provider may have received its files.
+    package let steerFilesConsumer: ([AgentFileAttachment], AgentTabSession, AgentRunOwnership) -> @MainActor () -> Void
 
     package init(
         reserveAttachmentsForTurn: @escaping ([AgentFileAttachment], AgentTabSession) -> UUID?,
         markAttachmentsConsumed: @escaping (AgentTabSession, UUID?) -> Void,
         stageConsumedAttachmentFilesForDeferredCleanup: @escaping ([AgentFileAttachment], AgentTabSession) -> Void,
         consumeDeferredAttachmentCleanup: @escaping (AgentTabSession, Bool) -> Void,
-        finalizeAttachmentsForTurn: @escaping (AgentTabSession, UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void
+        finalizeAttachmentsForTurn: @escaping (AgentTabSession, UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void,
+        steerFilesConsumer: @escaping ([AgentFileAttachment], AgentTabSession, AgentRunOwnership) -> @MainActor () -> Void = { _, _, _ in {} }
     ) {
         self.reserveAttachmentsForTurn = reserveAttachmentsForTurn
         self.markAttachmentsConsumed = markAttachmentsConsumed
         self.stageConsumedAttachmentFilesForDeferredCleanup = stageConsumedAttachmentFilesForDeferredCleanup
         self.consumeDeferredAttachmentCleanup = consumeDeferredAttachmentCleanup
         self.finalizeAttachmentsForTurn = finalizeAttachmentsForTurn
+        self.steerFilesConsumer = steerFilesConsumer
     }
 }
 
@@ -332,9 +336,11 @@ package struct AgentRunCoreHooks {
         self.terminalSettlement = terminalSettlement
         self.continuation = continuation
     }
+}
 
-    @MainActor
-    package func prepareNonCodexTurnInputs(
+@MainActor
+package extension AgentRunCoreHooks {
+    func prepareNonCodexTurnInputs(
         session: AgentTabSession,
         attachments turnAttachments: [AgentFileAttachment],
         initialUserMessage: String,
@@ -351,8 +357,7 @@ package struct AgentRunCoreHooks {
         return reservationID
     }
 
-    @MainActor
-    package func commitAcquireFailure(
+    func commitAcquireFailure(
         session: AgentTabSession,
         outcome: MCPBootstrapLeaseAcquireFailureOutcome,
         runID: UUID,
@@ -361,9 +366,11 @@ package struct AgentRunCoreHooks {
         source: String,
         supportsFollowUp: Bool,
         barrier: AgentRunTerminalCommitBarrier,
+        opening: AgentRunOpeningInput? = nil,
+        returnWaiting: @MainActor () -> Void = {},
         prepareProviderState: @escaping () -> (@MainActor () async -> Void)? = { nil }
     ) async {
-        await barrier.commit(.init(
+        await commitUnsent(.init(
             binding: bindTerminalSession(session),
             ownership: ownership,
             expectedRunID: runID,
@@ -376,14 +383,64 @@ package struct AgentRunCoreHooks {
             supportsFollowUp: supportsFollowUp,
             notifyTurnComplete: false,
             prepareProviderState: prepareProviderState
-        ))
+        ), session: session, barrier: barrier, opening: opening, returnWaiting: returnWaiting)
+    }
+
+    /// Ends a run that wrote nothing. Its first message then goes back instead of staying in the
+    /// history as if it was sent. A run that Stop is ending keeps its row.
+    /// - Returns: whether the message went back.
+    @discardableResult
+    func commitUnsent(
+        _ request: AgentRunTerminalCommitBarrier.Request,
+        session: AgentTabSession,
+        barrier: AgentRunTerminalCommitBarrier,
+        opening: AgentRunOpeningInput?,
+        returnWaiting: @MainActor () -> Void = {}
+    ) async -> Bool {
+        let opening = Task.isCancelled || session.activeRunOwnership != request.ownership ? nil : opening
+        var request = request
+        // Its files stay with the row until it goes back.
+        if opening != nil, request.attachmentReservationID != nil { request.attachmentDisposition = .keepFiles }
+        guard await barrier.commit(request) != nil, let opening else { return false }
+        return returnOpening(
+            opening, session: session,
+            message: "The agent did not start. Your message was restored.",
+            returnWaiting: returnWaiting
+        )
+    }
+
+    /// Gives back the first message of an ended run that wrote nothing.
+    /// - Parameter showsReasonIfKept: adds `message` as an error when the row has to stay, for a run that ended without one.
+    /// - Returns: whether the message went back.
+    @discardableResult
+    func returnOpening(
+        _ opening: AgentRunOpeningInput,
+        session: AgentTabSession,
+        message: String,
+        showsReasonIfKept: Bool = false,
+        returnWaiting: @MainActor () -> Void = {}
+    ) -> Bool {
+        // Every return goes on top of the last, so what waited behind this message goes back first.
+        returnWaiting()
+        guard let index = session.items.firstIndex(where: { $0.id == opening.rowID }) else { return false }
+        let waitedBehind = session.items[(index + 1)...].filter { $0.kind == .user }.map(\.id)
+        queuedWorkRecovery.restoreRouteRefusedUnsentTurn(
+            session, opening.rowID, message,
+            .init(peer: opening.peer, returnedRows: Set(waitedBehind), typedText: opening.typedText)
+        )
+        guard session.items.contains(where: { $0.id == opening.rowID }) else { return true }
+        if showsReasonIfKept {
+            session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
+            session.isDirty = true
+            persistence.scheduleSave(session)
+        }
+        return false
     }
 
     /// Binds the terminal settlement surface to the exact originating object.
     ///
     /// The returned value retains that object directly and never re-resolves it through the tab dictionary.
-    @MainActor
-    package func bindTerminalSession(
+    func bindTerminalSession(
         _ session: AgentTabSession
     ) -> AgentRunTerminalSessionBinding {
         let tabID = session.tabID

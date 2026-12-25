@@ -230,7 +230,6 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
             prompt: "",
             selection: nil,
             fileBlocks: nil,
-            codeStructure: nil,
             fileTree: .init(
                 rootsCount: 1,
                 usesLegend: false,
@@ -258,61 +257,6 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
         XCTAssertTrue(text.contains("### Selected File Tree"), text)
     }
 
-    func testWorkspaceContextCodeMapsShowsPendingAndUnmappedWhenZeroFiles() throws {
-        let scope = Self.scope()
-        let dto = ToolResultDTOs.PromptContextDTO(
-            prompt: "",
-            selection: nil,
-            fileBlocks: nil,
-            codeStructure: .init(
-                fileCount: 0,
-                content: "",
-                unmappedPaths: ["Project/README.md"],
-                pendingPaths: ["Project/Sources/Pending.swift"]
-            ),
-            fileTree: nil,
-            tokenStats: nil,
-            userTokenStats: nil,
-            tokenStatsNote: nil,
-            copyPreset: nil,
-            copyPresets: nil,
-            worktreeScope: scope
-        )
-
-        let text = try Self.onlyText(ToolOutputFormatter.formatPromptState(value: Self.value(dto)))
-
-        XCTAssertTrue(text.contains("### Code Maps"), text)
-        XCTAssertTrue(text.contains("- **Files with codemap**: 0"), text)
-        XCTAssertTrue(text.contains("- **Pending codemaps**: 1"), text)
-        XCTAssertTrue(text.contains("  - `Project/Sources/Pending.swift`"), text)
-        XCTAssertTrue(text.contains("- **Unmapped codemap paths**: 1"), text)
-        XCTAssertTrue(text.contains("  - `Project/README.md`"), text)
-        XCTAssertFalse(text.contains("/repo/project"), text)
-        XCTAssertFalse(text.contains("/tmp/worktrees/project-agent"), text)
-    }
-
-    func testManageSelectionCodeMapsShowsPendingAndUnmappedWhenZeroFiles() throws {
-        let dto = ToolResultDTOs.SelectionReply(
-            files: [],
-            totalTokens: 0,
-            status: "ok",
-            codeStructure: .init(
-                fileCount: 0,
-                content: "",
-                unmappedPaths: ["Project/README.md"],
-                pendingPaths: ["Project/Sources/Pending.swift"]
-            )
-        )
-
-        let text = try Self.onlyText(ToolOutputFormatter.formatManageSelection(args: [:], value: Self.value(dto)))
-
-        XCTAssertTrue(text.contains("Code Maps: 0 files"), text)
-        XCTAssertTrue(text.contains("Pending codemaps: 1"), text)
-        XCTAssertTrue(text.contains("  - `Project/Sources/Pending.swift`"), text)
-        XCTAssertTrue(text.contains("Unmapped codemap paths: 1"), text)
-        XCTAssertTrue(text.contains("  - `Project/README.md`"), text)
-    }
-
     func testManageSelectionIncompleteZeroTokensShowsPendingAccounting() throws {
         let dto = ToolResultDTOs.SelectionReply(
             files: [
@@ -321,8 +265,6 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
                     tokens: 0,
                     renderMode: "full",
                     ranges: nil,
-                    isAuto: false,
-                    codemapOrigin: nil,
                     copyPreset: nil,
                     rootPath: "Project",
                     pathWithinRoot: "Sources/Pending.swift"
@@ -330,25 +272,18 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
             ],
             totalTokens: 0,
             status: "ok",
-            codeStructure: .init(
-                fileCount: 0,
-                content: "",
-                pendingPaths: ["Project/Sources/Pending.swift"]
-            ),
             summary: .init(
                 fullCount: 1,
                 sliceCount: 0,
-                codemapCount: 0,
                 fullTokens: 0,
-                sliceTokens: 0,
-                codemapTokens: 0
+                sliceTokens: 0
             ),
             tokenStats: .init(total: 0, files: 0),
             tokenAccounting: .init(
                 status: "incomplete",
                 source: "active_tab_published",
                 refreshPending: true,
-                incompleteComponents: ["files", "codemap_presentation"]
+                incompleteComponents: ["files", "file_tree"]
             )
         )
 
@@ -357,18 +292,16 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
         XCTAssertTrue(text.contains("**Token accounting pending**"), text)
         XCTAssertFalse(text.contains("**0 total tokens**"), text)
         XCTAssertTrue(
-            text.contains("Token accounting: incomplete from active_tab_published; refresh pending; incomplete: files, codemap_presentation"),
+            text.contains("Token accounting: incomplete from active_tab_published; refresh pending; incomplete: files, file_tree"),
             text
         )
         XCTAssertTrue(text.contains("Files: pending (1 file)"), text)
-        XCTAssertTrue(text.contains("Pending codemaps: 1"), text)
-        XCTAssertFalse(text.contains("Unmapped codemap paths: 1"), text)
 
         let embedded = ToolOutputFormatter.formatSelectionReplyToString(dto)
         XCTAssertTrue(embedded.contains("- Total tokens: pending (Auto view)"), embedded)
         XCTAssertFalse(embedded.contains("- Total tokens: 0 (Auto view)"), embedded)
         XCTAssertTrue(
-            embedded.contains("- Token accounting: incomplete from active_tab_published; refresh pending; incomplete: files, codemap_presentation"),
+            embedded.contains("- Token accounting: incomplete from active_tab_published; refresh pending; incomplete: files, file_tree"),
             embedded
         )
     }
@@ -1157,7 +1090,7 @@ final class AgentRunMCPSnapshotTruncationRoundTripTests: XCTestCase {
             resolveSpawnParentSourceTabID: { _ in nil },
             resolveSpawnParentSessionID: { _, _ in nil },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
-            startRun: { _, _, _, _, _, _, _, _, _, _, _, _, _ in
+            startRun: { _, _, _, _, _, _, _, _, _, _, _ in
                 throw MCPError.internalError("startRun is not used by round-trip tests")
             }
         )

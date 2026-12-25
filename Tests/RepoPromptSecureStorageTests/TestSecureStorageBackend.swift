@@ -19,6 +19,7 @@ final class TestSecureStorageBackend: SecureKeyValueStorageBackend, @unchecked S
     var saveErrors: [SecureStorageAccount: KeychainService.KeychainError] = [:]
     var deleteErrors: [SecureStorageAccount: KeychainService.KeychainError] = [:]
     var savedValueOverride: String?
+    var afterGet: (@Sendable () -> Void)?
 
     private var values: [String: String]
     private(set) var calls: [Call] = []
@@ -38,7 +39,8 @@ final class TestSecureStorageBackend: SecureKeyValueStorageBackend, @unchecked S
     }
 
     func get(for key: String, accessMode: KeychainAccessMode) throws -> String {
-        try withLock {
+        defer { afterGet?() }
+        return try withLock {
             let account = try account(for: key)
             calls.append(Call(operation: .get, account: account, accessMode: accessMode))
             if let error = getErrors[account] { throw error }

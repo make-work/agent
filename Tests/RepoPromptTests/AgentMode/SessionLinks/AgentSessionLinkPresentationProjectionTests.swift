@@ -650,7 +650,7 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
         XCTAssertNil(actions.oversightFacts(for: row).preparationKey)
     }
 
-    func testHUDOversightRolesCountExactProjectionAndFailClosedAfterRebind() throws {
+    func testOversightRolesCountExactProjectionAndFailClosedAfterRebind() throws {
         let fixture = try makeFixture()
         fixture.viewModel.agentSessionLinkPublishProjection(
             props(endpoint: fixture.endpoint, outboundCount: 3, inboundCount: 1),
@@ -665,7 +665,7 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
             parentSessionID: nil, depth: 4, isMCPControlled: false
         )
         let items = AgentNavigationHUDSnapshotBuilder.currentWindowItems(
-            rows: [row], currentTabID: nil, windowID: fixture.endpoint.windowID,
+            rows: [row], windowID: fixture.endpoint.windowID,
             workspaceID: fixture.endpoint.workspaceID, workspaceTitle: "Workspace", windowTitle: "Window",
             oversightRoleByTabID: fixture.viewModel.agentSessionLinkOversightRoles(for: [row])
         )
@@ -701,7 +701,7 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
         XCTAssertEqual(staleBulk?.isOverseen, false)
     }
 
-    func testHUDRoleProjectionParityAcrossWorkspacesAndDuplicateRows() throws {
+    func testOversightRoleProjectionParityAcrossWorkspacesAndDuplicateRows() throws {
         let fixture = try makeFixture()
         let manager = try XCTUnwrap(fixture.viewModel.workspaceManager)
         let otherTabID = UUID()
@@ -746,7 +746,7 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
         XCTAssertEqual(roles[otherTabID]?.isOverseen, true)
     }
 
-    func testHUDIgnoresNonRoleProjectionPublicationsButRefreshesRoleChanges() async throws {
+    func testEveryProjectionPublicationNotifiesButOnlyRoleChangesAlterRoles() throws {
         let fixture = try makeFixture()
         let row = AgentModeViewModel.SidebarSession(
             id: fixture.tabID, tabID: fixture.tabID, title: "Controller", lastUserMessageAt: nil,
@@ -756,40 +756,26 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
         fixture.viewModel.agentSessionLinkPublishProjection(
             props(endpoint: fixture.endpoint, outboundCount: 2), to: fixture.endpoint
         )
-        let hud = AgentNavigationHUDViewModel()
-        var loads = 0
-        hud.present(mode: .allAgents) { mode, _ in
-            loads += 1
-            return AgentNavigationHUDSnapshot(mode: mode, title: mode.title, items: AgentNavigationHUDSnapshotBuilder.currentWindowItems(
-                rows: [row], currentTabID: nil, windowID: fixture.endpoint.windowID,
-                workspaceID: fixture.endpoint.workspaceID, workspaceTitle: "Workspace", windowTitle: "Window",
-                oversightRoleByTabID: fixture.viewModel.agentSessionLinkOversightRoles(for: [row])
-            ))
-        }
-        await hud.test_waitForSnapshot()
         var notifications = 0
         let cancellable = NotificationCenter.default.publisher(
             for: .agentSessionLinkOverseerProjectionDidChange, object: fixture.viewModel
-        ).sink { _ in
-            notifications += 1
-            hud.refreshOversightRoles(from: fixture.viewModel)
-        }
+        ).sink { _ in notifications += 1 }
         for _ in 0 ..< 5 {
             // New props/link payloads trigger the broad notification, but leave roles unchanged.
             fixture.viewModel.agentSessionLinkPublishProjection(
                 props(endpoint: fixture.endpoint, outboundCount: 2), to: fixture.endpoint
             )
         }
-        await hud.test_waitForSnapshot()
         XCTAssertEqual(notifications, 5)
-        XCTAssertEqual(loads, 1)
+        let unchanged = try XCTUnwrap(fixture.viewModel.agentSessionLinkOversightRoles(for: [row])[fixture.tabID])
+        XCTAssertEqual(unchanged.overseeingCount, 2)
+        XCTAssertFalse(unchanged.isOverseen)
         fixture.viewModel.agentSessionLinkPublishProjection(
             props(endpoint: fixture.endpoint, outboundCount: 3, inboundCount: 1), to: fixture.endpoint
         )
-        await hud.test_waitForSnapshot()
-        XCTAssertEqual(loads, 2)
-        XCTAssertEqual(hud.snapshot.items.first?.overseenSessionCount, 3)
-        XCTAssertEqual(hud.snapshot.items.first?.isOverseen, true)
+        let changed = try XCTUnwrap(fixture.viewModel.agentSessionLinkOversightRoles(for: [row])[fixture.tabID])
+        XCTAssertEqual(changed.overseeingCount, 3)
+        XCTAssertTrue(changed.isOverseen)
         withExtendedLifetime(cancellable) {}
     }
 

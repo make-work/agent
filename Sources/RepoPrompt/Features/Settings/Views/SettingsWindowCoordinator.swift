@@ -25,16 +25,6 @@ final class SettingsWindowModel: ObservableObject {
 /// Settings window autosave, modeless settings, dedicated settings window.
 @MainActor
 final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDelegate {
-    enum AgentDecisionsSection: String, Equatable {
-        case modelRouter
-        case autoEffort
-    }
-
-    struct AgentDecisionsSectionRequest: Equatable {
-        let section: AgentDecisionsSection
-        let token = UUID()
-    }
-
     static let shared = SettingsWindowCoordinator()
 
     /// Key used to persist the window frame between launches via
@@ -64,7 +54,6 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
         )
     }
 
-    @Published private(set) var pendingAgentDecisionsSectionRequest: AgentDecisionsSectionRequest?
     private var windowController: NSWindowController?
     private var hostingController: NSHostingController<SettingsWindowRootView>?
     private var model: SettingsWindowModel?
@@ -72,6 +61,49 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
     private var cancellables: Set<AnyCancellable> = []
 
     override private init() {}
+
+    private static let requestedPages: [Notification.Name: SettingsTab] = [
+        .showAPISettingsTab: .apiGeneral,
+        .showManageWorkspacesTab: .manageWorkspaces,
+        .showMCPSettingsTab: .mcp,
+        .showCLIProvidersTab: .cliProviders,
+        .showAgentModeSettingsTab: .agentMode,
+        .showModelPresetsTab: .modelPresets,
+        .showChatPresetsTab: .chatPresets,
+        .showContextBuilderSettingsTab: .contextBuilder,
+        .showLicenseUpdatesTab: .licenseUpdates,
+        .showKeyboardShortcutsSettingsTab: .keyboardShortcuts,
+        .showAgentModelsSettingsTab: .agentModels,
+        .showAgentPermissionsSettingsTab: .agentPermissions,
+        .showWorkspaceApprovalsSettingsTab: .permissions
+    ]
+
+    /// Answered here rather than in the project's window, whose contents may not be drawn yet.
+    func observePageRequests() {
+        for name in Self.requestedPages.keys {
+            NotificationCenter.default.addObserver(self, selector: #selector(openRequestedPage(_:)), name: name, object: nil)
+        }
+    }
+
+    @objc private func openRequestedPage(_ note: Notification) {
+        guard let request = Self.pageRequest(from: note, windows: .shared) else { return }
+        open(windowState: request.windowState, selectedTab: request.page)
+    }
+
+    /// The window a request names, or the focused one when it names none.
+    static func pageRequest(
+        from note: Notification, windows: WindowStatesManager
+    ) -> (windowState: WindowState, page: SettingsTab)? {
+        guard let page = requestedPages[note.name] else { return nil }
+        let target = if let sender = note.object as? WindowState {
+            sender
+        } else if let id = note.userInfo?["windowID"] as? Int {
+            windows.window(withID: id)
+        } else {
+            windows.allWindows.first(where: \.isCurrentlyFocused) ?? windows.latestWindowState
+        }
+        return target.map { ($0, page) }
+    }
 
     func open(windowState: WindowState, selectedTab: SettingsTab? = nil) {
         let model = ensureModel(selectedTab: selectedTab)
@@ -144,28 +176,6 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
 
     func retarget(windowState: WindowState, selectedTab: SettingsTab) {
         open(windowState: windowState, selectedTab: selectedTab)
-    }
-
-    /// Opens or retargets the Settings window before publishing section intent.
-    /// An already-mounted router view observes the token change; a cold-mounted
-    /// view reads the retained request when it enters the hierarchy.
-    func openAgentDecisions(windowState: WindowState, section: AgentDecisionsSection) {
-        open(windowState: windowState, selectedTab: .modelRouter)
-        publishAgentDecisionsSectionRequest(section)
-    }
-
-    /// Kept as a separate seam for focused request/consume regression coverage.
-    /// Deep-link callers must use `openAgentDecisions(windowState:section:)` so
-    /// window filtering and retargeting happen before publication.
-    func publishAgentDecisionsSectionRequest(_ section: AgentDecisionsSection) {
-        pendingAgentDecisionsSectionRequest = AgentDecisionsSectionRequest(section: section)
-    }
-
-    func consumeAgentDecisionsSectionRequest(token: UUID) -> AgentDecisionsSection? {
-        guard pendingAgentDecisionsSectionRequest?.token == token else { return nil }
-        let section = pendingAgentDecisionsSectionRequest?.section
-        pendingAgentDecisionsSectionRequest = nil
-        return section
     }
 
     func closeIfTargeting(_ windowState: WindowState) {

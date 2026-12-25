@@ -324,6 +324,19 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
 final class TestOversightWriteGate: @unchecked Sendable {
     private let lock = NSLock()
     private var shouldFail = false
+    private var hold: DispatchSemaphore?
+
+    /// Parks the next write on its own thread until `releaseWrites()`.
+    func holdWrites() {
+        lock.withLock { hold = DispatchSemaphore(value: 0) }
+    }
+
+    func releaseWrites() {
+        lock.withLock {
+            hold?.signal()
+            hold = nil
+        }
+    }
 
     var failsNextWrites: Bool {
         get { lock.withLock { shouldFail } }
@@ -331,6 +344,7 @@ final class TestOversightWriteGate: @unchecked Sendable {
     }
 
     func check() throws {
+        lock.withLock { hold }?.wait()
         if failsNextWrites {
             throw CocoaError(.fileWriteOutOfSpace)
         }
