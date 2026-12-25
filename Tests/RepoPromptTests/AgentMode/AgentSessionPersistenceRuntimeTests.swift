@@ -106,6 +106,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         let f: Fixture
         var written: [[String]] = []
         var onWorkspaceRead: () -> Void = {}
+        var onWrite: () -> Void = {}
         /// The save prepares its transcript after this check, without a suspension in between.
         var onAdmission: () -> String? = { nil }
 
@@ -125,6 +126,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             persistence.saver = { [unowned self] payload, workspace, count in
                 let transcript = try XCTUnwrap(payload.transcript)
                 written.append(AgentTranscriptIO.flattenFullTranscript(transcript).map(\.text))
+                onWrite()
                 return try await AgentSessionDataService.shared.saveAgentSession(
                     payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
                 )
@@ -211,6 +213,23 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         // One message arrived before the snapshot was taken. The later ones came too late for it.
         try await chat.assertSaved(["Before quitting", "Late"])
         XCTAssertTrue(chat.f.session.isDirty, "The later messages are not marked as saved")
+    }
+
+    func testQuitAlsoSavesOutputThatArrivesDuringItsFirstWrite() async throws {
+        let chat = try RunningChat(observesOutput: false)
+        defer { chat.f.cleanUp() }
+        // Quitting must not depend on the follow-up save.
+        chat.f.scope.persistence.debounce = { try await Task.sleep(for: .seconds(60)) }
+        chat.append("Before quitting")
+        chat.onWrite = {
+            if chat.written.count == 1 { chat.append("During the first write") }
+        }
+
+        await chat.f.scope.persistence.finishSavesForQuit()
+
+        XCTAssertEqual(chat.written.count, 2)
+        XCTAssertFalse(chat.f.session.isDirty)
+        try await chat.assertSaved(["Before quitting", "During the first write"])
     }
 
     #if DEBUG

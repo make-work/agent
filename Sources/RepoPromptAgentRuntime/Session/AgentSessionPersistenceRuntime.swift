@@ -765,7 +765,7 @@ package final class AgentSessionPersistenceRuntime {
         let saves = sessions.values.compactMap { session -> Task<Void, Never>? in
             guard let sessionID = session.activeAgentSessionID else { return nil }
             return Task { [self] in
-                // A save that was put off before it wrote anything gets one more attempt.
+                // One more attempt if the first was put off or newer output arrived while it wrote.
                 for _ in 0 ..< 2 {
                     while queue.inFlightSessionIDs.contains(sessionID) {
                         await waitForInFlightSave(sessionID: sessionID)
@@ -773,11 +773,7 @@ package final class AgentSessionPersistenceRuntime {
                     guard session.isDirty, sessions[session.tabID] === session,
                           scope?.store.deletionStatus(sessionID) == .live else { return }
                     session.saveDebounceTask?.cancel()
-                    var wrote = false
-                    let result = await saveSessionCore(for: session.tabID, kind: .quitting, observingPhase: {
-                        if $0 == .writeReturned { wrote = true }
-                    })
-                    guard case .deferred = result, !wrote else { return }
+                    guard case .deferred = await saveSessionCore(for: session.tabID, kind: .quitting) else { return }
                 }
             }
         }
