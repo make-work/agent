@@ -6353,6 +6353,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
     private(set) var permissionResponses: [(id: String, decision: AgentApprovalDecision)] = []
     private(set) var inputBoundaryCalls: [String] = []
     private var immediateReplyDuringSend = false
+    private var immediateReply = "immediate-steer-reply"
     private var rejectBeforeWrite = false
     private(set) var rejectedSendCount = 0
     private var cooperativeSteeringSupported = false
@@ -6398,8 +6399,9 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         await permissionAnswer.withLock { $0 }?() ?? false
     }
 
-    func setImmediateReplyDuringSend(_ enabled: Bool) {
+    func setImmediateReplyDuringSend(_ enabled: Bool, text: String = "immediate-steer-reply") {
         immediateReplyDuringSend = enabled
+        immediateReply = text
     }
 
     private var lastSentTurnID: UUID?
@@ -6560,7 +6562,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         if immediateReplyDuringSend {
             let id = UUID()
             lastSentTurnID = id
-            continuation?.yield(.stream(.init(type: "content", text: "immediate-steer-reply")))
+            continuation?.yield(.stream(.init(type: "content", text: immediateReply)))
             continuation?.yield(.turnsCompleted(turnIDs: [id], status: .completed))
             await sendSuspension?()
             return id

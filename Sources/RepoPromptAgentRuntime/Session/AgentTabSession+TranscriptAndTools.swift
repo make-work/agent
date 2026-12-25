@@ -738,6 +738,16 @@ package extension AgentTabSession {
         assertSourceItemDerivedStateIsConsistent()
     }
 
+    /// Skips the full pass unless a result still holds the raw output it retains elsewhere.
+    func compactFinishedToolResultsIfNeeded() {
+        let payloads = ephemeralToolResultPayloadByItemID
+        guard !payloads.isEmpty, items.contains(where: { item in
+            guard let payload = payloads[item.id] else { return false }
+            return item.toolResultJSON?.trimmingCharacters(in: .whitespacesAndNewlines) == payload
+        }) else { return }
+        compactSummaryOnlyToolResultsAndAlignEphemeralPayloadMap()
+    }
+
     func clearDerivedTranscriptCaches() {
         let previousAnchors = fullTranscriptProjection.rowAnchorIndex
         transcript = .empty
