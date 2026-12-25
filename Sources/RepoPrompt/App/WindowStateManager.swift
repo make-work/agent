@@ -1735,6 +1735,12 @@ class WindowStatesManager: ObservableObject {
         // One shared two-second host deadline, not a fresh budget for each controller/window.
         // Timed-out producers and their original hosts remain retained by the canonical store.
         _ = await hostShutdown.value
+        // Providers get no longer than that. Unfinished saves do, up to the quit deadline.
+        await withTaskGroup(of: Void.self) { group in
+            for drain in store.retainedDrains {
+                group.addTask { @MainActor in await drain.scope.persistence.finishSavesForQuit() }
+            }
+        }
         closingWindowReferences.removeAll { reference in
             guard let window = reference.value else { return true }
             return participatingWindowIdentities.contains(ObjectIdentifier(window))

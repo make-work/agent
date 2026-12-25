@@ -720,6 +720,24 @@ package final class AgentSessionPersistenceRuntime {
         _ = await saveSession(for: tabID)
     }
 
+    /// Quit only. A chat's drain saves after its provider has exited, so a provider that hangs
+    /// would lose the chat's last messages. Write what each chat has without waiting for that.
+    package func finishSavesForQuit() async {
+        await withTaskGroup(of: Void.self) { group in
+            for session in sessions.values {
+                guard let sessionID = session.activeAgentSessionID else { continue }
+                group.addTask { @MainActor [self] in
+                    while queue.inFlightSessionIDs.contains(sessionID) {
+                        await waitForInFlightSave(sessionID: sessionID)
+                    }
+                    guard session.isDirty, sessions[session.tabID] === session,
+                          scope?.store.deletionStatus(sessionID) == .live else { return }
+                    await flushSave(for: session.tabID)
+                }
+            }
+        }
+    }
+
     /// Internal rather than private because the cross-session send transaction uses required
     /// persistence as its delivery linearization point: the attributed row must be durable before a
     /// provider turn starts, and a debounced `scheduleSave` cannot provide that guarantee.
