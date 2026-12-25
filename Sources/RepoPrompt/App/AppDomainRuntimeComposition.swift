@@ -38,11 +38,7 @@ final class AppDomainRuntimeComposition: Sendable {
     static func makeAgentsMapDirectSendService(
         connection: AgentsMapConnection = .shared
     ) -> AgentsMapDirectSendService {
-        AgentsMapDirectSendService(
-            connection: connection,
-            resolve: AgentsMapDirectSendRouting.resolve,
-            submit: AgentsMapDirectSendRouting.submit
-        )
+        AgentsMapDirectSendService(connection: connection, backend: AgentsMapDirectSendRoutingBackend())
     }
 
     private static let legacyRuntimeDefaultKeys = [

@@ -9,6 +9,7 @@ final class AgentHostSessionCreation {
     enum Kind {
         case child(parentID: UUID)
         case oversightLane(creatorID: UUID)
+        case directSend
 
         var usesDedicatedHost: Bool {
             if case .child = self { return true }
@@ -23,6 +24,7 @@ final class AgentHostSessionCreation {
                 // Running into a user-supplied tab establishes lineage, not cleanup ownership.
                 if !bindingExistingTab { session.ownedSubagentOf = parentID }
             case let .oversightLane(creatorID): session.createdByOverseerSessionID = creatorID
+            case .directSend: break
             }
         }
     }

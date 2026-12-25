@@ -455,7 +455,7 @@ extension MCPServerViewModel {
 
     /// Disables tools for this window.
     func stopServer() async {
-        _ = await setWindowToolsEnabled(false)
+        _ = await setWindowToolsEnabled(false, marksExplicitlyDisabled: false)
     }
 
     /// Convenience UI toggle.
@@ -474,15 +474,18 @@ extension MCPServerViewModel {
     func setWindowToolsEnabled(
         _ enabled: Bool,
         invalidateCatalogBeforeUpdate: Bool = true,
-        publishesRequestChange: Bool = true
+        publishesRequestChange: Bool = true,
+        marksExplicitlyDisabled: Bool = true
     ) async -> Bool {
         toolRegistrationIntentGeneration &+= 1
         let intentGeneration = toolRegistrationIntentGeneration
         let requestChanged = windowToolsRequested != enabled
         windowToolsRequested = enabled
         setWindowToolRegistrationFailureDescription(nil)
-        if !enabled {
-            updateWindowToolsEnabled(false)
+        if enabled {
+            applyWindowToolsEnabled(windowToolsEnabled, explicitlyDisabled: false)
+        } else {
+            applyWindowToolsEnabled(false, explicitlyDisabled: marksExplicitlyDisabled ? true : nil)
         }
         // Before the first await, so observers see the intent even if registration stays pending
         // or fails; an unchanged intent still re-runs the transition below.
@@ -579,19 +582,19 @@ extension MCPServerViewModel {
             await service.join(windowID: windowID)
             guard intentGeneration == toolRegistrationIntentGeneration else {
                 if !windowToolsRequested {
-                    updateWindowToolsEnabled(false)
+                    applyWindowToolsEnabled(false, explicitlyDisabled: nil)
                     await unregisterWindowToolRegistration(handle)
                     await service.leave(windowID: windowID)
                 }
                 return false
             }
 
-            updateWindowToolsEnabled(true)
+            applyWindowToolsEnabled(true, explicitlyDisabled: false)
             setWindowToolRegistrationFailureDescription(nil)
             await service.refreshState()
             guard intentGeneration == toolRegistrationIntentGeneration else {
                 if !windowToolsRequested {
-                    updateWindowToolsEnabled(false)
+                    applyWindowToolsEnabled(false, explicitlyDisabled: nil)
                     await unregisterWindowToolRegistration(handle)
                     await service.leave(windowID: windowID)
                 }
@@ -615,7 +618,7 @@ extension MCPServerViewModel {
         intentGeneration: UInt64
     ) {
         guard intentGeneration == toolRegistrationIntentGeneration, windowToolsRequested else { return }
-        updateWindowToolsEnabled(false)
+        applyWindowToolsEnabled(false, explicitlyDisabled: nil)
         let description = "\(phase): \(String(reflecting: error))"
         setWindowToolRegistrationFailureDescription(description)
         logger.error("MCP window registration failed window=\(windowID) phase=\(phase) error=\(String(reflecting: error))")

@@ -323,13 +323,14 @@ extension AgentModeViewModel {
 
     func agentsMapSubmitResidentTask(
         _ target: MCPResidentTarget, incarnation: AgentsMapDirectSend.Target, requestID: UUID, text: String,
+        when: AgentsMapDirectSend.SubmitWhen? = nil,
         writer: AgentSessionRuntimeStore.Command,
         externalInputMetadata: AgentExternalInputMetadata = .init(origin: .agentsMap, clientLabel: "Agents Map"),
         windowIsCurrent: @escaping @MainActor () -> Bool
     ) async -> AgentsMapDirectSend.Response {
         await AgentSessionResidentInput(runtime: linkExecutionRuntime).submitDirectSend(
             session: target.session, endpoint: target.endpoint, incarnation: incarnation,
-            requestID: requestID, text: text, writer: writer, externalInputMetadata: externalInputMetadata,
+            requestID: requestID, text: text, when: when, writer: writer, externalInputMetadata: externalInputMetadata,
             context: residentInputContext(for: target.session, sessionID: target.endpoint.sessionID),
             targetIsCurrent: windowIsCurrent
         )

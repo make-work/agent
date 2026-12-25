@@ -135,10 +135,10 @@ final class AgentSessionHostWorkspaceActivation {
         return DomainAgentCarrierPlacement(tabID: tabID, sessionID: sessionID, claims: oversightClaims) == .openTab
     }
 
-    /// Whether the last window to leave this host had its MCP tools on. A detached host has no
-    /// window to ask, so closing the window of a tools-off project must not open it to clients.
-    /// A host that no window has presented stays off.
-    private(set) var detachedWindowToolsEnabled = false
+    /// Whether the last window to leave this host allowed MCP direct sends. Nil means no window
+    /// has departed this host (for example, a detached/windowless-loaded workspace), which stays
+    /// open to direct sends unless a window explicitly disabled MCP window tools.
+    private(set) var detachedWindowToolsEnabled: Bool?
 
     func recordDepartingWindow(toolsEnabled: Bool) {
         detachedWindowToolsEnabled = toolsEnabled

@@ -5,8 +5,72 @@ import RepoPromptDomainRuntime
 import RepoPromptShared
 
 @MainActor
+protocol AgentsMapDirectSendBackend {
+    func resolve(_ lookup: AgentsMapDirectSend.Lookup, epoch: UUID) async -> AgentsMapDirectSend.Response
+    func pending(_ target: AgentsMapDirectSend.PendingTarget, epoch: UUID) async -> AgentsMapDirectSend.Response
+    func submit(
+        id: UUID,
+        target: AgentsMapDirectSend.Target,
+        text: String,
+        when: AgentsMapDirectSend.SubmitWhen?,
+        metadata: AgentExternalInputMetadata
+    ) async -> AgentsMapDirectSend.Response
+    func respond(
+        id: UUID,
+        target: AgentsMapDirectSend.Target,
+        interactionID: UUID,
+        answer: AgentsMapDirectSend.RespondAnswer
+    ) async -> AgentsMapDirectSend.Response
+    func stop(id: UUID, target: AgentsMapDirectSend.Target, turnID: UUID) async -> AgentsMapDirectSend.Response
+    func create(
+        id: UUID,
+        workspaceID: UUID,
+        text: String,
+        metadata: AgentExternalInputMetadata,
+        epoch: UUID
+    ) async -> AgentsMapDirectSend.Response
+}
+
+@MainActor
 final class AgentsMapDirectSendService {
     typealias Wire = AgentsMapDirectSend
+    typealias ResolveHandler = @MainActor (Wire.Lookup, UUID) async -> Wire.Response
+    typealias LegacySubmitHandler = @MainActor (UUID, Wire.Target, String, AgentExternalInputMetadata) async -> Wire.Response
+
+    private struct LegacyBackend: AgentsMapDirectSendBackend {
+        let resolveHandler: ResolveHandler
+        let submitHandler: LegacySubmitHandler
+
+        func resolve(_ lookup: Wire.Lookup, epoch: UUID) async -> Wire.Response {
+            await resolveHandler(lookup, epoch)
+        }
+
+        func pending(_ target: Wire.PendingTarget, epoch: UUID) async -> Wire.Response {
+            await AgentsMapDirectSendRouting.pending(target, epoch: epoch)
+        }
+
+        func submit(
+            id: UUID, target: Wire.Target, text: String, when _: Wire.SubmitWhen?, metadata: AgentExternalInputMetadata
+        ) async -> Wire.Response {
+            await submitHandler(id, target, text, metadata)
+        }
+
+        func respond(
+            id: UUID, target: Wire.Target, interactionID: UUID, answer: Wire.RespondAnswer
+        ) async -> Wire.Response {
+            await AgentsMapDirectSendRouting.respond(id: id, expected: target, interactionID: interactionID, answer: answer)
+        }
+
+        func stop(id: UUID, target: Wire.Target, turnID: UUID) async -> Wire.Response {
+            await AgentsMapDirectSendRouting.stop(id: id, expected: target, turnID: turnID)
+        }
+
+        func create(
+            id: UUID, workspaceID: UUID, text: String, metadata: AgentExternalInputMetadata, epoch: UUID
+        ) async -> Wire.Response {
+            await AgentsMapDirectSendRouting.create(id: id, workspaceID: workspaceID, text: text, metadata: metadata, epoch: epoch)
+        }
+    }
 
     private static let capacity = 512
     private static let ttl: Duration = .seconds(15 * 60)
@@ -15,7 +79,7 @@ final class AgentsMapDirectSendService {
 
     private struct Entry {
         let channel: Channel
-        let target: Wire.Target
+        let target: Wire.Target?
         let digest: SHA256.Digest
         let reservation: UUID
         var settlement: Settlement
@@ -30,36 +94,56 @@ final class AgentsMapDirectSendService {
     let epoch: UUID
     private let now: () -> ContinuousClock.Instant
     private let connection: AgentsMapConnection
-    private let resolve: @MainActor (Wire.Lookup, UUID) async -> Wire.Response
-    private let submit: @MainActor (UUID, Wire.Target, String, AgentExternalInputMetadata) async -> Wire.Response
+    private let backend: any AgentsMapDirectSendBackend
     /// There is exactly one admitted namespace: the local app/user integration principal.
     private var entries: [UUID: Entry] = [:]
 
     init(
-        epoch: UUID = UUID(), now: @escaping () -> ContinuousClock.Instant = { .now },
+        epoch: UUID = UUID(),
+        now: @escaping () -> ContinuousClock.Instant = { .now },
         connection: AgentsMapConnection,
-        resolve: @escaping @MainActor (Wire.Lookup, UUID) async -> Wire.Response,
-        submit: @escaping @MainActor (UUID, Wire.Target, String, AgentExternalInputMetadata) async -> Wire.Response
+        backend: any AgentsMapDirectSendBackend = AgentsMapDirectSendRoutingBackend()
     ) {
         self.epoch = epoch
         self.now = now
         self.connection = connection
-        self.resolve = resolve
-        self.submit = submit
+        self.backend = backend
+    }
+
+    convenience init(
+        epoch: UUID = UUID(),
+        now: @escaping () -> ContinuousClock.Instant = { .now },
+        connection: AgentsMapConnection,
+        resolve: @escaping ResolveHandler,
+        submit: @escaping LegacySubmitHandler
+    ) {
+        self.init(
+            epoch: epoch,
+            now: now,
+            connection: connection,
+            backend: LegacyBackend(resolveHandler: resolve, submitHandler: submit)
+        )
     }
 
     func handle(_ document: Wire.Document) async -> Wire.Response {
         switch document {
         case let .request(request, nil):
+            if request.requiresBearerToken {
+                return Self.refusal(request, status: .error, code: .invalidBearerToken)
+            }
             return await handle(request)
         case let .request(request, token?):
             guard await connection.accepts(token) else {
                 return Self.refusal(request, status: .error, code: .invalidBearerToken, unknown: request.isReceipt)
             }
+            let requestID: UUID? = switch request {
+            case let .submit(id, _, _, _), let .create(id, _, _): id
+            default: nil
+            }
             return await handle(
                 request,
                 channel: .agentsMap,
-                metadata: .init(origin: .connectedAgentsMap, clientLabel: "Agents Map")
+                metadata: .init(origin: .connectedAgentsMap, clientLabel: "Agents Map", requestId: requestID)
             )
         case let .revoke(token):
             do {
@@ -74,7 +158,15 @@ final class AgentsMapDirectSendService {
     }
 
     func handle(_ request: Wire.Request) async -> Wire.Response {
-        await handle(request, channel: .agentsMap, metadata: .init(origin: .agentsMap, clientLabel: "Agents Map"))
+        if request.requiresBearerToken {
+            return Self.refusal(request, status: .error, code: .invalidBearerToken)
+        }
+        let requestID: UUID? = if case let .submit(id, _, _, _) = request { id } else { nil }
+        return await handle(
+            request,
+            channel: .agentsMap,
+            metadata: .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: requestID)
+        )
     }
 
     func handleExternalClient(_ request: ExternalClientSend.Request) async -> Wire.Response {
@@ -89,7 +181,12 @@ final class AgentsMapDirectSendService {
     private func handle(_ request: Wire.Request, channel: Channel, metadata: AgentExternalInputMetadata) async -> Wire.Response {
         switch request {
         case let .resolve(lookup):
-            return await resolve(lookup, epoch)
+            return await backend.resolve(lookup, epoch: epoch)
+        case let .pending(target):
+            if case let .target(resolved) = target, resolved.appEpoch != epoch {
+                return Self.refusal(request, status: .closedOrMissing, code: .epochMismatch)
+            }
+            return await backend.pending(target, epoch: epoch)
         case let .receipt(id, appEpoch):
             guard appEpoch == epoch else {
                 return Self.refusal(request, status: .error, code: .epochMismatch, unknown: true)
@@ -98,79 +195,155 @@ final class AgentsMapDirectSendService {
                 return Self.refusal(request, status: .error, code: .receiptUnavailable, unknown: true)
             }
             return replay(entry, request: request)
-        case let .submit(id, target, text):
+        case let .submit(id, target, text, when):
             guard target.appEpoch == epoch else {
                 return Self.refusal(request, status: .closedOrMissing, code: .epochMismatch)
             }
-            let digest = Self.digest(channel: channel, target: target, text: text, metadata: metadata)
-            if let entry = retainedEntry(id) {
-                guard entry.channel == channel, entry.target == target, entry.digest == digest else {
-                    return Self.refusal(request, status: .error, code: .keyConflict)
-                }
-                return replay(entry, request: request)
+            let digest = Self.digest(
+                channel: channel,
+                operation: "submit",
+                target: target,
+                fields: [text, when?.rawValue],
+                metadata: metadata
+            )
+            return await executeIdempotent(id: id, channel: channel, target: target, digest: digest, request: request) { [backend] in
+                await backend.submit(id: id, target: target, text: text, when: when, metadata: metadata)
             }
-            let instant = now()
-            entries = entries.filter { _, entry in
-                if case let .terminal(_, expiry) = entry.settlement {
-                    return instant < expiry
-                }
-                return true
+        case let .respond(id, target, interactionID, answer):
+            guard target.appEpoch == epoch else {
+                return Self.refusal(request, status: .closedOrMissing, code: .epochMismatch)
             }
-            guard entries.count < Self.capacity else {
-                return Self.refusal(request, status: .busy, code: .ledgerFull)
+            let digest = Self.digest(
+                channel: channel,
+                operation: "respond",
+                target: target,
+                fields: [interactionID.uuidString] + Self.answerDigestFields(answer),
+                metadata: metadata
+            )
+            return await executeIdempotent(id: id, channel: channel, target: target, digest: digest, request: request) { [backend] in
+                await backend.respond(id: id, target: target, interactionID: interactionID, answer: answer)
             }
-
-            // The app owns this task, not the connection awaiting a reply. No suspension
-            // occurs between reserving the key and installing the sole submission task.
-            let reservation = UUID()
-            let task = Task { @MainActor in
-                let reply = await submit(id, target, text, metadata)
-                let waiter = entries[id]?.waiter
-                entries[id]?.waiter = nil
-                entries[id]?.settlement = .terminal(reply, expires: now().advanced(by: Self.ttl))
-                waiter?.resume(returning: reply)
+        case let .stop(id, target, turnID):
+            guard target.appEpoch == epoch else {
+                return Self.refusal(request, status: .closedOrMissing, code: .epochMismatch)
             }
-            entries[id] = Entry(channel: channel, target: target, digest: digest, reservation: reservation, settlement: .inFlight(task))
-            let pending = Self.refusal(request, status: .error, code: .inProgress, unknown: true)
-            return await withTaskCancellationHandler {
-                await withCheckedContinuation { continuation in
-                    if Task.isCancelled {
-                        continuation.resume(returning: pending)
-                    } else if case let .terminal(reply, _) = entries[id]?.settlement {
-                        continuation.resume(returning: reply)
-                    } else {
-                        entries[id]?.waiter = continuation
-                    }
-                }
-            } onCancel: {
-                Task { @MainActor in
-                    guard self.entries[id]?.reservation == reservation else { return }
-                    let waiter = self.entries[id]?.waiter
-                    self.entries[id]?.waiter = nil
-                    waiter?.resume(returning: pending)
-                }
+            let digest = Self.digest(
+                channel: channel,
+                operation: "stop",
+                target: target,
+                fields: [turnID.uuidString],
+                metadata: metadata
+            )
+            return await executeIdempotent(id: id, channel: channel, target: target, digest: digest, request: request) { [backend] in
+                await backend.stop(id: id, target: target, turnID: turnID)
+            }
+        case let .create(id, workspaceID, text):
+            let digest = Self.digest(
+                channel: channel,
+                operation: "create",
+                target: nil,
+                fields: [workspaceID.uuidString, text],
+                metadata: metadata
+            )
+            return await executeIdempotent(id: id, channel: channel, target: nil, digest: digest, request: request) { [backend, epoch] in
+                await backend.create(id: id, workspaceID: workspaceID, text: text, metadata: metadata, epoch: epoch)
             }
         }
     }
 
-    private static func digest(channel: Channel, target: Wire.Target, text: String, metadata: AgentExternalInputMetadata) -> SHA256.Digest {
+    private func executeIdempotent(
+        id: UUID,
+        channel: Channel,
+        target: Wire.Target?,
+        digest: SHA256.Digest,
+        request: Wire.Request,
+        operation: @escaping @MainActor () async -> Wire.Response
+    ) async -> Wire.Response {
+        if let entry = retainedEntry(id) {
+            guard entry.channel == channel, entry.target == target, entry.digest == digest else {
+                return Self.refusal(request, status: .error, code: .keyConflict)
+            }
+            return replay(entry, request: request)
+        }
+        let instant = now()
+        entries = entries.filter { _, entry in
+            if case let .terminal(_, expiry) = entry.settlement {
+                return instant < expiry
+            }
+            return true
+        }
+        guard entries.count < Self.capacity else {
+            return Self.refusal(request, status: .busy, code: .ledgerFull)
+        }
+
+        // The app owns this task, not the connection awaiting a reply. No suspension
+        // occurs between reserving the key and installing the sole submission task.
+        let reservation = UUID()
+        let task = Task {
+            let reply = await operation()
+            let waiter = entries[id]?.waiter
+            entries[id]?.waiter = nil
+            entries[id]?.settlement = .terminal(reply, expires: now().advanced(by: Self.ttl))
+            waiter?.resume(returning: reply)
+        }
+        entries[id] = Entry(channel: channel, target: target, digest: digest, reservation: reservation, settlement: .inFlight(task))
+        let pending = Self.refusal(request, status: .error, code: .inProgress, unknown: true)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: pending)
+                } else if case let .terminal(reply, _) = entries[id]?.settlement {
+                    continuation.resume(returning: reply)
+                } else {
+                    entries[id]?.waiter = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                guard self.entries[id]?.reservation == reservation else { return }
+                let waiter = self.entries[id]?.waiter
+                self.entries[id]?.waiter = nil
+                waiter?.resume(returning: pending)
+            }
+        }
+    }
+
+    private static func answerDigestFields(_ answer: Wire.RespondAnswer) -> [String?] {
+        switch answer {
+        case let .decision(decision):
+            ["decision", decision.rawValue]
+        case let .question(options, text):
+            ["question", String(options.count)] + options.map(Optional.some) + [text]
+        }
+    }
+
+    private static func digest(
+        channel: Channel,
+        operation: String,
+        target: Wire.Target?,
+        fields: [String?],
+        metadata: AgentExternalInputMetadata
+    ) -> SHA256.Digest {
         var hasher = SHA256()
+        let targetFields: [String?] = if let target {
+            [
+                String(target.windowID),
+                target.workspaceID.uuidString,
+                target.tabID.uuidString,
+                target.sessionID.uuidString,
+                target.appEpoch.uuidString,
+                target.persistentBindingGeneration.uuidString,
+                target.bindingTransitionGeneration
+            ]
+        } else {
+            [nil, nil, nil, nil, nil, nil, nil]
+        }
+        let allFields: [String?] = [channel.rawValue, "1", operation]
+            + targetFields
+            + fields
+            + [metadata.origin.rawValue, metadata.clientLabel, metadata.context]
         // Length-prefix exact UTF-8 values; distinguish absent optional fields from present values.
-        for field in [
-            channel.rawValue,
-            "1",
-            String(target.windowID),
-            target.workspaceID.uuidString,
-            target.tabID.uuidString,
-            target.sessionID.uuidString,
-            target.appEpoch.uuidString,
-            target.persistentBindingGeneration.uuidString,
-            target.bindingTransitionGeneration,
-            text,
-            metadata.origin.rawValue,
-            metadata.clientLabel,
-            metadata.context
-        ] as [String?] {
+        for field in allFields {
             if let field {
                 hasher.update(data: Data("\(field.utf8.count):".utf8))
                 hasher.update(data: Data(field.utf8))
@@ -214,7 +387,10 @@ final class AgentsMapDirectSendService {
         switch request {
         case .resolve:
             return .resolve(status: status, target: nil, reason: .init(code, acceptanceUnknown: unknown))
-        case let .receipt(requestID, _), let .submit(requestID, _, _):
+        case .pending:
+            return .pending(status: status, target: nil, interaction: nil, reason: .init(code, acceptanceUnknown: unknown))
+        case let .receipt(requestID, _), let .submit(requestID, _, _, _),
+             let .respond(requestID, _, _, _), let .stop(requestID, _, _), let .create(requestID, _, _):
             id = requestID
         }
         return .receipt(

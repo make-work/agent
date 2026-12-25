@@ -604,7 +604,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let firstRow = try XCTUnwrap(session.items.last { $0.kind == .user })
         XCTAssertEqual(itemID, firstRow.id.uuidString)
         XCTAssertEqual(firstRow.text, "hello from agents map")
-        XCTAssertEqual(firstRow.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map"))
+        XCTAssertEqual(firstRow.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: agentsMapRequestID))
         XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "local draft")
 
         // 2. External Client channel: resolve -> submit
@@ -692,7 +692,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertEqual(session.items.map(\.id), priorIDs + [row.id])
         XCTAssertEqual(rowID, row.id.uuidString)
         XCTAssertEqual(row.text, "after handoff")
-        XCTAssertEqual(row.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map"))
+        XCTAssertEqual(row.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: requestID))
         XCTAssertEqual(owner.draftRuntime.text(for: tab.id), "local draft")
     }
 
@@ -3738,6 +3738,170 @@ final class AgentsMapDirectSendTests: XCTestCase {
         XCTAssertNotNil(board.data(forType: AgentsMapConnectionClipboard.concealedType))
     }
 
+    func testV11OpsAuthBoundariesIdempotencyAndConflicts() async throws {
+        final class MockBackend: AgentsMapDirectSendBackend {
+            var pendingCalls = 0
+            var respondCalls = 0
+            var stopCalls = 0
+            var createCalls = 0
+            var submitMetadata: [AgentExternalInputMetadata] = []
+            var submitWhens: [Wire.SubmitWhen?] = []
+            var createMetadata: [AgentExternalInputMetadata] = []
+
+            func resolve(_: Wire.Lookup, epoch: UUID) async -> Wire.Response {
+                let t = try! Wire.Target(
+                    windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                    appEpoch: epoch, persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+                )
+                return .resolve(status: .ready, target: t, reason: nil)
+            }
+
+            func pending(_: Wire.PendingTarget, epoch: UUID) async -> Wire.Response {
+                pendingCalls += 1
+                let t = try! Wire.Target(
+                    windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                    appEpoch: epoch, persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+                )
+                return .pending(status: .none, target: t, interaction: nil, reason: nil)
+            }
+
+            func submit(
+                id: UUID, target: Wire.Target, text _: String, when: Wire.SubmitWhen?, metadata: AgentExternalInputMetadata
+            ) async -> Wire.Response {
+                submitWhens.append(when)
+                submitMetadata.append(metadata)
+                return .receipt(
+                    id: id, status: when == .afterTurn ? .queued : .sent, accepted: true, persisted: true,
+                    dispatched: when != .afterTurn, transcriptItemID: UUID().uuidString, target: target, reason: nil
+                )
+            }
+
+            func respond(
+                id: UUID, target: Wire.Target, interactionID: UUID, answer _: Wire.RespondAnswer
+            ) async -> Wire.Response {
+                respondCalls += 1
+                return .receipt(
+                    id: id, status: .sent, accepted: true, persisted: false, dispatched: true,
+                    transcriptItemID: interactionID.uuidString, target: target, reason: nil
+                )
+            }
+
+            func stop(id: UUID, target: Wire.Target, turnID: UUID) async -> Wire.Response {
+                stopCalls += 1
+                return .receipt(
+                    id: id, status: .stopped, accepted: true, persisted: false, dispatched: true,
+                    transcriptItemID: turnID.uuidString, target: target, reason: nil
+                )
+            }
+
+            func create(
+                id: UUID, workspaceID: UUID, text _: String, metadata: AgentExternalInputMetadata, epoch: UUID
+            ) async -> Wire.Response {
+                createCalls += 1
+                createMetadata.append(metadata)
+                let created = try! Wire.Target(
+                    windowID: 2, workspaceID: workspaceID, tabID: UUID(), sessionID: UUID(),
+                    appEpoch: epoch, persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+                )
+                return .receipt(
+                    id: id, status: .sent, accepted: true, persisted: true, dispatched: true,
+                    transcriptItemID: UUID().uuidString, target: created, reason: nil
+                )
+            }
+        }
+
+        let connection = makeTestConnection()
+        let token = try await connectToken(connection)
+        let backend = MockBackend()
+        let service = AgentsMapDirectSendService(connection: connection, backend: backend)
+
+        let target = try target(epoch: service.epoch)
+        let lookup = try JSONDecoder().decode(
+            Wire.Lookup.self, from: JSONSerialization.data(withJSONObject: ["session_id": target.sessionID.uuidString])
+        )
+        let interactionID = UUID()
+        let turnID = UUID()
+        let workspaceID = UUID()
+
+        // pending is read-only without bearer_token, refuses bad bearer_token, checks epoch on full target.
+        let readOnlyPending = await service.handle(.request(.pending(.lookup(lookup)), bearerToken: nil))
+        guard case .pending(.none, _?, nil, nil) = readOnlyPending else {
+            return XCTFail("Expected read-only pending without token, got \(readOnlyPending)")
+        }
+        XCTAssertEqual(backend.pendingCalls, 1)
+        let badPending = await service.handle(.request(.pending(.lookup(lookup)), bearerToken: "wrong"))
+        guard case let .pending(.error, nil, nil, badPendingReason?) = badPending else {
+            return XCTFail("Expected invalid_bearer_token on pending, got \(badPending)")
+        }
+        XCTAssertEqual(badPendingReason, .init(.invalidBearerToken, acceptanceUnknown: false))
+        let stalePending = await service.handle(.request(.pending(.target(try self.target(epoch: UUID()))), bearerToken: token))
+        guard case let .pending(.closedOrMissing, nil, nil, stalePendingReason?) = stalePending else {
+            return XCTFail("Expected epoch_mismatch on stale pending target, got \(stalePending)")
+        }
+        XCTAssertEqual(stalePendingReason, .init(.epochMismatch, acceptanceUnknown: false))
+        XCTAssertEqual(backend.pendingCalls, 1)
+
+        // respond, stop, create MUST require a valid bearer_token (omitted and wrong both fail with invalid_bearer_token).
+        let respondReq = Wire.Request.respond(id: UUID(), target: target, interactionID: interactionID, answer: .question(options: ["Yes"], text: nil))
+        let stopReq = Wire.Request.stop(id: UUID(), target: target, turnID: turnID)
+        let createReq = Wire.Request.create(id: UUID(), workspaceID: workspaceID, text: "New chat")
+        for req in [respondReq, stopReq, createReq] {
+            for supplied in [nil, "wrong", ""] as [String?] {
+                let refused = await service.handle(.request(req, bearerToken: supplied))
+                XCTAssertEqual(reason(refused), .init(.invalidBearerToken, acceptanceUnknown: false))
+            }
+        }
+        XCTAssertEqual(backend.respondCalls, 0)
+        XCTAssertEqual(backend.stopCalls, 0)
+        XCTAssertEqual(backend.createCalls, 0)
+
+        // Valid bearer_token executes each op idempotently and replays receipts.
+        let r1 = await service.handle(.request(respondReq, bearerToken: token))
+        let r2 = await service.handle(.request(respondReq, bearerToken: token))
+        XCTAssertEqual(r1, r2)
+        XCTAssertEqual(backend.respondCalls, 1)
+        if case let .respond(rid, _, _, _) = respondReq {
+            let conflict = await service.handle(.request(
+                .respond(id: rid, target: target, interactionID: interactionID, answer: .question(options: ["No"], text: nil)),
+                bearerToken: token
+            ))
+            XCTAssertEqual(reason(conflict), .init(.keyConflict))
+            let receipt = await service.handle(.request(.receipt(id: rid, appEpoch: service.epoch), bearerToken: nil))
+            XCTAssertEqual(receipt, r1)
+        }
+
+        let s1 = await service.handle(.request(stopReq, bearerToken: token))
+        let s2 = await service.handle(.request(stopReq, bearerToken: token))
+        XCTAssertEqual(s1, s2)
+        XCTAssertEqual(backend.stopCalls, 1)
+        if case let .stop(sid, _, _) = stopReq {
+            let conflict = await service.handle(.request(.stop(id: sid, target: target, turnID: UUID()), bearerToken: token))
+            XCTAssertEqual(reason(conflict), .init(.keyConflict))
+        }
+
+        let c1 = await service.handle(.request(createReq, bearerToken: token))
+        let c2 = await service.handle(.request(createReq, bearerToken: token))
+        XCTAssertEqual(c1, c2)
+        XCTAssertEqual(backend.createCalls, 1)
+        if case let .create(cid, _, _) = createReq {
+            XCTAssertEqual(backend.createMetadata.first?.requestId, cid)
+            XCTAssertEqual(backend.createMetadata.first?.origin, .connectedAgentsMap)
+            let conflict = await service.handle(.request(.create(id: cid, workspaceID: workspaceID, text: "Different"), bearerToken: token))
+            XCTAssertEqual(reason(conflict), .init(.keyConflict))
+        }
+
+        // submit when: .afterTurn vs absent when on same request_id -> key_conflict; requestId persisted.
+        let afterTurnID = UUID()
+        let queued = await service.handle(.request(.submit(id: afterTurnID, target: target, text: "queued", when: .afterTurn), bearerToken: token))
+        guard case .receipt(afterTurnID, .queued, true, true, false, _, target, nil) = queued else {
+            return XCTFail("Expected queued receipt, got \(queued)")
+        }
+        XCTAssertEqual(backend.submitWhens, [.afterTurn])
+        XCTAssertEqual(backend.submitMetadata.first?.requestId, afterTurnID)
+        let whenConflict = await service.handle(.request(.submit(id: afterTurnID, target: target, text: "queued", when: nil), bearerToken: token))
+        XCTAssertEqual(reason(whenConflict), .init(.keyConflict))
+    }
+
     private func makeTestConnection() -> AgentsMapConnection {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("AgentsMapDirectSendConn-\(UUID().uuidString)", isDirectory: true)
@@ -3874,7 +4038,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertTrue(instruction.text?.contains(text) == true)
             let rows = session.items.filter { $0.kind == .user && $0.text == text }
             XCTAssertEqual(rows.map(\.id.uuidString), [itemID])
-            XCTAssertEqual(rows.first?.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map"))
+            XCTAssertEqual(rows.first?.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map", requestId: id))
 
             let after = try writer(fixture)
             XCTAssertTrue(after.session === session)
@@ -4220,13 +4384,16 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertEqual(session.items.count(where: { $0.text == text }), 1)
         }
 
-        func testIndependentHostStaysClosedWithoutAWindowOnItsProject() async throws {
+        func testIndependentHostAllowsDirectSendWithoutOpenWindowUnlessExplicitlyDisabled() async throws {
             let fixture = try await makeFixture(inBackgroundTab: true)
             try await loadIndependentSession(fixture)
             let waiting = try await waitForInstruction(fixture)
             defer { withExtendedLifetime(waiting) {} }
-            try await assertResolveRefused(fixture, .windowToolsDisabled)
+            let target = try await resolveReady(fixture)
+            XCTAssertEqual(target.sessionID, fixture.sessionID)
+            XCTAssertEqual(target.workspaceID, fixture.workspace.id)
 
+            // An unrelated workspace window with tools disabled does not block this project.
             let tab = ComposeTabState(name: "Elsewhere")
             var elsewhere = WorkspaceModel(
                 name: "Elsewhere", repoPaths: [],
@@ -4235,8 +4402,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             elsewhere.composeTabs = [tab]
             elsewhere.activeComposeTabID = tab.id
             try await create(elsewhere, in: fixture)
-            _ = try await openWindow(fixture, on: elsewhere)
-            try await assertResolveRefused(fixture, .windowToolsDisabled)
+            _ = try await openWindow(fixture, on: elsewhere, toolsEnabled: false)
+            let stillReady = try await resolveReady(fixture)
+            XCTAssertEqual(stillReady, target)
         }
 
         /// The project's other windows never answer for sessions a closed window ran itself.
@@ -4480,6 +4648,314 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let row = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
             XCTAssertEqual(row.externalInputMetadata?.origin, .connectedAgentsMap)
             XCTAssertTrue(row.hasNonLocalProvenance)
+        }
+
+        func testPendingAndRespondAnswerProductQuestionsAndKeepApprovalsManualOnly() async throws {
+            let fixture = try await makeFixture()
+            let token = try await fixture.connectToken()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let session = try fixture.liveSession()
+            let target = try await resolveReady(fixture)
+            let lookup = try fixture.lookup()
+
+            // No pending question/approval -> status: none.
+            let empty = await fixture.service.handle(.request(.pending(.lookup(lookup)), bearerToken: nil))
+            guard case .pending(.none, target, nil, nil) = empty else {
+                return XCTFail("Expected pending none, got \(empty)")
+            }
+
+            // Active ask_user product question -> pending returns question, respond answers cleanly.
+            let interactions = window.agentModeViewModel.interactionRuntime
+            let command = try window.agentModeViewModel.runtimeHost.scope.admit(session: session)
+            let askInteraction = AgentAskUserInteraction(questions: [
+                AgentAskUserQuestion(
+                    id: "q1",
+                    question: "Which branch strategy?",
+                    options: [
+                        AgentAskUserOption(label: "Rebase", description: "Linear history"),
+                        AgentAskUserOption(label: "Merge", description: "Preserve commits")
+                    ],
+                    allowsMultiple: false,
+                    allowsCustom: true
+                )
+            ])
+            let askTask = Task { @MainActor in
+                try await interactions.askUser(command: command, interaction: askInteraction)
+            }
+            try await AsyncTestWait.waitUntil("ask_user pending installed") {
+                session.pendingAskUser?.interaction.id == askInteraction.id
+            }
+
+            let pendingQuestion = await fixture.service.handle(.request(.pending(.target(target)), bearerToken: nil))
+            guard case .pending(.waiting, target, let interaction?, nil) = pendingQuestion else {
+                return XCTFail("Expected pending waiting question, got \(pendingQuestion)")
+            }
+            XCTAssertEqual(interaction.id, askInteraction.id)
+            XCTAssertEqual(interaction.kind, .question)
+            XCTAssertEqual(interaction.text, "Which branch strategy?")
+            XCTAssertTrue(interaction.freeText)
+            XCTAssertFalse(interaction.multiple)
+            XCTAssertEqual(interaction.options.map(\.id), ["Rebase", "Merge"])
+
+            // Omitted token fails closed with invalid_bearer_token.
+            let unauthRespond = await fixture.service.handle(.request(
+                .respond(id: UUID(), target: target, interactionID: askInteraction.id, answer: .question(options: ["Rebase"], text: nil)),
+                bearerToken: nil
+            ))
+            guard case let .receipt(_, .error, false, false, false, nil, nil, unauthReason?) = unauthRespond else {
+                return XCTFail("Expected invalid_bearer_token, got \(unauthRespond)")
+            }
+            XCTAssertEqual(unauthReason.code, .invalidBearerToken)
+            XCTAssertEqual(session.pendingAskUser?.id, askInteraction.id)
+
+            // Wrong interaction_id fails closed with interaction_changed.
+            let changedRespond = await fixture.service.handle(.request(
+                .respond(id: UUID(), target: target, interactionID: UUID(), answer: .question(options: ["Rebase"], text: nil)),
+                bearerToken: token
+            ))
+            guard case let .receipt(_, .error, false, false, false, nil, nil, changedReason?) = changedRespond else {
+                return XCTFail("Expected interaction_changed, got \(changedRespond)")
+            }
+            XCTAssertEqual(changedReason.code, .interactionChanged)
+            XCTAssertEqual(session.pendingAskUser?.id, askInteraction.id)
+
+            // Valid bearer token + answer resolves ask_user cleanly.
+            let respondID = UUID()
+            let respondReq = Wire.Request.respond(
+                id: respondID, target: target, interactionID: askInteraction.id,
+                answer: .question(options: ["Rebase"], text: nil)
+            )
+            let answered = await fixture.service.handle(.request(respondReq, bearerToken: token))
+            guard case .receipt(respondID, .sent, true, false, true, askInteraction.id.uuidString, target, nil) = answered else {
+                return XCTFail("Expected answered receipt, got \(answered)")
+            }
+            let askResponse = try await askTask.value
+            XCTAssertEqual(askResponse.answersByQuestionID["q1"]?.selectedOptions, ["Rebase"])
+            XCTAssertNil(session.pendingAskUser)
+
+            // Idempotent replay by request_id returns the original receipt; new request_id returns interaction_gone.
+            let replay = await fixture.service.handle(.request(respondReq, bearerToken: token))
+            XCTAssertEqual(replay, answered)
+            let gone = await fixture.service.handle(.request(
+                .respond(id: UUID(), target: target, interactionID: askInteraction.id, answer: .question(options: ["Rebase"], text: nil)),
+                bearerToken: token
+            ))
+            guard case let .receipt(_, .error, false, false, false, nil, nil, goneReason?) = gone else {
+                return XCTFail("Expected interaction_gone, got \(gone)")
+            }
+            XCTAssertEqual(goneReason.code, .interactionGone)
+
+            // Protected approval cards stay strictly manual-only in the Mac app (manual_approval_required).
+            let approval = AgentApprovalRequest(
+                requestID: .string("cmd-1"), method: "exec", kind: .commandExecution,
+                threadID: "t", turnID: "u", itemID: "i", reason: "Run rm -rf"
+            )
+            session.pendingApproval = approval
+            let pendingApproval = await fixture.service.handle(.request(.pending(.lookup(lookup)), bearerToken: token))
+            guard case let .pending(.waiting, _, approvalInteraction?, nil) = pendingApproval else {
+                return XCTFail("Expected pending approval, got \(pendingApproval)")
+            }
+            XCTAssertEqual(approvalInteraction.id, approval.id)
+            XCTAssertEqual(approvalInteraction.kind, .approval)
+
+            for attempt in [
+                Wire.RespondAnswer.decision(.accept),
+                Wire.RespondAnswer.decision(.decline),
+                Wire.RespondAnswer.question(options: [], text: "accept")
+            ] {
+                let manualOnly = await fixture.service.handle(.request(
+                    .respond(id: UUID(), target: target, interactionID: approval.id, answer: attempt),
+                    bearerToken: token
+                ))
+                guard case let .receipt(_, .needsApproval, false, false, false, nil, nil, manualReason?) = manualOnly else {
+                    return XCTFail("Expected manual_approval_required, got \(manualOnly)")
+                }
+                XCTAssertEqual(manualReason.code, .manualApprovalRequired)
+                XCTAssertEqual(session.pendingApproval?.id, approval.id)
+            }
+            session.pendingApproval = nil
+
+            let editReview = PendingApplyEditsReview(
+                scope: .init(windowID: window.windowID, tabID: session.tabID), path: "secret.swift", unifiedDiff: "@@ -1 +1 @@"
+            )
+            session.pendingApplyEditsReview = editReview
+            let pendingEdit = await fixture.service.handle(.request(.pending(.lookup(lookup)), bearerToken: token))
+            guard case let .pending(.waiting, _, editInteraction?, nil) = pendingEdit else {
+                return XCTFail("Expected pending edit review, got \(pendingEdit)")
+            }
+            XCTAssertEqual(editInteraction.kind, .approval)
+            let editRefused = await fixture.service.handle(.request(
+                .respond(id: UUID(), target: target, interactionID: editReview.id, answer: .decision(.accept)),
+                bearerToken: token
+            ))
+            guard case let .receipt(_, .needsApproval, false, false, false, nil, nil, editManualReason?) = editRefused else {
+                return XCTFail("Expected manual_approval_required for edit review, got \(editRefused)")
+            }
+            XCTAssertEqual(editManualReason.code, .manualApprovalRequired)
+            XCTAssertEqual(session.pendingApplyEditsReview?.id, editReview.id)
+            session.pendingApplyEditsReview = nil
+        }
+
+        func testStopMatchesTurnRequestIDAndFailsClosedOnTurnChangedOrNotRunning() async throws {
+            let fixture = try await makeFixture()
+            let token = try await fixture.connectToken()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let session = try fixture.liveSession()
+            let turnItem = AgentChatItem.user("Run long task", sequenceIndex: 0)
+            session.appendItem(turnItem)
+            let target = try await resolveReady(fixture)
+
+            // Wrong turn_id fails closed with turn_changed while leaving session running.
+            let wrongTurn = await fixture.service.handle(.request(
+                .stop(id: UUID(), target: target, turnID: UUID()), bearerToken: token
+            ))
+            guard case let .receipt(_, .error, false, false, false, nil, nil, wrongTurnReason?) = wrongTurn else {
+                return XCTFail("Expected turn_changed, got \(wrongTurn)")
+            }
+            XCTAssertEqual(wrongTurnReason.code, .turnChanged)
+            XCTAssertTrue(session.runState.isActive)
+
+            // Matching turn_id with valid token stops the run; replay is idempotent; subsequent new stop returns not_running.
+            let stopID = UUID()
+            let stopReq = Wire.Request.stop(id: stopID, target: target, turnID: turnItem.id)
+            let stopped = await fixture.service.handle(.request(stopReq, bearerToken: token))
+            guard case .receipt(stopID, .stopped, true, false, true, turnItem.id.uuidString, target, nil) = stopped else {
+                return XCTFail("Expected stopped receipt, got \(stopped)")
+            }
+            XCTAssertFalse(session.runState.isActive)
+            let replay = await fixture.service.handle(.request(stopReq, bearerToken: token))
+            XCTAssertEqual(replay, stopped)
+
+            let notRunning = await fixture.service.handle(.request(
+                .stop(id: UUID(), target: target, turnID: turnItem.id), bearerToken: token
+            ))
+            guard case let .receipt(_, .error, false, false, false, nil, nil, notRunningReason?) = notRunning else {
+                return XCTFail("Expected not_running, got \(notRunning)")
+            }
+            XCTAssertEqual(notRunningReason.code, .notRunning)
+        }
+
+        func testCreateStartsNewSessionInWorkspaceIdempotentlyAndPersistsRequestId() async throws {
+            let directory = try makeDirectory()
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(providerID: .openCode, commandPath: script.path)
+            let fixture = try await makeFixture(directory: directory, provider: provider)
+            let token = try await fixture.connectToken()
+
+            // Unloaded workspace fails closed with workspace_not_active.
+            let unloadedReply = await fixture.service.handle(.request(
+                .create(id: UUID(), workspaceID: UUID(), text: "Hello"), bearerToken: token
+            ))
+            guard case let .receipt(_, .closedOrMissing, false, false, false, nil, nil, unloadedReason?) = unloadedReply else {
+                return XCTFail("Expected workspace_not_active, got \(unloadedReply)")
+            }
+            XCTAssertEqual(unloadedReason.code, .workspaceNotActive)
+
+            let window = try await openWindow(fixture)
+            window.apiSettingsViewModel.isOpenCodeConnected = true
+            window.agentModeViewModel.selectedAgent = .openCode
+            window.agentModeViewModel.selectedModelRaw = window.agentModeViewModel.defaultModelRaw(for: .openCode)
+            let tabsBefore = window.workspaceManager.activeWorkspace?.composeTabs.count ?? 0
+
+            let createID = UUID()
+            let createReq = Wire.Request.create(id: createID, workspaceID: fixture.workspace.id, text: "First message from Atlas")
+            let created = await fixture.service.handle(.request(createReq, bearerToken: token))
+            guard case .receipt(createID, .sent, true, true, true, let itemID?, let newTarget?, nil) = created else {
+                return XCTFail("Expected created session receipt, got \(created)")
+            }
+            XCTAssertEqual(newTarget.workspaceID, fixture.workspace.id)
+            XCTAssertNotEqual(newTarget.tabID, fixture.tabID)
+            XCTAssertNotEqual(newTarget.sessionID, fixture.sessionID)
+            XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.count, tabsBefore + 1)
+
+            // Idempotent replay returns exact same receipt and does not create a second tab.
+            let replayed = await fixture.service.handle(.request(createReq, bearerToken: token))
+            XCTAssertEqual(replayed, created)
+            XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.count, tabsBefore + 1)
+
+            let newSession = try XCTUnwrap(window.agentModeViewModel.sessions[newTarget.tabID])
+            await newSession.agentTask?.value
+            let userRow = try XCTUnwrap(newSession.items.first(where: { $0.id.uuidString == itemID }))
+            XCTAssertEqual(userRow.externalInputMetadata?.origin, .connectedAgentsMap)
+            XCTAssertEqual(userRow.externalInputMetadata?.requestId, createID)
+            XCTAssertTrue(provider.promptedMessages.contains(where: {
+                $0.userMessage.contains("<client_message source=\"agents_map\">")
+                    && $0.userMessage.contains("First message from Atlas")
+            }))
+        }
+
+        func testSubmitWhenAfterTurnQueuesPolitelyBehindRunningTurnAndDrainsOnCompletion() async throws {
+            let directory = try makeDirectory()
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(providerID: .openCode, commandPath: script.path)
+            let fixture = try await makeFixture(directory: directory, provider: provider)
+            let token = try await fixture.connectToken()
+            let window = try await openWindow(fixture)
+            window.apiSettingsViewModel.isOpenCodeConnected = true
+            try installWaitingSession(fixture, in: window, agent: .openCode)
+            let session = try fixture.liveSession()
+            session.oversight.autoWakeOnUpdates = false
+            let target = try await resolveReady(fixture)
+
+            let afterTurnID = UUID()
+            let reply = await fixture.service.handle(.request(
+                .submit(id: afterTurnID, target: target, text: "Queued politely after turn", when: .afterTurn),
+                bearerToken: token
+            ))
+            guard case .receipt(afterTurnID, .queued, true, false, false, nil, target, nil) = reply else {
+                return XCTFail("Expected queued receipt for when=after_turn, got \(reply)")
+            }
+            XCTAssertTrue(session.hasDirectFollowUps)
+            XCTAssertTrue(provider.promptedMessages.isEmpty, "Must not interrupt the active turn")
+
+            // Complete the active turn; the queued after_turn message drains as the next idle turn.
+            session.runState = .completed
+            _ = session.endCurrentRunAttempt(source: "test.afterTurn")
+            try await AsyncTestWait.waitUntil("after_turn follow-up drained and dispatched", timeout: 10) {
+                !session.hasDirectFollowUps && !provider.promptedMessages.isEmpty
+            }
+            await session.agentTask?.value
+            let prompted = try XCTUnwrap(provider.promptedMessages.first?.userMessage)
+            XCTAssertTrue(prompted.contains("<client_message source=\"agents_map\">"))
+            XCTAssertTrue(prompted.contains("Queued politely after turn"))
+            let row = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
+            XCTAssertEqual(row.externalInputMetadata?.origin, .connectedAgentsMap)
+            XCTAssertEqual(row.externalInputMetadata?.requestId, afterTurnID)
+        }
+
+        func testWindowToolsDisabledFixForMinimizedNeverFocusedWindowAndBackgroundTab() async throws {
+            let fixture = try await makeFixture(inBackgroundTab: true)
+            let window = try await openWindow(fixture)
+            let native = PresenceWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+            native.minimized = true
+            window.nsWindow = native
+            defer { withExtendedLifetime(native) {} }
+
+            // Simulate a minimized, never-focused window whose MCP window tools were never registered
+            // (and restored with mcpToolsEnabled=false, isMiniaturized=true, lastFocusedAt=nil).
+            window.mcpServer.applyWindowToolsEnabled(false, explicitlyDisabled: false)
+            window.applyRestoredMCPToolsPreference(false, isUnfocusedInactive: true)
+            _ = await window.mcpServer.windowToolTransitionTail?.value
+            XCTAssertFalse(window.mcpServer.windowToolsEnabled)
+            XCTAssertFalse(window.mcpServer.windowToolsExplicitlyDisabled)
+
+            try installWaitingSession(fixture, in: window)
+            let waiting = try await waitForInstruction(fixture)
+            defer { withExtendedLifetime(waiting) {} }
+            let target = try await resolveReady(fixture)
+            XCTAssertEqual(target.windowID, window.windowID)
+            let reply = await fixture.service.handle(.submit(id: UUID(), target: target, text: "to minimized background tab"))
+            guard case .receipt(_, .sent, true, false, true, _?, target, nil) = reply else {
+                return XCTFail("Expected minimized never-focused window to accept direct send, got \(reply)")
+            }
+
+            // Explicitly disabling MCP window tools in Settings still refuses with window_tools_disabled.
+            _ = await window.mcpServer.setWindowToolsEnabled(false)
+            XCTAssertTrue(window.mcpServer.windowToolsExplicitlyDisabled)
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
+            try await assertSubmitRefused(fixture, target, .windowToolsDisabled)
         }
 
         // MARK: - Refusals

@@ -45,7 +45,10 @@ struct AgentSessionResidentInput {
     }
 
     private func residentAdmission(
-        _ session: AgentTabSession, direct: Bool, draining: Bool = false
+        _ session: AgentTabSession,
+        direct: Bool,
+        draining: Bool = false,
+        when: AgentsMapDirectSend.SubmitWhen? = nil
     ) -> AgentSessionLinkSteerAdmission {
         let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
             session: session, endpointMatchesGrant: true, isClosing: false
@@ -55,6 +58,23 @@ struct AgentSessionResidentInput {
             runStateIsActive: session.runState.isActive, pendingPromptExists: false,
             route: runtime.agentSessionLinkManagedSteerRoute(for: session)
         )
+        if direct, !draining, when == .afterTurn,
+           session.runState == .running || session.hasDirectFollowUps
+        {
+            switch admission {
+            case .blocked(.providerSwitchUnconfirmed), .blocked(.providerHandoverNeedsReview):
+                return admission
+            default:
+                break
+            }
+            if session.runState == .waitingForUser || session.directFollowUpQueueIsFull
+                || readiness.stopInProgress || readiness.isChangingExecutionLocation
+                || readiness.isPreparingInitialWorktree
+            {
+                return .blocked(.targetBusy)
+            }
+            return .steer(.acpQueued)
+        }
         guard direct, !draining, session.hasDirectFollowUps, session.selectedAgent.acpProviderID != nil else {
             return admission
         }
@@ -94,6 +114,7 @@ struct AgentSessionResidentInput {
     func submitDirectSend(
         session: AgentTabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
         incarnation: AgentsMapDirectSend.Target, requestID: UUID, text: String,
+        when: AgentsMapDirectSend.SubmitWhen? = nil,
         writer: AgentSessionRuntimeStore.Command, externalInputMetadata: AgentExternalInputMetadata,
         context: Context, targetIsCurrent: @escaping @MainActor () -> Bool
     ) async -> AgentsMapDirectSend.Response {
@@ -104,13 +125,13 @@ struct AgentSessionResidentInput {
         )
         guard let receipt = AgentSessionRuntimeStore.WriterReceipt(writer) else {
             return AgentsMapDirectSendService.refusal(
-                .submit(id: requestID, target: incarnation, text: text), status: .closedOrMissing, code: .targetChanged
+                .submit(id: requestID, target: incarnation, text: text, when: when), status: .closedOrMissing, code: .targetChanged
             )
         }
         let outcome = await submit(
             session: session, endpoint: endpoint, displayText: text, frame: frame,
             workflow: nil, attachments: [], externalInputMetadata: externalInputMetadata,
-            originatingCommand: writer, context: context,
+            originatingCommand: writer, context: context, when: when,
             targetIsCurrent: { [weak session] in
                 guard let session else { return false }
                 return targetIsCurrent() && receipt.disposition(for: session) == .current
@@ -184,6 +205,7 @@ struct AgentSessionResidentInput {
         originatingCommand: AgentSessionRuntimeStore.Command?,
         context: Context,
         drainingDirectSend: Bool = false,
+        when: AgentsMapDirectSend.SubmitWhen? = nil,
         targetIsCurrent: @escaping @MainActor () -> Bool
     ) async -> Outcome {
         let busy = Outcome.refused(.busy, .notSendable, legacy: AgentModeViewModel.mcpResidentBusyError)
@@ -209,7 +231,9 @@ struct AgentSessionResidentInput {
         if originatingCommand != nil, let (status, code) = AgentModeViewModel.agentsMapProviderRefusal(session.selectedAgent) {
             return .refused(status, code, legacy: AgentModeViewModel.mcpResidentBusyError)
         }
-        let admission = residentAdmission(session, direct: originatingCommand != nil, draining: drainingDirectSend)
+        let admission = residentAdmission(
+            session, direct: originatingCommand != nil, draining: drainingDirectSend, when: when
+        )
         if !attachments.isEmpty {
             guard case .idleTurn = admission else {
                 return .refused(.busy, .notSendable, legacy: "Wait for the current run to finish before sending attachments.")
@@ -228,7 +252,9 @@ struct AgentSessionResidentInput {
         }
         if drainingDirectSend {
             guard case .idleTurn = admission else { return busy }
-        } else if let originatingCommand, session.selectedAgent.acpProviderID != nil {
+        } else if let originatingCommand,
+                  when == .afterTurn || session.selectedAgent.acpProviderID != nil
+        {
             if admission == .steer(.acpQueued) {
                 guard let writer = AgentSessionRuntimeStore.WriterReceipt(originatingCommand) else { return busy }
                 let stop = AgentRunStartStopFence(session: session)
@@ -243,7 +269,7 @@ struct AgentSessionResidentInput {
                     _ = await Self(runtime: runtime).submit(
                         session: session, endpoint: endpoint, displayText: displayText, frame: frame,
                         workflow: workflow, attachments: attachments, externalInputMetadata: externalInputMetadata,
-                        originatingCommand: command, context: context, drainingDirectSend: true,
+                        originatingCommand: command, context: context, drainingDirectSend: true, when: nil,
                         targetIsCurrent: targetIsCurrent
                     )
                 }

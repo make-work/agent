@@ -57,10 +57,17 @@ package enum AgentsMapDirectSendCLI {
         return document
     }
 
+    private enum ReplyShape {
+        case lookup
+        case pending
+        case receipt
+    }
+
     private struct OperationShape {
         enum Kind {
             case resolve
             case revoke
+            case pending
             case receiptShaped
         }
 
@@ -69,10 +76,11 @@ package enum AgentsMapDirectSendCLI {
         let unknownBeforeSend: Bool
         let unknownOnUncertainOutcome: Bool
 
-        var lookupShape: Bool {
+        var replyShape: ReplyShape {
             switch kind {
-            case .resolve, .revoke: true
-            case .receiptShaped: false
+            case .resolve, .revoke: .lookup
+            case .pending: .pending
+            case .receiptShaped: .receipt
             }
         }
 
@@ -82,6 +90,8 @@ package enum AgentsMapDirectSendCLI {
                 status != .revoked
             case let (.revoke, .resolve(status, _, _)):
                 status != .ready
+            case (.pending, .pending):
+                true
             case let (.receiptShaped, .receipt(replyID, _, _, _, _, _, _, _)):
                 replyID == id
             default:
@@ -129,8 +139,14 @@ package enum AgentsMapDirectSendCLI {
             else { return failure(code) }
             let id = (object["request_id"] as? String).flatMap(UUID.init(uuidString:))
             let op = object["op"] as? String
-            let lookupShape = op == "resolve" || (!externalClient && op == "revoke")
-            return failure(code, id: id, lookupShape: lookupShape, unknown: op == "receipt")
+            let replyShape: ReplyShape = if op == "resolve" || (!externalClient && op == "revoke") {
+                .lookup
+            } else if !externalClient && op == "pending" {
+                .pending
+            } else {
+                .receipt
+            }
+            return failure(code, id: id, shape: replyShape, unknown: op == "receipt")
         }
 
         if let send {
@@ -154,7 +170,7 @@ package enum AgentsMapDirectSendCLI {
             default:
                 .transportNotSent
             }
-            return failure(code, id: shape.id, lookupShape: shape.lookupShape, unknown: shape.unknownBeforeSend)
+            return failure(code, id: shape.id, shape: shape.replyShape, unknown: shape.unknownBeforeSend)
         }
 
         let response = await executeSend(outbound: outbound, shape: shape) { request in
@@ -182,18 +198,18 @@ package enum AgentsMapDirectSendCLI {
             return failure(
                 .outcomeUnknown,
                 id: shape.id,
-                lookupShape: shape.lookupShape,
+                shape: shape.replyShape,
                 unknown: shape.unknownOnUncertainOutcome
             )
         } catch MCPError.methodNotFound {
-            return failure(.unsupportedMethod, id: shape.id, lookupShape: shape.lookupShape, unknown: shape.unknownBeforeSend)
+            return failure(.unsupportedMethod, id: shape.id, shape: shape.replyShape, unknown: shape.unknownBeforeSend)
         } catch CallFailure.notSent {
-            return failure(.transportNotSent, id: shape.id, lookupShape: shape.lookupShape, unknown: shape.unknownBeforeSend)
+            return failure(.transportNotSent, id: shape.id, shape: shape.replyShape, unknown: shape.unknownBeforeSend)
         } catch {
             return failure(
                 .outcomeUnknown,
                 id: shape.id,
-                lookupShape: shape.lookupShape,
+                shape: shape.replyShape,
                 unknown: shape.unknownOnUncertainOutcome
             )
         }
@@ -203,7 +219,10 @@ package enum AgentsMapDirectSendCLI {
         switch request {
         case .resolve:
             OperationShape(id: nil, kind: .resolve, unknownBeforeSend: false, unknownOnUncertainOutcome: false)
-        case let .submit(requestID, _, _):
+        case .pending:
+            OperationShape(id: nil, kind: .pending, unknownBeforeSend: false, unknownOnUncertainOutcome: false)
+        case let .submit(requestID, _, _, _), let .respond(requestID, _, _, _),
+             let .stop(requestID, _, _), let .create(requestID, _, _):
             OperationShape(id: requestID, kind: .receiptShaped, unknownBeforeSend: false, unknownOnUncertainOutcome: true)
         case let .receipt(requestID, _):
             OperationShape(id: requestID, kind: .receiptShaped, unknownBeforeSend: true, unknownOnUncertainOutcome: true)
@@ -211,15 +230,19 @@ package enum AgentsMapDirectSendCLI {
     }
 
     private static func failure(
-        _ code: AgentsMapDirectSend.Reason.Code, id: UUID? = nil, lookupShape: Bool = false, unknown: Bool = false
+        _ code: AgentsMapDirectSend.Reason.Code, id: UUID? = nil, shape: ReplyShape = .receipt, unknown: Bool = false
     ) -> AgentsMapDirectSend.Response {
         let reason = AgentsMapDirectSend.Reason(code, acceptanceUnknown: unknown)
-        if lookupShape {
+        switch shape {
+        case .lookup:
             return .resolve(status: .error, target: nil, reason: reason)
+        case .pending:
+            return .pending(status: .error, target: nil, interaction: nil, reason: reason)
+        case .receipt:
+            return .receipt(
+                id: id, status: .error, accepted: false, persisted: false, dispatched: false,
+                transcriptItemID: nil, target: nil, reason: reason
+            )
         }
-        return .receipt(
-            id: id, status: .error, accepted: false, persisted: false, dispatched: false,
-            transcriptItemID: nil, target: nil, reason: reason
-        )
     }
 }

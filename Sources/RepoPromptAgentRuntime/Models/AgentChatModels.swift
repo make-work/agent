@@ -667,21 +667,24 @@ public struct AgentExternalInputMetadata: Codable, Sendable, Equatable, Hashable
     public let origin: Origin
     public let clientLabel: String?
     public let context: String?
+    public let requestId: UUID?
 
-    public init(origin: Origin, clientLabel: String? = nil, context: String? = nil) {
+    public init(origin: Origin, clientLabel: String? = nil, context: String? = nil, requestId: UUID? = nil) {
         self.origin = origin
         self.clientLabel = clientLabel.flatMap { ExternalClientSend.isValidLabel($0) ? $0 : nil }
         self.context = context.flatMap { ExternalClientSend.isValidContext($0) ? $0 : nil }
+        self.requestId = requestId
     }
 
-    private enum CodingKeys: String, CodingKey { case origin, clientLabel, context }
+    private enum CodingKeys: String, CodingKey { case origin, clientLabel, context, requestId }
 
     public init(from decoder: any Decoder) throws {
         let box = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
             origin: (try? box.decode(Origin.self, forKey: .origin)) ?? .unknownExternal,
             clientLabel: try? box.decode(String.self, forKey: .clientLabel),
-            context: try? box.decode(String.self, forKey: .context)
+            context: try? box.decode(String.self, forKey: .context),
+            requestId: try? box.decode(UUID.self, forKey: .requestId)
         )
     }
 
