@@ -321,7 +321,7 @@ def visit(label, app, chats, changes_settings=False):
                     launch.ask(f'set-{key}', 'call app_settings ' + json.dumps(dict(op='set', key=key, value=value)))
             for key, value in SETTINGS.items():
                 reply = launch.ask(f'get-{key}', 'call app_settings ' + json.dumps(dict(op='get', key=key)))
-                kept = any(item.get('key') == key and item.get('value') == value for item in dictionaries(reply or ''))
+                kept = any(key in item and item[key] == value for item in dictionaries(reply or ''))
                 check(kept, f'{label}: {key} is {value}')
             history = launch.ask('history', 'call history ' + json.dumps(dict(op='list_sessions', limit=100, max_sessions_scanned=1000)))
             total = next((item['total_sessions'] for item in dictionaries(history or '') if 'total_sessions' in item), None)
