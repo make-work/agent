@@ -5,18 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptSettingsCore
 
 extension AgentModeViewModel {
-    struct MCPModelParameterSelectionStagingRollback {
-        fileprivate struct Change {
-            let previousSelection: ACPModelParameterSelection?
-            let stagedSelection: ACPModelParameterSelection
-            let selectionRevision: UInt64
-        }
-
-        fileprivate let session: TabSession
-        fileprivate let sessionID: UUID?
-        fileprivate let persistentBinding: AgentPersistentSessionBindingIdentity?
-        fileprivate let changes: [Change]
-    }
+    typealias MCPModelParameterSelectionStagingRollback = AgentSessionComposerSubmitRuntime.ModelParameterRollback
 
     func mcpStageModelParameterSelections(
         tabID: UUID,
@@ -25,99 +14,24 @@ extension AgentModeViewModel {
         selections: [ACPModelParameterSelection]
     ) throws -> MCPModelParameterSelectionStagingRollback? {
         guard !selections.isEmpty else { return nil }
-        // Any ACP provider derived from the resolved agent may carry model parameters (Cursor,
-        // OpenCode). Deriving the agent here, rather than hardcoding Cursor, keeps the same
-        // guard, revision capture, and rollback contract for every ACP provider.
-        guard let agentRaw,
-              let agent = AgentProviderKind(rawValue: agentRaw),
-              agent.acpProviderID != nil,
-              let modelRaw
-        else {
-            throw MCPError.invalidParams(
-                "Model parameters require an explicit ACP model selection."
-            )
+        guard let agentRaw, let agent = AgentProviderKind(rawValue: agentRaw), agent.acpProviderID != nil, let modelRaw else {
+            throw MCPError.invalidParams("Model parameters require an explicit ACP model selection.")
         }
         guard let session = session(for: tabID, createIfNeeded: false) else {
             throw MCPError.internalError("Failed to resolve the Agent session for model parameter configuration.")
         }
-        let previousSelections = session.acpModelParameterSelections
-        try mcpStoreModelParameterSelections(
-            tabID: tabID,
-            selectedAgent: agent,
-            selectedModelRaw: modelRaw,
-            selections: selections,
-            schedulePersistence: false
-        )
-        let stagedSelections = session.acpModelParameterSelections
-        let previousByIdentity = previousSelections.reduce(
-            into: [ACPModelParameterIdentity: ACPModelParameterSelection]()
-        ) { result, selection in
-            result[selection.identity] = selection
+        return try AgentSessionComposerSubmitRuntime.stageModelParameters(selections, for: session) {
+            try mcpStoreModelParameterSelections(
+                tabID: tabID, selectedAgent: agent, selectedModelRaw: modelRaw, selections: selections, schedulePersistence: false
+            )
         }
-        let stagedByIdentity = stagedSelections.reduce(
-            into: [ACPModelParameterIdentity: ACPModelParameterSelection]()
-        ) { result, selection in
-            result[selection.identity] = selection
-        }
-        let changes: [MCPModelParameterSelectionStagingRollback.Change] = ACPModelParameterSelection
-            .normalized(selections).compactMap { selection in
-                guard let stagedSelection = stagedByIdentity[selection.identity],
-                      previousByIdentity[selection.identity] != stagedSelection
-                else {
-                    return nil
-                }
-                return MCPModelParameterSelectionStagingRollback.Change(
-                    previousSelection: previousByIdentity[selection.identity],
-                    stagedSelection: stagedSelection,
-                    selectionRevision: session.acpModelParameterSelectionRevision(for: selection.identity)
-                )
-            }
-        return MCPModelParameterSelectionStagingRollback(
-            session: session,
-            sessionID: session.activeAgentSessionID,
-            persistentBinding: session.persistentSessionBindingIdentity,
-            changes: changes
-        )
     }
 
-    func mcpRollbackStagedModelParameterSelections(
-        _ rollback: MCPModelParameterSelectionStagingRollback
-    ) {
-        guard let currentSession = session(for: rollback.session.tabID, createIfNeeded: false),
-              currentSession === rollback.session,
-              currentSession.activeAgentSessionID == rollback.sessionID,
-              currentSession.persistentSessionBindingIdentity == rollback.persistentBinding
-        else {
-            return
-        }
-
-        var restoredSelections = ACPModelParameterSelection.normalized(
-            currentSession.acpModelParameterSelections
-        )
-        var didRestore = false
-        for change in rollback.changes {
-            guard currentSession.acpModelParameterSelectionRevision(
-                for: change.stagedSelection.identity
-            ) == change.selectionRevision,
-                let index = restoredSelections.firstIndex(where: {
-                    $0.identity == change.stagedSelection.identity
-                }),
-                restoredSelections[index] == change.stagedSelection
-            else {
-                continue
-            }
-            if let previousSelection = change.previousSelection {
-                restoredSelections[index] = previousSelection
-            } else {
-                restoredSelections.remove(at: index)
-            }
-            didRestore = true
-        }
-        guard didRestore else { return }
-        currentSession.acpModelParameterSelections = ACPModelParameterSelection.normalized(restoredSelections)
-        currentSession.isDirty = true
-        persistenceRuntime.scheduleSave(for: currentSession)
-        if currentSession.tabID == currentTabID {
+    func mcpRollbackStagedModelParameterSelections(_ rollback: MCPModelParameterSelectionStagingRollback) {
+        guard let session = session(for: rollback.session.tabID, createIfNeeded: false),
+              AgentSessionComposerSubmitRuntime.rollbackModelParameters(rollback, for: session) else { return }
+        persistenceRuntime.scheduleSave(for: session)
+        if session.tabID == currentTabID {
             syncComposerUIState()
             syncRunInteractionUIState()
         }
@@ -134,11 +48,8 @@ extension AgentModeViewModel {
         }
         try requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
         try mcpStoreModelParameterSelections(
-            tabID: tabID,
-            selectedAgent: session.selectedAgent,
-            selectedModelRaw: session.selectedModelRaw,
-            selections: selections,
-            schedulePersistence: true
+            tabID: tabID, selectedAgent: session.selectedAgent, selectedModelRaw: session.selectedModelRaw,
+            selections: selections, schedulePersistence: true
         )
     }
 
@@ -162,17 +73,10 @@ extension AgentModeViewModel {
         guard let session = session(for: tabID, createIfNeeded: false) else {
             throw MCPError.internalError("Failed to resolve the Agent session for model parameter configuration.")
         }
-        guard !session.runState.isActive else {
-            throw MCPError.invalidParams("Cannot change model settings while this session is actively running.")
-        }
-        try mcpValidateModelParameterSelections(
-            selectedAgent: selectedAgent, selectedModelRaw: selectedModelRaw, selections: selections
-        )
-
-        guard session.storeMCPModelParameters(selections) else { return }
-        if schedulePersistence {
-            persistenceRuntime.scheduleSave(for: tabID)
-        }
+        guard try AgentSessionComposerSubmitRuntime.storeModelParameters(
+            selections, for: session, agent: selectedAgent, model: selectedModelRaw
+        ) else { return }
+        if schedulePersistence { persistenceRuntime.scheduleSave(for: tabID) }
         if tabID == currentTabID {
             syncComposerUIState()
             syncRunInteractionUIState()

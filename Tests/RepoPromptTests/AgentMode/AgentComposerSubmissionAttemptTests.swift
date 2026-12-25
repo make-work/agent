@@ -577,6 +577,62 @@ extension AgentComposerSubmissionAttemptTests {
         }
         return claim
     }
+
+    func testTypingAndPressingStopDuringSlowFirstSendRestoresTextAheadOfNewerTyping() async throws {
+        let send = try makeFirstSend(presented: true)
+        let viewModel = send.viewModel
+        let entered = AgentSessionLinkStopSignal<Bool>()
+        let resumeCreation = AgentSessionLinkStopSignal<Void>()
+        defer { resumeCreation.finish(()) }
+        let sending = Task { @MainActor in
+            defer { entered.finish(false) }
+            return await viewModel.executePresentedComposerSubmitAttempt(text: send.text, claim: send.claim) {
+                entered.finish(true)
+                await resumeCreation.value()
+                return send.destination.tabID
+            }
+        }
+        guard await entered.value() else { return XCTFail("First send did not reach tab creation") }
+        viewModel.storeDraftText(for: send.source.tabID, "typed during send")
+        let target = viewModel.makeRunCancelTarget(tabID: send.source.tabID, session: send.source)
+        let stopped = await viewModel.cancelAgentRun(target: target)
+        XCTAssertTrue(stopped)
+        resumeCreation.finish(())
+        let result = await sending.value
+        guard case .blocked = result else { return XCTFail("Stopped first send must not dispatch") }
+        XCTAssertTrue(send.controller.submittedTurns.isEmpty)
+        XCTAssertFalse(send.source.items.contains { $0.kind == .user })
+        XCTAssertFalse(send.destination.items.contains { $0.kind == .user })
+        XCTAssertEqual(viewModel.draftRuntime.text(for: send.source.tabID), "\(send.text)\ntyped during send")
+        XCTAssertTrue(viewModel.ui.composer.pendingSubmissions.isEmpty)
+        XCTAssertTrue(send.claim.cancellation.isFinalized)
+        XCTAssertNil(send.source.composerStartCancellation)
+    }
+
+    func testStopAdmitsInPlaceBoundFirstSendRenderedBeforeBinding() async throws {
+        let send = try makeFirstSend(presented: true)
+        let viewModel = send.viewModel, source = send.source
+        XCTAssertNil(source.activeAgentSessionID)
+        let target = viewModel.makeRunCancelTarget(tabID: source.tabID, session: source)
+        XCTAssertNil(target.expectedActiveAgentSessionID)
+        XCTAssertEqual(target.expectedPendingComposerAttemptID, send.claim.attempt.id)
+
+        let workspaceID = UUID()
+        let creation = AgentSessionCreationClaim(workspaceID: workspaceID)
+        source.installPersistentSessionBinding(.init(tabID: source.tabID, sessionID: creation.sessionID, workspaceID: workspaceID))
+        let handle = try XCTUnwrap(source.acceptFreshCreation(creation, workspaceID: workspaceID))
+        let command = try send.claim.scope.admit(session: source, expectedWorkspaceID: workspaceID, requirement: .creation(handle))
+        send.claim.scope.submissions.bindFirstSendInPlace(send.claim, writer: command.writer)
+        viewModel.storeDraftText(for: source.tabID, "typed during send")
+
+        let stopped = await viewModel.cancelAgentRun(target: target)
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(send.claim.cancellation.isWithdrawn)
+        XCTAssertTrue(send.claim.cancellation.isFinalized)
+        XCTAssertNil(source.activeComposerSubmitAttempt)
+        XCTAssertEqual(viewModel.draftRuntime.text(for: source.tabID), "\(send.text)\ntyped during send")
+        XCTAssertTrue(send.controller.submittedTurns.isEmpty)
+    }
 }
 
 private final class RecordingComposerCodexController: CodexSessionControllerPassiveStubDefaults, @unchecked Sendable {

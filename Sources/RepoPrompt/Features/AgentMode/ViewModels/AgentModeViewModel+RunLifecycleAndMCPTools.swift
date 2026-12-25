@@ -213,9 +213,11 @@ extension AgentModeViewModel {
         origin: AgentModeRunService.CancellationOrigin = .explicitStop
     ) async {
         guard let session = sessions[tabID] else { return }
-        if origin == .explicitStop, let start = session.composerStartCancellation, start.canWithdraw(on: session) {
-            prepareAgentRunCancellation(session: session, intent: .userStop, origin: origin)
-            runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
+        if origin == .explicitStop, let start = AgentSessionRunStartRuntime.withdrawPendingComposerStart(
+            for: session,
+            prepareStop: { _ = prepareAgentRunCancellation(session: session, intent: .userStop, origin: origin) },
+            execution: { runService }
+        ) {
             if completion == .terminalTeardownCompleted { _ = await start.awaitFinalization() }
             _ = await runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore).awaitOracleBackgroundDrain(for: session)
             return
@@ -230,13 +232,7 @@ extension AgentModeViewModel {
     /// because a settled run no longer shows a Stop control.
     @discardableResult
     func retireTimedOutManagedStopIfEligible(_ session: TabSession) -> Bool {
-        guard !session.runState.isActive,
-              session.stopState.forceRetireUnclaimedStop(
-                  binding: session.persistentSessionBindingIdentity,
-                  runIsTerminal: session.runState.isTerminalForCommit
-              )
-        else { return false }
-        session.noteMonitorObservationInputsChanged()
+        guard AgentSessionRunStartRuntime.retireTimedOutManagedStop(for: session) else { return false }
         requestUIRefresh(tabID: session.tabID, urgent: true)
         return true
     }
@@ -254,10 +250,7 @@ extension AgentModeViewModel {
             return false
         }
         if let attemptID = target.expectedPendingComposerAttemptID {
-            guard ObjectIdentifier(session) == target.expectedPendingComposerSession,
-                  target.expectedActiveAgentSessionID == session.activeAgentSessionID,
-                  let start = session.composerStartCancellation, start.attemptID == attemptID,
-                  start.canWithdraw(on: session)
+            guard AgentSessionRunStartRuntime.matchesPendingComposerStop(target, attemptID: attemptID, session: session)
             else {
                 resyncAfterRejectedCancelTarget(target)
                 return false
@@ -405,19 +398,7 @@ extension AgentModeViewModel {
     }
 
     func clearComposerDraftIfUnchanged(for claim: AgentComposerSubmitClaim) {
-        guard claim.attempt.draftOrigin == .session else { return }
-        if claim.scope.executableHost?.workspaceActivation != nil {
-            claim.scope.submissions.clearSubmittedDraft(claim)
-            return
-        }
-        let attempt = claim.attempt
-        let session = claim.sourceSession
-        guard ObjectIdentifier(session) == attempt.sourceTabSessionIdentity,
-              session.draftMutationGeneration == claim.draftMutationGeneration,
-              session.draftText == attempt.rawDraftSnapshot
-        else { return }
-        claim.cancellation.oweDraftRestoration(attempt.rawDraftSnapshot)
-        storeDraftText(for: attempt.sourceTabID, "")
+        claim.scope.submissions.clearSubmittedDraft(claim)
     }
 
     func submitTargetRejectionReason(
@@ -612,16 +593,7 @@ extension AgentModeViewModel {
     func shareThoughts(_ thoughts: String, title: String? = nil, tabID: UUID? = nil) {
         guard let resolvedTabID = tabID ?? currentTabID else { return }
         let session = session(for: resolvedTabID)
-        guard session.operationAdmissionFailureMessage == nil else { return }
-
-        let displayText = if let title, !title.isEmpty {
-            "**\(title)**\n\n\(thoughts)"
-        } else {
-            thoughts
-        }
-
-        let thinkingItem = AgentChatItem.thinking(displayText, sequenceIndex: session.nextSequenceIndex)
-        session.appendItem(thinkingItem)
+        guard AgentSessionRunStartRuntime.appendSharedThoughts(thoughts, title: title, to: session) else { return }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: resolvedTabID)
     }
@@ -683,8 +655,7 @@ extension AgentModeViewModel {
         let waitID = UUID()
 
         // Check for queued instructions first
-        if let index = session.pendingInstructions.firstIndex(where: \.canDeliverThroughInstructionWait) {
-            let queuedText = session.pendingInstructions.remove(at: index)
+        if let queuedText = AgentSessionRunStartRuntime.dequeueWaitingInstruction(for: session) {
             let inputFence = AgentRunStartStopFence(session: session)
             var returnedInstruction = false
             defer {
@@ -694,8 +665,7 @@ extension AgentModeViewModel {
                    inputFence.binding == session.persistentSessionBindingIdentity
                 {
                     if inputFence.permitsStart(of: session) {
-                        session.pendingInstructions.insert(queuedText, at: 0)
-                        session.isDirty = true
+                        AgentSessionRunStartRuntime.requeueWaitingInstruction(queuedText, for: session)
                     } else if let draft = draftRuntime.takeLocalDrafts(queuedText.restorableDrafts, for: session).first {
                         restoreComposerDraft(
                             tabID: session.tabID, text: draft,

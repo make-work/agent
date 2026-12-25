@@ -243,14 +243,9 @@ extension AgentModeViewModel {
 
     private func publishAttachmentFailures(_ messages: [String], to session: TabSession) {
         guard !messages.isEmpty else { return }
-        // Streaming providers can still own the last transcript row during settlement.
-        if session.runState.isActive || session.activeRunOwnership != nil || session.terminalCommitInProgress {
-            session.attachmentNotice = (UUID(), messages.joined(separator: "\n"))
+        if AgentSessionAttachmentRuntime.presentAttachmentFailures(messages, to: session) {
             if session.tabID == currentTabID { syncComposerUIState(tabID: session.tabID) }
             return
-        }
-        for message in messages {
-            session.appendItem(AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex))
         }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: session)
@@ -403,8 +398,8 @@ extension AgentModeViewModel {
     }
 
     func acknowledgeAttachmentNotice(_ notice: AgentImageAttachmentNoticeProps, session: TabSession) {
-        guard sessions[notice.tabID] === session, session.attachmentNotice?.id == notice.id else { return }
-        session.attachmentNotice = nil
+        guard sessions[notice.tabID] === session,
+              AgentSessionAttachmentRuntime.acknowledgeAttachmentNotice(notice.id, for: session) else { return }
         if notice.tabID == currentTabID { syncComposerUIState(tabID: notice.tabID) }
     }
 
@@ -415,23 +410,14 @@ extension AgentModeViewModel {
 
     func removePendingFileAttachment(tabID: UUID, attachmentID: UUID) {
         let session = session(for: tabID)
-        let beforeCount = session.pendingFileAttachments.count
-        session.pendingFileAttachments.removeAll { $0.id == attachmentID }
-        guard session.pendingFileAttachments.count != beforeCount else {
-            return
-        }
-        session.isDirty = true
+        guard AgentSessionAttachmentRuntime.removePendingFileAttachments(for: session, where: { $0.id == attachmentID }) else { return }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
     }
 
     func clearPendingFileAttachments(tabID: UUID) {
         let session = session(for: tabID)
-        guard !session.pendingFileAttachments.isEmpty else {
-            return
-        }
-        session.pendingFileAttachments.removeAll()
-        session.isDirty = true
+        guard AgentSessionAttachmentRuntime.removePendingFileAttachments(for: session, where: { _ in true }) else { return }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
     }
@@ -441,12 +427,9 @@ extension AgentModeViewModel {
         guard !trimmedPath.isEmpty else { return }
         let normalizedPath = AgentSessionProviderInputRuntime.unescapeTaggedPath(trimmedPath)
         let session = session(for: tabID)
-        if session.pendingTaggedFileAttachments.contains(where: { $0.relativePath == normalizedPath }) {
-            return
-        }
         let name = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? normalizedPath
-        draftRuntime.attach(tags: [AgentTaggedFileAttachment(relativePath: normalizedPath, displayName: name)], tabID: tabID)
+        draftRuntime.addPendingTaggedFile(.init(relativePath: normalizedPath, displayName: name), to: session)
     }
 
     @MainActor
@@ -462,28 +445,14 @@ extension AgentModeViewModel {
 
     func removePendingTaggedFile(tabID: UUID, attachmentID: UUID) {
         let session = session(for: tabID)
-        let beforeCount = session.pendingTaggedFileAttachments.count
-        session.pendingTaggedFileAttachments.removeAll { $0.id == attachmentID }
-        guard session.pendingTaggedFileAttachments.count != beforeCount else {
-            return
-        }
-        session.isDirty = true
+        guard AgentSessionAttachmentRuntime.removePendingTaggedFiles(for: session, where: { $0.id == attachmentID }) else { return }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
     }
 
     func syncPendingTaggedFilesFromDraft(tabID: UUID, text: String) {
         let session = session(for: tabID)
-        guard !session.pendingTaggedFileAttachments.isEmpty else { return }
-        let tokens = Set(AgentSessionProviderInputRuntime.extractTaggedPaths(from: text).map(AgentSessionProviderInputRuntime.unescapeTaggedPath(_:)))
-        let beforeCount = session.pendingTaggedFileAttachments.count
-        session.pendingTaggedFileAttachments.removeAll { attachment in
-            let normalizedPath = AgentSessionProviderInputRuntime.unescapeTaggedPath(attachment.relativePath)
-            let normalizedDisplayName = AgentSessionProviderInputRuntime.unescapeTaggedPath(attachment.displayName)
-            return !tokens.contains(normalizedPath) && !tokens.contains(normalizedDisplayName)
-        }
-        guard session.pendingTaggedFileAttachments.count != beforeCount else { return }
-        session.isDirty = true
+        guard AgentSessionAttachmentRuntime.syncPendingTaggedFiles(for: session, withDraft: text) else { return }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
     }

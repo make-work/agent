@@ -2714,6 +2714,57 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             }
         )
     }
+
+    func testMCPCommandsPreserveParameterRevisionsStopRetirementAndSharedThoughts() async throws {
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let session = try await makeWorkspaceOwnedSession(in: window, sessionID: UUID())
+        let tabID = session.tabID
+        session.selectedAgent = .cursor
+        session.selectedModelRaw = "grok-4.6"
+        func effort(_ value: String) -> ACPModelParameterSelection {
+            .init(providerID: .cursor, baseModelRaw: "grok-4.6", kind: .thinking, configID: "effort", valueRaw: value)
+        }
+        func speed(_ value: String) -> ACPModelParameterSelection {
+            .init(providerID: .cursor, baseModelRaw: "grok-4.6", kind: .speed, configID: "fast", valueRaw: value)
+        }
+        try viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [effort("low"), speed("false")])
+        let rollback = try XCTUnwrap(viewModel.mcpStageModelParameterSelections(
+            tabID: tabID, agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: "grok-4.6", selections: [effort("high"), speed("true")]
+        ))
+        XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .thinking }?.valueRaw, "high")
+        XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .speed }?.valueRaw, "true")
+        let stagedSpeedRevision = session.acpModelParameterSelectionRevision(for: speed("true").identity)
+        try viewModel.mcpApplyModelParameterSelections(tabID: tabID, selections: [speed("true")])
+        XCTAssertNotEqual(session.acpModelParameterSelectionRevision(for: speed("true").identity), stagedSpeedRevision)
+        viewModel.mcpRollbackStagedModelParameterSelections(rollback)
+        XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .thinking }?.valueRaw, "low")
+        XCTAssertEqual(session.acpModelParameterSelections.first { $0.kind == .speed }?.valueRaw, "true")
+
+        let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+        let stopID = UUID()
+        session.runState = .cancelled
+        XCTAssertTrue(session.stopState.claimManagedStop(id: stopID, binding: binding))
+        XCTAssertFalse(viewModel.retireTimedOutManagedStopIfEligible(session))
+        XCTAssertEqual(session.stopState.activeManagedStopID, stopID)
+        #if DEBUG
+            session.stopState.markCleanupStarted(id: stopID, binding: binding)
+            session.stopState.test_ageManagedStopClaim(by: AgentRunStopState.managedStopDeadlineSeconds + 1)
+        #else
+            session.stopState.markCleanupUnclaimedIfNeverStarted(id: stopID, binding: binding)
+        #endif
+        XCTAssertTrue(viewModel.retireTimedOutManagedStopIfEligible(session))
+        XCTAssertFalse(session.stopState.isStopping(binding: binding))
+        XCTAssertFalse(viewModel.retireTimedOutManagedStopIfEligible(session))
+
+        viewModel.storeDraftText(for: tabID, "Keep my draft")
+        let previousCount = session.items.count
+        viewModel.shareThoughts("Review the staged input.", title: "Plan", tabID: tabID)
+        XCTAssertEqual(session.items.count, previousCount + 1)
+        XCTAssertEqual(session.items.last?.kind, .thinking)
+        XCTAssertEqual(session.items.last?.text, "**Plan**\n\nReview the staged input.")
+        XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), "Keep my draft")
+    }
 }
 
 @MainActor
