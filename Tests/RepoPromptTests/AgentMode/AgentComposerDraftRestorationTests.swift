@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 import XCTest
 
 /// Another window's composer: an open one takes its text back, a closed one refuses it.
-@MainActor
+@AgentSessionActor
 final class StubPeerComposerInput: AgentPeerComposerInput {
     let id = UUID()
     let text: String

@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
@@ -236,6 +237,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     // MARK: - Fake host
 
+    @AgentSessionActor
     final class FakeEndpointHost: AgentSessionLinkEndpointHost {
         weak var promptViewModel: AgentModeViewModel?
         var beforeActivation: ((DomainAgentSessionLinkEndpointIdentity) async -> Void)?
@@ -285,7 +287,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         func agentSessionLinkPerformSetModel(
             to _: AgentSessionLinkEndpointCandidate, modelID: String,
             liveness: @escaping AgentSessionLinkSendLivenessProbe,
-            reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
+            reauthorize: @escaping @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
         ) async -> AgentSessionLinkModelOutcome {
             await beforeModelFence?()
             let commit = await reauthorize()
@@ -316,8 +318,13 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
         func agentSessionLinkPublishCreatorNames(_ names: [UUID: String]) {
             creatorNameSnapshot = names
-            for consumer in creatorNameConsumers {
-                consumer.agentSessionLinkPublishCreatorNames(names)
+            let consumers = creatorNameConsumers
+            if !consumers.isEmpty {
+                Task { @MainActor in
+                    for consumer in consumers {
+                        consumer.agentSessionLinkPublishCreatorNames(names)
+                    }
+                }
             }
             onPublishCreatorNames?()
         }
@@ -363,7 +370,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         func agentSessionLinkRetireLane(
             endpoint: DomainAgentSessionLinkEndpointIdentity,
             commit: Bool,
-            isStillRetirable: @escaping @MainActor () -> Bool
+            isStillRetirable: @escaping @AgentSessionActor () -> Bool
         ) async -> Bool {
             guard isStillRetirable() else { return false }
             if !commit {
@@ -593,7 +600,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
         func agentSessionLinkInstallObservation(
             for candidate: AgentSessionLinkEndpointCandidate,
-            onChange: @escaping @MainActor () -> Void
+            onChange: @escaping @AgentSessionActor () -> Void
         ) -> AgentSessionLinkObservationToken? {
             duringObservationInstall?(self)
             guard !failObservationInstall else { return nil }
@@ -628,7 +635,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             guard promptInventoryHoldsByEndpoint[endpoint] == nil else { return }
             publishedInventoriesByEndpoint[endpoint] = inventory
             publishedPromptInventories[endpoint.sessionID] = inventory
-            promptViewModel?.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(inventory, to: endpoint)
+            promptViewModel?.w25_currentRuntimeScope.linkExecution?.agentSessionLinkPublishPromptInventory(inventory, to: endpoint)
         }
 
         /// Passive queues recorded per exact endpoint, with a publication counter: a test has to be
@@ -644,7 +651,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         ) {
             passiveNoticePublicationCount += 1
             publishedPassiveNoticesByEndpoint[endpoint] = snapshot
-            promptViewModel?.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
+            promptViewModel?.w25_currentRuntimeScope.linkExecution?.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
         }
 
         /// Mirrors the real store's fence, because the bridge's contract is that a publication
@@ -716,7 +723,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             to candidate: AgentSessionLinkEndpointCandidate,
             request: AgentSessionLinkSendRequest,
             liveness: @escaping AgentSessionLinkSendLivenessProbe,
-            commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+            commitAuthorization: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
         ) async -> AgentSessionLinkSendTransactionOutcome {
             sendRequests.append((candidate, request))
             sendLivenessReadings.append(liveness())
@@ -744,7 +751,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             to candidate: AgentSessionLinkEndpointCandidate,
             request: AgentSessionLinkCompactRequest,
             liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-            commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+            commitAuthorization: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
         ) async -> AgentSessionLinkSendTransactionOutcome {
             compactRequests.append((candidate, request))
             if invokesSendCommit {
@@ -769,9 +776,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             to candidate: AgentSessionLinkEndpointCandidate,
             request: AgentSessionLinkStopRequest,
             liveness: @escaping AgentSessionLinkSendLivenessProbe,
-            queueHasCommittedDrain: @escaping @MainActor () -> Bool,
-            withdrawInbound: @escaping @MainActor () -> Bool,
-            commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+            queueHasCommittedDrain: @escaping @AgentSessionActor () -> Bool,
+            withdrawInbound: @escaping @AgentSessionActor () -> Bool,
+            commitAuthorization: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
         ) async -> AgentSessionLinkStopTransactionOutcome {
             stopRequests.append((candidate, request))
             let admissionLiveness = liveness()
@@ -868,7 +875,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         var pendingInteractionOverrides: [UUID: AgentSessionLinkPendingInteractionInspection] = [:]
         var respondOutcomeOverride: ((AgentSessionLinkInteractionResponseRequest) -> AgentSessionLinkInteractionResponseOutcome)?
         /// Runs just before the bridge's final authority fence, so a test can revoke exactly there.
-        var beforeInteractionAuthorize: (@MainActor @Sendable () async -> Void)?
+        var beforeInteractionAuthorize: (@AgentSessionActor @Sendable () async -> Void)?
 
         func agentSessionLinkPendingInteraction(
             for candidate: AgentSessionLinkEndpointCandidate
@@ -896,7 +903,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         func agentSessionLinkRespondToPendingInteraction(
             for candidate: AgentSessionLinkEndpointCandidate,
             request: AgentSessionLinkInteractionResponseRequest,
-            authorize: @escaping @MainActor @Sendable () async -> Bool
+            authorize: @escaping @AgentSessionActor @Sendable () async -> Bool
         ) async -> AgentSessionLinkInteractionResponseOutcome {
             if let respondOutcomeOverride {
                 await beforeInteractionAuthorize?()
@@ -10740,7 +10747,7 @@ private extension AgentSessionLinkRuntimeBridge {
 
 /// Uses the existing fake endpoint host with the production shared bridge/authority. The native
 /// adapters' final synchronous consume therefore cannot be replaced by an always-true test hook.
-@MainActor
+@AgentSessionActor
 final class AgentSessionLinkTransportLocalInputFixture {
     let viewModel: AgentModeViewModel
     let host = AgentSessionLinkRuntimeBridgeTests.FakeEndpointHost()
@@ -10804,7 +10811,8 @@ final class AgentSessionLinkTransportLocalInputFixture {
         // Explicit fixture state prevents a saved default from launching a competing fake run.
         session.oversight.autoWakeOnUpdates = false
         session.oversight.retirePeriodicScheduling()
-        let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let endpoint = try XCTUnwrap(viewModel.w25_currentRuntimeScope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: session.tabID))
         let fixture = AgentSessionLinkTransportLocalInputFixture(viewModel: viewModel, observer: endpoint)
         fixture.bridge.attach(host: fixture.host)
         guard case .added = await fixture.bridge.addMonitorLink(observerSessionID: endpoint.sessionID, rawTargetSessionID: fixture.target.sessionID.uuidString) else {
@@ -10855,7 +10863,7 @@ final class AgentSessionLinkTransportLocalInputFixture {
         for link in links.items {
             await bridge.revokeLink(linkID: link.linkID, generation: link.generation)
         }
-        WindowStatesManager.shared.attachAgentSessionLinkBridge()
+        await MainActor.run { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
         await bridge.test_settleProjections()
     }
 }

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
@@ -680,9 +681,10 @@ final class AgentSessionLinkAutonomousPipelineTests: XCTestCase {
 /// session UUID — so the bridge under test runs its real candidate resolution, projection, passive
 /// reduction, liveness, and send paths. Nothing here answers *for* a target: `performSend` reaches
 /// the target view model's own transaction, and readiness is whatever that session really is.
-@MainActor
+@AgentSessionActor
 final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
     private var viewModelsByWindowID: [Int: AgentModeViewModel] = [:]
+    private let subagentCensusChanged = PassthroughSubject<Set<UUID>, Never>()
 
     struct LinkedChats {
         /// Retained because the bridge holds its host weakly.
@@ -690,7 +692,7 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         let bridge: AgentSessionLinkRuntimeBridge
         let target: AgentSessionLinkRuntimeBridge.AuthorizedTarget
 
-        @MainActor
+        @AgentSessionActor
         func removeLink() async {
             await bridge.revokeLink(linkID: target.lease.linkID, generation: target.lease.linkGeneration)
         }
@@ -706,8 +708,8 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         target: (viewModel: AgentModeViewModel, tabID: UUID),
         operation: DomainAgentSessionTargetOperation
     ) async throws -> LinkedChats {
-        let observerEndpoint = try AgentSessionLinkEndpointTestSupport.endpoint(observer.viewModel, tabID: observer.tabID)
-        let targetEndpoint = try AgentSessionLinkEndpointTestSupport.endpoint(target.viewModel, tabID: target.tabID)
+        let observerEndpoint = try await AgentSessionLinkEndpointTestSupport.endpoint(observer.viewModel, tabID: observer.tabID)
+        let targetEndpoint = try await AgentSessionLinkEndpointTestSupport.endpoint(target.viewModel, tabID: target.tabID)
         XCTAssertNotEqual(observerEndpoint.windowID, targetEndpoint.windowID)
         let host = LiveWindowEndpointHost()
         host.register(observer.viewModel, windowID: observerEndpoint.windowID)
@@ -734,10 +736,59 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         viewModelsByWindowID[windowID] = viewModel
     }
 
+    private func candidate(
+        in viewModel: AgentModeViewModel,
+        for session: AgentTabSession,
+        includeLocation: Bool
+    ) -> AgentSessionLinkEndpointCandidate? {
+        let runtimeHost = viewModel.w25_currentRuntimeHost
+        guard let linkExecution = runtimeHost.scope.linkExecution,
+              let endpoint = linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID)
+        else { return nil }
+        let inputs = runtimeHost.w25Aux.workspaceInputs
+        let workspace = inputs.workspacesByID[endpoint.workspaceID] ?? inputs.activeWorkspace
+        let tabName = inputs.tabNamesByID[session.tabID]
+            ?? runtimeHost.scope.persistence.composition?.displayName(session.tabID)
+            ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil)
+        let fallbackWorktreeLabel: (UUID) -> String? = { _ in
+            let binding = AgentWorktreeRuntimeWorkspaceResolver.primaryExecutionBinding(
+                in: session.worktreeBindings,
+                fallbackWorkspacePath: workspace?.repoPaths.first ?? inputs.fallbackWorkspacePath
+            )
+            return binding.map { AgentWorktreeLabelFormatter.label(for: $0.summary) }
+        }
+        let fallbackWorkspaceName: (UUID) -> String? = { workspaceID in
+            inputs.workspacesByID[workspaceID]?.name ?? workspace?.name
+        }
+        let identity = AgentSessionLifecycleAuthority.Identity(
+            workspaceID: endpoint.workspaceID,
+            tabID: endpoint.tabID,
+            sessionID: endpoint.sessionID,
+            persistentBindingGeneration: endpoint.persistentBindingGeneration,
+            bindingTransitionGeneration: endpoint.bindingTransitionGeneration
+        )
+        return runtimeHost.w25SessionLinkCandidateSync(
+            session: session,
+            windowID: endpoint.windowID,
+            identity: identity,
+            tabName: tabName,
+            providerDisplayName: nil,
+            isWindowClosing: false,
+            includeLocation: includeLocation,
+            fallbackWorktreeLabel: fallbackWorktreeLabel,
+            fallbackWorkspaceName: fallbackWorkspaceName
+        )
+    }
+
     func agentSessionLinkCandidate(
         for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
     ) -> AgentSessionLinkEndpointCandidate? {
-        viewModelsByWindowID[endpoint.windowID]?.agentSessionLinkCandidate(for: endpoint, includeLocation: includeLocation)
+        guard let viewModel = viewModelsByWindowID[endpoint.windowID],
+              let session = viewModel.w25_currentRuntimeScope.sessions[endpoint.tabID],
+              let built = candidate(in: viewModel, for: session, includeLocation: includeLocation),
+              built.domainEndpoint == endpoint
+        else { return nil }
+        return built
     }
 
     func agentSessionLinkCandidates(
@@ -746,22 +797,28 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         var result = Dictionary(uniqueKeysWithValues: sessionIDs.map { ($0, [AgentSessionLinkEndpointCandidate]()) })
         for windowID in viewModelsByWindowID.keys.sorted() {
             guard let viewModel = viewModelsByWindowID[windowID] else { continue }
-            let local = viewModel.agentSessionLinkCandidates(forSessionIDs: sessionIDs, includeLocation: includeLocation)
-            for sessionID in sessionIDs {
-                result[sessionID, default: []] += local[sessionID] ?? []
+            for session in viewModel.w25_currentRuntimeScope.sessions.values {
+                guard let sessionID = session.activeAgentSessionID,
+                      sessionIDs.contains(sessionID),
+                      let built = candidate(in: viewModel, for: session, includeLocation: includeLocation)
+                else { continue }
+                result[sessionID, default: []].append(built)
             }
         }
         return result
     }
 
-    func agentSessionLinkCandidates(includeLocation _: Bool) -> [AgentSessionLinkEndpointCandidate] {
-        viewModelsByWindowID.keys.sorted().flatMap { windowID in
-            viewModelsByWindowID[windowID]?.agentSessionLinkCandidates(isWindowClosing: false) ?? []
+    func agentSessionLinkCandidates(includeLocation: Bool) -> [AgentSessionLinkEndpointCandidate] {
+        viewModelsByWindowID.keys.sorted().flatMap { windowID -> [AgentSessionLinkEndpointCandidate] in
+            guard let viewModel = viewModelsByWindowID[windowID] else { return [] }
+            return viewModel.w25_currentRuntimeScope.sessions.values.compactMap { session in
+                candidate(in: viewModel, for: session, includeLocation: includeLocation)
+            }
         }
     }
 
     func agentSessionLinkRunFacts(for candidate: AgentSessionLinkEndpointCandidate, capturedStatus: DomainAgentSessionLinkStatus) -> AgentRunQuietFacts? {
-        viewModelsByWindowID[candidate.windowID]?.linkExecutionRuntime.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
+        viewModelsByWindowID[candidate.windowID]?.w25_currentRuntimeScope.linkExecution?.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
     }
 
     func agentSessionLinkObservationSnapshot(
@@ -781,27 +838,37 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
                 lastActivityAt: Date(timeIntervalSince1970: 1000)
             )
         }
-        return viewModel.agentSessionLinkObservationSnapshot(for: candidate)
+        return viewModel.w25_currentRuntimeHost.w25ObservationSnapshotSync(
+            for: candidate,
+            subagentCounts: nil,
+            children: []
+        )
     }
 
     func agentSessionLinkStatusProjection(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkStatusProjection? {
-        viewModelsByWindowID[candidate.windowID]?.agentSessionLinkStatusProjection(for: candidate)
+        viewModelsByWindowID[candidate.windowID]?.w25_currentRuntimeHost.w25StatusProjectionSync(for: candidate)
     }
 
     func agentSessionLinkAutoWakeOnUpdatesEnabled(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> Bool {
         viewModelsByWindowID[candidate.windowID]?
-            .agentSessionLinkAutoWakeOnUpdatesEnabled(for: candidate) ?? false
+            .w25_currentRuntimeHost.w25AutoWakeOnUpdatesEnabledSync(
+                tabID: candidate.tabID,
+                sessionID: candidate.sessionID
+            ) ?? false
     }
 
     func agentSessionLinkAutoWakeTargetSessionIDs(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> Set<UUID> {
         viewModelsByWindowID[candidate.windowID]?
-            .agentSessionLinkAutoWakeTargetSessionIDs(for: candidate) ?? []
+            .w25_currentRuntimeHost.w25AutoWakeTargetSessionIDsSync(
+                tabID: candidate.tabID,
+                sessionID: candidate.sessionID
+            ) ?? []
     }
 
     @discardableResult
@@ -810,7 +877,7 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
         owningViewModel(for: endpoint)?
-            .agentSessionLinkSetAutoWakeOnUpdatesEnabled(enabled, for: endpoint) ?? false
+            .w25_currentRuntimeHost.w25SetWakePolicySync(.automaticUpdates(enabled), for: endpoint) ?? false
     }
 
     @discardableResult
@@ -819,14 +886,15 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
         owningViewModel(for: endpoint)?
-            .agentSessionLinkSetAutoWakeTargetSessionIDs(targetSessionIDs, for: endpoint) ?? false
+            .w25_currentRuntimeHost.w25SetWakePolicySync(.selectedTargets(targetSessionIDs), for: endpoint) ?? false
     }
 
     func agentSessionLinkSetPeriodicIdleWake(
         _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        owningViewModel(for: endpoint)?.agentSessionLinkSetPeriodicIdleWake(change, for: endpoint) ?? false
+        owningViewModel(for: endpoint)?
+            .w25_currentRuntimeHost.w25SetWakePolicySync(.periodicIdle(change), for: endpoint) ?? false
     }
 
     @discardableResult
@@ -835,7 +903,7 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
         owningViewModel(for: endpoint)?
-            .agentSessionLinkSetWaitingOn(waitingOn, for: endpoint) ?? false
+            .w25_currentRuntimeHost.w25SetWaitingOnSync(waitingOn, for: endpoint) ?? false
     }
 
     func agentSessionLinkAutoWakeSnoozeProjection(
@@ -843,10 +911,10 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         targetSessionID: UUID,
         expectedReference: DomainAgentSessionLinkReference
     ) -> Result<AgentSessionLinkAutoWakeSnoozeProjection?, AgentSessionLinkAutoWakeSnoozeFailure> {
-        guard let viewModel = owningViewModel(for: endpoint) else {
+        guard let runtime = owningViewModel(for: endpoint)?.w25_currentRuntimeScope.linkExecution else {
             return .failure(.observerUnavailable)
         }
-        return viewModel.linkExecutionRuntime.agentSessionLinkAutoWakeSnoozeProjection(
+        return runtime.agentSessionLinkAutoWakeSnoozeProjection(
             endpoint: endpoint,
             targetSessionID: targetSessionID,
             expectedReference: expectedReference
@@ -860,10 +928,10 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         command: AgentSessionLinkAutoWakeSnoozeCommand,
         origin: AgentSessionLinkAutoWakeSnoozeOrigin
     ) -> Result<AgentSessionLinkAutoWakeSnoozeMutationOutcome, AgentSessionLinkAutoWakeSnoozeFailure> {
-        guard let viewModel = owningViewModel(for: endpoint) else {
+        guard let runtime = owningViewModel(for: endpoint)?.w25_currentRuntimeScope.linkExecution else {
             return .failure(.observerUnavailable)
         }
-        return viewModel.linkExecutionRuntime.agentSessionLinkMutateAutoWakeSnooze(
+        return runtime.agentSessionLinkMutateAutoWakeSnooze(
             endpoint: endpoint,
             targetSessionID: targetSessionID,
             expectedReference: expectedReference,
@@ -874,17 +942,25 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
 
     func agentSessionLinkInstallObservation(
         for candidate: AgentSessionLinkEndpointCandidate,
-        onChange: @escaping @MainActor () -> Void
+        onChange: @escaping @AgentSessionActor () -> Void
     ) -> AgentSessionLinkObservationToken? {
         viewModelsByWindowID[candidate.windowID]?
-            .agentSessionLinkInstallObservation(for: candidate, onChange: onChange)
+            .w25_currentRuntimeHost.w25InstallLinkObservationSync(
+                for: candidate,
+                subagentCensusChanged: subagentCensusChanged,
+                onChange: onChange
+            )
     }
 
     func agentSessionLinkPublishProjection(
         _ props: AgentMonitorPillProps,
         to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
-        owningViewModel(for: endpoint)?.agentSessionLinkPublishProjection(props, to: endpoint)
+        guard let viewModel = owningViewModel(for: endpoint) else { return }
+        _ = viewModel.w25_currentRuntimeHost.w25StoreMonitorProjectionSync(props, for: endpoint)
+        Task { @MainActor [weak viewModel] in
+            viewModel?.agentSessionLinkPublishProjection(props, to: endpoint)
+        }
     }
 
     func agentSessionLinkPublishPromptInventory(
@@ -892,7 +968,7 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
         owningViewModel(for: endpoint)?
-            .linkExecutionRuntime.agentSessionLinkPublishPromptInventory(inventory, to: endpoint)
+            .w25_currentRuntimeScope.linkExecution?.agentSessionLinkPublishPromptInventory(inventory, to: endpoint)
     }
 
     func agentSessionLinkPublishPassiveStatusNotices(
@@ -900,13 +976,13 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
         owningViewModel(for: endpoint)?
-            .linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
+            .w25_currentRuntimeScope.linkExecution?.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
     }
 
     func agentSessionLinkWithholdPromptInventory(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> UInt64? {
-        owningViewModel(for: endpoint)?.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        owningViewModel(for: endpoint)?.w25_currentRuntimeScope.linkExecution?.agentSessionLinkWithholdPromptInventory(for: endpoint)
     }
 
     func agentSessionLinkReleasePromptInventoryHold(
@@ -914,7 +990,7 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
         publishing inventory: AgentSessionLinkPromptInventory?
     ) {
-        owningViewModel(for: endpoint)?.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(
+        owningViewModel(for: endpoint)?.w25_currentRuntimeScope.linkExecution?.agentSessionLinkReleasePromptInventoryHold(
             token,
             for: endpoint,
             publishing: inventory
@@ -929,10 +1005,10 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         maxOutputBytes: Int,
         readerSessionID: UUID?
     ) async -> Result<AgentSessionLinkTranscriptPage, AgentSessionLinkReadUnavailableReason> {
-        guard let viewModel = viewModelsByWindowID[candidate.windowID] else {
+        guard let runtime = viewModelsByWindowID[candidate.windowID]?.w25_currentRuntimeScope.linkExecution else {
             return .failure(.endpointInvalidated)
         }
-        return await viewModel.linkExecutionRuntime.agentSessionLinkTranscriptPage(
+        return await runtime.agentSessionLinkTranscriptPage(
             for: candidate,
             anchor: anchor,
             direction: direction,
@@ -946,7 +1022,7 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkSendLiveness {
-        let live = agentSessionLinkCandidates()
+        let live = agentSessionLinkCandidates(includeLocation: false)
         return AgentSessionLinkSendLiveness(
             observerEndpointIsLive: live.contains { $0.domainEndpoint == observer },
             targetEndpointIsLive: live.contains { $0.domainEndpoint == target },
@@ -955,8 +1031,8 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
     }
 
     func agentSessionLinkStartStopFence(for candidate: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
-        guard let viewModel = viewModelsByWindowID[candidate.windowID],
-              let session = viewModel.linkExecutionRuntime.agentSessionLinkLiveSession(matching: candidate)
+        guard let runtime = viewModelsByWindowID[candidate.windowID]?.w25_currentRuntimeScope.linkExecution,
+              let session = runtime.agentSessionLinkLiveSession(matching: candidate)
         else { return nil }
         return AgentRunStartStopFence(session: session)
     }
@@ -965,12 +1041,12 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkSendRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome {
-        guard let viewModel = viewModelsByWindowID[candidate.windowID] else {
+        guard let runtime = viewModelsByWindowID[candidate.windowID]?.w25_currentRuntimeScope.linkExecution else {
             return .blocked(.endpointInvalidated)
         }
-        return await viewModel.linkExecutionRuntime.agentSessionLinkPerformSend(
+        return await runtime.agentSessionLinkPerformSend(
             to: candidate,
             request: request,
             liveness: liveness,
@@ -982,12 +1058,12 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkSendRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome {
-        guard let viewModel = viewModelsByWindowID[candidate.windowID] else {
+        guard let runtime = viewModelsByWindowID[candidate.windowID]?.w25_currentRuntimeScope.linkExecution else {
             return .blocked(.endpointInvalidated)
         }
-        return await viewModel.linkExecutionRuntime.agentSessionLinkPerformSteer(
+        return await runtime.agentSessionLinkPerformSteer(
             to: candidate,
             request: request,
             liveness: liveness,
@@ -999,12 +1075,12 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkCompactRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        commitAuthorization: @AgentSessionActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome {
-        guard let viewModel = viewModelsByWindowID[candidate.windowID] else {
+        guard let runtime = viewModelsByWindowID[candidate.windowID]?.w25_currentRuntimeScope.linkExecution else {
             return .blocked(.endpointInvalidated)
         }
-        return await viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+        return await runtime.agentSessionLinkPerformCompact(
             to: candidate,
             request: request,
             liveness: liveness,
@@ -1021,7 +1097,7 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentModeViewModel? {
         guard let viewModel = viewModelsByWindowID[endpoint.windowID],
-              viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+              viewModel.w25_currentRuntimeScope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
         else {
             return nil
         }

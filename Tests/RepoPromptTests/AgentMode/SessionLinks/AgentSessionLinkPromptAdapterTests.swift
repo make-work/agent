@@ -105,7 +105,7 @@ enum MonitorSupplementAssertions {
     }
 
     /// The supplement must never become user-authored transcript or persisted queue state.
-    @MainActor
+    @AgentSessionActor
     static func assertNotPersisted(
         in session: AgentModeViewModel.TabSession,
         file: StaticString = #filePath,
@@ -150,7 +150,7 @@ enum MonitorSupplementAssertions {
 ///
 /// Publication is addressed to the tab's exact live incarnation, exactly as the bridge addresses it,
 /// so a suite cannot accidentally hand an inventory to a session UUID that no longer resolves.
-@MainActor
+@AgentSessionActor
 final class MonitorInventoryPublisher {
     let viewModel: AgentModeViewModel
     let observerSessionID: UUID
@@ -167,26 +167,22 @@ final class MonitorInventoryPublisher {
 
     func publish(revision: UInt64, targetCount: Int) {
         self.targetCount = targetCount
-        guard let endpoint = viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID) else {
-            let live = viewModel.sessions[tabID]?.activeAgentSessionID?.uuidString ?? "nil"
-            let claimed = viewModel.workspaceManager?.workspaces
-                .flatMap(\.composeTabs)
-                .first { $0.id == tabID }?
-                .activeAgentSessionID?.uuidString ?? "nil"
-            let tabCount = viewModel.workspaceManager?.workspaces.flatMap(\.composeTabs).count ?? -1
+        let linkExecution = viewModel.test_linkExecution
+        guard let endpoint = linkExecution.agentSessionLinkObserverEndpoint(tabID: tabID) else {
+            let live = viewModel.test_session(for: tabID)?.activeAgentSessionID?.uuidString ?? "nil"
             return XCTFail(
                 """
                 expected a resolvable oversight endpoint for the publishing tab \
-                (liveSession=\(live) workspaceClaim=\(claimed) workspaceTabs=\(tabCount))
+                (liveSession=\(live))
                 """
             )
         }
         #if DEBUG
-            if viewModel.sessions[tabID]?.selectedAgent.usesClaudeNativeRuntime == true {
-                viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in targetCount > 0 }
+            if viewModel.test_session(for: tabID)?.selectedAgent.usesClaudeNativeRuntime == true {
+                linkExecution.test_agentSessionLinkHasActiveOutboundLink = { _ in targetCount > 0 }
             }
         #endif
-        if targetCount > 0, let session = viewModel.sessions[tabID] {
+        if targetCount > 0, let session = viewModel.test_session(for: tabID) {
             if session.runID == nil {
                 session.installRunID(UUID())
             }
@@ -200,7 +196,7 @@ final class MonitorInventoryPublisher {
                 )
                 #if DEBUG
                     if session.selectedAgent.usesClaudeNativeRuntime {
-                        viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = {
+                        linkExecution.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = {
                             requestedRunID,
                             requestedWindowID,
                             requestedTabID in
@@ -210,12 +206,12 @@ final class MonitorInventoryPublisher {
                             else { return nil }
                             return routeToken
                         }
-                        viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { candidate, requestedTabID in
+                        linkExecution.test_agentSessionLinkCurrentRunCatalogRouteToken = { candidate, requestedTabID in
                             candidate == routeToken && requestedTabID == routeToken.observerEndpoint.tabID
                         }
                     }
                 #endif
-                viewModel.linkExecutionRuntime.agentSessionLinkPublishRunCatalogProjection(
+                linkExecution.agentSessionLinkPublishRunCatalogProjection(
                     AgentSessionLinkRunCatalogProjection(
                         runID: runID,
                         routeToken: routeToken,
@@ -227,7 +223,7 @@ final class MonitorInventoryPublisher {
                 )
             }
         }
-        viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(
+        linkExecution.agentSessionLinkPublishPromptInventory(
             AgentSessionLinkPromptInventory(
                 observerSessionID: observerSessionID,
                 linkSetRevision: revision,
@@ -247,7 +243,7 @@ final class MonitorInventoryPublisher {
 
     func publishCodex(revision: UInt64, targetCount: Int) async {
         #if DEBUG
-            viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in targetCount > 0 }
+            viewModel.test_linkExecution.test_agentSessionLinkHasActiveOutboundLink = { _ in targetCount > 0 }
         #endif
         publish(revision: revision, targetCount: targetCount)
         await republishCurrentCodexCatalog()
@@ -255,8 +251,9 @@ final class MonitorInventoryPublisher {
 
     func republishCurrentCodexCatalog() async {
         #if DEBUG
-            guard let endpoint = viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID),
-                  let session = viewModel.sessions[tabID]
+            let linkExecution = viewModel.test_linkExecution
+            guard let endpoint = linkExecution.agentSessionLinkObserverEndpoint(tabID: tabID),
+                  let session = viewModel.test_session(for: tabID)
             else {
                 return XCTFail("expected a live Codex catalog publication endpoint")
             }
@@ -273,7 +270,7 @@ final class MonitorInventoryPublisher {
                 routingAuthorityGeneration: 1,
                 connectionLifecycleGeneration: 1
             )
-            viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = {
+            linkExecution.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = {
                 requestedRunID,
                 requestedWindowID,
                 requestedTabID in
@@ -283,14 +280,14 @@ final class MonitorInventoryPublisher {
                 else { return nil }
                 return routeToken
             }
-            viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { candidate, requestedTabID in
+            linkExecution.test_agentSessionLinkCurrentRunCatalogRouteToken = { candidate, requestedTabID in
                 candidate == routeToken && requestedTabID == routeToken.observerEndpoint.tabID
             }
             let projection = await ServerNetworkManager.shared.debugPublishRunCatalogObservation(
                 routeToken: routeToken,
                 hasAgentSessionLink: targetCount > 0
             )
-            viewModel.linkExecutionRuntime.agentSessionLinkPublishRunCatalogProjection(projection, to: endpoint)
+            linkExecution.agentSessionLinkPublishRunCatalogProjection(projection, to: endpoint)
             publishedCatalogRunWindowIDs[runID] = endpoint.windowID
         #endif
     }

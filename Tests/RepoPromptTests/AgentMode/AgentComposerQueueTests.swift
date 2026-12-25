@@ -787,33 +787,40 @@ final class AgentComposerQueueTests: XCTestCase {
 }
 
 /// One restorable session in a window without a workspace manager. No provider can start.
-@MainActor
+@AgentSessionActor
 final class AgentComposerTestFixture {
     let startGate = AgentComposerTestGate()
     let viewModel: AgentModeViewModel
     let session: AgentModeViewModel.TabSession
     private let root: URL
 
-    init() throws {
+    init() async throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let gate = startGate
-        viewModel = AgentModeViewModel(
-            testWorkspacePath: root.path,
-            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Composer tests must not start Codex") },
-            headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") },
-            mcpServerEnabler: { await gate.wait() }
-        )
+        let rootPath = root.path
         let tabID = UUID()
-        viewModel.test_setCurrentTabIDOverride(tabID)
-        session = viewModel.session(for: tabID)
+        let viewModel: AgentModeViewModel = await MainActor.run {
+            let viewModel = AgentModeViewModel(
+                testWorkspacePath: rootPath,
+                codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Composer tests must not start Codex") },
+                headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") },
+                mcpServerEnabler: { await gate.wait() }
+            )
+            viewModel.test_setCurrentTabIDOverride(tabID)
+            return viewModel
+        }
+        await viewModel.test_ensureRuntimeBootstrapped()
+        let session = await viewModel.session(for: tabID)
+        self.viewModel = viewModel
+        self.session = session
         session.selectedAgent = .claudeCode
     }
 
     /// Qualifies the restored runtime identity; callers still establish payload restoration themselves.
     func installPersistentWriter() throws {
         let sessionID = UUID()
-        XCTAssertNil(viewModel.runtimeSessionStore.bindingRejection(sessionID, on: session))
+        XCTAssertNil(viewModel.w25_currentRuntimeScope.bindingRejection(sessionID, on: session))
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: UUID()))
         guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) else {
             throw NSError(domain: "AgentComposerTestFixture.writer", code: 1)
@@ -822,16 +829,17 @@ final class AgentComposerTestFixture {
         XCTAssertTrue(writer.isCurrent)
     }
 
-    func claim(text: String) throws -> AgentModeViewModel.AgentComposerSubmitClaim {
-        let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: session.tabID, session: session))
+    func claim(text: String) async throws -> AgentModeViewModel.AgentComposerSubmitClaim {
+        let maybeTarget = await viewModel.makeComposerSubmitTargetAsync(tabID: session.tabID, session: session)
+        let target = try XCTUnwrap(maybeTarget)
         let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: text)
-        guard case let .claimed(claim) = viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
+        guard case let .claimed(claim) = await viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
         else { throw CancellationError() }
         return claim
     }
 
     func cleanUp() {
-        for session in viewModel.sessions.values {
+        for session in viewModel.w25_currentRuntimeScope.sessions.values {
             session.agentTask?.cancel()
             session.saveDebounceTask?.cancel()
             session.derivedTranscriptRefreshTask?.cancel()

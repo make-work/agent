@@ -1,5 +1,6 @@
 import Combine
 import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -7,7 +8,7 @@ import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import XCTest
 
-@MainActor
+@AgentSessionActor
 enum AgentSessionHostDrainTestEffects {
     static var empty: AgentSessionHostDrainRuntime.EffectJoin {
         .init(hasPending: { _ in false }, drain: { _ in }, hasPendingInScope: { false }, drainScope: {})
