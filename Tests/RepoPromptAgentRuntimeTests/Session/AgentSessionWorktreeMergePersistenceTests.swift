@@ -87,6 +87,42 @@ final class AgentSessionWorktreeMergePersistenceTests: XCTestCase {
         XCTAssertEqual(sidebar.entriesBySessionID[sessionID]?.activeWorktreeMergeSummaries, [summary])
     }
 
+    func testBranchSwitchMetadataUpdateRoundTripsAlongsideActiveMergeOperation() throws {
+        let operation = makeOperation(status: .conflicted, conflictFiles: ["Sources/Main.swift"])
+        let initialBinding = AgentSessionWorktreeBinding(
+            id: "binding-merge-1",
+            repositoryID: "gitrepo_abc123",
+            repoKey: "repo",
+            logicalRootPath: "/tmp/repo",
+            logicalRootName: "repo",
+            worktreeID: "wt_source",
+            worktreeRootPath: "/tmp/repo-source",
+            worktreeName: "feature-worktree",
+            branch: "feature/merge",
+            head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            source: "test"
+        )
+        let updatedBinding = initialBinding.updatingCheckout(
+            branch: "feature/rebased",
+            head: "dddddddddddddddddddddddddddddddddddddddd"
+        )
+        let session = try AgentSession(
+            id: XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000205")),
+            name: "Merge + Branch Switch Session",
+            savedAt: Date(timeIntervalSinceReferenceDate: 30),
+            autoEditEnabled: true,
+            worktreeBindings: [updatedBinding],
+            worktreeMergeOperations: [operation]
+        )
+
+        let decoded = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(session))
+        XCTAssertEqual(decoded.serializationVersion, AgentSession.currentSerializationVersion)
+        XCTAssertEqual(decoded.worktreeBindings, [updatedBinding])
+        XCTAssertEqual(decoded.worktreeBindings.first?.branch, "feature/rebased")
+        XCTAssertEqual(decoded.worktreeBindings.first?.head, "dddddddddddddddddddddddddddddddddddddddd")
+        XCTAssertEqual(decoded.worktreeMergeOperations, [operation])
+    }
+
     private func makeOperation(
         status: AgentSessionWorktreeMergeOperation.Status,
         conflictFiles: [String] = [],

@@ -178,33 +178,34 @@ extension AgentModeViewModel {
         _ bindings: [AgentSessionWorktreeBinding],
         to session: TabSession
     ) -> [AgentSessionWorktreeBinding] {
-        let previous = session.worktreeBindings
-        guard previous != bindings else { return previous }
         // Read before the mutation so the notification below can compare effective labels rather
         // than binding fields: this is the single mutation point for a session's worktree binding.
-        let previousLocation = agentSessionLinkLocationProjection(forTabID: session.tabID)
-        session.worktreeBindings = bindings
-        publishWorktreeBindingChange(to: session, from: previousLocation)
-        return previous
+        let previousLocation = worktreeOversightLocationSnapshot(forTabID: session.tabID)
+        guard let committed = runtimeSessionStore.worktrees.commitBindings(bindings, to: session) else {
+            return session.worktreeBindings
+        }
+        presentWorktreeBindingChange(committed.change, from: previousLocation)
+        return committed.previousBindings
     }
 
-    private func publishWorktreeBindingChange(
-        to session: TabSession,
-        from previousLocation: AgentSessionLinkLocationProjection?
-    ) {
-        session.isDirty = true
-        persistenceRuntime.scheduleSave(for: session.tabID)
-        presentWorktreeBindingChange(to: session, from: previousLocation)
+    private func worktreeOversightLocationSnapshot(forTabID tabID: UUID) -> AgentSessionWorktreeRuntime.OversightLocationSnapshot? {
+        agentSessionLinkLocationProjection(forTabID: tabID).map(AgentSessionWorktreeRuntime.OversightLocationSnapshot.init)
+    }
+
+    private func presentWorktreeGateChange(tabID: UUID) {
+        syncComposerUIState(tabID: tabID)
+        ui.statusPills.update(makeStatusPillsSnapshot())
     }
 
     private func presentWorktreeBindingChange(
-        to session: TabSession, from previousLocation: AgentSessionLinkLocationProjection?
+        _ change: AgentSessionWorktreeRuntime.WorktreeBindingsChange,
+        from previousLocation: AgentSessionWorktreeRuntime.OversightLocationSnapshot?
     ) {
-        updateWorktreeBindingSummariesInIndex(for: session)
-        syncComposerUIState(tabID: session.tabID)
+        updateWorktreeBindingSummariesInIndex(sessionID: change.sessionID, summaries: change.bindingSummaries)
+        syncComposerUIState(tabID: change.tabID)
         syncSidebarUIState(refresh: true, reason: .metadataUpdated)
         ui.statusPills.update(makeStatusPillsSnapshot())
-        notifyAgentSessionLinkLocationChange(forTabID: session.tabID, from: previousLocation)
+        notifyAgentSessionLinkLocationChange(forTabID: change.tabID, from: previousLocation?.projection)
     }
 
     func installWorktreeComposition(_ runtime: AgentSessionWorktreeRuntime) {
@@ -228,13 +229,18 @@ extension AgentModeViewModel {
             })
         }
         runtime.presentation = .init(
-            gateChanged: { [weak self] session in
-                self?.syncComposerUIState(tabID: session.tabID)
-                if let self { ui.statusPills.update(makeStatusPillsSnapshot()) }
+            gateChanged: { [weak self] tabID in
+                await self?.presentWorktreeGateChange(tabID: tabID)
             },
-            location: { [weak self] session in self?.agentSessionLinkLocationProjection(forTabID: session.tabID) },
-            bindingsChanged: { [weak self] session, previous in self?.presentWorktreeBindingChange(to: session, from: previous) },
-            recoveryChanged: { [weak self] _ in self?.syncTranscriptUIState() }
+            location: { [weak self] tabID in
+                await self?.worktreeOversightLocationSnapshot(forTabID: tabID)
+            },
+            bindingsChanged: { [weak self] change, previous in
+                await self?.presentWorktreeBindingChange(change, from: previous)
+            },
+            recoveryChanged: { [weak self] in
+                await self?.syncTranscriptUIState()
+            }
         )
     }
 
@@ -297,71 +303,13 @@ extension AgentModeViewModel {
         guard presentationIsCurrent() else {
             return .blocked("This thread cannot change execution location right now.")
         }
-        let session = admission.session
-        let previousPrimary = Self.primaryExecutionBinding(in: admission.bindings, fallbackWorkspacePath: admission.resources.fallbackWorkspacePath)
-        switch choice {
-        case .local where previousPrimary == nil:
-            return .unchanged
-        case let .existingWorktree(selection) where previousPrimary?.worktreeID == selection.worktreeID:
-            return .unchanged
-        default:
-            break
-        }
-        let requiredConfirmation: ExecutionLocationChangeConfirmation = session.runState.isActive ? .activeRunStop : .startedThreadRestart
-        guard confirmedChange == requiredConfirmation else {
-            return .confirmationRequired(requiredConfirmation)
-        }
-        guard !session.isChangingExecutionLocation else {
-            return .blocked("An execution-location change is already in progress.")
-        }
-        let gateOwner = UUID()
-        session.isChangingExecutionLocation = true
-        session.executionLocationChangeOwner = gateOwner
-        syncComposerUIState(tabID: tabID)
-        ui.statusPills.update(makeStatusPillsSnapshot())
-        defer {
-            if session.executionLocationChangeOwner == gateOwner {
-                session.isChangingExecutionLocation = false
-            }
-            if sessions[tabID] === session, tabID == currentTabID {
-                syncComposerUIState(tabID: tabID)
-                ui.statusPills.update(makeStatusPillsSnapshot())
-            }
-        }
-        var createdWorktree: GitWorktreeDescriptor?
-        do {
-            let desiredBindings: [AgentSessionWorktreeBinding]
-            switch choice {
-            case .local:
-                desiredBindings = admission.bindings.filter { $0.id != previousPrimary?.id }
-            case .newWorktree, .existingWorktree:
-                let prepared = try await prepareStartedExecutionLocationBinding(
-                    choice, admission: admission,
-                    source: choice == .newWorktree ? "agent_ui.location_change_new" : "agent_ui.location_change_existing"
-                )
-                desiredBindings = prepared.bindings
-                createdWorktree = prepared.created
-            }
-            _ = try await admission.command.writer.scope.worktrees.transition(
-                desiredBindings, admission: admission,
-                intent: .userExecutionLocationChange(confirmation: confirmedChange)
-            )
-            return .applied
-        } catch let ExecutionLocationTransitionError.confirmationRequired(confirmation) {
-            if let createdWorktree {
-                return .blocked(ExecutionLocationTransitionError.retainedWorktree(path: createdWorktree.path, underlying: "The thread now requires \(confirmation) confirmation.").localizedDescription)
-            }
-            return .confirmationRequired(confirmation)
-        } catch {
-            let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            if let createdWorktree {
-                if let partial = error as? AgentSessionWorktreeRuntime.PartialTransition, partial.bindingsPublished {
-                    return .blocked("\(detail) The created worktree remains at \(createdWorktree.path).")
-                }
-                return .blocked(ExecutionLocationTransitionError.retainedWorktree(path: createdWorktree.path, underlying: detail).localizedDescription)
-            }
-            return .blocked(detail)
-        }
+        let sessionName = resolvedSessionDisplayName(for: tabID)
+        return await admission.command.writer.scope.worktrees.changeStartedExecutionLocation(
+            choice,
+            admission: admission,
+            sessionName: sessionName,
+            confirmedChange: confirmedChange
+        )
     }
 
     /// Canonical hosts borrow their own workspace activation; legacy presenters keep the synchronous
@@ -409,46 +357,20 @@ extension AgentModeViewModel {
         )
     }
 
-    static func executionRootMappings(_ bindings: [AgentSessionWorktreeBinding]) -> [String: ExecutionDestinationIdentity] {
-        bindings.reduce(into: [:]) { mappings, binding in
-            let logical = AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(binding.logicalRootPath) ?? binding.logicalRootPath
-            mappings[logical] = ExecutionDestinationIdentity(
-                repositoryID: binding.repositoryID,
-                worktreeID: binding.worktreeID,
-                path: AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(binding.worktreeRootPath) ?? binding.worktreeRootPath
-            )
-        }
+    typealias ExecutionDestinationIdentity = AgentSessionWorktreeRuntime.ExecutionDestinationIdentity
+
+    nonisolated static func executionRootMappings(_ bindings: [AgentSessionWorktreeBinding]) -> [String: ExecutionDestinationIdentity] {
+        AgentSessionWorktreeRuntime.executionRootMappings(bindings)
     }
 
-    struct ExecutionDestinationIdentity: Equatable {
-        let repositoryID: String?
-        let worktreeID: String?
-        let path: String?
-    }
-
-    private func executionLocationContext(
-        admission: AgentSessionWorktreeRuntime.Admission? = nil
-    ) async throws -> ExecutionLocationContext {
-        let primaryRoot: String
-        let visibleRoots: [WorkspaceRootRef]
-        if let admission {
-            try admission.requireCurrent()
-            guard let root = admission.resources.declaredRepoPaths.first else {
-                throw ExecutionLocationTransitionError.unavailable("Execution location requires an active project workspace.")
-            }
-            primaryRoot = root
-            visibleRoots = try await admission.resources.logicalRoots()
-        } else {
-            guard let workspace = workspaceManager?.activeWorkspace,
-                  let root = workspace.repoPaths.first, let promptManager
-            else {
-                throw ExecutionLocationTransitionError.unavailable("Execution location requires an active project workspace.")
-            }
-            primaryRoot = root
-            visibleRoots = await promptManager.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
+    private func executionLocationContext() async throws -> ExecutionLocationContext {
+        guard let workspace = workspaceManager?.activeWorkspace,
+              let primaryRoot = workspace.repoPaths.first, let promptManager
+        else {
+            throw ExecutionLocationTransitionError.unavailable("Execution location requires an active project workspace.")
         }
+        let visibleRoots = await promptManager.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
         let primaryPath = AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath((primaryRoot as NSString).expandingTildeInPath) ?? primaryRoot
-        try admission?.requireCurrent()
         guard let logicalRoot = visibleRoots.first(where: {
             (AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath($0.standardizedFullPath) ?? $0.standardizedFullPath) == primaryPath
         }) else {
@@ -459,106 +381,46 @@ extension AgentModeViewModel {
         else {
             throw ExecutionLocationTransitionError.unavailable("Existing and new worktrees require a Git-backed primary workspace root.")
         }
-        try admission?.requireCurrent()
         return ExecutionLocationContext(logicalRoot: logicalRoot, repo: GitRepoDescriptor(rootURL: resolvedRepo.rootURL))
     }
 
-    private func executionWorktreeVisualIdentity(_ worktree: GitWorktreeDescriptor, session: TabSession) throws -> WorktreeVisualIdentity {
-        let label = GitWorktreeDisplayLabelHumanizer.seededVisualIdentityLabel(
-            sessionName: resolvedSessionDisplayName(for: session.tabID),
-            worktreeName: worktree.name, branch: worktree.branch, isMain: worktree.isMain
-        )
-        return try GlobalSettingsStore.shared.ensureWorktreeVisualIdentity(
-            repositoryID: worktree.repository.repositoryID, worktreeID: worktree.worktreeID, label: label
-        )
-    }
-
-    private func prepareStartedExecutionLocationBinding(
-        _ choice: InitialStartLocation,
-        admission: AgentSessionWorktreeRuntime.Admission,
-        source: String
-    ) async throws -> (bindings: [AgentSessionWorktreeBinding], created: GitWorktreeDescriptor?) {
-        func validateOrigin() async throws {
-            try admission.requireCurrent()
-            try await admission.resources.validatePlacement?()
-            try admission.requireCurrent()
-        }
-        try admission.requireCurrent()
-        let session = admission.session
-        let sessionID = admission.command.identity.sessionID
-        let previousBindings = admission.bindings
-        let context = try await executionLocationContext(admission: admission)
-        let existingWorktrees = try await VCSService.shared.listGitWorktrees(at: context.repo.rootURL)
-        try await validateOrigin()
-        var createdWorktree: GitWorktreeDescriptor?
-        let worktree: GitWorktreeDescriptor
-        switch choice {
-        case .local:
-            return (previousBindings, nil)
-        case .newWorktree:
-            let plan = try GitWorktreeDefaultPathPlanner.planAgentStart(repoRoot: context.repo.rootPath, worktrees: existingWorktrees, sessionID: sessionID)
-            worktree = try await VCSService.shared.createGitWorktree(
-                request: plan.createRequest, at: context.repo.rootURL,
-                beforeCommit: { @MainActor in try await validateOrigin() }
-            )
-            createdWorktree = worktree
-        case let .existingWorktree(selection):
-            guard let selected = existingWorktrees.first(where: {
-                $0.repository.repositoryID == selection.repositoryID && $0.worktreeID == selection.worktreeID
-            }), !selected.isPrunable else {
-                throw ExecutionLocationTransitionError.unavailable("The selected existing worktree is no longer available.")
-            }
-            worktree = selected
-        }
-        do {
-            try admission.requireCurrent()
-            let identity = try executionWorktreeVisualIdentity(worktree, session: session)
-            let previous = previousBindings.first { binding in
-                AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(binding.logicalRootPath) == AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(context.logicalRoot.standardizedFullPath)
-            }
-            let binding = AgentSessionWorktreeBinding(
-                id: previous?.id ?? UUID().uuidString,
-                worktree: worktree,
-                logicalRootPath: context.logicalRoot.standardizedFullPath,
-                logicalRootName: context.logicalRoot.name,
-                visualLabel: identity.label,
-                visualColorHex: identity.colorHex,
-                source: source
-            )
-            var desiredBindings = previousBindings.filter {
-                AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath($0.logicalRootPath) != AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(binding.logicalRootPath)
-            }
-            desiredBindings.append(binding)
-            try admission.requireCurrent()
-            return (desiredBindings, createdWorktree)
-        } catch {
-            if let createdWorktree {
-                throw ExecutionLocationTransitionError.retainedWorktree(
-                    path: createdWorktree.path,
-                    underlying: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                )
-            }
-            throw error
-        }
-    }
-
-    func updateWorktreeBindingSummariesInIndex(for session: TabSession) {
-        guard let sessionID = session.activeAgentSessionID,
+    func updateWorktreeBindingSummariesInIndex(
+        sessionID: UUID?,
+        summaries: [AgentSessionWorktreeBindingSummary]
+    ) {
+        guard let sessionID,
               var entry = ownerValidatedSessionIndex[sessionID]
         else {
             return
         }
-        entry.worktreeBindingSummaries = session.worktreeBindings.worktreeBindingSummaries
+        entry.worktreeBindingSummaries = summaries
+        applyLocalSessionIndexUpsert(entry)
+    }
+
+    func updateWorktreeBindingSummariesInIndex(for session: TabSession) {
+        updateWorktreeBindingSummariesInIndex(
+            sessionID: session.activeAgentSessionID,
+            summaries: session.worktreeBindings.worktreeBindingSummaries
+        )
+    }
+
+    func updateWorktreeMergeSummariesInIndex(
+        sessionID: UUID?,
+        summaries: [AgentSessionWorktreeMergeSummary]
+    ) {
+        guard let sessionID,
+              var entry = ownerValidatedSessionIndex[sessionID]
+        else {
+            return
+        }
+        entry.activeWorktreeMergeSummaries = summaries
         applyLocalSessionIndexUpsert(entry)
     }
 
     func updateWorktreeMergeSummariesInIndex(for session: TabSession) {
-        guard let sessionID = session.activeAgentSessionID,
-              var entry = ownerValidatedSessionIndex[sessionID]
-        else {
-            return
-        }
-        entry.activeWorktreeMergeSummaries = session.worktreeMergeOperations.activeWorktreeMergeSummaries
-        applyLocalSessionIndexUpsert(entry)
+        updateWorktreeMergeSummariesInIndex(
+            sessionID: session.activeAgentSessionID,
+            summaries: session.worktreeMergeOperations.activeWorktreeMergeSummaries
+        )
     }
 }
