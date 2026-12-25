@@ -31,7 +31,7 @@ extension APISettingsViewModel {
             configs[id] = store.config(for: id)
             if id == .glmZAI {
                 presence[id] = hasStoredZAIKey
-            } else if isOn(.compatibleBackends) {
+            } else if isOn(.compatibleBackends), store.isConfigured(id) {
                 presence[id] = await store.hasSecret(for: id, accessMode: accessMode)
             } else {
                 presence[id] = false

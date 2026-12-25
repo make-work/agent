@@ -22,29 +22,18 @@ extension APISettingsViewModel {
     }
 
     func validateOpenAIKey() async throws -> Bool {
-        let trimmed = openAIApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Use override if present; malformed overrides must not fall back to another endpoint.
-        if !openAIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           OpenAIURLHelper.normalizeBaseURL(openAIBaseURL) == nil
-        {
-            throw ProviderEndpointConsent.ValidationError.invalidEndpoint
+        guard !openAIApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            isOpenAIKeyValid = false
+            return false
         }
-        let base = normalizedOpenAIBaseURL(openAIBaseURL)
-        let ok = try await aiQueriesService.testOpenAIAPI(
-            with: trimmed,
-            baseURL: base.isEmpty ? nil : base,
-            httpCredentialConsentEndpoint: openAIHTTPConsentEndpoint
-        )
-        if ok {
-            try await keyManager.saveAPIKey(trimmed, for: .openAI)
-            openAIApiKey = trimmed
-            isOpenAIKeyValid = true
-            await updateOpenAIModels()
-        } else { isOpenAIKeyValid = false }
+        let ok = try await validateAndSaveOpenAIBaseURL()
+        if !ok { isOpenAIKeyValid = false }
         return ok
     }
 
     // SEARCH-HELPER: OpenAI Base URL, Validate Base URL, Custom Endpoint
+    /// Tests the key and address on show and saves both. Saving one alone would pair it with a saved
+    /// key or address it was not tested with.
     @MainActor
     func validateAndSaveOpenAIBaseURL() async throws -> Bool {
         // Parse base and optional version from the user input
@@ -53,42 +42,53 @@ extension APISettingsViewModel {
         {
             throw ProviderEndpointConsent.ValidationError.invalidEndpoint
         }
-        let (baseURLString, version) = normalizedOpenAIBaseURLAndVersion(openAIBaseURL)
-
-        // If no key is present, persist base/version but mark as not validated (old behavior preserved)
-        guard !openAIApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            UserDefaults.standard.set(baseURLString, forKey: "customBaseURLOpenAI")
-            if let v = version, !v.isEmpty {
-                UserDefaults.standard.set(v, forKey: "customOpenAIVersionOverride")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "customOpenAIVersionOverride")
-            }
-            openAIBaseURL = baseURLString
-            UserDefaults.standard.set(openAIHTTPConsentEndpoint, forKey: "openAIHTTPConsentEndpoint")
-            isOpenAIBaseURLValid = false
-            return true
-        }
-
-        // Validate using a temporary override that *includes* the version to ensure the probe hits the correct endpoint
-        let baseForTest = version.map { "\(baseURLString)/\($0)" } ?? baseURLString
+        let key = openAIApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let consentEndpoint = openAIHTTPConsentEndpoint
-        let ok = try await aiQueriesService.testOpenAIAPI(with: openAIApiKey, baseURL: baseForTest, httpCredentialConsentEndpoint: consentEndpoint)
-        if ok {
-            UserDefaults.standard.set(baseURLString, forKey: "customBaseURLOpenAI")
-            if let v = version, !v.isEmpty {
-                UserDefaults.standard.set(v, forKey: "customOpenAIVersionOverride")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "customOpenAIVersionOverride")
+        let (baseURLString, typedVersion) = normalizedOpenAIBaseURLAndVersion(openAIBaseURL)
+        // The field does not show a saved version, so an unchanged address keeps it.
+        let isSavedAddress = baseURLString == AIProviderFactory.storedAddress(for: .openAI) ?? ""
+        let savedVersion = UserDefaults.standard.string(forKey: "customOpenAIVersionOverride")
+        let version = typedVersion ?? (isSavedAddress ? savedVersion : nil)
+
+        if !key.isEmpty {
+            // Validate using a temporary override that *includes* the version to ensure the probe hits the correct endpoint
+            let baseForTest = baseURLString.isEmpty ? "" : version.map { "\(baseURLString)/\($0)" } ?? baseURLString
+            let ok = try await aiQueriesService.testOpenAIAPI(with: key, baseURL: baseForTest, httpCredentialConsentEndpoint: consentEndpoint)
+            guard ok else {
+                isOpenAIBaseURLValid = false
+                return false
             }
-            openAIBaseURL = baseURLString
-            openAIHTTPConsentEndpoint = consentEndpoint
-            UserDefaults.standard.set(consentEndpoint, forKey: "openAIHTTPConsentEndpoint")
-            isOpenAIBaseURLValid = true
-            await updateOpenAIModels()
-        } else {
-            isOpenAIBaseURLValid = false
         }
-        return ok
+        try await saveOpenAI(key: key, baseURL: baseURLString, version: version, consentEndpoint: consentEndpoint)
+        openAIBaseURL = baseURLString
+        openAIHTTPConsentEndpoint = consentEndpoint
+        isOpenAIBaseURLValid = !key.isEmpty && !baseURLString.isEmpty
+        if !key.isEmpty {
+            openAIApiKey = key
+            isOpenAIKeyValid = true
+            await updateOpenAIModels()
+        }
+        return true
+    }
+
+    /// Without a key only the address is saved, and only if no saved key would then go to it.
+    func saveOpenAI(key: String, baseURL: String, version: String?, consentEndpoint: String?) async throws {
+        let storeAddress: @Sendable () -> Void = {
+            UserDefaults.standard.set(baseURL, forKey: "customBaseURLOpenAI")
+            UserDefaults.standard.set(version, forKey: "customOpenAIVersionOverride")
+            UserDefaults.standard.set(consentEndpoint, forKey: "openAIHTTPConsentEndpoint")
+        }
+        if !key.isEmpty {
+            try await keyManager.saveAPIKey(key, for: .openAI, storeAddress: storeAddress)
+            return
+        }
+        if let saved = try await keyManager.getAPIKey(for: .openAI), !saved.isEmpty {
+            throw AIProviderError.invalidConfiguration(
+                detail: "Enter the OpenAI key to use with this address. The saved key was not tested with it."
+            )
+        }
+        storeAddress()
+        await keyManager.announceAddressChange(for: .openAI)
     }
 
     // SEARCH-HELPER: Reset OpenAI Base URL, Clear Custom Endpoint
@@ -100,6 +100,7 @@ extension APISettingsViewModel {
         openAIHTTPConsentEndpoint = nil
         openAIBaseURL = ""
         isOpenAIBaseURLValid = false
+        await keyManager.announceAddressChange(for: .openAI)
         await updateOpenAIModels()
     }
 
@@ -729,8 +730,7 @@ extension APISettingsViewModel {
     }
 
     func deleteCustomProvider() async throws {
-        try await keyManager.deleteAPIKey(for: .customProvider)
-        CustomProviderConfiguration.delete()
+        try await keyManager.deleteAPIKey(for: .customProvider) { CustomProviderConfiguration.delete() }
 
         UserDefaults.standard.removeObject(forKey: "customProviderUserModel")
         customProviderUserModel = ""
@@ -748,16 +748,19 @@ extension APISettingsViewModel {
     }
 
     func fetchCustomModels() async {
-        guard isOn(.customEndpoint), !customProviderURL.isEmpty else { return }
+        guard isOn(.customEndpoint), let (key, address) = await savedKeyAndAddress(for: .customProvider),
+              let config = try? CustomProviderConfiguration.load(), config.url == address
+        else { return }
 
         do {
+            let split = OpenAIURLHelper.splitBaseURLAndVersion(address)
             let provider = CustomOpenAIProvider(
-                host: CustomOpenAIAppHost(), baseURL: customProviderConsentURL,
-                apiKey: customProviderApiKey,
+                host: CustomOpenAIAppHost(), baseURL: split.base?.absoluteString ?? address,
+                apiKey: key,
                 defaultModel: "",
                 defaultTemperature: 0.7,
-                apiVersion: OpenAIURLHelper.splitBaseURLAndVersion(customProviderURL).version,
-                httpCredentialConsentEndpoint: customProviderHTTPConsentEndpoint
+                apiVersion: config.apiVersion ?? split.version,
+                httpCredentialConsentEndpoint: config.httpCredentialConsentEndpoint
             )
 
             let models = try await provider.getAvailableModels()
@@ -856,31 +859,36 @@ extension APISettingsViewModel {
     // MARK: - Remote-model fetch helpers
 
     // SEARCH-HELPER: OpenAI Base URL, Custom Base URL, Normalization
-    func normalizedOpenAIBaseURL(_ raw: String) -> String {
-        let (base, _) = normalizedOpenAIBaseURLAndVersion(raw)
-        return base
-    }
-
     func normalizedOpenAIBaseURLAndVersion(_ raw: String?) -> (String, String?) {
         let (u, v) = OpenAIURLHelper.splitBaseURLAndVersion(raw)
         return (u?.absoluteString ?? "", v)
     }
 
-    func updateOpenAIModels() async {
-        guard isOpenAIKeyValid else { return }
-        do {
-            // Compute base + version from current field (fallback to stored version if not present in field)
-            let (baseFromField, versionFromField) = normalizedOpenAIBaseURLAndVersion(openAIBaseURL)
-            let base = baseFromField.isEmpty ? "https://api.openai.com" : baseFromField
-            let version = versionFromField ?? (UserDefaults.standard.string(forKey: "customOpenAIVersionOverride") ?? "v1")
+    /// What a background request may use. The fields can be stale or half typed. Nil if either value
+    /// changed while they were read, because then they may not belong together.
+    private func savedKeyAndAddress(for provider: AIProviderType) async -> (key: String, address: String)? {
+        let address = AIProviderFactory.storedAddress(for: provider)
+        let credential = await loadStoredAPIKey(for: provider, accessMode: .nonInteractive(reason: .bulkSettingsLoad))
+        guard address == AIProviderFactory.storedAddress(for: provider) else { return nil }
+        switch credential {
+        case let .found(key): return (key, address ?? "")
+        case .absent: return ("", address ?? "")
+        case .unreadable: return nil
+        }
+    }
 
+    func updateOpenAIModels() async {
+        guard isOpenAIKeyValid, let (key, address) = await savedKeyAndAddress(for: .openAI), !key.isEmpty else { return }
+        let (savedBase, savedVersion) = normalizedOpenAIBaseURLAndVersion(address)
+        guard address.isEmpty || !savedBase.isEmpty else { return }
+        do {
             let provider = CustomOpenAIProvider(
-                host: CustomOpenAIAppHost(), baseURL: base,
-                apiKey: openAIApiKey,
+                host: CustomOpenAIAppHost(), baseURL: savedBase.isEmpty ? "https://api.openai.com" : savedBase,
+                apiKey: key,
                 defaultModel: "gpt-3.5-turbo",
                 defaultTemperature: 0.7,
-                apiVersion: version,
-                httpCredentialConsentEndpoint: openAIHTTPConsentEndpoint
+                apiVersion: UserDefaults.standard.string(forKey: "customOpenAIVersionOverride") ?? savedVersion ?? "v1",
+                httpCredentialConsentEndpoint: UserDefaults.standard.string(forKey: "openAIHTTPConsentEndpoint")
             )
             let models = try await provider.getAvailableModels()
             await MainActor.run { availableOpenAIModels = models }

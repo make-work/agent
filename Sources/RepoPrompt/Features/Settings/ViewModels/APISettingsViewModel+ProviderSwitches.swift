@@ -162,6 +162,53 @@ extension APISettingsViewModel {
             .store(in: &cliConnectionCancellables)
     }
 
+    /// Every window shares one key manager. A change made in any of them replaces this window's copy.
+    func installStoredKeyObserver() {
+        NotificationCenter.default.publisher(for: .storedKeyDidChange, object: keyManager)
+            .compactMap { $0.userInfo?["account"] as? SecureStorageAccount }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.reloadStoredKey(in: $0) }
+            .store(in: &cliConnectionCancellables)
+    }
+
+    func reloadStoredKey(in account: SecureStorageAccount) {
+        // A running load may hold the old key and would publish it last.
+        guard !isLoadingStoredKeys else {
+            accountsChangedDuringLoad.insert(account)
+            return
+        }
+        guard let provider = Self.storedKeyProviders.first(where: { $0.secureStorageAccount == account }) else { return }
+        Task { [weak self] in
+            guard let self, shouldReadStoredKey(for: provider), !hasPreparedForWindowClose else { return }
+            let credential = await loadStoredAPIKey(for: provider, accessMode: .nonInteractive(reason: .bulkSettingsLoad))
+            guard shouldReadStoredKey(for: provider), !hasPreparedForWindowClose else { return }
+            if provider == .openAI {
+                openAIBaseURL = AIProviderFactory.storedAddress(for: .openAI) ?? ""
+                openAIHTTPConsentEndpoint = UserDefaults.standard.string(forKey: "openAIHTTPConsentEndpoint")
+            } else if provider == .customProvider,
+                      customProviderConsentURL != AIProviderFactory.storedAddress(for: .customProvider) ?? ""
+            {
+                // Skipped in the window that saved it, which shows the model list it just fetched.
+                loadCustomProviderConfiguration()
+            }
+            // The window that saved the Azure settings has them already. Publishing them again would
+            // clear a deployment name typed there that Azure did not list.
+            if provider != .azure || !showsAzureConfiguration(in: credential) {
+                publish(credential, for: provider)
+            }
+            await updateAvailableModels()
+        }
+    }
+
+    private func showsAzureConfiguration(in credential: StoredCredential) -> Bool {
+        guard case let .found(json) = credential,
+              let config = try? JSONDecoder().decode(AzureOpenAIConfiguration.self, from: Data(json.utf8))
+        else { return false }
+        return config.apiKey == azureApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            && config.baseURL.absoluteString == azureConsentURL
+            && config.httpCredentialConsentEndpoint == azureHTTPConsentEndpoint
+    }
+
     /// Connecting a provider, or saving its credential, is turning it on.
     /// - Parameter provider: Skipped while loading stored keys, because the user is replacing its key.
     func turnOn(_ feature: OptionalFeature?, connecting provider: AIProviderType? = nil) {

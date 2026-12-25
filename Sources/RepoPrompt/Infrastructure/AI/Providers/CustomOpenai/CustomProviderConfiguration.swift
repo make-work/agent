@@ -75,15 +75,16 @@ struct CustomProviderConfiguration: Codable {
         UserDefaults.standard.set(data, forKey: "CustomProviderConfig")
     }
 
-    /// Writes the key first: if that fails, the old key must not be left with a new endpoint.
+    /// If the key can't be written, the endpoint stays too: an old key must not go to a new endpoint.
     static func save(_ config: CustomProviderConfiguration, apiKey: String, keyManager: KeyManager) async throws {
         try ProviderEndpointConsent.validate(config.url, credentialBearing: ProviderEndpointConsent.hasCredentials(apiKey: apiKey, customHeaders: config.headers), consentEndpoint: config.httpCredentialConsentEndpoint)
+        let data = try JSONEncoder().encode(config)
+        let storeAddress: @Sendable () -> Void = { UserDefaults.standard.set(data, forKey: "CustomProviderConfig") }
         if apiKey.isEmpty {
-            try await keyManager.deleteAPIKey(for: .customProvider)
+            try await keyManager.deleteAPIKey(for: .customProvider, storeAddress: storeAddress)
         } else {
-            try await keyManager.saveAPIKey(apiKey, for: .customProvider)
+            try await keyManager.saveAPIKey(apiKey, for: .customProvider, storeAddress: storeAddress)
         }
-        try save(config)
     }
 
     static func revokeHTTPConsent(defaults: UserDefaults = .standard) throws {
