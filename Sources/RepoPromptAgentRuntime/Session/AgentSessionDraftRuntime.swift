@@ -12,7 +12,6 @@ package final class AgentSessionDraftRuntime {
     // MARK: - Unsent text
 
     package var unsentTextStore = AgentUnsentTextStore.shared
-    private static let opened = NSHashTable<AgentSessionDraftRuntime>.weakObjects()
     private var workspaceID: UUID?
     private var workflow: (String) -> AgentWorkflowDefinition? = { _ in nil }
 
@@ -29,14 +28,15 @@ package final class AgentSessionDraftRuntime {
         self.workspaceID = workspaceID
         self.workflow = workflow
         guard let workspaceID else { return nil }
-        Self.opened.add(self)
         unsentTextStore.open(workspaceID, locate: locate)
         for session in scope?.sessions.values.filter(\.composerState.hasDraft) ?? [] {
             composerInputChanged(session)
         }
-        let typed = pendingTabDrafts
-        pendingTabDrafts.removeAll()
-        for (tabID, text) in typed {
+        for (tabID, text) in pendingTabDrafts {
+            // A retried switch copies the text of the chats it closed. That is saved already, with its files.
+            let saved = unsentTextStore.claim(tabID, in: workspaceID, for: self) { $0.owner === self && $0.draft.text == text }
+            guard saved.isEmpty else { continue }
+            pendingTabDrafts[tabID] = nil
             setPendingDraft(text, tabID: tabID)
         }
         return Task { [weak self, unsentTextStore] in
@@ -55,92 +55,80 @@ package final class AgentSessionDraftRuntime {
     package func composerInputChanged(_ session: AgentTabSession) {
         // Teardown rearranges the queue. That is neither typing nor sending.
         guard let workspaceID, let scope, !scope.isRetiring, scope.sessions[session.tabID] === session else { return }
-        if !session.showsUnsentText {
-            // Saved text this composer does not show yet must not be replaced by what it does show.
-            guard unsentTextStore.entry(for: session.tabID, in: workspaceID) == nil else { return }
-            session.showsUnsentText = true
-        }
         let draft = session.composerState.unsentDraft
         guard draft.map({ chatKeeps($0, of: session) }) != true else { return }
-        unsentTextStore.record(draft, for: session.tabID, in: workspaceID)
+        unsentTextStore.record(draft, for: session.tabID, in: workspaceID, by: self)
     }
 
-    /// Shows a tab's saved text once its chat has loaded, unless another window already shows it.
+    /// Shows a tab's saved text once its chat has loaded, except what another window still shows.
     package func takeUnsentText(for session: AgentTabSession) {
-        guard let workspaceID, let scope, scope.sessions[session.tabID] === session,
-              session.persistentSessionBindingIdentity == nil || session.hasLoadedPersistedState,
-              let entry = unsentTextStore.entry(for: session.tabID, in: workspaceID),
-              session.showsUnsentText || !Self.opened.allObjects.contains(where: {
-                  $0 !== self && $0.workspaceID == workspaceID && $0.shows(session.tabID)
-              }) else { return }
-        if !session.showsUnsentText {
-            let draft = entry.draft
-            let selected = draft.workflowID.flatMap(workflow)
-            // A force-quit can leave the same text in the chat's own file.
-            if !draft.text.isEmpty, !"\n\(session.draftText)\n".contains("\n\(draft.text)\n") {
-                restore(
-                    tabID: session.tabID, text: draft.reviewText(selecting: (session.selectedWorkflow ?? selected)?.id),
-                    message: "Restored unsent text", strategy: .prependAlways, isReturned: false
-                )
-            }
-            _ = Self.restoreAttachments(session: session, attachments: draft.attachments, taggedFiles: draft.tags)
-            if session.selectedWorkflow == nil { session.selectedWorkflow = selected }
-            if entry.missingFiles > 0 {
-                session.attachmentNotice = (UUID(), "Could not restore \(entry.missingFiles) attached file(s). Reattach them before sending.")
-            }
-            session.showsUnsentText = true
-            scope.presentation.bindingChanged(session)
+        guard let workspaceID, let scope, scope.sessions[session.tabID] === session else { return }
+        guard session.persistentSessionBindingIdentity == nil || session.hasLoadedPersistedState else {
+            if !session.composerState.hasDraft { releaseUnsentText(session.tabID, in: workspaceID) }
+            return
         }
-        if session.composerState.recoveredQueue.isEmpty {
-            composerInputChanged(session)
-        } else {
+        let entries = unsentTextStore.claim(session.tabID, in: workspaceID, for: self) {
+            $0.owner === self || $0.owner?.shows(session.tabID) != true
+        }
+        guard !entries.isEmpty else { return }
+        let existing = session.draftText
+        let workflow = session.selectedWorkflow ?? entries.lazy.compactMap { $0.draft.workflowID.flatMap(self.workflow) }.first
+        // Equal text from anywhere else can be a second message.
+        let text = entries.filter { $0.owner !== self || $0.draft.text != existing }
+            .map { $0.draft.reviewText(selecting: workflow?.id) }.filter { !$0.isEmpty }.joined(separator: "\n")
+        if !text.isEmpty {
+            // It is older than what was typed here since, but newer than messages the chat's own file returned.
+            let isOlder = session.composerState.recoveredQueue.isEmpty
+            let composed = AgentComposerDraftRestorationReducer.compose(
+                restoredText: isOlder ? text : existing, above: isOlder ? existing : text
+            )
+            restore(
+                tabID: session.tabID, text: composed, message: "Restored unsent text", strategy: .replaceAlways,
+                operation: .init(
+                    rejectedDraftText: text, draftTextBeforeRestoration: existing, composedDraftText: composed, fragments: []
+                ), isReturned: false
+            )
+        }
+        _ = Self.restoreAttachments(session: session, attachments: entries.flatMap(\.draft.attachments), taggedFiles: entries.flatMap(\.draft.tags))
+        if session.selectedWorkflow == nil { session.selectedWorkflow = workflow }
+        let missingFiles = entries.map(\.missingFiles).reduce(0, +)
+        if missingFiles > 0 {
+            session.attachmentNotice = (UUID(), "Could not restore \(missingFiles) attached file(s). Reattach them before sending.")
+        }
+        scope.presentation.bindingChanged(session)
+        if !session.composerState.recoveredQueue.isEmpty {
             Self.preserveQueuedEditor(session)
             scope.persistence.scheduleSave(for: session)
         }
     }
 
-    /// Only a finished save lets the chat's own file replace the entry. Until then a force-quit
+    /// Only a finished save lets the chat's own file replace this composer's entry. Until then a force-quit
     /// would lose what was typed next to a returned message.
     package func chatSaved(_ chat: AgentSession, for session: AgentTabSession) {
-        guard let workspaceID, session.showsUnsentText, let draft = session.composerState.unsentDraft,
-              chatKeeps(draft, of: session), chat.pendingComposerQueueRecovery?.contains(draft) == true,
-              unsentTextStore.entry(for: session.tabID, in: workspaceID) != nil else { return }
-        unsentTextStore.record(nil, for: session.tabID, in: workspaceID)
+        // A closed chat's last save must not remove what its tab holds by now.
+        guard let workspaceID, (scope?.sessions[session.tabID] ?? session) === session, pendingTabDrafts[session.tabID] == nil,
+              let draft = session.composerState.unsentDraft, chatKeeps(draft, of: session),
+              chat.pendingComposerQueueRecovery?.contains(draft) == true else { return }
+        unsentTextStore.record(nil, for: session.tabID, in: workspaceID, by: self)
     }
 
-    /// For a deleted tab.
-    package func discardDraft(tabID: UUID) {
-        pendingTabDrafts.removeValue(forKey: tabID)
-        ledger.remove(tabID: tabID)
-        if let workspaceID { unsentTextStore.record(nil, for: tabID, in: workspaceID) }
-    }
-
-    /// Moves text typed before the tab had a session.
-    package func movePendingDraft(to session: AgentTabSession) {
-        guard let text = pendingTabDrafts.removeValue(forKey: session.tabID) else { return }
-        session.draftText = text
-        session.showsUnsentText = savedDraft(session.tabID) == Self.plain(text)
-    }
-
+    /// Text typed before the tab has a session.
     private func setPendingDraft(_ text: String?, tabID: UUID) {
         let previous = pendingTabDrafts[tabID]
         pendingTabDrafts[tabID] = text
-        // Leaves saved text alone that this tab has not shown.
-        guard let workspaceID, savedDraft(tabID) == previous.map(Self.plain) else { return }
-        unsentTextStore.record(text.map(Self.plain), for: tabID, in: workspaceID)
+        guard let workspaceID else { return }
+        if previous == nil { releaseUnsentText(tabID, in: workspaceID) }
+        unsentTextStore.record(text.map { .init(text: $0, tags: [], workflow: nil) }, for: tabID, in: workspaceID, by: self)
     }
 
-    private func savedDraft(_ tabID: UUID) -> AgentQueuedDraft? {
-        workspaceID.flatMap { unsentTextStore.entry(for: tabID, in: $0)?.draft }
-    }
-
-    private static func plain(_ text: String) -> AgentQueuedDraft {
-        .init(text: text, tags: [], workflow: nil)
+    /// Text from an earlier visit to this tab is not on screen now, so typing must not replace it.
+    private func releaseUnsentText(_ tabID: UUID, in workspaceID: UUID) {
+        _ = unsentTextStore.claim(tabID, in: workspaceID, for: nil) { $0.owner === self }
     }
 
     private func shows(_ tabID: UUID) -> Bool {
-        guard let scope, let session = scope.sessions[tabID] else { return false }
-        return session.composerState.hasDraft && scope.presentation.hasPresenter(for: session)
+        guard let scope else { return false }
+        return pendingTabDrafts[tabID] != nil || scope.sessions[tabID].map { scope.presentation.hasPresenter(for: $0) } == true
     }
 
     /// Input returned to a chat that can save belongs to the chat's own file.

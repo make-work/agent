@@ -318,6 +318,7 @@ extension AgentModeViewModel {
             removePendingUIRefresh(for: tabID)
             if activeSessionLoadInProgressTabID == tabID { activeSessionLoadInProgressTabID = nil }
             removeRuntimeSession(tabID: tabID)
+            draftRuntime.unsentTextStore.discard(tabID, in: workspaceID)
             removedTabs.insert(tabID)
         }
         if workspaceManager?.activeWorkspaceID == workspaceID || lastKnownWorkspaceSnapshot?.id == workspaceID {
@@ -455,6 +456,7 @@ extension AgentModeViewModel {
         }
 
         for tabID in clearedComposeTabIDs.union(clearedStashedTabIDs) {
+            if let workspaceID { draftRuntime.unsentTextStore.discard(tabID, in: workspaceID) }
             postAgentSessionBindingDidChange(
                 tabID: tabID,
                 previousSessionID: sessionID,
@@ -537,8 +539,10 @@ extension AgentModeViewModel {
         } else {
             removeSessionIndex(forTabID: tabID)
         }
-        draftRuntime.discardDraft(tabID: tabID)
+        tabDraftText.removeValue(forKey: tabID)
+        draftRestorationLedger.remove(tabID: tabID)
         removeRuntimeSession(tabID: tabID)
+        draftRuntime.unsentTextStore.discard(tabID, in: workspaceID)
         tabsWithActiveAgentRun.remove(tabID)
         mcpControlledTabIDs.remove(tabID)
         sessionIndexStore.removeSortDate(forTabID: tabID)
