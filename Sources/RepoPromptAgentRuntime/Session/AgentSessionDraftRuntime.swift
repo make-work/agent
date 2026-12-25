@@ -317,6 +317,7 @@ package final class AgentSessionDraftRuntime {
             session.isDirty = true
         }
         let local = pending.filter { !$0.restorableDrafts.isEmpty }
+        session.withdrawUnsentRows(Set(local.compactMap(\.rowID)))
         if local.count == 1, all.count(where: { !$0.restorableDrafts.isEmpty }) == 1, let turn = turns.first,
            session.selectedWorkflow == nil, session.userWorkflowSelectionMutationGeneration == turn.workflowGeneration
         {
@@ -500,26 +501,34 @@ package final class AgentSessionDraftRuntime {
               session.items[(index + 1)...].allSatisfy({ $0.kind == .error || context.returnedRows.contains($0.id) }),
               !item.hasNonLocalProvenance
         else { return false }
-        // It goes above any newer draft: a row left here would look sent. Its workflow is named in
-        // the text, as a returned queue does, except a slash skill, which the text already calls.
-        let text = item.workflow?.displayName.hasPrefix("/") == true
-            ? item.text
-            : AgentQueuedDraft(text: item.text, tags: [], workflow: item.workflow).reviewText(selecting: nil)
-        guard session.removeItem(at: index) != nil else { return false }
-        session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == userItemID }
-        session.isDirty = true
+        guard session.withdrawUnsentRows([userItemID]) else { return false }
         if Self.restoreAttachments(
             session: session, attachments: item.attachments, taggedFiles: item.taggedFileAttachments
         ) {
             scope.presentation.bindingChanged(session)
         }
-        for text in takeLocalDrafts([(draft: text, peer: context.peer)], for: session)
+        // It goes above any newer draft.
+        for text in takeLocalDrafts([(draft: item.returnedText(typed: context.typedText), peer: context.peer)], for: session)
             where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             restore(tabID: session.tabID, text: text, message: message, strategy: .prependAlways)
         }
         scope.presentation.requestUIRefresh(for: session, urgent: true)
         scope.persistence.scheduleSave(for: session)
+        return true
+    }
+}
+
+package extension AgentTabSession {
+    /// Removes the rows of messages that go back to the composer. Left here they would look sent.
+    @MainActor
+    @discardableResult
+    func withdrawUnsentRows(_ ids: Set<UUID>) -> Bool {
+        let rows = items.indices.filter { ids.contains(items[$0].id) && items[$0].kind == .user && !items[$0].hasNonLocalProvenance }
+        guard !rows.isEmpty else { return false }
+        rows.reversed().forEach { _ = removeItem(at: $0) }
+        pendingTurnRuntimeAnchors.removeAll { ids.contains($0.userItemID) }
+        isDirty = true
         return true
     }
 }

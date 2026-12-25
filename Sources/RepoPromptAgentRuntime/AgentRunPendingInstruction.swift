@@ -68,6 +68,18 @@ package struct AgentQueuedDraft: Codable, Equatable {
     }
 }
 
+package extension AgentChatItem {
+    /// What goes back to the composer when this message was not sent. The row leaves out a skill's
+    /// command, and says how many files were sent when nothing was typed.
+    func returnedText(typed: String?) -> String {
+        let hasFiles = !attachments.isEmpty || !taggedFileAttachments.isEmpty
+        let text = typed.flatMap { $0.isEmpty && !hasFiles ? nil : $0 } ?? text
+        // The workflow is named in the text, except a slash skill, which the text already calls.
+        return workflow?.displayName.hasPrefix("/") == true
+            ? text : AgentQueuedDraft(text: text, tags: [], workflow: workflow).reviewText(selecting: nil)
+    }
+}
+
 /// Only explicit local queue entries are editable. Ordinary follow-ups already own a transcript row.
 package struct AgentQueuedComposerTurn: Equatable {
     package enum Delivery {
@@ -121,6 +133,8 @@ package struct AgentRunPendingInstruction: Equatable, ExpressibleByStringLiteral
     package let stopFence: AgentRunStartStopFence?
     package var skipsSlashExpansion: Bool
     package var peerOrigin: AgentPeerInputOrigin?
+    /// The row that already shows this message.
+    package var rowID: UUID?
 
     package init(
         providerText: String, localDraftText: String?, stopFence: AgentRunStartStopFence? = nil,
@@ -169,6 +183,7 @@ package struct AgentRunPendingInstruction: Equatable, ExpressibleByStringLiteral
             queuedTurn: queuedTurn, acpManagedContext: acpManagedContext
         )
         copy.peerOrigin = peerOrigin
+        copy.rowID = rowID
         return copy
     }
 

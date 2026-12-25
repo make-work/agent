@@ -335,6 +335,7 @@ package enum AgentRefusedInputOwner {
 package struct AgentRunOpeningInput {
     package let rowID: UUID
     package let peer: AgentPeerInputOrigin?
+    package let typedText: String?
 
     /// Create it while the send that typed the message still holds its claim.
     package init?(rowID: UUID?, session: AgentTabSession, startOutcome: AgentRunStartOutcomeRecorder?) {
@@ -342,6 +343,7 @@ package struct AgentRunOpeningInput {
               session.items.last(where: { $0.id == rowID })?.hasNonLocalProvenance == false else { return nil }
         self.rowID = rowID
         peer = session.peerOrigin(ofRow: rowID)
+        typedText = session.typedText(ofRow: rowID)
     }
 }
 

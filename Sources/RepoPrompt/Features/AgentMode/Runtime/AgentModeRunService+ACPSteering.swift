@@ -880,16 +880,7 @@ extension AgentModeRunService {
         }
         let local = instructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
         let held = !local.isEmpty && session.holdWaitingMessages()
-        var removed = false
-        if removeUnsentRows {
-            let unsent = Set(local.compactMap(\.optimisticUserItemID))
-            for index in session.items.indices.reversed() {
-                let row = session.items[index]
-                guard unsent.contains(row.id), row.kind == .user, row.crossSessionAttribution == nil else { continue }
-                _ = session.removeItem(at: index)
-                removed = true
-            }
-        }
+        let removed = removeUnsentRows && session.withdrawUnsentRows(Set(local.compactMap(\.optimisticUserItemID)))
         if AgentSessionDraftRuntime.restoreAttachments(
             session: session, attachments: local.flatMap(\.attachments), taggedFiles: local.flatMap(\.taggedFileAttachments)
         ) || removed || held {

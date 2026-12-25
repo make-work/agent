@@ -446,6 +446,36 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertTrue(successor.pendingFileAttachments.isEmpty)
     }
 
+    /// The row leaves out a skill's command, and stands in for files sent without text.
+    func testRefusedMessageReturnsWhatWasTypedNotWhatItsRowShows() throws {
+        let skill = AgentWorkflowDefinition(customID: UUID(), displayName: "/review")
+        let image = AgentFileAttachment(source: .url("https://example.invalid/unsent.png"))
+        for (shown, files, workflow, typed) in [
+            ("this change", [], skill, "/review this change"), ("Sent 1 attachment", [image], nil, "")
+        ] as [(String, [AgentFileAttachment], AgentWorkflowDefinition?, String)] {
+            let fixture = try AgentComposerTestFixture()
+            defer { fixture.cleanUp() }
+            try fixture.installPersistentWriter()
+            let session = fixture.session
+            session.hasLoadedPersistedState = true
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            let claim = try fixture.claim(text: typed)
+            let row = AgentChatItem.user(shown, attachments: files, workflow: workflow)
+            session.appendItem(row)
+            claim.cancellation.recordOptimisticInput(row.id, typedText: typed, on: session)
+            let opening = try XCTUnwrap(AgentRunOpeningInput(rowID: row.id, session: session, startOutcome: nil))
+            // The send lets go of its claim long before a slow start is refused.
+            fixture.viewModel.releaseComposerSubmitClaim(claim)
+
+            fixture.viewModel.draftRuntime.makeRunHooks().restoreRouteRefusedUnsentTurn(
+                session, opening.rowID, "Restored", .init(typedText: opening.typedText)
+            )
+            XCTAssertEqual(session.draftText, typed)
+            XCTAssertEqual(session.pendingFileAttachments, files)
+            XCTAssertFalse(session.items.contains { $0.id == row.id })
+        }
+    }
+
     /// A refused message left in the history would look sent, so newer input never keeps it there.
     func testRefusedTurnReturnsAboveNewerInput() {
         let review = AgentWorkflowDefinition(customID: UUID(), displayName: "Review", template: "$ARGUMENTS")
