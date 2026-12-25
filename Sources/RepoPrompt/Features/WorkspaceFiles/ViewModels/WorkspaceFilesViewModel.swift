@@ -990,6 +990,9 @@ class WorkspaceFilesViewModel: ObservableObject {
             let switchSlicesStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
         currentWorkspaceID = workspace?.id
+        // A switch restores the active tab and its line ranges before it notifies. Clearing them
+        // here would leave the window without ranges, and its next snapshot would save that.
+        if let currentTabID, workspace?.composeTabs.contains(where: { $0.id == currentTabID }) == true { return }
         currentTabID = nil
         guard let workspaceID = workspace?.id else {
             currentSlicesByRoot.removeAll()
@@ -1025,6 +1028,7 @@ class WorkspaceFilesViewModel: ObservableObject {
                 refreshed[rootPath] = data
             }
         }
+        guard currentWorkspaceID == workspaceID, currentTabID == nil else { return }
         currentSlicesByRoot = refreshed
         requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
         #if DEBUG
