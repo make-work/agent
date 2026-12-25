@@ -762,10 +762,10 @@ extension AgentModeViewModel {
             let dispatchTicket = session.codexDispatchSerialGate.issueTicket()
             let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
-            @MainActor func removeOptimisticCodexRow(reason: String, mayHaveBeenSent: Bool = false) {
+            @MainActor func removeOptimisticCodexRow(reason: String) {
                 guard preparedTurnIsCurrent() else { return }
                 removeUnconfirmedOptimisticCodexUserItem(
-                    session: session, itemID: userItem.id, reason: reason, mayHaveBeenSent: mayHaveBeenSent, scope: originalScope
+                    session: session, itemID: userItem.id, reason: reason, scope: originalScope
                 )
             }
             let fallbackContext = TabSession.CodexFallbackSubmissionContext(
@@ -872,12 +872,9 @@ extension AgentModeViewModel {
                 default:
                     nil
                 }
-                if sendOutcome?.didSend != true, codexAttemptID != nil {
-                    // A failed or stale send can have reached Codex, and only its confirmation was lost.
-                    removeOptimisticCodexRow(
-                        reason: "send outcome was not accepted or durably queued",
-                        mayHaveBeenSent: sendOutcome != nil && rejectedManualSubmissionMessage == nil
-                    )
+                // A failed or stale send can have reached Codex, so its row stays.
+                if codexAttemptID != nil, sendOutcome == nil || rejectedManualSubmissionMessage != nil {
+                    removeOptimisticCodexRow(reason: "send outcome was not accepted or durably queued")
                 }
                 if let rejectedManualSubmissionMessage,
                    codexAttemptID == nil
