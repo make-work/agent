@@ -261,6 +261,7 @@ extension AgentSessionRuntimeStore {
         return writer
     }
 
+    // W4-REMOVE: Used only by `AgentRunningSessionTranscript.convenience init(writer:)` shim.
     static func w25InitialRunningSessionSnapshot(
         _ writer: Writer,
         requiresAuthority: Bool
@@ -1126,6 +1127,7 @@ extension AgentSessionRuntimeHost {
         Self.w25MakeUnadmittedSessionSync(tabID: tabID)
     }
 
+    // W4-REMOVE: Used only by `AgentModeViewModel.unadmittedSession(tabID:)` shim.
     static func w25MakeUnadmittedSessionSync(tabID: UUID) -> AgentTabSession {
         let session = AgentTabSession(tabID: tabID)
         session.workspaceAdoptionPending = { true }

@@ -190,7 +190,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         }
     }
 
-    /// Legacy test-compatibility initializer preserved until W4 updates `Tests/` to `writerIdentity:`.
+    // W4-REMOVE: Legacy test-compatibility initializer preserved until W4 updates `Tests/` to `writerIdentity:`.
     convenience init(
         writer: AgentSessionRuntimeStore.Writer,
         title: String,

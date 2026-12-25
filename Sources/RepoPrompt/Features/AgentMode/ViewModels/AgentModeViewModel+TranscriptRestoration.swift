@@ -777,6 +777,7 @@ extension AgentModeViewModel {
         requestUIRefresh(tabID: outcome.tabID, urgent: true)
     }
 
+    // W4-REMOVE: Synchronous shim preserved until W4 updates `W25-8` (`AgentModeViewModel+SessionBindings`).
     func unadmittedSession(tabID: UUID) -> TabSession {
         AgentSessionRuntimeHost.w25MakeUnadmittedSessionSync(tabID: tabID)
     }

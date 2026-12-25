@@ -78,6 +78,7 @@ package extension AgentSessionRuntimeStore {
 package final class AgentSessionPresentationRuntime {
     package init() {}
 
+    // W4-REMOVE: Legacy `AgentTabSession`-callback `Sink` preserved (Option B) until W4 switches `W25-9B` & `Tests/` to `EventSink`.
     package struct Sink {
         package typealias SessionAction = @MainActor (AgentTabSession) -> Void
         package typealias SessionBoolAction = @MainActor (AgentTabSession, Bool) -> Void
@@ -200,6 +201,7 @@ package final class AgentSessionPresentationRuntime {
         }
     }
 
+    // W4-REMOVE: Legacy `DetachedSink` preserved (Option B) until W4 switches callers to `DetachedEventSink`.
     /// App-only projection. This sink cannot mutate a view model or supply runtime commands.
     package struct DetachedSink {
         package typealias VoidAction = @MainActor () -> Void

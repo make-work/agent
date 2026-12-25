@@ -157,7 +157,7 @@ struct AgentModeSidebarSessionBuilder {
                     resolvedSnapshots[entry.tabID] = LiveSessionSnapshot(directoryEntry: entry)
                 }
             }
-            // Legacy test-compatibility fallback for unregistered in-memory sessions until W4 updates Tests/.
+            // W4-REMOVE: Legacy compatibility fallback for unregistered in-memory sessions until W4 updates W25-2 & Tests/.
             for (tabID, session) in sessions where resolvedSnapshots[tabID] == nil {
                 resolvedSnapshots[tabID] = session.w25SidebarLiveSessionSnapshot()
             }
