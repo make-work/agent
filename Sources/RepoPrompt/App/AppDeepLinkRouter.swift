@@ -615,9 +615,14 @@ final class AppDeepLinkRouter {
                       }
                   ) == .routed else { return }
             let final = live(sessionID)
-            guard final.count == 1, final.first?.windowID == window.windowID, final.first?.tabID == tabID,
-                  final.first?.eligibilityInput.hasLoadedPersistedState == true, final.first?.bindingTransitionInProgress == false,
-                  final.first?.isDeletionInProgress == false else { return }
+            let directReady = showing(window) && window.promptManager.activeComposeTabID == tabID
+                && carriers().agrees(sessionID: sessionID, workspaceID: id) && hasOpenCarrier(tabID: tabID, presenter: window)
+                && window.agentModeViewModel.sessions[tabID].map {
+                    $0.activeAgentSessionID == sessionID && $0.hasLoadedPersistedState && !$0.bindingTransitionInProgress
+                } == true && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
+            guard directReady || (final.count == 1 && final.first?.windowID == window.windowID && final.first?.tabID == tabID
+                && final.first?.eligibilityInput.hasLoadedPersistedState == true && final.first?.bindingTransitionInProgress == false
+                && final.first?.isDeletionInProgress == false) else { return }
             focus(window, tabID: tabID)
         }
         /// When only one window has this chat in an open tab, act like a click on that tab: raise the
@@ -694,6 +699,16 @@ final class AppDeepLinkRouter {
         }
         if await openUnloadedTab() { return }
         if await navigateLive() { return }
+        let showingWindows = windowStatesManager.allWindows.filter(showing)
+        if showingWindows.count == 1, let sole = showingWindows.first, isReady(sole),
+           let active = sole.workspaceManager.activeWorkspace, !active.composeTabsDecodeWasLossy,
+           let stash = active.stashedTabs.first(where: { $0.tab.activeAgentSessionID == sessionID }),
+           active.stashedTabs.count(where: { $0.id == stash.id }) == 1, hasOpenCarrier(tabID: stash.tab.id),
+           !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
+        {
+            await navigateExact(sole, tabID: stash.tab.id)
+            return
+        }
         let savedWorkspace = if let canonical { canonical } else { await canonicalWorkspace() }
         guard let workspace = savedWorkspace, available() else { return }
         trace.mark(.savedLookup)
@@ -707,7 +722,7 @@ final class AppDeepLinkRouter {
         guard available() else { return }
         if await navigateLive() { return }
         guard case let .success(target) = saved,
-              let current = await canonicalWorkspace(), current == workspace,
+              let current = await canonicalWorkspace(),
               Self.matchesSavedCarrier(target, in: current), available() else { return }
         if await navigateLive() { return }
 
@@ -747,7 +762,7 @@ final class AppDeepLinkRouter {
                 window = existing
             } else {
                 guard opened.workspaceManager.activeWorkspace == nil,
-                      let latest = await canonicalWorkspace(), latest == current, eligible(opened),
+                      let latest = await canonicalWorkspace(), eligible(opened),
                       Self.matchesSavedCarrier(target, in: latest),
                       carriers().agrees(sessionID: sessionID, workspaceID: id),
                       opened.workspaceManager.activeWorkspace == nil,

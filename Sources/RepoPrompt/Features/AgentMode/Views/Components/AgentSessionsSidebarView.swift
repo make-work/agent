@@ -1403,13 +1403,13 @@ struct ArchivedSessionsList: View {
                     onRestore: {
                         Task {
                             guard let workspaceID,
-                                  agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
+                                  agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID),
+                                  await agentModeVM.prepareStashedTabForRestore(
+                                      tabID: stashed.tab.id,
+                                      sessionID: stashedSessionID,
+                                      workspaceID: workspaceID
+                                  )
                             else { return }
-                            if let workspace = agentModeVM.workspaceManager?.activeWorkspace, workspace.id == workspaceID,
-                               agentModeVM.presentRunningSessionTranscript(
-                                   tabID: stashed.tab.id, expectedSessionID: stashedSessionID, in: workspace
-                               )
-                            { return }
                             await promptManager.unstashTab(stashed.id)
                         }
                     },

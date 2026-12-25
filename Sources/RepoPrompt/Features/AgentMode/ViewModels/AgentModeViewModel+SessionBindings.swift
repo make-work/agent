@@ -169,6 +169,34 @@ extension AgentModeViewModel {
         }
     }
 
+    /// Prepares a stashed/archived tab for interactive restore: opens the live transcript if it is
+    /// actively running in another host (preserving active-run safety), or retires an idle retained
+    /// oversight host before unstashing so the tab lands directly in its live interactive view.
+    func prepareStashedTabForRestore(tabID: UUID, sessionID: UUID?, workspaceID: UUID) async -> Bool {
+        guard let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID else { return false }
+        if presentRunningSessionTranscript(tabID: tabID, expectedSessionID: sessionID, in: workspace) {
+            return false
+        }
+        if let sessionID,
+           let owners = preparedSessionRuntimes,
+           owners.hasPreparedRuntime(sessionID)
+        {
+            guard owners.claimPreparedRuntimeVisit(sessionID) else { return false }
+            defer { owners.finishPreparedRuntimeVisit(sessionID) }
+            let released = await owners.releasePreparedOversightOwnerForVisit(
+                sessionID: sessionID,
+                preparingReplacement: false
+            )
+            guard released else {
+                if let current = workspaceManager?.activeWorkspace, current.id == workspaceID {
+                    _ = presentRunningSessionTranscript(tabID: tabID, expectedSessionID: sessionID, in: current)
+                }
+                return false
+            }
+        }
+        return !Task.isCancelled && workspaceManager?.activeWorkspaceID == workspaceID
+    }
+
     func authoritativeSessionID(for tab: ComposeTabState) -> UUID? {
         sessions[tab.id]?.activeAgentSessionID ?? tab.activeAgentSessionID
     }
