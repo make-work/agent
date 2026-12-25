@@ -146,8 +146,18 @@ import RepoPromptAgentRuntime
             let revision = session.ephemeralToolResultPayloadRevisionByItemID[result.id]
             XCTAssertTrue(viewModel.streamRuntime.applyAssistantDelta("Synthetic next-tool preamble", session: session))
             XCTAssertEqual(session.items.last?.isStreaming, true)
+            let observer = session.onSourceItemsChanged
+            var changedRows: [ClosedRange<Int>?] = []
+            session.onSourceItemsChanged = { session, mutation in
+                changedRows.append(mutation.changedIndexRange)
+                observer?(session, mutation)
+            }
 
             viewModel.streamRuntime.endActiveAssistantSegment(session)
+
+            // A change without a range makes the running turn import every row again.
+            let last = session.items.count - 1
+            XCTAssertEqual(changedRows, [last ... last])
 
             XCTAssertEqual(session.items.last?.isStreaming, false)
             XCTAssertEqual(viewModel.rawToolResultPayloadForRendering(tabID: session.tabID, itemID: result.id), payload)
